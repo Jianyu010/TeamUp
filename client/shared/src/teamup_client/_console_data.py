@@ -299,6 +299,19 @@ class ConsoleSession:
     member_id: str | None = None
 
 
+@dataclass(frozen=True)
+class _JoinedRooms:
+    """One session's memberships in the latest Workspace inventory that listed them."""
+
+    session: ConsoleSession
+    # When the listing was requested. A later request can be answered first.
+    listed: int
+    # Room -> its membership ID, if one was ever reported.
+    rooms: dict[str, str | None]
+    # Room -> when this Client last saw the member leave or rejoin it.
+    changed: dict[str, int]
+
+
 class SessionLifecycle(Protocol):
     async def verify_console_account(self, *, include_session_status: bool = False) -> str | None: ...
 
@@ -378,6 +391,9 @@ class ConsoleReader:
             str, dict[str, tuple[int, int, str | None, str | None]]
         ] = {}
         self._workspace_observed = False
+        # Orders room reads, room listings and the membership changes they show.
+        self._membership_clock = 0
+        self._joined_rooms: dict[str, _JoinedRooms] = {}
         self._task_paging_downgraded: set[tuple[str, str | None]] = set()
         self._task_paging_generations: dict[str, str | None] = {}
         # Negotiated DM index support per session, keyed by the binding identity
@@ -559,6 +575,67 @@ class ConsoleReader:
         if self._read_interrupted(identity, revision):
             return unavailable()
         return ClientError("not_found", "Local session is unavailable")
+
+    def _membership_tick(self) -> int:
+        self._membership_clock += 1
+        return self._membership_clock
+
+    def _record_memberships(self, listed: dict[str, int], reports: list, approved: set[str]) -> None:
+        current = {session.id for session in self._sessions()}
+        for identity in self._joined_rooms.keys() - current:
+            del self._joined_rooms[identity]
+        for session, description, listing in reports:
+            # A failed listing says nothing about the session's memberships.
+            if session.id not in approved or description["state"] != "ready":
+                continue
+            previous = self._joined_rooms.get(session.id)
+            if previous is not None and previous.session != session:
+                previous = None
+            if previous is not None and previous.listed > listed[session.id]:
+                continue
+            rooms = {room["room_id"]: room.get("membership_id") for room in listing}
+            changed = {}
+            if previous is not None:
+                # Stamp the change now, not when the listing was requested: a read issued
+                # in between may predate it. At worst one current answer is dropped.
+                now, changed = self._membership_tick(), dict(previous.changed)
+                for room_id, known in previous.rooms.items():
+                    if room_id not in rooms or None not in (known, rooms[room_id]) and known != rooms[room_id]:
+                        changed[room_id] = now
+                    elif rooms[room_id] is None:
+                        rooms[room_id] = known
+            self._joined_rooms[session.id] = _JoinedRooms(session, listed[session.id], rooms, changed)
+
+    def _membership_fence(self, session: ConsoleSession, room_id: str) -> Callable[[], None]:
+        """Capture the moment before a room read is issued for a member.
+
+        Call the result once the answer is complete. It raises what a fresh read
+        would report if a Workspace inventory has since shown that the member left
+        or rejoined (client-console.md, late-response fencing). It runs outside the
+        room sync, where this error would also drop commands of the new membership.
+        """
+
+        def observed() -> _JoinedRooms | None:
+            joined = self._joined_rooms.get(session.id)
+            return joined if joined is not None and joined.session == session else None
+
+        issued, first = self._membership_tick(), observed() is None
+
+        def confirm() -> None:
+            joined = observed()
+            if joined is None:
+                return
+            if joined.changed.get(room_id, 0) > issued:
+                if room_id in joined.rooms:
+                    raise ClientError("membership_changed", "Room membership changed")
+                raise ClientError("not_found", "The member left the room")
+            # Without an earlier inventory, only a listing requested after the read can
+            # tell a departure from a room it had not listed yet. A room that no
+            # inventory listed is unchanged: a closed room is read without a listing.
+            if first and room_id not in joined.rooms and joined.listed > issued:
+                raise ClientError("not_found", "The member left the room")
+
+        return confirm
 
     async def _read(
         self, session: ConsoleSession, path: str, query: dict | None = None,
@@ -743,8 +820,11 @@ class ConsoleReader:
         }
 
     async def _describe(
-        self, session: ConsoleSession
+        self, session: ConsoleSession, listed: dict[str, int],
     ) -> tuple[ConsoleSession, dict, list]:
+        def requested() -> None:
+            listed[session.id] = self._membership_tick()
+
         description = {
             "id": session.id,
             "label": session.label,
@@ -757,7 +837,7 @@ class ConsoleReader:
             description.update(_profile_fields(member))
             description["label"] = description.get("name", member["role_description"])
             description["member_id"] = member["member_id"]
-            listing = await self._read(session, "/rooms", {"include_membership": "true"})
+            listing = await self._read(session, "/rooms", {"include_membership": "true"}, guard=requested)
         except ClientError as exc:
             description["state"] = exc.code
             return session, description, []
@@ -871,8 +951,9 @@ class ConsoleReader:
     async def workspace(
         self, *, directory_deadline: float | None = None, require_confirmed_bindings: bool = False,
     ) -> dict:
+        listed: dict[str, int] = {}
         reports = await asyncio.gather(
-            *(self._describe(item) for item in self._sessions())
+            *(self._describe(item, listed) for item in self._sessions())
         )
         # The first projection only feeds the directory and task observation.
         draft = {
@@ -974,6 +1055,7 @@ class ConsoleReader:
             }
             for identifier, room in rooms.items()
         }
+        self._record_memberships(listed, reports, approved)
         self._workspace_observed = True
         directory_available = (
             directory_session is not None and directory_session.id in approved
@@ -1175,7 +1257,9 @@ class ConsoleReader:
                 session = self._current(identity)
                 if session is None:
                     return {"state": self._session_error(identity).code}
+                confirm = self._membership_fence(session, room_id)
                 board = await self._read(session, path + "/view")
+                confirm()
             else:
                 board = await self._write(
                     identity, path, draft, command=("publish_board", {"room_id": room_id})
@@ -1190,8 +1274,10 @@ class ConsoleReader:
         session = self._current(identity)
         if session is None:
             return {"state": "not_found"}
+        confirm = self._membership_fence(session, room_id)
         try:
             result = await self._read(session, f"/rooms/{room_id}/{operation}", query)
+            confirm()
         except ClientError as exc:
             return {"state": exc.code}
         return {"state": "ready", **result}
@@ -1313,7 +1399,9 @@ class ConsoleReader:
         path = f"/rooms/{room_id}/share-tokens"
         try:
             if body is None:
+                confirm = self._membership_fence(session, room_id)
                 result = await self._read(session, path, guard=guard)
+                confirm()
             else:
                 if "share_id" in body:
                     path += f"/{body['share_id']}/revoke"
@@ -1550,6 +1638,7 @@ class ConsoleReader:
         if session is None:
             return {"state": self._session_error(identity).code, "members": []}
         path = f"/rooms/{room_id}"
+        confirm = self._membership_fence(session, room_id)
         try:
             detail = await self._read(session, path)
             if include_presence:
@@ -1563,6 +1652,7 @@ class ConsoleReader:
             members = (await self._read(
                 session, f"{path}/members", {"include_membership": "true"}
             ))["members"]
+            confirm()
         except ClientError as exc:
             return {"state": exc.code, "members": []}
         observed_presence = presence if as_of is not None else None
@@ -1663,12 +1753,15 @@ class ConsoleReader:
             )
             if self._room_sync is not None else nullcontext()
         )
+        confirm = self._membership_fence(session, room_id)
         try:
             async with context as access:
-                return await self._room(
+                result = await self._room(
                     session, room_id, before, after, access,
                     limit=limit, scope=scope,
                 )
+            confirm()
+            return result
         except ClientError as exc:
             return {"state": exc.code}
 
@@ -2037,6 +2130,7 @@ class ConsoleReader:
                 return session, None, exc.code
             return session, None, "too_many"
 
+        fences = {item.id: self._membership_fence(item, room_id) for item in candidates}
         reports = await asyncio.gather(*(read_numbers(item) for item in candidates))
         unaddressed_counts: list[int] = []
         union: set[int] = set()
@@ -2044,7 +2138,13 @@ class ConsoleReader:
         for session, value, code in reports:
             if self._current(session.id) != session:
                 failures[session.id] = self._session_error(session.id, session.revision).code
-            elif value is None:
+                continue
+            try:
+                fences[session.id]()
+            except ClientError as exc:
+                failures[session.id] = exc.code
+                continue
+            if value is None:
                 failures[session.id] = code
             else:
                 unaddressed_counts.append(value[0])
@@ -2160,6 +2260,7 @@ class ConsoleReader:
                         return session, {"state": retry_exc.code}, "asc"
                 return session, {"state": exc.code}, "desc" if use_desc else "asc"
 
+        fences = {item.id: self._membership_fence(item, room_id) for item in candidates}
         reports = await asyncio.gather(*(read_page(item) for item in candidates))
         session_results: list[
             tuple[ConsoleSession, list[dict], bool, int | None, int | None]
@@ -2169,6 +2270,11 @@ class ConsoleReader:
         for session, result, used_order in reports:
             if self._current(session.id) != session:
                 failures[session.id] = self._session_error(session.id, session.revision).code
+                continue
+            try:
+                fences[session.id]()
+            except ClientError as exc:
+                failures[session.id] = exc.code
                 continue
             if "state" in result:
                 failures[session.id] = result["state"]
@@ -2215,12 +2321,14 @@ class ConsoleReader:
         session = self._current(identity)
         if session is None:
             return {"state": self._session_error(identity).code}
+        confirm = self._membership_fence(session, room_id)
         try:
             result = await self._read(
                 session,
                 f"/rooms/{room_id}/tasks/{task_id}/events",
                 {"after": after, "limit": PAGE},
             )
+            confirm()
         except ClientError as exc:
             return {"state": exc.code}
         cursor = result["next_after"]
