@@ -1,12 +1,32 @@
 import argparse
 import asyncio
+import json
 import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
 import time
 import traceback
+from contextlib import suppress
 from pathlib import Path
 
 from tests.scenarios import _results, _stack
 from tests.scenarios.perf.benchmarks import BENCHMARKS, BenchmarkFailure
+
+# One benchmark must never cost the whole run: each one runs in its own process
+# under its own wall-clock limit, above the budget it already enforces inside
+# itself. A benchmark that hangs or runs long turns only its own ID red.
+DEFAULT_LIMIT = 1200
+LIMITS = {
+    "NP-02": 1800,
+    "NP-03": 1800,
+    "NP-19": 1800,  # per-load budgets of 300/300/480 s
+    "NP-21": 1800,  # an internal 1200 s budget
+}
+# Below this the remaining budget cannot start a benchmark at all.
+MINIMUM_START = 60
 
 
 def _id_list(name):
@@ -72,12 +92,88 @@ async def run_one(runner, quick, profile):
         ws.close()
 
 
+def _terminate(proc):
+    """Stop a benchmark process and everything it started."""
+    if os.name == "nt":
+        subprocess.run(
+            ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+            capture_output=True,
+            check=False,
+        )
+    else:
+        with suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+    with suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=30)
+
+
+def run_in_child(id_, suite, quick, workdir, limit):
+    """Run one benchmark in its own process; return (status, detail, took, metrics)."""
+    out = workdir / f"{id_}.json"
+    log = workdir / f"{id_}.log"
+    argv = [
+        sys.executable,
+        "-m",
+        "tests.scenarios.perf",
+        "--suite",
+        suite,
+        "--only",
+        id_,
+        "--out",
+        str(out),
+        "--child",
+    ]
+    if quick:
+        argv.append("--quick")
+    started = time.monotonic()
+    with log.open("wb") as handle:
+        proc = subprocess.Popen(
+            argv,
+            stdout=handle,
+            stderr=subprocess.STDOUT,
+            start_new_session=os.name != "nt",
+        )
+    timed_out = False
+    try:
+        code = proc.wait(timeout=limit)
+    except subprocess.TimeoutExpired:
+        _terminate(proc)
+        code, timed_out = None, True
+    took = time.monotonic() - started
+
+    metrics = []
+    status = "error"
+    detail = f"the benchmark process exited with status {code}"
+    if out.exists():
+        try:
+            document = json.loads(out.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            detail = "the benchmark wrote no readable results"
+        else:
+            metrics = document.get("metrics") or []
+            rows = document.get("scenarios") or []
+            if rows:
+                status = str(rows[0].get("status") or "error")
+                detail = str(rows[0].get("detail") or "")
+    if timed_out:
+        status, detail = "error", f"exceeded its {limit:.0f}s limit"
+    if status != "pass":
+        detail = f"{detail}\n{log.read_text(errors='replace')[-1500:]}".strip()
+    return status, detail, took, metrics
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="python -m tests.scenarios.perf")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--suite", choices=("nightly", "weekly"), default="nightly")
     parser.add_argument("--quick", action="store_true", help="use small smoke fixtures")
     parser.add_argument("--only", help="comma-separated benchmark IDs")
+    parser.add_argument(
+        "--budget",
+        type=float,
+        help="stop starting benchmarks once this many seconds have been spent",
+    )
+    parser.add_argument("--child", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     out = args.out or _results.results_dir() / args.suite / "perf.json"
     benchmarks = benchmark_registry(args.suite)
@@ -113,24 +209,57 @@ def main(argv=None):
         _results.write(out, doc)
 
     checkpoint()
-    for id_, (title, runner) in selected.items():
-        started = time.monotonic()
+    if args.child:
+        # The parent asked for exactly these IDs; run them in this process.
+        for id_, (title, runner) in selected.items():
+            started = time.monotonic()
+            try:
+                metrics += asyncio.run(run_one(runner, args.quick, args.suite))
+                status, detail = "pass", ""
+            except BenchmarkFailure as failure:
+                metrics.extend(failure.metrics)
+                status, detail = "fail", str(failure)
+            except AssertionError:
+                status, detail = "fail", traceback.format_exc()[-1800:]
+                print(detail)
+            except Exception:  # noqa: BLE001 - a failed benchmark is reported, not raised
+                status, detail = "error", traceback.format_exc()[-1800:]
+                print(detail)
+            took = time.monotonic() - started
+            scenarios[id_] = _results.scenario_entry(id_, title, status, took, detail)
+            checkpoint()
+            print(f"{id_} {status} {took:.1f}s  {title}", flush=True)
+    else:
+        workdir = Path(tempfile.mkdtemp(prefix="tu-perf-child-"))
+        deadline = None if args.budget is None else time.monotonic() + args.budget
         try:
-            metrics += asyncio.run(run_one(runner, args.quick, args.suite))
-            status, detail = "pass", ""
-        except BenchmarkFailure as failure:
-            metrics.extend(failure.metrics)
-            status, detail = "fail", str(failure)
-        except AssertionError:
-            status, detail = "fail", traceback.format_exc()[-1800:]
-            print(detail)
-        except Exception:  # noqa: BLE001 - a failed benchmark is reported, not raised
-            status, detail = "error", traceback.format_exc()[-1800:]
-            print(detail)
-        took = time.monotonic() - started
-        scenarios[id_] = _results.scenario_entry(id_, title, status, took, detail)
-        checkpoint()
-        print(f"{id_} {status} {took:.1f}s  {title}", flush=True)
+            for id_, (title, _) in selected.items():
+                limit = LIMITS.get(id_, DEFAULT_LIMIT)
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining < MINIMUM_START:
+                        scenarios[id_] = _results.scenario_entry(
+                            id_,
+                            title,
+                            "error",
+                            0,
+                            "the run's time budget was exhausted before this benchmark started",
+                        )
+                        checkpoint()
+                        print(f"{id_} error 0.0s  {title} (budget exhausted)", flush=True)
+                        continue
+                    limit = min(limit, remaining)
+                status, detail, took, child_metrics = run_in_child(
+                    id_, args.suite, args.quick, workdir, limit
+                )
+                metrics += child_metrics
+                scenarios[id_] = _results.scenario_entry(
+                    id_, title, status, took, detail[-1800:]
+                )
+                checkpoint()
+                print(f"{id_} {status} {took:.1f}s  {title}", flush=True)
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
     for m in metrics:
         s = m["stats"]
         print(

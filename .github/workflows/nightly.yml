@@ -188,16 +188,12 @@ jobs:
           echo "TEAMUP_SCENARIO_EXCLUDE=$ids" >> "$GITHUB_ENV"
       - name: Scenarios (NS)
         timeout-minutes: 35
-        continue-on-error: true # the report judges; perf still runs
+        continue-on-error: true # the report judges
         env:
           TEAMUP_SCENARIOS: nightly
           TEAMUP_REQUIRE_BROWSER: "1"
           TMPDIR: ${{ env.TEAMUP_SCENARIO_TMPDIR }}
         run: uv run --no-sync pytest tests/scenarios/nightly -m "not macos" -q -p no:cacheprovider 2>&1 | tail -40
-      - name: Performance (NP)
-        timeout-minutes: 30
-        continue-on-error: true
-        run: uv run --no-sync python -m tests.scenarios.perf --out results/nightly_windows/nightly/perf.json 2>&1 | tail -40
       - name: Run the listed exclusions informationally (never fails the job)
         if: ${{ !cancelled() && env.TEAMUP_SCENARIO_EXCLUDE != '' }}
         continue-on-error: true
@@ -211,15 +207,8 @@ jobs:
         run: |
           set -o pipefail
           uv run --no-sync pytest tests/scenarios/nightly -m "not macos" -q -p no:cacheprovider 2>&1 | tail -20 || true
-          uv run --no-sync python -m tests.scenarios.perf --out results/nightly_windows_excluded/nightly/perf.json 2>&1 | tail -20 || true
           python -E -s -m scripts.ci.scenario_exclusions --suite nightly report \
             --results results/nightly_windows_excluded/nightly || true
-      - name: Summary
-        if: ${{ always() }}
-        run: |
-          python -E -s -m scripts.ci.results merge --suite nightly_windows --out results/nightly_windows/summary.json \
-            results/nightly_windows/nightly/scenarios.json results/nightly_windows/nightly/perf.json
-          python -E -s -m scripts.ci.results status results/nightly_windows/summary.json || true
       - name: Clean up scenario databases and browser profiles
         if: ${{ always() && env.TEAMUP_SCENARIO_TMPDIR != '' }}
         run: |
@@ -252,6 +241,111 @@ jobs:
         with:
           name: nightly-windows-${{ github.sha }}-${{ github.run_attempt }}
           path: results/nightly_windows/
+          retention-days: 90
+          if-no-files-found: warn
+          overwrite: true
+
+  windows-perf:
+    name: 4 · Nightly Windows Performance
+    if: ${{ github.ref == 'refs/heads/main' }}
+    runs-on: windows-2025
+    timeout-minutes: 90 # #599's limit; the runner stops early through --budget
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      TEAMUP_SHA: ${{ github.sha }}
+      TEAMUP_HOST: windows-2025
+      TEAMUP_RESULTS_DIR: results/nightly_windows_perf
+      PYTHONUTF8: "1" # the judge reads every results file as UTF-8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build version
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: echo "TEAMUP_VERSION=$(python -E -s -m scripts.ci.version --sha "$GITHUB_SHA")" >> "$GITHUB_ENV"
+      - name: Prepare a disposable scenario directory
+        run: |
+          scenario_dir=$(python -E -s -c "import tempfile; print(tempfile.mkdtemp(prefix='tu-ci-'))")
+          echo "TEAMUP_SCENARIO_TMPDIR=$scenario_dir" >> "$GITHUB_ENV"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        run: python -m pip install uv==0.11.14
+      - name: Sync the locked workspace
+        run: uv sync --frozen --all-packages
+      - name: Keep Chromium available across pytest HOME isolation
+        run: |
+          browsers=$(python -E -s -c "import tempfile; print(tempfile.mkdtemp(prefix='teamup-browsers-'))")
+          echo "PLAYWRIGHT_BROWSERS_PATH=$browsers" >> "$GITHUB_ENV"
+      - name: Prepare Chromium for the browser benchmarks
+        timeout-minutes: 10
+        continue-on-error: true # the browser benchmarks report setup failure with their own IDs
+        run: |
+          uv pip install playwright==1.65.2
+          uv run --no-sync python -m playwright install --only-shell chromium
+      - name: Read the suite's excluded scenario IDs
+        run: |
+          set -euo pipefail
+          ids=$(python -E -s -m scripts.ci.scenario_exclusions --suite nightly | paste -sd, -)
+          echo "TEAMUP_SCENARIO_EXCLUDE=$ids" >> "$GITHUB_ENV"
+      - name: Performance (NP)
+        timeout-minutes: 85
+        continue-on-error: true # the report judges
+        env:
+          TMPDIR: ${{ env.TEAMUP_SCENARIO_TMPDIR }}
+        run: uv run --no-sync python -m tests.scenarios.perf --budget 4800 --out results/nightly_windows_perf/nightly/perf.json 2>&1 | tail -60
+      - name: Run the listed exclusions informationally (never fails the job)
+        if: ${{ !cancelled() && env.TEAMUP_SCENARIO_EXCLUDE != '' }}
+        continue-on-error: true
+        timeout-minutes: 20
+        env:
+          TEAMUP_RESULTS_DIR: results/nightly_windows_perf_excluded
+          TEAMUP_SCENARIO_EXCLUDE: ""
+          TEAMUP_SCENARIO_ONLY: ${{ env.TEAMUP_SCENARIO_EXCLUDE }}
+          TMPDIR: ${{ env.TEAMUP_SCENARIO_TMPDIR }}
+        run: |
+          set -o pipefail
+          uv run --no-sync python -m tests.scenarios.perf --out results/nightly_windows_perf_excluded/nightly/perf.json 2>&1 | tail -20 || true
+          python -E -s -m scripts.ci.scenario_exclusions --suite nightly report \
+            --results results/nightly_windows_perf_excluded/nightly || true
+      - name: Clean up scenario databases
+        if: ${{ always() && env.TEAMUP_SCENARIO_TMPDIR != '' }}
+        run: |
+          python -E -s - <<'PY'
+          import os
+          import shutil
+          import sys
+
+          path = os.environ["TEAMUP_SCENARIO_TMPDIR"]
+          if not os.path.basename(path).startswith("tu-ci-"):
+              sys.exit(1)
+          shutil.rmtree(path, ignore_errors=True)
+          PY
+      - name: Keep the results
+        id: keepwp1
+        if: ${{ always() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-windows-perf-${{ github.sha }}-${{ github.run_attempt }}
+          path: results/nightly_windows_perf/
+          retention-days: 90
+          if-no-files-found: warn
+          overwrite: true
+      - name: Keep the results (retry 1)
+        id: keepwp2
+        if: ${{ always() && steps.keepwp1.outcome == 'failure' }}
+        continue-on-error: false
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-windows-perf-${{ github.sha }}-${{ github.run_attempt }}
+          path: results/nightly_windows_perf/
           retention-days: 90
           if-no-files-found: warn
           overwrite: true
@@ -299,7 +393,7 @@ jobs:
 
   report:
     name: 4 · Nightly Report
-    needs: [suites, linux-updates, windows]
+    needs: [suites, linux-updates, windows, windows-perf]
     if: ${{ always() && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04 # trusted: main's scripts only, never suite output as code
     timeout-minutes: 15
@@ -365,6 +459,30 @@ jobs:
         with:
           name: nightly-windows-${{ github.sha }}-${{ github.run_attempt }}
           path: incoming/nightly_windows/
+      - name: Download the Windows performance results
+        id: fetchwp1
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: nightly-windows-perf-${{ github.sha }}-${{ github.run_attempt }}
+          path: incoming/nightly_windows/
+      - name: Download the Windows performance results (retry 1)
+        id: fetchwp2
+        if: ${{ steps.fetchwp1.outcome == 'failure' }}
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: nightly-windows-perf-${{ github.sha }}-${{ github.run_attempt }}
+          path: incoming/nightly_windows/
+      - name: Merge the Windows results
+        env:
+          TEAMUP_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          # A missing artifact leaves an error row, so the report is red.
+          python3 -E -s -m scripts.ci.results merge --suite nightly_windows \
+            --out incoming/nightly_windows/summary.json \
+            incoming/nightly_windows/nightly/scenarios.json incoming/nightly_windows/nightly/perf.json
       - name: Publish and judge
         id: judge
         env:
@@ -372,7 +490,7 @@ jobs:
           TEAMUP_SHA: ${{ github.sha }}
           BASE_CONCLUSION: ${{ needs.suites.result }}
           LINUX_UPDATE_CONCLUSION: ${{ needs.linux-updates.result }}
-          WINDOWS_CONCLUSION: ${{ needs.windows.result }}
+          WINDOWS_CONCLUSION: ${{ (needs.windows.result == 'success' && needs.windows-perf.result == 'success') && 'success' || 'failure' }}
           URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
