@@ -2858,3 +2858,32 @@ def test_persisted_session_leases_survive_restart_and_clear_on_reject_or_retire(
             assert approved_id not in store.session_leases()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("kind", ["os", "sqlite"])
+def test_storage_failure_names_what_failed_without_the_folder(kind, monkeypatch, capsys):
+    import sqlite3
+
+    import teamup_client.main as entry
+
+    def open_local_store(*args, **kwargs):
+        if kind == "os":
+            error = PermissionError(13, "Access is denied", "/private-folder/client.db")
+            error.winerror = 32
+            raise error
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(entry, "login", open_local_store)
+
+    assert entry.main(["login", "--config", "/private-folder/client.json", "--username", "alice"]) == 1
+
+    output = capsys.readouterr()
+    assert not output.out
+    first, detail = output.err.splitlines()
+    assert first == "Could not access the Client socket or local storage"
+    assert "in open_local_store (test_client.py:" in detail
+    assert "private-folder" not in detail
+    if kind == "os":
+        assert detail.startswith("Cause: PermissionError errno=13 winerror=32 filename=client.db ")
+    else:
+        assert detail.startswith("Cause: OperationalError ")

@@ -11,6 +11,7 @@ import sqlite3
 import stat
 import sys
 import time
+import traceback
 from contextlib import (
     AsyncExitStack,
     ExitStack,
@@ -497,6 +498,38 @@ async def _manage_member(args):
         )
 
 
+def _storage_failure_detail(exc: OSError | sqlite3.Error) -> str:
+    """Name what failed, so an intermittent failure can be diagnosed (#620).
+
+    Only the file's name is shown, never its folder, so the line can be
+    shared without revealing local paths.
+    """
+    parts = [f"Cause: {type(exc).__name__}"]
+    for name in ("errno", "winerror", "sqlite_errorname"):
+        value = getattr(exc, name, None)
+        if value is not None:
+            parts.append(f"{name}={value}")
+    if isinstance(exc, OSError):
+        for name in ("filename", "filename2"):
+            value = getattr(exc, name, None)
+            if isinstance(value, (str, bytes)):
+                parts.append(f"{name}={Path(os.fsdecode(value)).name}")
+    # The innermost frame, plus the innermost TeamUp frame when the failure
+    # happened inside the standard library (for example pathlib or sqlite3).
+    frames = traceback.extract_tb(exc.__traceback__)
+    own = [
+        frame for frame in frames
+        if any(part.startswith("teamup_") for part in Path(frame.filename).parts)
+    ]
+    places = []
+    for frame in frames[-1:] + own[-1:]:
+        place = f"in {frame.name} ({Path(frame.filename).name}:{frame.lineno})"
+        if place not in places:
+            places.append(place)
+    parts.extend(places)
+    return " ".join(parts)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="teamup-client")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -697,11 +730,12 @@ def main(argv=None):
             file=sys.stderr,
         )
         return 1
-    except (OSError, sqlite3.Error):
+    except (OSError, sqlite3.Error) as exc:
         print(
             "Could not access the Client socket or local storage",
             file=sys.stderr,
         )
+        print(_storage_failure_detail(exc), file=sys.stderr)
         return 1
     return 0
 
