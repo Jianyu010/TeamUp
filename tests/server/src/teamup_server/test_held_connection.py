@@ -9,7 +9,7 @@ import time
 from contextlib import closing
 from functools import partial
 from pathlib import Path
-from threading import Thread
+from threading import Event, Thread, Timer
 
 import pytest
 from fastapi.testclient import TestClient
@@ -239,6 +239,126 @@ def test_a_failed_check_at_startup_holds_nothing(storage, database):
     assert storage.wal_when_released is False
 
 
+def test_a_check_that_fails_after_the_first_read_closes_before_the_guard(
+    storage, database, monkeypatch
+):
+    collaboration = Collaboration(database, {}, storage_guard=storage, allow_create=True)
+    opened, open_connection = [], collaboration._connect
+
+    def connect(**options):
+        opened.append(open_connection(**options))
+        storage.failing = True  # The checks around the open have passed.
+        return opened[-1]
+
+    monkeypatch.setattr(collaboration, "_connect", connect)
+    with pytest.raises(RuntimeError, match="identity changed"):
+        collaboration.hold_database_open()
+    assert collaboration._held_connection is None
+    assert storage.wal_when_released is False
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        opened[0].execute("SELECT 1")
+
+
+def test_a_database_swapped_during_the_open_gets_no_checkpoint(storage, database, monkeypatch):
+    collaboration = Collaboration(database, {}, storage_guard=storage, allow_create=True)
+    collaboration.hold_database_open()
+    write(collaboration)
+    statements, open_database = [], sqlite3.connect
+
+    def connect(*args, **options):
+        connection = open_database(*args, **options)
+        connection.set_trace_callback(statements.append)
+        storage.failing = True  # The check before the open has passed.
+        return connection
+
+    monkeypatch.setattr(core.sqlite3, "connect", connect)
+    with pytest.raises(RuntimeError, match="identity changed"):
+        collaboration._checkpoint()
+    assert storage.failing
+    assert not any("wal_checkpoint" in statement for statement in statements)
+
+
+def test_a_stop_waits_until_a_failed_storage_is_released(storage, database, monkeypatch):
+    """A check that fails while ``close`` drains leaves the release to its own thread."""
+    collaboration = Collaboration(database, {}, storage_guard=storage, allow_create=True)
+    collaboration.hold_database_open()
+    active, draining, releasing, release = Event(), Event(), Event(), Event()
+    stopped, close_guard = [], storage.close
+
+    def slow_close():
+        releasing.set()
+        assert release.wait(30)
+        close_guard()
+
+    monkeypatch.setattr(storage, "close", slow_close)
+
+    def fail():
+        with (
+            pytest.raises(RuntimeError, match="identity changed"),
+            collaboration._transaction(write=True),
+        ):
+            active.set()
+            assert draining.wait(30)
+            storage.failing = True
+
+    def stop():
+        stopped.append(collaboration.close(timeout=30))
+
+    failing = Thread(target=fail, daemon=True)
+    stops = [Thread(target=stop, daemon=True) for _ in range(2)]
+    try:
+        failing.start()
+        assert active.wait(30)
+        stops[0].start()
+        deadline = time.monotonic() + 30
+        while collaboration._storage_state != "closing":
+            assert time.monotonic() < deadline
+            time.sleep(0.001)
+        draining.set()
+        assert releasing.wait(30)
+        stops[1].start()  # A stop that begins during the release waits as well.
+        for thread in stops:
+            thread.join(0.5)
+        assert stopped == []
+    finally:
+        draining.set()
+        release.set()
+    for thread in (*stops, failing):
+        thread.join(30)
+    assert stopped == [True, True]
+    assert storage.wal_when_released is False
+
+
+@pytest.mark.parametrize("code", [sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED])
+def test_a_busy_open_is_not_a_storage_failure(storage, database, monkeypatch, code):
+    collaboration = Collaboration(database, {}, storage_guard=storage, allow_create=True)
+    error = sqlite3.OperationalError("database is locked")
+    error.sqlite_errorcode = code
+
+    def busy(*_, **__):
+        raise error
+
+    with monkeypatch.context() as patched:
+        patched.setattr(core.sqlite3, "connect", busy)
+        collaboration.hold_database_open()
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            write(collaboration)
+    assert storage.wal_when_released is None
+    collaboration.maintain_rooms()
+    assert collaboration._held_connection is not None
+    assert collaboration.close(timeout=5)
+
+
+def test_a_backlog_does_not_delay_the_held_connection(serving, monkeypatch):
+    """A busy database at startup left the Server without its connection."""
+    held, serving._held_connection = serving._held_connection, None
+    held.close()
+    serving._checkpointed_at = time.monotonic()
+    monkeypatch.setattr(serving, "sweep_liveness", lambda: True)
+    assert serving.maintain_rooms()
+    assert serving._held_connection is not None
+
+
 def test_a_snapshot_of_a_serving_database_has_every_write(serving, database):
     write(serving)
     snapshot = database.with_name("snapshot.sqlite3")
@@ -281,15 +401,17 @@ def test_a_killed_server_keeps_every_acknowledged_write(database):
         [sys.executable, "-c", CRASHING_SERVER, str(database)],
         env=minimal_env(), stdout=subprocess.PIPE, text=True,
     )
+    # A blocked read cannot watch a deadline, but the kill ends it.
+    deadline = Timer(SERVER_STARTUP_TIMEOUT, process.kill)
+    deadline.start()
     try:
-        deadline = time.monotonic() + SERVER_STARTUP_TIMEOUT
         acknowledged = -1
         while acknowledged < 50:
             line = process.stdout.readline()
-            assert line, "the writer stopped by itself"
+            assert line, "the writer stopped by itself or ran out of time"
             acknowledged = int(line)
-            assert time.monotonic() < deadline
     finally:
+        deadline.cancel()
         process.kill()
         rest = process.stdout.read().split("\n")
         process.wait()

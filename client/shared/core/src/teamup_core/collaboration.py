@@ -2355,6 +2355,8 @@ class Collaboration:
         self._storage_drain_timed_out = False
         self._storage_active = 0
         self._storage_condition = Condition(Lock())
+        # True while a thread closes the storage it took; ``close`` waits for it.
+        self._storage_releasing = False
         # The Server's idle connection; see hold_database_open.
         self._serving = False
         self._held_connection: sqlite3.Connection | None = None
@@ -3458,17 +3460,29 @@ class Collaboration:
                 self._storage_state = "failed"
             storage = None
             if self._storage_active == 0:
-                storage, self._storage = self._storage, None
-                self._storage_state = "closed"
-                self._storage_closed = True
+                storage = self._take_storage()
         if storage is not None:
             self._release_storage(storage)
 
+    def _take_storage(self):
+        """Mark the storage closed. The caller holds the condition, then releases it."""
+        storage, self._storage = self._storage, None
+        self._storage_state = "closed"
+        self._storage_closed = True
+        if storage is not None:
+            self._storage_releasing = True
+        return storage
+
     def _release_storage(self, storage) -> None:
         try:
-            self._close_held_connection()
+            try:
+                self._close_held_connection()
+            finally:
+                storage.close()
         finally:
-            storage.close()
+            with self._storage_condition:
+                self._storage_releasing = False
+                self._storage_condition.notify_all()
 
     def _close_held_connection(self) -> None:
         with self._storage_condition:
@@ -3492,10 +3506,11 @@ class Collaboration:
             if not self._serving or self._held_connection is not None:
                 return
         with self._storage_use():
-            # Another thread closes this connection, and nothing else uses it.
-            connection = self._connect(check_same_thread=False)
+            connection = None
             held = False
             try:
+                # Another thread closes this connection, and nothing else uses it.
+                connection = self._connect(check_same_thread=False)
                 # SQLite opens the WAL on the first read. Finishing the read here
                 # leaves no snapshot behind that would hold back checkpoints.
                 with closing(
@@ -3514,7 +3529,7 @@ class Collaboration:
                     raise
                 _LOGGER.warning("The database was busy; the idle connection opens later")
             finally:
-                if not held:
+                if connection is not None and not held:
                     connection.close()
 
     def _checkpoint(self) -> None:
@@ -3523,7 +3538,6 @@ class Collaboration:
         A ``PASSIVE`` checkpoint waits for no reader or writer, so it runs without
         the write lock. Frames committed meanwhile are due again.
         """
-        self._hold_connection()
         if self._held_connection is None or not self._checkpoint_due:
             return
         self._checkpoint_due = False
@@ -3557,8 +3571,9 @@ class Collaboration:
             connection = sqlite3.connect(
                 self._db_path, isolation_level=None, check_same_thread=check_same_thread
             )
-        except BaseException:
-            self._storage_failed()
+        except BaseException as error:
+            if not (isinstance(error, sqlite3.Error) and _sqlite_busy(error)):
+                self._storage_failed()
             raise
         try:
             self._verify_storage()
@@ -3589,17 +3604,12 @@ class Collaboration:
                 self._storage_drain_timed_out = True
                 return False
         try:
-            if self._storage_state in ("closed", "unguarded"):
-                self._storage_closed = True
-                self._serving = False
-                held, self._held_connection = self._held_connection, None
-                if held is not None:
-                    held.close()
-                return True
             if self._storage_state == "drain_timeout":
                 return False
-            self._storage_state = "closing"
-            while self._storage_active:
+            draining = self._storage_state not in ("closed", "unguarded")
+            if draining:
+                self._storage_state = "closing"
+            while self._storage_releasing or (draining and self._storage_active):
                 if deadline is None:
                     self._storage_condition.wait()
                 else:
@@ -3611,9 +3621,14 @@ class Collaboration:
                     self._storage_condition.wait(remaining)
             if self._storage_drain_timed_out:
                 return False
-            storage, self._storage = self._storage, None
-            self._storage_state = "closed"
-            self._storage_closed = True
+            if not draining:
+                self._storage_closed = True
+                self._serving = False
+                held, self._held_connection = self._held_connection, None
+                if held is not None:
+                    held.close()
+                return True
+            storage = self._take_storage()
         finally:
             self._storage_condition.release()
         if storage is not None:
@@ -3635,9 +3650,7 @@ class Collaboration:
                 storage = None
                 if self._storage_active == 0:
                     if self._storage_state == "failed":
-                        storage, self._storage = self._storage, None
-                        self._storage_state = "closed"
-                        self._storage_closed = True
+                        storage = self._take_storage()
                     self._storage_condition.notify_all()
             if storage is not None:
                 self._release_storage(storage)
@@ -12718,11 +12731,12 @@ class Collaboration:
         # the last one, or when a long backlog has postponed it enough.
         more_due = any(due)
         waited = monotonic() - self._checkpointed_at
-        if not more_due or waited >= _CHECKPOINT_BACKLOG_SECONDS:
-            try:
+        try:
+            self._hold_connection()  # Startup may have found the database busy.
+            if not more_due or waited >= _CHECKPOINT_BACKLOG_SECONDS:
                 self._checkpoint()
-            except Exception:
-                _LOGGER.exception("The WAL checkpoint failed")
+        except Exception:
+            _LOGGER.exception("The WAL checkpoint failed")
         return more_due
 
     def _sweep_room_log(self) -> bool:

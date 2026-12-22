@@ -145,7 +145,8 @@ connections, so without another open connection each one pays that cost
   serves without the connection and the next maintenance pass tries again.
 - **Use.** No request uses it. Every check above still runs for each request.
 - **Release.** It closes after active transactions drain and before the storage
-  guard is released. A clean stop still leaves no WAL.
+  guard is released. A stop reports success only after both are done, even when
+  another thread is releasing them. A clean stop still leaves no WAL.
 - **Storage failure.** A failed storage check, or SQLite failing to create a
   connection to guarded storage, stays final until restart, and the held
   connection closes with the guard. `SQLITE_BUSY` and `SQLITE_LOCKED` are never
