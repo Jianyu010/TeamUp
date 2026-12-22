@@ -315,6 +315,11 @@ jobs:
         run: uv sync --frozen --all-packages
       - name: Run the tests, without the listed exclusions
         timeout-minutes: 20
+        env:
+          # A request that times out reports the Server's stacks: function names and
+          # lines, never values (#640).
+          TEAMUP_TEST_SERVER_STALL_DUMP: "1"
+          TEAMUP_TEST_STALL_DUMP_LOG: ${{ github.workspace }}/results/windows-server-members.stalls.log
         run: |
           set -euo pipefail
           mkdir -p results
@@ -375,6 +380,11 @@ jobs:
         run: uv sync --frozen --all-packages
       - name: Run the tests, without the listed exclusions
         timeout-minutes: 20
+        env:
+          # A request that times out reports the Server's stacks: function names and
+          # lines, never values (#640).
+          TEAMUP_TEST_SERVER_STALL_DUMP: "1"
+          TEAMUP_TEST_STALL_DUMP_LOG: ${{ github.workspace }}/results/windows-server.stalls.log
         run: |
           set -euo pipefail
           mkdir -p results
