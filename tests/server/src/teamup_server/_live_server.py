@@ -5,6 +5,7 @@ import a test module.
 """
 
 import sys
+from contextlib import contextmanager
 from time import monotonic, sleep
 
 import httpx
@@ -52,13 +53,26 @@ class _TailClient(httpx.Client):
         super().__init__(*args, **kwargs)
         self._stderr_path = stderr_path
 
-    def request(self, *args, **kwargs):
+    def send(self, *args, **kwargs):
+        # Every request goes through here, including the ones ``stream`` opens.
+        with self._reporting():
+            return super().send(*args, **kwargs)
+
+    @contextmanager
+    def stream(self, *args, **kwargs):
+        # The body is read after ``send`` returns, inside the caller's block.
+        with self._reporting(), super().stream(*args, **kwargs) as response:
+            yield response
+
+    @contextmanager
+    def _reporting(self):
         try:
-            return super().request(*args, **kwargs)
+            yield
         except httpx.ReadTimeout as error:
-            note = f"Server stderr tail:\n{_stderr_tail(self._stderr_path) or '(empty)'}"
-            error.add_note(note)
-            print(note, file=sys.stderr)
+            if not getattr(error, "__notes__", None):
+                note = f"Server stderr tail:\n{_stderr_tail(self._stderr_path) or '(empty)'}"
+                error.add_note(note)
+                print(note, file=sys.stderr)
             raise
 
 
@@ -68,7 +82,11 @@ def _await_ready(client, process, timeout):
     last_error = None
     while monotonic() < deadline and process.poll() is None:
         try:
-            response = client.get("/v1/members/me")
+            # The last probe gets only the time that is left of the startup budget.
+            left = max(deadline - monotonic(), 0.1)
+            response = client.get(
+                "/v1/members/me", timeout=min(SERVER_REQUEST_TIMEOUT, left)
+            )
         except httpx.TransportError as error:
             # Not listening yet, or still starting once the socket is bound.
             last_error = type(error).__name__
