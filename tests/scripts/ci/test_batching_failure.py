@@ -2,6 +2,7 @@
 
 import asyncio
 
+import httpx
 import pytest
 
 from tests.scenarios.perf import codex_batching as batching
@@ -38,3 +39,19 @@ def test_batching_names_failed_phase_and_error(monkeypatch, failure):
     assert "s elapsed" in str(caught.value)
     assert caught.value.metrics == [{"name": "completed"}]
     assert closed == ["tu-codex-", "tu-codex-"]
+
+
+def test_http_timeout_keeps_error_verdict_and_stage(monkeypatch):
+    async def sample(work, load, profile, mark):
+        mark("phase 1/1 arrivals")
+        raise httpx.ReadTimeout("")
+
+    monkeypatch.setattr(batching, "sample", sample)
+    with pytest.raises(httpx.ReadTimeout) as caught:
+        asyncio.run(batching.batching(None, False, "weekly"))
+
+    [detail] = caught.value.__notes__
+    assert "NP-28 single-room" in detail
+    assert "phase 1/1 arrivals" in detail
+    assert "ReadTimeout" in detail
+    assert "s elapsed" in detail

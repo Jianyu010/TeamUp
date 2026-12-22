@@ -531,6 +531,10 @@ async def batching(_ws, quick, profile):
             detail = progress.failure_detail(exc)
             print(work.logs(2200))
             raise BenchmarkFailure(detail, metrics) from exc
+        except httpx.TimeoutException as exc:
+            # The runner records transport failures as errors and keeps the traceback.
+            exc.add_note(progress.failure_detail(exc))
+            raise
         finally:
             await asyncio.to_thread(work.close)
     return metrics
