@@ -178,8 +178,7 @@ def test_archive_inactivity_at_exact_deadline(ws):
         db = ws.path("inactivity.db")
         # Only a creator owned by an enabled human account leads its room (#289).
         Collaboration(db, {}).create_account("inactivity", password)
-        app = create_app(db, {}, clock=lambda: now)
-        transport = httpx.ASGITransport(app=app)
+        transport = httpx.ASGITransport(app=create_app(db, {}, clock=lambda: now))
         async with httpx.AsyncClient(
             transport=transport, base_url="http://127.0.0.1", trust_env=False
         ) as client:
@@ -207,7 +206,9 @@ def test_archive_inactivity_at_exact_deadline(ws):
                 return result
 
             async def swept(expected):
-                # The app's real lifespan starts the production maintenance worker.
+                # Shutdown closes the app's storage for good, so each sweep runs in a
+                # restarted Server, whose lifespan starts the maintenance worker.
+                transport.app = app = create_app(db, {}, clock=lambda: now)
                 async with app.router.lifespan_context(app):
                     async with asyncio.timeout(5):
                         while True:
@@ -218,8 +219,10 @@ def test_archive_inactivity_at_exact_deadline(ws):
                                     row["archive_reason"] == "inactive"
                                     for row in archives
                                 )
-                                return archived
+                                break
                             await asyncio.sleep(0.02)
+                transport.app = create_app(db, {}, clock=lambda: now)
+                return archived
 
             for identity, credential in (("creator", token), ("peer", peer_token)):
                 await call(
