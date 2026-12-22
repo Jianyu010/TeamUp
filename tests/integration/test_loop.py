@@ -32,6 +32,39 @@ RECORDER = (
     "    log.write(json.dumps([time.time(), *sys.argv[2:]]) + '\\n')\n"
 )
 
+_STALL_WATCH = Path(__file__).resolve().parent / "_stall_watch"
+
+
+def _launch_env(module, source, env, home):
+    pythonpath = (
+        CLIENT_PYTHONPATH if module == "teamup_client.main" else
+        SERVER_PYTHONPATH if module == "teamup_server.main" else str(ROOT / source)
+    )
+    values = {"PYTHONPATH": pythonpath}
+    if sys.platform == "win32" and module == "teamup_client.main":
+        # Arm a stack dump inside the Client for its startup window; the -m
+        # launch shape stays intact so the release witness still observes it.
+        values["PYTHONPATH"] = f"{pythonpath}{os.pathsep}{_STALL_WATCH}"
+        values["TEAMUP_TEST_CLIENT_STALL_DUMP"] = "1"
+    return minimal_env(values | (env or {}), home=home)
+
+
+def _child_log_tail(child):
+    log = getattr(child, "log_path", None)
+    if log is None:
+        return ""
+    try:
+        text = log.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    lines = text.splitlines()[-40:]
+    if not lines:
+        return ""
+    # Keep the checkout location out of failure output; #625's line is
+    # basename-only, and the 12s stack dump names repository sources only.
+    body = "\n".join(line.replace(str(ROOT), "<repo>") for line in lines)
+    return f"\n--- child stderr (last {len(lines)} lines) ---\n{body}"
+
 
 def wait_for(predicate, child=None, timeout=15):
     deadline = time.monotonic() + timeout
@@ -39,11 +72,15 @@ def wait_for(predicate, child=None, timeout=15):
         if child and child.poll() is not None:
             raise AssertionError(
                 f"{child.args[2]} exited with status {child.returncode}"
+                + _child_log_tail(child)
             )
         if value := predicate():
             return value
         time.sleep(0.05)
-    raise AssertionError("Timed out waiting for TeamUp readiness or notification")
+    raise AssertionError(
+        "Timed out waiting for TeamUp readiness or notification"
+        + _child_log_tail(child)
+    )
 
 
 def available_port():
@@ -105,49 +142,36 @@ def process(module, source, args, log, env=None, home=None):
         previous_endpoint = endpoint_snapshot(endpoint)
     with log.open("ab") as output:
         if sys.platform == "win32":
-            with _windows_tree(
-                [sys.executable, "-m", module, *map(str, args)],
-                cwd=ROOT,
-                env=minimal_env(
-                    {
-                        "PYTHONPATH": (
-                            CLIENT_PYTHONPATH if module == "teamup_client.main" else
-                            SERVER_PYTHONPATH if module == "teamup_server.main" else str(ROOT / source)
-                        ),
-                    } | (env or {}),
-                    home=home,
-                ),
-                stdout=output,
-                stderr=output,
-            ) as child:
-                child.previous_endpoint = previous_endpoint
-                try:
+            try:
+                with _windows_tree(
+                    [sys.executable, "-m", module, *map(str, args)],
+                    cwd=ROOT,
+                    env=_launch_env(module, source, env, home),
+                    stdout=output,
+                    stderr=output,
+                ) as child:
+                    child.previous_endpoint = previous_endpoint
+                    child.log_path = log
                     yield child
-                except BaseException:
-                    sys.stderr.write(log.read_text(errors="replace"))
-                    raise
+            except BaseException:
+                # The process tree is stopped before reading, so a stalled
+                # child's final stderr (including the stack dump) is included.
+                sys.stderr.write(log.read_text(encoding="utf-8", errors="replace"))
+                raise
             return
         child = subprocess.Popen(
             [sys.executable, "-m", module, *map(str, args)],
             cwd=ROOT,
-            env=minimal_env(
-                {
-                    "PYTHONPATH": (
-                        CLIENT_PYTHONPATH if module == "teamup_client.main" else
-                        SERVER_PYTHONPATH if module == "teamup_server.main" else str(ROOT / source)
-                    ),
-                } | (env or {}),
-                home=home,
-            ),
+            env=_launch_env(module, source, env, home),
             stdout=output,
             stderr=output,
         )
         child.previous_endpoint = previous_endpoint
+        child.log_path = log
+        completed = False
         try:
             yield child
-        except BaseException:
-            sys.stderr.write(log.read_text(errors="replace"))
-            raise
+            completed = True
         finally:
             if child.poll() is None:
                 child.terminate()
@@ -156,6 +180,8 @@ def process(module, source, args, log, env=None, home=None):
                 except subprocess.TimeoutExpired:
                     child.kill()
                     child.wait(timeout=5)
+            if not completed:
+                sys.stderr.write(log.read_text(encoding="utf-8", errors="replace"))
 
 
 _AUTO = object()
