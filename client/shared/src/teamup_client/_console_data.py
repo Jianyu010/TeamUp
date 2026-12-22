@@ -610,8 +610,8 @@ class ConsoleReader:
             joined = self._joined_rooms.get(session.id)
             return joined if joined is not None and joined.session == session else None
 
-        issued, joined = self._inventories, observed()
-        before = joined.rooms.get(room_id) if joined is not None else None
+        issued, earlier = self._inventories, observed()
+        before = earlier.rooms.get(room_id) if earlier is not None else None
 
         def confirm() -> None:
             joined = observed()
@@ -619,9 +619,10 @@ class ConsoleReader:
                 return
             now = joined.rooms.get(room_id)
             if now is None:
-                # Without an earlier sighting, only an inventory that began after the
-                # read can tell a departure from a room it had not listed yet.
-                if before is not None or joined.inventory > issued:
+                # Without an earlier inventory, only one that began after the read can
+                # tell a departure from a room it had not listed yet. A room that was
+                # already missing is unchanged: a closed room is read without a listing.
+                if before is not None or (earlier is None and joined.inventory > issued):
                     raise ClientError("not_found", "The member left the room")
             elif before is not None and before[0] != now[0]:
                 raise ClientError("membership_changed", "Room membership changed")
@@ -1263,8 +1264,10 @@ class ConsoleReader:
         session = self._current(identity)
         if session is None:
             return {"state": "not_found"}
+        confirm = self._membership_fence(session, room_id)
         try:
             result = await self._read(session, f"/rooms/{room_id}/{operation}", query)
+            confirm()
         except ClientError as exc:
             return {"state": exc.code}
         return {"state": "ready", **result}
@@ -1386,7 +1389,9 @@ class ConsoleReader:
         path = f"/rooms/{room_id}/share-tokens"
         try:
             if body is None:
+                confirm = self._membership_fence(session, room_id)
                 result = await self._read(session, path, guard=guard)
+                confirm()
             else:
                 if "share_id" in body:
                     path += f"/{body['share_id']}/revoke"
@@ -2115,6 +2120,7 @@ class ConsoleReader:
                 return session, None, exc.code
             return session, None, "too_many"
 
+        fences = {item.id: self._membership_fence(item, room_id) for item in candidates}
         reports = await asyncio.gather(*(read_numbers(item) for item in candidates))
         unaddressed_counts: list[int] = []
         union: set[int] = set()
@@ -2122,7 +2128,13 @@ class ConsoleReader:
         for session, value, code in reports:
             if self._current(session.id) != session:
                 failures[session.id] = self._session_error(session.id, session.revision).code
-            elif value is None:
+                continue
+            try:
+                fences[session.id]()
+            except ClientError as exc:
+                failures[session.id] = exc.code
+                continue
+            if value is None:
                 failures[session.id] = code
             else:
                 unaddressed_counts.append(value[0])
@@ -2299,12 +2311,14 @@ class ConsoleReader:
         session = self._current(identity)
         if session is None:
             return {"state": self._session_error(identity).code}
+        confirm = self._membership_fence(session, room_id)
         try:
             result = await self._read(
                 session,
                 f"/rooms/{room_id}/tasks/{task_id}/events",
                 {"after": after, "limit": PAGE},
             )
+            confirm()
         except ClientError as exc:
             return {"state": exc.code}
         cursor = result["next_after"]
