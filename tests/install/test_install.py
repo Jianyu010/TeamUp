@@ -26,6 +26,8 @@ from _stack import (
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
+from tests._env import PROCESS_START_TIMEOUT
+
 
 def _venv_bin(venv: Path) -> Path:
     return venv / ("Scripts" if os.name == "nt" else "bin")
@@ -211,6 +213,6 @@ def test_mcp_source_command_finds_core_without_editable_install(tmp_path):
         text=True,
         capture_output=True,
         check=True,
-        timeout=20,
+        timeout=PROCESS_START_TIMEOUT,
     )
     assert Path(result.stdout.strip()) == ROOT / CORE_PACKAGE / "src/teamup_core/__init__.py"

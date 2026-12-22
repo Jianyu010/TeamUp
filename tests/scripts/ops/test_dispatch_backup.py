@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from scripts.ops.dispatch_backup import capture_command
-from tests._env import minimal_env
+from tests._env import PROCESS_START_TIMEOUT, minimal_env
 
 SCRIPT = Path(__file__).resolve().parents[3] / "scripts/ops/dispatch_backup.py"
 
@@ -44,7 +44,7 @@ def test_only_an_exact_configured_source_is_accepted(tmp_path, requested_source)
         env=minimal_env({"SSH_ORIGINAL_COMMAND": requested_source}),
         check=False,
         capture_output=True,
-        timeout=5,
+        timeout=PROCESS_START_TIMEOUT,
     )
 
     assert result.returncode != 0

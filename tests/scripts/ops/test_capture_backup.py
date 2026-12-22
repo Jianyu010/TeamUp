@@ -5,6 +5,8 @@ import sys
 from contextlib import closing
 from pathlib import Path
 
+from tests._env import PROCESS_START_TIMEOUT
+
 SCRIPT = Path(__file__).resolve().parents[3] / "scripts/ops/capture_backup.py"
 
 
@@ -20,7 +22,7 @@ def capture(source, scratch):
         ],
         capture_output=True,
         check=False,
-        timeout=20,
+        timeout=PROCESS_START_TIMEOUT,
     )
 
 

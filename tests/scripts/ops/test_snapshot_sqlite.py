@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from scripts.ops import snapshot_sqlite
+from tests._env import PROCESS_START_TIMEOUT
 
 SCRIPT = Path(__file__).resolve().parents[3] / "scripts/ops/snapshot_sqlite.py"
 
@@ -19,7 +20,7 @@ def run_snapshot(source: Path, destination: Path) -> subprocess.CompletedProcess
         check=False,
         capture_output=True,
         text=True,
-        timeout=10,
+        timeout=PROCESS_START_TIMEOUT,
     )
 
 

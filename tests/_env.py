@@ -1,4 +1,4 @@
-"""Explicit environments and driver configuration for test processes.
+"""Explicit environments, driver configuration and start budget for test processes.
 
 A fixture starts every process with :func:`minimal_env` and writes every test
 Client configuration through :func:`isolated_client_config`, so that no test
@@ -50,6 +50,13 @@ BASE_KEYS = (
     "COMSPEC",
     "PATHEXT",
 )
+
+# How long a test waits for a process to start, or for a one-shot CLI run to
+# finish. No product contract sets a budget for either: interpreter start and
+# imports alone have taken several seconds on a loaded Windows runner, so this
+# is generous and bounded, and a process that hangs still fails the test. It is
+# not for a single request or for an assertion about a running process.
+PROCESS_START_TIMEOUT = 30.0
 
 # The home directory and the profile directories that follow it on Windows.
 HOME_KEYS = ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA")

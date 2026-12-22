@@ -9,6 +9,8 @@ from pathlib import Path
 
 import pytest
 
+from tests._env import PROCESS_START_TIMEOUT
+
 SCRIPT = Path(__file__).resolve().parents[3] / "scripts/ops/restore_backup.py"
 
 
@@ -39,7 +41,7 @@ def run_restore(
         check=False,
         capture_output=True,
         text=True,
-        timeout=10,
+        timeout=PROCESS_START_TIMEOUT,
     )
 
 
