@@ -3595,7 +3595,8 @@ class Collaboration:
         A timeout is terminal: the guard stays held and new operations remain
         refused until process exit. The exception is a timeout while another
         thread releases the guard: a later call reports that release. A release
-        that failed is final too, and every later call returns ``False``.
+        that failed is logged and final too: this call and every later one
+        return ``False``.
         """
         if self._storage_drain_timed_out:
             return False
@@ -3629,18 +3630,18 @@ class Collaboration:
                     self._storage_condition.wait(remaining)
             if self._storage_drain_timed_out:
                 return False
-            if not draining:
-                self._storage_closed = True
-                self._serving = False
-                held, self._held_connection = self._held_connection, None
-                if held is not None:
-                    held.close()
-                return not self._storage_release_failed
-            storage = self._take_storage()
+            self._storage_closed = True
+            storage = self._take_storage() if draining else None
         finally:
             self._storage_condition.release()
-        if storage is not None:
-            self._release_storage(storage)
+        try:
+            if storage is not None:
+                self._release_storage(storage)
+            else:
+                self._close_held_connection()
+        except Exception:
+            self._storage_release_failed = True
+            _LOGGER.exception("The storage was not released cleanly")
         return not self._storage_release_failed
 
     @contextmanager

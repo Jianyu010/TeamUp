@@ -6,14 +6,16 @@ import sqlite3
 import subprocess
 import sys
 import time
-from contextlib import closing
+from contextlib import closing, nullcontext
 from functools import partial
 from pathlib import Path
 from threading import Event, Thread, Timer
 
 import pytest
+import uvicorn
 from fastapi.testclient import TestClient
 from teamup_core import collaboration as core
+from teamup_server import main as server_main
 from teamup_server.collaboration import Collaboration, CollaborationError
 from teamup_server.main import create_app
 from teamup_server.private_paths import create_private_directory
@@ -430,6 +432,60 @@ def test_a_stop_reports_a_release_that_failed_in_another_thread(
     assert failures == ["release failed"]
     assert stopped == [False]
     assert collaboration.close(timeout=5) is False
+
+
+def broken_release():
+    raise OSError("release failed")
+
+
+def test_a_stop_reports_its_own_failed_release(storage, database, monkeypatch, caplog):
+    collaboration = Collaboration(database, {}, storage_guard=storage, allow_create=True)
+    collaboration.hold_database_open()
+    monkeypatch.setattr(storage, "close", broken_release)
+    assert collaboration.close(timeout=5) is False
+    assert "release failed" in caplog.text
+    assert collaboration.close(timeout=5) is False
+
+
+def test_a_stop_without_a_guard_reports_a_connection_that_did_not_close(serving, caplog):
+    held = serving._held_connection
+
+    class Broken:
+        close = staticmethod(broken_release)
+
+    serving._held_connection = Broken()
+    assert serving.close(timeout=5) is False
+    assert "release failed" in caplog.text
+    assert serving.close(timeout=5) is False
+    held.close()
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_the_server_exits_with_5_when_an_idle_stop_cannot_release(
+    storage, database, monkeypatch, fails
+):
+    if fails:
+        monkeypatch.setattr(storage, "close", broken_release)
+    monkeypatch.setattr(server_main, "_storage_guard", lambda setup: storage)
+    gateway = server_main._compose(database, {}, setup={"allow_create": True})
+    server = server_main._Server(
+        uvicorn.Config(gateway.app, host="127.0.0.1", port=0, log_level="error"), gateway
+    )
+    stop = Thread(target=stop_once_started, args=(server,), daemon=True)
+    stop.start()
+    with pytest.raises(SystemExit) if fails else nullcontext() as stopped:
+        server.run()
+    stop.join(30)
+    assert server.started
+    if fails:
+        assert stopped.value.code == 5
+
+
+def stop_once_started(server):
+    deadline = time.monotonic() + 30
+    while not server.started and time.monotonic() < deadline:
+        time.sleep(0.01)
+    server.should_exit = True
 
 
 def test_a_failed_open_without_a_guard_keeps_serving(serving, monkeypatch):

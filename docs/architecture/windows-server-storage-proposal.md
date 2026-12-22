@@ -147,8 +147,8 @@ connections, so without another open connection each one pays that cost
 - **Release.** It closes after active transactions drain and before the storage
   guard is released. A stop reports success only after both are done, even when
   another thread is releasing them. If it times out during that release, a later
-  stop can still succeed. If that release fails, the stop reports failure and the
-  Server exits with code 5. A clean stop still leaves no WAL.
+  stop can still succeed. If a release fails, in either thread, the stop reports
+  failure and the Server exits with code 5. A clean stop still leaves no WAL.
 - **Storage failure.** A failed storage check, or SQLite failing to create a
   connection to guarded storage, stays final until restart, and the held
   connection closes with the guard. `SQLITE_BUSY` and `SQLITE_LOCKED` are never
