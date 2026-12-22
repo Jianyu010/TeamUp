@@ -71,7 +71,10 @@ def transcript(ws):
         with httpx.Client(
             base_url=origin,
             headers={"Authorization": f"Bearer {credential}"},
-            timeout=10,
+            # Above the console's CONSOLE_REQUEST_SECONDS (18s) and the desktop
+            # console's 21s read timeout, so a slow runner does not report a
+            # false sign-in failure while the console is still answering.
+            timeout=21,
             trust_env=False,
         ) as console:
             assert not developer.socket_path.exists()
