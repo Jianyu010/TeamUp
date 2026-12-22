@@ -1218,3 +1218,75 @@ def test_restore_conversion_keeps_retained_staging_note(tmp_path, monkeypatch):
     assert getattr(failure.value, "__notes__", []) == [
         "private_path_staging_retained"
     ]
+
+
+def _sidecar_storage(tmp_path):
+    from teamup_server.private_paths import WindowsStorageGuard
+
+    private = create_private_directory(tmp_path / "private")
+    database = private / "teamup.sqlite3"
+    database.write_bytes(b"database")
+    sidecar = private / "teamup.sqlite3-journal"
+    sidecar.write_bytes(b"journal")
+    return WindowsStorageGuard().acquire(database, create=False), sidecar
+
+
+def _denied_then_real(monkeypatch, sidecar, denials, *, on_denied=None):
+    from teamup_server import private_paths
+
+    real = private_paths._windows_open_sidecar
+    calls = []
+
+    def open_sidecar(path):
+        if str(path) != str(sidecar):
+            return real(path)
+        calls.append(path)
+        if len(calls) <= denials:
+            if on_denied is not None:
+                on_denied()
+            return private_paths._INVALID_HANDLE_VALUE, private_paths._ERROR_ACCESS_DENIED
+        return real(path)
+
+    monkeypatch.setattr(private_paths, "_windows_open_sidecar", open_sidecar)
+    return calls
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows sharing semantics")
+def test_sidecar_denied_while_being_deleted_keeps_storage_open(tmp_path, monkeypatch):
+    """A sidecar that briefly refuses access does not close the storage (#630)."""
+    storage, sidecar = _sidecar_storage(tmp_path)
+    try:
+        calls = _denied_then_real(monkeypatch, sidecar, 2)
+        storage.verify()
+        assert len(calls) == 3
+    finally:
+        storage.close()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows sharing semantics")
+def test_sidecar_that_vanishes_after_access_denied_is_skipped(tmp_path, monkeypatch):
+    storage, sidecar = _sidecar_storage(tmp_path)
+    try:
+        calls = _denied_then_real(monkeypatch, sidecar, 1, on_denied=sidecar.unlink)
+        storage.verify()
+        assert len(calls) == 2
+        assert not sidecar.exists()
+    finally:
+        storage.close()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows sharing semantics")
+def test_sidecar_denied_past_the_bound_still_refuses(tmp_path, monkeypatch):
+    from teamup_server import private_paths
+
+    monkeypatch.setattr(private_paths, "SIDECAR_RETRY_SECONDS", 0.1)
+    storage, sidecar = _sidecar_storage(tmp_path)
+    try:
+        calls = _denied_then_real(monkeypatch, sidecar, 10_000)
+        with pytest.raises(PrivatePathError) as failure:
+            storage.verify()
+        assert failure.value.category == "private_path_type"
+        assert "winerror=5" in failure.value.__notes__
+        assert 1 < len(calls) < 10_000
+    finally:
+        storage.close()
