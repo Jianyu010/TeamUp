@@ -15,6 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests._dsh_receiver import DshSession
 from tests.scenarios._focused_rooms import (
     FocusedApi,
     FocusedServer,
@@ -29,6 +30,7 @@ from tests.scenarios._leadership import (
     room_log,
 )
 from tests.scenarios._stack import Developer, tool
+from tests.scenarios._wake import wake_harnesses
 
 REPLY = timedelta(minutes=10)
 GRACE = timedelta(minutes=5)
@@ -488,6 +490,8 @@ def test_flagged_leader_alert_routing(ws):
 
 
 def contents(harness):
+    if isinstance(harness, DshSession):  # A DSH delivery is the prompt text.
+        return [harness.content(delivery) for delivery in harness.received]
     return [
         frames[1]["message"]["content"]
         for frames in harness.received
@@ -525,12 +529,10 @@ def test_catch_up_prompt_after_outage(ws):
     def before(server, keys):
         stand_in = SimpleNamespace(url=f"http://127.0.0.1:{server.port}", tls=None)
         developer = Developer(ws, "reviewer", stand_in, notify=False)
-        harness = developer.reachable()
         keys["reviewer"] = developer.enrollment_key
-        return developer, harness
+        return developer
 
-    async def steps(crew, extra):
-        developer, harness = extra
+    async def steps(crew, developer):
         sender = await crew.enroll("Backend", "backend")
         await crew.beat(sender)
         room = await crew.open_room(sender, "R1 State-Home-Bee")
@@ -542,7 +544,8 @@ def test_catch_up_prompt_after_outage(ws):
             stack.callback(developer.stop)  # Also on failure or cancellation.
             return await stack.enter_async_context(developer.agent())
 
-        async with harness.running():
+        # Entered before the Client first starts and left after it last stops.
+        async with wake_harnesses(developer, 0) as [harness]:
             async with AsyncExitStack() as stack:
                 agent = await session(stack)
                 me = await tool(
