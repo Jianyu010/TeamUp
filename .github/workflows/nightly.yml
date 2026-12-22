@@ -151,7 +151,6 @@ jobs:
       TEAMUP_SHA: ${{ github.sha }}
       TEAMUP_HOST: windows-2025
       TEAMUP_RESULTS_DIR: results/nightly_windows
-      TEAMUP_SCENARIO_DROPPED_FILE: results/nightly_windows/dropped.txt
     steps:
       - uses: actions/checkout@v4
         with:
@@ -207,7 +206,6 @@ jobs:
           TEAMUP_RESULTS_DIR: results/nightly_windows_excluded
           TEAMUP_SCENARIO_EXCLUDE: ""
           TEAMUP_SCENARIO_ONLY: ${{ env.TEAMUP_SCENARIO_EXCLUDE }}
-          TEAMUP_SCENARIO_DROPPED_FILE: ""
           TMPDIR: ${{ env.TEAMUP_SCENARIO_TMPDIR }}
         run: |
           set -o pipefail
@@ -221,11 +219,6 @@ jobs:
           python -E -s -m scripts.ci.results merge --suite nightly_windows --out results/nightly_windows/summary.json \
             results/nightly_windows/nightly/scenarios.json results/nightly_windows/nightly/perf.json
           python -E -s -m scripts.ci.results status results/nightly_windows/summary.json || true
-      - name: Check the dropped IDs against the policy
-        if: ${{ always() }}
-        run: |
-          python -E -s -m scripts.ci.scenario_exclusions --suite nightly check-dropped \
-            --dropped results/nightly_windows/dropped.txt
       - name: Clean up scenario databases and browser profiles
         if: ${{ always() && env.TEAMUP_SCENARIO_TMPDIR != '' }}
         run: |

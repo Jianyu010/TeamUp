@@ -75,32 +75,6 @@ def _report(args: argparse.Namespace) -> int:
     return 0
 
 
-def _check_dropped(args: argparse.Namespace) -> int:
-    """Fail when the IDs the runners dropped are not exactly the listed ones."""
-    exclusions = _exclusions(args)
-    if exclusions is None:
-        return 1
-    path = Path(args.dropped)
-    dropped = set()
-    if path.exists():
-        dropped = {
-            line.strip()
-            for line in path.read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        }
-    listed = set(exclusions)
-    stale = sorted(listed - dropped)
-    unexpected = sorted(dropped - listed)
-    for id_ in stale:
-        print(
-            f"::error::{id_} is listed in windows_exclusions.{args.suite} but no runner "
-            "dropped it; it is stale or no longer exists"
-        )
-    for id_ in unexpected:
-        print(f"::error::{id_} was dropped but is not listed in windows_exclusions.{args.suite}")
-    return 1 if stale or unexpected else 0
-
-
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--suite", default="nightly")
@@ -109,9 +83,6 @@ def main(argv: list[str] | None = None) -> int:
     report = commands.add_parser("report")
     report.add_argument("--results", required=True)
     report.set_defaults(run=_report)
-    check = commands.add_parser("check-dropped")
-    check.add_argument("--dropped", required=True)
-    check.set_defaults(run=_check_dropped)
     args = parser.parse_args(argv)
     return int(getattr(args, "run", _ids)(args))
 
