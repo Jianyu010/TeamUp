@@ -151,7 +151,7 @@ Weekly WE-09 uses real agents to force a same-account handoff after the original
 
 ### Codex batching load
 
-NP-28 submits room mentions to the real Server and drives the real Client through its Unix IPC interface. A local Codex app-server fixture holds an unrelated turn open and records queue adds, edits, and the exact input that reaches each started wake turn. The fixture then completes the turn. Between phases, the room leader publishes a new Board for one room and the sessions read and acknowledge it. Multi-room profiles exercise batches containing both revised and original Boards.
+NP-28 submits room mentions to the real Server and drives the real Client through its platform IPC interface. If a load times out or an assertion fails, the failure detail names the load, stage, elapsed time and exception type. Completed loads retain their metrics. A local Codex app-server fixture holds an unrelated turn open and records queue adds, edits, and the exact input that reaches each started wake turn. The fixture then completes the turn. Between phases, the room leader publishes a new Board for one room and the sessions read and acknowledge it. Multi-room profiles exercise batches containing both revised and original Boards.
 
 | Profile | Nightly mentions | Weekly mentions | Target mentions per second | Codex sessions | Rooms | Board versions |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
