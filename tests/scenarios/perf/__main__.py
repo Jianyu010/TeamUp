@@ -16,14 +16,17 @@ from tests.scenarios import _results, _stack
 from tests.scenarios.perf.benchmarks import BENCHMARKS, BenchmarkFailure
 
 # One benchmark must never cost the whole run: each one runs in its own process
-# under its own wall-clock limit, above the budget it already enforces inside
-# itself. A benchmark that hangs or runs long turns only its own ID red.
-DEFAULT_LIMIT = 1200
+# under its own wall-clock limit. A benchmark that hangs or runs long turns only
+# its own ID red. The default is a hang limit, not a speed requirement, so the
+# IDs that legitimately need longer carry their measured reason here.
+DEFAULT_LIMIT = 600
 LIMITS = {
-    "NP-02": 1800,
-    "NP-03": 1800,
-    "NP-19": 1800,  # per-load budgets of 300/300/480 s
-    "NP-21": 1800,  # an internal 1200 s budget
+    # 656.9 s on Windows in the split run of 2026-12-22.
+    "NP-17": 1200,
+    # Weekly load points allow 300, 300 and 480 s each.
+    "NP-19": 1800,
+    # The benchmark enforces a 1200 s budget inside itself.
+    "NP-21": 1800,
 }
 # Below this the remaining budget cannot start a benchmark at all.
 MINIMUM_START = 60
@@ -92,9 +95,91 @@ async def run_one(runner, quick, profile):
         ws.close()
 
 
-def _terminate(proc):
+def _windows_job():
+    """A Job Object that dies with its handle, so no descendant is left behind."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+        class _Basic(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class _Extended(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", _Basic),
+                ("IoInfo", ctypes.c_byte * 16),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        limits = _Extended()
+        limits.BasicLimitInformation.LimitFlags = 0x2000  # KILL_ON_JOB_CLOSE
+        if not kernel32.SetInformationJobObject(
+            job, 9, ctypes.byref(limits), ctypes.sizeof(limits)  # ExtendedLimitInformation
+        ):
+            kernel32.CloseHandle(job)
+            return None
+        return job
+    except (OSError, AttributeError, ValueError):
+        return None
+
+
+def _spawn(argv, handle):
+    """Start a benchmark process so that everything it starts can be stopped."""
+    if os.name != "nt":
+        return subprocess.Popen(
+            argv, stdout=handle, stderr=subprocess.STDOUT, start_new_session=True
+        ), None
+    job = _windows_job()
+    proc = subprocess.Popen(argv, stdout=handle, stderr=subprocess.STDOUT)
+    if job is not None:
+        import ctypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        # PROCESS_SET_QUOTA | PROCESS_TERMINATE
+        process = kernel32.OpenProcess(0x0100 | 0x0001, False, proc.pid)
+        if process and kernel32.AssignProcessToJobObject(job, process):
+            kernel32.CloseHandle(process)
+        else:
+            if process:
+                kernel32.CloseHandle(process)
+            kernel32.CloseHandle(job)
+            job = None
+    return proc, job
+
+
+def _terminate(proc, job=None):
     """Stop a benchmark process and everything it started."""
-    if os.name == "nt":
+    if job is not None:
+        import ctypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.TerminateJobObject(job, 1)
+        kernel32.CloseHandle(job)
+    elif os.name == "nt":
+        # Without a Job Object a grandchild whose parent already exited survives.
+        print(
+            "::warning::no Job Object for the benchmark process; "
+            "taskkill /T can leave a descendant behind",
+            flush=True,
+        )
         subprocess.run(
             ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
             capture_output=True,
@@ -107,7 +192,7 @@ def _terminate(proc):
         proc.wait(timeout=30)
 
 
-def run_in_child(id_, suite, quick, workdir, limit):
+def run_in_child(id_, suite, quick, workdir, limit, clipped=False):
     """Run one benchmark in its own process; return (status, detail, took, metrics)."""
     out = workdir / f"{id_}.json"
     log = workdir / f"{id_}.log"
@@ -127,17 +212,12 @@ def run_in_child(id_, suite, quick, workdir, limit):
         argv.append("--quick")
     started = time.monotonic()
     with log.open("wb") as handle:
-        proc = subprocess.Popen(
-            argv,
-            stdout=handle,
-            stderr=subprocess.STDOUT,
-            start_new_session=os.name != "nt",
-        )
+        proc, job = _spawn(argv, handle)
     timed_out = False
     try:
         code = proc.wait(timeout=limit)
     except subprocess.TimeoutExpired:
-        _terminate(proc)
+        _terminate(proc, job)
         code, timed_out = None, True
     took = time.monotonic() - started
 
@@ -156,7 +236,13 @@ def run_in_child(id_, suite, quick, workdir, limit):
                 status = str(rows[0].get("status") or "error")
                 detail = str(rows[0].get("detail") or "")
     if timed_out:
-        status, detail = "error", f"exceeded its {limit:.0f}s limit"
+        reason = (
+            f"stopped at the run's remaining budget ({limit:.0f}s)"
+            if clipped
+            else f"exceeded its {limit:.0f}s limit"
+        )
+        status = "error"
+        detail = f"{reason} after {took:.0f}s with {len(metrics)} checkpointed metrics"
     if status != "pass":
         detail = f"{detail}\n{log.read_text(errors='replace')[-1500:]}".strip()
     return status, detail, took, metrics
@@ -235,6 +321,7 @@ def main(argv=None):
         try:
             for id_, (title, _) in selected.items():
                 limit = LIMITS.get(id_, DEFAULT_LIMIT)
+                clipped = False
                 if deadline is not None:
                     remaining = deadline - time.monotonic()
                     if remaining < MINIMUM_START:
@@ -248,9 +335,11 @@ def main(argv=None):
                         checkpoint()
                         print(f"{id_} error 0.0s  {title} (budget exhausted)", flush=True)
                         continue
+                    clipped = remaining < limit
                     limit = min(limit, remaining)
+                print(f"{id_} started  {title}", flush=True)
                 status, detail, took, child_metrics = run_in_child(
-                    id_, args.suite, args.quick, workdir, limit
+                    id_, args.suite, args.quick, workdir, limit, clipped
                 )
                 metrics += child_metrics
                 scenarios[id_] = _results.scenario_entry(

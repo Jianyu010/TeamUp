@@ -194,34 +194,6 @@ jobs:
           TEAMUP_REQUIRE_BROWSER: "1"
           TMPDIR: ${{ env.TEAMUP_SCENARIO_TMPDIR }}
         run: uv run --no-sync pytest tests/scenarios/nightly -m "not macos" -q -p no:cacheprovider 2>&1 | tail -40
-      - name: Run the listed exclusions informationally (never fails the job)
-        if: ${{ !cancelled() && env.TEAMUP_SCENARIO_EXCLUDE != '' }}
-        continue-on-error: true
-        timeout-minutes: 20
-        env:
-          TEAMUP_SCENARIOS: nightly
-          TEAMUP_RESULTS_DIR: results/nightly_windows_excluded
-          TEAMUP_SCENARIO_EXCLUDE: ""
-          TEAMUP_SCENARIO_ONLY: ${{ env.TEAMUP_SCENARIO_EXCLUDE }}
-          TMPDIR: ${{ env.TEAMUP_SCENARIO_TMPDIR }}
-        run: |
-          set -o pipefail
-          uv run --no-sync pytest tests/scenarios/nightly -m "not macos" -q -p no:cacheprovider 2>&1 | tail -20 || true
-          python -E -s -m scripts.ci.scenario_exclusions --suite nightly report \
-            --results results/nightly_windows_excluded/nightly || true
-      - name: Clean up scenario databases and browser profiles
-        if: ${{ always() && env.TEAMUP_SCENARIO_TMPDIR != '' }}
-        run: |
-          python -E -s - <<'PY'
-          import os
-          import shutil
-          import sys
-
-          path = os.environ["TEAMUP_SCENARIO_TMPDIR"]
-          if not os.path.basename(path).startswith("tu-ci-"):
-              sys.exit(1)
-          shutil.rmtree(path, ignore_errors=True)
-          PY
       - name: Keep the results
         id: keepw1
         if: ${{ always() }}
@@ -244,6 +216,44 @@ jobs:
           retention-days: 90
           if-no-files-found: warn
           overwrite: true
+      - name: Run the listed exclusions informationally (never fails the job)
+        if: ${{ !cancelled() && env.TEAMUP_SCENARIO_EXCLUDE != '' }}
+        continue-on-error: true
+        timeout-minutes: 20
+        env:
+          TEAMUP_SCENARIOS: nightly
+          TEAMUP_RESULTS_DIR: results/nightly_windows_excluded
+          TEAMUP_SCENARIO_EXCLUDE: ""
+          TEAMUP_SCENARIO_ONLY: ${{ env.TEAMUP_SCENARIO_EXCLUDE }}
+          TMPDIR: ${{ env.TEAMUP_SCENARIO_TMPDIR }}
+        run: |
+          set -o pipefail
+          uv run --no-sync pytest tests/scenarios/nightly -m "not macos" -q -p no:cacheprovider 2>&1 | tail -20 || true
+          python -E -s -m scripts.ci.scenario_exclusions --suite nightly report \
+            --results results/nightly_windows_excluded/nightly || true
+      - name: Keep the informational results
+        if: ${{ always() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-windows-excluded-${{ github.sha }}-${{ github.run_attempt }}
+          path: results/nightly_windows_excluded/
+          retention-days: 7
+          if-no-files-found: ignore
+          overwrite: true
+      - name: Clean up scenario databases and browser profiles
+        if: ${{ always() && env.TEAMUP_SCENARIO_TMPDIR != '' }}
+        run: |
+          python -E -s - <<'PY'
+          import os
+          import shutil
+          import sys
+
+          path = os.environ["TEAMUP_SCENARIO_TMPDIR"]
+          if not os.path.basename(path).startswith("tu-ci-"):
+              sys.exit(1)
+          shutil.rmtree(path, ignore_errors=True)
+          PY
 
   windows-perf:
     name: 4 · Nightly Windows Performance
@@ -299,34 +309,7 @@ jobs:
         continue-on-error: true # the report judges
         env:
           TMPDIR: ${{ env.TEAMUP_SCENARIO_TMPDIR }}
-        run: uv run --no-sync python -m tests.scenarios.perf --budget 4800 --out results/nightly_windows_perf/nightly/perf.json 2>&1 | tail -60
-      - name: Run the listed exclusions informationally (never fails the job)
-        if: ${{ !cancelled() && env.TEAMUP_SCENARIO_EXCLUDE != '' }}
-        continue-on-error: true
-        timeout-minutes: 20
-        env:
-          TEAMUP_RESULTS_DIR: results/nightly_windows_perf_excluded
-          TEAMUP_SCENARIO_EXCLUDE: ""
-          TEAMUP_SCENARIO_ONLY: ${{ env.TEAMUP_SCENARIO_EXCLUDE }}
-          TMPDIR: ${{ env.TEAMUP_SCENARIO_TMPDIR }}
-        run: |
-          set -o pipefail
-          uv run --no-sync python -m tests.scenarios.perf --out results/nightly_windows_perf_excluded/nightly/perf.json 2>&1 | tail -20 || true
-          python -E -s -m scripts.ci.scenario_exclusions --suite nightly report \
-            --results results/nightly_windows_perf_excluded/nightly || true
-      - name: Clean up scenario databases
-        if: ${{ always() && env.TEAMUP_SCENARIO_TMPDIR != '' }}
-        run: |
-          python -E -s - <<'PY'
-          import os
-          import shutil
-          import sys
-
-          path = os.environ["TEAMUP_SCENARIO_TMPDIR"]
-          if not os.path.basename(path).startswith("tu-ci-"):
-              sys.exit(1)
-          shutil.rmtree(path, ignore_errors=True)
-          PY
+        run: uv run --no-sync python -m tests.scenarios.perf --budget 4800 --out results/nightly_windows_perf/nightly/perf.json
       - name: Keep the results
         id: keepwp1
         if: ${{ always() }}
@@ -349,6 +332,43 @@ jobs:
           retention-days: 90
           if-no-files-found: warn
           overwrite: true
+      - name: Run the listed exclusions informationally (never fails the job)
+        if: ${{ !cancelled() && env.TEAMUP_SCENARIO_EXCLUDE != '' }}
+        continue-on-error: true
+        timeout-minutes: 20
+        env:
+          TEAMUP_RESULTS_DIR: results/nightly_windows_perf_excluded
+          TEAMUP_SCENARIO_EXCLUDE: ""
+          TEAMUP_SCENARIO_ONLY: ${{ env.TEAMUP_SCENARIO_EXCLUDE }}
+          TMPDIR: ${{ env.TEAMUP_SCENARIO_TMPDIR }}
+        run: |
+          set -o pipefail
+          uv run --no-sync python -m tests.scenarios.perf --out results/nightly_windows_perf_excluded/nightly/perf.json 2>&1 | tail -20 || true
+          python -E -s -m scripts.ci.scenario_exclusions --suite nightly report \
+            --results results/nightly_windows_perf_excluded/nightly || true
+      - name: Keep the informational results
+        if: ${{ always() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-windows-perf-excluded-${{ github.sha }}-${{ github.run_attempt }}
+          path: results/nightly_windows_perf_excluded/
+          retention-days: 7
+          if-no-files-found: ignore
+          overwrite: true
+      - name: Clean up scenario databases
+        if: ${{ always() && env.TEAMUP_SCENARIO_TMPDIR != '' }}
+        run: |
+          python -E -s - <<'PY'
+          import os
+          import shutil
+          import sys
+
+          path = os.environ["TEAMUP_SCENARIO_TMPDIR"]
+          if not os.path.basename(path).startswith("tu-ci-"):
+              sys.exit(1)
+          shutil.rmtree(path, ignore_errors=True)
+          PY
 
   linux-updates:
     name: 4 · Nightly Linux Server update
@@ -490,7 +510,7 @@ jobs:
           TEAMUP_SHA: ${{ github.sha }}
           BASE_CONCLUSION: ${{ needs.suites.result }}
           LINUX_UPDATE_CONCLUSION: ${{ needs.linux-updates.result }}
-          WINDOWS_CONCLUSION: ${{ (needs.windows.result == 'success' && needs.windows-perf.result == 'success') && 'success' || 'failure' }}
+          WINDOWS_CONCLUSION: "${{ needs.windows.result != 'success' && format('scenarios: {0}', needs.windows.result) || (needs.windows-perf.result != 'success' && format('performance: {0}', needs.windows-perf.result) || 'success') }}"
           URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail

@@ -127,10 +127,11 @@ def test_desktop_password_change(ws, workspace_venv):
         assert agent["member_id"] == stack.reader.member_id
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="the loopback Console does not end a revoked human sign-in (#663)",
+@pytest.mark.scenario(
+    "NS-38.01",
+    "A revoked human sign-in ends the Console session",
 )
+@pytest.mark.xfail(strict=True, reason="expected failure, #663")
 def test_a_revoked_sign_in_ends_the_console_session(ws, workspace_venv):
     """The Console must ask to sign in again once every human session is revoked.
 
