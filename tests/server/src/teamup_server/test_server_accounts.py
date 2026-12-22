@@ -190,6 +190,9 @@ def test_accounts_cli_refuses_passwords_from_a_pipe(tmp_path):
         input=f"{PASSWORD}\n{PASSWORD}\n",
         capture_output=True,
         text=True,
+        # The password contains non-ASCII text; do not encode stdin with the
+        # Windows locale (cp1252).
+        encoding="utf-8",
         timeout=5,
         check=False,
     )

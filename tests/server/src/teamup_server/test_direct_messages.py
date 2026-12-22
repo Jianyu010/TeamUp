@@ -12,6 +12,7 @@ import httpx
 import pytest
 from teamup_server.collaboration import Collaboration
 from test_contract import (
+    GRACEFUL_EXIT_CODES,
     KEYS,
     api,
     assert_utc_timestamp,
@@ -28,6 +29,7 @@ from test_contract import (
     post,
     room,
     send,
+    stop_server,
 )
 from test_server_accounts import PASSWORD, admin, bind, enter_password, login_token
 
@@ -683,10 +685,10 @@ def test_dm_sse_notifies_recipient_only_after_commit(tmp_path):
         with pytest.raises(Empty):
             lines.get(timeout=0.15)
 
-        process.terminate()
+        stop_server(process)
         assert lines.get(timeout=3) is None
         reader.join(timeout=3)
-        assert process.wait(timeout=3) in (0, -15)
+        assert process.wait(timeout=3) in GRACEFUL_EXIT_CODES
         stderr = process.stderr.read()
         assert "ERROR:" not in stderr
         assert "wake up quietly" not in stderr
