@@ -16,6 +16,7 @@ import httpx
 import pytest
 
 from tests._env import minimal_env
+from tests._private import private_data_dir
 from tests._source import SERVER_PYTHONPATH
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -96,7 +97,7 @@ def frame(lines):
 
 
 def test_sse_frames_match_golden(tmp_path, golden):
-    with live_server(tmp_path / "contract.sqlite3") as (client, process):
+    with live_server(private_data_dir(tmp_path) / "contract.sqlite3") as (client, process):
         for label in ("sender", "target"):
             response = client.post(
                 "/v1/members",

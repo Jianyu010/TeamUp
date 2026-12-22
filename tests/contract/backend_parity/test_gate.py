@@ -260,21 +260,30 @@ def test_windows_process_imports_are_path_scoped(tmp_path, monkeypatch):
     integration = tmp_path / "tests/integration"
     integration.mkdir()
     helper = "tests.integration._windows_server"
+    storage = "tests._private"
+    assert storage in run_matrix.HARNESS_MODULES
     loop = "tests.integration.test_loop"
     monkeypatch.setattr(run_matrix, "HERE", folder)
-    monkeypatch.setattr(run_matrix, "HARNESS_MODULES", (helper, loop))
+    monkeypatch.setattr(run_matrix, "HARNESS_MODULES", (helper, storage, loop))
     (integration / "_windows_server.py").write_text("import ctypes, ctypes.wintypes")
-    (integration / "test_loop.py").write_text(f"from {helper} import process_tree")
+    private = tmp_path / "tests/_private.py"
+    private.write_text("from tests._env import minimal_env")
+    (integration / "test_loop.py").write_text(
+        f"from {helper} import process_tree\nfrom {storage} import private_data_dir"
+    )
     assert not audit_sources()
     (folder / "test_release_probe.py").write_text(
-        f"import ctypes, ctypes.wintypes, {helper}"
+        f"import ctypes, ctypes.wintypes, {helper}, {storage}"
     )
+    private.write_text("from teamup_server.private_paths import require_private")
     (integration / "test_loop.py").write_text("import ctypes")
     assert audit_sources() == {
+        "_private.py unapproved import teamup_server.private_paths",
         "test_loop.py unapproved import ctypes",
         "test_release_probe.py unapproved import ctypes",
         "test_release_probe.py unapproved import ctypes.wintypes",
         f"test_release_probe.py unapproved import {helper}",
+        f"test_release_probe.py unapproved import {storage}",
     }
 
 

@@ -76,6 +76,7 @@ def required_nodes(case):
 
 # Test infrastructure outside this folder also participates in the audit.
 WINPROC_MODULE = "tests.integration._windows_server"
+PRIVATE_STORAGE = "tests._private"
 DSH_RECEIVER = "tests._dsh_receiver"
 WINPROC_IMPORTS = {"ctypes", "ctypes.wintypes"}
 HARNESS_MODULES = (
@@ -147,8 +148,8 @@ ALLOWED_IMPORTS = {
 }
 
 
-# Audit both Windows helpers without granting global permission to import them.
-HARNESS_MODULES += (WINPROC_MODULE, DSH_RECEIVER)
+# Audit the helpers without granting global permission to import them.
+HARNESS_MODULES += (WINPROC_MODULE, PRIVATE_STORAGE, DSH_RECEIVER)
 
 
 # Only the standalone runtime tracer controls child process launch.
@@ -242,7 +243,7 @@ def audit_sources():
         if path == root / "tests/integration/_windows_server.py":
             scoped = WINPROC_IMPORTS
         elif path == root / "tests/integration/test_loop.py":
-            scoped = (WINPROC_MODULE,)
+            scoped = (WINPROC_MODULE, PRIVATE_STORAGE)
         elif path == root / "tests/integration/test_wake.py":
             scoped = (DSH_RECEIVER,)
         elif path == root / "scripts/ops/snapshot_sqlite.py":
