@@ -56,8 +56,8 @@ ROOM_READ_PATHS = {
 }
 CONSOLE_LOGIN_SECONDS = 15
 ACCOUNT_CHECK_SECONDS = 4
-# A polled loopback Workspace asks about its account session no more often than this.
-ACCOUNT_POLL_SECONDS = 5
+# Loopback reads share one account session check, asked no more often than this.
+ACCOUNT_READ_SECONDS = 5
 # A slower answer may predate a revocation, so a write asks once more.
 ACCOUNT_ANSWER_SECONDS = 1
 WORKSPACE_INVENTORY_SECONDS = 30
@@ -141,8 +141,8 @@ class ConsoleSession:
         self._last_workspace = None
         self._verify_saved_account = verify_saved_account
         self._saved_account_check = None
-        self._poll_check = None
-        self._poll_checked_at = None
+        self._read_check = None
+        self._read_checked_at = None
         self._writes = set()
         self.managed_connection = managed_connection
         self._preview_bindings = {}
@@ -1003,13 +1003,13 @@ class ConsoleSession:
             return False
         return True
 
-    def _polled_check(self, reader):
-        if self._poll_check is None or (
-            self._poll_check.done() and self._now() - self._poll_checked_at >= ACCOUNT_POLL_SECONDS
+    def _shared_read_check(self, reader):
+        if self._read_check is None or (
+            self._read_check.done() and self._now() - self._read_checked_at >= ACCOUNT_READ_SECONDS
         ):
-            self._poll_checked_at = self._now()
-            self._poll_check = asyncio.create_task(self._confirm_session(reader))
-        return self._poll_check
+            self._read_checked_at = self._now()
+            self._read_check = asyncio.create_task(self._confirm_session(reader))
+        return self._read_check
 
     def _superseded(self):
         if self.reader is None:
@@ -1022,12 +1022,12 @@ class ConsoleSession:
         await asyncio.wait({task})
         return task.result() if reader is self.reader else self._superseded()
 
-    async def loopback_read(self, reader, operation, *, polled=False):
+    async def loopback_read(self, reader, operation):
         """Answer a browser or Windows read only while its sign-in still holds."""
         task = asyncio.ensure_future(operation)
         try:
-            if polled and reader is self.reader:
-                await asyncio.shield(self._polled_check(reader))
+            if reader is self.reader:
+                await asyncio.shield(self._shared_read_check(reader))
             return await self._fenced(reader, task) if reader is self.reader else self._superseded()
         finally:
             task.cancel()
@@ -1073,7 +1073,7 @@ class ConsoleSession:
             self._unsubscribe_previews()
             await self._previews.close()
         background = [task for task in (
-            self._sync, self._saved_account_check, self._poll_check, *self._writes,
+            self._sync, self._saved_account_check, self._read_check, *self._writes,
         ) if task is not None]
         for task in background:
             task.cancel()
@@ -1299,9 +1299,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json(404, {"state": "not_found"})
             return
         if self._guarded():
-            operation = self._session.loopback_read(
-                self._reader, operation, polled=target.path == "/api/workspace",
-            )
+            operation = self._session.loopback_read(self._reader, operation)
         self._run(operation, desktop=self._guarded())
 
     def do_POST(self):

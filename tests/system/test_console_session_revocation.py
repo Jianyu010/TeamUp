@@ -169,6 +169,24 @@ def test_a_revocation_ends_the_sign_in_and_every_route_says_why(ws, trigger):
             assert stack.first_reader.socket_path.exists()
 
 
+@pytest.mark.parametrize("path", ["/api/room", "/api/tasks", WAKE])
+def test_a_page_that_never_polls_workspace_is_signed_out_too(ws, path):
+    with room_sync_stack(ws) as stack:
+        room = stack.create_room(name="No polling", history_policy="retained")
+        stack.api.send(stack.writer, room, "Protected text")
+        with signed_in_console(stack) as console:
+            session = console_session_id(console, stack.reader)
+            params = {
+                "/api/room": {"session": session, "room": room},
+                "/api/tasks": {"room": room},
+                WAKE: {},
+            }[path]
+            assert console.get(path, params=params).status_code == 200
+            revoke(stack)
+            after_the_poll_interval()
+            assert_signed_out(console.get(path, params=params))
+
+
 @pytest.mark.parametrize("trigger", TRIGGERS[:2])
 def test_agents_still_send_and_receive_after_a_password_change(ws, trigger):
     with room_sync_stack(ws) as stack:
