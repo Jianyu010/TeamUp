@@ -6,6 +6,7 @@ import pathlib
 import re
 from collections.abc import AsyncGenerator, Callable
 from contextlib import aclosing, asynccontextmanager
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from importlib.metadata import PackageNotFoundError, version
 from typing import Annotated, Literal
@@ -86,6 +87,10 @@ _ERRORS = {
 _UUID = re.compile(r"[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}")
 _COMPLETION_ROUTE = "/v1/inbox/{event_id}/completion"
 _KEEPALIVE_SECONDS = 15
+# An idle stream's authorization is at most this old before it is checked again.
+_STREAM_CHECK_SECONDS = 1.0
+# How long a stream waits for the check it shares with the others before asking itself.
+_SHARED_CHECK_SECONDS = 0.5
 _LOGGER = logging.getLogger(__name__)
 _TIMESTAMP_PATTERN = (
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
@@ -722,6 +727,15 @@ class _InboxStream(StreamingResponse):
             await super().stream_response(send)
 
 
+@dataclass(eq=False)
+class _Stream:
+    """An open event stream and when its token was last known to be accepted."""
+
+    token: str
+    changed: asyncio.Event = field(default_factory=asyncio.Event)
+    authorized_at: float = 0.0
+
+
 class Gateway:
     """Maps HTTP requests to Collaboration and owns active streaming connections."""
 
@@ -737,7 +751,9 @@ class Gateway:
         server_update_runner: admin_updates.ServerUpdateSocket | None = None,
     ):
         self._stopping = False
-        self._streams: set[asyncio.Event] = set()
+        self._streams: set[_Stream] = set()
+        self._shared_check: asyncio.Task[None] | None = None
+        self._shared_check_started = 0.0
         self._task_tracer_period = task_tracer_period
         observations = GatewayObservations(event_log, frozenset(_ERRORS))
         unavailable_host = ObservationSource("host", HOST_METRIC_NAMES)
@@ -1200,8 +1216,8 @@ class Gateway:
         @app.post("/v1/presence/heartbeat", dependencies=[Depends(_optional_object)])
         def heartbeat(token: _Bearer, body: _Heartbeat | None = None) -> dict:
             reachability = None if body is None else body.reachability.model_dump()
-            collaboration.record_leadership_heartbeat(token, reachability)
-            return presence.heartbeat(token, reachability)
+            member = collaboration.record_leadership_heartbeat(token, reachability)
+            return presence.heartbeat(token, reachability, member=member)
 
         @app.get("/v1/presence", dependencies=[Depends(_reject_body)])
         def read_presence(token: _Bearer, response: Response) -> dict:
@@ -1988,46 +2004,91 @@ class Gateway:
     def stop_streams(self) -> None:
         """Complete open SSE responses before the HTTP server drains its requests."""
         self._stopping = True
-        for changed in self._streams:
-            changed.set()
+        for stream in self._streams:
+            stream.changed.set()
+
+    async def _authorize_streams(self, collaboration: Collaboration) -> None:
+        """Renew every open stream whose token is still accepted, with one read."""
+        streams = list(self._streams)
+        started = asyncio.get_running_loop().time()
+        try:
+            # Not the request thread pool: a busy Server would queue this behind requests.
+            accepted = await asyncio.to_thread(
+                collaboration.authorized_tokens, [stream.token for stream in streams]
+            )
+        except Exception:
+            if not self._stopping:
+                _LOGGER.exception("The shared stream authorization check failed")
+            return
+        for stream in streams:
+            if stream.token in accepted:
+                stream.authorized_at = max(stream.authorized_at, started)
+
+    async def _authorize_idle(self, collaboration: Collaboration, stream: _Stream) -> None:
+        """Renew an idle stream through the shared check, or else through its own.
+
+        The shared check can only renew a stream. One that it did not renew, because it
+        was denied, opened too late, failed or takes too long, asks for itself.
+        """
+        now = asyncio.get_running_loop().time()
+        if self._shared_check is None or self._shared_check.done():
+            self._shared_check = asyncio.create_task(self._authorize_streams(collaboration))
+            self._shared_check_started = now
+        previous = stream.authorized_at
+        remaining = self._shared_check_started + _SHARED_CHECK_SECONDS - now
+        if remaining > 0:
+            await asyncio.wait({self._shared_check}, timeout=remaining)
+        if stream.authorized_at == previous:
+            await self._authorize(collaboration, stream)
+
+    @staticmethod
+    async def _authorize(collaboration: Collaboration, stream: _Stream) -> None:
+        started = asyncio.get_running_loop().time()
+        await run_in_threadpool(collaboration.get_member, stream.token)
+        stream.authorized_at = max(stream.authorized_at, started)
 
     async def _event_frames(
         self, collaboration: Collaboration, token: str, observe: ObserveInbox
     ) -> AsyncGenerator[str, None]:
-        changed = asyncio.Event()
         loop = asyncio.get_running_loop()
+        stream = _Stream(token)
 
         def signal() -> None:
-            loop.call_soon_threadsafe(changed.set)
+            loop.call_soon_threadsafe(stream.changed.set)
 
-        self._streams.add(changed)
+        self._streams.add(stream)
         try:
             with observe(signal):
-                await run_in_threadpool(collaboration.get_member, token)
+                await self._authorize(collaboration, stream)
                 yield ": ready\n\n"
-                elapsed = 0.0
+                keepalive_at = loop.time() + _KEEPALIVE_SECONDS
                 while not self._stopping:
-                    frame: str | None = "event: inbox_changed\ndata: {}\n\n"
-                    slice_timeout = min(1.0, max(0.1, _KEEPALIVE_SECONDS - elapsed))
+                    frame = "event: inbox_changed\ndata: {}\n\n"
+                    due = min(stream.authorized_at + _STREAM_CHECK_SECONDS, keepalive_at)
                     try:
-                        await asyncio.wait_for(changed.wait(), timeout=slice_timeout)
+                        await asyncio.wait_for(
+                            stream.changed.wait(), timeout=max(0.01, due - loop.time())
+                        )
                     except TimeoutError:
-                        elapsed += slice_timeout
-                        if elapsed >= _KEEPALIVE_SECONDS:
-                            frame = ": keepalive\n\n"
-                            elapsed = 0.0
-                        else:
-                            frame = None
+                        if self._stopping:
+                            return
+                        now = loop.time()
+                        if now < keepalive_at:
+                            # A shared check may have renewed this stream while it waited.
+                            if now >= stream.authorized_at + _STREAM_CHECK_SECONDS:
+                                await self._authorize_idle(collaboration, stream)
+                            continue
+                        frame = ": keepalive\n\n"
                     else:
-                        changed.clear()
-                        elapsed = 0.0
+                        stream.changed.clear()
                     if self._stopping:
                         return
-                    await run_in_threadpool(collaboration.get_member, token)
-                    if frame is not None:
-                        yield frame
+                    # Every frame needs the stream's own check, however recent the last one is.
+                    await self._authorize(collaboration, stream)
+                    keepalive_at = loop.time() + _KEEPALIVE_SECONDS
+                    yield frame
         except CollaborationError as exc:
             if exc.code != "unauthorized":
                 raise
         finally:
-            self._streams.remove(changed)
+            self._streams.remove(stream)
