@@ -363,3 +363,17 @@ def test_pr_checks_each_scenario_cover_against_windows_outcomes(tmp_path, suite,
     if outcome != "pass":
         output = capsys.readouterr().out
         assert node in output and suite in output and "NP-22" in output
+
+
+@pytest.mark.parametrize("target", ["tests/system/test_x.py", "NP-1I", "tests/x.py::", "NS-01,"])
+def test_pr_rejects_malformed_scenario_reference(tmp_path, target, capsys):
+    policy = tmp_path / "policy.json"
+    policy.write_text(json.dumps({"windows_exclusions": {
+        "weekly": {"NP-22": f"covered-by: {target} (history)"}
+    }}))
+    outcomes = tmp_path / "outcomes.jsonl"
+    outcomes.write_text("")
+    code = windows_pytest.main(["--policy", str(policy), "coverage", "--linux", str(outcomes),
+                                "--windows", str(outcomes)])
+    assert code == 1
+    assert "weekly NP-22" in capsys.readouterr().out

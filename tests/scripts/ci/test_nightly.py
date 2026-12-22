@@ -74,11 +74,11 @@ def test_duplicate_scenario_id_across_lanes_fails(incoming):
     assert results.red(report(incoming))[0]["id"] == "linux-updates"
 
 
-def test_nightly_source_declares_unique_scenario_ids():
+def _scenario_definitions(pattern):
     root = Path(__file__).resolve().parents[3] / "tests" / "scenarios"
     definitions = defaultdict(list)
-    for file in root.glob("nightly*/test_*.py"):
-        for call in ast.walk(ast.parse(file.read_text())):
+    for file in root.glob(pattern):
+        for call in ast.walk(ast.parse(file.read_text(encoding="utf-8"))):
             if (
                 isinstance(call, ast.Call)
                 and isinstance(call.func, ast.Attribute)
@@ -90,6 +90,11 @@ def test_nightly_source_declares_unique_scenario_ids():
                 definitions[call.args[0].value].append(
                     f"{file.relative_to(root)}:{call.lineno}"
                 )
+    return definitions
+
+
+def test_nightly_source_declares_unique_scenario_ids():
+    definitions = _scenario_definitions("nightly*/test_*.py")
     assert definitions
     assert {name: paths for name, paths in definitions.items() if len(paths) > 1} == {}
 
@@ -394,3 +399,16 @@ def test_windows_off_is_exactly_linux_only_output(incoming):
         windows_exclusions={"NS-01": ""},
     )
     assert all("platform" not in row for row in off["scenarios"] + off["metrics"])
+
+
+@pytest.mark.parametrize("suite", ["weekly", "nightly"])
+def test_scenario_cover_references_exist_in_their_suite(suite):
+    from tests.scenarios.perf.__main__ import benchmark_registry
+
+    known = set(benchmark_registry(suite))
+    if suite == "nightly":
+        known.update(_scenario_definitions("nightly/test_*.py"))
+    for source, reason in results.windows_exclusions(suite).items():
+        for target in results.covered_by(reason):
+            if not results.pytest_node(target):
+                assert target in known, f"{suite} {source} references unknown scenario {target}"

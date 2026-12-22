@@ -63,7 +63,7 @@ def stamp_windows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [{**row, "platform": "windows"} for row in rows]
 
 
-def _windows_issue(id_: str, title: str, detail: str) -> dict[str, Any]:
+def windows_issue(id_: str, title: str, detail: str) -> dict[str, Any]:
     return {
         "id": id_,
         "title": title,
@@ -72,6 +72,17 @@ def _windows_issue(id_: str, title: str, detail: str) -> dict[str, Any]:
         "duration_s": 0,
         "platform": "windows",
     }
+
+
+def scenario_id(target: str) -> bool:
+    return (
+        re.fullmatch(r"N[PS]-[0-9]{2}[A-Z]?(?:[.-][A-Za-z0-9]+)*", target) is not None
+    )
+
+
+def pytest_node(target: str) -> bool:
+    path, _, name = target.partition("::")
+    return path.startswith("tests/") and path.endswith(".py") and bool(name.strip())
 
 
 def covered_by(reason: Any) -> list[str]:
@@ -107,7 +118,7 @@ def windows_coverage(
     issues: list[dict[str, Any]] = []
     if not isinstance(exclusions, dict):
         issues.append(
-            _windows_issue(
+            windows_issue(
                 "windows-exclusions",
                 "Windows exclusions",
                 "windows_exclusions must be an object of ID to reason",
@@ -131,11 +142,11 @@ def windows_coverage(
         if not id_.startswith(("NP-", "NS-")) or not reason.startswith("covered-by:"):
             continue
         for target in covered_by(reason):
-            if target.startswith("tests/") and "::" in target:
+            if pytest_node(target):
                 # Pytest nodes are checked in the pull request gate.
                 continue
             if (
-                not re.fullmatch(r"N[PS]-[0-9]{2}[A-Z]?(?:[.-][A-Za-z0-9]+)*", target)
+                not scenario_id(target)
                 or target not in reported
                 or target not in passed
                 or target in exclusions
@@ -143,7 +154,7 @@ def windows_coverage(
                 bad.append(f"{id_} (invalid Windows cover: {target or 'missing ID'})")
     if bad:
         issues.append(
-            _windows_issue(
+            windows_issue(
                 "windows-exclusions",
                 "Windows exclusions",
                 "invalid windows_exclusions: " + ", ".join(bad),
@@ -154,7 +165,7 @@ def windows_coverage(
     uncovered = sorted(str(id_) for id_ in ran - done - valid)
     if uncovered:
         issues.append(
-            _windows_issue(
+            windows_issue(
                 "windows-coverage",
                 "Windows coverage",
                 "Windows result missing or skipped: " + ", ".join(uncovered),
@@ -235,7 +246,7 @@ def _merge_windows(
 ) -> None:
     def issue(detail: str) -> None:
         summary["scenarios"].append(
-            _windows_issue("windows-perf", "Windows performance evidence", detail)
+            windows_issue("windows-perf", "Windows performance evidence", detail)
         )
 
     if conclusion != "success":
