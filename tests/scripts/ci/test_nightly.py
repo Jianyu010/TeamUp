@@ -281,6 +281,17 @@ def test_missing_windows_file_names_windows(both):
     assert lane == "windows" and "Windows" in detail
 
 
+def test_windows_results_without_the_linux_base_lane_are_red(both):
+    # A Windows-only judgment has no Linux rows to compare against, so it is red
+    # rather than a silent pass with the coverage check skipped.
+    (both / "nightly/summary.json").unlink()
+    summary = windows_report(both)
+    assert details(summary) == [
+        ("base", "nightly/summary.json: unreadable or missing artifact")
+    ]
+    assert not any(row["id"] == "windows-coverage" for row in summary["scenarios"])
+
+
 @pytest.mark.parametrize("conclusion", ["failure", "cancelled", "timed_out", ""])
 def test_failed_windows_job_names_windows(both, conclusion):
     assert any(

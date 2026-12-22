@@ -2,12 +2,15 @@
 
 import asyncio
 import json
+import sys
 import time
 from contextlib import AsyncExitStack
 from functools import partial
 
 from teamup_client.ipc import ClientError, attach, call
 
+from tests._dsh_receiver import DshReceiver, DshSession
+from tests._env import assert_isolated_drivers
 from tests.scenarios import _results, _stack
 from tests.scenarios.perf.benchmarks import BenchmarkFailure, metric, ms
 
@@ -184,6 +187,29 @@ async def _point(ws, count, pings, timeout, poll_interval):
             "auto_approve": True,
         }
     ]
+    # Native Windows accepts no harness socket address (wake_driver.owned_socket),
+    # so the sessions are DSH sessions behind one loopback receiver. The Client
+    # builds its driver list when it starts, so the receiver has to run first.
+    windows = sys.platform == "win32"
+    sessions = []
+    receiver = None
+    if windows:
+        sessions = [DshSession(f"session-{index}") for index in range(count)]
+        state = client.directory / "wake-state.json"
+        receiver = DshReceiver(
+            state,
+            {session.session_id: session.received.append for session in sessions},
+        )
+        receiver.start()
+        config["dsh_state"] = str(state)
+    try:
+        assert_isolated_drivers(
+            config, ("claude-code", "dsh") if windows else ("claude-code",)
+        )
+    except BaseException:
+        if receiver is not None:
+            receiver.stop()
+        raise
     client.config_path.write_text(json.dumps(config))
 
     try:
@@ -193,29 +219,34 @@ async def _point(ws, count, pings, timeout, poll_interval):
             calls = []
             connections = []
             for index in range(count):
-                address = client.directory / f"harness-{index}.sock"
-                # Only the harness endpoint is simulated. The IPC attachment remains live.
-                harness = await asyncio.start_unix_server(
-                    lambda _reader, writer: writer.close(), address
-                )
-                await stack.enter_async_context(harness)
-                session = {"id": f"session-{index}", "kind": "claude-code"}
-                try:
-                    connections.append(
-                        await stack.enter_async_context(
-                            attach(
-                                client.socket_path,
-                                install_key,
-                                session,
-                                str(address),
-                                _stack.new_secret(),
+                if windows:
+                    # A DSH session carries its own reference on every call; the
+                    # Client records the lease, so there is nothing to attach.
+                    session = {"id": sessions[index].session_id, "kind": "dsh"}
+                else:
+                    address = client.directory / f"harness-{index}.sock"
+                    # Only the harness endpoint is simulated. The IPC attachment remains live.
+                    harness = await asyncio.start_unix_server(
+                        lambda _reader, writer: writer.close(), address
+                    )
+                    await stack.enter_async_context(harness)
+                    session = {"id": f"session-{index}", "kind": "claude-code"}
+                    try:
+                        connections.append(
+                            await stack.enter_async_context(
+                                attach(
+                                    client.socket_path,
+                                    install_key,
+                                    session,
+                                    str(address),
+                                    _stack.new_secret(),
+                                )
                             )
                         )
-                    )
-                except ClientError as exc:
-                    raise _LoadPointFailure(
-                        f"{session['id']} attach failed ({exc.code})"
-                    ) from exc
+                    except ClientError as exc:
+                        raise _LoadPointFailure(
+                            f"{session['id']} attach failed ({exc.code})"
+                        ) from exc
                 calls.append(
                     partial(_call_session, client.socket_path, install_key, session)
                 )
@@ -262,6 +293,8 @@ async def _point(ws, count, pings, timeout, poll_interval):
     finally:
         client.stop()
         server.stop()
+        if receiver is not None:
+            receiver.stop()
 
     labels = {"sessions": count, "pings": pings, "rooms": len(rooms)}
     return [

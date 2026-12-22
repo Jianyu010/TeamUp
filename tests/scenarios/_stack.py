@@ -95,7 +95,11 @@ def new_secret():
 def command(tool, bin_dir=None):
     """The argv prefix and extra env for a TeamUp tool, from source or installed."""
     if bin_dir is not None:
-        return [str(Path(bin_dir) / SCRIPTS[tool])], {}
+        script = Path(bin_dir) / SCRIPTS[tool]
+        if sys.platform == "win32":
+            # An installed console script is an .exe launcher in the venv's Scripts.
+            script = script.with_name(f"{script.name}.exe")
+        return [str(script)], {}
     module, sources = SOURCES[tool]
     paths = [ROOT / source for source in sources]
     return [sys.executable, "-m", module], {
@@ -121,6 +125,15 @@ def uv():
     return found
 
 
+def venv_scripts(venv):
+    """The directory that holds a venv's executables."""
+    return Path(venv) / ("Scripts" if sys.platform == "win32" else "bin")
+
+
+def venv_python(venv):
+    return venv_scripts(venv) / ("python.exe" if sys.platform == "win32" else "python")
+
+
 def create_venv(venv):
     """Create an empty venv with the running interpreter; return its python."""
     venv = Path(venv)
@@ -132,13 +145,13 @@ def create_venv(venv):
         timeout=120,
     )
     assert created.returncode == 0, created.stderr[-1500:]
-    return venv / "bin" / "python"
+    return venv_python(venv)
 
 
 def pip_install(venv, requirements, *options):
     """``uv pip install`` into ``venv``; requirements are paths or wheel files."""
     installed = run_process(
-        [uv(), "pip", "install", "--python", str(Path(venv) / "bin" / "python")]
+        [uv(), "pip", "install", "--python", str(venv_python(venv))]
         + [*options, *map(str, requirements)],
         capture_output=True,
         text=True,
@@ -181,7 +194,7 @@ def install_venv(venv, packages):
     pip_install(
         venv, [ROOT / package for package in [CORE_PACKAGE, *packages]], "--no-sources"
     )
-    return Path(venv) / "bin"
+    return venv_scripts(venv)
 
 
 # Processes and workspace -----------------------------------------------------
@@ -618,6 +631,14 @@ class FakeHarness:
 
     @asynccontextmanager
     async def running(self):
+        if sys.platform == "win32":
+            # The Client refuses every harness address on Windows
+            # (teamup_client.wake_driver.owned_socket), so no socket harness can be
+            # attached. tests.scenarios._wake.wake_harnesses runs DSH sessions there.
+            raise AssertionError(
+                "a socket harness cannot run on Windows; use "
+                "tests.scenarios._wake.wake_harnesses, which runs DSH sessions"
+            )
         with tempfile.TemporaryDirectory(prefix="tu-h-", dir="/tmp") as directory:
             self.socket_path = Path(directory) / f"{self.name}.sock"
             server = await asyncio.start_unix_server(self._accept, self.socket_path)
@@ -634,6 +655,55 @@ class FakeHarness:
             "CLAUDE_CODE_MESSAGING_SOCKET": str(self.socket_path),
             "CLAUDE_CODE_MESSAGING_TOKEN": self.token,
         }
+
+
+def wake_prompts(harness, needle=None):
+    """Every user text a fake harness received, from either transport.
+
+    A socket harness records the frames of each connection; a DSH session records
+    the delivered text. ``needle`` keeps only the texts that contain it.
+    """
+    texts = []
+    for entry in harness.received:
+        if isinstance(entry, str):
+            texts.append(entry)
+            continue
+        texts.extend(
+            frame["message"]["content"]
+            for frame in entry
+            if frame.get("type") == "user"
+        )
+    return [text for text in texts if needle is None or needle in text]
+
+
+@asynccontextmanager
+async def receiving_harness(developer, name="claude"):
+    """One receiving harness session for an install-backed developer.
+
+    POSIX runs a Claude Code socket stand-in. Native Windows accepts no harness
+    socket address (``teamup_client.wake_driver.owned_socket``), so it runs a DSH
+    session behind a loopback receiver and points the Client at it. The Client
+    builds its driver list when it starts, so enter this before ``start()``.
+    """
+    if sys.platform != "win32":
+        async with FakeHarness(name).running() as harness:
+            yield harness
+        return
+
+    from tests._dsh_receiver import DshReceiver, DshSession
+
+    session = DshSession(name)
+    path = developer.directory / "wake-state.json"
+    receiver = DshReceiver(path, {session.session_id: session.received.append})
+    receiver.start()
+    try:
+        config = json.loads(developer.config_path.read_text())
+        config["dsh_state"] = str(path)
+        assert_isolated_drivers(config, ("claude-code", "dsh"))
+        developer.config_path.write_text(json.dumps(config))
+        yield session
+    finally:
+        receiver.stop()
 
 
 def _endpoint_stamp(path):
