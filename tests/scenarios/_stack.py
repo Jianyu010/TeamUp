@@ -27,6 +27,7 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 from tests._env import (
+    PROCESS_START_TIMEOUT,
     assert_isolated_drivers,
     isolated_client_config,
     minimal_env,
@@ -355,7 +356,9 @@ class Server:
             argv += ["--tls-cert", str(self.tls[0]), "--tls-key", str(self.tls[1])]
         env["TEAMUP_ENROLLMENT_KEYS"] = json.dumps(self.keys)
         self.proc = self.ws.spawn("server", argv, env)
-        wait_for(lambda: tcp_ready(self.port), self.proc, what="server port")
+        wait_for(
+            lambda: tcp_ready(self.port), self.proc, PROCESS_START_TIMEOUT, "server port"
+        )
         return self
 
     def stop(self):
@@ -955,7 +958,13 @@ class Developer:
             # for a live IPC answer, as Installation.start does.
             base, base_env = command("client", self.bin_dir)
             self.readiness = _wait_for_windows_public_client(
-                self.socket_path, previous, self.proc, base, self.config_path, base_env
+                self.socket_path,
+                previous,
+                self.proc,
+                base,
+                self.config_path,
+                base_env,
+                PROCESS_START_TIMEOUT,
             )
         elif windows:
             self.readiness = _wait_for_windows_client(
@@ -963,11 +972,17 @@ class Developer:
                 previous,
                 self.proc,
                 self.binding_key,
+                PROCESS_START_TIMEOUT,
                 accept=accept,
                 ready_when_endpoint_answers=ready_when_endpoint_answers,
             )
         else:
-            wait_for(self.socket_path.is_socket, self.proc, what="client socket")
+            wait_for(
+                self.socket_path.is_socket,
+                self.proc,
+                timeout=PROCESS_START_TIMEOUT,
+                what="client socket",
+            )
             self.readiness = "socket"
         return self
 

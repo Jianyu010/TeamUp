@@ -35,6 +35,8 @@ from test_contract import (
 )
 from test_direct_messages import dm_send, open_dm
 
+from tests._env import PROCESS_START_TIMEOUT
+
 OLD = "2020-01-01T00:00:00Z"
 OLD_FRACTIONAL = "2020-01-01T00:00:00.123456Z"
 NAIVE = "2020-01-01T00:00:00"
@@ -86,7 +88,7 @@ def test_cli_guards_room_retention_hours(tmp_path):
             env=server_env(),
             capture_output=True,
             text=True,
-            timeout=5,
+            timeout=PROCESS_START_TIMEOUT,
             check=False,
         )
         assert result.returncode != 0, invalid
@@ -102,7 +104,7 @@ def test_cli_guards_room_retention_hours(tmp_path):
         env=server_env(),
         capture_output=True,
         text=True,
-        timeout=5,
+        timeout=PROCESS_START_TIMEOUT,
         check=False,
     )
     assert accepted.returncode != 0

@@ -11,13 +11,15 @@ from time import monotonic, sleep
 import httpx
 import pytest
 
+from tests._env import PROCESS_START_TIMEOUT
+
 # Starting the Server subprocess is dominated by imports (about 1.9 s on
 # Windows) and database setup: measured cold starts on Windows took 2.1 s to
 # 3.8 s, so a 5 s readiness limit left almost no headroom on a loaded runner.
 # No product contract sets a startup budget, so waiting for the Server to
-# answer has its own bounded budget, and a Server that never answers still
-# fails the test.
-SERVER_STARTUP_TIMEOUT = 30.0
+# answer has its own bounded budget, shared by every test that waits for a
+# process to start, and a Server that never answers still fails the test.
+SERVER_STARTUP_TIMEOUT = PROCESS_START_TIMEOUT
 # One request keeps httpx's default budget, so a request that stalls partway
 # through a run still fails instead of waiting for the startup wait.
 SERVER_REQUEST_TIMEOUT = 5.0

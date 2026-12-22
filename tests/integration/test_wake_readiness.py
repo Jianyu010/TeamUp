@@ -14,7 +14,7 @@ from test_loop import (
     seed_accounts,
     tcp_is_ready,
     tool,
-    wait_for,
+    wait_for_start,
 )
 from test_wake import wake_receiver, wake_session
 
@@ -51,7 +51,7 @@ async def run(root, port):
         ) as server,
         leader.daemon(),
     ):
-        wait_for(lambda: tcp_is_ready(port), server)
+        wait_for_start(lambda: tcp_is_ready(port), server)
         async with harness.running(), leader.agent(harness.env()) as agent:
             await tool(
                 agent, "register", name="Contract Reviewer",

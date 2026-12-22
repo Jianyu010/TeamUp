@@ -20,7 +20,7 @@ from test_loop import (
     process,
     tcp_is_ready,
     tool,
-    wait_for,
+    wait_for_start,
 )
 
 from tests._dsh_receiver import DshReceiver, DshSession
@@ -260,7 +260,7 @@ async def run_wake(root, port):
         a.daemon(),
         b.daemon(),
     ):
-        wait_for(lambda: tcp_is_ready(port), server)
+        wait_for_start(lambda: tcp_is_ready(port), server)
         async with (
             first.running(),
             second.running(),
@@ -542,7 +542,7 @@ def test_static_binding_is_reserved_for_its_claude_session():
             ) as server,
             developer.daemon(),
         ):
-            wait_for(lambda: tcp_is_ready(port), server)
+            wait_for_start(lambda: tcp_is_ready(port), server)
             async with (
                 claude_identity(first) as first_env,
                 claude_identity(second) as second_env,
@@ -602,7 +602,7 @@ def test_claude_install_routes_by_session_id_without_a_wake_socket(auto_approve)
             root / "server.log",
             {"TEAMUP_ENROLLMENT_KEYS": keys},
         ) as server:
-            wait_for(lambda: tcp_is_ready(port), server)
+            wait_for_start(lambda: tcp_is_ready(port), server)
             with alice.daemon(), claude.daemon() as daemon:
                 async with (
                     alice.agent() as sender,
