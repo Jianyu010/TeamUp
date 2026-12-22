@@ -23,6 +23,8 @@ from test_loop import (
 )
 from test_wake import harness_states
 
+from tests._env import minimal_env
+
 
 def test_database_readers_escape_uri_delimiters(tmp_path):
     directory = tmp_path / "space # %20 & (fixture)"
@@ -172,12 +174,11 @@ def test_stall_watch_config_argument():
 
 
 def _stall_watch_env():
-    return {
-        **os.environ,
+    return minimal_env({
         "PYTHONPATH": str(_STALL_WATCH),
         "TEAMUP_TEST_CLIENT_STALL_DUMP": "1",
         "TEAMUP_TEST_CLIENT_STALL_SECONDS": "0.5",
-    }
+    })
 
 
 def test_stall_watch_dumps_when_the_client_is_not_ready(tmp_path):
