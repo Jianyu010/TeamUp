@@ -264,7 +264,7 @@ def test_process_exit(setup, phase, code):
 
 
 def test_documented_write_coverage():
-    contract = (ROOT / "docs/modules/command-journal.md").read_text()
+    contract = (ROOT / "docs/modules/command-journal.md").read_text(encoding="utf-8")
 
     def names(label):
         return re.search(rf"^- {label}: `([^`]+)`", contract, re.MULTILINE)[1].split()
@@ -282,7 +282,7 @@ def test_documented_write_coverage():
     ]
     assert len(inventory) == len(set(inventory))
     tree = ast.parse(
-        (ROOT / "client/shared/core/src/teamup_core/collaboration.py").read_text()
+        (ROOT / "client/shared/core/src/teamup_core/collaboration.py").read_text(encoding="utf-8")
     )
     writes = set()
     for fn in ast.walk(tree):
