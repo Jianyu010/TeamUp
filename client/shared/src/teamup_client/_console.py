@@ -58,7 +58,8 @@ CONSOLE_LOGIN_SECONDS = 15
 ACCOUNT_CHECK_SECONDS = 4
 # Loopback reads share one account session check, asked no more often than this.
 ACCOUNT_READ_SECONDS = 5
-# A slower answer may predate a revocation, so a write asks once more.
+# After a slower answer a write asks once more. This only makes it less likely to miss
+# a revocation made during the check. It doesn't limit how old the last answer can be.
 ACCOUNT_ANSWER_SECONDS = 1
 WORKSPACE_INVENTORY_SECONDS = 30
 NO_GRANT_MAX_VIEW_AGE_SECONDS = 15 * 60
