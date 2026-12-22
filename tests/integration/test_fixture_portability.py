@@ -1,13 +1,29 @@
+import importlib.util
 import json
+import os
 import socket
 import sqlite3
+import subprocess
+import sys
+import time
 from contextlib import ExitStack, closing, nullcontext
 from types import SimpleNamespace
 
+import pytest
 from test_codex_registration import create_workspace_escape
 from test_codex_wake import CodexDeveloper
-from test_loop import client_is_ready, endpoint_snapshot, process
+from test_loop import (
+    _STALL_WATCH,
+    ROOT,
+    _launch_env,
+    client_is_ready,
+    endpoint_snapshot,
+    process,
+    wait_for,
+)
 from test_wake import harness_states
+
+from tests._env import minimal_env
 
 
 def test_database_readers_escape_uri_delimiters(tmp_path):
@@ -94,3 +110,195 @@ def test_restart_probe_leaves_the_stale_endpoint_free_for_removal(tmp_path, monk
         assert not client_is_ready(endpoint, child)
         endpoint.unlink()
         assert not opened
+
+
+def test_readiness_failure_reports_child_stderr(tmp_path):
+    log = tmp_path / "client.log"
+    log.write_text(f"first line\n{ROOT}/client.py\n", encoding="utf-8")
+    child = SimpleNamespace(
+        args=("python", "-m", "teamup_client.main"),
+        returncode=1,
+        log_path=log,
+        poll=lambda: 1,
+    )
+    with pytest.raises(AssertionError) as raised:
+        wait_for(lambda: False, child)
+    message = str(raised.value)
+    assert "exited with status 1" in message
+    assert "first line" in message
+    assert str(ROOT) not in message
+    assert "<repo>/client.py" in message
+
+
+def test_readiness_timeout_reports_child_stderr(tmp_path):
+    log = tmp_path / "client.log"
+    log.write_text("stalled in startup\n", encoding="utf-8")
+    child = SimpleNamespace(log_path=log, poll=lambda: None)
+    with pytest.raises(AssertionError) as raised:
+        wait_for(lambda: False, child, timeout=0.01)
+    message = str(raised.value)
+    assert "Timed out waiting for TeamUp readiness or notification" in message
+    assert "stalled in startup" in message
+
+
+def test_client_launch_arms_the_stall_watch_on_windows(monkeypatch):
+    monkeypatch.setattr("test_loop.sys.platform", "win32")
+    env = _launch_env("teamup_client.main", "client/shared/src", None, None)
+    assert env["TEAMUP_TEST_CLIENT_STALL_DUMP"] == "1"
+    assert str(_STALL_WATCH) in env["PYTHONPATH"].split(os.pathsep)
+    # The launch argv keeps the -m shape the release witness observes.
+    assert env["PYTHONPATH"].split(os.pathsep)[0] != str(_STALL_WATCH)
+    server = _launch_env("teamup_server.main", "server/src", None, None)
+    assert "TEAMUP_TEST_CLIENT_STALL_DUMP" not in server
+    assert str(_STALL_WATCH) not in server["PYTHONPATH"]
+
+
+def _stall_watch_module():
+    spec = importlib.util.spec_from_file_location(
+        "stall_watch", _STALL_WATCH / "sitecustomize.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_stall_watch_config_argument():
+    module = _stall_watch_module()
+    assert module.config_argument(["serve", "--config", "client.json"]) == "client.json"
+    assert (
+        module.config_argument(["-c", "serve", "--config", "other.json"])
+        == "other.json"
+    )
+    assert module.config_argument(["--help"]) is None
+    assert module.config_argument(["serve", "--config"]) is None
+
+
+def _stall_watch_env():
+    return minimal_env({
+        "PYTHONPATH": str(_STALL_WATCH),
+        "TEAMUP_TEST_CLIENT_STALL_DUMP": "1",
+        "TEAMUP_TEST_CLIENT_STALL_SECONDS": "0.5",
+    })
+
+
+def test_stall_watch_dumps_when_the_client_is_not_ready(tmp_path):
+    config = tmp_path / "client.json"
+    endpoint = tmp_path / "client.sock"
+    config.write_text(json.dumps({"socket_path": str(endpoint)}))
+    command = [
+        sys.executable, "-c", "import time; time.sleep(2)",
+        "serve", "--config", str(config),
+    ]
+    stalled = subprocess.run(
+        command, env=_stall_watch_env(), capture_output=True, text=True,
+        timeout=20, check=False,
+    )
+    assert "stall-watch armed: 0.5s" in stalled.stderr
+    assert "Timeout (" in stalled.stderr
+
+
+def test_stall_watch_leaves_an_unchanged_stale_endpoint_unopened(tmp_path):
+    config = tmp_path / "client.json"
+    endpoint = tmp_path / "client.sock"
+    config.write_text(json.dumps({"socket_path": str(endpoint)}))
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        endpoint.write_text(
+            json.dumps({"port": listener.getsockname()[1], "token": "stale"})
+        )
+        command = [
+            sys.executable, "-c", "import time; time.sleep(2)",
+            "serve", "--config", str(config),
+        ]
+        stalled = subprocess.run(
+            command, env=_stall_watch_env(), capture_output=True, text=True,
+            timeout=20, check=False,
+        )
+        listener.settimeout(0.05)
+        with pytest.raises(TimeoutError):
+            listener.accept()
+    assert "Timeout (" in stalled.stderr
+
+
+def test_stall_watch_cancels_after_the_endpoint_is_replaced(tmp_path):
+    config = tmp_path / "client.json"
+    endpoint = tmp_path / "client.sock"
+    config.write_text(json.dumps({"socket_path": str(endpoint)}))
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        endpoint.write_text(
+            json.dumps({"port": listener.getsockname()[1], "token": "stale"})
+        )
+        command = [
+            sys.executable, "-c", "import time; time.sleep(2)",
+            "serve", "--config", str(config),
+        ]
+        child = subprocess.Popen(
+            command, env=_stall_watch_env(), stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            time.sleep(0.3)
+            replacement = tmp_path / "replacement.sock"
+            replacement.write_text(json.dumps({
+                "port": listener.getsockname()[1], "token": "fresh",
+            }))
+            os.replace(replacement, endpoint)
+            listener.settimeout(5)
+            connection, _ = listener.accept()
+            connection.close()
+            _, stderr = child.communicate(timeout=20)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=5)
+    assert "stall-watch armed: 0.5s" in stderr
+    assert "Timeout (" not in stderr
+
+
+def test_stall_watch_dumps_once_then_cancels_a_late_ready_client(tmp_path):
+    config = tmp_path / "client.json"
+    endpoint = tmp_path / "client.sock"
+    config.write_text(json.dumps({"socket_path": str(endpoint)}))
+    env = _stall_watch_env() | {"TEAMUP_TEST_CLIENT_STALL_SECONDS": "1.0"}
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        endpoint.write_text(
+            json.dumps({"port": listener.getsockname()[1], "token": "stale"})
+        )
+        command = [
+            sys.executable, "-c", "import time; time.sleep(2.5)",
+            "serve", "--config", str(config),
+        ]
+        child = subprocess.Popen(
+            command, env=env, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True,
+        )
+        lines = []
+        try:
+            # Do not race child startup: wait for the first dump before
+            # replacing the endpoint, so the dump provably precedes readiness.
+            while line := child.stderr.readline():
+                lines.append(line)
+                if "Timeout (" in line:
+                    break
+            replacement = tmp_path / "replacement.sock"
+            replacement.write_text(json.dumps({
+                "port": listener.getsockname()[1], "token": "fresh",
+            }))
+            os.replace(replacement, endpoint)
+            listener.settimeout(5)
+            connection, _ = listener.accept()
+            connection.close()
+            lines.append(child.stderr.read())
+            assert child.wait(timeout=20) == 0
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=5)
+    stderr = "".join(lines)
+    assert "stall-watch armed: 1.0s" in stderr
+    assert stderr.count("Timeout (") == 1

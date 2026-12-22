@@ -32,6 +32,8 @@ from test_contract import (
     server_env,
 )
 
+from tests._env import PROCESS_START_TIMEOUT
+
 PASSWORD = "  TeamUp 口令 for test  "
 NEW_PASSWORD = "second TeamUp password"
 WRONG_PASSWORD = "a wrong TeamUp password"
@@ -55,7 +57,7 @@ def admin(db_path, *args):
         env=server_env(),
         capture_output=True,
         text=True,
-        timeout=5,
+        timeout=PROCESS_START_TIMEOUT,
         check=True,
     ).stdout
 
@@ -71,7 +73,29 @@ def enter_password(
     confirmed=True,
 ):
     if os.name != "posix":
-        pytest.skip("Terminal password entry requires a POSIX PTY in this test")
+        # No PTY here. Answer the prompts through the scripted terminal the scenario
+        # harness uses on Windows (#610). It replaces getpass, so it proves the
+        # password stays out of argv, the environment and the output, not terminal echo.
+        from tests.scenarios._stack import run_with_tty
+
+        answers = [password]
+        if confirmed:
+            answers.append(password if confirmation is None else confirmation)
+        status, output = run_with_tty(
+            account_command(db_path, action, username), answers, env=server_env()
+        )
+        assert (status == 0) == check, output
+        new = f"New TeamUp password for {username} (12-128 characters): "
+        confirm = f"Confirm the new password for {username}: "
+        assert new in output, output
+        if confirmed:
+            assert confirm in output.split(new, 1)[1], output
+        else:
+            assert confirm not in output, output
+        assert password not in output
+        if confirmation is not None:
+            assert confirmation not in output
+        return output
     import pty
 
     master, slave = pty.openpty()
@@ -86,7 +110,7 @@ def enter_password(
             os.close(slave)
             slave = None
             output = bytearray()
-            deadline = monotonic() + 5
+            deadline = monotonic() + PROCESS_START_TIMEOUT
             try:
                 prompts = [
                     (
@@ -193,7 +217,7 @@ def test_accounts_cli_refuses_passwords_from_a_pipe(tmp_path):
         # The password contains non-ASCII text; do not encode stdin with the
         # Windows locale (cp1252).
         encoding="utf-8",
-        timeout=5,
+        timeout=PROCESS_START_TIMEOUT,
         check=False,
     )
     assert result.returncode != 0

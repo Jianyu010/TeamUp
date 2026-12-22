@@ -1,51 +1,83 @@
-"""The test-only Server stall watcher dumps on demand, and only when asked."""
+"""The test-only stall watcher dumps on demand, and only when asked."""
 
-import os
 import subprocess
 import sys
-from pathlib import Path
-from time import sleep
+from contextlib import closing
+from sqlite3 import connect
 
-from test_contract import _STALL_WATCH, live_server
+import httpx
+import pytest
+from test_contract import KEYS, credential, live_server
+
+from tests._env import PROCESS_START_TIMEOUT, minimal_env
+from tests.server.src.teamup_server._live_server import (
+    STALL_DUMP_FLAG,
+    STALL_TRIGGER_ENV,
+    STALL_WATCH,
+    _TailClient,
+    _TimedClient,
+    stall_watch_env,
+)
 
 
-def _child(env_extra):
-    env = {**os.environ, **env_extra, "PYTHONPATH": str(_STALL_WATCH)}
+def _child_stderr(env):
     return subprocess.run(
         [sys.executable, "-c", "pass"],
         check=False,
         env=env,
         capture_output=True,
         text=True,
-        timeout=60,
-    )
+        timeout=PROCESS_START_TIMEOUT,
+    ).stderr
 
 
-def test_watcher_stays_silent_without_the_flag():
-    assert "stall-watch armed" not in _child({}).stderr
+def test_watcher_stays_silent_without_the_flag(tmp_path):
+    env = minimal_env({
+        "PYTHONPATH": str(STALL_WATCH),
+        STALL_TRIGGER_ENV: str(tmp_path / "stall-dump"),
+    })
+    assert "stall-watch" not in _child_stderr(env)
+    env = stall_watch_env(minimal_env(), tmp_path / "stall-dump")
+    assert env[STALL_DUMP_FLAG] == "1"
+    assert "stall-watch armed: on demand" in _child_stderr(env)
 
 
-def test_watcher_arms_with_the_flag_and_a_trigger(tmp_path):
-    result = _child(
-        {
-            "TEAMUP_TEST_SERVER_STALL_DUMP": "1",
-            "TEAMUP_TEST_SERVER_STALL_TRIGGER": str(tmp_path / "server.stall-dump"),
-        }
-    )
-    assert "stall-watch armed: on demand" in result.stderr
-
-
-def test_live_server_dumps_every_thread_when_the_test_asks(tmp_path, monkeypatch):
-    monkeypatch.setenv("TEAMUP_TEST_SERVER_STALL_DUMP", "1")
+def test_live_server_is_not_watched_without_the_flag(tmp_path, monkeypatch):
+    monkeypatch.delenv(STALL_DUMP_FLAG, raising=False)
     database = tmp_path / "team.sqlite3"
-    trigger = Path(f"{database}.stall-dump")
     with live_server(database) as (client, _):
-        assert client.get("/v1/members/me").status_code == 401
-        trigger.write_text("dump\n", encoding="utf-8")
-        sleep(2.0)
-        text = Path(f"{database}.stderr.log").read_text(
-            encoding="utf-8", errors="replace"
-        )
-    assert "stall-watch armed: on demand" in text
-    assert "most recent call first" in text
-    assert not trigger.exists()
+        assert type(client) is _TailClient
+    log = (tmp_path / "team.sqlite3.stderr.log").read_text(encoding="utf-8")
+    assert "stall-watch" not in log
+
+
+def test_the_blocked_server_frame_reaches_the_failure_report(tmp_path, monkeypatch):
+    """Stall a real Server: hold the database lock it needs for a write."""
+    monkeypatch.setenv(STALL_DUMP_FLAG, "1")
+    database = tmp_path / "team.sqlite3"
+    with live_server(database) as (client, _):
+        assert type(client) is _TimedClient
+        with closing(connect(database)) as blocker:
+            blocker.execute("BEGIN IMMEDIATE")
+            # Shorter than the Server's own 5 s SQLite busy timeout.
+            with pytest.raises(httpx.ReadTimeout) as failure:
+                client.post(
+                    "/v1/members",
+                    headers={"Authorization": f"Bearer {KEYS['alice']}"},
+                    json={
+                        "harness_instance_id": "shared-harness",
+                        "session_key": "stalled",
+                        "name": "Stalled",
+                        "description": "Waits for the database lock.",
+                        "member_token": credential("member-stalled"),
+                    },
+                    timeout=1.0,
+                )
+            blocker.rollback()
+    [report] = failure.value.__notes__
+    assert "Stalled request: POST /v1/members after" in report
+    stacks = report.partition("Server stacks at the timeout:")[2]
+    assert "most recent call first" in stacks
+    assert "in _transaction" in stacks
+    assert KEYS["alice"] not in report
+    assert credential("member-stalled") not in report

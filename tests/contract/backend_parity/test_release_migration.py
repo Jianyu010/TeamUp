@@ -8,6 +8,7 @@ from hashlib import file_digest
 import pytest
 
 from scripts.ops.snapshot_sqlite import snapshot_database
+from tests._env import PROCESS_START_TIMEOUT
 from tests._source import ROOT
 from tests.scenarios._room_sync import COMMANDS, command_for, membership_id, sync_page
 from tests.scenarios._stack import tool
@@ -104,7 +105,7 @@ async def cutover(app, *, negative):
             str(restored),
         ],
         check=True,
-        timeout=20,
+        timeout=PROCESS_START_TIMEOUT,
     )
     server.db = restored
     server.start()

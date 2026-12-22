@@ -1,11 +1,11 @@
-"""Test-only: dump the Server's stacks when a test asks for it.
+"""Test-only: dump a child process's stacks when a test asks for it.
 
-Loaded by the child through PYTHONPATH only when ``live_server`` starts
-``teamup_server.main`` with ``TEAMUP_TEST_SERVER_STALL_DUMP=1``. A daemon
-thread watches a trigger file; when it appears the child dumps every thread's
-stack to stderr, which ``live_server`` writes to a file beside the database.
-The test creates the trigger when a request times out, so the dump lands at the
-moment of the stall instead of on a fixed timer, and it needs no signal.
+A test adds this directory to the child's PYTHONPATH and sets
+``TEAMUP_TEST_SERVER_STALL_DUMP=1`` and a trigger path. A daemon thread waits
+for that file to appear, writes every thread's stack to ``<trigger>.out`` and to
+stderr, then removes the trigger. The test creates the file while a request is
+still stalled, so there is no fixed timer and no signal (Windows has no usable
+one). A dump holds file names, line numbers and function names, never values.
 """
 
 import faulthandler
@@ -19,26 +19,60 @@ TRIGGER_ENV = "TEAMUP_TEST_SERVER_STALL_TRIGGER"
 POLL_SECONDS = 0.05
 
 
+def dump(trigger):
+    # A lag far above the poll interval means the process could not run.
+    lag = time.time() - os.stat(trigger).st_mtime
+    header = f"stall-watch dump, {max(lag, 0):.2f}s after it was asked for\n"
+    sys.stderr.write(header)
+    sys.stderr.flush()
+    faulthandler.dump_traceback(file=sys.stderr, all_threads=True)
+    with open(f"{trigger}.out", "w", encoding="utf-8") as output:
+        output.write(header)
+        output.flush()
+        faulthandler.dump_traceback(file=output, all_threads=True)
+
+
+def consume(trigger):
+    """Remove the trigger, which also tells the test that the dump is complete."""
+    # Windows refuses while the test still has the new file open, so retry.
+    for _ in range(100):
+        try:
+            os.remove(trigger)
+        except FileNotFoundError:
+            return True
+        except OSError:
+            time.sleep(POLL_SECONDS)
+        else:
+            return True
+    return False
+
+
+def poll(trigger):
+    while True:
+        if os.path.exists(trigger):
+            try:
+                dump(trigger)
+            except OSError as error:
+                print(f"stall-watch dump failed: {type(error).__name__}", file=sys.stderr)
+            if not consume(trigger):
+                # Stop, rather than dump again on every poll.
+                print("stall-watch stopped: trigger not removed", file=sys.stderr)
+                return
+        time.sleep(POLL_SECONDS)
+
+
 def watch():
     if os.environ.get(FLAG) != "1":
         return
     trigger = os.environ.get(TRIGGER_ENV)
     if not trigger:
         return
+    # A process this one starts must not take its dump requests.
+    del os.environ[TRIGGER_ENV]
     print("stall-watch armed: on demand", file=sys.stderr, flush=True)
-
-    def poll():
-        while True:
-            if os.path.exists(trigger):
-                faulthandler.dump_traceback(all_threads=True, file=sys.stderr)
-                sys.stderr.flush()
-                try:
-                    os.remove(trigger)
-                except OSError:
-                    pass
-            time.sleep(POLL_SECONDS)
-
-    threading.Thread(target=poll, name="teamup-test-stall-watch", daemon=True).start()
+    threading.Thread(
+        target=poll, args=(trigger,), name="teamup-test-stall-watch", daemon=True
+    ).start()
 
 
 watch()

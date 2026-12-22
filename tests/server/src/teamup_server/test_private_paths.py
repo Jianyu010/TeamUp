@@ -13,7 +13,7 @@ from teamup_server.private_paths import (
     require_private,
 )
 
-from tests._env import minimal_env
+from tests._env import PROCESS_START_TIMEOUT, minimal_env
 
 
 def test_created_directory_is_private(tmp_path):
@@ -185,17 +185,21 @@ def test_server_starts_from_a_private_directory_and_refuses_an_unsafe_one(tmp_pa
         env=minimal_env(),
     )
     try:
-        deadline = time.monotonic() + 15
-        while time.monotonic() < deadline:
+        deadline = time.monotonic() + PROCESS_START_TIMEOUT
+        while time.monotonic() < deadline and server.poll() is None:
             with socket.socket() as connection:
                 if connection.connect_ex(("127.0.0.1", port)) == 0:
                     break
             time.sleep(0.1)
         else:
+            server.kill()  # Reading a live process's pipe would wait forever.
             raise AssertionError(server.stdout.read() if server.stdout else "no server")
     finally:
         server.terminate()
         server.wait(timeout=10)
+    # The database the Server created is itself private to its owner: on Windows this is
+    # the ACL check, on POSIX mode 0o600 (test_contract.py's POSIX-only test).
+    assert require_private(database, directory=False) == database
 
     unsafe = tmp_path / "unsafe"
     os.mkdir(unsafe, 0o700)
@@ -213,7 +217,7 @@ def test_server_starts_from_a_private_directory_and_refuses_an_unsafe_one(tmp_pa
         capture_output=True,
         env=minimal_env(),
         text=True,
-        timeout=15,
+        timeout=PROCESS_START_TIMEOUT,
     )
     assert refused.returncode != 0
     assert "private_path_acl_unsafe" in refused.stderr
@@ -1192,7 +1196,7 @@ def test_serve_refuses_missing_marker_without_a_traceback(tmp_path):
         capture_output=True,
         text=True,
         env=minimal_env(),
-        timeout=15,
+        timeout=PROCESS_START_TIMEOUT,
     )
     assert result.returncode == 2
     assert "private_path_marker_missing" in result.stderr

@@ -18,11 +18,11 @@ from test_loop import (
     process,
     tcp_is_ready,
     tool,
-    wait_for,
+    wait_for_start,
 )
 from test_wake import harness_states, register_sender, until
 
-from tests._env import minimal_env
+from tests._env import PROCESS_START_TIMEOUT, minimal_env
 from tests._source import CLIENT_PYTHONPATH
 
 DSH_INSTANCE = "dsh@desktop"
@@ -119,7 +119,7 @@ def grant_dsh_wake(client, session_id, room_id, sender_id):
         check=False,
         capture_output=True,
         text=True,
-        timeout=15,
+        timeout=PROCESS_START_TIMEOUT,
     )
 
 
@@ -157,7 +157,7 @@ process.once('SIGTERM', async () => {
             env=minimal_env(), stderr=log,
         )
         try:
-            wait_for(state_path.is_file, child)
+            wait_for_start(state_path.is_file, child)
             yield capture
         except BaseException:
             sys.stderr.write(log_path.read_text(errors="replace"))
@@ -188,7 +188,7 @@ async def run_dsh_wake(root, port):
         ) as server,
         alice.daemon(),
     ):
-        wait_for(lambda: tcp_is_ready(port), server)
+        wait_for_start(lambda: tcp_is_ready(port), server)
         async with alice.agent() as sender:
             owner = await tool(
                 sender, "register", name="Owner", description="Owns the room and its review."
@@ -300,7 +300,7 @@ async def run_dsh_wake_batch(root, port):
             alice.daemon(),
             bob.daemon(),
         ):
-            wait_for(lambda: tcp_is_ready(port), server)
+            wait_for_start(lambda: tcp_is_ready(port), server)
             async with (
                 alice.agent() as sender,
                 bob.agent({"TEAMUP_DSH_SESSION": session_id}, identity_source=None) as recipient,

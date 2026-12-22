@@ -14,7 +14,7 @@ from test_loop import (
     seed_accounts,
     tcp_is_ready,
     tool,
-    wait_for,
+    wait_for_start,
 )
 from test_wake import wake_receiver, wake_session
 
@@ -51,7 +51,7 @@ async def run(root, port):
         ) as server,
         leader.daemon(),
     ):
-        wait_for(lambda: tcp_is_ready(port), server)
+        wait_for_start(lambda: tcp_is_ready(port), server)
         async with harness.running(), leader.agent(harness.env()) as agent:
             await tool(
                 agent, "register", name="Contract Reviewer",
@@ -96,7 +96,9 @@ async def run(root, port):
                 assert receiver.attempts == attempts
 
 
-def test_connected_but_ungranted_leader_gets_a_notice_naming_the_blocker():
+def test_connected_but_ungranted_leader_gets_a_notice_naming_the_blocker(monkeypatch):
+    # Arm the stall watcher so a failed or slow tool call leaves stacks behind (#640).
+    monkeypatch.setenv("TEAMUP_TEST_SERVER_STALL_DUMP", "1")
     with tempfile.TemporaryDirectory(prefix="tu-ready-", dir=None if sys.platform == "win32" else "/tmp") as directory:
 
         async def scenario():

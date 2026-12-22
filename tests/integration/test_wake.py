@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import asynccontextmanager, closing, contextmanager, nullcontext
+from contextlib import asynccontextmanager, closing, contextmanager
 from pathlib import Path
 
 import pytest
@@ -16,14 +16,15 @@ from test_loop import (
     ROOT,
     Developer,
     available_port,
+    dump_if_slow,
     private_data_dir,
     process,
     tcp_is_ready,
     tool,
-    wait_for,
+    wait_for_start,
 )
 
-from tests._dsh_receiver import DshReceiver
+from tests._dsh_receiver import DshReceiver, DshSession
 from tests._env import assert_isolated_drivers, minimal_env
 from tests._source import CLIENT_PYTHONPATH
 
@@ -65,27 +66,6 @@ class FakeClaudeCode:
         assert auth == {"type": "auth", "token": self.token}
         assert user["type"] == "user" and user["message"]["role"] == "user"
         return user["message"]["content"]
-
-
-class DshSession:
-    """One session behind a shared DSH Desktop endpoint."""
-
-    kind = "dsh"
-
-    def __init__(self, name):
-        self.session_id = f"dsh-{name}-{secrets.token_hex(4)}"
-        self.received = []
-
-    def running(self):
-        # The receiver outlives individual MCP connections.
-        return nullcontext(self)
-
-    def env(self):
-        return {"TEAMUP_DSH_SESSION": self.session_id}
-
-    def content(self, text):
-        # The receiver checks the bearer and destination before delivery.
-        return text
 
 
 def wake_session(directory, name):
@@ -156,9 +136,10 @@ class InstallDeveloper(Developer):
 
 
 async def until(predicate, timeout=8):
-    async with asyncio.timeout(timeout):
-        while not (value := predicate()):
-            await asyncio.sleep(0.05)
+    with dump_if_slow("a wake wait"):
+        async with asyncio.timeout(timeout):
+            while not (value := predicate()):
+                await asyncio.sleep(0.05)
     return value
 
 
@@ -281,7 +262,7 @@ async def run_wake(root, port):
         a.daemon(),
         b.daemon(),
     ):
-        wait_for(lambda: tcp_is_ready(port), server)
+        wait_for_start(lambda: tcp_is_ready(port), server)
         async with (
             first.running(),
             second.running(),
@@ -522,7 +503,9 @@ async def mention_after_close(a, b, room_id, reviewer, first, receiver):
                 assert receiver.attempts == attempts + 1
 
 
-def test_mention_wakes_only_the_permitted_attached_session():
+def test_mention_wakes_only_the_permitted_attached_session(monkeypatch):
+    # Arm the stall watcher so a slow send or wake leaves stacks behind (#640).
+    monkeypatch.setenv("TEAMUP_TEST_SERVER_STALL_DUMP", "1")
     with tempfile.TemporaryDirectory(prefix="tu-wake-", dir=None if sys.platform == "win32" else "/tmp") as directory:
 
         async def run():
@@ -563,7 +546,7 @@ def test_static_binding_is_reserved_for_its_claude_session():
             ) as server,
             developer.daemon(),
         ):
-            wait_for(lambda: tcp_is_ready(port), server)
+            wait_for_start(lambda: tcp_is_ready(port), server)
             async with (
                 claude_identity(first) as first_env,
                 claude_identity(second) as second_env,
@@ -623,7 +606,7 @@ def test_claude_install_routes_by_session_id_without_a_wake_socket(auto_approve)
             root / "server.log",
             {"TEAMUP_ENROLLMENT_KEYS": keys},
         ) as server:
-            wait_for(lambda: tcp_is_ready(port), server)
+            wait_for_start(lambda: tcp_is_ready(port), server)
             with alice.daemon(), claude.daemon() as daemon:
                 async with (
                     alice.agent() as sender,

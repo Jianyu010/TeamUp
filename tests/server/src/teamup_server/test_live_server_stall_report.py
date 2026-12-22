@@ -1,8 +1,10 @@
-"""A request that times out reports which request stalled and the Server's stderr."""
+"""With the stall watcher armed, a read timeout says what stalled."""
 
 import httpx
 import pytest
-from _live_server import _TimedClient
+
+from tests.server.src.teamup_server import _live_server
+from tests.server.src.teamup_server._live_server import _TimedClient
 
 
 class _Process:
@@ -15,80 +17,70 @@ class _Process:
 
 class _TimeoutTransport(httpx.BaseTransport):
     def handle_request(self, request):
+        if request.url.path == "/v1/answered":
+            return httpx.Response(200, request=request)
         raise httpx.ReadTimeout("stalled", request=request)
 
 
-class _AnsweringTransport(httpx.BaseTransport):
-    def handle_request(self, request):
-        return httpx.Response(200, request=request)
-
-
-def _client(transport, process=None, stderr_path="missing.log", dump_trigger=None):
-    return _TimedClient(
+def _client(tmp_path, process=None):
+    client = _TimedClient(
         base_url="http://test",
         trust_env=False,
-        transport=transport,
-        process=process or _Process(),
-        stderr_path=stderr_path,
-        dump_trigger=dump_trigger,
+        transport=_TimeoutTransport(),
+        stderr_path=tmp_path / "server.stderr.log",
     )
+    client.watch(process or _Process(), tmp_path / "server.stall-dump")
+    return client
 
 
-def test_read_timeout_reports_the_stalled_request_and_the_recent_timings(capsys):
-    client = _client(_TimeoutTransport())
-    try:
-        with pytest.raises(httpx.ReadTimeout):
-            client.post("/v1/rooms/room/messages", json={"text": "hello"})
-        with pytest.raises(httpx.ReadTimeout):
-            client.get("/v1/inbox")
-    finally:
-        client.close()
-    report = capsys.readouterr().err
-    assert "Stalled request: POST /v1/rooms/room/messages" in report
-    assert "Request path: write (takes the in-process write lock)" in report
-    assert "Stalled request: GET /v1/inbox" in report
-    assert "Request path: read" in report
+@pytest.fixture(autouse=True)
+def short_dump_wait(monkeypatch):
+    # No child answers the trigger here.
+    monkeypatch.setattr(_live_server, "_DUMP_WAIT_SECONDS", 0.1)
+
+
+def test_report_names_the_request_without_its_query_body_or_token(capsys, tmp_path):
+    (tmp_path / "server.stderr.log").write_text("last line\n", encoding="utf-8")
+    with _client(tmp_path) as client:
+        client.get("/v1/answered?q=private-query")
+        with pytest.raises(httpx.ReadTimeout, match="stalled") as failure:
+            client.post(
+                "/v1/room-commands?q=private-query",
+                json={"text": "private-body"},
+                headers={"Authorization": "Bearer private-token"},
+            )
+    [report] = failure.value.__notes__
+    assert "Stalled request: POST /v1/room-commands after" in report
+    assert "  GET /v1/answered " in report
     assert "Server process: running" in report
-    assert report.count("Recent requests (method, path, seconds):") == 2
-    assert "Server stderr tail:" in report
-    assert "(unavailable)" in report
-
-
-def test_read_timeout_reports_the_server_stderr_tail(capsys, tmp_path):
-    log = tmp_path / "server.stderr.log"
-    log.write_text("first line\nsecond line\nlast line\n", encoding="utf-8")
-    client = _client(_TimeoutTransport(), stderr_path=log)
-    try:
-        with pytest.raises(httpx.ReadTimeout):
-            client.get("/v1/inbox")
-    finally:
-        client.close()
-    report = capsys.readouterr().err
-    assert "Server stderr tail:" in report
     assert "last line" in report
+    assert "no stack dump within 0.1 seconds" in report
+    assert "private-" not in report
+    assert report in capsys.readouterr().err
+    assert (tmp_path / "server.stall-dump").exists()
 
 
-def test_read_timeout_asks_the_child_for_a_stack_dump(tmp_path):
-    trigger = tmp_path / "server.stall-dump"
-    client = _client(_TimeoutTransport(), dump_trigger=trigger)
-    try:
-        with pytest.raises(httpx.ReadTimeout):
-            client.get("/v1/inbox")
-    finally:
-        client.close()
-    assert trigger.exists()
-
-
-def test_read_timeout_reports_an_exited_server(capsys):
+def test_report_says_the_server_exited(tmp_path):
     with (
-        _client(_TimeoutTransport(), _Process(returncode=3)) as client,
-        pytest.raises(httpx.ReadTimeout),
+        _client(tmp_path, _Process(returncode=3)) as client,
+        pytest.raises(httpx.ReadTimeout) as failure,
     ):
         client.get("/v1/inbox")
-    assert "Server process: exited 3" in capsys.readouterr().err
+    assert "Server process: exited 3" in failure.value.__notes__[0]
 
 
-def test_an_answered_request_records_its_timing_without_a_report(capsys):
-    with _client(_AnsweringTransport()) as client:
-        assert client.get("/v1/inbox").status_code == 200
+def test_a_streamed_request_is_reported_too(tmp_path):
+    with (
+        _client(tmp_path) as client,
+        pytest.raises(httpx.ReadTimeout) as failure,
+        client.stream("GET", "/v1/events"),
+    ):
+        pass
+    assert "Stalled request: GET /v1/events after" in failure.value.__notes__[0]
+
+
+def test_an_answered_request_stays_quiet(capsys, tmp_path):
+    with _client(tmp_path) as client:
+        assert client.get("/v1/answered").status_code == 200
     assert capsys.readouterr().err == ""
+    assert not (tmp_path / "server.stall-dump").exists()

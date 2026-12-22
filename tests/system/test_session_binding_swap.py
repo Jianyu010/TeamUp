@@ -1,21 +1,16 @@
-"""An owner moves a live room member between independent Codex and Claude Clients."""
+"""An owner moves a live room member between two independent Clients."""
 
 import asyncio
 import sys
 from contextlib import closing
 from uuid import uuid4
 
-import pytest
-
 from tests.scenarios._binding_handoff import Installation
 from tests.scenarios._scenario_browser import account_cli
-from tests.scenarios._stack import Api, FakeHarness, Server, new_secret
+from tests.scenarios._stack import Api, Server, new_secret
+from tests.scenarios._wake import assert_wake_session, wake_harnesses
 
 
-@pytest.mark.skipif(
-    sys.platform == "win32",
-    reason="wake over a Unix socket is POSIX-only",
-)
 def test_voluntary_session_handoff_and_owner_override(ws):
     server = Server(ws, {})
     password = new_secret()
@@ -23,23 +18,31 @@ def test_voluntary_session_handoff_and_owner_override(ws):
     server.start()
     with closing(Api(server.url, trust_env=False)) as api:
         login = {"username": "handoff", "password": password}
-        codex, claude = [
+        codex, successor = [
             Installation(
                 ws,
                 name,
                 server,
                 api.call("POST", "/v1/auth/login", json=login)["access_token"],
                 codex_mode="fallback" if name == "codex-one" else None,
-            ).start()
-            for name in ("codex-one", "claude-two")
+            )
+            for name in (
+                "codex-one",
+                "dsh-two" if sys.platform == "win32" else "claude-two",
+            )
         ]
     thread = str(uuid4())
 
     async def run():
+        async with wake_harnesses(successor) as (harness,):
+            codex.start()
+            successor.start()
+            await asyncio.wait_for(exercise(harness), 60)
+
+    async def exercise(harness):
         async with (
-            FakeHarness("successor").running() as harness,
             codex.session(thread=thread) as first,
-            claude.session(claude=harness) as second,
+            successor.session(claude=harness) as second,
         ):
             lead = await first(
                 "register", name="Release lead", description="Coordinates releases."
@@ -49,6 +52,7 @@ def test_voluntary_session_handoff_and_owner_override(ws):
             await first("get_board", room_id=room)
             await first("ack_board", room_id=room, version=1)
             initial = await second("binding_status")
+            assert_wake_session(initial, harness)
             assert initial["bound_member"] is None
             assert mid in {member["member_id"] for member in initial["account_members"]}
 
@@ -89,8 +93,8 @@ def test_voluntary_session_handoff_and_owner_override(ws):
             await codex.owner(
                 "sessions", "release", codex.name, thread, "--force-cooldown"
             )
-            await claude.owner(
-                "sessions", "bind", claude.name, harness.session_id, mid, "--no-wake"
+            await successor.owner(
+                "sessions", "bind", successor.name, harness.session_id, mid, "--no-wake"
             )
             state = await second("binding_status")
             assert (
@@ -104,4 +108,4 @@ def test_voluntary_session_handoff_and_owner_override(ws):
                 new["member_id"] != mid and (await first("list_rooms"))["rooms"] == []
             )
 
-    asyncio.run(asyncio.wait_for(run(), 60))
+    asyncio.run(run())

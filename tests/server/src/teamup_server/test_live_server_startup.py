@@ -2,7 +2,8 @@
 
 import httpx
 import pytest
-from _live_server import (
+
+from tests.server.src.teamup_server._live_server import (
     SERVER_REQUEST_TIMEOUT,
     SERVER_STARTUP_TIMEOUT,
     _await_ready,
@@ -25,9 +26,11 @@ class _Client:
         self._failures = list(failures)
         self._status = status
         self.attempts = 0
+        self.timeouts = []
 
-    def get(self, path):
+    def get(self, path, *, timeout):
         self.attempts += 1
+        self.timeouts.append(timeout)
         if self._failures:
             raise self._failures.pop(0)
         return httpx.Response(
@@ -53,6 +56,15 @@ def test_startup_wait_fails_when_the_server_never_answers():
         _await_ready(client, _Process(), 0.2)
     assert "did not start within 0.2 seconds" in str(failure.value)
     assert "last probe error: ReadTimeout" in str(failure.value)
+
+
+def test_a_probe_never_outlasts_the_startup_budget():
+    short = _Client()
+    _await_ready(short, _Process(), 0.5)
+    assert 0 < short.timeouts[0] <= 0.5
+    long = _Client()
+    _await_ready(long, _Process(), SERVER_STARTUP_TIMEOUT)
+    assert long.timeouts == [SERVER_REQUEST_TIMEOUT]
 
 
 def test_startup_wait_fails_when_the_server_exits(tmp_path):

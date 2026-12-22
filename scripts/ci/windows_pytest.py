@@ -1,0 +1,259 @@
+"""Windows pull request pytest jobs and their coverage (docs/ci/contract.md).
+
+    python3 -m scripts.ci.windows_pytest deselect
+    python3 -m scripts.ci.windows_pytest run-excluded --out results/x.excluded.jsonl \
+        [--ignore-glob GLOB] PATH...
+    python3 -m scripts.ci.windows_pytest coverage --linux FILE... --windows FILE...
+
+``deselect`` prints one ``--deselect=<node ID>`` per ``windows_exclusions.pytest`` entry.
+``run-excluded`` runs the listed IDs that fall under PATH (and not under an ignored glob),
+writing their outcome file; it writes an empty file when none do. ``coverage`` applies the
+shared ``results.windows_coverage`` rule to the outcome files. Standard library only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import os
+import posixpath
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+from scripts.ci import pytest_outcomes, results
+from scripts.ci.gate import POLICY_PATH
+
+SUITE = "pytest"
+PREFIXES = ("covered-by:", "no-equivalent:")
+# The options every Windows pytest step uses; pr.yml's main steps spell out the same ones
+# (tests/scripts/ci/test_windows_pytest.py checks that they match).
+PYTEST_OPTIONS = (
+    "-v", "-rfEs", "--continue-on-collection-errors", "-o", "faulthandler_timeout=300",
+    "-p", "no:cacheprovider",
+)
+
+
+def _file(node: str) -> str:
+    return node.split("::", 1)[0]
+
+
+def under(node: str, paths: list[str], ignore_globs: list[str]) -> bool:
+    """Whether a node ID's file is one of ``paths`` or below one, and not ignored."""
+    file = posixpath.normpath(_file(node))
+    for path in paths:
+        root = posixpath.normpath(path.replace("\\", "/"))
+        if root == "." or file == root or file.startswith(root + "/"):
+            return not any(fnmatch.fnmatch(file, glob) for glob in ignore_globs)
+    return False
+
+
+def listed(policy: Path) -> dict[str, Any]:
+    exclusions = results.windows_exclusions(SUITE, policy)
+    return exclusions if isinstance(exclusions, dict) else {}
+
+
+def covered_by(reason: Any) -> list[str]:
+    """The nodes a ``covered-by: <node>[, <node>...] (why)`` reason names; empty if none."""
+    if not (isinstance(reason, str) and reason.startswith("covered-by:")):
+        return []
+    nodes: list[str] = []
+    current: list[str] = []
+    depth = 0
+    for char in reason[len("covered-by:"):]:
+        if depth == 0 and char == "(" and current and current[-1] == " ":
+            break  # the "(why)" after the last node
+        if depth == 0 and char == ",":
+            nodes.append("".join(current))
+            current = []
+            continue
+        depth += {"[": 1, "]": -1}.get(char, 0)
+        current.append(char)
+    nodes.append("".join(current))
+    return [node.strip() for node in nodes if node.strip()]
+
+
+def coverage(
+    linux: dict[str, str], windows: dict[str, str], exclusions: Any
+) -> list[dict[str, Any]]:
+    """Error entries for Windows pytest coverage, by the shared rule plus the pytest checks."""
+    issues: list[dict[str, Any]] = []
+    if not isinstance(exclusions, dict):
+        return results.windows_coverage([], [], exclusions)
+    malformed = sorted(
+        id_
+        for id_, reason in exclusions.items()
+        if not (isinstance(reason, str) and reason.startswith(PREFIXES))
+    )
+    if malformed:
+        issues.append(
+            results._windows_issue(
+                "windows-exclusions",
+                "Windows exclusions",
+                "reason must start with covered-by: or no-equivalent: for "
+                + ", ".join(malformed),
+            )
+        )
+    wellformed = {id_: reason for id_, reason in exclusions.items() if id_ not in malformed}
+    unverified = sorted(
+        f"{id_} (covered by {', '.join(nodes) or 'nothing'})"
+        for id_, reason in wellformed.items()
+        if reason.startswith("covered-by:")
+        and (
+            not (nodes := covered_by(reason))
+            or any(windows.get(node) != "pass" for node in nodes)
+        )
+    )
+    if unverified:
+        issues.append(
+            results._windows_issue(
+                "windows-exclusions",
+                "Windows exclusions",
+                "covering test did not pass on Windows in this run: " + ", ".join(unverified),
+            )
+        )
+    odd = pytest_outcomes.platform_specific([*linux, *windows])
+    if odd:
+        issues.append(
+            results._windows_issue(
+                "windows-node-ids",
+                "Windows node IDs",
+                "node ID contains a temporary or drive path: " + ", ".join(odd),
+            )
+        )
+    issues += results.windows_coverage(
+        [{"id": node, "status": status} for node, status in sorted(linux.items())],
+        [{"id": node, "status": status} for node, status in sorted(windows.items())],
+        wellformed,
+    )
+    return issues
+
+
+def uncovered(
+    linux: dict[str, str],
+    windows: dict[str, str],
+    listed_ids: set[str],
+    by_file: dict[Path, dict[str, str]],
+) -> list[tuple[str, str, str]]:
+    """Linux-run nodes with no Windows run and no entry: node, Windows status, source files."""
+    sources_by_file: dict[str, set[str]] = {}
+    for path, nodes in by_file.items():
+        for other in nodes:
+            sources_by_file.setdefault(_file(other), set()).add(path.name)
+    rows = []
+    for node in sorted(linux):
+        if linux[node] not in results.RAN or node in listed_ids:
+            continue
+        status = windows.get(node, "missing")
+        if status in results.RAN:
+            continue
+        sources = sorted(sources_by_file.get(_file(node), ()))
+        rows.append((node, status, ", ".join(sources) or "no Windows outcome file"))
+    return rows
+
+
+def _deselect(args: argparse.Namespace) -> int:
+    for node in sorted(listed(args.policy)):
+        print(f"--deselect={node}")
+    return 0
+
+
+def collected(paths: list[str], ignore_globs: list[str]) -> set[str]:
+    """Node IDs pytest collects under the job's paths (ignoring the job's globs).
+
+    Exit 1 (some modules failed to collect) keeps what was collected and shows why; any
+    other failure raises, so a broken collection never passes for "nothing to run".
+    """
+    command = [
+        sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider",
+        "--continue-on-collection-errors", *(f"--ignore-glob={glob}" for glob in ignore_globs),
+        *paths,
+    ]
+    result = subprocess.run(command, capture_output=True, text=True, check=False)
+    nodes = {line.strip() for line in result.stdout.splitlines() if "::" in line}
+    if result.returncode in (0, 5):
+        return nodes
+    sys.stderr.write(result.stdout[-4000:] + result.stderr[-4000:])
+    if result.returncode == 1 and nodes:
+        print("::warning::Some test modules failed to collect; their listed IDs are not run.")
+        return nodes
+    raise RuntimeError(f"pytest --collect-only exited {result.returncode}")
+
+
+def _run_excluded(args: argparse.Namespace) -> int:
+    wanted = sorted(
+        node for node in listed(args.policy) if under(node, args.paths, args.ignore_glob)
+    )
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text("", encoding="utf-8")  # present even if the step is stopped early
+    # pytest refuses the whole call when one node ID is not collected, so a listed ID this
+    # platform never generates would stop the others from running.
+    try:
+        present = collected(args.paths, args.ignore_glob) if wanted else set()
+    except RuntimeError as error:
+        print(f"::error::Listed IDs not run: {error}")
+        return 1
+    for node in sorted(set(wanted) - present):
+        print(f"Not collected here, so not run: {node}")
+    nodes = [node for node in wanted if node in present]
+    if not nodes:
+        print("No collected windows_exclusions.pytest entries under these paths.")
+        return 0
+    command = [
+        # A dump at 120 s still prints inside the excluded step's 5-minute limit.
+        sys.executable, "-m", "pytest", *PYTEST_OPTIONS, "-o", "faulthandler_timeout=120",
+        "-p", "scripts.ci.pytest_outcomes", f"--outcomes-file={out}", *nodes,
+    ]
+    return subprocess.call(command)
+
+
+def _coverage(args: argparse.Namespace) -> int:
+    try:
+        linux = pytest_outcomes.read(args.linux)
+        by_file = {path: pytest_outcomes.read([path]) for path in args.windows}
+    except ValueError as exc:
+        print(f"::error::outcome file missing or unreadable: {exc}")
+        return 1
+    windows = pytest_outcomes.merge(*by_file.values())
+    exclusions = results.windows_exclusions(SUITE, args.policy)
+    issues = coverage(linux, windows, exclusions)
+    listed_ids = set(exclusions) if isinstance(exclusions, dict) else set()
+    rows = uncovered(linux, windows, listed_ids, by_file)
+    # One line per node: error details are capped, so the full list lives here.
+    for node, status, sources in rows:
+        print(f"uncovered: {node} (Windows: {status}; file in: {sources})")
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary and rows:
+        with open(summary, "a", encoding="utf-8") as handle:
+            handle.write("### Linux tests with no Windows result\n\n"
+                         "| Node ID | Windows | Windows outcome file |\n|---|---|---|\n")
+            handle.writelines(f"| `{node.replace('|', '\\|')}` | {status} | {sources} |\n"
+                              for node, status, sources in rows)
+    for issue in issues:
+        print(f"::error::{issue['title']}: {issue['detail']}")
+    print(f"Linux nodes: {len(linux)}; Windows nodes: {len(windows)}; errors: {len(issues)}")
+    return 1 if issues else 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--policy", type=Path, default=POLICY_PATH)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("deselect").set_defaults(run=_deselect)
+    excluded = commands.add_parser("run-excluded")
+    excluded.add_argument("--out", required=True)
+    excluded.add_argument("--ignore-glob", action="append", default=[])
+    excluded.add_argument("paths", nargs="+")
+    excluded.set_defaults(run=_run_excluded)
+    cover = commands.add_parser("coverage")
+    cover.add_argument("--linux", type=Path, nargs="+", required=True)
+    cover.add_argument("--windows", type=Path, nargs="+", required=True)
+    cover.set_defaults(run=_coverage)
+    args = parser.parse_args(argv)
+    return int(args.run(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

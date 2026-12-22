@@ -1,0 +1,341 @@
+"""Pytest outcome files and the Windows pull request coverage rule (docs/ci/contract.md)."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
+
+import pytest
+
+from scripts.ci import pytest_outcomes, windows_pytest
+
+ROOT = Path(__file__).resolve().parents[3]
+
+SAMPLE = '''
+import pytest
+
+@pytest.mark.parametrize("value", ["a/b", "1.5", "x::y"])
+def test_param(value):
+    assert value
+
+def test_pass():
+    pass
+
+@pytest.mark.skip(reason="no")
+def test_skip():
+    pass
+
+@pytest.mark.xfail(reason="known")
+def test_xfail():
+    assert False
+
+@pytest.mark.xfail(reason="fixed", strict=True)
+def test_strict_xpass():
+    pass
+
+@pytest.mark.xfail(reason="fixed")
+def test_loose_xpass():
+    pass
+
+def test_fail():
+    assert False
+
+@pytest.fixture
+def broken_setup():
+    raise RuntimeError("setup")
+
+def test_setup_error(broken_setup):
+    pass
+
+@pytest.fixture
+def broken_teardown():
+    yield
+    raise RuntimeError("teardown")
+
+def test_teardown_error(broken_teardown):
+    pass
+'''
+
+
+def _run(tmp_path: Path) -> dict[str, str]:
+    folder = tmp_path / "suite"
+    folder.mkdir()
+    (folder / "test_sample.py").write_text(textwrap.dedent(SAMPLE), encoding="utf-8")
+    out = tmp_path / "out.jsonl"
+    (tmp_path / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+         "-p", "scripts.ci.pytest_outcomes", f"--outcomes-file={out}",
+         "--rootdir", str(tmp_path), "-c", str(tmp_path / "pytest.ini"), str(folder)],
+        cwd=ROOT, env={**__import__("os").environ, "PYTHONPATH": str(ROOT)},
+        capture_output=True, check=False,
+    )
+    return pytest_outcomes.read([out])
+
+
+def test_a_real_run_records_one_result_per_node_by_the_worst_phase(tmp_path):
+    results = _run(tmp_path)
+    by_name = {node.split("::", 1)[1]: outcome for node, outcome in results.items()}
+    assert by_name == {
+        "test_param[a/b]": "pass",
+        "test_param[1.5]": "pass",
+        "test_param[x::y]": "pass",
+        "test_pass": "pass",
+        "test_skip": "skip",
+        "test_xfail": "skip",
+        "test_strict_xpass": "fail",
+        "test_loose_xpass": "pass",
+        "test_fail": "fail",
+        "test_setup_error": "error",
+        "test_teardown_error": "fail",
+    }
+    # Node IDs use "/" and carry no temporary path, so both platforms produce the same key.
+    assert all(node.startswith("suite/test_sample.py::") for node in results)
+    assert pytest_outcomes.platform_specific(results) == []
+
+
+def test_a_passed_setup_without_a_call_is_an_error():
+    phases = [{"nodeid": "t.py::a", "when": "setup", "outcome": "pass"}]
+    assert pytest_outcomes.node_results(phases) == {"t.py::a": "error"}
+
+
+def test_merge_keeps_the_worst_result_for_a_node_seen_by_two_jobs():
+    assert pytest_outcomes.merge({"t.py::a": "pass"}, {"t.py::a": "fail"}) == {"t.py::a": "fail"}
+
+
+def test_a_missing_or_unreadable_outcome_file_is_refused(tmp_path):
+    with pytest.raises(ValueError):
+        pytest_outcomes.read([tmp_path / "absent.jsonl"])
+    bad = tmp_path / "bad.jsonl"
+    bad.write_text("{not json\n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        pytest_outcomes.read([bad])
+    odd = tmp_path / "odd.jsonl"
+    odd.write_text(json.dumps({"nodeid": "a", "when": "call", "outcome": "weird"}) + "\n")
+    with pytest.raises(ValueError):
+        pytest_outcomes.read([odd])
+
+
+@pytest.mark.parametrize(
+    "node",
+    [
+        "t.py::test[C:\\Users\\r\\AppData\\Local\\Temp\\pytest-of-r\\x]",
+        "t.py::test[/tmp/pytest-of-runner/x]",
+        "t.py::test[D:\\a\\_temp\\pytest-0\\x]",
+        "t.py::test[/var/folders/ab/x]",
+        "t.py::test[/tmp/tmpab12cd]",
+    ],
+    ids=["appdata-temp", "pytest-of", "runner-temp", "var-folders", "mkdtemp"],
+)
+def test_a_node_id_with_a_runtime_temporary_path_is_flagged(node):
+    assert pytest_outcomes.platform_specific([node, "t.py::fine[a/b]"]) == [node]
+
+
+def test_a_literal_path_parameter_is_the_same_everywhere_and_allowed():
+    literal = ["t.py::test[C:/x]", "t.py::test[D:\\a]", "t.py::test[/tmp/x]"]
+    assert pytest_outcomes.platform_specific(literal) == []
+
+
+def _details(issues):
+    return " | ".join(issue["detail"] for issue in issues)
+
+
+def test_coverage_is_clean_when_windows_matches_linux():
+    linux = {"t.py::a": "pass", "t.py::b": "skip"}
+    assert windows_pytest.coverage(linux, {"t.py::a": "pass"}, {}) == []
+
+
+def test_a_linux_pass_missing_or_skipped_on_windows_is_an_error():
+    linux = {"t.py::a": "pass", "t.py::b": "pass"}
+    issues = windows_pytest.coverage(linux, {"t.py::b": "skip"}, {})
+    assert "missing or skipped: t.py::a, t.py::b" in _details(issues)
+
+
+def test_a_windows_failure_counts_as_run_and_is_left_to_its_own_job():
+    assert windows_pytest.coverage({"t.py::a": "pass"}, {"t.py::a": "fail"}, {}) == []
+
+
+def test_an_excluded_test_may_fail_and_a_passing_one_warns(capsys):
+    linux = {"t.py::a": "pass", "t.py::b": "pass"}
+    windows = {"t.py::a": "fail", "t.py::b": "pass"}
+    exclusions = {"t.py::a": "no-equivalent: Linux only", "t.py::b": "no-equivalent: was broken"}
+    assert windows_pytest.coverage(linux, windows, exclusions) == []
+    assert "t.py::b passes on Windows" in capsys.readouterr().out
+
+
+def test_an_excluded_id_that_linux_did_not_report_is_an_error():
+    issues = windows_pytest.coverage({}, {}, {"t.py::gone": "no-equivalent: x"})
+    assert "t.py::gone (not reported by Linux)" in _details(issues)
+
+
+def test_a_reason_without_a_known_prefix_is_an_error_and_does_not_exclude():
+    issues = windows_pytest.coverage({"t.py::a": "pass"}, {}, {"t.py::a": "because"})
+    details = _details(issues)
+    assert "must start with covered-by: or no-equivalent: for t.py::a" in details
+    assert "missing or skipped: t.py::a" in details
+
+
+def test_a_covering_test_must_pass_on_windows_in_the_same_run():
+    linux = {"t.py::a": "pass", "t.py::cover": "pass"}
+    exclusions = {"t.py::a": "covered-by: t.py::cover (why)"}
+    ok = windows_pytest.coverage(linux, {"t.py::cover": "pass"}, exclusions)
+    assert ok == []
+    issues = windows_pytest.coverage(linux, {"t.py::cover": "fail"}, exclusions)
+    assert "t.py::a (covered by t.py::cover" in _details(issues)
+
+
+@pytest.mark.parametrize(
+    ("node", "expected"),
+    [
+        ("tests/server/x/test_a.py::t", True),
+        ("tests/server/x/test_member_a.py::t", False),
+        ("tests/serverx/test_a.py::t", False),
+        ("tests/client/test_a.py::t", False),
+    ],
+)
+def test_run_excluded_only_takes_ids_under_the_job_paths(node, expected):
+    assert windows_pytest.under(node, ["tests/server"], ["*test_member_*.py"]) is expected
+
+
+@pytest.mark.parametrize("path", [".", "./tests/server", "tests/server/", ".\\tests\\server"])
+def test_run_excluded_accepts_the_usual_path_spellings(path):
+    assert windows_pytest.under("tests/server/x/test_a.py::t", [path], []) is True
+
+
+def test_a_failed_collection_is_not_reported_as_nothing_to_run(tmp_path, monkeypatch, capsys):
+    policy = tmp_path / "policy.json"
+    policy.write_text(json.dumps({"windows_exclusions": {"pytest": {
+        "suite/test_x.py::t": "no-equivalent: x"}}}))
+    (tmp_path / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    code = windows_pytest.main(["--policy", str(policy), "run-excluded", "--out",
+                                str(tmp_path / "x.jsonl"), "suite"])
+    assert code == 1
+    assert "pytest --collect-only exited 4" in capsys.readouterr().out
+
+
+def test_run_excluded_writes_an_empty_file_when_no_listed_id_applies(tmp_path):
+    policy = tmp_path / "policy.json"
+    policy.write_text(json.dumps({"windows_exclusions": {"pytest": {
+        "tests/server/test_a.py::t": "no-equivalent: x"}}}))
+    out = tmp_path / "x.excluded.jsonl"
+    code = windows_pytest.main(["--policy", str(policy), "run-excluded", "--out", str(out),
+                                "tests/client"])
+    assert code == 0
+    assert out.read_text() == ""
+
+
+def test_coverage_command_fails_on_a_missing_file(tmp_path, capsys):
+    linux = tmp_path / "linux.jsonl"
+    linux.write_text("")
+    code = windows_pytest.main(["coverage", "--linux", str(linux),
+                                "--windows", str(tmp_path / "absent.jsonl")])
+    assert code == 1
+    assert "missing or unreadable" in capsys.readouterr().out
+
+
+def test_the_checked_in_exclusions_are_well_formed():
+    exclusions = windows_pytest.listed(ROOT / ".github/ci/policy.json")
+    assert exclusions
+    for node, reason in exclusions.items():
+        assert "::" in node and node.startswith("tests/")
+        assert reason.startswith(windows_pytest.PREFIXES), node
+        if reason.startswith("covered-by:"):
+            assert all("::" in node for node in windows_pytest.covered_by(reason))
+            assert windows_pytest.covered_by(reason)
+
+
+def test_the_windows_steps_use_the_shared_options_and_fit_the_job_limit():
+    workflow = (ROOT / ".github/workflows/pr.yml").read_text(encoding="utf-8")
+    options = " ".join(windows_pytest.PYTEST_OPTIONS[:-2])
+    windows = workflow.split("# Native Windows layer 3", 1)[1].split("windows-javascript:", 1)[0]
+    assert windows.count(f"python -m pytest {options}") == 8
+    assert windows.count("-p no:cacheprovider") == 8
+    # main step 20 + excluded step 5 + setup fit inside #599's 30-minute pull request limit.
+    assert windows.count("    timeout-minutes: 30\n") == 8
+    assert windows.count("        timeout-minutes: 20\n") == 8
+    assert windows.count("        timeout-minutes: 5\n") == 8
+
+
+def test_coverage_lists_every_uncovered_node_on_its_own_line(tmp_path, capsys, monkeypatch):
+    nodes = [f"tests/a/test_{i:02d}.py::test_long_name_{'x' * 80}" for i in range(40)]
+    linux = tmp_path / "linux.jsonl"
+    linux.write_text("".join(
+        json.dumps({"nodeid": n, "when": w, "outcome": "pass"}) + "\n"
+        for n in nodes for w in ("setup", "call", "teardown")))
+    windows = tmp_path / "windows-unit.jsonl"
+    windows.write_text("".join(
+        json.dumps({"nodeid": n, "when": "setup", "outcome": "skip"}) + "\n" for n in nodes[1:]))
+    policy = tmp_path / "policy.json"
+    policy.write_text(json.dumps({"windows_exclusions": {"pytest": {}}}))
+    summary = tmp_path / "summary.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    code = windows_pytest.main(["--policy", str(policy), "coverage", "--linux", str(linux),
+                                "--windows", str(windows)])
+    out = capsys.readouterr().out
+    assert code == 1
+    assert f"uncovered: {nodes[0]} (Windows: missing; file in: no Windows outcome file)" in out
+    for node in nodes[1:]:
+        assert f"uncovered: {node} (Windows: skip; file in: windows-unit.jsonl)" in out
+    assert summary.read_text().count("| `tests/a/") == 40
+
+
+def test_every_node_a_covered_by_reason_names_must_pass_on_windows():
+    reason = "covered-by: t.py::one, t.py::two[a/b] (why, with a comma)"
+    assert windows_pytest.covered_by(reason) == ["t.py::one", "t.py::two[a/b]"]
+    linux = {"t.py::a": "pass", "t.py::one": "pass", "t.py::two[a/b]": "pass"}
+    exclusions = {"t.py::a": reason}
+    both = {"t.py::one": "pass", "t.py::two[a/b]": "pass"}
+    assert windows_pytest.coverage(linux, both, exclusions) == []
+    issues = windows_pytest.coverage(linux, {**both, "t.py::two[a/b]": "skip"}, exclusions)
+    assert "t.py::a (covered by t.py::one, t.py::two[a/b])" in _details(issues)
+
+
+def test_run_excluded_skips_ids_this_platform_never_collects(tmp_path, monkeypatch):
+    folder = tmp_path / "suite"
+    folder.mkdir()
+    (folder / "test_x.py").write_text("def test_real():\n    pass\n", encoding="utf-8")
+    real, ghost = "suite/test_x.py::test_real", "suite/test_x.py::test_ghost[True]"
+    policy = tmp_path / "policy.json"
+    policy.write_text(json.dumps({"windows_exclusions": {"pytest": {
+        real: "no-equivalent: x", ghost: "no-equivalent: never generated here"}}}))
+    (tmp_path / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PYTHONPATH", str(ROOT))
+    out = tmp_path / "x.excluded.jsonl"
+    code = windows_pytest.main(["--policy", str(policy), "run-excluded", "--out", str(out),
+                                "suite"])
+    assert code == 0
+    assert pytest_outcomes.read([out]) == {real: "pass"}
+
+
+def test_covered_by_keeps_parameters_with_spaces_and_brackets():
+    reason = "covered-by: t.py::a[x y], t.py::b[(1)] (why)"
+    assert windows_pytest.covered_by(reason) == ["t.py::a[x y]", "t.py::b[(1)]"]
+
+
+def test_covered_by_keeps_commas_and_parentheses_inside_parameters():
+    reason = "covered-by: t.py::a[x, y], t.py::b[foo (bar)] (why, with a comma)"
+    assert windows_pytest.covered_by(reason) == ["t.py::a[x, y]", "t.py::b[foo (bar)]"]
+
+
+def test_windows_checks_cannot_fail_the_ci_run_until_they_are_required():
+    """The merge gate fails a PR whose CI run fails (gate.tier1_workflow_failed), so an
+    informational job must not be able to fail the run; a required one must be able to."""
+    import json as _json
+    import re
+
+    workflow = (ROOT / ".github/workflows/pr.yml").read_text(encoding="utf-8")
+    required = set(_json.loads((ROOT / ".github/ci/policy.json").read_text())["required_checks"])
+    jobs = re.split(r"\n  (?=[a-z][a-z0-9-]*:\n)", workflow.split("\njobs:\n", 1)[1])
+    windows = {}
+    for job in jobs:
+        name = re.search(r"^    name: (.+)$", job, re.MULTILINE)
+        if name and "Windows" in name.group(1):
+            windows[name.group(1).strip()] = "\n    continue-on-error: true" in job
+    assert len(windows) == 10
+    for name, informational in windows.items():
+        assert informational is (name not in required), name

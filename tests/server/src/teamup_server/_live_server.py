@@ -4,26 +4,78 @@ Kept out of ``test_contract`` so the tests that exercise these pieces do not
 import a test module.
 """
 
+import os
 import sys
 from collections import deque
+from contextlib import contextmanager
+from pathlib import Path
 from time import monotonic, sleep
 
 import httpx
 import pytest
 
+from tests._env import PROCESS_START_TIMEOUT
+from tests._source import ROOT
+
 # Starting the Server subprocess is dominated by imports (about 1.9 s on
 # Windows) and database setup: measured cold starts on Windows took 2.1 s to
 # 3.8 s, so a 5 s readiness limit left almost no headroom on a loaded runner.
 # No product contract sets a startup budget, so waiting for the Server to
-# answer has its own bounded budget, and a Server that never answers still
-# fails the test.
-SERVER_STARTUP_TIMEOUT = 30.0
+# answer has its own bounded budget, shared by every test that waits for a
+# process to start, and a Server that never answers still fails the test.
+SERVER_STARTUP_TIMEOUT = PROCESS_START_TIMEOUT
 # One request keeps httpx's default budget, so a request that stalls partway
 # through a run still fails instead of waiting for the startup wait.
 SERVER_REQUEST_TIMEOUT = 5.0
 
-# Large enough for a whole faulthandler dump from the stall watcher.
-_STDERR_TAIL_BYTES = 65536
+_STDERR_TAIL_BYTES = 4000
+
+# The test-only stall watcher for a child process; see _stall_watch/sitecustomize.py.
+STALL_DUMP_FLAG = "TEAMUP_TEST_SERVER_STALL_DUMP"
+STALL_TRIGGER_ENV = "TEAMUP_TEST_SERVER_STALL_TRIGGER"
+STALL_WATCH = Path(__file__).resolve().parents[2] / "_stall_watch"
+# How long a failing test waits for the child to write its stacks. It runs only
+# after a request has already timed out, so it changes no test budget.
+_DUMP_WAIT_SECONDS = 5.0
+_REQUEST_HISTORY = 10
+
+
+def stall_dump_armed():
+    return os.environ.get(STALL_DUMP_FLAG) == "1"
+
+
+def stall_watch_env(env, trigger):
+    """``env`` for a child that dumps its stacks when ``trigger`` appears."""
+    path = env.get("PYTHONPATH")
+    return env | {
+        "PYTHONPATH": os.pathsep.join(filter(None, (path, str(STALL_WATCH)))),
+        STALL_DUMP_FLAG: "1",
+        STALL_TRIGGER_ENV: str(trigger),
+    }
+
+
+def request_stack_dump(trigger):
+    """Ask the child for its stacks and return them, or say why there are none."""
+    trigger, output = Path(trigger), Path(f"{trigger}.out")
+    try:
+        output.unlink(missing_ok=True)
+        trigger.touch()
+    except OSError as error:
+        return f"(could not ask for a stack dump: {type(error).__name__})"
+    deadline = monotonic() + _DUMP_WAIT_SECONDS
+    # The watcher removes the trigger once the dump is complete.
+    while trigger.exists():
+        if monotonic() >= deadline:
+            return (
+                f"(no stack dump within {_DUMP_WAIT_SECONDS:g} seconds: the child "
+                "has exited, is paused, or holds the interpreter lock)"
+            )
+        sleep(0.02)
+    try:
+        text = output.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return "(stack dump unavailable)"
+    return text.replace(str(ROOT), "<repo>")
 
 
 def _stderr_tail(path):
@@ -54,76 +106,69 @@ class _TailClient(httpx.Client):
         super().__init__(*args, **kwargs)
         self._stderr_path = stderr_path
 
-    def request(self, *args, **kwargs):
+    def send(self, *args, **kwargs):
+        # Every request goes through here, including the ones ``stream`` opens.
+        with self._reporting():
+            return super().send(*args, **kwargs)
+
+    @contextmanager
+    def stream(self, *args, **kwargs):
+        # The body is read after ``send`` returns, inside the caller's block.
+        with self._reporting(), super().stream(*args, **kwargs) as response:
+            yield response
+
+    @contextmanager
+    def _reporting(self):
         try:
-            return super().request(*args, **kwargs)
+            yield
         except httpx.ReadTimeout as error:
-            note = f"Server stderr tail:\n{_stderr_tail(self._stderr_path) or '(empty)'}"
-            error.add_note(note)
-            print(note, file=sys.stderr)
+            if not getattr(error, "__notes__", None):
+                note = self._report(error)
+                error.add_note(note)
+                print(note, file=sys.stderr)
             raise
 
+    def _report(self, error):
+        return f"Server stderr tail:\n{_stderr_tail(self._stderr_path) or '(empty)'}"
 
-_REQUEST_HISTORY = 20
-_WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
-
-def _stall_report(method, url, duration, history, process, stderr_path):
-    """Describe a request that timed out, for the failing test's output."""
-    path = "write (takes the in-process write lock)" if method in _WRITE_METHODS else "read"
-    state = "running" if process.poll() is None else f"exited {process.poll()}"
-    lines = [
-        f"Stalled request: {method} {url} after {duration:.2f}s",
-        f"Request path: {path}",
-        f"Server process: {state}",
-        "Recent requests (method, path, seconds):",
-    ]
-    lines.extend(
-        f"  {entry[0]} {entry[1]} {entry[2]:.2f}" for entry in list(history)[-10:]
-    )
-    lines.append("Server stderr tail:")
-    lines.append(_stderr_tail(stderr_path) or "(empty)")
-    return "\n".join(lines)
+def _described(request):
+    """Method and path only: a query string or body can carry message text."""
+    return f"{request.method} {request.url.path}"
 
 
 class _TimedClient(_TailClient):
-    """A test client that times every request and reports a read timeout."""
+    """With the watcher armed, a read timeout also reports the Server's stacks."""
 
-    def __init__(self, *args, process, dump_trigger=None, **kwargs):
-        super().__init__(*args, **kwargs)
+    def watch(self, process, dump_trigger):
         self._process = process
         self._dump_trigger = dump_trigger
         self._history = deque(maxlen=_REQUEST_HISTORY)
 
-    def _request_dump(self):
-        """Ask the Server child for a stack dump, then give it a moment."""
-        if self._dump_trigger is None:
-            return
-        try:
-            with open(self._dump_trigger, "w", encoding="utf-8"):
-                pass
-        except OSError:
-            return
-        sleep(1.0)
-
-    def request(self, *args, **kwargs):
-        method = args[0] if args else kwargs.get("method", "")
-        url = args[1] if len(args) > 1 else kwargs.get("url", "")
-        started = monotonic()
-        try:
-            response = super().request(*args, **kwargs)
-        except httpx.ReadTimeout as error:
-            duration = monotonic() - started
-            self._history.append((method, str(url), duration))
-            self._request_dump()
-            report = _stall_report(
-                method, str(url), duration, self._history, self._process, self._stderr_path
-            )
-            error.add_note(report)
-            print(report, file=sys.stderr)
-            raise
-        self._history.append((method, str(url), monotonic() - started))
+    def send(self, request, *args, **kwargs):
+        started = request.extensions["teamup_test_started"] = monotonic()
+        response = super().send(request, *args, **kwargs)
+        self._history.append((_described(request), monotonic() - started))
         return response
+
+    def _report(self, error):
+        request = error.request
+        waited = monotonic() - request.extensions["teamup_test_started"]
+        # Read the tail before asking for the dump, which also goes to stderr.
+        tail = super()._report(error)
+        exit_code = self._process.poll()
+        state = "running" if exit_code is None else f"exited {exit_code}"
+        return "\n".join(
+            [
+                f"Stalled request: {_described(request)} after {waited:.2f}s",
+                f"Server process: {state}",
+                "Earlier requests (method, path, seconds):",
+                *(f"  {name} {seconds:.2f}" for name, seconds in self._history),
+                tail,
+                "Server stacks at the timeout:",
+                request_stack_dump(self._dump_trigger),
+            ]
+        )
 
 
 def _await_ready(client, process, timeout):
@@ -132,7 +177,11 @@ def _await_ready(client, process, timeout):
     last_error = None
     while monotonic() < deadline and process.poll() is None:
         try:
-            response = client.get("/v1/members/me")
+            # The last probe gets only the time that is left of the startup budget.
+            left = max(deadline - monotonic(), 0.1)
+            response = client.get(
+                "/v1/members/me", timeout=min(SERVER_REQUEST_TIMEOUT, left)
+            )
         except httpx.TransportError as error:
             # Not listening yet, or still starting once the socket is bound.
             last_error = type(error).__name__

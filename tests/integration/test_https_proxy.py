@@ -28,6 +28,7 @@ from test_loop import (
     tcp_is_ready,
     tool,
     wait_for,
+    wait_for_start,
 )
 
 from tests._env import minimal_env
@@ -261,7 +262,7 @@ async def https_exchange(root):
                 },
                 root / "caddy.log",
             ) as proxy:
-                wait_for(lambda: tcp_is_ready(app_port), server)
+                wait_for_start(lambda: tcp_is_ready(app_port), server)
                 wait_for_https(origin, trusted, proxy)
 
                 async with httpx.AsyncClient(

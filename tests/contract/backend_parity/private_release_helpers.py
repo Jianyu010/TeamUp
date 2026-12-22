@@ -17,7 +17,7 @@ import httpx
 import uvicorn
 from teamup_server.main import create_app
 
-from tests._env import assert_isolated_drivers, minimal_env
+from tests._env import PROCESS_START_TIMEOUT, assert_isolated_drivers, minimal_env
 from tests._source import CLIENT_PYTHONPATH, ROOT
 from tests.integration.test_loop import (
     Developer,
@@ -354,7 +354,7 @@ async def native_endpoint(developer):
         capture_output=True,
         text=True,
         check=True,
-        timeout=15,
+        timeout=PROCESS_START_TIMEOUT,
         cwd=ROOT,
     )
     return result.stdout.splitlines()[0]

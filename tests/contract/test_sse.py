@@ -15,7 +15,7 @@ from time import monotonic, sleep
 import httpx
 import pytest
 
-from tests._env import minimal_env
+from tests._env import PROCESS_START_TIMEOUT, minimal_env
 from tests._private import private_data_dir
 from tests._source import SERVER_PYTHONPATH
 
@@ -58,7 +58,7 @@ def live_server(db_path):
         ) as client,
     ):
         try:
-            deadline = monotonic() + 10
+            deadline = monotonic() + PROCESS_START_TIMEOUT
             while monotonic() < deadline and process.poll() is None:
                 try:
                     client.get("/v1/members/me")

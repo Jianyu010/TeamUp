@@ -18,7 +18,7 @@ from test_loop import (
     process,
     tcp_is_ready,
     tool,
-    wait_for,
+    wait_for_start,
 )
 from test_wake import (
     InstallDeveloper,
@@ -104,7 +104,7 @@ async def run_kimi_wake(root, port):
             ) as server,
             alice.daemon(), bob.daemon(),
         ):
-            wait_for(lambda: tcp_is_ready(port), server)
+            wait_for_start(lambda: tcp_is_ready(port), server)
             async with (
                 alice.agent() as sender,
                 bob.agent({"TEAMUP_KIMI_CONVERSATION": first}, identity_source=None) as reviewer,
@@ -188,7 +188,7 @@ def test_kimi_lease_survives_client_restart_without_an_mcp_call():
                 ) as server,
                 alice.daemon(),
             ):
-                wait_for(lambda: tcp_is_ready(port), server)
+                wait_for_start(lambda: tcp_is_ready(port), server)
                 async with alice.agent() as sender:
                     _, room_id = await register_sender(sender, "Kimi restart")
                     with bob.daemon():

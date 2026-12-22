@@ -111,6 +111,7 @@ class NoticeStore:
         self._db = db
         with db:
             db.execute("PRAGMA synchronous = FULL")
+            db.execute("BEGIN IMMEDIATE")
             db.execute("""
                 CREATE TABLE IF NOT EXISTS notices (
                     binding_scope TEXT NOT NULL,
@@ -118,6 +119,14 @@ class NoticeStore:
                     room_id TEXT NOT NULL,
                     message_id INTEGER NOT NULL,
                     sender_member_id TEXT NOT NULL,
+                    state TEXT NOT NULL DEFAULT 'shown'
+                        CHECK (state IN ('pending', 'shown', 'delivered', 'failed')),
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    preview TEXT NOT NULL DEFAULT '',
+                    harness_state TEXT DEFAULT 'skipped',
+                    delivery_epoch INTEGER NOT NULL DEFAULT 1,
+                    redeliver_count INTEGER NOT NULL DEFAULT 0,
+                    completed_on_server INTEGER NOT NULL DEFAULT 0,
                     PRIMARY KEY (binding_scope, event_id)
                 ) WITHOUT ROWID
             """)
@@ -129,6 +138,12 @@ class NoticeStore:
                     dm_id TEXT NOT NULL,
                     message_id INTEGER NOT NULL,
                     sender_member_id TEXT NOT NULL,
+                    state TEXT NOT NULL DEFAULT 'shown'
+                        CHECK (state IN ('pending', 'shown', 'delivered', 'failed')),
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    harness_state TEXT DEFAULT 'skipped',
+                    delivery_epoch INTEGER NOT NULL DEFAULT 1,
+                    seen INTEGER NOT NULL DEFAULT 1,
                     PRIMARY KEY (binding_scope, event_id)
                 ) WITHOUT ROWID
             """)
@@ -185,7 +200,15 @@ class NoticeStore:
                     submission_id TEXT,
                     server_tracked INTEGER NOT NULL,
                     notice_read INTEGER NOT NULL DEFAULT 0,
-                    attempt INTEGER NOT NULL DEFAULT 1
+                    attempt INTEGER NOT NULL DEFAULT 1,
+                    batch_revision INTEGER NOT NULL DEFAULT 0,
+                    batch_sealed INTEGER NOT NULL DEFAULT 0,
+                    candidate_writing INTEGER NOT NULL DEFAULT 0,
+                    control_digest TEXT,
+                    unresolved_since REAL,
+                    confirmed TEXT,
+                    candidate TEXT,
+                    earlier TEXT NOT NULL DEFAULT '[]'
                 ) WITHOUT ROWID
             """)
             db.execute("""
@@ -221,6 +244,7 @@ class NoticeStore:
                     member_token TEXT NOT NULL UNIQUE,
                     state TEXT NOT NULL
                         CHECK (state IN ('pending', 'approved', 'rejected')),
+                    harness TEXT,
                     PRIMARY KEY (harness_instance_id, session_key)
                 ) WITHOUT ROWID
             """)
@@ -390,6 +414,7 @@ class NoticeStore:
                     senders TEXT NOT NULL
                 ) WITHOUT ROWID
             """)
+            db.commit()
 
     def _note_arrival(self, scope, event_id):
         """List a new notice as late when a read has already passed its ID."""

@@ -27,6 +27,7 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 from tests._env import (
+    PROCESS_START_TIMEOUT,
     assert_isolated_drivers,
     isolated_client_config,
     minimal_env,
@@ -342,7 +343,9 @@ class Server:
             argv += ["--tls-cert", str(self.tls[0]), "--tls-key", str(self.tls[1])]
         env["TEAMUP_ENROLLMENT_KEYS"] = json.dumps(self.keys)
         self.proc = self.ws.spawn("server", argv, env)
-        wait_for(lambda: tcp_ready(self.port), self.proc, what="server port")
+        wait_for(
+            lambda: tcp_ready(self.port), self.proc, PROCESS_START_TIMEOUT, "server port"
+        )
         return self
 
     def stop(self):
@@ -815,10 +818,11 @@ class Developer:
     def binding_key(self):
         return self.bindings[0]["binding_key"]
 
-    def reachable(self, index=0):
+    def reachable(self, index=0, *, harness=None):
         """Give binding ``index`` a fake harness session (call before ``start``). Its agent
         then launches attached, and ``grant_wake`` makes it reachable in chosen rooms."""
-        harness = FakeHarness(f"{self.name}{index}")
+        if harness is None:
+            harness = FakeHarness(f"{self.name}{index}")
         self.bindings[index]["session_key"] = harness.session_id
         config = json.loads(self.config_path.read_text())
         config["bindings"][index]["session_key"] = harness.session_id
@@ -866,10 +870,20 @@ class Developer:
         self.proc = self.ws.spawn(f"client-{self.name}", argv, env)
         if windows:
             _wait_for_windows_client(
-                self.socket_path, previous, self.proc, self.binding_key, accept=accept
+                self.socket_path,
+                previous,
+                self.proc,
+                self.binding_key,
+                PROCESS_START_TIMEOUT,
+                accept=accept,
             )
         else:
-            wait_for(self.socket_path.is_socket, self.proc, what="client socket")
+            wait_for(
+                self.socket_path.is_socket,
+                self.proc,
+                timeout=PROCESS_START_TIMEOUT,
+                what="client socket",
+            )
         return self
 
     def stop(self):

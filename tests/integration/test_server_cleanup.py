@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 
 import pytest
 
+from tests._env import PROCESS_START_TIMEOUT
 from tests.contract.backend_parity import _native_peers as native
 
 
@@ -88,7 +89,7 @@ if sys.platform == "win32":
         )
         log = tmp_path / "probe.log"
         with native.process("launch_probe", tmp_path, [], log) as child:
-            assert child.wait(timeout=10) == 0
-            native.wait_for(lambda: native.tcp_is_ready(port))
+            assert child.wait(timeout=PROCESS_START_TIMEOUT) == 0
+            native.wait_for_start(lambda: native.tcp_is_ready(port))
         assert not native.tcp_is_ready(port)
         log.unlink()

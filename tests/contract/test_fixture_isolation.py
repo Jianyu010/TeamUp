@@ -14,13 +14,14 @@ import subprocess
 import sys
 import tempfile
 import threading
-from contextlib import contextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from tests._dsh_receiver import DshReceiver, DshSession
 from tests._env import (
     AMBIENT_DENY,
     BASE_KEYS,
@@ -31,6 +32,7 @@ from tests._env import (
     minimal_env,
     real_home_values,
 )
+from tests._private import private_data_dir
 from tests._source import CLIENT_PYTHONPATH, ROOT
 from tests.integration.test_loop import (
     Developer,
@@ -39,6 +41,7 @@ from tests.integration.test_loop import (
     tcp_is_ready,
     tool,
     wait_for,
+    wait_for_start,
 )
 
 DSH_INSTANCE = "isolation-dsh"
@@ -124,6 +127,21 @@ class SocketRecorder:
     async def _accept(self, reader, writer):
         self.connections += 1
         writer.close()
+
+    @asynccontextmanager
+    async def listening(self):
+        if sys.platform != "win32":
+            async with await asyncio.start_unix_server(self._accept, self.path):
+                yield
+            return
+        # TEAMUP_SOCKET names a loopback IPC descriptor on native Windows.
+        async with await asyncio.start_server(self._accept, "127.0.0.1", 0) as server:
+            self.path.write_text(json.dumps({
+                "version": 1,
+                "port": server.sockets[0].getsockname()[1],
+                "token": secrets.token_urlsafe(32),
+            }))
+            yield
 
 
 @pytest.fixture
@@ -337,7 +355,15 @@ def configure_dsh(client, state_path, session_id):
     config["bindings"][0].update(
         harness_instance_id=DSH_INSTANCE, session_key=session_id, harness="dsh"
     )
+    assert_isolated_drivers(config, ("claude-code", "dsh"))
     client.config_path.write_text(json.dumps(config))
+
+
+@contextmanager
+def fixture_bridge_for(client, state_path):
+    with wake_bridge(state_path) as bridge:
+        configure_dsh(client, state_path, DSH_SESSION)
+        yield bridge
 
 
 def grant_wake(client, instance, session_key, room_id):
@@ -363,22 +389,53 @@ async def until(predicate, timeout=15):
             await asyncio.sleep(0.05)
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="needs Unix sockets")
+@asynccontextmanager
+async def second_endpoint(client, root, poison):
+    """A distinct destination even when both Windows Clients use DSH."""
+    if sys.platform == "win32":
+        state = root / "second-wake.state.json"
+        session = DshSession("second")
+        receiver = DshReceiver(state, {session.session_id: session.received.append})
+        receiver.start()
+        try:
+            configure_dsh(client, state, session.session_id)
+            yield session, DSH_INSTANCE
+            assert receiver.attempts == 1
+            [text] = session.received
+            assert "Synthetic second mention" in text
+            assert "Synthetic DSH mention" not in text
+        finally:
+            receiver.stop()
+        return
+
+    claude = ClaudeFixture(root / "fixture-claude.sock")
+    config = json.loads(client.config_path.read_text())
+    config["bindings"][0]["session_key"] = claude.session_id
+    client.config_path.write_text(json.dumps(config))
+    poisoned = SocketRecorder(poison.claude_socket)
+    async with (
+        poisoned.listening(),
+        await asyncio.start_unix_server(claude._accept, claude.path),
+    ):
+        yield claude, "desktop"
+    assert poisoned.connections == 0
+    [(auth, user)] = claude.received
+    assert auth == {"type": "auth", "token": claude.token}
+    assert user["type"] == "user" and user["message"]["role"] == "user"
+    assert "Synthetic second mention" in user["message"]["content"]
+    assert "Synthetic DSH mention" not in user["message"]["content"]
+
+
 def test_wakes_reach_only_the_fixture_endpoints(poison, root):
     fixture_state = root / "fixture-wake.state.json"
+    port = available_port()
+    alice = Developer(root, "alice", port)
+    bob = Developer(root, "bob", port)
+    carol = Developer(root, "carol", port)
     with (
         wake_bridge(poison.dsh_home / "teamup-wake.state.json") as poisoned_bridge,
-        wake_bridge(fixture_state) as fixture_bridge,
+        fixture_bridge_for(bob, fixture_state) as fixture_bridge,
     ):
-        port = available_port()
-        alice = Developer(root, "alice", port)
-        bob = Developer(root, "bob", port)
-        carol = Developer(root, "carol", port)
-        configure_dsh(bob, fixture_state, DSH_SESSION)
-        claude = ClaudeFixture(root / "fixture-claude.sock")
-        config = json.loads(carol.config_path.read_text())
-        config["bindings"][0]["session_key"] = claude.session_id
-        carol.config_path.write_text(json.dumps(config))
         keys = json.dumps(
             {
                 developer.config_path.parent.name: developer.enrollment_key
@@ -387,81 +444,72 @@ def test_wakes_reach_only_the_fixture_endpoints(poison, root):
         )
 
         async def run():
-            poisoned_claude = SocketRecorder(poison.claude_socket)
             poisoned_client = SocketRecorder(poison.client_socket)
-            servers = [
-                await asyncio.start_unix_server(
-                    poisoned_claude._accept, poison.claude_socket
-                ),
-                await asyncio.start_unix_server(
-                    poisoned_client._accept, poison.client_socket
-                ),
-                await asyncio.start_unix_server(claude._accept, claude.path),
-            ]
-            try:
+            async with AsyncExitStack() as stack:
+                await stack.enter_async_context(poisoned_client.listening())
+                endpoint, instance = await stack.enter_async_context(
+                    second_endpoint(carol, root, poison)
+                )
+                for developer in (alice, bob, carol):
+                    stack.enter_context(developer.daemon())
                 async with (
                     alice.agent() as lead,
                     bob.agent({"TEAMUP_DSH_SESSION": DSH_SESSION}) as dsh_peer,
-                    carol.agent(claude.env(), identity_source="claude-code") as claude_peer,
+                    carol.agent(endpoint.env()) as second_peer,
                 ):
                     await tool(lead, "register", name="Lead", description="Isolation guard sender")
                     dsh_member = await tool(
                         dsh_peer, "register", name="DSH peer", description="Isolation guard DSH"
                     )
-                    claude_member = await tool(
-                        claude_peer, "register", name="Claude peer", description="Isolation guard Claude"
+                    second_member = await tool(
+                        second_peer, "register", name="Second peer", description="Isolation guard second"
                     )
                     room = (await tool(lead, "create_room", name="Isolation"))["room_id"]
-                    for peer in (lead, dsh_peer, claude_peer):
+                    for peer in (lead, dsh_peer, second_peer):
                         await tool(peer, "join_room", room_id=room)
                         board = await tool(peer, "get_board", room_id=room)
                         await tool(peer, "ack_board", room_id=room, version=board["version"])
                     await asyncio.to_thread(grant_wake, bob, DSH_INSTANCE, DSH_SESSION, room)
-                    await asyncio.to_thread(grant_wake, carol, "desktop", claude.session_id, room)
+                    await asyncio.to_thread(grant_wake, carol, instance, endpoint.session_id, room)
                     await tool(
                         lead, "send_message", room_id=room, client_message_id="dsh-ping",
                         mention_member_id=dsh_member["member_id"], text="Synthetic DSH mention",
                     )
                     await tool(
-                        lead, "send_message", room_id=room, client_message_id="claude-ping",
-                        mention_member_id=claude_member["member_id"], text="Synthetic Claude mention",
+                        lead, "send_message", room_id=room, client_message_id="second-ping",
+                        mention_member_id=second_member["member_id"], text="Synthetic second mention",
                     )
-                    await until(lambda: fixture_bridge.received and claude.received)
-            finally:
-                for server in servers:
-                    server.close()
+                    await until(lambda: fixture_bridge.received and endpoint.received)
 
             # The fixture endpoints received exactly the synthetic mentions.
-            assert [body["sessionId"] for _, body in fixture_bridge.received] == [DSH_SESSION]
-            assert claude.received and claude.received[0][0]["type"] == "auth"
+            [(path, body)] = fixture_bridge.received
+            assert path == "/wake" and body["sessionId"] == DSH_SESSION
+            assert "Synthetic DSH mention" in body["text"]
+            assert "Synthetic second mention" not in body["text"]
             # Nothing reached the poisoned stand-ins for the developer's sidecars.
             assert poisoned_bridge.received == []
-            assert poisoned_claude.connections == 0
             assert poisoned_client.connections == 0
             # Nothing launched the poisoned sidecar while the stack ran.
             assert_sidecar_silent(poison.marker)
-            # The fake records through the same exec path the driver would use.
+            # Windows cannot execute the script through its POSIX shebang.
+            command = [str(poison.agentapi)]
+            if sys.platform == "win32":
+                command.insert(0, sys.executable)
             await asyncio.to_thread(
-                subprocess.run, [str(poison.agentapi)], env=minimal_env(), check=True
+                subprocess.run, command, env=minimal_env(), check=True
             )
             assert poison.marker.exists()
             poison.marker.unlink()
 
-        with (
-            process(
-                "teamup_server.main", "server/src",
-                ["--db", root / "server.db", "--port", port], root / "server.log",
-                {"TEAMUP_ENROLLMENT_KEYS": keys},
-            ) as server,
-            alice.daemon(),
-            bob.daemon(),
-            carol.daemon(),
-        ):
-            wait_for(lambda: tcp_is_ready(port), server)
+        with process(
+            "teamup_server.main", "server/src",
+            ["--db", private_data_dir(root) / "server.db", "--port", port], root / "server.log",
+            {"TEAMUP_ENROLLMENT_KEYS": keys},
+        ) as server:
+            wait_for_start(lambda: tcp_is_ready(port), server)
             asyncio.run(asyncio.wait_for(run(), 60))
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="needs Unix sockets")
 def test_home_state_file_alone_cannot_wake_a_fixture_client(root, monkeypatch):
     """The leak that happened: no DSH_* variable, only the fixture's own HOME.
 
@@ -478,7 +526,6 @@ def test_home_state_file_alone_cannot_wake_a_fixture_client(root, monkeypatch):
     alice = Developer(root, "alice", port)
     bob = Developer(root, "bob", port)
     dave = Developer(root, "dave", port)
-    configure_dsh(bob, root / "fixture-wake.state.json", DSH_SESSION)
     control = json.loads(dave.config_path.read_text())
     control = {key: value for key, value in control.items() if key not in ISOLATED_DRIVERS}
     control["bindings"][0].update(
@@ -527,19 +574,19 @@ def test_home_state_file_alone_cannot_wake_a_fixture_client(root, monkeypatch):
             await until(lambda: control_bridge.received)
 
     with (
-        wake_bridge(root / "fixture-wake.state.json") as fixture_bridge,
+        fixture_bridge_for(bob, root / "fixture-wake.state.json") as fixture_bridge,
         wake_bridge(bob.config_path.parent / ".dsh" / "teamup-wake.state.json") as planted,
         wake_bridge(dave.config_path.parent / ".dsh" / "teamup-wake.state.json") as control_bridge,
         process(
             "teamup_server.main", "server/src",
-            ["--db", root / "server.db", "--port", port], root / "server.log",
+            ["--db", private_data_dir(root) / "server.db", "--port", port], root / "server.log",
             {"TEAMUP_ENROLLMENT_KEYS": keys},
         ) as server,
         alice.daemon(),
         bob.daemon(),
         dave.daemon(),
     ):
-        wait_for(lambda: tcp_is_ready(port), server)
+        wait_for_start(lambda: tcp_is_ready(port), server)
         asyncio.run(asyncio.wait_for(run(), 60))
 
     assert [body["sessionId"] for _, body in fixture_bridge.received] == [DSH_SESSION]

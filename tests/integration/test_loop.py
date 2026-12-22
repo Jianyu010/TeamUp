@@ -14,6 +14,7 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 from tests._env import (
+    PROCESS_START_TIMEOUT,
     assert_isolated_drivers,
     isolated_client_config,
     minimal_env,
@@ -36,6 +37,80 @@ RECORDER = (
     "    log.write(json.dumps([time.time(), *sys.argv[2:]]) + '\\n')\n"
 )
 
+_STALL_WATCH = Path(__file__).resolve().parent / "_stall_watch"
+
+# With TEAMUP_TEST_SERVER_STALL_DUMP=1, a tool call or wake wait still running
+# after this long asks every Server and Client started by ``process`` for its
+# stacks. It only observes: no budget or assertion depends on it.
+STALL_DUMP_AFTER = 4.0
+# Spelled out here: the release gate keeps this helper free of other test imports.
+_STALL_DUMP_FLAG = "TEAMUP_TEST_SERVER_STALL_DUMP"
+_ON_DEMAND_WATCH = ROOT / "tests" / "server" / "_stall_watch"
+_STALL_TRIGGERS: list[Path] = []
+
+
+def _ask_for_stacks(waiting_on):
+    print(
+        f"stall-watch: {waiting_on} still running after {STALL_DUMP_AFTER:g}s at "
+        f"{time.strftime('%H:%M:%S')}; asking {len(_STALL_TRIGGERS)} processes for stacks",
+        file=sys.stderr,
+    )
+    for trigger in _STALL_TRIGGERS:
+        try:
+            trigger.touch()
+        except OSError as error:
+            print(f"stall-watch: could not ask: {type(error).__name__}", file=sys.stderr)
+
+
+@contextmanager
+def dump_if_slow(waiting_on):
+    """Dump the watched processes' stacks if the block is still awaiting late."""
+    if not _STALL_TRIGGERS:
+        yield
+        return
+    timer = asyncio.get_running_loop().call_later(
+        STALL_DUMP_AFTER, _ask_for_stacks, waiting_on
+    )
+    try:
+        yield
+    finally:
+        timer.cancel()
+
+
+def _launch_env(module, source, env, home, trigger=None):
+    pythonpath = (
+        CLIENT_PYTHONPATH if module == "teamup_client.main" else
+        SERVER_PYTHONPATH if module == "teamup_server.main" else str(ROOT / source)
+    )
+    values = {"PYTHONPATH": pythonpath}
+    if sys.platform == "win32" and module == "teamup_client.main":
+        # Arm a stack dump inside the Client for its startup window; the -m
+        # launch shape stays intact so the release witness still observes it.
+        values["PYTHONPATH"] = f"{pythonpath}{os.pathsep}{_STALL_WATCH}"
+        values["TEAMUP_TEST_CLIENT_STALL_DUMP"] = "1"
+    if trigger:
+        values["PYTHONPATH"] = f"{values['PYTHONPATH']}{os.pathsep}{_ON_DEMAND_WATCH}"
+        values[_STALL_DUMP_FLAG] = "1"
+        values["TEAMUP_TEST_SERVER_STALL_TRIGGER"] = str(trigger)
+    return minimal_env(values | (env or {}), home=home)
+
+
+def _child_log_tail(child):
+    log = getattr(child, "log_path", None)
+    if log is None:
+        return ""
+    try:
+        text = log.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    lines = text.splitlines()[-40:]
+    if not lines:
+        return ""
+    # Keep the checkout location out of failure output; #625's line is
+    # basename-only, and the 12s stack dump names repository sources only.
+    body = "\n".join(line.replace(str(ROOT), "<repo>") for line in lines)
+    return f"\n--- child stderr (last {len(lines)} lines) ---\n{body}"
+
 
 def wait_for(predicate, child=None, timeout=15):
     deadline = time.monotonic() + timeout
@@ -43,11 +118,20 @@ def wait_for(predicate, child=None, timeout=15):
         if child and child.poll() is not None:
             raise AssertionError(
                 f"{child.args[2]} exited with status {child.returncode}"
+                + _child_log_tail(child)
             )
         if value := predicate():
             return value
         time.sleep(0.05)
-    raise AssertionError("Timed out waiting for TeamUp readiness or notification")
+    raise AssertionError(
+        "Timed out waiting for TeamUp readiness or notification"
+        + _child_log_tail(child)
+    )
+
+
+def wait_for_start(predicate, child=None):
+    """``wait_for`` with the budget for a process that is still starting."""
+    return wait_for(predicate, child, timeout=PROCESS_START_TIMEOUT)
 
 
 def available_port():
@@ -102,6 +186,21 @@ def _windows_tree(*args, **kwargs):
 
 @contextmanager
 def process(module, source, args, log, env=None, home=None):
+    trigger = None
+    if os.environ.get(_STALL_DUMP_FLAG) == "1" and module in ("teamup_server.main", "teamup_client.main"):
+        trigger = Path(f"{log}.stall-dump")
+    with _process(module, source, args, log, env, home, trigger) as child:
+        if trigger:
+            _STALL_TRIGGERS.append(trigger)
+        try:
+            yield child
+        finally:
+            if trigger:
+                _STALL_TRIGGERS.remove(trigger)
+
+
+@contextmanager
+def _process(module, source, args, log, env, home, trigger):
     previous_endpoint = None
     if WINDOWS_ENDPOINT and module == "teamup_client.main" and args and args[0] == "serve" and "--config" in args:
         config = Path(args[args.index("--config") + 1])
@@ -109,49 +208,36 @@ def process(module, source, args, log, env=None, home=None):
         previous_endpoint = endpoint_snapshot(endpoint)
     with log.open("ab") as output:
         if sys.platform == "win32":
-            with _windows_tree(
-                [sys.executable, "-m", module, *map(str, args)],
-                cwd=ROOT,
-                env=minimal_env(
-                    {
-                        "PYTHONPATH": (
-                            CLIENT_PYTHONPATH if module == "teamup_client.main" else
-                            SERVER_PYTHONPATH if module == "teamup_server.main" else str(ROOT / source)
-                        ),
-                    } | (env or {}),
-                    home=home,
-                ),
-                stdout=output,
-                stderr=output,
-            ) as child:
-                child.previous_endpoint = previous_endpoint
-                try:
+            try:
+                with _windows_tree(
+                    [sys.executable, "-m", module, *map(str, args)],
+                    cwd=ROOT,
+                    env=_launch_env(module, source, env, home, trigger),
+                    stdout=output,
+                    stderr=output,
+                ) as child:
+                    child.previous_endpoint = previous_endpoint
+                    child.log_path = log
                     yield child
-                except BaseException:
-                    sys.stderr.write(log.read_text(errors="replace"))
-                    raise
+            except BaseException:
+                # The process tree is stopped before reading, so a stalled
+                # child's final stderr (including the stack dump) is included.
+                sys.stderr.write(log.read_text(encoding="utf-8", errors="replace"))
+                raise
             return
         child = subprocess.Popen(
             [sys.executable, "-m", module, *map(str, args)],
             cwd=ROOT,
-            env=minimal_env(
-                {
-                    "PYTHONPATH": (
-                        CLIENT_PYTHONPATH if module == "teamup_client.main" else
-                        SERVER_PYTHONPATH if module == "teamup_server.main" else str(ROOT / source)
-                    ),
-                } | (env or {}),
-                home=home,
-            ),
+            env=_launch_env(module, source, env, home, trigger),
             stdout=output,
             stderr=output,
         )
         child.previous_endpoint = previous_endpoint
+        child.log_path = log
+        completed = False
         try:
             yield child
-        except BaseException:
-            sys.stderr.write(log.read_text(errors="replace"))
-            raise
+            completed = True
         finally:
             if child.poll() is None:
                 child.terminate()
@@ -160,6 +246,8 @@ def process(module, source, args, log, env=None, home=None):
                 except subprocess.TimeoutExpired:
                     child.kill()
                     child.wait(timeout=5)
+            if not completed:
+                sys.stderr.write(log.read_text(encoding="utf-8", errors="replace"))
 
 
 _AUTO = object()
@@ -209,7 +297,7 @@ class Developer:
             self.log,
             home=self.config_path.parent,
         ) as child:
-            wait_for(lambda: client_is_ready(self.socket_path, child), child)
+            wait_for_start(lambda: client_is_ready(self.socket_path, child), child)
             yield child
 
     @asynccontextmanager
@@ -290,7 +378,8 @@ def without_leadership(listed):
 
 
 async def tool(agent, operation, error=None, **arguments):
-    response = await agent.call_tool(f"teamup_{operation}", arguments)
+    with dump_if_slow(f"teamup_{operation}"):
+        response = await agent.call_tool(f"teamup_{operation}", arguments)
     if error:
         assert response.isError
         assert error in response.content[0].text
@@ -314,7 +403,7 @@ async def run_exchange(root, port):
         ) as server,
         a.daemon(),
     ):
-        wait_for(lambda: tcp_is_ready(port), server)
+        wait_for_start(lambda: tcp_is_ready(port), server)
         async with a.agent() as agent_a:
             alice = await tool(
                 agent_a,
@@ -537,7 +626,7 @@ async def run_dm_exchange(root, port):
         ) as server,
         a.daemon() as alice_daemon,
     ):
-        wait_for(lambda: tcp_is_ready(port), server)
+        wait_for_start(lambda: tcp_is_ready(port), server)
         async with a.agent() as agent_a:
             alice = await tool(
                 agent_a,
@@ -731,7 +820,7 @@ async def run_focused_room_exchange(root, port):
         alice.daemon(),
         bob.daemon(),
     ):
-        wait_for(lambda: tcp_is_ready(port), server)
+        wait_for_start(lambda: tcp_is_ready(port), server)
         async with harness.running(), alice.agent() as leader, bob.agent(harness.env()) as peer:
             await tool(leader, "register", name="Build Lead",
                        description="Coordinates the build and team handoffs.")
@@ -840,7 +929,7 @@ def test_fresh_mcp_session_discovers_and_joins_room_by_name():
             creator.daemon(),
             reader.daemon(),
         ):
-            wait_for(lambda: tcp_is_ready(port), server)
+            wait_for_start(lambda: tcp_is_ready(port), server)
             async with creator.agent() as owner, reader.agent() as newcomer:
                 await tool(owner, "register", name="Release Lead", description="Leads releases.")
                 target = await tool(owner, "create_room", name="Release Review", history_policy="retained")

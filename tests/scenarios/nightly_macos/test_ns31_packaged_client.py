@@ -24,7 +24,7 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from tests._env import minimal_env
+from tests._env import PROCESS_START_TIMEOUT, minimal_env
 from tests.scenarios._release_fixtures import release_entry, release_feed
 from tests.scenarios._scenario_browser import account_cli
 from tests.scenarios._ssh_fixture import SSHFixture
@@ -219,7 +219,7 @@ async def packaged_desktop(ws, archive, ssh, feed_flags):
             wait_for(
                 lambda: tcp_ready(debug_port),
                 client,
-                timeout=25,
+                timeout=PROCESS_START_TIMEOUT,
                 what="Electron renderer CDP",
             )
             async with async_playwright() as playwright:

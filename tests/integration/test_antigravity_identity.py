@@ -13,7 +13,7 @@ from test_loop import (
     process,
     tcp_is_ready,
     tool,
-    wait_for,
+    wait_for_start,
 )
 from test_wake import InstallDeveloper
 
@@ -47,7 +47,7 @@ def test_dedicated_antigravity_conversations_survive_retirement():
             root / "server.log",
             {"TEAMUP_ENROLLMENT_KEYS": json.dumps({"alice": dev.enrollment_key})},
         ) as server:
-            wait_for(lambda: tcp_is_ready(port), server)
+            wait_for_start(lambda: tcp_is_ready(port), server)
             with dev.daemon():
                 async with launch(first) as a, launch(second) as b:
                     alice, bob = await asyncio.gather(

@@ -1,5 +1,4 @@
 import json
-import os
 import re
 import signal
 import socket
@@ -21,17 +20,20 @@ from uuid import UUID, uuid4
 
 import httpx
 import pytest
-from _live_server import (
+from teamup_server.collaboration import Collaboration
+
+from tests._env import PROCESS_START_TIMEOUT, minimal_env
+from tests._source import SERVER_PYTHONPATH
+from tests.server.src.teamup_server._live_server import (
     SERVER_REQUEST_TIMEOUT,
     SERVER_STARTUP_TIMEOUT,
     _await_ready,
+    _TailClient,
     _TimedClient,
     server_stderr,
+    stall_dump_armed,
+    stall_watch_env,
 )
-from teamup_server.collaboration import Collaboration
-
-from tests._env import minimal_env
-from tests._source import SERVER_PYTHONPATH
 
 
 def server_command(db_path, *extra):
@@ -65,27 +67,22 @@ def stop_server(process):
 GRACEFUL_EXIT_CODES = (0, 3) if sys.platform == "win32" else (0, -15)
 
 
-# The test-only stall watcher for the Server child; see _stall_watch/sitecustomize.py.
-_STALL_WATCH = Path(__file__).resolve().parents[2] / "_stall_watch"
-_STALL_DUMP_TRIGGER = ".stall-dump"
-
-
 @contextmanager
 def live_server(db_path, *, legacy=True, extra=()):
     with socket.socket() as candidate:
         candidate.bind(("127.0.0.1", 0))
         port = candidate.getsockname()[1]
-    # The child's stderr goes to a file, not a pipe: an unread pipe can block
-    # the child once it fills, and a stack dump would have nowhere to land.
-    log_path = Path(f"{db_path}.stderr.log")
-    dump_trigger = Path(f"{db_path}{_STALL_DUMP_TRIGGER}")
     env = server_env()
     if not legacy:
         env.pop("TEAMUP_ENROLLMENT_KEYS")
-    if os.environ.get("TEAMUP_TEST_SERVER_STALL_DUMP") == "1":
-        env["PYTHONPATH"] = f"{env['PYTHONPATH']}{os.pathsep}{_STALL_WATCH}"
-        env["TEAMUP_TEST_SERVER_STALL_DUMP"] = "1"
-        env["TEAMUP_TEST_SERVER_STALL_TRIGGER"] = str(dump_trigger)
+    client_class = _TailClient
+    if stall_dump_armed():
+        dump_trigger = Path(f"{db_path}.stall-dump")
+        env = stall_watch_env(env, dump_trigger)
+        client_class = _TimedClient
+    # The child's stderr goes to a file, not a pipe: an unread pipe can block
+    # the child once it fills, and a stack dump would have nowhere to land.
+    log_path = Path(f"{db_path}.stderr.log")
     with (
         open(log_path, "wb") as log,
         subprocess.Popen(
@@ -96,16 +93,16 @@ def live_server(db_path, *, legacy=True, extra=()):
             text=True,
             creationflags=SERVER_CREATIONFLAGS,
         ) as process,
-        _TimedClient(
+        client_class(
             base_url=f"http://127.0.0.1:{port}",
             trust_env=False,
             timeout=SERVER_REQUEST_TIMEOUT,
-            process=process,
             stderr_path=log_path,
-            dump_trigger=dump_trigger,
         ) as client,
     ):
         process.stderr_log = log_path
+        if client_class is _TimedClient:
+            client.watch(process, dump_trigger)
         try:
             _await_ready(client, process, SERVER_STARTUP_TIMEOUT)
             yield client, process
@@ -973,7 +970,7 @@ def test_cli_rejects_cleartext_nonloopback_listener(tmp_path):
         env=server_env(),
         capture_output=True,
         text=True,
-        timeout=5,
+        timeout=PROCESS_START_TIMEOUT,
         check=False,
     )
     assert result.returncode != 0

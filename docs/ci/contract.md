@@ -263,6 +263,30 @@ Windows must cover what Linux covers. Every ID with a result other than `skip` i
 
 The Windows lane is off unless a workflow turns it on, and results are then exactly as before. `python3 -m scripts.ci.nightly` takes `--windows-enabled true` and `--windows <job conclusion>`. `python3 -m scripts.ci.results merge` takes `--windows-perf <path>` and `--windows-conclusion <job conclusion>` together. Both read their suite's `windows_exclusions` from `--policy`, which defaults to `.github/ci/policy.json`. The dashboard keeps separate rows and series for each platform. Failure messages, including the reason in a freeze or `weekly-failure` issue, add `(Windows)` after the ID of a Windows result. Release notes count the scenarios of each platform separately and mark Windows metrics. Records with no platform show as Linux and keep their existing series.
 
+### Pull request Windows coverage
+
+The `3 · Windows …` pull request jobs (see [README.md](README.md)) must cover what the Linux layer 3 jobs cover, by the rule above, applied to pytest node IDs. `python3 -m scripts.ci.windows_pytest coverage` applies it by calling the same shared function, `results.windows_coverage`.
+
+- **Outcome files.** Every Linux and Windows layer 3 pytest job runs `python -m pytest -p scripts.ci.pytest_outcomes --outcomes-file <path>`. The plugin writes one JSON line per test phase, with `nodeid`, `when` and `outcome`. A test's result is the worst of its phases:
+  - a pass in every phase is `pass`;
+  - `xfail` and a skip are `skip`;
+  - a strict `xpass` is `fail`, and a non-strict `xpass` is `pass`;
+  - a failure in `call` or `teardown` is `fail`;
+  - a failure in `setup` is `error`;
+  - a passed setup with no `call` record is `error`.
+
+  The key is pytest's node ID, which uses `/` on every platform. A node ID that names a runtime temporary directory (`pytest-of-`, `/var/folders/`, `/private/var/`, the runner's `_temp`, `AppData\Local\Temp`, `/tmp/tmp…`) is an `error` entry, because Linux and Windows could never match it. A literal path a test passes as a parameter is the same on both and is allowed. JUnit XML is kept for people to read; coverage reads only outcome files.
+- **Exclusions.** `windows_exclusions.pytest` in `.github/ci/policy.json` maps an exact node ID to its reason. The reason starts with `covered-by: <node ID>[, <node ID>...] (<why>)` or `no-equivalent: <why>`. Every node a `covered-by:` reason names is checked. The job can check only that each named node passed on Windows, so a reviewer checks the rest: a covering node must assert the excluded node's property, not just exercise the same feature. A node that covers only part of that property is not a cover; the rest is a gap to fix, not an exclusion.
+  - A Windows job deselects the listed IDs from its main run. A separate step, with `if: ${{ !cancelled() }}`, `continue-on-error` and a 5-minute limit, then runs the listed IDs that job collects and writes its own outcome file.
+  - An excluded test that fails is allowed. One that passes prints a `::warning::` so the entry gets removed.
+  - An entry whose reason has neither prefix is an `error` entry. So is one that Linux did not report.
+  - A `covered-by:` entry is also an `error` entry unless its named node passed on Windows in the same run. So an entry starts failing coverage when its covering test fails, turns flaky or is excluded itself; that is intended, and the fix is to repair the covering test or name another.
+- **Union.** Coverage compares all Linux outcomes with all Windows outcomes, not job by job, because the jobs do not pair up. A node is a Windows pass only if every Windows result for it is a pass.
+- **Errors.** A Linux result other than `skip` with no Windows result (`missing`), or with only a Windows skip, is an `error` entry unless the node is excluded. A Windows failure of a node that is not excluded already fails its own Windows job.
+- **Runs that never finished.** `3 · Windows Coverage` runs only when every upstream job completed. If any was cancelled or skipped, for example on a draft, it ends `skipped`, which the gate treats as no verdict. It fails when an expected outcome file is missing or unreadable, or when any `error` entry remains.
+- **Reruns.** Outcome artifacts are named per job, without the run attempt, and uploaded with `overwrite: true`. When one job is rerun, coverage therefore reads the newest result of every job.
+- **Release matrix.** `tests/contract/backend_parity/run_matrix.py --release` is not pytest and is outside coverage. It must pass in full on Windows, with no exclusions. The result of `3 · Windows Contract` enforces this.
+
 ## The `ci-data` branch
 
 The `scripts/ci/results.py publish` command writes to the branch through the GitHub Contents API, without using `git push`.
