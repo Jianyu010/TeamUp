@@ -6,6 +6,7 @@ import a test module.
 
 import os
 import sys
+import threading
 from collections import deque
 from contextlib import contextmanager
 from pathlib import Path
@@ -144,30 +145,43 @@ class _TimedClient(_TailClient):
         self._process = process
         self._dump_trigger = dump_trigger
         self._history = deque(maxlen=_REQUEST_HISTORY)
+        # A test may use one client from several threads. Reports take turns, because
+        # they share one trigger file, and never hold up a request that succeeds.
+        self._history_lock = threading.Lock()
+        self._dump_lock = threading.Lock()
 
     def send(self, request, *args, **kwargs):
         started = request.extensions["teamup_test_started"] = monotonic()
         response = super().send(request, *args, **kwargs)
-        self._history.append((_described(request), monotonic() - started))
+        with self._history_lock:
+            self._history.append((_described(request), monotonic() - started))
         return response
 
     def _report(self, error):
         request = error.request
         started = request.extensions.get("teamup_test_started")
         waited = "an unknown time" if started is None else f"{monotonic() - started:.2f}s"
+        with self._history_lock:
+            history = list(self._history)
         # Read the tail before asking for the dump, which also goes to stderr.
         tail = super()._report(error)
         exit_code = self._process.poll()
-        state = "running" if exit_code is None else f"exited {exit_code}"
+        if exit_code is None:
+            state = "running"
+            with self._dump_lock:
+                stacks = request_stack_dump(self._dump_trigger)
+        else:
+            state = f"exited {exit_code}"
+            stacks = "(none: the Server has exited)"
         return "\n".join(
             [
                 f"Stalled request: {_described(request)} after {waited}",
                 f"Server process: {state}",
                 "Earlier requests (method, path, seconds):",
-                *(f"  {name} {seconds:.2f}" for name, seconds in self._history),
+                *(f"  {name} {seconds:.2f}" for name, seconds in history),
                 tail,
                 "Server stacks at the timeout:",
-                request_stack_dump(self._dump_trigger),
+                stacks,
             ]
         )
 

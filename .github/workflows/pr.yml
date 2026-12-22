@@ -555,6 +555,10 @@ jobs:
         run: uv sync --frozen --all-packages
       - name: Run the tests, without the listed exclusions
         timeout-minutes: 20
+        env:
+          # A tool call or wake wait still running after 4 s logs the Server's and
+          # Client's stacks: function names and lines, never values (#640).
+          TEAMUP_TEST_SERVER_STALL_DUMP: "1"
         run: |
           set -euo pipefail
           mkdir -p results
@@ -615,6 +619,10 @@ jobs:
         run: uv sync --frozen --all-packages
       - name: Run the tests, without the listed exclusions
         timeout-minutes: 20
+        env:
+          # A tool call or wake wait still running after 4 s logs the Server's and
+          # Client's stacks: function names and lines, never values (#640).
+          TEAMUP_TEST_SERVER_STALL_DUMP: "1"
         run: |
           set -euo pipefail
           mkdir -p results
@@ -675,6 +683,10 @@ jobs:
         run: uv sync --frozen --all-packages
       - name: Run the tests, without the listed exclusions
         timeout-minutes: 20
+        env:
+          # A tool call or wake wait still running after 4 s logs the Server's and
+          # Client's stacks: function names and lines, never values (#640).
+          TEAMUP_TEST_SERVER_STALL_DUMP: "1"
         run: |
           set -uo pipefail
           mkdir -p results

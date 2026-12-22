@@ -1,5 +1,8 @@
 """With the stall watcher armed, a read timeout says what stalled."""
 
+import threading
+import time
+
 import httpx
 import pytest
 
@@ -66,7 +69,66 @@ def test_report_says_the_server_exited(tmp_path):
         pytest.raises(httpx.ReadTimeout) as failure,
     ):
         client.get("/v1/inbox")
-    assert "Server process: exited 3" in failure.value.__notes__[0]
+    [report] = failure.value.__notes__
+    assert "Server process: exited 3" in report
+    assert "(none: the Server has exited)" in report
+    # Nothing is left to answer, so the report neither asks nor waits.
+    assert not (tmp_path / "server.stall-dump").exists()
+
+
+def test_reports_of_concurrent_timeouts_take_turns(monkeypatch, tmp_path):
+    active, most, guard = 0, 0, threading.Lock()
+
+    def dump(trigger):
+        nonlocal active, most
+        with guard:
+            active += 1
+            most = max(most, active)
+        time.sleep(0.05)
+        with guard:
+            active -= 1
+        return "stacks"
+
+    monkeypatch.setattr(_live_server, "request_stack_dump", dump)
+    failures = []
+
+    def stall():
+        with pytest.raises(httpx.ReadTimeout) as failure:
+            client.get("/v1/inbox")
+        failures.append(failure.value.__notes__)
+
+    with _client(tmp_path) as client:
+        threads = [threading.Thread(target=stall) for _ in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+    assert most == 1
+    assert [len(notes) for notes in failures] == [1] * 4
+
+
+def test_a_request_finishing_during_a_report_does_not_break_it(tmp_path):
+    class Growing(_live_server.deque):
+        """Another thread's request completes while the report reads the history."""
+
+        def __iter__(self):
+            for item in super().__iter__():
+                thread = threading.Thread(target=client.get, args=("/v1/answered",))
+                thread.start()
+                thread.join(timeout=0.2)
+                started.append(thread)
+                yield item
+
+    started = []
+    with _client(tmp_path) as client:
+        client._history = Growing(maxlen=10)
+        client.get("/v1/answered")
+        client.get("/v1/answered")
+        with pytest.raises(httpx.ReadTimeout) as failure:
+            client.get("/v1/inbox")
+        for thread in started:
+            thread.join(timeout=10)
+    assert failure.value.__notes__[0].count("  GET /v1/answered ") == 2
 
 
 def test_a_streamed_request_is_reported_too(tmp_path):

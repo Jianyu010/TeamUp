@@ -24,6 +24,9 @@ from test_loop import (
 
 from tests._env import PROCESS_START_TIMEOUT, isolated_home, minimal_env
 
+# A value held by the blocked frames. A dump must name the frames, never this.
+PRIVATE_NAME = "planted-private-name"
+
 
 class _Failed(Exception):
     """Stands in for the test failure that follows a slow call."""
@@ -49,7 +52,7 @@ async def run(root, port):
             )
             with closing(connect(database)) as blocker:
                 blocker.execute("BEGIN IMMEDIATE")
-                call = asyncio.create_task(tool(agent, "create_room", name="Stalled"))
+                call = asyncio.create_task(tool(agent, "create_room", name=PRIVATE_NAME))
                 # Inside the Server's 5 s busy timeout, so the call then succeeds.
                 await asyncio.sleep(2.5)
                 blocker.rollback()
@@ -76,6 +79,7 @@ def test_a_slow_tool_call_puts_the_blocked_server_frame_in_the_report(
     assert "asking 2 processes for stacks" in report
     assert "in _transaction" in report
     assert "in submit_room_command" in report
+    assert PRIVATE_NAME not in report
 
 
 def test_processes_are_not_watched_without_the_flag(monkeypatch, tmp_path):
@@ -113,4 +117,6 @@ def test_the_windows_client_watcher_also_dumps_on_demand(tmp_path):
         child.wait(timeout=5)
         child.stderr.close()
     dump = Path(f"{trigger}.out").read_text(encoding="utf-8")
-    assert "most recent call first" in dump
+    # Every thread is in it: the sleeping main thread and the watcher itself.
+    assert dump.count("most recent call first") >= 2
+    assert "in <module>" in dump and "in dump" in dump
