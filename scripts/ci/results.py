@@ -19,6 +19,7 @@ import base64
 import datetime as dt
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -104,6 +105,24 @@ def windows_coverage(
         for id_ in exclusions
         if id_ not in valid or id_ not in reported
     )
+    passed = {row.get("id") for row in windows if row.get("status") == "pass"}
+    for id_ in sorted(valid):
+        reason = exclusions[id_]
+        if not id_.startswith(("NP-", "NS-")) or not reason.startswith("covered-by:"):
+            continue
+        references = reason.removeprefix("covered-by:").partition("(")[0]
+        for item in references.split(","):
+            target = item.strip()
+            if target.startswith("tests/") and "::" in target:
+                # Pytest nodes are checked in the pull request gate.
+                continue
+            if (
+                not re.fullmatch(r"N[PS]-[0-9]{2}[A-Z]?(?:[.-][A-Za-z0-9]+)*", target)
+                or target not in reported
+                or target not in passed
+                or target in exclusions
+            ):
+                bad.append(f"{id_} (invalid Windows cover: {target or 'missing ID'})")
     if bad:
         issues.append(
             _windows_issue(
@@ -213,6 +232,12 @@ def _merge_windows(
             raise ValueError("rows must be lists of objects")
     except (OSError, ValueError, AttributeError):
         issue(f"Windows {windows_part.name} was not produced or is unreadable")
+        return
+    if data.get("suite") != summary["suite"]:
+        issue(f"Windows results must belong to the {summary['suite']} suite")
+        return
+    if summary["sha"] and data.get("sha") != summary["sha"]:
+        issue("Windows results must belong to the same commit")
         return
     summary["scenarios"] += stamp_windows(scenarios)
     summary["metrics"] += stamp_windows(metrics)

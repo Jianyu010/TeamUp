@@ -139,3 +139,112 @@ def test_weekly_malformed_windows_rows_name_windows(tmp_path, key, rows):
     summary = results.merge("weekly", [linux], windows_part=windows)
     [(lane, detail)] = ids(summary)
     assert lane == "windows-perf" and "Windows" in detail
+
+
+@pytest.mark.parametrize("status", ["pass", "fail", "error", "skip"])
+def test_every_named_windows_cover_must_pass(tmp_path, status):
+    exclusions = {"NP-22": "covered-by: NP-11, NS-01 (history)"}
+    summary = merged(
+        tmp_path,
+        linux=("NP-22", "NP-11", "NS-01"),
+        win=("NP-11", "NS-01"),
+        status=status,
+        exclusions=exclusions,
+    )
+    if status == "pass":
+        assert not ids(summary)
+    else:
+        assert any(
+            lane == "windows-exclusions" and "NP-11" in detail and "NS-01" in detail
+            for lane, detail in ids(summary)
+        )
+
+
+@pytest.mark.parametrize("reference", ["NP-11", "NP-1I", "", "NP-01, NP-11", "NP-01,"])
+def test_unknown_missing_or_malformed_cover_is_red(tmp_path, reference):
+    summary = merged(
+        tmp_path,
+        linux=("NP-22", "NP-01"),
+        win=("NP-01",),
+        exclusions={"NP-22": f"covered-by: {reference} (history)"},
+    )
+    assert any(
+        lane == "windows-exclusions" and "NP-22" in detail
+        for lane, detail in ids(summary)
+    )
+
+
+def test_excluded_cover_is_red_even_if_it_ran(tmp_path):
+    summary = merged(
+        tmp_path,
+        linux=("NP-11", "NP-22"),
+        win=("NP-11",),
+        exclusions={
+            "NP-22": "covered-by: NP-11 (paging)",
+            "NP-11": "no-equivalent: private",
+        },
+    )
+    assert any(
+        lane == "windows-exclusions" and "NP-11" in detail
+        for lane, detail in ids(summary)
+    )
+
+
+def test_weekly_cannot_use_a_nightly_cover(tmp_path):
+    linux = part(tmp_path, ["NP-22", "NP-11"])
+    windows = part(tmp_path, ["NP-11"], name="other.json")
+    data = json.loads(windows.read_text())
+    windows.write_text(json.dumps(data | {"suite": "nightly"}))
+    summary = results.merge(
+        "weekly",
+        [linux],
+        windows_part=windows,
+        exclusions={"NP-22": "covered-by: NP-11 (paging)"},
+    )
+    assert any(
+        lane == "windows-perf" and "suite" in detail for lane, detail in ids(summary)
+    )
+
+
+def test_pytest_node_cover_is_checked_by_pr_gate(tmp_path):
+    assert not ids(
+        merged(
+            tmp_path,
+            win=(),
+            exclusions={
+                "NP-01": "covered-by: tests/system/test_example.py::test_one (fixture)"
+            },
+        )
+    )
+
+
+def test_weekly_cover_from_another_revision_is_red(tmp_path, monkeypatch):
+    monkeypatch.setenv("TEAMUP_SHA", "current")
+    linux = part(tmp_path, ["NP-22", "NP-11"])
+    monkeypatch.setenv("TEAMUP_SHA", "other")
+    windows = part(tmp_path, ["NP-11"], name="other.json")
+    monkeypatch.setenv("TEAMUP_SHA", "current")
+    summary = results.merge(
+        "weekly",
+        [linux],
+        windows_part=windows,
+        exclusions={"NP-22": "covered-by: NP-11 (paging)"},
+    )
+    assert any(
+        lane == "windows-perf" and "commit" in detail for lane, detail in ids(summary)
+    )
+
+
+@pytest.mark.parametrize("target", ["NP-11", "NP-1I"])
+def test_stray_or_malformed_pass_cannot_cover_an_exclusion(tmp_path, target):
+    linux = ("NP-22", target) if target == "NP-1I" else ("NP-22",)
+    summary = merged(
+        tmp_path,
+        linux=linux,
+        win=(target,),
+        exclusions={"NP-22": f"covered-by: {target} (paging)"},
+    )
+    assert any(
+        lane == "windows-exclusions" and target in detail
+        for lane, detail in ids(summary)
+    )
