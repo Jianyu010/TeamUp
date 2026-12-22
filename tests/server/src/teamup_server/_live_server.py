@@ -153,14 +153,15 @@ class _TimedClient(_TailClient):
 
     def _report(self, error):
         request = error.request
-        waited = monotonic() - request.extensions["teamup_test_started"]
+        started = request.extensions.get("teamup_test_started")
+        waited = "an unknown time" if started is None else f"{monotonic() - started:.2f}s"
         # Read the tail before asking for the dump, which also goes to stderr.
         tail = super()._report(error)
         exit_code = self._process.poll()
         state = "running" if exit_code is None else f"exited {exit_code}"
         return "\n".join(
             [
-                f"Stalled request: {_described(request)} after {waited:.2f}s",
+                f"Stalled request: {_described(request)} after {waited}",
                 f"Server process: {state}",
                 "Earlier requests (method, path, seconds):",
                 *(f"  {name} {seconds:.2f}" for name, seconds in self._history),
