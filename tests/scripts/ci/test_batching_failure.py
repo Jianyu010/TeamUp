@@ -41,17 +41,31 @@ def test_batching_names_failed_phase_and_error(monkeypatch, failure):
     assert closed == ["tu-codex-", "tu-codex-"]
 
 
-def test_http_timeout_keeps_error_verdict_and_stage(monkeypatch):
+@pytest.mark.parametrize(
+    "error",
+    [
+        httpx.ReadTimeout(""),
+        httpx.ConnectError("refused"),
+        httpx.ReadError("reset"),
+        httpx.HTTPStatusError(
+            "login failed",
+            request=httpx.Request("POST", "https://example.invalid/login"),
+            response=httpx.Response(403),
+        ),
+    ],
+)
+def test_http_failure_keeps_error_verdict_and_stage(monkeypatch, error):
     async def sample(work, load, profile, mark):
         mark("phase 1/1 arrivals")
-        raise httpx.ReadTimeout("")
+        raise error
 
     monkeypatch.setattr(batching, "sample", sample)
-    with pytest.raises(httpx.ReadTimeout) as caught:
+    with pytest.raises(type(error)) as caught:
         asyncio.run(batching.batching(None, False, "weekly"))
 
+    assert caught.value is error
     [detail] = caught.value.__notes__
     assert "NP-28 single-room" in detail
     assert "phase 1/1 arrivals" in detail
-    assert "ReadTimeout" in detail
+    assert type(error).__name__ in detail
     assert "s elapsed" in detail
