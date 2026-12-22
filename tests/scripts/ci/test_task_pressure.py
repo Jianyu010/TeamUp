@@ -45,7 +45,7 @@ def test_tracer_retires_idle_connections_before_server_expiry():
 
 @pytest.mark.parametrize("fresh", [True, False])
 def test_tracer_transport_error_preserves_context_without_retry(
-    fresh, monkeypatch, tmp_path
+    fresh, monkeypatch, tmp_path, inline_perf_children
 ):
     calls = 0
 

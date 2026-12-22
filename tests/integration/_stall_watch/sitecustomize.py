@@ -11,6 +11,7 @@ Client's own unlink of that file.
 """
 
 import faulthandler
+import importlib.util
 import json
 import os
 import socket
@@ -81,4 +82,17 @@ def watch(argv):
     ).start()
 
 
+def watch_on_demand():
+    """Load the Server's watcher too: only one ``sitecustomize`` is imported."""
+    if not os.environ.get("TEAMUP_TEST_SERVER_STALL_TRIGGER"):
+        return
+    path = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        os.pardir, os.pardir, "server", "_stall_watch", "sitecustomize.py",
+    )
+    spec = importlib.util.spec_from_file_location("on_demand_stall_watch", path)
+    spec.loader.exec_module(importlib.util.module_from_spec(spec))
+
+
 watch(sys.argv)
+watch_on_demand()

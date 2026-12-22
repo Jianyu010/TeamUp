@@ -448,7 +448,9 @@ def test_retention_startup_pass_drives_bounded_batches_to_completion(tmp_path):
         assert sent["message_id"] == 1520
 
 
-def test_retention_periodic_pass_prunes_while_streams_stay_live(tmp_path):
+def test_retention_periodic_pass_prunes_while_streams_stay_live(tmp_path, monkeypatch):
+    # Arm the Server stall watcher so a mid-run stall leaves a stack behind.
+    monkeypatch.setenv("TEAMUP_TEST_SERVER_STALL_DUMP", "1")
     db_path = tmp_path / "team.sqlite3"
     with retention_api(db_path) as client:
         for label in ("sender", "target"):

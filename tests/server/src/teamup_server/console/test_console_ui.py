@@ -24,6 +24,8 @@ from pathlib import Path
 
 import pytest
 
+from tests._env import PROCESS_START_TIMEOUT
+
 CONSOLE_DIR = (
     Path(__file__).resolve().parents[5] / "server" / "src" / "teamup_server" / "console"
 )
@@ -561,7 +563,7 @@ def run_console_browser(scenario, entry="/dashboard/"):
         check=False,
         capture_output=True,
         text=True,
-        timeout=10,
+        timeout=PROCESS_START_TIMEOUT,
     )
     assert result.returncode == 0, result.stdout + result.stderr
 
@@ -939,6 +941,6 @@ def test_server_update_view_confirmation_and_reconnect():
         check=False,
         capture_output=True,
         text=True,
-        timeout=15,
+        timeout=PROCESS_START_TIMEOUT,
     )
     assert result.returncode == 0, result.stdout + result.stderr

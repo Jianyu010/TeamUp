@@ -141,6 +141,20 @@ def test_weekly_malformed_windows_rows_name_windows(tmp_path, key, rows):
     assert lane == "windows-perf" and "Windows" in detail
 
 
+def test_a_non_ascii_detail_survives_the_round_trip(tmp_path):
+    # A Windows traceback can carry "…" or any other non-ASCII text. The judge
+    # reads every results file as UTF-8, so the writer has to write UTF-8
+    # whatever the platform's default encoding is.
+    detail = 'Locator expected to have text "Reconnecting…" — 期望值'
+    rows = [_results.scenario_entry("NS-33A", "Maintenance", "fail", 1, detail)]
+    path = tmp_path / "scenarios.json"
+    _results.write(path, _results.document("nightly", None, rows, []))
+    assert path.read_bytes().decode("utf-8")
+    summary = results.merge("nightly_windows", [path])
+    [row] = [r for r in summary["scenarios"] if r["id"] == "NS-33A"]
+    assert row["detail"] == detail
+
+
 @pytest.mark.parametrize("status", ["pass", "fail", "error", "skip"])
 def test_every_named_windows_cover_must_pass(tmp_path, status):
     exclusions = {"NP-22": "covered-by: NP-11, NS-01 (history)"}
