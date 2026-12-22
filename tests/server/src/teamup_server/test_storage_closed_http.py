@@ -2,6 +2,7 @@
 
 import secrets
 
+import pytest
 from fastapi.testclient import TestClient
 from teamup_core import collaboration as core
 from teamup_server.collaboration import Collaboration, CollaborationError
@@ -10,7 +11,10 @@ from teamup_server.main import create_app
 PASSWORD = "storage-closed-password"
 
 
-def test_closed_storage_answers_503_unavailable(tmp_path, monkeypatch):
+# The maintenance notice is one of the gateway's special routes; the account
+# member list takes the ordinary error path.
+@pytest.mark.parametrize("route", ["/v1/maintenance-notice", "/v1/account/members"])
+def test_closed_storage_answers_503_unavailable(tmp_path, monkeypatch, route):
     database = tmp_path / "server.db"
     keys = {"legacy": secrets.token_urlsafe(32)}
     collaboration = Collaboration(database, keys)
@@ -22,9 +26,7 @@ def test_closed_storage_answers_503_unavailable(tmp_path, monkeypatch):
             raise CollaborationError("storage_closed")
 
         monkeypatch.setattr(core.Collaboration, "_connect", closed)
-        response = client.get(
-            "/v1/maintenance-notice", headers={"Authorization": f"Bearer {token}"}
-        )
+        response = client.get(route, headers={"Authorization": f"Bearer {token}"})
 
     assert response.status_code == 503
     assert response.json() == {
