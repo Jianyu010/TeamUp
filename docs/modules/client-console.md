@@ -195,7 +195,7 @@ An account-based loopback Console, used by browsers and the Windows shell, check
 - **Agents** are unaffected. Approved agent sessions, their credentials and wake keep running until the Server ends them, for example when an account is disabled.
 - **Signing in again** restores the Console without restarting the Client. The revoked state survives a Client restart, for the same profile only.
 
-Enrollment-key workspaces have no account session and don't change. The private macOS listener keeps its [own rules](#offline-workspace-on-macos).
+Enrollment-key workspaces have no account session and don't change. The private macOS listener keeps its [own rules](#offline-workspace-on-macos). A Console opened on a Client that was signed in with `teamup-client login` has no human sign-in to end, so this check doesn't cover it yet ([#675](https://github.com/Jianyu010/TeamUp/issues/675)).
 
 ### Wake on mention
 
