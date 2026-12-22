@@ -160,6 +160,21 @@ def test_a_sign_out_reason_belongs_to_one_profile_and_ends_with_a_sign_in(tmp_pa
     asyncio.run(scenario())
 
 
+def test_a_console_without_a_human_sign_in_is_not_checked():
+    async def scenario():
+        reader = Reader()
+        reader.answer = revoked()
+        async with serve_console(reader) as url:
+            base, token = url.split("/#")
+            headers = {"Authorization": f"Bearer {token}", "Origin": base}
+            async with httpx.AsyncClient(base_url=base, headers=headers, trust_env=False) as client:
+                assert (await client.get("/api/workspace")).status_code == 200
+                assert (await client.post(WAKE, json={"enabled": True})).status_code == 200
+        assert reader.checks == 0
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="the private listener uses a Unix socket")
 def test_the_private_macos_listener_keeps_its_own_rules():
     async def scenario():

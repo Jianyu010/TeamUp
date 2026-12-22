@@ -331,9 +331,9 @@ def test_expiry_and_an_older_server_do_not_sign_anyone_out(ws, cause):
         [answer] = checks(stack)[already:]
         assert answer.status == 401
         assert console.get("/api/login").json() == {"state": "ready"}
-        assert post(console, WAKE, {"enabled": False}).json() == {
+        assert post(console, WAKE, {"enabled": True}).json() == {
             "state": "ready",
-            "enabled": False,
+            "enabled": True,
         }
         assert console.get("/api/workspace").status_code == 200
 
