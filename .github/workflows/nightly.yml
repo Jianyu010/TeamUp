@@ -197,6 +197,22 @@ jobs:
         timeout-minutes: 30
         continue-on-error: true
         run: uv run --no-sync python -m tests.scenarios.perf --out results/nightly_windows/nightly/perf.json 2>&1 | tail -40
+      - name: Run the listed exclusions informationally (never fails the job)
+        if: ${{ !cancelled() && env.TEAMUP_SCENARIO_EXCLUDE != '' }}
+        continue-on-error: true
+        timeout-minutes: 20
+        env:
+          TEAMUP_SCENARIOS: nightly
+          TEAMUP_RESULTS_DIR: results/nightly_windows_excluded
+          TEAMUP_SCENARIO_EXCLUDE: ""
+          TEAMUP_SCENARIO_ONLY: ${{ env.TEAMUP_SCENARIO_EXCLUDE }}
+          TMPDIR: ${{ env.TEAMUP_SCENARIO_TMPDIR }}
+        run: |
+          set -o pipefail
+          uv run --no-sync pytest tests/scenarios/nightly -m "not macos" -q -p no:cacheprovider 2>&1 | tail -20 || true
+          uv run --no-sync python -m tests.scenarios.perf --out results/nightly_windows_excluded/nightly/perf.json 2>&1 | tail -20 || true
+          python -E -s -m scripts.ci.scenario_exclusions --suite nightly report \
+            --results results/nightly_windows_excluded/nightly || true
       - name: Summary
         if: ${{ always() }}
         run: |

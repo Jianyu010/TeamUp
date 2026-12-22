@@ -35,28 +35,39 @@ def pytest_configure(config):
     )
 
 
-def pytest_collection_modifyitems(config, items):
-    """Drop the scenarios a workflow excluded, before pytest_collection_finish records them.
-
-    Only a workflow that sets ``TEAMUP_SCENARIO_EXCLUDE`` drops anything, so a
-    local or Linux run never loses a scenario to a Windows entry.
-    """
-    excluded = {
-        name.strip()
-        for name in os.environ.get("TEAMUP_SCENARIO_EXCLUDE", "").split(",")
-        if name.strip()
+def _id_list(name):
+    return {
+        value.strip() for value in os.environ.get(name, "").split(",") if value.strip()
     }
-    if not excluded:
+
+
+def pytest_collection_modifyitems(config, items):
+    """Apply the ID lists a workflow passed in, before pytest_collection_finish records them.
+
+    ``TEAMUP_SCENARIO_EXCLUDE`` drops the listed scenarios; ``TEAMUP_SCENARIO_ONLY``
+    keeps only them, which the informational run of the excluded set uses. A run
+    that sets neither — local, Linux or macOS — drops nothing.
+    """
+    excluded = _id_list("TEAMUP_SCENARIO_EXCLUDE")
+    only = _id_list("TEAMUP_SCENARIO_ONLY")
+    if not excluded and not only:
         return
-    kept, dropped = [], []
+    kept, dropped, selected = [], [], []
     for item in items:
         mark = item.get_closest_marker("scenario")
-        if mark is not None and len(mark.args) >= 2 and str(mark.args[0]) in excluded:
-            dropped.append(str(mark.args[0]))
+        id_ = str(mark.args[0]) if mark is not None and len(mark.args) >= 2 else None
+        if id_ is not None and id_ in excluded:
+            dropped.append(id_)
+            continue
+        if only and (id_ is None or id_ not in only):
             continue
         kept.append(item)
+        if only and id_ is not None:
+            selected.append(id_)
     if dropped:
         print(f"dropped by TEAMUP_SCENARIO_EXCLUDE: {', '.join(sorted(set(dropped)))}")
+    if only:
+        print(f"kept by TEAMUP_SCENARIO_ONLY: {', '.join(sorted(set(selected)))}")
     items[:] = kept
 
 

@@ -9,6 +9,12 @@ from tests.scenarios import _results, _stack
 from tests.scenarios.perf.benchmarks import BENCHMARKS, BenchmarkFailure
 
 
+def _id_list(name):
+    return {
+        value.strip() for value in os.environ.get(name, "").split(",") if value.strip()
+    }
+
+
 def benchmark_registry(profile):
     from tests.scenarios.perf.binding_swap import binding_swap
     from tests.scenarios.perf.codex_batching import CODEX_BATCH_BENCHMARKS
@@ -75,17 +81,19 @@ def main(argv=None):
     args = parser.parse_args(argv)
     out = args.out or _results.results_dir() / args.suite / "perf.json"
     benchmarks = benchmark_registry(args.suite)
-    # One list holds NS and NP ids; drop the ones this runner owns and ignore the rest.
-    excluded = {
-        name.strip()
-        for name in os.environ.get("TEAMUP_SCENARIO_EXCLUDE", "").split(",")
-        if name.strip()
-    }
+    # One list holds NS and NP ids; drop or keep the ones this runner owns and
+    # ignore the rest.
+    excluded = _id_list("TEAMUP_SCENARIO_EXCLUDE")
+    only = _id_list("TEAMUP_SCENARIO_ONLY")
     dropped = sorted(excluded & benchmarks.keys())
     if dropped:
         print(f"dropped by TEAMUP_SCENARIO_EXCLUDE: {', '.join(dropped)}", flush=True)
-    wanted = {x.strip() for x in args.only.split(",")} if args.only else set(benchmarks)
-    wanted -= excluded
+    if only:
+        wanted = only & benchmarks.keys()
+        print(f"kept by TEAMUP_SCENARIO_ONLY: {', '.join(sorted(wanted))}", flush=True)
+    else:
+        wanted = {x.strip() for x in args.only.split(",")} if args.only else set(benchmarks)
+        wanted -= excluded
     unknown = sorted(wanted - benchmarks.keys())
     if unknown:
         parser.error(f"unknown benchmark(s) for {args.suite}: {', '.join(unknown)}")
