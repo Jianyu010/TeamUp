@@ -269,3 +269,26 @@ def test_every_node_a_covered_by_reason_names_must_pass_on_windows():
     assert windows_pytest.coverage(linux, both, exclusions) == []
     issues = windows_pytest.coverage(linux, {**both, "t.py::two[a/b]": "skip"}, exclusions)
     assert "t.py::a (covered by t.py::one, t.py::two[a/b])" in _details(issues)
+
+
+def test_run_excluded_skips_ids_this_platform_never_collects(tmp_path, monkeypatch):
+    folder = tmp_path / "suite"
+    folder.mkdir()
+    (folder / "test_x.py").write_text("def test_real():\n    pass\n", encoding="utf-8")
+    real, ghost = "suite/test_x.py::test_real", "suite/test_x.py::test_ghost[True]"
+    policy = tmp_path / "policy.json"
+    policy.write_text(json.dumps({"windows_exclusions": {"pytest": {
+        real: "no-equivalent: x", ghost: "no-equivalent: never generated here"}}}))
+    (tmp_path / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PYTHONPATH", str(ROOT))
+    out = tmp_path / "x.excluded.jsonl"
+    code = windows_pytest.main(["--policy", str(policy), "run-excluded", "--out", str(out),
+                                "suite"])
+    assert code == 0
+    assert pytest_outcomes.read([out]) == {real: "pass"}
+
+
+def test_covered_by_keeps_parameters_with_spaces_and_brackets():
+    reason = "covered-by: t.py::a[x y], t.py::b[(1)] (why)"
+    assert windows_pytest.covered_by(reason) == ["t.py::a[x y]", "t.py::b[(1)]"]

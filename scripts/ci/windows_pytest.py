@@ -145,13 +145,32 @@ def _deselect(args: argparse.Namespace) -> int:
     return 0
 
 
+def collected(paths: list[str], ignore_globs: list[str]) -> set[str]:
+    """Node IDs pytest collects under the job's paths (ignoring the job's globs)."""
+    command = [
+        sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider",
+        "--continue-on-collection-errors", *(f"--ignore-glob={glob}" for glob in ignore_globs),
+        *paths,
+    ]
+    result = subprocess.run(command, capture_output=True, text=True, check=False)
+    return {line.strip() for line in result.stdout.splitlines() if "::" in line}
+
+
 def _run_excluded(args: argparse.Namespace) -> int:
-    nodes = sorted(node for node in listed(args.policy) if under(node, args.paths, args.ignore_glob))
+    wanted = sorted(
+        node for node in listed(args.policy) if under(node, args.paths, args.ignore_glob)
+    )
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text("", encoding="utf-8")  # present even if the step is stopped early
+    # pytest refuses the whole call when one node ID is not collected, so a listed ID this
+    # platform never generates would stop the others from running.
+    present = collected(args.paths, args.ignore_glob) if wanted else set()
+    for node in sorted(set(wanted) - present):
+        print(f"Not collected here, so not run: {node}")
+    nodes = [node for node in wanted if node in present]
     if not nodes:
-        print("No windows_exclusions.pytest entries under these paths.")
+        print("No collected windows_exclusions.pytest entries under these paths.")
         return 0
     command = [
         sys.executable, "-m", "pytest", *PYTEST_OPTIONS,
@@ -180,7 +199,7 @@ def _coverage(args: argparse.Namespace) -> int:
         with open(summary, "a", encoding="utf-8") as handle:
             handle.write("### Linux tests with no Windows result\n\n"
                          "| Node ID | Windows | Windows outcome file |\n|---|---|---|\n")
-            handle.writelines(f"| `{node}` | {status} | {sources} |\n"
+            handle.writelines(f"| `{node.replace('|', '\\|')}` | {status} | {sources} |\n"
                               for node, status, sources in rows)
     for issue in issues:
         print(f"::error::{issue['title']}: {issue['detail']}")
