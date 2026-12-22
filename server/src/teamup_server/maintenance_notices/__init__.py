@@ -140,9 +140,11 @@ class MaintenanceNotices:
                 require_windows_private(self._path.parent)
                 for suffix in _JOURNAL_SUFFIXES:
                     sidecar = self._path.with_name(self._path.name + suffix)
-                    if sidecar.exists():
+                    # A dangling link is still storage: refuse it rather than
+                    # letting SQLite open a path that may resolve outside.
+                    if os.path.lexists(sidecar):
                         require_windows_private(sidecar, directory=False)
-                if self._path.exists():
+                if os.path.lexists(self._path):
                     require_windows_private(self._path, directory=False)
                     return self._path
                 if not create:
@@ -184,9 +186,11 @@ class MaintenanceNotices:
             require_windows_private(self._path.parent)
             for suffix in _JOURNAL_SUFFIXES:
                 sidecar = self._path.with_name(self._path.name + suffix)
-                if sidecar.exists():
+                # A dangling link is still storage: refuse it rather than
+                # letting SQLite open a path that may resolve outside.
+                if os.path.lexists(sidecar):
                     require_windows_private(sidecar, directory=False)
-            if self._path.exists():
+            if os.path.lexists(self._path):
                 guard = WindowsStorageGuard().acquire(self._path, create=False)
             elif not create:
                 yield None, None

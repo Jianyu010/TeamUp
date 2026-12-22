@@ -121,7 +121,13 @@ def test_notice_survives_retargeting_configured_database_symlink(tmp_path):
     assert MaintenanceNotices(configured, clock=lambda: NOW).current() == pending
 
 
-@pytest.mark.parametrize("kind", ["symlink", "dangling", "hardlink", "mode", "owner", "directory", "journal"])
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "symlink", "dangling", "hardlink", "mode", "owner", "directory",
+        "journal", "dangling-journal",
+    ],
+)
 def test_sidecar_and_journal_are_checked_before_open(tmp_path, monkeypatch, kind):
     sidecar = tmp_path / "server.db.maintenance-notices.sqlite3"
     store = MaintenanceNotices(tmp_path / "server.db", clock=lambda: NOW)
@@ -152,6 +158,10 @@ def test_sidecar_and_journal_are_checked_before_open(tmp_path, monkeypatch, kind
     elif kind == "directory":
         sidecar.unlink()
         sidecar.mkdir()
+    elif kind == "dangling-journal":
+        # The suffix loop must refuse a journal link whose target is missing,
+        # not skip it because exists() follows the link.
+        (tmp_path / (sidecar.name + "-journal")).symlink_to(tmp_path / "absent")
     else:
         (tmp_path / (sidecar.name + "-journal")).symlink_to(unrelated)
 
