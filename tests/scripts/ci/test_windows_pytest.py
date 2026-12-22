@@ -292,3 +292,22 @@ def test_run_excluded_skips_ids_this_platform_never_collects(tmp_path, monkeypat
 def test_covered_by_keeps_parameters_with_spaces_and_brackets():
     reason = "covered-by: t.py::a[x y], t.py::b[(1)] (why)"
     assert windows_pytest.covered_by(reason) == ["t.py::a[x y]", "t.py::b[(1)]"]
+
+
+def test_windows_checks_cannot_fail_the_ci_run_until_they_are_required():
+    """The merge gate fails a PR whose CI run fails (gate.tier1_workflow_failed), so an
+    informational job must not be able to fail the run; a required one must be able to."""
+    import json as _json
+    import re
+
+    workflow = (ROOT / ".github/workflows/pr.yml").read_text(encoding="utf-8")
+    required = set(_json.loads((ROOT / ".github/ci/policy.json").read_text())["required_checks"])
+    jobs = re.split(r"\n  (?=[a-z][a-z0-9-]*:\n)", workflow.split("\njobs:\n", 1)[1])
+    windows = {}
+    for job in jobs:
+        name = re.search(r"^    name: (.+)$", job, re.MULTILINE)
+        if name and "Windows" in name.group(1):
+            windows[name.group(1).strip()] = "\n    continue-on-error: true" in job
+    assert len(windows) == 10
+    for name, informational in windows.items():
+        assert informational is (name not in required), name
