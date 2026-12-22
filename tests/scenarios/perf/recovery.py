@@ -1,17 +1,19 @@
 """Archive pressure and the weekly isolated online backup/restore drill."""
 
 import asyncio
+import hashlib
 import json
 import subprocess
 import sys
 import time
 from contextlib import closing
-from datetime import datetime
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import httpx
 
+from tests._private import provision_private_root
 from tests.scenarios import _results, _stack
 from tests.scenarios._legacy_invitations import seed_legacy_invitation
 from tests.scenarios.perf.benchmarks import metric, ms
@@ -245,7 +247,25 @@ def _run_cli(script, *args, timeout=35):
 
 
 def _capture_and_receive(source, scratch, receiver):
-    """Exercise receiver publication using the production capture process as transport."""
+    """Capture online, including off-host publication where supported."""
+    if sys.platform == "win32":
+        snapshot = receiver / "snapshot.sqlite3"
+        started = time.perf_counter()
+        _run_cli("snapshot_sqlite.py", source, snapshot, "--timeout-seconds", "20")
+        published = time.perf_counter()
+        published_at = datetime.now(UTC).isoformat()
+        with snapshot.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        return (
+            snapshot,
+            digest,
+            published_at,
+            started,
+            published,
+            time.perf_counter(),
+            (started, published),
+        )
+
     from scripts.ops import pull_backup
     host, label = "teamup-recovery-drill", "synthetic"
     options = ["--root", str(receiver), "--source", label]
@@ -373,8 +393,12 @@ async def backup_restore(ws, quick, profile):
     scratch, receiver, restore = (
         ws.path(name) for name in ("capture", "receiver", "restore")
     )
-    for directory in (scratch, receiver, restore):
-        directory.mkdir(mode=0o700)
+    if sys.platform == "win32":
+        provision_private_root(receiver)
+        provision_private_root(restore)
+    else:
+        for directory in (scratch, receiver, restore):
+            directory.mkdir(mode=0o700)
 
     ledger_path = ws.path("reconciliation.jsonl")
     keys = {"owner": _stack.new_secret(), "peer": _stack.new_secret()}
@@ -610,15 +634,20 @@ async def backup_restore(ws, quick, profile):
             after_capture
         ], "restored Server writes changed the source"
 
+    labels = {"profile": profile, "seed_messages": seed_count}
+    transport = "local subprocess carrying the production capture stream"
+    if sys.platform == "win32":
+        labels["capture"] = "local_snapshot"
+        transport = "local snapshot without off-host receiver"
     # Recovery time ends when the replacement Server passes its API checks.
     return [
         metric(
             "NP-10",
             name,
             unit,
-            {"profile": profile, "seed_messages": seed_count},
+            labels,
             _results.single(value),
-            transport="local subprocess carrying the production capture stream",
+            transport=transport,
             source_writes_during_capture=live_commits,
             rows_recovered=len(history),
             recovery_point_at=history[-1]["created_at"],
