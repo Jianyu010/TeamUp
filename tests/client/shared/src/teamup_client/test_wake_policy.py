@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from teamup_client import _delivery
 from teamup_client._binding_types import Lease
 from teamup_client._config import Binding, owner_key
 from teamup_client._notices import open_store
@@ -358,7 +359,13 @@ def test_handoff_rechecks_changed_wake_permission_after_server_read(tmp_path):
 @pytest.mark.parametrize(
     "room_name", ["Release coordination · 发布", None], ids=["named", "unavailable"]
 )
-def test_wake_drains_all_pending_mention_batches_after_attachment(tmp_path, room_name):
+def test_wake_drains_all_pending_mention_batches_after_attachment(
+    tmp_path, room_name, monkeypatch
+):
+    # Keep the "one lookup per burst" intent independent of how fast the runner
+    # drains 101 wakes; the retry itself is covered by the lookup test below.
+    monkeypatch.setattr(_delivery, "ROOM_NAME_RETRY_DELAY", 60)
+
     async def scenario():
         complete = asyncio.Event()
         seen = []
@@ -425,6 +432,57 @@ def test_wake_drains_all_pending_mention_batches_after_attachment(tmp_path, room
             finally:
                 worker.cancel()
                 await asyncio.gather(worker, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+def test_unavailable_room_name_retries_after_the_delay(tmp_path, monkeypatch):
+    """An unavailable name is fetched once per retry delay, then again after it."""
+    monkeypatch.setattr(_delivery, "ROOM_NAME_RETRY_DELAY", 60)
+
+    async def scenario():
+        reads = []
+
+        class Server:
+            async def request(self, method, path, token, *, query=None):
+                if path == "/members/me":
+                    return await member_profile(method, path, token, query=query)
+                assert path == f"/rooms/{ROOM}"
+                reads.append(path)
+                return {"room_id": ROOM, "name": None}
+
+        with open_store(tmp_path / "teamup.sock") as notices:
+            console = build_coordinator(
+                config(),
+                Server(),
+                notices,
+                None,
+                None,
+                DRIVERS,
+                signed_in_console=True,
+            )
+            await confirm(console)
+            session = console._sessions[IDENTITY]
+            delivery = console.delivery
+            token = BINDING.member_token
+
+            assert await delivery._lookup_room_name(token, session, ROOM) is None
+            assert reads == [f"/rooms/{ROOM}"]
+            remaining = (
+                delivery._room_retries[session.scope][ROOM]
+                - asyncio.get_running_loop().time()
+            )
+            assert 59 < remaining <= 60
+
+            # Before the retry deadline the cached failure is used, with no request.
+            assert await delivery._lookup_room_name(token, session, ROOM) is None
+            assert reads == [f"/rooms/{ROOM}"]
+
+            # Stepping the stored deadline past the current loop time is the
+            # deterministic equivalent of waiting out ROOM_NAME_RETRY_DELAY.
+            delivery._room_retries[session.scope][ROOM] = 0
+            assert await delivery._lookup_room_name(token, session, ROOM) is None
+            assert reads == [f"/rooms/{ROOM}"] * 2
 
     asyncio.run(scenario())
 
