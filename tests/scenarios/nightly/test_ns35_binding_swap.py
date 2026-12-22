@@ -10,7 +10,8 @@ import pytest
 from tests.scenarios._binding_handoff import Installation
 from tests.scenarios._focused_rooms import FocusedApi, FocusedServer, RoomClock
 from tests.scenarios._scenario_browser import account_cli
-from tests.scenarios._stack import new_secret, receiving_harness, wait_for, wake_prompts
+from tests.scenarios._stack import new_secret, wait_for, wake_prompts
+from tests.scenarios._wake import receiving_harness
 
 
 def mention_prompts(harness):

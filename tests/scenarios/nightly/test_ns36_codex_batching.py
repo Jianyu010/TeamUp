@@ -14,11 +14,11 @@ from tests.scenarios._scenario_browser import account_cli
 from tests.scenarios._stack import (
     Server,
     new_secret,
-    receiving_harness,
     run_process,
     wait_for,
     wake_prompts,
 )
+from tests.scenarios._wake import receiving_harness
 
 BOARD_RULE = "Verify each release against the staging checklist."
 
