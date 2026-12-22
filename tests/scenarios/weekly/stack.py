@@ -21,7 +21,9 @@ import httpx
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from teamup_client.ipc import ClientError, attach
+from teamup_client.ipc import call as ipc_call
 
+from tests._dsh_receiver import DshReceiver
 from tests._env import assert_isolated_drivers, isolated_client_config, minimal_env
 from tests._source import (
     CLIENT_PYTHONPATH,
@@ -112,7 +114,7 @@ class Daemon:
 
 
 class WakeEndpoint:
-    """Accept production Claude Code driver frames for an OpenCode session.
+    """Receive Client wakes for a weekly OpenCode session.
 
     The harness records every frame for scenario verdicts. A DM frame supplies
     the exact input for the next OpenCode turn. Room deliveries are recorded only.
@@ -126,20 +128,42 @@ class WakeEndpoint:
         self.socket_path = directory / "wake.sock"
         self.session_id = f"weekly-{secrets.token_hex(8)}"
         self.token = secrets.token_urlsafe(24)
-        self.server: asyncio.AbstractServer | None = None
+        self._socket_server: asyncio.AbstractServer | None = None
         self.wakes: list[dict] = []
         self.dm_prompts: asyncio.Queue[str] = asyncio.Queue()
+        self.dsh = (
+            DshReceiver(directory / "wake-state.json", {self.session_id: self._prompt})
+            if sys.platform == "win32" else None
+        )
+
+    @property
+    def server(self):
+        return self.dsh.server if self.dsh else self._socket_server
+
+    def _prompt(self, text):
+        self._record(_classify_prompt(text))
+
+    def _record(self, frame):
+        self.wakes.append(frame)
+        if frame["kind"] == "dm":
+            self.dm_prompts.put_nowait(frame["text"])
 
     async def start(self) -> None:
-        self.server = await asyncio.start_unix_server(self._accept, self.socket_path)
+        if self.dsh:
+            self.dsh.start()
+            return
+        self._socket_server = await asyncio.start_unix_server(self._accept, self.socket_path)
         self.socket_path.chmod(0o600)
 
     async def stop(self) -> None:
-        if self.server is None:
+        if self.dsh:
+            await asyncio.to_thread(self.dsh.stop)
             return
-        self.server.close()
-        await self.server.wait_closed()
-        self.server = None
+        if self._socket_server is None:
+            return
+        self._socket_server.close()
+        await self._socket_server.wait_closed()
+        self._socket_server = None
         self.socket_path.unlink(missing_ok=True)
 
     async def _accept(self, reader, writer) -> None:
@@ -147,9 +171,7 @@ class WakeEndpoint:
             while line := await reader.readline():
                 frame = _decode_frame(line)
                 if frame is not None:
-                    self.wakes.append(frame)
-                    if frame["kind"] == "dm":
-                        self.dm_prompts.put_nowait(frame["text"])
+                    self._record(frame)
         except OSError:
             pass
         finally:
@@ -172,6 +194,10 @@ def _decode_frame(line: bytes) -> dict | None:
     text = message.get("content") if isinstance(message, dict) else None
     if payload.get("type") != "user" or not isinstance(text, str):
         return None
+    return _classify_prompt(text)
+
+
+def _classify_prompt(text):
     for prefix, kind in (
         (WakeEndpoint.MENTION, "mention"),
         (WakeEndpoint.NOTICE, "notice"),
@@ -223,6 +249,9 @@ class Developer:
             }
         )
         assert_isolated_drivers(config)
+        if self.endpoint.dsh:
+            config["bindings"][0]["harness"] = "dsh"
+            config["dsh_state"] = str(self.endpoint.dsh.path)
         self.config_path.write_text(json.dumps(config))
         self.client = Daemon(
             "teamup_client.main",
@@ -266,9 +295,15 @@ class Developer:
         from tests.integration.test_loop import client_is_ready, endpoint_snapshot
 
         previous = endpoint_snapshot(self.socket_path) if sys.platform == "win32" else None
-        child = self.client.start()
-        child.previous_endpoint = previous
         try:
+            # The Client selects the DSH driver at startup from the live state file.
+            if self.endpoint.dsh:
+                await self.endpoint.start()
+                assert_isolated_drivers(
+                    json.loads(self.config_path.read_text()), ("claude-code", "dsh")
+                )
+            child = self.client.start()
+            child.previous_endpoint = previous
             await wait_until(
                 lambda: client_is_ready(self.socket_path, child),
                 f"{self.name} client socket",
@@ -281,14 +316,16 @@ class Developer:
             raise
 
     async def stop_client(self) -> None:
-        self.socket_path.unlink(missing_ok=True)
         self.attached.clear()
         if self.attachment is not None:
             self.attachment.cancel()
             await asyncio.gather(self.attachment, return_exceptions=True)
             self.attachment = None
-        await asyncio.to_thread(self.client.stop)
-        await self.endpoint.stop()
+        try:
+            await asyncio.to_thread(self.client.stop)
+        finally:
+            await self.endpoint.stop()
+            self.socket_path.unlink(missing_ok=True)
 
     async def hold_attachment(self) -> None:
         """Hold a live harness lease so the Client can report reachability.
@@ -301,6 +338,18 @@ class Developer:
             self.attachment.cancel()
             await asyncio.gather(self.attachment, return_exceptions=True)
             self.attachment = None
+        if self.endpoint.dsh:
+            # DSH uses a persisted session lease instead of a Claude socket attachment.
+            session = {"id": self.endpoint.session_id, "kind": "dsh"}
+            status = await ipc_call(self.socket_path, self.binding_key, "binding_status", {}, session)
+            if (
+                not status["wake_capable"]
+                or status["session"]["session_key"] != session["id"]
+                or status["session"]["harness"] != "dsh"
+            ):
+                raise StackError(f"{self.name} DSH session did not attach")
+            self.attached.set()
+            return
         if self.endpoint.server is None:
             await self.endpoint.start()
         self.attached.clear()
@@ -390,19 +439,29 @@ class Developer:
         lines = self.desktop.read_text().splitlines()
         return [json.loads(line) for line in lines if line.endswith("]")]
 
+    def mcp_args(self) -> list[str]:
+        command = ["-m", "teamup_mcp.main"]
+        if not self.endpoint.dsh:
+            command.extend(["--identity-source", "standalone"])
+        return command
+
     def mcp_environment(self) -> dict[str, str]:
+        if self.endpoint.dsh:
+            identity = {"TEAMUP_DSH_SESSION": self.endpoint.session_id}
+        else:
+            identity = {"CLAUDE_CODE_SESSION_ID": self.endpoint.session_id} if self.account_token else {}
         return {
             "PYTHONPATH": MCP_PYTHONPATH,
             "TEAMUP_SOCKET": str(self.socket_path),
             "TEAMUP_BINDING_KEY": self.binding_key,
-        } | ({"CLAUDE_CODE_SESSION_ID": self.endpoint.session_id} if self.account_token else {})
+        } | identity
 
     @asynccontextmanager
     async def session(self):
         """A direct stdio MCP session, as a harness would open it."""
         launch = StdioServerParameters(
             command=sys.executable,
-            args=["-m", "teamup_mcp.main", "--identity-source", "standalone"],
+            args=self.mcp_args(),
             env=self.mcp_environment(),
         )
         async with (
