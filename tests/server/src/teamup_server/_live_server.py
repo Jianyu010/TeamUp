@@ -89,10 +89,22 @@ def _stall_report(method, url, duration, history, process, stderr_path):
 class _TimedClient(_TailClient):
     """A test client that times every request and reports a read timeout."""
 
-    def __init__(self, *args, process, **kwargs):
+    def __init__(self, *args, process, dump_trigger=None, **kwargs):
         super().__init__(*args, **kwargs)
         self._process = process
+        self._dump_trigger = dump_trigger
         self._history = deque(maxlen=_REQUEST_HISTORY)
+
+    def _request_dump(self):
+        """Ask the Server child for a stack dump, then give it a moment."""
+        if self._dump_trigger is None:
+            return
+        try:
+            with open(self._dump_trigger, "w", encoding="utf-8"):
+                pass
+        except OSError:
+            return
+        sleep(1.0)
 
     def request(self, *args, **kwargs):
         method = args[0] if args else kwargs.get("method", "")
@@ -103,6 +115,7 @@ class _TimedClient(_TailClient):
         except httpx.ReadTimeout as error:
             duration = monotonic() - started
             self._history.append((method, str(url), duration))
+            self._request_dump()
             report = _stall_report(
                 method, str(url), duration, self._history, self._process, self._stderr_path
             )

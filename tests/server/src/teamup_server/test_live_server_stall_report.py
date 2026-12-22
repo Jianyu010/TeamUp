@@ -23,22 +23,26 @@ class _AnsweringTransport(httpx.BaseTransport):
         return httpx.Response(200, request=request)
 
 
-def _client(transport, process=None, stderr_path="missing.log"):
+def _client(transport, process=None, stderr_path="missing.log", dump_trigger=None):
     return _TimedClient(
         base_url="http://test",
         trust_env=False,
         transport=transport,
         process=process or _Process(),
         stderr_path=stderr_path,
+        dump_trigger=dump_trigger,
     )
 
 
 def test_read_timeout_reports_the_stalled_request_and_the_recent_timings(capsys):
-    with _client(_TimeoutTransport()) as client:
+    client = _client(_TimeoutTransport())
+    try:
         with pytest.raises(httpx.ReadTimeout):
             client.post("/v1/rooms/room/messages", json={"text": "hello"})
         with pytest.raises(httpx.ReadTimeout):
             client.get("/v1/inbox")
+    finally:
+        client.close()
     report = capsys.readouterr().err
     assert "Stalled request: POST /v1/rooms/room/messages" in report
     assert "Request path: write (takes the in-process write lock)" in report
@@ -53,14 +57,26 @@ def test_read_timeout_reports_the_stalled_request_and_the_recent_timings(capsys)
 def test_read_timeout_reports_the_server_stderr_tail(capsys, tmp_path):
     log = tmp_path / "server.stderr.log"
     log.write_text("first line\nsecond line\nlast line\n", encoding="utf-8")
-    with (
-        _client(_TimeoutTransport(), stderr_path=log) as client,
-        pytest.raises(httpx.ReadTimeout),
-    ):
-        client.get("/v1/inbox")
+    client = _client(_TimeoutTransport(), stderr_path=log)
+    try:
+        with pytest.raises(httpx.ReadTimeout):
+            client.get("/v1/inbox")
+    finally:
+        client.close()
     report = capsys.readouterr().err
     assert "Server stderr tail:" in report
     assert "last line" in report
+
+
+def test_read_timeout_asks_the_child_for_a_stack_dump(tmp_path):
+    trigger = tmp_path / "server.stall-dump"
+    client = _client(_TimeoutTransport(), dump_trigger=trigger)
+    try:
+        with pytest.raises(httpx.ReadTimeout):
+            client.get("/v1/inbox")
+    finally:
+        client.close()
+    assert trigger.exists()
 
 
 def test_read_timeout_reports_an_exited_server(capsys):

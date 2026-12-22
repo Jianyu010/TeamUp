@@ -67,6 +67,7 @@ GRACEFUL_EXIT_CODES = (0, 3) if sys.platform == "win32" else (0, -15)
 
 # The test-only stall watcher for the Server child; see _stall_watch/sitecustomize.py.
 _STALL_WATCH = Path(__file__).resolve().parents[2] / "_stall_watch"
+_STALL_DUMP_TRIGGER = ".stall-dump"
 
 
 @contextmanager
@@ -74,18 +75,17 @@ def live_server(db_path, *, legacy=True, extra=()):
     with socket.socket() as candidate:
         candidate.bind(("127.0.0.1", 0))
         port = candidate.getsockname()[1]
+    # The child's stderr goes to a file, not a pipe: an unread pipe can block
+    # the child once it fills, and a stack dump would have nowhere to land.
+    log_path = Path(f"{db_path}.stderr.log")
+    dump_trigger = Path(f"{db_path}{_STALL_DUMP_TRIGGER}")
     env = server_env()
     if not legacy:
         env.pop("TEAMUP_ENROLLMENT_KEYS")
     if os.environ.get("TEAMUP_TEST_SERVER_STALL_DUMP") == "1":
         env["PYTHONPATH"] = f"{env['PYTHONPATH']}{os.pathsep}{_STALL_WATCH}"
         env["TEAMUP_TEST_SERVER_STALL_DUMP"] = "1"
-        seconds = os.environ.get("TEAMUP_TEST_SERVER_STALL_SECONDS")
-        if seconds is not None:
-            env["TEAMUP_TEST_SERVER_STALL_SECONDS"] = seconds
-    # The child's stderr goes to a file, not a pipe: an unread pipe can block
-    # the child once it fills, and a stack dump would have nowhere to land.
-    log_path = Path(f"{db_path}.stderr.log")
+        env["TEAMUP_TEST_SERVER_STALL_TRIGGER"] = str(dump_trigger)
     with (
         open(log_path, "wb") as log,
         subprocess.Popen(
@@ -102,6 +102,7 @@ def live_server(db_path, *, legacy=True, extra=()):
             timeout=SERVER_REQUEST_TIMEOUT,
             process=process,
             stderr_path=log_path,
+            dump_trigger=dump_trigger,
         ) as client,
     ):
         process.stderr_log = log_path
