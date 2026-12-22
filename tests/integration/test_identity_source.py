@@ -16,7 +16,7 @@ from test_loop import (
     process,
     tcp_is_ready,
     tool,
-    wait_for,
+    wait_for_start,
 )
 
 INHERITED_CLAUDE_ENV = {
@@ -41,7 +41,7 @@ async def run_with_server(root, scenario):
         ) as server,
         developer.daemon(),
     ):
-        wait_for(lambda: tcp_is_ready(port), server)
+        wait_for_start(lambda: tcp_is_ready(port), server)
         await scenario(developer)
 
 

@@ -19,6 +19,8 @@ from _stack import (
 )
 from teamup_server.collaboration import Collaboration
 
+from tests._env import PROCESS_START_TIMEOUT
+
 PAGE_SIZE = 30
 
 
@@ -115,6 +117,7 @@ def transcript(ws):
                     previous_endpoint,
                     proc,
                     developer.binding_key,
+                    PROCESS_START_TIMEOUT,
                 )
             else:
                 assert developer.socket_path.is_socket()

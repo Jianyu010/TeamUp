@@ -11,6 +11,8 @@ from teamup_client.wake_driver import WakeObservation
 from teamup_harnesses import codex as codex_adapter
 from teamup_harnesses import drivers
 
+from tests._env import PROCESS_START_TIMEOUT
+
 THREAD = "00000000-0000-4000-8000-000000000007"
 TAG = "teamup-wake-42-epoch-3"
 BATCH_MARKER = "batch-42-epoch-3"
@@ -1071,9 +1073,11 @@ for line in sys.stdin.buffer:
 
     async def run():
         task = asyncio.create_task(driver.submit_tracked(THREAD, 41, "wake"))
-        async with asyncio.timeout(3):
+        async with asyncio.timeout(PROCESS_START_TIMEOUT):
             while not started.exists():
+                assert not task.done(), "Codex stopped before the queue request"
                 await asyncio.sleep(0.01)
+        async with asyncio.timeout(3):
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task

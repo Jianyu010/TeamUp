@@ -15,7 +15,7 @@ from tests.integration.test_loop import (
     tcp_is_ready,
     tool,
     trust_room_accounts,
-    wait_for,
+    wait_for_start,
 )
 
 from .private_release_helpers import Harness
@@ -77,7 +77,7 @@ async def native_room(provider, count, *, successor=False):
                 root / "server.log",
             )
             server = stack.enter_context(service)
-            wait_for(lambda: tcp_is_ready(port), server)
+            wait_for_start(lambda: tcp_is_ready(port), server)
             if harness:
                 env = await stack.enter_async_context(_successor_environment(harness))
             peers, ids = [], []

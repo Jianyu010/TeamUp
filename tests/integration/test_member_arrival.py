@@ -13,7 +13,7 @@ from test_loop import (
     process,
     tcp_is_ready,
     tool,
-    wait_for,
+    wait_for_start,
 )
 
 
@@ -30,7 +30,7 @@ def test_offline_arrival_reconnect_and_generation_fence():
             root / "server.log",
             {"TEAMUP_ENROLLMENT_KEYS": keys},
         ) as server:
-            wait_for(lambda: tcp_is_ready(port), server)
+            wait_for_start(lambda: tcp_is_ready(port), server)
             with a.daemon():
                 async with a.agent() as leader:
                     await tool(

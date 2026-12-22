@@ -17,7 +17,7 @@ from test_loop import (
     process,
     tcp_is_ready,
     tool,
-    wait_for,
+    wait_for_start,
 )
 from test_wake import harness_states, register_sender, until
 
@@ -68,7 +68,7 @@ def test_zcode_client_delivers_consecutive_mentions_by_platform():
             with (process("teamup_server.main", "server/src", ["--db", private_data_dir(root) / "server.db", "--port", port],
                           root / "server.log", {"TEAMUP_ENROLLMENT_KEYS": keys}) as server,
                   alice.daemon(), bob.daemon()):
-                wait_for(lambda: tcp_is_ready(port), server)
+                wait_for_start(lambda: tcp_is_ready(port), server)
                 async with (alice.agent() as sender, stdio_client(launch) as (reader, writer),
                             ClientSession(reader, writer) as recipient):
                     await recipient.initialize()

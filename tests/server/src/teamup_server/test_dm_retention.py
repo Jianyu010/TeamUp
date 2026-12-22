@@ -25,6 +25,8 @@ from test_contract import (
 )
 from test_direct_messages import dm_events, dm_read, dm_send, enroll_team, open_dm
 
+from tests._env import PROCESS_START_TIMEOUT
+
 
 def prune(db_path, cutoff):
     return Collaboration(db_path, KEYS).expire_due_dms(cutoff)
@@ -600,7 +602,7 @@ def test_cli_guards_dm_retention_hours(tmp_path):
             env=server_env(),
             capture_output=True,
             text=True,
-            timeout=5,
+            timeout=PROCESS_START_TIMEOUT,
             check=False,
         )
         assert result.returncode != 0, invalid
@@ -616,7 +618,7 @@ def test_cli_guards_dm_retention_hours(tmp_path):
         env=server_env(),
         capture_output=True,
         text=True,
-        timeout=5,
+        timeout=PROCESS_START_TIMEOUT,
         check=False,
     )
     assert accepted.returncode != 0

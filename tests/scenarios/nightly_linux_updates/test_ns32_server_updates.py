@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
+from tests._env import PROCESS_START_TIMEOUT
 from tests.scenarios._release_fixtures import release_entry, release_feed
 from tests.scenarios._scenario_browser import account_cli, browser_page, client_console
 from tests.scenarios._stack import (
@@ -351,7 +352,9 @@ def test_real_server_restarts_and_rolls_back(ws):
                 str(configuration),
             ],
         )
-        wait_for(worker_socket.is_socket, worker, what="real deployment worker")
+        wait_for(
+            worker_socket.is_socket, worker, PROCESS_START_TIMEOUT, "real deployment worker"
+        )
 
         observer_server = SimpleNamespace(
             url=server.url, tls=None, bin_dir=Path(sys.executable).parent

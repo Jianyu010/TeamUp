@@ -22,7 +22,7 @@ import httpx
 import pytest
 from teamup_server.collaboration import Collaboration
 
-from tests._env import minimal_env
+from tests._env import PROCESS_START_TIMEOUT, minimal_env
 from tests._source import SERVER_PYTHONPATH
 from tests.server.src.teamup_server._live_server import (
     SERVER_REQUEST_TIMEOUT,
@@ -960,7 +960,7 @@ def test_cli_rejects_cleartext_nonloopback_listener(tmp_path):
         env=server_env(),
         capture_output=True,
         text=True,
-        timeout=5,
+        timeout=PROCESS_START_TIMEOUT,
         check=False,
     )
     assert result.returncode != 0

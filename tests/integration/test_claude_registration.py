@@ -10,7 +10,7 @@ from uuid import uuid4
 
 import pytest
 from test_codex_registration import hook, server
-from test_loop import available_port, tcp_is_ready, tool, wait_for
+from test_loop import available_port, tcp_is_ready, tool, wait_for_start
 from test_wake import InstallDeveloper
 
 
@@ -42,7 +42,7 @@ async def check_registration(root, port, auto_approve):
 
     await register(dev, new_id)
     with server(root, port, dev) as upstream:
-        wait_for(lambda: tcp_is_ready(port), upstream)
+        wait_for_start(lambda: tcp_is_ready(port), upstream)
         with dev.daemon():
             async with session(existing_id) as mcp:
                 if not auto_approve:

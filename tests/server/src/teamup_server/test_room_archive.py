@@ -28,6 +28,8 @@ from test_contract import (
     wait_for,
 )
 
+from tests._env import PROCESS_START_TIMEOUT
+
 
 def test_creator_freezes_room_and_keeps_history_and_roster(tmp_path):
     database = tmp_path / "team.sqlite3"
@@ -260,7 +262,7 @@ def test_backup_and_restore_preserve_archived_room_through_the_api(tmp_path):
                 str(snapshot),
             ],
             check=True,
-            timeout=5,
+            timeout=PROCESS_START_TIMEOUT,
         )
     with snapshot.open("rb") as contents:
         checksum = file_digest(contents, "sha256").hexdigest()
@@ -276,7 +278,7 @@ def test_backup_and_restore_preserve_archived_room_through_the_api(tmp_path):
             str(restored),
         ],
         check=True,
-        timeout=5,
+        timeout=PROCESS_START_TIMEOUT,
     )
     with api(restored) as client:
         assert get(client, "target", "/rooms/archive").json()["rooms"] == [archive]

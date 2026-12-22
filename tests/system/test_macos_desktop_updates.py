@@ -20,7 +20,7 @@ from _stack import free_port, make_certificate, new_secret, tcp_ready, wait_for
 from cryptography import x509
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
-from tests._env import minimal_env
+from tests._env import PROCESS_START_TIMEOUT, minimal_env
 
 pytestmark = [
     pytest.mark.macos,
@@ -176,7 +176,7 @@ def test_packaged_updates_remain_available_when_legacy_client_cannot_start(ws):
             wait_for(
                 lambda: tcp_ready(port),
                 process,
-                timeout=25,
+                timeout=PROCESS_START_TIMEOUT,
                 what="packaged renderer CDP",
             )
             with sync_playwright() as playwright:
