@@ -356,9 +356,15 @@ class Server:
             argv += ["--tls-cert", str(self.tls[0]), "--tls-key", str(self.tls[1])]
         env["TEAMUP_ENROLLMENT_KEYS"] = json.dumps(self.keys)
         self.proc = self.ws.spawn("server", argv, env)
-        wait_for(
-            lambda: tcp_ready(self.port), self.proc, PROCESS_START_TIMEOUT, "server port"
-        )
+        try:
+            wait_for(
+                lambda: tcp_ready(self.port), self.proc, PROCESS_START_TIMEOUT, "server port"
+            )
+        except AssertionError as error:
+            # The Server prints why it refused to start, such as an argparse error.
+            raise AssertionError(
+                f"{error}\nServer output:\n{self.proc.text()[-1500:] or '(empty)'}"
+            ) from None
         return self
 
     def stop(self):
