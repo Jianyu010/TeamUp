@@ -1,12 +1,12 @@
 """Focused rooms through real Server, Client and bound MCP processes."""
 
 import asyncio
-import sys
 from contextlib import AsyncExitStack
 from datetime import datetime, timedelta
 
-import pytest
 from _stack import deploy, tool
+
+from tests.scenarios._wake import assert_wake_session, wake_harnesses
 
 
 async def registered(session, name):
@@ -74,8 +74,6 @@ async def exercise_focused_room(server, accounts, creator, supervisor, reviewer)
             assert resp.status_code == 200, resp.text
 
     async with AsyncExitStack() as stack:
-        for dev in (supervisor, reviewer):
-            await stack.enter_async_context(dev.harnesses[0].running())
         owner, lead, peer = [
             await stack.enter_async_context(dev.agent())
             for dev in (creator, supervisor, reviewer)
@@ -148,8 +146,9 @@ async def exercise_focused_room(server, accounts, creator, supervisor, reviewer)
         for agent in (owner, lead, peer):
             await acknowledge(agent, room)
         # Only reachable members are available successors (leadership.md#availability).
-        for dev in (supervisor, reviewer):
+        for dev, agent in ((supervisor, lead), (reviewer, peer)):
             dev.grant_wake(0, room)
+            assert_wake_session(await tool(agent, "binding_status"), dev.harnesses[0])
 
         work = await tool(
             owner,
@@ -224,10 +223,6 @@ async def exercise_focused_room(server, accounts, creator, supervisor, reviewer)
         await tool(owner, "archive_room", room_id=parent)
 
 
-@pytest.mark.skipif(
-    sys.platform == "win32",
-    reason="wake over a Unix socket is POSIX-only",
-)
 def test_invite_handoff_and_child_close_over_stdio(ws):
     import json
 
@@ -246,14 +241,17 @@ def test_invite_handoff_and_child_close_over_stdio(ws):
         cfg["account_token"] = token
         dev.config_path.write_text(json.dumps(cfg))
         accounts[dev.name] = token
-    for dev in developers[1:]:
-        dev.reachable()
-    server.start()
-    for dev in developers:
-        dev.start()
-    asyncio.run(
-        asyncio.wait_for(exercise_focused_room(server, accounts, *developers), 65)
-    )
+
+    async def run():
+        async with AsyncExitStack() as stack:
+            for dev in developers[1:]:
+                await stack.enter_async_context(wake_harnesses(dev, 0))
+            server.start()
+            for dev in developers:
+                dev.start()
+            await asyncio.wait_for(exercise_focused_room(server, accounts, *developers), 65)
+
+    asyncio.run(run())
 
 
 FOCUSED_TOOLS = {

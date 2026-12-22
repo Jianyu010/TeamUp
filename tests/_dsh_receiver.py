@@ -5,7 +5,29 @@ import json
 import os
 import secrets
 import threading
+from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, HTTPServer
+
+
+class DshSession:
+    """One session behind a shared DSH Desktop endpoint."""
+
+    kind = "dsh"
+
+    def __init__(self, name):
+        self.session_id = f"dsh-{name}-{secrets.token_hex(4)}"
+        self.received = []
+
+    def running(self):
+        # The receiver outlives individual MCP connections.
+        return nullcontext(self)
+
+    def env(self):
+        return {"TEAMUP_DSH_SESSION": self.session_id}
+
+    def content(self, text):
+        # The receiver checks the bearer and destination before delivery.
+        return text
 
 
 class DshReceiver:

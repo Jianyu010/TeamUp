@@ -12,6 +12,7 @@ from mcp.client.stdio import stdio_client
 
 from tests.scenarios._stack import (
     Developer,
+    _endpoint_stamp,
     clean_env,
     command,
     new_secret,
@@ -52,6 +53,31 @@ class Installation(Developer):
         self.config_path.write_text(json.dumps(config))
 
     def start(self):
+        if sys.platform == "win32":
+            # An installation has no static binding to probe. Ask the owner CLI
+            # for a live IPC response without fabricating a harness session.
+            argv, env = command("client", self.bin_dir)
+            args = ["--config", str(self.config_path)]
+            previous = _endpoint_stamp(self.socket_path)
+            self.proc = self.ws.spawn(
+                f"client-{self.name}", [*argv, "serve", *args], env
+            )
+
+            def ready():
+                stamp = _endpoint_stamp(self.socket_path)
+                if stamp is None or stamp == previous:
+                    return False
+                result = run_process(
+                    [*argv, "sessions", *args],
+                    env=clean_env() | env,
+                    capture_output=True,
+                    timeout=15,
+                )
+                return result.returncode == 0 and stamp == _endpoint_stamp(self.socket_path)
+
+            wait_for(ready, self.proc, what="a listening Client daemon")
+            return self
+
         super().start()
 
         def accepting():
@@ -78,7 +104,8 @@ class Installation(Developer):
         launch = StdioServerParameters(
             command=argv[0],
             args=argv[1:],
-            env=env
+            env=clean_env()
+            | env
             | {
                 "TEAMUP_SOCKET": str(self.socket_path),
                 "TEAMUP_BINDING_KEY": self.install_key,

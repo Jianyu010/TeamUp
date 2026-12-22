@@ -20,6 +20,8 @@ from _stack import (
 )
 from teamup_client.ipc import attach
 
+from tests.scenarios._wake import assert_wake_session, wake_harnesses
+
 
 def manage_member(developer, action, *args):
     argv, env = command("client")
@@ -433,19 +435,12 @@ def test_console_departure_and_retirement_reach_mcp_and_persist_history(
     asyncio.run(asyncio.wait_for(scenario(), 45))
 
 
-@pytest.mark.skipif(
-    sys.platform == "win32",
-    reason="wake over a Unix socket is POSIX-only",
-)
 def test_transferred_leadership_controls_console_and_mcp_room_actions(developer):
     developer, password = developer
-    # Each successor must be available, so both sessions are genuinely wakeable.
-    harnesses = [developer.reachable(index) for index in (0, 1)]
 
     async def exercise():
         async with (
-            harnesses[0].running(),
-            harnesses[1].running(),
+            wake_harnesses(developer, 0, 1) as harnesses,
             console_client(developer, password) as console,
             developer.agent() as creator,
             developer.agent(index=1) as sibling,
@@ -464,8 +459,9 @@ def test_transferred_leadership_controls_console_and_mcp_room_actions(developer)
             )
             room = (await tool(creator, "create_room", name="Moderation"))["room_id"]
             await tool(sibling, "join_room", room_id=room)
-            for index in (0, 1):
+            for index, agent in enumerate((creator, sibling)):
                 developer.grant_wake(index, room)
+                assert_wake_session(await tool(agent, "binding_status"), harnesses[index])
             snapshot = (await console.get("/api/workspace")).json()
             bindings = {
                 session["member_id"]: session["id"] for session in snapshot["sessions"]
