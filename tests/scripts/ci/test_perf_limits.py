@@ -1,0 +1,336 @@
+"""Performance children report exactly their own result and leave no processes."""
+
+import io
+import json
+import os
+import subprocess
+import sys
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from tests._env import minimal_env
+from tests.scenarios import _results
+from tests.scenarios.perf import __main__ as perf
+
+# The intermediate process exits before cleanup, so chasing parent PIDs is insufficient.
+HELPER = """
+import subprocess
+import sys
+from pathlib import Path
+from tests._env import minimal_env
+
+child = subprocess.Popen(
+    [sys.executable, "-c", "import time; time.sleep(300)"], env=minimal_env()
+)
+Path(sys.argv[1]).write_text(str(child.pid))
+"""
+
+
+def _linux_zombie(pid):
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_bytes()
+    except OSError:
+        return False  # Fall back to the signal check if procfs is unavailable.
+    return stat.rpartition(b") ")[2].startswith(b"Z ")
+
+
+def _alive(pid):
+    if os.name == "nt":
+        listing = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {pid}", "/NH", "/FO", "CSV"],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            check=True,
+            env=minimal_env(),
+        )
+        return f'"{pid}"' in listing.stdout
+    if sys.platform == "linux" and _linux_zombie(pid):
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+@pytest.mark.parametrize("hang", [False, True])
+def test_stopping_a_benchmark_takes_its_grandchild_with_it(tmp_path, hang):
+    marker = tmp_path / "grandchild.pid"
+    # The benchmark starts the helper, which exits leaving a sleeping grandchild.
+    script = """
+import subprocess
+import sys
+import time
+from tests._env import minimal_env
+
+subprocess.run([sys.executable, "-c", sys.argv[1], sys.argv[2]], check=True, env=minimal_env())
+if sys.argv[3] == "hang":
+    time.sleep(300)
+"""
+    argv = [
+        sys.executable,
+        "-c",
+        script,
+        HELPER,
+        str(marker),
+        "hang" if hang else "exit",
+    ]
+    with (
+        (tmp_path / "log").open("wb") as handle,
+        perf._spawn(argv, handle, minimal_env()) as proc,
+    ):
+        if hang:
+            deadline = time.monotonic() + 30
+            while not marker.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            with pytest.raises(subprocess.TimeoutExpired):
+                proc.wait(timeout=0.2)
+        else:
+            assert proc.wait(timeout=30) == 0
+        pid = int(marker.read_text())
+        assert _alive(pid), "the grandchild should be running before the stop"
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and _alive(pid):
+        time.sleep(0.1)
+    assert not _alive(pid), "a grandchild survived the stop"
+
+
+def test_child_env_only_passes_required_settings(monkeypatch, tmp_path):
+    for name in (
+        "TEAMUP_SCENARIO_ONLY",
+        "TEAMUP_SCENARIO_EXCLUDE",
+        "GITHUB_TOKEN",
+        "TEAMUP_MODEL_WORKER_TOKEN",
+        "TEAMUP_UNKNOWN",
+    ):
+        monkeypatch.setenv(name, "unwanted")
+    for name in (
+        "TEAMUP_SHA",
+        "TEAMUP_HOST",
+        "PYTHONUTF8",
+        "TEAMUP_SCENARIO_TMPDIR",
+        "PLAYWRIGHT_BROWSERS_PATH",
+    ):
+        monkeypatch.setenv(name, "example")
+    monkeypatch.setenv("PYTHONIOENCODING", "ascii")
+    env = perf.child_env(tmp_path)
+    assert env["PYTHONIOENCODING"] == "utf-8"
+    assert "unwanted" not in env.values()
+    assert env["HOME"] == str(tmp_path)
+    assert sum(value == "example" for value in env.values()) == 5
+
+
+@pytest.mark.parametrize("ids", [[], ["NP-02"], ["NP-01", "NP-02"]])
+def test_wrong_child_rows_cannot_pass(tmp_path, ids):
+    out = tmp_path / "child.json"
+    rows = [_results.scenario_entry(key, "sample", "pass", 0) for key in ids]
+    _results.write(out, _results.document("nightly", None, rows, []))
+    status, detail, _, runner_detail = perf._read_child(out, "NP-01", "nightly", 0)
+    assert status == "error" and "child" in detail and runner_detail
+
+
+def test_child_exit_cannot_be_hidden_by_checkpoint(tmp_path):
+    out = tmp_path / "child.json"
+    rows = [_results.scenario_entry("NP-01", "sample", "pass", 0)]
+    _results.write(out, _results.document("nightly", None, rows, []))
+    assert perf._read_child(out, "NP-01", "nightly", 17)[0] == "error"
+
+
+def test_informational_children_keep_different_verdicts(
+    monkeypatch, tmp_path, inline_perf_children
+):
+    calls = []
+
+    async def passes(ws, quick, profile):
+        calls.append("pass")
+        return []
+
+    async def fails(ws, quick, profile):
+        calls.append("fail")
+        raise AssertionError("deliberate")
+
+    monkeypatch.setattr(
+        perf,
+        "benchmark_registry",
+        lambda _: {
+            "NP-01": ("good", passes),
+            "NP-02": ("bad", fails),
+            "NP-03": ("unused", fails),
+        },
+    )
+    monkeypatch.setenv("TEAMUP_SCENARIO_ONLY", "NP-01,NP-02,NS-55")
+
+    out = tmp_path / "perf.json"
+    assert perf.main(["--out", str(out)]) == 1
+    rows = json.loads(out.read_text())["scenarios"]
+    assert [(row["id"], row["status"]) for row in rows] == [
+        ("NP-01", "pass"),
+        ("NP-02", "fail"),
+    ]
+    assert calls == ["pass", "fail"]
+
+
+def test_budget_caps_running_child_and_preserves_remaining_rows(monkeypatch, tmp_path):
+    clock = [0.0]
+    waits = []
+
+    @contextmanager
+    def hang(argv, handle, env):
+        def wait(timeout):
+            waits.append(timeout)
+            clock[0] += timeout
+            raise subprocess.TimeoutExpired(argv, timeout)
+
+        yield SimpleNamespace(wait=wait)
+
+    monkeypatch.setattr(perf, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(perf, "_spawn", hang)
+    monkeypatch.setattr(
+        perf,
+        "benchmark_registry",
+        lambda _: {"NP-01": ("first", None), "NP-02": ("second", None)},
+    )
+    out = tmp_path / "perf.json"
+    assert perf.main(["--out", str(out), "--budget", "90"]) == 1
+    first, second = json.loads(out.read_text())["scenarios"]
+    assert waits == [90]
+    assert first["status"] == second["status"] == "error"
+    assert first["duration_s"] == 90
+    assert "remaining budget" in first["detail"]
+    assert "before this benchmark started" in second["detail"]
+
+
+@pytest.mark.parametrize("suite,limit", [("nightly", 720), ("weekly", 1200)])
+def test_batching_guard_covers_all_three_loads_and_setup(suite, limit):
+    assert perf.benchmark_limit("NP-28", suite) == limit
+
+
+def test_invalid_metric_cannot_break_parent_summary(tmp_path):
+    out = tmp_path / "child.json"
+    rows = [_results.scenario_entry("NP-01", "sample", "pass", 0)]
+    _results.write(out, _results.document("nightly", None, rows, [{}]))
+    assert perf._read_child(out, "NP-01", "nightly", 0)[0] == "error"
+
+
+def test_parent_rejects_conflicting_selection(monkeypatch, tmp_path):
+    monkeypatch.setenv("TEAMUP_SCENARIO_ONLY", "NP-01,NP-02")
+    monkeypatch.setenv("TEAMUP_SCENARIO_EXCLUDE", "NP-02")
+    with pytest.raises(SystemExit) as exc:
+        perf.main(["--out", str(tmp_path / "perf.json")])
+    assert exc.value.code == 2
+
+
+def test_child_ignores_both_parent_lists(monkeypatch, tmp_path):
+    async def passes(ws, quick, profile):
+        return []
+
+    monkeypatch.setenv("TEAMUP_SCENARIO_ONLY", "NP-01")
+    monkeypatch.setenv("TEAMUP_SCENARIO_EXCLUDE", "NP-02")
+    monkeypatch.setattr(
+        perf, "benchmark_registry", lambda _: {"NP-02": ("chosen", passes)}
+    )
+    out = tmp_path / "child.json"
+    assert perf.main(["--child", "--only", "NP-02", "--out", str(out)]) == 0
+    (row,) = json.loads(out.read_text())["scenarios"]
+    assert row["id"] == "NP-02" and row["status"] == "pass"
+
+
+@pytest.mark.parametrize("outcome", ["exit", "timeout", "pass"])
+def test_only_failed_children_print_the_last_line_after_stop(
+    tmp_path, monkeypatch, capsys, outcome
+):
+    @contextmanager
+    def spawn(argv, handle, env):
+        def wait(timeout):
+            handle.write(b"discard-me" + b"x" * 4100 + b"\n::warning::last line\n")
+            if outcome == "timeout":
+                raise subprocess.TimeoutExpired(argv, timeout)
+            if outcome == "exit":
+                return 2
+            rows = [_results.scenario_entry("NP-01", "sample", "pass", 0)]
+            _results.write(
+                tmp_path / "NP-01.json", _results.document("nightly", None, rows, [])
+            )
+            return 0
+
+        yield SimpleNamespace(wait=wait)
+        assert not capsys.readouterr().out
+
+    monkeypatch.setattr(perf, "_spawn", spawn)
+    status, detail, *_ = perf.run_in_child("NP-01", "nightly", False, tmp_path, 10)
+    output = capsys.readouterr().out
+    assert "discard-me" not in output and "last line" not in detail
+    if outcome == "pass":
+        assert status == "pass" and not output
+    else:
+        assert status == "error" and "NP-01 | ::warning::last line" in output
+        assert f"NP-01 | {detail}" in output
+
+
+@pytest.mark.parametrize("id_", ["NP-22", "NP-23", "NP-24", "NP-25", "NP-26", "NP-29"])
+def test_sensitive_workspace_logs_stay_private(tmp_path, capsys, id_):
+    log = tmp_path / "private.log"
+    log.write_text("private body")
+    perf._failure_log(id_, "fail", "NP-29 seed=123 AssertionError at test:1", log)
+    output = capsys.readouterr().out
+    assert "private body" not in output
+    assert ("seed=123" in output) == (id_ == "NP-29")
+
+
+def test_sanitized_failure_cannot_emit_workflow_commands(tmp_path, capsys):
+    perf._failure_log(
+        "NP-29", "fail", "NP-29 seed=123\n::error::synthetic", tmp_path / "private"
+    )
+    assert capsys.readouterr().out.splitlines() == ["NP-29 | NP-29 seed=123"]
+
+
+def test_failure_prints_reason_and_bounded_utf8_tail(tmp_path, capsys):
+    log = tmp_path / "child.log"
+    log.write_text(
+        "old line\n" * 70 + "期望值" * 1800 + "\nTraceback (most recent call last):\n",
+        encoding="utf-8",
+    )
+    perf._failure_log("NP-01", "error", "budget exhausted", log)
+    output = capsys.readouterr().out
+    assert "NP-01 | budget exhausted" in output
+    assert "NP-01 | Traceback (most recent call last):" in output
+    assert "old line" not in output
+    assert len(output.splitlines()) <= 49
+    assert len(output.encode("utf-8")) <= 4500
+
+
+@pytest.mark.parametrize("id_", ["NP-22", "NP-29"])
+def test_private_failure_only_allows_runner_diagnostic(tmp_path, capsys, id_):
+    log = tmp_path / "private.log"
+    log.write_text("private log")
+    perf._failure_log(id_, "error", "private detail", log)
+    assert not capsys.readouterr().out
+    perf._failure_log(
+        id_, "error", "child reported invalid metrics", log, runner_detail=True
+    )
+    assert capsys.readouterr().out == f"{id_} | child reported invalid metrics\n"
+
+
+def test_parent_handles_ascii_output(monkeypatch, tmp_path):
+    buffer = io.BytesIO()
+    stream = io.TextIOWrapper(buffer, encoding="ascii", errors="strict")
+    monkeypatch.setattr(sys, "stdout", stream)
+    monkeypatch.setattr(perf, "benchmark_registry", lambda _: {})
+    assert perf.main(["--out", str(tmp_path / "期望值.json")]) == 0
+    stream.flush()
+    assert b"\\u671f" in buffer.getvalue()
+
+
+@pytest.mark.parametrize("state,alive", [(b"Z", False), (b"S", True)])
+def test_linux_process_liveness_distinguishes_zombies(monkeypatch, state, alive):
+    monkeypatch.setattr(
+        Path, "read_bytes", lambda _: b"12 (name ) with spaces) " + state + b" 1"
+    )
+    assert _linux_zombie(12) is not alive

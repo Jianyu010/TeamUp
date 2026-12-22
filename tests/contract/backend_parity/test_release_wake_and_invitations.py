@@ -137,7 +137,7 @@ async def run_wake():
 async def reject():
     if sys.platform == "win32":
         await check_dsh_refusals()
-    async with peers_for(harness=True) as peers:
+    async with peers_for(harness=True, manual_clock=True) as peers:
         lead, peer, successor = peers.a, peers.b, peers.c
         await register(lead, "Lead")
         member = await register(peer, "Reader")

@@ -7,7 +7,8 @@ import os
 import socket
 import sys
 from collections.abc import AsyncIterator, Iterator, Mapping
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, nullcontext
+from datetime import timedelta
 from ipaddress import ip_address
 from pathlib import Path
 
@@ -48,6 +49,7 @@ def create_app(
     task_reminder_interval: int | None = None,
     leadership_deaf_grace: int | None = None,
     clock=None,
+    maintenance_cadence: timedelta | None = MAINTENANCE_CADENCE,
     liveness: LivenessPolicy | None = None,
     allow_private_room_creation: bool = True,
     private_archive_dir: str | Path | None = None,
@@ -64,6 +66,7 @@ def create_app(
         task_reminder_interval=task_reminder_interval,
         leadership_deaf_grace=leadership_deaf_grace,
         clock=clock,
+        maintenance_cadence=maintenance_cadence,
         liveness=liveness,
         allow_private_room_creation=allow_private_room_creation,
         private_archive_dir=private_archive_dir,
@@ -82,6 +85,7 @@ def _compose(
     task_reminder_interval: int | None = None,
     leadership_deaf_grace: int | None = None,
     clock=None,
+    maintenance_cadence: timedelta | None = MAINTENANCE_CADENCE,
     liveness: LivenessPolicy | None = None,
     allow_private_room_creation: bool = True,
     private_archive_dir: str | Path | None = None,
@@ -138,7 +142,12 @@ def _compose(
         collaboration.start_liveness()
         try:
             collaboration.hold_database_open()
-            with Maintenance(collaboration.maintain_rooms, MAINTENANCE_CADENCE):
+            # None leaves maintenance out, for tests that move the clock themselves.
+            with (
+                Maintenance(collaboration.maintain_rooms, maintenance_cadence)
+                if maintenance_cadence is not None
+                else nullcontext()
+            ):
                 async with gateway_lifespan(app):
                     yield
         finally:

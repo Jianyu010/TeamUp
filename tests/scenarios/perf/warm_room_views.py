@@ -456,11 +456,7 @@ def _authorized_messages(api, member, room):
         cursor = page[-1]["message_id"]
 
 
-def _verify_room(page, stack, room):
-    expected = _authorized_messages(stack.api, stack.reader, room)
-    expected_titles = [f"msg-{row['message_id']}" for row in expected]
-    room_path = f"/v1/rooms/{room}/members"
-    roster = stack.api.call("GET", room_path, stack.reader.token)["members"]
+def _room_presence(stack, room, roster):
     presence = stack.api.call("GET", "/v1/presence", stack.reader.token)["members"]
     by_member = {entry["member_id"]: entry for entry in presence}
     states = {
@@ -482,20 +478,46 @@ def _verify_room(page, stack, room):
             )
         )
     }
+    return states, deaf
+
+
+def _verify_room(page, stack, room, *, required_online):
+    expected = _authorized_messages(stack.api, stack.reader, room)
+    expected_titles = [f"msg-{row['message_id']}" for row in expected]
+    room_path = f"/v1/rooms/{room}/members"
+    roster = stack.api.call("GET", room_path, stack.reader.token)["members"]
+    # Verifying all rooms can outlast a lease. Renew only the active
+    # writers, preserving the final disabled state from _confirm_presence.
+    for writer in required_online.values():
+        _heartbeat(stack.api, writer, "disabled")
     latest = page.locator("#messages .message-title").last
-    _browser_until(
-        page,
-        lambda: (
-            latest.text_content() == expected_titles[-1]
+    initial = None
+
+    def converged():
+        nonlocal initial
+        # A heartbeat can expire while the browser switches rooms. Only the
+        # Server knows whether an observation is still current.
+        states, deaf = _room_presence(stack, room, roster)
+        if initial is None:
+            initial = Counter(states.values())
+        return (
+            all(states.get(member) == "online" for member in required_online)
+            and latest.text_content() == expected_titles[-1]
             and _badge_states(page) == states
             and _deaf_members(page) == deaf
-        ),
-        message=lambda: (
+        )
+
+    def failure():
+        states, deaf = _room_presence(stack, room, roster)
+        missing = {m for m in required_online if states.get(m) != "online"}
+        return (
             f"{room} did not converge: latest {latest.text_content()} expected {expected_titles[-1]}, "
-            f"badges {Counter(_badge_states(page).values())} expected {Counter(states.values())}, "
+            f"badges {Counter(_badge_states(page).values())} initial Server {initial} "
+            f"latest Server {Counter(states.values())}, missing online {missing}, "
             f"deaf {_deaf_members(page)} expected {deaf}"
-        ),
-    )
+        )
+
+    _browser_until(page, converged, message=failure)
     observed = page.locator("#messages .message-title").all_text_contents()
     assert len(observed) == len(set(observed)), f"Duplicate messages in {room}"
     assert observed == expected_titles[-len(observed) :], (
@@ -824,8 +846,14 @@ def _exercise(ws, quick, profile, benchmark, mode):
                     assert samples["older_server_miss"], (
                         "No older page crossed the local coverage window"
                     )
+                    required_online = {}
                     if mode in {"same-member", "distinct-members", "mixed"}:
                         peers = writers[:1] if mode == "same-member" else writers
+                        # _confirm_presence refreshes the shared writer (NP-24)
+                        # or every distinct writer (NP-25) immediately before
+                        # verification. NP-26 deliberately waits for expiry.
+                        if mode != "mixed":
+                            required_online = {writer.member_id: writer for writer in peers}
                         _confirm_presence(
                             page, stack, peers, samples, expires=mode == "mixed"
                         )
@@ -838,7 +866,7 @@ def _exercise(ws, quick, profile, benchmark, mode):
                     for room in room_ids:
                         if page.locator("#room-id").input_value() != room:
                             _switch(page, room)
-                        _verify_room(page, stack, room)
+                        _verify_room(page, stack, room, required_online=required_online)
                     samples["client_preview_payload_bytes"].extend(
                         bridge.retained_bytes
                     )

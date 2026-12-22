@@ -176,8 +176,10 @@ def test_server_startup_archives_inactive_rooms_even_with_old_retention_flags(tm
 
 
 def test_legacy_migration_archives_known_inactivity_but_gives_unknown_rooms_a_day(
-    tmp_path,
+    tmp_path, monkeypatch
 ):
+    # Arm the Server stall watcher so a mid-run stall leaves a stack behind.
+    monkeypatch.setenv("TEAMUP_TEST_SERVER_STALL_DUMP", "1")
     database = tmp_path / "team.sqlite3"
     with api(database) as client:
         enroll(client, "sender")
