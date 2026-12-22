@@ -8,6 +8,7 @@ from contextlib import suppress
 
 import pytest
 
+from tests.integration.test_loop import tool
 from tests.scenarios.weekly import run as run_module
 from tests.scenarios.weekly.agents import OpencodeAgent, Spec
 from tests.scenarios.weekly.binding_swap import verify_task_handoff
@@ -114,6 +115,49 @@ def test_driver_frames_are_classified():
     assert _decode_frame(frame("something else"))["kind"] == "other"
     assert _decode_frame(json.dumps({"type": "auth", "token": "t"}).encode()) is None
     assert _decode_frame(b"not json") is None
+
+
+def test_weekly_stack_receives_a_directed_wake_and_stops():
+    async def exercise():
+        stack = Stack(["A", "B"])
+        lead, reader = stack.developers.values()
+        try:
+            await stack.start()
+            assert reader.endpoint.server is not None and reader.attached.is_set()
+            async with lead.session() as sender, reader.session() as peer:
+                await tool(sender, "register", name="Lead", description="Creates the room")
+                member = await tool(peer, "register", name="Reader", description="Reviews work")
+                room = (await tool(sender, "create_room", name="Weekly test"))["room_id"]
+                await tool(peer, "join_room", room_id=room)
+                for agent in (sender, peer):
+                    board = await tool(agent, "get_board", room_id=room)
+                    await tool(agent, "ack_board", room_id=room, version=board["version"])
+                await reader.grant_wake(room)
+                request = {
+                    "room_id": room,
+                    "text": "Check this week's build",
+                    "mention_member_id": member["member_id"],
+                    "client_message_id": "weekly-wake",
+                }
+                sent = await tool(sender, "send_message", **request)
+                assert await tool(sender, "send_message", **request) == sent
+                await wait_until(
+                    lambda: any(w["kind"] == "mention" for w in reader.wakes()),
+                    "weekly mention",
+                )
+        finally:
+            await stack.stop()
+        (wake,) = [w for w in reader.wakes() if w["kind"] == "mention"]
+        assert f"msg-{sent['message_id']}" in wake["text"]
+        assert not any(w["kind"] == "mention" for w in lead.wakes())
+        for dev in (lead, reader):
+            assert not dev.attached.is_set() and dev.endpoint.server is None
+            if dev.endpoint.dsh:
+                assert not dev.endpoint.dsh.thread.is_alive()
+                assert not dev.endpoint.dsh.path.exists()
+        assert not stack.root.exists()
+
+    asyncio.run(exercise())
 
 
 def test_aenter_failure_after_start_releases_the_stack(tmp_path, monkeypatch):

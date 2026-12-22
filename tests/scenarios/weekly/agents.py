@@ -218,7 +218,7 @@ def opencode_config(dev: Developer, spec: Spec, model: str, base_url: str) -> di
         "mcp": {
             SERVER: {
                 "type": "local",
-                "command": [sys.executable, "-m", "teamup_mcp.main", "--identity-source", "standalone"],
+                "command": [sys.executable, *dev.mcp_args()],
                 "environment": dev.mcp_environment(),
                 "enabled": True,
                 "timeout": 30000,
