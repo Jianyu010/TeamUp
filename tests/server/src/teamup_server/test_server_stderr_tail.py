@@ -2,7 +2,7 @@
 
 import httpx
 import pytest
-from test_contract import _TailClient
+from _live_server import _TailClient
 
 
 class _TimeoutTransport(httpx.BaseTransport):
