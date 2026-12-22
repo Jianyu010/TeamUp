@@ -125,3 +125,33 @@ def test_desktop_password_change(ws, workspace_venv):
         live(desktop, renewed)
         agent = stack.api.call("GET", "/v1/members/me", stack.reader.token)
         assert agent["member_id"] == stack.reader.member_id
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="the loopback Console does not end a revoked human sign-in (#663)",
+)
+def test_a_revoked_sign_in_ends_the_console_session(ws, workspace_venv):
+    """The Console must ask to sign in again once every human session is revoked.
+
+    This is NS-38's sixth assertion, kept on its own so the rest of NS-38 still
+    counts. It is a strict expected failure: when #663 is fixed this test starts
+    passing and the mark has to go.
+    """
+    with (
+        room_sync_stack(ws, workspace_venv) as stack,
+        console_listener(stack.first_reader) as (console, _),
+    ):
+        console_login(console, stack.account, stack.password)
+        changer = stack.api.call(
+            "POST",
+            "/v1/auth/login",
+            json={"username": stack.account, "password": stack.password},
+        )["access_token"]
+        stack.api.call(
+            "POST",
+            "/v1/auth/password",
+            changer,
+            json={"current_password": stack.password, "new_password": new_secret()},
+        )
+        assert console.get("/api/login").json()["state"] == "sign_in_required"

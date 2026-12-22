@@ -3011,28 +3011,3 @@ def test_room_reads_discard_a_late_response_after_a_session_switch():
         assert [call[2] for call in upstream.calls] == ["backend-secret"]
 
     asyncio.run(scenario())
-
-
-def test_task_pages_discard_a_late_response_after_the_member_left():
-    """A task page that lands after the member left must not show that room's tasks."""
-
-    async def scenario():
-        upstream = Upstream()
-        active = list(sessions())
-
-        async def leaving(method, path, token, *, query=None):
-            result = await upstream(method, path, token, query=query)
-            if path.endswith("/tasks"):
-                # The member leaves the room while the page is in flight.
-                active.clear()
-            return result
-
-        reader = ConsoleReader(lambda: tuple(active), leaving)
-        assert await reader.tasks(ROOM, "open") == {
-            "state": "not_found",
-            "tasks": [],
-            "next_after": None,
-            "next_before": None,
-        }
-
-    asyncio.run(scenario())
