@@ -2097,3 +2097,132 @@ def test_interrupted_observers_serialize_and_recheck_authority(tmp_path, rebind)
         assert (rig.store.dispatch_slot(target.lease.dispatch_key) is not None) == rebind
 
     asyncio.run(run())
+
+
+_OLDER_NOTICE_COLUMNS = {
+    "notices": (
+        "state", "attempts", "preview", "harness_state", "delivery_epoch",
+        "redeliver_count", "completed_on_server",
+    ),
+    "dm_notices": ("state", "attempts", "harness_state", "delivery_epoch", "seen"),
+    "codex_dispatch_slots": (
+        "batch_revision", "batch_sealed", "candidate_writing", "control_digest",
+        "unresolved_since", "confirmed", "candidate", "earlier",
+    ),
+    "sessions": ("harness",),
+}
+
+
+def _store_schema(path):
+    with closing(sqlite3.connect(path)) as db:
+        tables = [
+            row[0] for row in db.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name"
+            )
+        ]
+        return {
+            table: list(db.execute(f"PRAGMA table_info({table})"))
+            for table in tables
+        }
+
+
+def test_fresh_notice_store_runs_one_transaction_with_full_durability(tmp_path):
+    statements = []
+    with closing(sqlite3.connect(tmp_path / "notices")) as db:
+        db.set_trace_callback(statements.append)
+        NoticeStore(db)
+        assert db.execute("PRAGMA synchronous").fetchone() == (2,)
+    assert not [
+        statement for statement in statements
+        if statement.lstrip().upper().startswith("ALTER TABLE")
+    ]
+    assert [
+        statement for statement in statements
+        if statement.strip().upper() == "COMMIT"
+    ] == ["COMMIT"]
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["notices", "dm_notices", "codex_dispatch_slots", "sessions", "all"],
+)
+def test_migrated_notice_store_schema_matches_fresh(tmp_path, kind):
+    fresh = tmp_path / "fresh"
+    with closing(sqlite3.connect(fresh)) as db:
+        NoticeStore(db)
+    older = tmp_path / "older"
+    with closing(sqlite3.connect(older)) as db:
+        NoticeStore(db)
+        tables = (
+            _OLDER_NOTICE_COLUMNS if kind == "all" else {kind: _OLDER_NOTICE_COLUMNS[kind]}
+        )
+        for table, columns in tables.items():
+            for column in reversed(columns):
+                db.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
+        db.commit()
+    migrated = []
+    with closing(sqlite3.connect(older)) as db:
+        db.set_trace_callback(migrated.append)
+        NoticeStore(db)
+    assert [s for s in migrated if s.lstrip().upper().startswith("ALTER TABLE")]
+    assert _store_schema(older) == _store_schema(fresh)
+
+
+_OLDER_CREATE = (
+    """CREATE TABLE notices (
+        binding_scope TEXT NOT NULL, event_id INTEGER NOT NULL,
+        room_id TEXT NOT NULL, message_id INTEGER NOT NULL,
+        sender_member_id TEXT NOT NULL, PRIMARY KEY (binding_scope, event_id)
+    ) WITHOUT ROWID""",
+    """CREATE TABLE dm_notices (
+        binding_scope TEXT NOT NULL, event_id INTEGER NOT NULL,
+        dm_id TEXT NOT NULL, message_id INTEGER NOT NULL,
+        sender_member_id TEXT NOT NULL, PRIMARY KEY (binding_scope, event_id)
+    ) WITHOUT ROWID""",
+    """CREATE TABLE codex_dispatch_slots (
+        thread_id TEXT PRIMARY KEY, binding_scope TEXT NOT NULL,
+        binding_epoch INTEGER NOT NULL, kind TEXT NOT NULL,
+        event_id INTEGER NOT NULL, phase TEXT NOT NULL, submission_id TEXT,
+        server_tracked INTEGER NOT NULL, notice_read INTEGER NOT NULL DEFAULT 0,
+        attempt INTEGER NOT NULL DEFAULT 1
+    ) WITHOUT ROWID""",
+    """CREATE TABLE sessions (
+        harness_instance_id TEXT NOT NULL, session_key TEXT NOT NULL,
+        member_token TEXT NOT NULL UNIQUE,
+        state TEXT NOT NULL CHECK (state IN ('pending', 'approved', 'rejected')),
+        PRIMARY KEY (harness_instance_id, session_key)
+    ) WITHOUT ROWID""",
+)
+
+
+def test_main_pre_change_schema_migrates_to_the_fresh_schema(tmp_path):
+    fresh = tmp_path / "fresh"
+    with closing(sqlite3.connect(fresh)) as db:
+        NoticeStore(db)
+    old = tmp_path / "old"
+    with closing(sqlite3.connect(old)) as db:
+        for statement in _OLDER_CREATE:
+            db.execute(statement)
+        db.commit()
+    migrated = []
+    with closing(sqlite3.connect(old)) as db:
+        db.set_trace_callback(migrated.append)
+        NoticeStore(db)
+    assert [s for s in migrated if s.lstrip().upper().startswith("ALTER TABLE")]
+    assert _store_schema(old) == _store_schema(fresh)
+
+
+def test_invalid_state_is_rejected_on_fresh_and_migrated_stores(tmp_path):
+    for kind in ("fresh", "migrated"):
+        path = tmp_path / kind
+        with closing(sqlite3.connect(path)) as db:
+            if kind == "migrated":
+                for statement in _OLDER_CREATE:
+                    db.execute(statement)
+            NoticeStore(db)
+            with pytest.raises(sqlite3.IntegrityError):
+                db.execute(
+                    """INSERT INTO notices
+                    (binding_scope, event_id, room_id, message_id, sender_member_id, state)
+                    VALUES ('scope', 1, 'room', 1, 'sender', 'bogus')"""
+                )

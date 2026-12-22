@@ -21,6 +21,9 @@ import time
 FLAG = "TEAMUP_TEST_CLIENT_STALL_DUMP"
 SECONDS_ENV = "TEAMUP_TEST_CLIENT_STALL_SECONDS"
 DEFAULT_SECONDS = 12.0
+# Keep watching for readiness well past the dump interval so a late cancel
+# stops the repeating dump; the watcher exits at this cap regardless.
+READY_POLL_CAP_SECONDS = 300.0
 
 
 def config_argument(argv):
@@ -41,7 +44,7 @@ def endpoint_stamp(path):
 
 
 def cancel_when_ready(endpoint, seconds):
-    deadline = time.monotonic() + seconds
+    deadline = time.monotonic() + max(seconds, READY_POLL_CAP_SECONDS)
     initial = endpoint_stamp(endpoint)
     while time.monotonic() < deadline:
         if endpoint_stamp(endpoint) == initial:
