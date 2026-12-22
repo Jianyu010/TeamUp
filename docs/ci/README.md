@@ -4,14 +4,14 @@ TeamUp uses the merge gate to merge changes into `main` automatically. Only the 
 
 ## CI layers
 
-TeamUp follows DigitalMate's naming convention. The job display name is `<layer> · <name>`. Public model-free jobs run on the standard `ubuntu-24.04` image.
+TeamUp follows DigitalMate's naming convention. The job display name is `<layer> · <name>`. Public model-free jobs run on GitHub-hosted `ubuntu-24.04` and `windows-2025` runners.
 
 | Layer | Jobs or checks | When it runs | What happens on failure |
 | --- | --- | --- | --- |
 | 1 · Routing | The merge gate checks for a missing linked issue, changes to protected paths, deleted tests, new skip or xfail markers, and changes spanning more than 300 files | Every gate evaluation | Link an issue or wait for the owner to review and apply `ready` |
 | 2 · Static checks | `2 · Lint` (ruff) and `2 · Architecture` (dependency direction) | Every push, including draft PRs | The gate blocks the merge |
 | 3 · Tests and review | `3 · Linux UT` (component and CI unit tests), `3 · Linux ST` (cross-process and MCP integration), and `3 · AI Review` | After the PR is marked ready for review. The gate dispatches AI Review once CI passes | The gate blocks the merge. `3 · Review Findings` fails when a P0 or P1 finding remains unresolved or a P2 finding goes unanswered |
-| 4 · End-to-end | `4 · Nightly` (model-free scenarios and performance tests) and `4 · Weekly` (real agents) | On a schedule for `main` | A nightly failure freezes `main`. A weekly failure opens a `weekly-failure` issue |
+| 4 · End-to-end | `4 · Nightly` (model-free scenarios and performance tests), `4 · Weekly Real Agents`, `4 · Weekly Performance`, `4 · Weekly Windows Performance` and `4 · Weekly Report` | On a schedule for `main` | A nightly failure freezes `main`. A weekly failure opens a `weekly-failure` issue and blocks the minor release |
 | 5 · Merge | `5 · Merge Gate` (the `merge-gate` status) and `5 · Merge` | When checks finish, labels change, or the 15-minute scan runs | The PR stays in the queue |
 
 Draft PRs run only layer 2, leaving the unit test, system test, and review slots available. Marking a PR ready for review reruns `CI` and starts layer 3.
@@ -83,12 +83,12 @@ During a freeze, a PR can merge if it has `ready` or if it fixes an open freeze 
 
 ## Runners
 
-PR checks, the merge gate, nightly, weekly performance, dashboards, and release publishing run on standard GitHub-hosted Linux runners. The [runner cutover](hosted-runner-cutover.md) documents the private model worker's configuration and acceptance checks.
+GitHub hosts the model-free checks, merge gate, dashboards and release publishing. The [runner cutover](hosted-runner-cutover.md) documents the private model worker's configuration and acceptance checks.
 
 | Runner | Jobs |
 | --- | --- |
-| Standard GitHub-hosted `ubuntu-24.04` | Static checks, test suites, model-free performance, merge gate and queue, scheduling, releases, and reporting |
-| Standard GitHub-hosted `windows-2025` | Native Windows pytest and JavaScript suites in `pr.yml`, on pull requests, pushes to `main` and manual runs from any branch or fork |
+| Standard GitHub-hosted `ubuntu-24.04` | Static checks, test suites, `4 · Weekly Performance`, nightly performance, merge gate and queue, scheduling, releases, and reporting |
+| Standard GitHub-hosted `windows-2025` | Native Windows pytest and JavaScript suites in `pr.yml`, on pull requests, pushes to `main` and manual runs from any branch or fork, plus `4 · Weekly Windows Performance` on `main` |
 | Private hp-laptop `ai-review` | OpenCode review and issue label suggestions |
 | Private hp-laptop `e2e` | Weekly real-agent scenarios |
 
@@ -110,7 +110,9 @@ Nightly reports individual Client Console, Admin Console, archive, and task chec
 
 The nightly report records macOS deployment as skipped. The Linux deployment lane runs when enabled. Its tests install genuine wheels built at the tested commit, drive the Admin and Client Console pages, and verify that the maintenance notice precedes the actual Server stop. They also check that the deployment worker restores the previous version and preserves synthetic room history when a candidate fails its live health check. The local test supervisor runs the actual Server subprocess and supplies the worker's start and stop commands. See the [rollout and result requirements](contract.md#deployment-scenarios).
 
-The pressure profiles vary room count, simultaneous posts, idle SSE streams, heartbeats, and task participants. Nightly covers 100 and 300 rooms. Weekly covers 1,000 and 10,000 rooms and runs a synthetic online backup and recovery drill. The weekly load and real-agent phases run in separate jobs. The weekly report requires both results. A weekly failure opens an issue without freezing merges.
+The pressure profiles vary room count, simultaneous posts, idle SSE streams, heartbeats, and task participants. Nightly covers 100 and 300 rooms. Weekly covers 1,000 and 10,000 rooms and runs a synthetic online backup and recovery drill. Real agents run only on the private Linux worker.
+
+Both weekly performance jobs run `python -m tests.scenarios.perf --suite weekly` from the same benchmark registry with a 75-minute job limit. They upload `results/weekly/perf.json` as `weekly-perf-<sha>` on Linux and `weekly-perf-windows-<sha>` on Windows. The report waits for both jobs and the real agents. It downloads the Windows file to `incoming/windows/perf.json` and passes it and the job conclusion to the [platform coverage check](contract.md#platforms). A failed or timed-out job, missing file or uncovered benchmark makes the weekly red immediately. The report opens or updates the `weekly-failure` issue and holds the minor release without freezing merges.
 
 Nightly and weekly also run NP-19, which checks concurrent sends and directed notice delivery across sessions attached to one Client. See the profiles, reproduction commands, and observed load results. [Shared Client session load](shared-client-load.md)
 

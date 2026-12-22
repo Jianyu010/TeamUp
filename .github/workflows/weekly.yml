@@ -92,9 +92,51 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
+  windows:
+    name: 4 · Weekly Windows Performance
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-2025
+    timeout-minutes: 75
+    permissions:
+      contents: read
+    env:
+      TEAMUP_SHA: ${{ github.sha }}
+      TEAMUP_HOST: windows-2025
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Sync the locked workspace
+        run: |
+          python -m pip install uv==0.11.14
+          uv sync --frozen --all-packages
+      - name: Prepare Chromium for the browser benchmarks
+        timeout-minutes: 5
+        continue-on-error: true # browser benchmarks report setup failure with their own IDs
+        run: |
+          uv pip install --python ./.venv/Scripts/python.exe playwright==1.65.2
+          ./.venv/Scripts/python.exe -m playwright install --only-shell chromium
+      - name: Large-scale model-free pressure and recovery
+        timeout-minutes: 55
+        continue-on-error: true # the checked-in report judges the written scenario verdicts
+        run: uv run --no-sync python -m tests.scenarios.perf --suite weekly
+      - name: Keep the performance results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: weekly-perf-windows-${{ github.sha }}
+          path: results/weekly/perf.json
+          retention-days: 90
+          if-no-files-found: error
+          overwrite: true
+
   report:
     name: 4 · Weekly Report
-    needs: [suites, performance]
+    needs: [suites, performance, windows]
     if: ${{ always() && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04 # trusted: main's scripts only, never suite output as code
     timeout-minutes: 15
@@ -131,18 +173,28 @@ jobs:
         with:
           name: weekly-perf-${{ github.sha }}
           path: incoming/
+      - name: Download Windows performance results
+        if: needs.windows.result == 'success'
+        uses: actions/download-artifact@v4
+        continue-on-error: true # the judge reports a missing file as a Windows error
+        with:
+          name: weekly-perf-windows-${{ github.sha }}
+          path: incoming/windows/
       - name: Publish and judge
         id: judge
         env:
           GITHUB_TOKEN: ${{ github.token }}
           TEAMUP_SHA: ${{ github.sha }}
+          WINDOWS_CONCLUSION: ${{ needs.windows.result }}
           TEAMUP_WEEKLY_AGENT_FAILURE: ${{ needs.suites.result == 'failure' && needs.suites.outputs.agent_failure || '' }}
           URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -uo pipefail
           # The suite's JSON is data: re-read here by main's code, never executed. A missing file
           # becomes an `error` scenario, so a crashed suite is red, not silent.
-          python3 -E -s -m scripts.ci.results merge --suite weekly --out summary.json incoming/agents.json incoming/perf.json
+          python3 -E -s -m scripts.ci.results merge --suite weekly --out summary.json \
+            --windows-perf incoming/windows/perf.json --windows-conclusion "$WINDOWS_CONCLUSION" \
+            incoming/agents.json incoming/perf.json
           python3 -E -s -m scripts.ci.results publish --kind weekly summary.json \
             || echo "::warning::could not publish the results to ci-data"
           python3 -E -s -m scripts.ci.results sync-site dashboards/site \
