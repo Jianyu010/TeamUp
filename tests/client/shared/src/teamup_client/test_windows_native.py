@@ -23,6 +23,10 @@ from teamup_client._daemon import handle
 from teamup_client._local import LocalError, listen, lock_endpoint
 from teamup_client.ipc import ClientError, attach, call
 from teamup_server.main import create_app
+from teamup_server.private_paths import (
+    FIRST_SETUP_MARKER,
+    create_private_directory,
+)
 
 from tests._env import minimal_env
 
@@ -189,7 +193,13 @@ def test_end_to_end_native_client_serve_and_console(tmp_path):
     """Boot real teamup-server + teamup-client serve --console and verify IPC."""
     enrollment_key = _secret()
     port = _free_port()
-    app = create_app(str(tmp_path / "server.db"), {"alice": enrollment_key})
+    server_root = tmp_path
+    if sys.platform == "win32":
+        # The server creates a database only inside an owner-only directory,
+        # and it wants the first-setup marker before it creates one.
+        server_root = create_private_directory(tmp_path / "server-data")
+        (server_root / FIRST_SETUP_MARKER).touch()
+    app = create_app(str(server_root / "server.db"), {"alice": enrollment_key})
     server = uvicorn.Server(
         uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
     )
