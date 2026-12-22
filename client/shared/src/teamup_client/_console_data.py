@@ -596,6 +596,8 @@ class ConsoleReader:
             rooms = {room["room_id"]: room.get("membership_id") for room in listing}
             changed = {}
             if previous is not None:
+                # Stamp the change now, not when the listing was requested: a read issued
+                # in between may predate it. At worst one current answer is dropped.
                 now, changed = self._membership_tick(), dict(previous.changed)
                 for room_id, known in previous.rooms.items():
                     if room_id not in rooms or None not in (known, rooms[room_id]) and known != rooms[room_id]:
