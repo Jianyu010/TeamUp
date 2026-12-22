@@ -245,8 +245,8 @@ def test_writes_right_after_a_poll_are_refused_and_reach_neither_server_nor_clie
             assert console.get("/api/workspace").status_code == 200
             revoke(stack)
             before = len(stack.relay.calls(f"/v1/rooms/{room}/tasks/{task}/progress", "POST"))
-            refused = note("After the revocation")
             assert monotonic() - polled < 5, "the write has to follow the poll closely"
+            refused = note("After the revocation")
             assert_signed_out(refused)
             assert_signed_out(publish("After the revocation"))
             assert_signed_out(post(console, WAKE, {"enabled": False}))

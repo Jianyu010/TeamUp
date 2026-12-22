@@ -143,6 +143,7 @@ class ConsoleSession:
         self._saved_account_check = None
         self._read_check = None
         self._read_checked_at = None
+        self._open_read_checks = set()
         self._writes = set()
         self.managed_connection = managed_connection
         self._preview_bindings = {}
@@ -225,10 +226,14 @@ class ConsoleSession:
         self._needs_reauthentication = False
         self._view_revision += 1
         self._authority_epoch += 1
+        # The next account needs its own answer. Reads still waiting for this one keep it.
+        self._read_check = None
         for task in self._writes:
             task.cancel()
         if self.cache is None:
-            if self._sign_outs is not None:
+            if self._sign_outs is not None and reason is None:
+                self._sign_outs.clear()
+            elif self._sign_outs is not None:
                 self._sign_outs.record(reason)
         elif reason is not None:
             self.cache.record_sign_out(self.remember_scope, reason)
@@ -1009,6 +1014,8 @@ class ConsoleSession:
         ):
             self._read_checked_at = self._now()
             self._read_check = asyncio.create_task(self._confirm_session(reader))
+            self._open_read_checks.add(self._read_check)
+            self._read_check.add_done_callback(self._open_read_checks.discard)
         return self._read_check
 
     def _superseded(self):
@@ -1073,7 +1080,7 @@ class ConsoleSession:
             self._unsubscribe_previews()
             await self._previews.close()
         background = [task for task in (
-            self._sync, self._saved_account_check, self._read_check, *self._writes,
+            self._sync, self._saved_account_check, *self._open_read_checks, *self._writes,
         ) if task is not None]
         for task in background:
             task.cancel()

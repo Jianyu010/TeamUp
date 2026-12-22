@@ -22,10 +22,17 @@ class Reader:
         self.release = asyncio.Event()
         self.hold = False
         self.writes = []
+        self.hold_check = False
+        self.checking = asyncio.Event()
+        self.release_check = asyncio.Event()
 
     async def verify_console_account(self, *, include_session_status=False):
         assert include_session_status
         self.checks += 1
+        if self.hold_check:
+            self.checking.set()
+            await self.release_check.wait()
+            return
         if self.answer is not None:
             raise self.answer
 
@@ -88,6 +95,26 @@ def test_a_late_answer_is_not_served_to_the_next_account():
         assert (response.status_code, response.json()) == (503, {"state": "unavailable"})
         assert (await client.get("/api/access")).json()["owner"] == "second"
         assert first.writes == second.writes == []
+
+    run(scenario)
+
+
+def test_the_next_account_never_waits_for_or_reuses_the_last_accounts_check():
+    async def scenario(client, first, second):
+        first.hold_check = True
+        waiting = asyncio.create_task(client.get("/api/access"))
+        await first.checking.wait()
+        first.hold_check = False
+        first.answer = revoked()
+        assert (await client.post(WAKE, json={"enabled": False})).json() == SIGNED_OUT
+        assert (await login(client)).json() == {"state": "ready"}
+        # The first account's check is still unanswered here.
+        answer = await asyncio.wait_for(client.get("/api/access"), 2)
+        assert answer.json()["owner"] == "second"
+        assert second.checks == 1
+        first.release_check.set()
+        assert (await waiting).status_code == 503
+        assert (await client.get("/api/login")).json() == {"state": "ready"}
 
     run(scenario)
 
@@ -158,6 +185,27 @@ def test_a_sign_out_reason_belongs_to_one_profile_and_ends_with_a_sign_in(tmp_pa
             assert sign_outs.reason() is None
 
     asyncio.run(scenario())
+
+
+def test_each_profile_keeps_its_own_sign_out_reason(tmp_path):
+    socket = tmp_path / "client.sock"
+    tmp_path.chmod(0o700)
+    with open_sign_outs(socket, "one") as one, open_sign_outs(socket, "two") as two:
+        one.record("session_revoked")
+        two.record("session_revoked")
+        assert one.reason() == two.reason() == "session_revoked"
+        two.clear()
+        assert (one.reason(), two.reason()) == ("session_revoked", None)
+
+
+def test_a_session_that_ends_without_a_reason_forgets_the_last_one(tmp_path):
+    tmp_path.chmod(0o700)
+    with open_sign_outs(tmp_path / "client.sock", "profile") as sign_outs:
+        sign_outs.record("session_revoked")
+        session = ConsoleSession(object(), None, None, sign_outs=sign_outs)
+        session._end_session(None)
+        assert sign_outs.reason() is None
+        assert session.loopback_status() == {"state": "sign_in_required"}
 
 
 def test_a_console_without_a_human_sign_in_is_not_checked():

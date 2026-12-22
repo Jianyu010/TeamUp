@@ -89,8 +89,7 @@ def open_sign_outs(socket_path, profile):
         # The macOS Workspace keeps its own reason, bound to its offline grant.
         db.execute("""
             CREATE TABLE IF NOT EXISTS loopback_sign_out (
-                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-                profile TEXT NOT NULL, reason TEXT NOT NULL
+                profile TEXT PRIMARY KEY, reason TEXT NOT NULL
             )
         """)
         yield SignOuts(db, profile)
@@ -110,12 +109,12 @@ class SignOuts:
     def record(self, reason):
         with self._db:
             self._db.execute(
-                "INSERT OR REPLACE INTO loopback_sign_out VALUES (1, ?, ?)", (self.profile, reason),
+                "INSERT OR REPLACE INTO loopback_sign_out VALUES (?, ?)", (self.profile, reason),
             )
 
     def clear(self):
         with self._db:
-            self._db.execute("DELETE FROM loopback_sign_out")
+            self._db.execute("DELETE FROM loopback_sign_out WHERE profile = ?", (self.profile,))
 
 
 class ConsoleCache:
