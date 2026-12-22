@@ -83,6 +83,13 @@ def enter_password(
             account_command(db_path, action, username), answers, env=server_env()
         )
         assert (status == 0) == check, output
+        new = f"New TeamUp password for {username} (12-128 characters): "
+        confirm = f"Confirm the new password for {username}: "
+        assert new in output, output
+        if confirmed:
+            assert confirm in output.split(new, 1)[1], output
+        else:
+            assert confirm not in output, output
         assert password not in output
         if confirmation is not None:
             assert confirmation not in output
