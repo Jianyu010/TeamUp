@@ -137,6 +137,7 @@ def _compose(
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         collaboration.start_liveness()
         try:
+            collaboration.hold_database_open()
             with Maintenance(collaboration.maintain_rooms, MAINTENANCE_CADENCE):
                 async with gateway_lifespan(app):
                     yield

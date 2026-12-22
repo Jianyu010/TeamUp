@@ -1,0 +1,258 @@
+"""The Server's idle connection keeps the WAL between requests (#661)."""
+
+import logging
+import secrets
+import sqlite3
+import subprocess
+import sys
+import time
+from contextlib import closing
+from functools import partial
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+from teamup_core import collaboration as core
+from teamup_server.collaboration import Collaboration, CollaborationError
+from teamup_server.main import create_app
+from teamup_server.private_paths import create_private_directory
+
+from tests._env import minimal_env
+from tests.server.src.teamup_server._live_server import SERVER_STARTUP_TIMEOUT
+
+ROOT = Path(__file__).resolve().parents[4]
+PASSWORD = "held-connection-password"
+
+
+def wal(database):
+    return database.with_name(f"{database.name}-wal")
+
+
+def write(collaboration, value="x"):
+    with collaboration._transaction(write=True) as connection:
+        connection.execute("CREATE TABLE IF NOT EXISTS probe (value TEXT)")
+        connection.execute("INSERT INTO probe VALUES (?)", (value,))
+
+
+def in_main_file(database):
+    """Rows that no longer need the WAL: ``immutable`` makes SQLite ignore it."""
+    with closing(sqlite3.connect(f"{database.as_uri()}?immutable=1", uri=True)) as connection:
+        return connection.execute("SELECT COUNT(*) FROM probe").fetchone()[0]
+
+
+@pytest.fixture
+def database(tmp_path):
+    return create_private_directory(tmp_path / "private") / "teamup.sqlite3"
+
+
+@pytest.fixture
+def serving(database):
+    collaboration = Collaboration(database, {})
+    collaboration.hold_database_open()
+    yield collaboration
+    collaboration.close()
+
+
+def test_the_wal_outlives_requests_only_while_the_server_serves(tmp_path):
+    database = tmp_path / "server.db"
+    keys = {"legacy": secrets.token_urlsafe(32)}
+    app = create_app(database, keys)
+    assert not wal(database).exists()
+    with TestClient(app) as client:
+        for _ in range(3):
+            assert client.get("/v1/version").status_code == 200
+            assert wal(database).exists()
+    assert not wal(database).exists()
+    # Windows refuses to rename an open file, so nothing still holds it.
+    database.rename(tmp_path / "moved.db")
+
+
+def test_other_users_of_the_database_hold_nothing(database):
+    collaboration = Collaboration(database, {})
+    write(collaboration)
+    collaboration.maintain_rooms()
+    assert not wal(database).exists()
+
+
+def test_one_maintenance_pass_moves_every_committed_frame(serving, database, caplog):
+    write(serving)
+    serving._checkpoint()
+    for _ in range(50):
+        write(serving, "y" * 2000)
+    assert in_main_file(database) == 1
+    with caplog.at_level(logging.WARNING, logger=core.__name__):
+        serving.maintain_rooms()
+    assert in_main_file(database) == 51
+    assert serving._checkpoint_shortfalls == 0
+    assert "WAL checkpoint moved" not in caplog.text
+
+
+def test_a_reader_that_delays_a_checkpoint_is_reported_and_retried(serving, database, caplog):
+    write(serving)
+    with closing(sqlite3.connect(database, isolation_level=None)) as reader:
+        reader.execute("BEGIN")
+        reader.execute("SELECT COUNT(*) FROM probe").fetchone()
+        write(serving)
+        with caplog.at_level(logging.WARNING, logger=core.__name__):
+            serving._checkpoint()
+        assert "WAL checkpoint moved" in caplog.text
+        assert serving._checkpoint_shortfalls == 1
+    # Nothing new was written, but the frames left behind are still due.
+    serving._checkpoint()
+    assert in_main_file(database) == 2
+    assert serving._checkpoint_shortfalls == 1
+
+
+def test_the_wal_stays_bounded_without_a_maintenance_pass(serving, database):
+    for _ in range(3000):
+        write(serving, "z" * 2000)
+    # SQLite's automatic checkpoint starts at 1,000 pages, about 4 MB.
+    assert wal(database).stat().st_size < 8_000_000
+
+
+def test_a_busy_database_leaves_the_server_serving(serving, database, monkeypatch):
+    write(serving)
+    monkeypatch.setattr(core.sqlite3, "connect", partial(sqlite3.connect, timeout=0.05))
+    with closing(sqlite3.connect(database, isolation_level=None)) as other:
+        other.execute("BEGIN IMMEDIATE")
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            write(serving)
+        other.execute("ROLLBACK")
+    write(serving)
+    assert serving._held_connection is not None
+
+
+def test_a_database_busy_at_startup_is_held_by_a_later_pass(database, monkeypatch):
+    collaboration = Collaboration(database, {})
+    monkeypatch.setattr(core.sqlite3, "connect", partial(sqlite3.connect, timeout=0.05))
+    with closing(sqlite3.connect(database, isolation_level=None)) as other:
+        other.execute("PRAGMA locking_mode = EXCLUSIVE")
+        other.execute("BEGIN IMMEDIATE")
+        collaboration.hold_database_open()
+        assert collaboration._held_connection is None
+        other.execute("ROLLBACK")
+    collaboration.maintain_rooms()
+    assert collaboration._held_connection is not None
+    collaboration.close()
+    assert not wal(database).exists()
+
+
+class Storage:
+    """A guard whose check can fail, and which records what it saw when released."""
+
+    def __init__(self, path):
+        self.path = path
+        self.failing = False
+        self.wal_when_released = None
+
+    def acquire(self, path, *, create):
+        return self
+
+    def verify(self):
+        if self.failing:
+            raise RuntimeError("identity changed")
+
+    def close(self):
+        assert self.wal_when_released is None, "released twice"
+        self.wal_when_released = wal(self.path).exists()
+
+
+@pytest.fixture
+def storage(database):
+    return Storage(database)
+
+
+def test_a_clean_stop_closes_the_connection_before_the_guard(storage, database):
+    collaboration = Collaboration(database, {}, storage_guard=storage, allow_create=True)
+    collaboration.hold_database_open()
+    write(collaboration)
+    assert wal(database).exists()
+    assert collaboration.close(timeout=5)
+    assert storage.wal_when_released is False
+
+
+def test_a_storage_failure_closes_the_connection_and_stays_final(storage, database):
+    collaboration = Collaboration(database, {}, storage_guard=storage, allow_create=True)
+    collaboration.hold_database_open()
+    write(collaboration)
+    storage.failing = True
+    with pytest.raises(RuntimeError, match="identity changed"):
+        write(collaboration)
+    assert storage.wal_when_released is False
+    storage.failing = False
+    with pytest.raises(CollaborationError, match="storage_closed"):
+        write(collaboration)
+    collaboration.maintain_rooms()
+    assert collaboration._held_connection is None
+
+
+def test_a_failed_check_at_startup_holds_nothing(storage, database):
+    collaboration = Collaboration(database, {}, storage_guard=storage, allow_create=True)
+    storage.failing = True
+    with pytest.raises(RuntimeError, match="identity changed"):
+        collaboration.hold_database_open()
+    assert collaboration._held_connection is None
+    assert storage.wal_when_released is False
+
+
+def test_a_snapshot_of_a_serving_database_has_every_write(serving, database):
+    write(serving)
+    snapshot = database.with_name("snapshot.sqlite3")
+    created = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/ops/snapshot_sqlite.py"), str(database), str(snapshot)],
+        check=False, capture_output=True, env=minimal_env(), text=True,
+    )
+    assert created.returncode == 0, created.stderr
+    assert in_main_file(snapshot) == 1
+
+
+CRASHING_SERVER = """
+import sys
+import time
+from pathlib import Path
+from threading import Thread
+from teamup_core.collaboration import Collaboration
+
+collaboration = Collaboration(Path(sys.argv[1]), {})
+collaboration.hold_database_open()
+
+def checkpoints():
+    while True:
+        collaboration._checkpoint()
+        time.sleep(0.001)  # let the writer take the lock
+
+with collaboration._transaction(write=True) as connection:
+    connection.execute("CREATE TABLE probe (value TEXT)")
+Thread(target=checkpoints, daemon=True).start()
+for number in range(10**9):
+    with collaboration._transaction(write=True) as connection:
+        connection.execute("INSERT INTO probe VALUES (?)", (str(number) + "x" * 2000,))
+    print(number, flush=True)
+"""
+
+
+def test_a_killed_server_keeps_every_acknowledged_write(database):
+    """Checkpoints run back to back, so the kill lands during or right beside one."""
+    process = subprocess.Popen(
+        [sys.executable, "-c", CRASHING_SERVER, str(database)],
+        env=minimal_env(), stdout=subprocess.PIPE, text=True,
+    )
+    try:
+        deadline = time.monotonic() + SERVER_STARTUP_TIMEOUT
+        acknowledged = -1
+        while acknowledged < 50:
+            line = process.stdout.readline()
+            assert line, "the writer stopped by itself"
+            acknowledged = int(line)
+            assert time.monotonic() < deadline
+    finally:
+        process.kill()
+        rest = process.stdout.read().split("\n")
+        process.wait()
+    # The last piece may be a number the kill cut short.
+    acknowledged = max([acknowledged, *map(int, filter(None, rest[:-1]))])
+    collaboration = Collaboration(database, {})
+    with collaboration._transaction() as connection:
+        assert connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        kept = connection.execute("SELECT COUNT(*) FROM probe").fetchone()[0]
+    assert kept > acknowledged
