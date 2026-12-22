@@ -122,7 +122,7 @@ def test_a_maintenance_backlog_gets_one_checkpoint_at_its_end(serving, database,
 
 def test_a_backlog_that_lasts_still_gets_a_checkpoint_a_minute(serving, database, monkeypatch):
     monkeypatch.setattr(serving, "sweep_liveness", lambda: True)
-    now = time.monotonic()
+    now = 1000.0  # A whole number, so that 59 + 1 seconds later is exactly 60.
     monkeypatch.setattr(core, "monotonic", lambda: now)
     write(serving)
     serving._checkpoint()
