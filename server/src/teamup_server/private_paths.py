@@ -12,6 +12,7 @@ import ctypes
 import os
 import stat
 import sys
+import time
 from contextlib import contextmanager
 from ctypes import wintypes
 from pathlib import Path
@@ -32,6 +33,12 @@ CATEGORIES = frozenset(
         "private_path_staging_retained",
     }
 )
+
+
+# How long a Windows sidecar that refuses access may take to finish being
+# deleted before the storage check refuses it (#630).
+SIDECAR_RETRY_SECONDS = 1.0
+_SIDECAR_RETRY_PAUSE = 0.02
 
 
 class PrivatePathError(Exception):
@@ -109,6 +116,7 @@ if sys.platform == "win32":
     _ERROR_ALREADY_EXISTS = 183
     _ERROR_FILE_NOT_FOUND = 2
     _ERROR_PATH_NOT_FOUND = 3
+    _ERROR_ACCESS_DENIED = 5
     _FILE_READ_ATTRIBUTES = 0x80
     _DELETE = 0x00010000
     _FILE_RENAME_INFORMATION_CLASS = 10
@@ -455,18 +463,35 @@ if sys.platform == "win32":
         finally:
             _kernel32.CloseHandle(handle)
 
-    def _windows_sidecar_private(path: Path) -> bool:
+    def _windows_open_sidecar(path: Path):
+        """Open a sidecar for inspection; return the handle and the last error."""
         handle = _kernel32.CreateFileW(
             str(path), _GENERIC_READ, _FILE_SHARE_ALL, None, _OPEN_EXISTING,
             _FILE_FLAG_OPEN_REPARSE_POINT, None,
         )
-        if handle == _INVALID_HANDLE_VALUE:
-            error = ctypes.get_last_error()
+        error = ctypes.get_last_error() if handle == _INVALID_HANDLE_VALUE else 0
+        return handle, error
+
+    def _windows_sidecar_private(path: Path) -> bool:
+        # SQLite creates and deletes its sidecars while other connections
+        # work. A sidecar being deleted refuses to open with access denied
+        # while its name is still visible, so access denied is retried for a
+        # short, bounded time (#630). Any other failure, and access denied that
+        # outlasts the bound, still refuses the storage.
+        deadline = time.monotonic() + SIDECAR_RETRY_SECONDS
+        while True:
+            handle, error = _windows_open_sidecar(path)
+            if handle != _INVALID_HANDLE_VALUE:
+                break
             if error in (_ERROR_FILE_NOT_FOUND, _ERROR_PATH_NOT_FOUND):
                 return False
             if not path.exists():
                 return False
-            raise PrivatePathError("private_path_type")
+            if error != _ERROR_ACCESS_DENIED or time.monotonic() >= deadline:
+                refusal = PrivatePathError("private_path_type")
+                refusal.add_note(f"winerror={error}")
+                raise refusal
+            time.sleep(_SIDECAR_RETRY_PAUSE)
         try:
             try:
                 _windows_private_handle(handle, directory=False)
