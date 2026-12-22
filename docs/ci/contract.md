@@ -280,7 +280,7 @@ The `3 · Windows …` pull request jobs (see [README.md](README.md)) must cover
   - A Windows job deselects the listed IDs from its main run. A separate step, with `if: always()`, `continue-on-error` and a 10-minute limit, then runs the listed IDs that job collects and writes its own outcome file.
   - An excluded test that fails is allowed. One that passes prints a `::warning::` so the entry gets removed.
   - An entry whose reason has neither prefix is an `error` entry. So is one that Linux did not report.
-  - A `covered-by:` entry is also an `error` entry unless its named node passed on Windows in the same run.
+  - A `covered-by:` entry is also an `error` entry unless its named node passed on Windows in the same run. So an entry starts failing coverage when its covering test fails, turns flaky or is excluded itself; that is intended, and the fix is to repair the covering test or name another.
 - **Union.** Coverage compares all Linux outcomes with all Windows outcomes, not job by job, because the jobs do not pair up. A node is a Windows pass only if every Windows result for it is a pass.
 - **Errors.** A Linux result other than `skip` with no Windows result (`missing`), or with only a Windows skip, is an `error` entry unless the node is excluded. A Windows failure of a node that is not excluded already fails its own Windows job.
 - **Runs that never finished.** `3 · Windows Coverage` runs only when every upstream job completed. If any was cancelled or skipped, for example on a draft, it ends `skipped`, which the gate treats as no verdict. It fails when an expected outcome file is missing or unreadable, or when any `error` entry remains.

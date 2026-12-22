@@ -25,6 +25,12 @@ from scripts.ci.gate import POLICY_PATH
 
 SUITE = "pytest"
 PREFIXES = ("covered-by:", "no-equivalent:")
+# The options every Windows pytest step uses; pr.yml's main steps spell out the same ones
+# (tests/scripts/ci/test_windows_pytest.py checks that they match).
+PYTEST_OPTIONS = (
+    "-v", "-rfEs", "--continue-on-collection-errors", "-o", "faulthandler_timeout=300",
+    "-p", "no:cacheprovider",
+)
 
 
 def _file(node: str) -> str:
@@ -122,7 +128,7 @@ def _run_excluded(args: argparse.Namespace) -> int:
         print("No windows_exclusions.pytest entries under these paths.")
         return 0
     command = [
-        sys.executable, "-m", "pytest", "-v", "-rfEs", "-p", "no:cacheprovider",
+        sys.executable, "-m", "pytest", *PYTEST_OPTIONS,
         "-p", "scripts.ci.pytest_outcomes", f"--outcomes-file={out}", *nodes,
     ]
     return subprocess.call(command)

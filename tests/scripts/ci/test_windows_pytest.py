@@ -221,3 +221,15 @@ def test_the_checked_in_exclusions_are_well_formed():
         assert reason.startswith(windows_pytest.PREFIXES), node
         if reason.startswith("covered-by:"):
             assert "::" in windows_pytest.covered_by(reason)
+
+
+def test_the_windows_steps_use_the_shared_options_and_fit_the_job_limit():
+    workflow = (ROOT / ".github/workflows/pr.yml").read_text(encoding="utf-8")
+    options = " ".join(windows_pytest.PYTEST_OPTIONS[:-2])
+    windows = workflow.split("# Native Windows layer 3", 1)[1].split("windows-javascript:", 1)[0]
+    assert windows.count(f"python -m pytest {options}") == 8
+    assert windows.count("-p no:cacheprovider") == 8
+    # main step 25 + excluded step 10 + setup must fit inside the job limit.
+    assert windows.count("    timeout-minutes: 40\n") == 8
+    assert windows.count("        timeout-minutes: 25\n") == 8
+    assert windows.count("        timeout-minutes: 10\n") == 8
