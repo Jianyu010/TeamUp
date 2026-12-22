@@ -1,5 +1,6 @@
 import json
 import re
+import signal
 import socket
 import sqlite3
 import subprocess
@@ -36,6 +37,26 @@ def server_env():
     })
 
 
+# Windows has no SIGTERM: start the Server in its own process group and send
+# CTRL_BREAK_EVENT, which uvicorn maps to a graceful shutdown. A hard
+# TerminateProcess would reset SSE streams instead of closing them.
+SERVER_CREATIONFLAGS = (
+    subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
+)
+
+
+def stop_server(process):
+    if sys.platform == "win32":
+        process.send_signal(signal.CTRL_BREAK_EVENT)
+        return
+    process.terminate()
+
+
+# uvicorn re-raises the captured stop signal after a graceful shutdown: SIGTERM
+# reports -15 on POSIX, and the default CTRL_BREAK status is 3 on Windows.
+GRACEFUL_EXIT_CODES = (0, -15, 3) if sys.platform == "win32" else (0, -15)
+
+
 @contextmanager
 def live_server(db_path, *, legacy=True, extra=()):
     with socket.socket() as candidate:
@@ -51,6 +72,7 @@ def live_server(db_path, *, legacy=True, extra=()):
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             text=True,
+            creationflags=SERVER_CREATIONFLAGS,
         ) as process,
         httpx.Client(base_url=f"http://127.0.0.1:{port}", trust_env=False) as client,
     ):
@@ -71,7 +93,7 @@ def live_server(db_path, *, legacy=True, extra=()):
             yield client, process
         finally:
             if process.poll() is None:
-                process.terminate()
+                stop_server(process)
                 try:
                     process.wait(timeout=5)
                 except subprocess.TimeoutExpired:
@@ -920,10 +942,10 @@ def test_sse_signals_committed_visible_changes_and_closes_on_shutdown(tmp_path):
         assert get(client, "target", "/inbox").json()["events"] == events[1:]
         with pytest.raises(Empty):
             lines.get(timeout=0.15)
-        process.terminate()
+        stop_server(process)
         assert lines.get(timeout=3) is None
         reader.join(timeout=3)
-        assert process.wait(timeout=3) in (0, -15)
+        assert process.wait(timeout=3) in GRACEFUL_EXIT_CODES
         assert "ERROR:" not in process.stderr.read()
 
 
