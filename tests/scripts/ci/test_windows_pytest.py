@@ -339,3 +339,27 @@ def test_windows_checks_cannot_fail_the_ci_run_until_they_are_required():
     assert len(windows) == 10
     for name, informational in windows.items():
         assert informational is (name not in required), name
+
+
+@pytest.mark.parametrize("suite", ["weekly", "nightly"])
+@pytest.mark.parametrize("outcome", ["pass", "skip", "fail", "error", "missing", "wrong-param"])
+def test_pr_checks_each_scenario_cover_against_windows_outcomes(tmp_path, suite, outcome, capsys):
+    node = "tests/system/test_views.py::test_view[loopback-board]"
+    other = "tests/system/test_views.py::test_view[shared, (peer)]"
+    policy = tmp_path / "policy.json"
+    policy.write_text(json.dumps({"windows_exclusions": {
+        suite: {"NP-22": f"covered-by: NP-11, {other}, {node} (history)"}
+    }}))
+    rows = [{"nodeid": other, "when": "call", "outcome": "pass"}]
+    if outcome == "wrong-param":
+        rows.append({"nodeid": node.replace("board", "room"), "when": "call", "outcome": "pass"})
+    elif outcome != "missing":
+        rows.append({"nodeid": node, "when": "call", "outcome": outcome})
+    outcomes = tmp_path / "outcomes.jsonl"
+    outcomes.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    code = windows_pytest.main(["--policy", str(policy), "coverage", "--linux", str(outcomes),
+                                "--windows", str(outcomes)])
+    assert code == (0 if outcome == "pass" else 1)
+    if outcome != "pass":
+        output = capsys.readouterr().out
+        assert node in output and suite in output and "NP-22" in output

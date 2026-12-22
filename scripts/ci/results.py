@@ -74,6 +74,26 @@ def _windows_issue(id_: str, title: str, detail: str) -> dict[str, Any]:
     }
 
 
+def covered_by(reason: Any) -> list[str]:
+    """The references a ``covered-by: <node>[, <node>...] (why)`` reason names; empty if none."""
+    if not (isinstance(reason, str) and reason.startswith("covered-by:")):
+        return []
+    nodes: list[str] = []
+    current: list[str] = []
+    depth = 0
+    for char in reason[len("covered-by:") :]:
+        if depth == 0 and char == "(" and current and current[-1] == " ":
+            break  # the "(why)" after the last node
+        if depth == 0 and char == ",":
+            nodes.append("".join(current))
+            current = []
+            continue
+        depth += {"[": 1, "]": -1}.get(char, 0)
+        current.append(char)
+    nodes.append("".join(current))
+    return [node.strip() for node in nodes]
+
+
 def windows_coverage(
     linux: list[dict[str, Any]], windows: list[dict[str, Any]], exclusions: Any
 ) -> list[dict[str, Any]]:
@@ -110,9 +130,7 @@ def windows_coverage(
         reason = exclusions[id_]
         if not id_.startswith(("NP-", "NS-")) or not reason.startswith("covered-by:"):
             continue
-        references = reason.removeprefix("covered-by:").partition("(")[0]
-        for item in references.split(","):
-            target = item.strip()
+        for target in covered_by(reason):
             if target.startswith("tests/") and "::" in target:
                 # Pytest nodes are checked in the pull request gate.
                 continue
