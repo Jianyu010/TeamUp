@@ -34,6 +34,8 @@ class LoopbackRelay:
         self._lock = threading.Lock()
         self._pause = None
         self._member_override = None
+        # A Server that predates the session status check ignores its parameter.
+        self.without_session_status = False
         relay = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -122,6 +124,8 @@ class LoopbackRelay:
         request = urlsplit(handler.path)
         params = parse_qs(request.query)
         query = {key: values[0] for key, values in params.items()}
+        if self.without_session_status:
+            params.pop("include_session_status", None)
         if not self.online.is_set():
             # Closing before any response bytes simulates a transport outage.
             self.record(Exchange(handler.command, request.path, query, None))

@@ -198,25 +198,25 @@ def ensure_console(config, client, state_dir, ssh_provider=None):
             value
             and record.get("config") == str(config)
             and running_pid(record.get("pid"))
-            and (
-                record.get("socket") is None or record["socket"] == list(running or ())
-            )
         ):
             status = console_state(value)
             running = live_socket(socket_path)
+            if running is None and status == "sign_in_required":
+                return value
             if record.get("socket") is None and running is None:
-                if status == "sign_in_required":
-                    return value
                 raise LaunchError(
                     "TeamUp Client is still waiting for sign-in but its Console did not respond. "
                     "Try opening TeamUp again."
                 )
-            if running and status in {"ready", "legacy"}:
-                if record.get("socket") == list(running):
-                    return value
-                if status == "ready" and record.get("socket") is None:
+            # The launch credential proves this Console is ours. After a revoked
+            # session the Client keeps running and asks for a sign-in, and
+            # signing in again replaces its socket.
+            if running and status in {"ready", "sign_in_required"}:
+                if record.get("socket") != list(running):
                     record_endpoint(running, record["pid"])
-                    return value
+                return value
+            if running and status == "legacy" and record.get("socket") == list(running):
+                return value
         if live_socket(socket_path):
             raise LaunchError(
                 "This TeamUp Client is already running outside the launcher or its Console is unavailable."

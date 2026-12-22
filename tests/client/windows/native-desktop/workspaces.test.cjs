@@ -943,3 +943,15 @@ test('room shares stay on the selected profile and reject a stale or ambiguous a
   }
   assert.equal(calls.length, count);
 });
+test('a revoked profile clears its rooms, also when no other profile is available', async () => {
+  const profiles = [{key: 'lead', name: 'Lead'}];
+  let answer = () => Response.json({rooms: [{id: ROOM, name: 'Protected', memberships: []}], sessions: [], retired_sessions: []});
+  const workspaces = new Workspaces(profiles, async () => answer());
+  assert.equal((await workspaces.workspace()).rooms.length, 1);
+  answer = () => Response.json({state: 'sign_in_required', reason: 'session_revoked'}, {status: 409});
+  const cleared = await workspaces.workspace();
+  assert.deepEqual(cleared.rooms, []);
+  assert.deepEqual(cleared.sessions.map(item => item.state), ['unavailable']);
+  answer = () => Response.json({state: 'unavailable'}, {status: 503});
+  await assert.rejects(workspaces.workspace(), /unavailable/);
+});

@@ -56,6 +56,10 @@ ROOM_READ_PATHS = {
 }
 CONSOLE_LOGIN_SECONDS = 15
 ACCOUNT_CHECK_SECONDS = 4
+# A polled loopback Workspace asks about its account session no more often than this.
+ACCOUNT_POLL_SECONDS = 5
+# A slower answer may predate a revocation, so a write asks once more.
+ACCOUNT_ANSWER_SECONDS = 1
 WORKSPACE_INVENTORY_SECONDS = 30
 NO_GRANT_MAX_VIEW_AGE_SECONDS = 15 * 60
 ROOM_SCOPE_READS = OFFLINE_VIEWS | {"/api/room-members", "/api/room-board"}
@@ -102,11 +106,12 @@ class ConsoleSession:
     def __init__(
         self, reader, sign_in, remember_scope, offline_cache=None, *,
         verify_saved_account=None, managed_connection=None, finish_update=None,
-        clock=None, no_grant_max_view_age=NO_GRANT_MAX_VIEW_AGE_SECONDS,
+        sign_outs=None, clock=None, no_grant_max_view_age=NO_GRANT_MAX_VIEW_AGE_SECONDS,
     ):
         self.reader = reader
         self.remember_scope = remember_scope
         self._sign_in = sign_in
+        self.account_based = sign_in is not None
         self._lock = asyncio.Lock()
         self._login_task = None
         self.cache = offline_cache
@@ -126,12 +131,18 @@ class ConsoleSession:
         self._native_generation_cursor = 0
         self._native_workspace_lock = asyncio.Lock()
         self._needs_reauthentication = False
-        self._sign_out_reason = offline_cache.sign_out_reason(remember_scope) if offline_cache else None
+        self._sign_outs = sign_outs
+        self._sign_out_reason = (
+            offline_cache.sign_out_reason(remember_scope) if offline_cache
+            else sign_outs.reason() if sign_outs else None
+        )
         self._sync = None
         self._inventory = None
         self._last_workspace = None
         self._verify_saved_account = verify_saved_account
         self._saved_account_check = None
+        self._poll_check = None
+        self._poll_checked_at = None
         self._writes = set()
         self.managed_connection = managed_connection
         self._preview_bindings = {}
@@ -181,6 +192,16 @@ class ConsoleSession:
             result["reason"] = self._sign_out_reason
         return result
 
+    def loopback_signed_out(self):
+        result = {"state": "sign_in_required"}
+        if self._sign_out_reason == "session_revoked":
+            result["reason"] = self._sign_out_reason
+        return result
+
+    def loopback_status(self):
+        status = self.status()
+        return status if status["state"] == "ready" else self.loopback_signed_out()
+
     def _reset_workspace_refresh(self):
         self._inventory = None
         self._account_verified_at = None
@@ -197,15 +218,19 @@ class ConsoleSession:
     def _end_session(self, reason):
         self._reset_workspace_refresh()
         self._last_workspace = None
+        # Listener threads read the reason once the reader is gone.
+        self._sign_out_reason = reason
         self.reader = None
         self.connection = "connecting"
         self._needs_reauthentication = False
-        self._sign_out_reason = reason
         self._view_revision += 1
         self._authority_epoch += 1
         for task in self._writes:
             task.cancel()
-        if reason is not None:
+        if self.cache is None:
+            if self._sign_outs is not None:
+                self._sign_outs.record(reason)
+        elif reason is not None:
             self.cache.record_sign_out(self.remember_scope, reason)
         else:
             self.cache.forget()
@@ -287,6 +312,8 @@ class ConsoleSession:
                 else:
                     self.cache.forget()
                 self.cache.clear_sign_out()
+            elif self._sign_outs is not None:
+                self._sign_outs.clear()
             if private:
                 result["authenticated_scope"] = authenticated_scope
             return result
@@ -957,6 +984,75 @@ class ConsoleSession:
         finally:
             operation.close()
 
+    async def _confirm_session(self, reader):
+        """Ask the Server about the account session now, and end it once revoked.
+
+        True means the Server answered without reporting a revocation. Expiry and
+        an older Server's generic denial leave the sign-in as it is.
+        """
+        try:
+            async with asyncio.timeout(ACCOUNT_CHECK_SECONDS):
+                await reader.verify_console_account(include_session_status=True)
+        except ClientError as error:
+            if error.code == "session_revoked":
+                if reader is self.reader:
+                    self._end_session("session_revoked")
+                return False
+            return error.code in {"session_expired", "unauthorized"}
+        except OSError:
+            return False
+        return True
+
+    def _polled_check(self, reader):
+        if self._poll_check is None or (
+            self._poll_check.done() and self._now() - self._poll_checked_at >= ACCOUNT_POLL_SECONDS
+        ):
+            self._poll_checked_at = self._now()
+            self._poll_check = asyncio.create_task(self._confirm_session(reader))
+        return self._poll_check
+
+    def _superseded(self):
+        if self.reader is None:
+            return self.loopback_signed_out()
+        raise ClientError("unavailable", "The Console signed in again")
+
+    async def _fenced(self, reader, task):
+        """Drop an answer or a failure that outlived the sign-in it belongs to."""
+        task.add_done_callback(lambda done: done.cancelled() or done.exception())
+        await asyncio.wait({task})
+        return task.result() if reader is self.reader else self._superseded()
+
+    async def loopback_read(self, reader, operation, *, polled=False):
+        """Answer a browser or Windows read only while its sign-in still holds."""
+        task = asyncio.ensure_future(operation)
+        try:
+            if polled and reader is self.reader:
+                await asyncio.shield(self._polled_check(reader))
+            return await self._fenced(reader, task) if reader is self.reader else self._superseded()
+        finally:
+            task.cancel()
+
+    async def loopback_write(self, reader, operation, *, without_server=False):
+        """Apply a browser or Windows write after a check that started once it arrived."""
+        try:
+            started = self._now()
+            confirmed = await self._confirm_session(reader)
+            if confirmed and reader is self.reader and self._now() - started >= ACCOUNT_ANSWER_SECONDS:
+                confirmed = await self._confirm_session(reader)
+            if reader is not self.reader:
+                return self._superseded()
+            if not confirmed and not without_server:
+                return {"state": "unavailable"}
+            task = asyncio.create_task(operation)
+            self._writes.add(task)
+            try:
+                return await self._fenced(reader, task)
+            finally:
+                task.cancel()
+                self._writes.discard(task)
+        finally:
+            operation.close()
+
     async def change_password(self, reader, credentials):
         async with self._lock:
             if reader is None or reader is not self.reader or self._needs_reauthentication:
@@ -976,7 +1072,9 @@ class ConsoleSession:
         if self._previews is not None:
             self._unsubscribe_previews()
             await self._previews.close()
-        background = [task for task in (self._sync, self._saved_account_check, *self._writes) if task is not None]
+        background = [task for task in (
+            self._sync, self._saved_account_check, self._poll_check, *self._writes,
+        ) if task is not None]
         for task in background:
             task.cancel()
         await asyncio.gather(*background, return_exceptions=True)
@@ -993,6 +1091,7 @@ class Handler(BaseHTTPRequestHandler):
         self._session = session
         self._reader = session.reader
         self._secret = secret
+        self._disables_wake = False
         self._body_consumed = False
         self._body_bytes_read = 0
         self._rejected_body_incomplete = False
@@ -1098,6 +1197,13 @@ class Handler(BaseHTTPRequestHandler):
             self.headers.get("Authorization", "").encode("utf-8"), self._secret
         )
 
+    def _guarded(self):
+        """Whether this request needs the browser and Windows account session check."""
+        return self._loopback_host is None and self._session.account_based
+
+    def _signed_out(self):
+        return self._session.loopback_signed_out() if self._guarded() else {"state": "sign_in_required"}
+
     def do_GET(self):
         if not self._origin_allowed():
             self._json(403, {"state": "forbidden"})
@@ -1125,7 +1231,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._run(self._session.connection_status())
             return
         if target.path == "/api/login" and not target.query:
-            status = self._session.status()
+            status = self._session.loopback_status() if self._guarded() else self._session.status()
             if self._loopback_host is not None:
                 status["remember_scope"] = self._session.remember_scope
                 if self._session.cache is not None:
@@ -1182,7 +1288,7 @@ class Handler(BaseHTTPRequestHandler):
             ), desktop=True)
             return
         if self._reader is None:
-            self._json(409, {"state": "sign_in_required"})
+            self._json(409, self._signed_out())
             return
         try:
             operation = self._operation(target.path, target.query)
@@ -1192,7 +1298,11 @@ class Handler(BaseHTTPRequestHandler):
         if operation is None:
             self._json(404, {"state": "not_found"})
             return
-        self._run(operation)
+        if self._guarded():
+            operation = self._session.loopback_read(
+                self._reader, operation, polled=target.path == "/api/workspace",
+            )
+        self._run(operation, desktop=self._guarded())
 
     def do_POST(self):
         if not self._origin_allowed(write=True):
@@ -1259,13 +1369,17 @@ class Handler(BaseHTTPRequestHandler):
                 grant = self.headers.get("X-TeamUp-Offline-Grant")
                 operation = self._session.forget_offline(grant)
             elif self._reader is None:
-                self._json(409, {"state": "sign_in_required"})
+                self._json(409, self._signed_out())
                 return
             else:
                 operation = self._write_operation(target.path, target.query)
                 if operation is not None and self._session.cache is not None:
                     operation = self._session.desktop_write(
                         self._reader, operation, path=target.path, query=target.query,
+                    )
+                if operation is not None and self._guarded():
+                    operation = self._session.loopback_write(
+                        self._reader, operation, without_server=self._disables_wake,
                     )
         except (KeyError, TypeError, ValueError, RecursionError, OSError):
             self._json(400, {"state": "invalid_request"})
@@ -1303,6 +1417,7 @@ class Handler(BaseHTTPRequestHandler):
             body = self._action_body(required=True)
             if query or set(body) != {"enabled"} or type(body["enabled"]) is not bool:
                 raise ValueError
+            self._disables_wake = not body["enabled"]
             return self._reader.wake_settings(body["enabled"])
 
         if path in {"/api/sessions/leave", "/api/sessions/retire"}:
@@ -2077,6 +2192,7 @@ async def desktop_console(profile):
         async def open_console(
             requested_profile, reader, *, sign_in=None, remember_scope=None, offline_cache=None,
             verify_saved_account=None, managed_connection=None, finish_update=None,
+            sign_outs=None, session=None,
         ):
             nonlocal endpoint
             if requested_profile != profile:
@@ -2090,6 +2206,7 @@ async def desktop_console(profile):
                             reader, sign_in=sign_in, desktop=sys.platform != "win32", remember_scope=remember_scope,
                             offline_cache=offline_cache, verify_saved_account=verify_saved_account,
                             managed_connection=managed_connection, finish_update=finish_update,
+                            sign_outs=sign_outs, session=session,
                         ))
                     except OSError:
                         raise ClientError("unavailable", "Could not open the desktop Console") from None
@@ -2106,14 +2223,16 @@ async def desktop_console(profile):
 async def serve_console(
     reader: ConsoleReader | None, *, sign_in=None, desktop=False, remember_scope=None,
     offline_cache=None, verify_saved_account=None, port: int = 0, managed_connection=None,
-    finish_update=None,
+    finish_update=None, sign_outs=None, session=None,
 ):
+    """Serve a Console. A shared session gives its listeners one human sign-in."""
     loop = asyncio.get_running_loop()
     token = secrets.token_urlsafe(32)
-    session = ConsoleSession(
-        reader, sign_in, remember_scope, offline_cache, verify_saved_account=verify_saved_account,
-        managed_connection=managed_connection, finish_update=finish_update,
-    )
+    if session is None:
+        session = ConsoleSession(
+            reader, sign_in, remember_scope, offline_cache, verify_saved_account=verify_saved_account,
+            managed_connection=managed_connection, finish_update=finish_update, sign_outs=sign_outs,
+        )
     handler = partial(
         Handler, loop=loop, session=session, secret=f"Bearer {token}".encode()
     )
