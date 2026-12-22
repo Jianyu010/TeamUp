@@ -8,6 +8,8 @@ from pathlib import Path
 import httpx
 from teamup_server.main import create_app
 
+from tests.integration.test_loop import private_data_dir
+
 ROOT = Path(__file__).resolve().parents[2]
 
 DOCS = (
@@ -31,7 +33,7 @@ FRAMEWORK_SCHEMAS = {"HTTPValidationError", "ValidationError"}
 
 
 def openapi(tmp_path):
-    return create_app(tmp_path / "contract.sqlite3").openapi()
+    return create_app(private_data_dir(tmp_path) / "contract.sqlite3").openapi()
 
 
 def routes(spec):
@@ -56,7 +58,7 @@ def documented_routes():
 def test_server_reports_the_installed_build_without_authentication(tmp_path):
     async def scenario():
         installed = version("teamup-server")
-        app = create_app(tmp_path / "version.sqlite3")
+        app = create_app(private_data_dir(tmp_path) / "version.sqlite3")
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://teamup.test"
         ) as client:

@@ -7,6 +7,8 @@ from fastapi.testclient import TestClient
 from teamup_server.collaboration import Collaboration
 from teamup_server.main import create_app
 
+from tests.integration.test_loop import private_data_dir
+
 
 def _enroll(accounts, username):
     member = secrets.token_urlsafe(32)
@@ -22,7 +24,7 @@ def _enroll(accounts, username):
 
 
 def test_share_validation_never_downgrades_a_restriction_or_echoes_secrets(tmp_path):
-    client = TestClient(create_app(tmp_path / "validation.db"))
+    client = TestClient(create_app(private_data_dir(tmp_path) / "validation.db"))
     path = f"/v1/rooms/{uuid4()}/share-tokens"
     headers = {"Authorization": f"Bearer {secrets.token_urlsafe(32)}"}
     for invalid in ({"username": None}, {"username": ""}, {"username": "  "},
@@ -38,7 +40,7 @@ def test_share_validation_never_downgrades_a_restriction_or_echoes_secrets(tmp_p
 
 
 def test_room_share_issued_before_member_creation_and_spent_on_join(tmp_path):
-    db = tmp_path / "room.db"
+    db = private_data_dir(tmp_path) / "room.db"
     accounts = Collaboration(db, {})
     for user in ("alice", "bob", "carol"):
         accounts.create_account(user, f"{user}-password-123")
