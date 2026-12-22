@@ -95,15 +95,39 @@ async def run_one(runner, quick, profile):
         ws.close()
 
 
+def _kernel32():
+    """The Windows API entry points this module uses, with their real types."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPWSTR]
+    kernel32.SetInformationJobObject.restype = wintypes.BOOL
+    kernel32.SetInformationJobObject.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+    ]
+    kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+    kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    kernel32.TerminateJobObject.restype = wintypes.BOOL
+    kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    return kernel32
+
+
 def _windows_job():
     """A Job Object that dies with its handle, so no descendant is left behind."""
     try:
         import ctypes
         from ctypes import wintypes
 
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-
-        class _Basic(ctypes.Structure):
+        class Basic(ctypes.Structure):
             _fields_ = [
                 ("PerProcessUserTimeLimit", ctypes.c_int64),
                 ("PerJobUserTimeLimit", ctypes.c_int64),
@@ -116,23 +140,35 @@ def _windows_job():
                 ("SchedulingClass", wintypes.DWORD),
             ]
 
-        class _Extended(ctypes.Structure):
+        class IoCounters(ctypes.Structure):
             _fields_ = [
-                ("BasicLimitInformation", _Basic),
-                ("IoInfo", ctypes.c_byte * 16),
+                ("ReadOperationCount", ctypes.c_uint64),
+                ("WriteOperationCount", ctypes.c_uint64),
+                ("OtherOperationCount", ctypes.c_uint64),
+                ("ReadTransferCount", ctypes.c_uint64),
+                ("WriteTransferCount", ctypes.c_uint64),
+                ("OtherTransferCount", ctypes.c_uint64),
+            ]
+
+        class Extended(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", Basic),
+                ("IoInfo", IoCounters),
                 ("ProcessMemoryLimit", ctypes.c_size_t),
                 ("JobMemoryLimit", ctypes.c_size_t),
                 ("PeakProcessMemoryUsed", ctypes.c_size_t),
                 ("PeakJobMemoryUsed", ctypes.c_size_t),
             ]
 
+        kernel32 = _kernel32()
         job = kernel32.CreateJobObjectW(None, None)
         if not job:
             return None
-        limits = _Extended()
+        limits = Extended()
         limits.BasicLimitInformation.LimitFlags = 0x2000  # KILL_ON_JOB_CLOSE
+        # JobObjectExtendedLimitInformation
         if not kernel32.SetInformationJobObject(
-            job, 9, ctypes.byref(limits), ctypes.sizeof(limits)  # ExtendedLimitInformation
+            job, 9, ctypes.byref(limits), ctypes.sizeof(limits)
         ):
             kernel32.CloseHandle(job)
             return None
@@ -150,9 +186,7 @@ def _spawn(argv, handle):
     job = _windows_job()
     proc = subprocess.Popen(argv, stdout=handle, stderr=subprocess.STDOUT)
     if job is not None:
-        import ctypes
-
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32 = _kernel32()
         # PROCESS_SET_QUOTA | PROCESS_TERMINATE
         process = kernel32.OpenProcess(0x0100 | 0x0001, False, proc.pid)
         if process and kernel32.AssignProcessToJobObject(job, process):
@@ -168,9 +202,7 @@ def _spawn(argv, handle):
 def _terminate(proc, job=None):
     """Stop a benchmark process and everything it started."""
     if job is not None:
-        import ctypes
-
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32 = _kernel32()
         kernel32.TerminateJobObject(job, 1)
         kernel32.CloseHandle(job)
     elif os.name == "nt":
