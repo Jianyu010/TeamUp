@@ -30,13 +30,20 @@ from tests.integration.test_loop import (
 
 
 class Authority:
-    """Observe HTTP operations without recording credentials or private messages."""
+    """Observe HTTP operations without recording credentials or private messages.
 
-    def __init__(self, root, port):
+    With ``manual_clock`` a test may move the Server's clock. Maintenance then runs
+    only at startup, before any room exists. Otherwise a pass on a slow machine can
+    start a private room's 24-hour countdown, which the moved clock then passes (#687).
+    """
+
+    def __init__(self, root, port, *, manual_clock=False):
+        self.manual_clock = manual_clock
         self.now = datetime.now(UTC)
         self.requests = []
         self.offline = False
-        self.app = create_app(root / "server.db", clock=lambda: self.now)
+        cadence = {"maintenance_cadence": timedelta(days=1)} if manual_clock else {}
+        self.app = create_app(root / "server.db", clock=lambda: self.now, **cadence)
         self.server = uvicorn.Server(
             uvicorn.Config(
                 self,
@@ -60,6 +67,7 @@ class Authority:
         await self.app(scope, receive, send)
 
     def advance_hours(self, hours):
+        assert self.manual_clock, "Moving the clock needs manual_clock=True"
         self.now += timedelta(hours=hours)
 
     @contextmanager
@@ -81,7 +89,7 @@ def fixture_directory():
 
 
 @contextmanager
-def installation(*names):
+def installation(*names, manual_clock=False):
     with fixture_directory() as directory:
         root = Path(directory)
         port = available_port()
@@ -92,7 +100,7 @@ def installation(*names):
             else root
         )
         seed_accounts(storage / "server.db", *peers)
-        with Authority(storage, port).running() as authority:
+        with Authority(storage, port, manual_clock=manual_clock).running() as authority:
             yield authority, peers
 
 
@@ -286,8 +294,10 @@ class NativePeers:
 
 
 @asynccontextmanager
-async def peers_for(*, harness=False, secure_private=True):
-    with installation("alice", "bob", "carol") as (authority, (alice, bob, carol)):
+async def peers_for(*, harness=False, secure_private=True, manual_clock=False):
+    with installation("alice", "bob", "carol", manual_clock=manual_clock) as (
+        authority, (alice, bob, carol)
+    ):
         receiver = None
         if harness:
             config = json.loads(bob.config_path.read_text())
