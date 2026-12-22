@@ -143,6 +143,14 @@ The `TEAMUP_RESULTS_DIR` environment variable controls where the summary goes an
 
 The nightly report attempts to publish the summary and sets the merge freeze when the verdict is red. The report then fails the GitHub Actions run so its conclusion reflects the suite verdict.
 
+### Performance runner
+
+Both profiles use the registry in `tests/scenarios/perf/__main__.py`. The parent writes an unfinished error for every selected ID before starting work, then checkpoints each result in UTF-8. Each ID runs once in its own process and must return exactly one row for that ID and suite. A missing, malformed or mismatched result, unexpected exit or timeout is an error. Process groups on POSIX and Job Objects on Windows stop descendants on every exit, including a successful one.
+
+The default hang limit is 600 seconds. NP-17 allows 1,200 seconds after a [656.9-second Windows weekly run](https://github.com/Jianyu010/TeamUp/actions/runs/51123798016/job/157876135256). NP-19 and NP-21 allow 1,800 seconds to cover their internal budgets of 300 + 300 + 480 seconds and 1,200 seconds respectively. The benchmarks retain their own deadlines. With `--budget SECONDS`, the runner also caps each child at the time left. With less than 60 seconds left, unstarted IDs get error rows. Callers reserve time for cleanup and upload outside that budget.
+
+The Windows workflow reads reviewed IDs using `python -E -s -m scripts.ci.scenario_exclusions --suite SUITE`. It passes them as comma-separated `TEAMUP_SCENARIO_EXCLUDE` to the main run. The runner logs the IDs it drops and ignores IDs belonging to other runners. A separate informational run can select excluded IDs with `TEAMUP_SCENARIO_ONLY` or `--only`, write to a different directory and use the helper's `report --results DIR` to warn about passing exceptions. Only the parent interprets the two environment lists. The judge rejects stale entries against the Linux results.
+
 ### Binding handoff evidence
 
 Weekly NP-27 floods several rooms while a shared member changes between two independently stored Client sessions. It runs both voluntary and forced handoffs, advances the Server's test clock across cooldown, and records swap latency, recovery latency and the counts of pings and unique committed replies. Each seed ping must reach the incumbent before its handoff. The successor must receive every still-unhandled ping and reply under the same member ID. Every stage has a deadline.
