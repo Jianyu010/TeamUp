@@ -77,7 +77,10 @@ def console_listener(developer, *, desktop=False):
         with httpx.Client(
             base_url=origin,
             headers={"Authorization": f"Bearer {bearer}"},
-            timeout=20 if desktop else 10,
+            # Match the desktop console's 21s read timeout, which sits above the
+            # console's CONSOLE_REQUEST_SECONDS (18s); a 10s client reports a
+            # false sign-in failure on a slow runner while the console still works.
+            timeout=21,
             trust_env=False,
             transport=httpx.HTTPTransport(uds=sock[0]) if desktop else None,
         ) as console:
