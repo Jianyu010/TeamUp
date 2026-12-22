@@ -16,6 +16,8 @@ import httpx
 import pytest
 from teamup_harnesses import drivers, dsh
 
+from tests._env import PROCESS_START_TIMEOUT
+
 DSH_SESSION_ID = "152ad3a8-7be4-4330-9753-8a969e72d752"
 TOKEN = "private-dsh-wake-control-token-example"
 MARKER = "mention-batch-42-epoch-3-attempt-1"
@@ -520,7 +522,7 @@ setInterval(() => {{}}, 10000);
 
         reader = threading.Thread(target=_read_ready, daemon=True)
         reader.start()
-        reader.join(timeout=10)
+        reader.join(timeout=PROCESS_START_TIMEOUT)
         assert ready_line == ["READY"], (
             f"Node wake plugin did not become ready: {ready_line!r}"
         )

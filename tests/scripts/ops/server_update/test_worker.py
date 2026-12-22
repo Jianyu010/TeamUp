@@ -15,6 +15,7 @@ import pytest
 from scripts.ops.server_update import artifact, worker
 from scripts.ops.server_update.host import UpdateConfig
 from scripts.ops.snapshot_sqlite import snapshot_database
+from tests._env import PROCESS_START_TIMEOUT
 
 VERSION = "1.2.3.dev4"
 PREVIOUS_VERSION = "1.2.3.dev3"
@@ -606,7 +607,7 @@ worker.run_pending()
 """
     process = subprocess.Popen([sys.executable, "-c", code, config, reached])
     try:
-        deadline = time.monotonic() + 8
+        deadline = time.monotonic() + PROCESS_START_TIMEOUT
         while (
             not reached.exists()
             and process.poll() is None
@@ -873,6 +874,6 @@ def test_supported_package_module_entry_point(tmp_path):
         ],
         cwd=Path(__file__).resolve().parents[4],
         check=True,
-        timeout=20,
+        timeout=PROCESS_START_TIMEOUT,
     )
     assert (tmp_path / artifact.asset_name(VERSION, ARCH)).is_file()

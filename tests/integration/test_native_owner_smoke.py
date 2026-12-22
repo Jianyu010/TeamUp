@@ -15,7 +15,7 @@ from test_loop import (
     process,
     tcp_is_ready,
     tool,
-    wait_for,
+    wait_for_start,
 )
 
 from tests._env import minimal_env
@@ -33,7 +33,7 @@ def test_native_owner_workspace_and_guarded_room_reads(tmp_path):
             "teamup_server.main", "server/src", ["--db", private_data_dir(root) / "server.db", "--port", port],
             root / "server.log", {"TEAMUP_ENROLLMENT_KEYS": keys},
         ) as server:
-            wait_for(lambda: tcp_is_ready(port), server)
+            wait_for_start(lambda: tcp_is_ready(port), server)
             with developer.daemon():
                 async with developer.agent() as agent:
                     member = await tool(agent, "register", name="Smoke agent", description="Isolated native Console smoke")

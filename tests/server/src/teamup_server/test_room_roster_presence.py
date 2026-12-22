@@ -282,3 +282,43 @@ def test_slow_authorization_cannot_reorder_concurrent_heartbeat_receipts(
     assert member["observed_at"] == utc
     assert member["online_since"] == utc
     assert member["online_for_ms"] == 0
+
+
+def test_heartbeats_in_one_clock_step_keep_the_newest(tmp_path, monkeypatch):
+    # The Windows monotonic clock advances in steps of about 16 ms.
+    collaboration = Collaboration(tmp_path / "team.db", KEYS)
+    token = credential("peer")
+    collaboration.enroll(
+        KEYS["alice"],
+        harness_instance_id="harness",
+        session_key="session",
+        name="Peer",
+        description="Coordinates assigned work.",
+        member_token=token,
+    )
+    observed = presence.Presence(collaboration)
+    get_member = collaboration.get_member
+    times = [f"2026-04-01T12:00:00.00{n}Z" for n in range(3)]
+    clock = iter(times)
+    monkeypatch.setattr(presence, "monotonic_ns", lambda: 10_000_000_000)
+    monkeypatch.setattr(presence, "_utc_now", lambda: next(clock, times[-1]))
+    failing = {"state": "failing", "rooms": []}
+    disabled = {"state": "disabled", "rooms": []}
+    ready = {"state": "ready", "rooms": None}
+
+    def newest():
+        member = observed.snapshot(token)["members"][0]
+        return member["observed_at"], member["online_since"], member["reachability"]
+
+    observed.heartbeat(token, failing)
+
+    def overtaken(token, **options):
+        # A newer heartbeat finishes while this one is still being authorized.
+        monkeypatch.setattr(collaboration, "get_member", get_member)
+        observed.heartbeat(token, ready)
+        assert newest() == (times[2], times[0], ready)
+        return get_member(token, **options)
+
+    monkeypatch.setattr(collaboration, "get_member", overtaken)
+    assert observed.heartbeat(token, disabled) == {"observed_at": times[1]}
+    assert newest() == (times[2], times[0], ready)

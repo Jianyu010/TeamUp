@@ -32,6 +32,8 @@ from test_contract import (
     server_env,
 )
 
+from tests._env import PROCESS_START_TIMEOUT
+
 PASSWORD = "  TeamUp 口令 for test  "
 NEW_PASSWORD = "second TeamUp password"
 WRONG_PASSWORD = "a wrong TeamUp password"
@@ -55,7 +57,7 @@ def admin(db_path, *args):
         env=server_env(),
         capture_output=True,
         text=True,
-        timeout=5,
+        timeout=PROCESS_START_TIMEOUT,
         check=True,
     ).stdout
 
@@ -108,7 +110,7 @@ def enter_password(
             os.close(slave)
             slave = None
             output = bytearray()
-            deadline = monotonic() + 5
+            deadline = monotonic() + PROCESS_START_TIMEOUT
             try:
                 prompts = [
                     (
@@ -215,7 +217,7 @@ def test_accounts_cli_refuses_passwords_from_a_pipe(tmp_path):
         # The password contains non-ASCII text; do not encode stdin with the
         # Windows locale (cp1252).
         encoding="utf-8",
-        timeout=5,
+        timeout=PROCESS_START_TIMEOUT,
         check=False,
     )
     assert result.returncode != 0

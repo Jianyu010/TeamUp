@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from tests._env import minimal_env
+from tests._env import PROCESS_START_TIMEOUT, minimal_env
 from tests._source import CLIENT_PYTHONPATH
 
 BRIDGE = (
@@ -108,7 +108,7 @@ def test_settings_requires_provider_before_entering_runtime():
         [sys.executable, "-I", str(BRIDGE), "--settings", "--runtime", "/missing",
          "--config", "/fixture", "--launcher", "/launcher", "--state-dir", "/state"],
         env=minimal_env({"PYTHONPATH": CLIENT_PYTHONPATH}),
-        check=False, text=True, capture_output=True, timeout=5,
+        check=False, text=True, capture_output=True, timeout=PROCESS_START_TIMEOUT,
     )
     assert result.returncode == 2
     assert "--settings requires --ssh-provider" in result.stderr

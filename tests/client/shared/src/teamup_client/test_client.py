@@ -58,7 +58,7 @@ RECORDER = (
     "sys.exit(int(sys.argv[2] == 'fail mentioned you'))\n"
 )
 
-from tests._env import minimal_env
+from tests._env import PROCESS_START_TIMEOUT, minimal_env
 from tests._source import CLIENT_PYTHONPATH
 
 
@@ -375,7 +375,9 @@ async def daemon(config, socket, *, stderr=asyncio.subprocess.PIPE):
         socket.unlink(missing_ok=True)  # Terminated processes cannot remove their endpoint record.
     process = await cli("serve", "--config", str(config), stderr=stderr)
     try:
-        await until(lambda: socket.exists() or process.returncode is not None)
+        async with asyncio.timeout(PROCESS_START_TIMEOUT):
+            while not socket.exists() and process.returncode is None:
+                await asyncio.sleep(0.01)
         if process.returncode is not None:
             raise AssertionError(
                 await process.stderr.read() if process.stderr else process.returncode
@@ -423,7 +425,9 @@ def test_init_binding_and_reject_untrusted_config():
                 config, socket = write_config(directory, url)
                 config.chmod(mode)
                 process = await cli("serve", "--config", str(config))
-                stdout, stderr = await asyncio.wait_for(process.communicate(), 5)
+                stdout, stderr = await asyncio.wait_for(
+                    process.communicate(), PROCESS_START_TIMEOUT
+                )
                 assert process.returncode != 0 and stdout == b"" and stderr
                 assert ENROLLMENT.encode() not in stderr
                 assert not socket.exists()
@@ -1799,8 +1803,9 @@ def test_cancelled_codex_submission_kills_the_cli():
             task = asyncio.create_task(
                 codex.submit_codex(command, thread, None, "x")
             )
-            async with asyncio.timeout(5):
+            async with asyncio.timeout(PROCESS_START_TIMEOUT):
                 while not pid_file.exists() or not pid_file.read_text():
+                    assert not task.done(), "The CLI stopped before it wrote its pid"
                     await asyncio.sleep(0.02)
             task.cancel()
             with pytest.raises(asyncio.CancelledError):

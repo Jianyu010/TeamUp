@@ -16,7 +16,7 @@ from test_loop import (
     process,
     tcp_is_ready,
     tool,
-    wait_for,
+    wait_for_start,
 )
 from test_wake import InstallDeveloper, until, wake_receiver, wake_session
 
@@ -47,7 +47,7 @@ async def run_catch_up(root, port):
         ) as server,
         alice.daemon(),
     ):
-        wait_for(lambda: tcp_is_ready(port), server)
+        wait_for_start(lambda: tcp_is_ready(port), server)
         async with harness.running(), alice.agent() as sender:
             await tool(sender, "register", name="Backend",
                        description="Owns backend API behavior and handoffs.")

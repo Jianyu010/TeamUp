@@ -23,7 +23,7 @@ from _stack import (
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from tests._env import minimal_env
+from tests._env import PROCESS_START_TIMEOUT, minimal_env
 from tests.scenarios._ssh_fixture import SSHFixture
 
 pytestmark = [
@@ -76,7 +76,7 @@ def pilot_socket(ws, server):
             ssh.host,
         ],
     )
-    wait_for(forwarded.is_socket, tunnel, what="SSH forward")
+    wait_for(forwarded.is_socket, tunnel, PROCESS_START_TIMEOUT, "SSH forward")
     return forwarded
 
 
@@ -95,7 +95,7 @@ def packaged_client(bundle, config, socket_path, workdir, username, password, en
         text=True,
     ) as proc:
         try:
-            assert select.select([proc.stdout], [], [], 15)[0], (
+            assert select.select([proc.stdout], [], [], PROCESS_START_TIMEOUT)[0], (
                 "Client console did not start"
             )
             address = proc.stdout.readline().strip()
@@ -120,7 +120,9 @@ def packaged_client(bundle, config, socket_path, workdir, username, password, en
                 )
                 response.raise_for_status()
                 assert owner.post("/api/connection/stop-for-update").status_code == 404
-                wait_for(socket_path.is_socket, what="packaged Client IPC")
+                wait_for(
+                    socket_path.is_socket, timeout=PROCESS_START_TIMEOUT, what="packaged Client IPC"
+                )
                 assert checked(
                     [
                         resources / "runtime/bin/python",
