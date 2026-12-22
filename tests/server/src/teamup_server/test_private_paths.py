@@ -1265,11 +1265,12 @@ def test_sidecar_denied_while_being_deleted_keeps_storage_open(tmp_path, monkeyp
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows sharing semantics")
 def test_sidecar_that_vanishes_after_access_denied_is_skipped(tmp_path, monkeypatch):
+    """The vanished-name check runs before any retry, so there is one open."""
     storage, sidecar = _sidecar_storage(tmp_path)
     try:
         calls = _denied_then_real(monkeypatch, sidecar, 1, on_denied=sidecar.unlink)
         storage.verify()
-        assert len(calls) == 2
+        assert len(calls) == 1
         assert not sidecar.exists()
     finally:
         storage.close()
