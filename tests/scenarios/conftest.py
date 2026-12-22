@@ -41,31 +41,53 @@ def _id_list(name):
     }
 
 
+def _record_dropped(ids):
+    """Append the dropped IDs so the job can check them against the policy."""
+    path = os.environ.get("TEAMUP_SCENARIO_DROPPED_FILE")
+    if not path or not ids:
+        return
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open("a", encoding="utf-8") as handle:
+        for id_ in sorted(set(ids)):
+            handle.write(f"{id_}\n")
+
+
 def pytest_collection_modifyitems(config, items):
     """Apply the ID lists a workflow passed in, before pytest_collection_finish records them.
 
     ``TEAMUP_SCENARIO_EXCLUDE`` drops the listed scenarios; ``TEAMUP_SCENARIO_ONLY``
     keeps only them, which the informational run of the excluded set uses. A run
-    that sets neither — local, Linux or macOS — drops nothing.
+    that sets neither — local, Linux or macOS — drops nothing, and a non-Windows CI
+    run that sets the exclusion list fails here instead of losing a scenario.
     """
     excluded = _id_list("TEAMUP_SCENARIO_EXCLUDE")
     only = _id_list("TEAMUP_SCENARIO_ONLY")
+    if excluded and sys.platform != "win32" and os.environ.get("CI"):
+        raise pytest.UsageError(
+            "TEAMUP_SCENARIO_EXCLUDE is a Windows-lane variable; only the Windows job may set it"
+        )
     if not excluded and not only:
         return
-    kept, dropped, selected = [], [], []
+    kept, removed, dropped, selected = [], [], [], []
     for item in items:
         mark = item.get_closest_marker("scenario")
         id_ = str(mark.args[0]) if mark is not None and len(mark.args) >= 2 else None
         if id_ is not None and id_ in excluded:
             dropped.append(id_)
+            removed.append(item)
             continue
         if only and (id_ is None or id_ not in only):
+            removed.append(item)
             continue
         kept.append(item)
         if only and id_ is not None:
             selected.append(id_)
+    if removed:
+        config.hook.pytest_deselected(items=removed)
     if dropped:
         print(f"dropped by TEAMUP_SCENARIO_EXCLUDE: {', '.join(sorted(set(dropped)))}")
+        _record_dropped(dropped)
     if only:
         print(f"kept by TEAMUP_SCENARIO_ONLY: {', '.join(sorted(set(selected)))}")
     items[:] = kept

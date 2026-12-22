@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 import os
+import sys
 import time
 import traceback
 from pathlib import Path
@@ -85,9 +86,19 @@ def main(argv=None):
     # ignore the rest.
     excluded = _id_list("TEAMUP_SCENARIO_EXCLUDE")
     only = _id_list("TEAMUP_SCENARIO_ONLY")
+    if excluded and sys.platform != "win32" and os.environ.get("CI"):
+        parser.error(
+            "TEAMUP_SCENARIO_EXCLUDE is a Windows-lane variable; only the Windows job may set it"
+        )
     dropped = sorted(excluded & benchmarks.keys())
     if dropped:
         print(f"dropped by TEAMUP_SCENARIO_EXCLUDE: {', '.join(dropped)}", flush=True)
+        path = os.environ.get("TEAMUP_SCENARIO_DROPPED_FILE")
+        if path:
+            target = Path(path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with target.open("a", encoding="utf-8") as handle:
+                handle.writelines(f"{id_}\n" for id_ in dropped)
     if only:
         wanted = only & benchmarks.keys()
         print(f"kept by TEAMUP_SCENARIO_ONLY: {', '.join(sorted(wanted))}", flush=True)
