@@ -1,12 +1,12 @@
 import json
 import socket
 import sqlite3
-from contextlib import closing, nullcontext
+from contextlib import ExitStack, closing, nullcontext
 from types import SimpleNamespace
 
 from test_codex_registration import create_workspace_escape
 from test_codex_wake import CodexDeveloper
-from test_loop import client_is_ready, process
+from test_loop import client_is_ready, endpoint_snapshot, process
 from test_wake import harness_states
 
 
@@ -56,7 +56,41 @@ def test_launch_ignores_stale_endpoint_before_start(tmp_path, monkeypatch):
     try:
         with process("teamup_client.main", "client/shared/src", ["serve", "--config", config], tmp_path / "log") as child:
             assert not client_is_ready(endpoint, child)
+            # A different file with the old bytes and a live port is still stale.
+            replacement = tmp_path / "replacement"
+            replacement.write_bytes(endpoint.read_bytes())
+            replacement.replace(endpoint)
+            assert not client_is_ready(endpoint, child)
+            # A fresh descriptor alone does not prove the Client is listening.
+            with socket.socket() as offline:
+                offline.bind(("127.0.0.1", 0))
+                endpoint.write_text(json.dumps({"port": offline.getsockname()[1], "token": "new"}))
+                assert not client_is_ready(endpoint, child)
             endpoint.write_text(json.dumps({"port": listener.getsockname()[1], "token": "new"}))
             assert client_is_ready(endpoint, child)
     finally:
         listener.close()
+
+
+def test_restart_probe_leaves_the_stale_endpoint_free_for_removal(tmp_path, monkeypatch):
+    """Only model the harness reader. Other applications can still hold the file."""
+    monkeypatch.setattr("test_loop.WINDOWS_ENDPOINT", True)
+    endpoint = tmp_path / "client.sock"
+    with socket.socket() as offline, ExitStack() as readers:
+        offline.bind(("127.0.0.1", 0))
+        endpoint.write_text(json.dumps({"port": offline.getsockname()[1]}))
+        child = SimpleNamespace(previous_endpoint=endpoint_snapshot(endpoint))
+        opened = []
+        original = type(endpoint).read_bytes
+
+        def hold_read(path):
+            if path != endpoint:
+                return original(path)
+            # Stretch any probe read across the Client's stale-file unlink.
+            opened.append(readers.enter_context(path.open("rb")))
+            return opened[-1].read()
+
+        monkeypatch.setattr(type(endpoint), "read_bytes", hold_read)
+        assert not client_is_ready(endpoint, child)
+        endpoint.unlink()
+        assert not opened

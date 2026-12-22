@@ -60,9 +60,14 @@ def tcp_is_ready(port):
         return False
 
 
+def _endpoint_stamp(path):
+    info = path.stat()
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
 def endpoint_snapshot(path):
     try:
-        return path.read_bytes()
+        return _endpoint_stamp(path), path.read_bytes()
     except FileNotFoundError:
         return None
 
@@ -71,8 +76,13 @@ def client_is_ready(path, child=None):
     if not WINDOWS_ENDPOINT:
         return path.is_socket()
     try:
-        contents = endpoint_snapshot(path)
-        if contents is None or (child is not None and contents == child.previous_endpoint):
+        previous = child.previous_endpoint if child is not None else None
+        # Opening the stale file for reading can block the restarting Client's
+        # unlink on Windows. A changed stamp only permits a read, never readiness.
+        if previous is not None and _endpoint_stamp(path) == previous[0]:
+            return False
+        contents = path.read_bytes()
+        if previous is not None and contents == previous[1]:
             return False
         endpoint = json.loads(contents)
         return tcp_is_ready(endpoint["port"])
