@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import os
 import time
 import traceback
 from pathlib import Path
@@ -74,7 +75,17 @@ def main(argv=None):
     args = parser.parse_args(argv)
     out = args.out or _results.results_dir() / args.suite / "perf.json"
     benchmarks = benchmark_registry(args.suite)
+    # One list holds NS and NP ids; drop the ones this runner owns and ignore the rest.
+    excluded = {
+        name.strip()
+        for name in os.environ.get("TEAMUP_SCENARIO_EXCLUDE", "").split(",")
+        if name.strip()
+    }
+    dropped = sorted(excluded & benchmarks.keys())
+    if dropped:
+        print(f"dropped by TEAMUP_SCENARIO_EXCLUDE: {', '.join(dropped)}", flush=True)
     wanted = {x.strip() for x in args.only.split(",")} if args.only else set(benchmarks)
+    wanted -= excluded
     unknown = sorted(wanted - benchmarks.keys())
     if unknown:
         parser.error(f"unknown benchmark(s) for {args.suite}: {', '.join(unknown)}")

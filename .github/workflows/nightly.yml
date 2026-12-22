@@ -180,13 +180,11 @@ jobs:
         run: |
           uv pip install playwright==1.65.2
           uv run --no-sync python -m playwright install --only-shell chromium
-      - name: Collect the listed exclusions
-        env:
-          TEAMUP_SCENARIOS: nightly
+      - name: Read the suite's excluded scenario IDs
         run: |
           set -euo pipefail
-          uv run --no-sync python -m scripts.ci.windows_scenarios deselect > deselect.txt
-          uv run --no-sync python -m scripts.ci.windows_scenarios excluded-nodes > excluded.txt
+          ids=$(python -E -s -m scripts.ci.scenario_exclusions --suite nightly | paste -sd, -)
+          echo "TEAMUP_SCENARIO_EXCLUDE=$ids" >> "$GITHUB_ENV"
       - name: Scenarios (NS)
         timeout-minutes: 35
         continue-on-error: true # the report judges; perf still runs
@@ -194,29 +192,7 @@ jobs:
           TEAMUP_SCENARIOS: nightly
           TEAMUP_REQUIRE_BROWSER: "1"
           TMPDIR: ${{ env.TEAMUP_SCENARIO_TMPDIR }}
-        run: |
-          set -euo pipefail
-          mapfile -t deselect < deselect.txt
-          uv run --no-sync pytest tests/scenarios/nightly -m "not macos" -q -p no:cacheprovider \
-            "${deselect[@]}" 2>&1 | tail -40
-      - name: Run the listed exclusions (never fails the job)
-        if: ${{ !cancelled() }}
-        continue-on-error: true
-        timeout-minutes: 20
-        env:
-          TEAMUP_SCENARIOS: nightly
-          TEAMUP_RESULTS_DIR: results/nightly_windows_excluded
-          TMPDIR: ${{ env.TEAMUP_SCENARIO_TMPDIR }}
-        run: |
-          set -o pipefail
-          mapfile -t excluded < excluded.txt
-          if [ ${#excluded[@]} -eq 0 ]; then
-            echo "No windows_exclusions.nightly entries to run."
-          else
-            uv run --no-sync pytest "${excluded[@]}" -q -p no:cacheprovider 2>&1 | tail -40 || true
-            uv run --no-sync python -m scripts.ci.windows_scenarios report-excluded \
-              --results results/nightly_windows_excluded/nightly/scenarios.json || true
-          fi
+        run: uv run --no-sync pytest tests/scenarios/nightly -m "not macos" -q -p no:cacheprovider 2>&1 | tail -40
       - name: Performance (NP)
         timeout-minutes: 30
         continue-on-error: true

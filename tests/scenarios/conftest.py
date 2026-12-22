@@ -35,6 +35,31 @@ def pytest_configure(config):
     )
 
 
+def pytest_collection_modifyitems(config, items):
+    """Drop the scenarios a workflow excluded, before pytest_collection_finish records them.
+
+    Only a workflow that sets ``TEAMUP_SCENARIO_EXCLUDE`` drops anything, so a
+    local or Linux run never loses a scenario to a Windows entry.
+    """
+    excluded = {
+        name.strip()
+        for name in os.environ.get("TEAMUP_SCENARIO_EXCLUDE", "").split(",")
+        if name.strip()
+    }
+    if not excluded:
+        return
+    kept, dropped = [], []
+    for item in items:
+        mark = item.get_closest_marker("scenario")
+        if mark is not None and len(mark.args) >= 2 and str(mark.args[0]) in excluded:
+            dropped.append(str(mark.args[0]))
+            continue
+        kept.append(item)
+    if dropped:
+        print(f"dropped by TEAMUP_SCENARIO_EXCLUDE: {', '.join(sorted(set(dropped)))}")
+    items[:] = kept
+
+
 def pytest_sessionstart(session):
     global _session_start
     import _results
