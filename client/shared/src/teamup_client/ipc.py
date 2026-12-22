@@ -143,14 +143,15 @@ async def attach(
     )
     try:
         response, reader, writer = await _exchange(path, request, timeout=CALL_SECONDS)
-        _decode(response)
+        try:
+            _decode(response)
+        except BaseException:
+            writer.close()
+            raise
     except TimeoutError:  # An OSError too, so it comes first.
         raise ClientError("unavailable", TIMED_OUT) from None
     except (OSError, LocalError, ValueError, RecursionError):
         raise ClientError("unavailable", "TeamUp Client is unavailable") from None
-    except ClientError:
-        writer.close()
-        raise
     closed = asyncio.Event()
 
     async def watch():

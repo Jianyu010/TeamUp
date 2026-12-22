@@ -252,6 +252,28 @@ def test_committed_reply(kind, drop):
             assert _visible(api, sender, params) == [effect]
 
 
+async def _time_out_after_the_commit(monkeypatch, relay, sender, params):
+    """Send a message whose time limit runs out once the Server has committed it."""
+    limits = []
+    timeout = asyncio.timeout
+
+    def recording(delay):
+        limits.append(timeout(delay))
+        return limits[-1]
+
+    with monkeypatch.context() as patched:
+        patched.setattr(asyncio, "timeout", recording)
+        sending = asyncio.create_task(
+            call(sender.socket_path, sender.binding_key, "send_message", params)
+        )
+        while not relay.posts and not sending.done():
+            await asyncio.sleep(0.02)
+        if not sending.done():
+            [limit] = limits
+            limit.reschedule(asyncio.get_running_loop().time())
+        await sending
+
+
 def test_a_call_that_times_out_after_the_commit_is_retried_without_a_duplicate(monkeypatch):
     """The Client commits the message, then takes too long to answer its caller."""
     with fixture_directory() as directory, _relay("send_message", False) as relay:
@@ -260,10 +282,8 @@ def test_a_call_that_times_out_after_the_commit_is_retried_without_a_duplicate(m
             params = _prepare(api, sender, "send_message")
             relay.hold = Event()
             try:
-                with monkeypatch.context() as patched:
-                    patched.setattr(ipc, "HISTORY_CALL_SECONDS", 2)
-                    with pytest.raises(ClientError) as error:
-                        _call(sender, "send_message", **params)
+                with pytest.raises(ClientError) as error:
+                    asyncio.run(_time_out_after_the_commit(monkeypatch, relay, sender, params))
                 assert error.value.code == "unavailable"
                 assert error.value.message == ipc.TIMED_OUT
                 # The message is there although its sender saw a failure.

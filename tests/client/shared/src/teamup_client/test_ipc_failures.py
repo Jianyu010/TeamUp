@@ -79,6 +79,35 @@ def test_a_missing_or_invalid_reply_is_not_called_a_timeout(endpoint, call, repl
     assert failure(endpoint, call, answer) == "TeamUp Client is unavailable"
 
 
+@pytest.mark.parametrize("reply", [b"", b"not JSON\n"], ids=["closed", "invalid"])
+def test_an_attachment_without_a_valid_reply_is_closed(endpoint, monkeypatch, reply):
+    writers = []
+    connect = ipc.open_endpoint
+
+    async def recording(*args, **options):
+        reader, writer = await connect(*args, **options)
+        writers.append(writer)
+        return reader, writer
+
+    async def answer(reader, writer):
+        try:
+            await reader.readline()
+            writer.write(reply)
+            await writer.drain()
+        finally:
+            writer.close()
+
+    async def run():
+        async with listen(endpoint, answer):
+            with pytest.raises(ipc.ClientError):
+                await attach(endpoint)
+            [writer] = writers
+            assert writer.is_closing()
+
+    monkeypatch.setattr(ipc, "open_endpoint", recording)
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("call", CALLS)
 def test_an_absent_client_is_not_called_a_timeout(endpoint, call):
     assert failure(endpoint, call) == "TeamUp Client is unavailable"
