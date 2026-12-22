@@ -275,7 +275,7 @@ The `3 · Windows …` pull request jobs (see [README.md](README.md)) must cover
   - a failure in `setup` is `error`;
   - a passed setup with no `call` record is `error`.
 
-  The key is pytest's node ID, which uses `/` on every platform. A node ID that contains a temporary or drive path is an `error` entry, because Linux and Windows could never match it. JUnit XML is kept for people to read; coverage reads only outcome files.
+  The key is pytest's node ID, which uses `/` on every platform. A node ID that names a runtime temporary directory (`pytest-of-`, `/var/folders/`, `/private/var/`, the runner's `_temp`, `AppData\Local\Temp`, `/tmp/tmp…`) is an `error` entry, because Linux and Windows could never match it. A literal path a test passes as a parameter is the same on both and is allowed. JUnit XML is kept for people to read; coverage reads only outcome files.
 - **Exclusions.** `windows_exclusions.pytest` in `.github/ci/policy.json` maps an exact node ID to its reason. The reason starts with `covered-by: <node ID>[, <node ID>...] (<why>)` or `no-equivalent: <why>`. Every node a `covered-by:` reason names is checked. The job can check only that each named node passed on Windows, so a reviewer checks the rest: a covering node must assert the excluded node's property, not just exercise the same feature. A node that covers only part of that property is not a cover; the rest is a gap to fix, not an exclusion.
   - A Windows job deselects the listed IDs from its main run. A separate step, with `if: ${{ !cancelled() }}`, `continue-on-error` and a 5-minute limit, then runs the listed IDs that job collects and writes its own outcome file.
   - An excluded test that fails is allowed. One that passes prints a `::warning::` so the entry gets removed.

@@ -202,7 +202,8 @@ def _run_excluded(args: argparse.Namespace) -> int:
         print("No collected windows_exclusions.pytest entries under these paths.")
         return 0
     command = [
-        sys.executable, "-m", "pytest", *PYTEST_OPTIONS,
+        # A dump at 120 s still prints inside the excluded step's 5-minute limit.
+        sys.executable, "-m", "pytest", *PYTEST_OPTIONS, "-o", "faulthandler_timeout=120",
         "-p", "scripts.ci.pytest_outcomes", f"--outcomes-file={out}", *nodes,
     ]
     return subprocess.call(command)
