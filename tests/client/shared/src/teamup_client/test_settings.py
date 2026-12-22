@@ -1,7 +1,8 @@
 import asyncio
+import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, gettempdir
 from unittest.mock import patch
 
 import httpx
@@ -95,6 +96,38 @@ def test_ssh_alias_and_explicit_options_reach_probe_and_saved_profile():
         with pytest.raises(ValueError):
             call("test", "ssh", values={**fields, "host": "-oProxyCommand=something"})
         assert len(commands) == 1
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows probe directory")
+def test_windows_probe_stays_in_the_user_temporary_directory():
+    probes = []
+
+    @asynccontextmanager
+    async def probe(self):
+        probes.append(self._socket.parent)
+        yield
+
+    real_is_dir = Path.is_dir
+
+    def is_dir(self):
+        # Many Windows machines have a drive-root \tmp that other local
+        # users can read and write; the probe must ignore it.
+        return True if self == Path("/tmp") else real_is_dir(self)
+
+    with (
+        TemporaryDirectory() as directory,
+        patch.object(SSHProvider, "open", probe),
+        patch.object(Path, "is_dir", is_dir),
+    ):
+        target = Path(directory) / "client.json"
+        call(
+            "create",
+            "ssh",
+            values={"host": "office", "remote_port": "8765"},
+            config=str(target),
+        )
+    assert len(probes) == 1
+    assert probes[0].parent == Path(gettempdir())
 
 
 @pytest.mark.parametrize("legacy", [False, True])

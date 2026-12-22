@@ -1,6 +1,7 @@
 """Desktop adapters for direct TeamUp origins and OpenSSH forwards."""
 
 import ssl
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -131,7 +132,12 @@ async def prepare(kind: str, fields: dict, ssh_program: Path, path: Path | None)
             ssh["identity_file"] = _file(fields["identity_file"])
         settings = SSHSettings.parse(ssh)
         origin = f"http://127.0.0.1:{settings.remote_port}"
-        with TemporaryDirectory(prefix="tu-probe-", dir="/tmp") as tmp:
+        # The forwarded socket path has to stay short on macOS, so POSIX uses
+        # /tmp. Windows resolves "/tmp" to a drive-root directory that other
+        # local users can often read and write, so the probe always uses the
+        # current user's temporary directory there.
+        probe_root = None if sys.platform == "win32" else "/tmp"
+        with TemporaryDirectory(prefix="tu-probe-", dir=probe_root) as tmp:
             # The helper emits ready only after wait_for_server probes the forwarded TeamUp API.
             async with SSHProvider(
                 ssh_program, Path(tmp) / "server.sock", settings
