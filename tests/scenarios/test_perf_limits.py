@@ -55,3 +55,25 @@ def test_stopping_a_benchmark_takes_its_grandchild_with_it(tmp_path):
     while time.monotonic() < deadline and _alive(pid):
         time.sleep(0.2)
     assert not _alive(pid), "a grandchild survived the stop"
+
+
+def test_the_windows_tty_wrapper_maps_an_installed_console_script(tmp_path):
+    """An installed script runs through its own venv interpreter and module."""
+    from tests.scenarios._stack import _windows_module_command
+
+    scripts = tmp_path / "Scripts"
+    scripts.mkdir()
+    (scripts / "python.exe").write_text("")
+    (scripts / "teamup-server.exe").write_text("")
+    python, module, arguments = _windows_module_command(
+        [str(scripts / "teamup-server.exe"), "accounts", "--db", "x", "create", "reader"]
+    )
+    assert python == str(scripts / "python.exe")
+    assert module == "teamup_server.main"
+    assert arguments == ["accounts", "--db", "x", "create", "reader"]
+    # The source form is unchanged.
+    assert _windows_module_command(["python", "-m", "teamup_client.main", "login"]) == (
+        "python",
+        "teamup_client.main",
+        ["login"],
+    )

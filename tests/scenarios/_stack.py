@@ -576,27 +576,40 @@ runpy.run_module(module, run_name="__main__")
 """
 
 
+def _windows_module_command(argv):
+    """The interpreter, module and arguments of a command, from source or installed."""
+    if len(argv) >= 3 and argv[1] == "-m":
+        return argv[0], argv[2], [str(value) for value in argv[3:]]
+    script = Path(argv[0])
+    tool = next((name for name, entry in SCRIPTS.items() if script.stem == entry), None)
+    python = script.parent / "python.exe"
+    if tool is None or not python.exists():
+        raise AssertionError(
+            "Windows TTY-wrapper tests need `python -m <module>` or an installed "
+            f"console script beside a python.exe: {script.name}"
+        )
+    return str(python), SOURCES[tool][0], [str(value) for value in argv[1:]]
+
+
 def _run_with_tty_windows(argv, answers, env, timeout):
-    """Run a Python module with a scripted terminal on Windows.
+    """Run a command with a scripted terminal on Windows.
 
     This is not a real ConPTY: the wrapper replaces ``getpass`` and reports
     ``isatty()`` true so non-interactive CI can run the public module. It proves
     password handling stays out of argv and the environment, not terminal echo.
+    An installed console script runs through its own venv interpreter, so the
+    same wrapper applies to it.
     """
-    if len(argv) < 3 or argv[1] != "-m":
-        raise AssertionError(
-            "Windows TTY-wrapper tests require the source command form: "
-            "python -m <module> ..."
-        )
+    python, module, arguments = _windows_module_command(argv)
     payload = json.dumps(
         {
-            "module": argv[2],
-            "arguments": [str(value) for value in argv[3:]],
+            "module": module,
+            "arguments": arguments,
             "answers": [str(value) for value in answers],
         }
     ).encode("utf-8")
     result = subprocess.run(
-        [argv[0], "-c", _WINDOWS_TTY_WRAPPER],
+        [python, "-c", _WINDOWS_TTY_WRAPPER],
         input=payload,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
