@@ -113,6 +113,23 @@ def server_stderr(process):
         return "(unavailable)"
 
 
+class _TailClient(httpx.Client):
+    """A test client that attaches the Server's stderr tail to a read timeout."""
+
+    def __init__(self, *args, stderr_path, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._stderr_path = stderr_path
+
+    def request(self, *args, **kwargs):
+        try:
+            return super().request(*args, **kwargs)
+        except httpx.ReadTimeout as error:
+            note = f"Server stderr tail:\n{_stderr_tail(self._stderr_path) or '(empty)'}"
+            error.add_note(note)
+            print(note, file=sys.stderr)
+            raise
+
+
 @contextmanager
 def live_server(db_path, *, legacy=True, extra=()):
     with socket.socket() as candidate:
@@ -134,10 +151,11 @@ def live_server(db_path, *, legacy=True, extra=()):
             text=True,
             creationflags=SERVER_CREATIONFLAGS,
         ) as process,
-        httpx.Client(
+        _TailClient(
             base_url=f"http://127.0.0.1:{port}",
             trust_env=False,
             timeout=SERVER_REQUEST_TIMEOUT,
+            stderr_path=log_path,
         ) as client,
     ):
         process.stderr_log = log_path
