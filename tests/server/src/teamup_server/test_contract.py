@@ -1,4 +1,5 @@
 import json
+import os
 import re
 import signal
 import socket
@@ -24,7 +25,7 @@ from _live_server import (
     SERVER_REQUEST_TIMEOUT,
     SERVER_STARTUP_TIMEOUT,
     _await_ready,
-    _TailClient,
+    _TimedClient,
     server_stderr,
 )
 from teamup_server.collaboration import Collaboration
@@ -64,6 +65,10 @@ def stop_server(process):
 GRACEFUL_EXIT_CODES = (0, 3) if sys.platform == "win32" else (0, -15)
 
 
+# The test-only stall watcher for the Server child; see _stall_watch/sitecustomize.py.
+_STALL_WATCH = Path(__file__).resolve().parents[2] / "_stall_watch"
+
+
 @contextmanager
 def live_server(db_path, *, legacy=True, extra=()):
     with socket.socket() as candidate:
@@ -72,6 +77,12 @@ def live_server(db_path, *, legacy=True, extra=()):
     env = server_env()
     if not legacy:
         env.pop("TEAMUP_ENROLLMENT_KEYS")
+    if os.environ.get("TEAMUP_TEST_SERVER_STALL_DUMP") == "1":
+        env["PYTHONPATH"] = f"{env['PYTHONPATH']}{os.pathsep}{_STALL_WATCH}"
+        env["TEAMUP_TEST_SERVER_STALL_DUMP"] = "1"
+        seconds = os.environ.get("TEAMUP_TEST_SERVER_STALL_SECONDS")
+        if seconds is not None:
+            env["TEAMUP_TEST_SERVER_STALL_SECONDS"] = seconds
     # The child's stderr goes to a file, not a pipe: an unread pipe can block
     # the child once it fills, and a stack dump would have nowhere to land.
     log_path = Path(f"{db_path}.stderr.log")
@@ -85,10 +96,11 @@ def live_server(db_path, *, legacy=True, extra=()):
             text=True,
             creationflags=SERVER_CREATIONFLAGS,
         ) as process,
-        _TailClient(
+        _TimedClient(
             base_url=f"http://127.0.0.1:{port}",
             trust_env=False,
             timeout=SERVER_REQUEST_TIMEOUT,
+            process=process,
             stderr_path=log_path,
         ) as client,
     ):
