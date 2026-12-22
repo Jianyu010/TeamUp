@@ -38,6 +38,8 @@ from .operational_events import OperationalEvents
 from .ops_metrics import ObservationSource, utc_timestamp
 from .presence import Presence
 
+_PUBLIC_CODES = {"storage_closed": "unavailable"}
+
 _ERRORS = {
     "unavailable": (503, "The requested service is unavailable."),
     "invalid_request": (422, "The request is invalid."),
@@ -780,8 +782,11 @@ class Gateway:
         async def collaboration_error(
             request: Request, exc: CollaborationError
         ) -> JSONResponse:
-            request.scope[ERROR_CODE_KEY] = exc.code
-            response = _error(exc.code, reason=exc.reason)
+            # The core reports closed storage as `storage_closed`; over HTTP
+            # it is the documented `unavailable` (#630).
+            code = _PUBLIC_CODES.get(exc.code, exc.code)
+            request.scope[ERROR_CODE_KEY] = code
+            response = _error(code, reason=exc.reason)
             if exc.retry_after is not None:
                 response.headers["Retry-After"] = str(exc.retry_after)
             if _error_route(request) in {
