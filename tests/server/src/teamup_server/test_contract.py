@@ -54,7 +54,7 @@ def stop_server(process):
 
 # uvicorn re-raises the captured stop signal after a graceful shutdown: SIGTERM
 # reports -15 on POSIX, and the default CTRL_BREAK status is 3 on Windows.
-GRACEFUL_EXIT_CODES = (0, -15, 3) if sys.platform == "win32" else (0, -15)
+GRACEFUL_EXIT_CODES = (0, 3) if sys.platform == "win32" else (0, -15)
 
 
 @contextmanager

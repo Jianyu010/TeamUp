@@ -6,6 +6,7 @@ from contextlib import closing
 from pathlib import Path
 
 import pytest
+from teamup_server import private_paths
 from teamup_server.private_paths import (
     PrivatePathError,
     create_private_directory,
@@ -18,6 +19,27 @@ from tests._env import minimal_env
 def test_created_directory_is_private(tmp_path):
     target = create_private_directory(tmp_path / "private")
     assert require_private(target) == target
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows owner SID check")
+def test_require_private_reports_owner_mismatch_for_directory_and_file(
+    tmp_path, monkeypatch
+):
+    directory = create_private_directory(tmp_path / "private")
+    file = directory / "sidecar"
+    file.write_text("notice", encoding="utf-8")
+    assert require_private(directory) == directory
+    assert require_private(file, directory=False) == file
+    with monkeypatch.context() as patch:
+        patch.setattr(private_paths, "_current_sid_string", lambda: "S-1-5-32-544")
+        with pytest.raises(PrivatePathError) as failure:
+            require_private(directory)
+        assert failure.value.category == "private_path_owner_mismatch"
+        with pytest.raises(PrivatePathError) as failure:
+            require_private(file, directory=False)
+        assert failure.value.category == "private_path_owner_mismatch"
+    assert require_private(directory) == directory
+    assert require_private(file, directory=False) == file
 
 
 def test_private_directory_is_accepted_and_unsafe_bits_are_refused(tmp_path):

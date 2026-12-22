@@ -8,6 +8,8 @@ The Server's Maintenance Notices module owns the notice lifecycle in a SQLite si
 
 The host-local `teamup-server maintenance-notice` command is the public write interface on POSIX hosts. Run it under the Server service identity. The directory containing the configured `--db` filename must be owned by this identity and writable only by its owner. Ancestors and any directory aliases must resolve through locations controlled by the service identity or root. Shared ancestors such as `/tmp` must have the sticky bit. The notice database and any SQLite journal files must be regular, service-owned files with mode `0600` and one link. The owner rejects unsafe storage before SQLite opens or writes it. The update runner uses the same `--db` path as the running service and invokes a compatible installed CLI before and after restart. All writes go through the notice owner. Gateway has a read-only port and offers no network writes.
 
+On Windows the same rules are enforced with owner-only ACLs instead of POSIX modes. The directory containing `--db` and the notice database and journal files must be owned by the service identity and grant no access to other principals, and each file must have one link. Reparse points (junctions and symlinks) at the storage path or anywhere in its ancestry are refused, so a directory alias cannot redirect notice storage there. Dangling journal or database links are refused like any other unsafe entry.
+
 | Command | Use |
 | --- | --- |
 | `teamup-server maintenance-notice --db PATH announce --id ID --starts-at RFC3339 --ends-at RFC3339 --message TEXT` | Announce a pending maintenance window before the Server stops. |

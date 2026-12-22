@@ -1,4 +1,5 @@
 import os
+import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
@@ -9,7 +10,11 @@ from teamup_server.maintenance_notices import (
     MaintenanceNotices,
     MaintenanceNoticesUnavailable,
 )
-from teamup_server.private_paths import PrivatePathError, WindowsStorageGuard
+from teamup_server.private_paths import (
+    PrivatePathError,
+    WindowsStorageGuard,
+    create_private_directory,
+)
 
 NOW = datetime(2026, 11, 30, 12, tzinfo=UTC)
 START = "2026-11-30T12:01:00Z"
@@ -102,7 +107,13 @@ def test_create_race_fallback_refuses_a_swapped_file(tmp_path, monkeypatch):
             raise PrivatePathError("private_path_identity_changed")
         return original(self, path, create=create)
 
+    def unexpected_sqlite_open(*args, **kwargs):
+        pytest.fail("SQLite opened unsafe maintenance storage")
+
     monkeypatch.setattr(WindowsStorageGuard, "acquire", acquire)
+    monkeypatch.setattr(
+        "teamup_server.maintenance_notices.sqlite3.connect", unexpected_sqlite_open
+    )
     with pytest.raises(MaintenanceNoticesUnavailable):
         announce(store)
     assert calls == [True, False]
@@ -165,7 +176,16 @@ def test_sidecar_and_journal_are_checked_before_open(tmp_path, monkeypatch, kind
         else:
             sidecar.symlink_to(unrelated if kind == "symlink" else tmp_path / "absent")
     elif kind == "mode":
-        sidecar.chmod(0o640)
+        if sys.platform == "win32":
+            # chmod only toggles the read-only attribute on Windows; widen the
+            # file ACL with an untrusted principal so the guard must refuse it.
+            subprocess.run(
+                ["icacls", str(sidecar), "/grant", "*S-1-1-0:(R)"],
+                check=True,
+                capture_output=True,
+            )
+        else:
+            sidecar.chmod(0o640)
     elif kind == "owner":
         from pathlib import Path
 
@@ -194,13 +214,20 @@ def test_sidecar_and_journal_are_checked_before_open(tmp_path, monkeypatch, kind
         pytest.fail("SQLite opened unsafe maintenance storage")
 
     monkeypatch.setattr("teamup_server.maintenance_notices.sqlite3.connect", unexpected_sqlite_open)
-    for operation in (
-        store.current,
-        lambda: announce(store, "other"),
-        lambda: store.finish("job-1", "completed", if_present=True),
-    ):
-        with pytest.raises(MaintenanceNoticesUnavailable):
-            operation()
+    try:
+        for operation in (
+            store.current,
+            lambda: announce(store, "other"),
+            lambda: store.finish("job-1", "completed", if_present=True),
+        ):
+            with pytest.raises(MaintenanceNoticesUnavailable):
+                operation()
+    finally:
+        if sys.platform == "win32" and kind == "mode":
+            # Restore the inherited owner-only ACL so the private root stays valid.
+            subprocess.run(
+                ["icacls", str(sidecar), "/reset"], check=True, capture_output=True
+            )
 
 
 @pytest.mark.parametrize("alias", [False, True], ids=["direct", "through-alias"])
@@ -227,6 +254,32 @@ def test_trusted_parent_alias_and_configured_filename_share_the_private_store(tm
     alias.symlink_to(storage, target_is_directory=True)
     pending = announce(MaintenanceNotices(alias / "server.db", clock=lambda: NOW))
     assert MaintenanceNotices(storage / "server.db", clock=lambda: NOW).current() == pending
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows junction alias check")
+def test_private_storage_direct_access_works_but_a_junction_alias_is_refused(
+    tmp_path, monkeypatch
+):
+    private = create_private_directory(tmp_path / "private")
+    pending = announce(MaintenanceNotices(private / "server.db", clock=lambda: NOW))
+    assert MaintenanceNotices(private / "server.db", clock=lambda: NOW).current() == pending
+    alias = tmp_path / "alias"
+    subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(alias), str(private)],
+        check=True,
+        capture_output=True,
+    )
+    try:
+        def unexpected_sqlite_open(*args, **kwargs):
+            pytest.fail("SQLite opened unsafe maintenance storage")
+
+        monkeypatch.setattr(
+            "teamup_server.maintenance_notices.sqlite3.connect", unexpected_sqlite_open
+        )
+        with pytest.raises(MaintenanceNoticesUnavailable):
+            MaintenanceNotices(alias / "server.db", clock=lambda: NOW).current()
+    finally:
+        alias.rmdir()
 
 
 def test_opt_in_missing_finish_changes_only_existing_exact_notice(tmp_path):
