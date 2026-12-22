@@ -815,10 +815,11 @@ class Developer:
     def binding_key(self):
         return self.bindings[0]["binding_key"]
 
-    def reachable(self, index=0):
+    def reachable(self, index=0, *, harness=None):
         """Give binding ``index`` a fake harness session (call before ``start``). Its agent
         then launches attached, and ``grant_wake`` makes it reachable in chosen rooms."""
-        harness = FakeHarness(f"{self.name}{index}")
+        if harness is None:
+            harness = FakeHarness(f"{self.name}{index}")
         self.bindings[index]["session_key"] = harness.session_id
         config = json.loads(self.config_path.read_text())
         config["bindings"][index]["session_key"] = harness.session_id

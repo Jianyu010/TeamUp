@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import asynccontextmanager, closing, contextmanager, nullcontext
+from contextlib import asynccontextmanager, closing, contextmanager
 from pathlib import Path
 
 import pytest
@@ -23,7 +23,7 @@ from test_loop import (
     wait_for,
 )
 
-from tests._dsh_receiver import DshReceiver
+from tests._dsh_receiver import DshReceiver, DshSession
 from tests._env import assert_isolated_drivers, minimal_env
 from tests._source import CLIENT_PYTHONPATH
 
@@ -65,27 +65,6 @@ class FakeClaudeCode:
         assert auth == {"type": "auth", "token": self.token}
         assert user["type"] == "user" and user["message"]["role"] == "user"
         return user["message"]["content"]
-
-
-class DshSession:
-    """One session behind a shared DSH Desktop endpoint."""
-
-    kind = "dsh"
-
-    def __init__(self, name):
-        self.session_id = f"dsh-{name}-{secrets.token_hex(4)}"
-        self.received = []
-
-    def running(self):
-        # The receiver outlives individual MCP connections.
-        return nullcontext(self)
-
-    def env(self):
-        return {"TEAMUP_DSH_SESSION": self.session_id}
-
-    def content(self, text):
-        # The receiver checks the bearer and destination before delivery.
-        return text
 
 
 def wake_session(directory, name):
