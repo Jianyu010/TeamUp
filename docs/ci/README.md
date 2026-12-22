@@ -120,6 +120,8 @@ Windows reads reviewed exceptions from `windows_exclusions.weekly` through `scri
 
 NP-18 checks expiry and revocation of a [private macOS offline grant](../modules/client-console.md#offline-workspace-on-macos). Windows uses an authenticated loopback Console without that grant. The cross-component tests in `tests/system/test_console_transcript.py` verify that disabling an account removes its rooms and blocks transcript access on the plain Console.
 
+NP-22 through NP-26 use the [private desktop listener](../modules/client-console.md) for warm room previews. Linux retains these benchmarks, including switching under load and checking the local cache. On Windows NP-11 verifies the latest page, the older cursor and page, and catch-up after a new post. It checks room names, membership scope, roster acknowledgements and board versions across 1,000 and 3,000 rooms. These checks do not measure switching under load. Windows cross-component tests also cover transport recovery and a member leaving during an in-flight roster read.
+
 The plain Console test `tests/system/test_console_recovery.py::test_console_tracks_presence_across_rooms` keeps one session open across two rooms. It checks that alternating heartbeats update shared and room-specific members without background presence reads. Each roster request reads presence once. After the Server's 45-second heartbeat lifetime, the same rosters must show the peers offline without stale reachability.
 
 Nightly and weekly also run NP-19, which checks concurrent sends and directed notice delivery across sessions attached to one Client. See the profiles, reproduction commands, and observed load results. [Shared Client session load](shared-client-load.md)
