@@ -2994,20 +2994,24 @@ def test_room_reads_discard_a_late_response_after_a_session_switch():
         async def switched(method, path, token, *, query=None):
             nonlocal rotations
             result = await upstream(method, path, token, query=query)
-            # The account switch rebinds the session before its answer lands.
-            rotations += 1
-            active[0] = ConsoleSession(
-                "primary",
-                "codex",
-                "api",
-                f"rotated-{rotations}",
-                revision=rotations,
-                member_id=None,
-            )
+            if path == "/members":
+                # The account switch rebinds the session while the room read's
+                # last request is in flight, so only the post-response re-check
+                # in ConsoleReader._read can discard the answer.
+                rotations += 1
+                active[0] = ConsoleSession(
+                    "primary",
+                    "codex",
+                    "api",
+                    f"rotated-{rotations}",
+                    revision=rotations,
+                    member_id=None,
+                )
             return result
 
         reader = ConsoleReader(lambda: tuple(active), switched)
         assert await reader.room("primary", ROOM) == {"state": "not_found"}
-        assert [call[2] for call in upstream.calls] == ["backend-secret"]
+        assert rotations == 1
+        assert {call[2] for call in upstream.calls} == {"backend-secret"}
 
     asyncio.run(scenario())
