@@ -329,6 +329,57 @@ def test_a_stop_waits_until_a_failed_storage_is_released(storage, database, monk
     assert storage.wal_when_released is False
 
 
+@pytest.mark.parametrize("draining", [False, True])
+def test_a_stop_that_times_out_during_a_release_can_be_repeated(
+    storage, database, monkeypatch, draining
+):
+    """The other thread still releases the guard, so this timeout is not final."""
+    collaboration = Collaboration(database, {}, storage_guard=storage, allow_create=True)
+    collaboration.hold_database_open()
+    active, fail, releasing, release = Event(), Event(), Event(), Event()
+    stopped, close_guard = [], storage.close
+
+    def slow_close():
+        releasing.set()
+        assert release.wait(30)
+        close_guard()
+
+    monkeypatch.setattr(storage, "close", slow_close)
+
+    def failing_write():
+        with (
+            pytest.raises(RuntimeError, match="identity changed"),
+            collaboration._transaction(write=True),
+        ):
+            active.set()
+            assert fail.wait(30)
+            storage.failing = True
+
+    writer = Thread(target=failing_write, daemon=True)
+    stop = Thread(target=lambda: stopped.append(collaboration.close(timeout=2)), daemon=True)
+    try:
+        writer.start()
+        assert active.wait(30)
+        if draining:
+            stop.start()
+            deadline = time.monotonic() + 30
+            while collaboration._storage_state != "closing":
+                assert time.monotonic() < deadline
+                time.sleep(0.001)
+        fail.set()
+        assert releasing.wait(30)
+        if not draining:
+            stop.start()
+        stop.join(30)
+        assert stopped == [False]
+    finally:
+        fail.set()
+        release.set()
+    writer.join(30)
+    assert collaboration.close(timeout=30)
+    assert storage.wal_when_released is False
+
+
 @pytest.mark.parametrize("code", [sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED])
 def test_a_busy_open_is_not_a_storage_failure(storage, database, monkeypatch, code):
     collaboration = Collaboration(database, {}, storage_guard=storage, allow_create=True)

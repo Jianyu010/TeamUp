@@ -3589,7 +3589,8 @@ class Collaboration:
         """Stop new operations, drain active transactions, release once.
 
         A timeout is terminal: the guard stays held and new operations remain
-        refused until process exit.
+        refused until process exit. The exception is a timeout while another
+        thread releases the guard: a later call reports that release.
         """
         if self._storage_drain_timed_out:
             return False
@@ -3615,6 +3616,8 @@ class Collaboration:
                 else:
                     remaining = deadline - monotonic()
                     if remaining <= 0:
+                        if self._storage_releasing:
+                            return False
                         self._storage_state = "drain_timeout"
                         self._storage_drain_timed_out = True
                         return False
