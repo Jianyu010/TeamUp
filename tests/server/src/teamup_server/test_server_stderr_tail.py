@@ -2,7 +2,8 @@
 
 import httpx
 import pytest
-from _live_server import _TailClient
+
+from tests.server.src.teamup_server._live_server import _TailClient
 
 
 class _TimeoutTransport(httpx.BaseTransport):

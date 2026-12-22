@@ -20,17 +20,17 @@ from uuid import UUID, uuid4
 
 import httpx
 import pytest
-from _live_server import (
+from teamup_server.collaboration import Collaboration
+
+from tests._env import minimal_env
+from tests._source import SERVER_PYTHONPATH
+from tests.server.src.teamup_server._live_server import (
     SERVER_REQUEST_TIMEOUT,
     SERVER_STARTUP_TIMEOUT,
     _await_ready,
     _TailClient,
     server_stderr,
 )
-from teamup_server.collaboration import Collaboration
-
-from tests._env import minimal_env
-from tests._source import SERVER_PYTHONPATH
 
 
 def server_command(db_path, *extra):

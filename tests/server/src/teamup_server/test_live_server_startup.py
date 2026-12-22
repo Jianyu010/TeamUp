@@ -2,7 +2,8 @@
 
 import httpx
 import pytest
-from _live_server import (
+
+from tests.server.src.teamup_server._live_server import (
     SERVER_REQUEST_TIMEOUT,
     SERVER_STARTUP_TIMEOUT,
     _await_ready,
