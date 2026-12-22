@@ -176,14 +176,16 @@ def login(client, username, password):
 
 
 def login_token(client, username, password):
-    return token_from_login(login(client, username, password))
+    since = int(time())
+    return token_from_login(login(client, username, password), since)
 
 
-def token_from_login(response):
+def token_from_login(response, since):
+    """Check a login sent at or after ``since``, however long its answer took."""
     assert response.status_code == 200, response.text
     assert set(response.json()) == {"access_token", "expires_at"}
     assert (
-        int(time()) + 8 * 3600 - 2
+        since + 8 * 3600
         <= response.json()["expires_at"]
         <= int(time()) + 8 * 3600
     )
@@ -397,7 +399,7 @@ def test_expired_login_cannot_enroll_but_members_remain_authorized(
     async def exercise():
         nonlocal clock
         async with app_client(db_path) as client:
-            token = token_from_login(await login(client, "alice", PASSWORD))
+            token = token_from_login(await login(client, "alice", PASSWORD), clock)
             assert (await bind(client, token, "sender")).status_code == 200
         async with app_client(db_path) as client:
             assert (await bind(client, token, "sender")).status_code == 200
