@@ -25,8 +25,9 @@ BANNER = "#maintenance-notice-banner"
 DIALOG = "#maintenance-notice-dialog"
 # A Console learns of an outage from its next version poll: up to 5 s until the
 # poll, then the Client's VERSION_OBSERVATION_SECONDS, which is 10 s on Windows and
-# 2 s elsewhere. Revisit this wait if that budget changes. Windows reports a refused loopback connect only after about 2 s, and
-# the Client tries twice, so an answer there takes about 4 s.
+# 2 s elsewhere. Revisit this wait if that budget changes. Windows reports a refused
+# loopback connect only after about 2 s, and the Client tries twice, so an answer
+# there takes about 4 s.
 OUTAGE_SHOWN_MS = 20_000 if sys.platform == "win32" else 8_000
 
 
