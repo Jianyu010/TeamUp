@@ -102,7 +102,7 @@ Each Windows pytest job deselects the node IDs listed in `windows_exclusions.pyt
 
 The JavaScript job uses the focused set that runs on Windows: the shared desktop tests, Client Console tests, harness tests, native Windows desktop tests, and the WSL Console protocol test. It checks that every directory and file exists before running, so a renamed path cannot silently shrink the set. It excludes the full `tests/client/**` tree, which hangs on Windows, and the macOS desktop tests.
 
-The Windows jobs and `3 · Windows Coverage` are informational for now. A red result does not fail a pull request. They join `required_checks` once each has 30 green first-attempt runs ([#599](https://github.com/Jianyu010/TeamUp/issues/599)).
+The Windows jobs and `3 · Windows Coverage` are informational for now. A red result does not fail a pull request. They join `required_checks` once each has 30 green first-attempt runs ([#599](https://github.com/Jianyu010/TeamUp/issues/599)). A counted run is the first attempt of a `pr.yml` run (pull request, push or dispatch) on `windows-2025`, at a commit that contains these jobs. A cancelled or skipped run counts neither way. Every red run in that window needs an issue naming its cause before the checks become required. The Linux layer 3 jobs write only outcome files, not JUnit, because coverage reads outcome files.
 
 ## Scenario checks and performance
 

@@ -127,6 +127,7 @@ def test_a_missing_or_unreadable_outcome_file_is_refused(tmp_path):
         "t.py::test[D:/a]",
         "t.py::test[/var/folders/ab/x]",
     ],
+    ids=["drive-backslash", "tmp", "drive-slash", "var-folders"],
 )
 def test_a_node_id_with_a_platform_path_is_flagged(node):
     assert pytest_outcomes.platform_specific([node, "t.py::fine[a/b]"]) == [node]
@@ -220,7 +221,8 @@ def test_the_checked_in_exclusions_are_well_formed():
         assert "::" in node and node.startswith("tests/")
         assert reason.startswith(windows_pytest.PREFIXES), node
         if reason.startswith("covered-by:"):
-            assert "::" in windows_pytest.covered_by(reason)
+            assert all("::" in node for node in windows_pytest.covered_by(reason))
+            assert windows_pytest.covered_by(reason)
 
 
 def test_the_windows_steps_use_the_shared_options_and_fit_the_job_limit():
@@ -233,3 +235,37 @@ def test_the_windows_steps_use_the_shared_options_and_fit_the_job_limit():
     assert windows.count("    timeout-minutes: 40\n") == 8
     assert windows.count("        timeout-minutes: 25\n") == 8
     assert windows.count("        timeout-minutes: 10\n") == 8
+
+
+def test_coverage_lists_every_uncovered_node_on_its_own_line(tmp_path, capsys, monkeypatch):
+    nodes = [f"tests/a/test_{i:02d}.py::test_long_name_{'x' * 80}" for i in range(40)]
+    linux = tmp_path / "linux.jsonl"
+    linux.write_text("".join(
+        json.dumps({"nodeid": n, "when": w, "outcome": "pass"}) + "\n"
+        for n in nodes for w in ("setup", "call", "teardown")))
+    windows = tmp_path / "windows-unit.jsonl"
+    windows.write_text("".join(
+        json.dumps({"nodeid": n, "when": "setup", "outcome": "skip"}) + "\n" for n in nodes[1:]))
+    policy = tmp_path / "policy.json"
+    policy.write_text(json.dumps({"windows_exclusions": {"pytest": {}}}))
+    summary = tmp_path / "summary.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    code = windows_pytest.main(["--policy", str(policy), "coverage", "--linux", str(linux),
+                                "--windows", str(windows)])
+    out = capsys.readouterr().out
+    assert code == 1
+    assert f"uncovered: {nodes[0]} (Windows: missing; file in: no Windows outcome file)" in out
+    for node in nodes[1:]:
+        assert f"uncovered: {node} (Windows: skip; file in: windows-unit.jsonl)" in out
+    assert summary.read_text().count("| `tests/a/") == 40
+
+
+def test_every_node_a_covered_by_reason_names_must_pass_on_windows():
+    reason = "covered-by: t.py::one, t.py::two[a/b] (why, with a comma)"
+    assert windows_pytest.covered_by(reason) == ["t.py::one", "t.py::two[a/b]"]
+    linux = {"t.py::a": "pass", "t.py::one": "pass", "t.py::two[a/b]": "pass"}
+    exclusions = {"t.py::a": reason}
+    both = {"t.py::one": "pass", "t.py::two[a/b]": "pass"}
+    assert windows_pytest.coverage(linux, both, exclusions) == []
+    issues = windows_pytest.coverage(linux, {**both, "t.py::two[a/b]": "skip"}, exclusions)
+    assert "t.py::a (covered by t.py::one, t.py::two[a/b])" in _details(issues)

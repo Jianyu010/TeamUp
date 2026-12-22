@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -52,12 +53,12 @@ def listed(policy: Path) -> dict[str, Any]:
     return exclusions if isinstance(exclusions, dict) else {}
 
 
-def covered_by(reason: Any) -> str | None:
-    """The node a ``covered-by:`` reason names, or None."""
-    if isinstance(reason, str) and reason.startswith("covered-by:"):
-        named = reason[len("covered-by:"):].split()
-        return named[0] if named else None
-    return None
+def covered_by(reason: Any) -> list[str]:
+    """The nodes a ``covered-by: <node>[, <node>...] (why)`` reason names; empty if none."""
+    if not (isinstance(reason, str) and reason.startswith("covered-by:")):
+        return []
+    named = reason[len("covered-by:"):].split(" (", 1)[0]
+    return [node.strip() for node in named.split(",") if node.strip()]
 
 
 def coverage(
@@ -83,10 +84,13 @@ def coverage(
         )
     wellformed = {id_: reason for id_, reason in exclusions.items() if id_ not in malformed}
     unverified = sorted(
-        f"{id_} (covered by {node or 'nothing'})"
+        f"{id_} (covered by {', '.join(nodes) or 'nothing'})"
         for id_, reason in wellformed.items()
         if reason.startswith("covered-by:")
-        and ((node := covered_by(reason)) is None or windows.get(node) != "pass")
+        and (
+            not (nodes := covered_by(reason))
+            or any(windows.get(node) != "pass" for node in nodes)
+        )
     )
     if unverified:
         issues.append(
@@ -111,6 +115,28 @@ def coverage(
         wellformed,
     )
     return issues
+
+
+def uncovered(
+    linux: dict[str, str],
+    windows: dict[str, str],
+    listed_ids: set[str],
+    by_file: dict[Path, dict[str, str]],
+) -> list[tuple[str, str, str]]:
+    """Linux-run nodes with no Windows run and no entry: node, Windows status, source files."""
+    rows = []
+    for node in sorted(linux):
+        if linux[node] not in results.RAN or node in listed_ids:
+            continue
+        status = windows.get(node, "missing")
+        if status in results.RAN:
+            continue
+        sources = sorted(
+            path.name for path, nodes in by_file.items()
+            if any(_file(other) == _file(node) for other in nodes)
+        )
+        rows.append((node, status, ", ".join(sources) or "no Windows outcome file"))
+    return rows
 
 
 def _deselect(args: argparse.Namespace) -> int:
@@ -142,16 +168,20 @@ def _coverage(args: argparse.Namespace) -> int:
         print(f"::error::outcome file missing or unreadable: {exc}")
         return 1
     windows = pytest_outcomes.merge(*by_file.values())
-    issues = coverage(linux, windows, results.windows_exclusions(SUITE, args.policy))
-    for node in sorted(set(linux) - set(windows)):
-        if linux[node] in results.RAN:
-            sources = sorted(
-                path.name
-                for path, nodes in by_file.items()
-                if any(_file(other) == _file(node) for other in nodes)
-            )
-            print(f"::warning::{node} has no Windows result; its file appears in: "
-                  + (", ".join(sources) or "no Windows outcome file"))
+    exclusions = results.windows_exclusions(SUITE, args.policy)
+    issues = coverage(linux, windows, exclusions)
+    listed_ids = set(exclusions) if isinstance(exclusions, dict) else set()
+    rows = uncovered(linux, windows, listed_ids, by_file)
+    # One line per node: error details are capped, so the full list lives here.
+    for node, status, sources in rows:
+        print(f"uncovered: {node} (Windows: {status}; file in: {sources})")
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary and rows:
+        with open(summary, "a", encoding="utf-8") as handle:
+            handle.write("### Linux tests with no Windows result\n\n"
+                         "| Node ID | Windows | Windows outcome file |\n|---|---|---|\n")
+            handle.writelines(f"| `{node}` | {status} | {sources} |\n"
+                              for node, status, sources in rows)
     for issue in issues:
         print(f"::error::{issue['title']}: {issue['detail']}")
     print(f"Linux nodes: {len(linux)}; Windows nodes: {len(windows)}; errors: {len(issues)}")
