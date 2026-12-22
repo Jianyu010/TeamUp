@@ -9,6 +9,7 @@ import time
 from contextlib import closing
 from functools import partial
 from pathlib import Path
+from threading import Thread
 
 import pytest
 from fastapi.testclient import TestClient
@@ -101,6 +102,34 @@ def test_a_reader_that_delays_a_checkpoint_is_reported_and_retried(serving, data
     serving._checkpoint()
     assert in_main_file(database) == 2
     assert serving._checkpoint_shortfalls == 1
+
+
+def test_a_maintenance_backlog_gets_one_checkpoint_at_its_end(serving, database, monkeypatch):
+    """The Server repeats a pass at once while a sweep has more work due."""
+    backlog = [True, True, True, False]
+    monkeypatch.setattr(serving, "sweep_liveness", lambda: backlog.pop(0))
+    write(serving)
+    serving._checkpoint()
+    for expected in (1, 1, 1):
+        write(serving)
+        assert serving.maintain_rooms()
+        assert in_main_file(database) == expected
+    assert not serving.maintain_rooms()
+    assert in_main_file(database) == 4
+
+
+def test_a_checkpoint_does_not_wait_for_a_writer(serving, database):
+    write(serving)
+    with serving._transaction(write=True) as connection:
+        connection.execute("INSERT INTO probe VALUES ('uncommitted')")
+        checkpoint = Thread(target=serving._checkpoint, daemon=True)
+        checkpoint.start()
+        checkpoint.join(10)
+        assert not checkpoint.is_alive()
+        assert in_main_file(database) == 1
+    # The write that committed afterwards is due in its own right.
+    serving._checkpoint()
+    assert in_main_file(database) == 2
 
 
 def test_the_wal_stays_bounded_without_a_maintenance_pass(serving, database):
@@ -219,7 +248,7 @@ collaboration.hold_database_open()
 def checkpoints():
     while True:
         collaboration._checkpoint()
-        time.sleep(0.001)  # let the writer take the lock
+        time.sleep(0.001)
 
 with collaboration._transaction(write=True) as connection:
     connection.execute("CREATE TABLE probe (value TEXT)")

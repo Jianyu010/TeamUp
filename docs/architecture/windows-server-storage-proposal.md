@@ -150,10 +150,13 @@ connections, so without another open connection each one pays that cost
   connection to guarded storage, stays final until restart, and the held
   connection closes with the guard. `SQLITE_BUSY` and `SQLITE_LOCKED` are never
   storage failures.
-- **Checkpoints.** After a write, the next maintenance pass, at most 15 seconds
-  after the previous one ends, runs a `PASSIVE` checkpoint under the write lock.
-  The Server logs a warning with a running count when a pass leaves frames in
-  the WAL, and when a checkpoint takes longer than 100 ms.
+- **Checkpoints.** After a write, the next maintenance pass that leaves no sweep
+  work due runs one `PASSIVE` checkpoint. Passes that repeat at once to clear a
+  backlog don't checkpoint, so there is at most one per 15-second interval. It
+  runs without the write lock, because `PASSIVE` waits for no reader or writer.
+  During a long backlog, SQLite's automatic checkpoint still bounds the WAL. The
+  Server logs a warning with a running count when a checkpoint leaves frames in
+  the WAL, and when one takes longer than a second.
 - **Recovery.** Each commit is still flushed to the WAL before it is
   acknowledged, so a crash loses nothing. Committed data now stays in the WAL of
   an idle Server until the next checkpoint. If the WAL is also damaged, those

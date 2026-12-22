@@ -165,8 +165,8 @@ _MAINTENANCE_SCOPES = ("maintenance_read", "logs_read")
 _LOG_COMPONENTS = ("host", "gateway", "collaboration")
 _LOG_WINDOW_MICROS = 3_600_000_000
 _LOG_RESULT_LIMIT = 500
-# Longer checkpoints delay writers noticeably: revisit the cadence (#661).
-_SLOW_CHECKPOINT_MS = 100
+# Checkpoints don't block writers, and 0.2 s is ordinary on Windows (#661).
+_SLOW_CHECKPOINT_MS = 1000
 _OBSERVATION_FIELDS = (
     "db_size_bytes",
     "schema_version",
@@ -3514,29 +3514,36 @@ class Collaboration:
                 if not held:
                     connection.close()
 
-    def _checkpoint(self) -> bool:
-        """Move committed WAL frames into the database, without waiting for readers."""
+    def _checkpoint(self) -> None:
+        """Move committed WAL frames into the database without delaying anyone.
+
+        A ``PASSIVE`` checkpoint waits for no reader or writer, so it runs without
+        the write lock. Frames committed meanwhile are due again.
+        """
         self._hold_connection()
-        if not self._checkpoint_due:
-            return False
-        with self._storage_use(), self._write_lock, closing(self._connect()) as connection:
-            started = monotonic()
-            busy, frames, moved = connection.execute(
-                "PRAGMA wal_checkpoint(PASSIVE)"
-            ).fetchone()
-            duration_ms = (monotonic() - started) * 1000
-            # Writers wait on the lock, so nothing became due in the meantime.
-            self._checkpoint_due = bool(busy) or moved < frames
-            if self._checkpoint_due:
-                self._checkpoint_shortfalls += 1
-                _LOGGER.warning(
-                    "A WAL checkpoint moved %d of %d frames (%d incomplete since start)",
-                    moved, frames, self._checkpoint_shortfalls,
-                )
+        if self._held_connection is None or not self._checkpoint_due:
+            return
+        self._checkpoint_due = False
+        complete = False
+        try:
+            with self._storage_use(), closing(self._connect()) as connection:
+                started = monotonic()
+                busy, frames, moved = connection.execute(
+                    "PRAGMA wal_checkpoint(PASSIVE)"
+                ).fetchone()
+                duration_ms = (monotonic() - started) * 1000
+            complete = not busy and moved >= frames
+        finally:
+            if not complete:
+                self._checkpoint_due = True
+        if not complete:
+            self._checkpoint_shortfalls += 1
+            _LOGGER.warning(
+                "A WAL checkpoint moved %d of %d frames (%d incomplete since start)",
+                moved, frames, self._checkpoint_shortfalls,
+            )
         if duration_ms > _SLOW_CHECKPOINT_MS:
             _LOGGER.warning("A WAL checkpoint took %.0f ms", duration_ms)
-        # Never due sooner: a delayed checkpoint waits for the next ordinary pass.
-        return False
 
     def _connect(self, *, check_same_thread: bool = True) -> sqlite3.Connection:
         if self._storage_closed:
@@ -12701,11 +12708,16 @@ class Collaboration:
             self.sweep_room_leadership, self.sweep_private_rooms,
             self.sweep_child_rooms, self.archive_inactive_rooms,
             self._sweep_room_log, self.sweep_liveness,
-            # Last, so it also moves what the sweeps wrote.
-            self._checkpoint,
         )
         due = [self._run_sweep(sweep) for sweep in sweeps]
-        return any(due)
+        if any(due):
+            # The Server repeats this pass at once. Checkpoint after the last one.
+            return True
+        try:
+            self._checkpoint()
+        except Exception:
+            _LOGGER.exception("The WAL checkpoint failed")
+        return False
 
     def _sweep_room_log(self) -> bool:
         """Run a room-log prune pass at most every ``_ROOM_LOG_PRUNE_INTERVAL``.
