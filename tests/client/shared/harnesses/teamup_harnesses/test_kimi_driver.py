@@ -3,7 +3,6 @@
 import asyncio
 import json
 import os
-from pathlib import Path
 
 import pytest
 import websockets
@@ -14,10 +13,10 @@ CONVERSATION = "agent:main:main:conversation:c92fbe21-1b58-4255-8a20-5b6d141af73
 TOKEN = "private-control-token"
 
 
-def config(kimi_state):
+def config(kimi_state, socket_path="/tmp/teamup-test.sock"):
     return {
         "server_url": "http://127.0.0.1:8000",
-        "socket_path": "/tmp/teamup-test.sock",
+        "socket_path": socket_path,
         "bindings": [{
             "binding_key": "B" * 42 + "A",
             "member_token": "C" * 42 + "A",
@@ -142,15 +141,20 @@ def test_kimi_state_defaults_and_driver_registration(tmp_path, monkeypatch):
     assert set(drivers((), "")) == {"claude-code"}
 
 
-def test_kimi_state_and_harness_are_validated():
-    parsed = _parse(Path("/tmp/config.json"), config("/private/kimi-state.json"))
-    assert parsed.kimi_state == "/private/kimi-state.json"
-    assert _parse(Path("/tmp/config.json"), config("")).kimi_state == ""
+def test_kimi_state_and_harness_are_validated(tmp_path):
+    # The Client requires absolute paths, which /tmp and /private are not on
+    # Windows; the same checks run against absolute paths on every platform.
+    profile = tmp_path / "config.json"
+    socket_path = str(tmp_path / "teamup-test.sock")
+    state_path = str(tmp_path / "kimi-state.json")
+    parsed = _parse(profile, config(state_path, socket_path))
+    assert parsed.kimi_state == state_path
+    assert _parse(profile, config("", socket_path)).kimi_state == ""
     assert parsed.bindings[0].harness == "kimi"
     for value in ("relative/path", [1], "ki\0mi", 1):
         with pytest.raises(ConfigError, match="kimi_state"):
-            _parse(Path("/tmp/config.json"), config(value))
-    invalid = config("")
+            _parse(profile, config(value, socket_path))
+    invalid = config("", socket_path)
     invalid["bindings"][0]["harness"] = "kimi-desktop"
     with pytest.raises(ConfigError, match="Invalid binding"):
-        _parse(Path("/tmp/config.json"), invalid)
+        _parse(profile, invalid)
