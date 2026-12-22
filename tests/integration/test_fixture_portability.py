@@ -256,3 +256,39 @@ def test_stall_watch_cancels_after_the_endpoint_is_replaced(tmp_path):
                 child.wait(timeout=5)
     assert "stall-watch armed: 0.5s" in stderr
     assert "Timeout (" not in stderr
+
+
+def test_stall_watch_dumps_once_then_cancels_a_late_ready_client(tmp_path):
+    config = tmp_path / "client.json"
+    endpoint = tmp_path / "client.sock"
+    config.write_text(json.dumps({"socket_path": str(endpoint)}))
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        endpoint.write_text(
+            json.dumps({"port": listener.getsockname()[1], "token": "stale"})
+        )
+        command = [
+            sys.executable, "-c", "import time; time.sleep(2)",
+            "serve", "--config", str(config),
+        ]
+        child = subprocess.Popen(
+            command, env=_stall_watch_env(), stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            time.sleep(0.75)
+            replacement = tmp_path / "replacement.sock"
+            replacement.write_text(json.dumps({
+                "port": listener.getsockname()[1], "token": "fresh",
+            }))
+            os.replace(replacement, endpoint)
+            listener.settimeout(5)
+            connection, _ = listener.accept()
+            connection.close()
+            _, stderr = child.communicate(timeout=20)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=5)
+    assert stderr.count("Timeout (") == 1

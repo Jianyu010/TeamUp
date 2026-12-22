@@ -2166,3 +2166,63 @@ def test_migrated_notice_store_schema_matches_fresh(tmp_path, kind):
         NoticeStore(db)
     assert [s for s in migrated if s.lstrip().upper().startswith("ALTER TABLE")]
     assert _store_schema(older) == _store_schema(fresh)
+
+
+_OLDER_CREATE = (
+    """CREATE TABLE notices (
+        binding_scope TEXT NOT NULL, event_id INTEGER NOT NULL,
+        room_id TEXT NOT NULL, message_id INTEGER NOT NULL,
+        sender_member_id TEXT NOT NULL, PRIMARY KEY (binding_scope, event_id)
+    ) WITHOUT ROWID""",
+    """CREATE TABLE dm_notices (
+        binding_scope TEXT NOT NULL, event_id INTEGER NOT NULL,
+        dm_id TEXT NOT NULL, message_id INTEGER NOT NULL,
+        sender_member_id TEXT NOT NULL, PRIMARY KEY (binding_scope, event_id)
+    ) WITHOUT ROWID""",
+    """CREATE TABLE codex_dispatch_slots (
+        thread_id TEXT PRIMARY KEY, binding_scope TEXT NOT NULL,
+        binding_epoch INTEGER NOT NULL, kind TEXT NOT NULL,
+        event_id INTEGER NOT NULL, phase TEXT NOT NULL, submission_id TEXT,
+        server_tracked INTEGER NOT NULL, notice_read INTEGER NOT NULL DEFAULT 0,
+        attempt INTEGER NOT NULL DEFAULT 1
+    ) WITHOUT ROWID""",
+    """CREATE TABLE sessions (
+        harness_instance_id TEXT NOT NULL, session_key TEXT NOT NULL,
+        member_token TEXT NOT NULL UNIQUE,
+        state TEXT NOT NULL CHECK (state IN ('pending', 'approved', 'rejected')),
+        PRIMARY KEY (harness_instance_id, session_key)
+    ) WITHOUT ROWID""",
+)
+
+
+def test_main_pre_change_schema_migrates_to_the_fresh_schema(tmp_path):
+    fresh = tmp_path / "fresh"
+    with closing(sqlite3.connect(fresh)) as db:
+        NoticeStore(db)
+    old = tmp_path / "old"
+    with closing(sqlite3.connect(old)) as db:
+        for statement in _OLDER_CREATE:
+            db.execute(statement)
+        db.commit()
+    migrated = []
+    with closing(sqlite3.connect(old)) as db:
+        db.set_trace_callback(migrated.append)
+        NoticeStore(db)
+    assert [s for s in migrated if s.lstrip().upper().startswith("ALTER TABLE")]
+    assert _store_schema(old) == _store_schema(fresh)
+
+
+def test_invalid_state_is_rejected_on_fresh_and_migrated_stores(tmp_path):
+    for kind in ("fresh", "migrated"):
+        path = tmp_path / kind
+        with closing(sqlite3.connect(path)) as db:
+            if kind == "migrated":
+                for statement in _OLDER_CREATE:
+                    db.execute(statement)
+            NoticeStore(db)
+            with pytest.raises(sqlite3.IntegrityError):
+                db.execute(
+                    """INSERT INTO notices
+                    (binding_scope, event_id, room_id, message_id, sender_member_id, state)
+                    VALUES ('scope', 1, 'room', 1, 'sender', 'bogus')"""
+                )
