@@ -2,7 +2,9 @@
 name = "teamup-client"
 dynamic = ["version"]
 requires-python = ">=3.12"
-dependencies = ["teamup-core", "httpx[socks]>=0.28,<1", "pydantic>=2.10,<3", "websockets>=15,<18"]
+# httpcore, which httpx uses, imports sniffio several times per request. Without it,
+# each try searches the disk again, because Python does not remember a failed import.
+dependencies = ["teamup-core", "httpx[socks]>=0.28,<1", "pydantic>=2.10,<3", "sniffio>=1.3,<2", "websockets>=15,<18"]
 
 [tool.uv.sources]
 teamup-core = { workspace = true }
