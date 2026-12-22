@@ -137,6 +137,103 @@ jobs:
           if-no-files-found: warn
           overwrite: true
 
+  windows:
+    name: 4 · Nightly Windows
+    if: ${{ github.ref == 'refs/heads/main' }}
+    runs-on: windows-2025
+    timeout-minutes: 90 # #599's limit; report the measured phase instead of raising it
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      TEAMUP_SHA: ${{ github.sha }}
+      TEAMUP_HOST: windows-2025
+      TEAMUP_RESULTS_DIR: results/nightly_windows
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build version
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: echo "TEAMUP_VERSION=$(python -E -s -m scripts.ci.version --sha "$GITHUB_SHA")" >> "$GITHUB_ENV"
+      - name: Prepare a disposable scenario directory
+        run: |
+          scenario_dir=$(python -E -s -c "import tempfile; print(tempfile.mkdtemp(prefix='tu-ci-'))")
+          echo "TEAMUP_SCENARIO_TMPDIR=$scenario_dir" >> "$GITHUB_ENV"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        run: python -m pip install uv==0.11.14
+      - name: Sync the locked workspace
+        run: uv sync --frozen --all-packages
+      - name: Keep Chromium available across pytest HOME isolation
+        run: |
+          browsers=$(python -E -s -c "import tempfile; print(tempfile.mkdtemp(prefix='teamup-browsers-'))")
+          echo "PLAYWRIGHT_BROWSERS_PATH=$browsers" >> "$GITHUB_ENV"
+      - name: Prepare Chromium for the browser scenarios
+        timeout-minutes: 10
+        continue-on-error: true # the browser cases report setup failure with their own IDs
+        run: |
+          uv pip install playwright==1.65.2
+          uv run --no-sync python -m playwright install --only-shell chromium
+      - name: Scenarios (NS)
+        timeout-minutes: 35
+        continue-on-error: true # the report judges; perf still runs
+        env:
+          TEAMUP_SCENARIOS: nightly
+          TEAMUP_REQUIRE_BROWSER: "1"
+          TMPDIR: ${{ env.TEAMUP_SCENARIO_TMPDIR }}
+        run: uv run --no-sync pytest tests/scenarios/nightly -m "not macos" -q -p no:cacheprovider 2>&1 | tail -40
+      - name: Performance (NP)
+        timeout-minutes: 30
+        continue-on-error: true
+        run: uv run --no-sync python -m tests.scenarios.perf --out results/nightly_windows/nightly/perf.json 2>&1 | tail -40
+      - name: Summary
+        if: ${{ always() }}
+        run: |
+          python -E -s -m scripts.ci.results merge --suite nightly_windows --out results/nightly_windows/summary.json \
+            results/nightly_windows/nightly/scenarios.json results/nightly_windows/nightly/perf.json
+          python -E -s -m scripts.ci.results status results/nightly_windows/summary.json || true
+      - name: Clean up scenario databases and browser profiles
+        if: ${{ always() && env.TEAMUP_SCENARIO_TMPDIR != '' }}
+        run: |
+          python -E -s - <<'PY'
+          import os
+          import shutil
+          import sys
+
+          path = os.environ["TEAMUP_SCENARIO_TMPDIR"]
+          if not os.path.basename(path).startswith("tu-ci-"):
+              sys.exit(1)
+          shutil.rmtree(path, ignore_errors=True)
+          PY
+      - name: Keep the results
+        id: keepw1
+        if: ${{ always() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-windows-${{ github.sha }}-${{ github.run_attempt }}
+          path: results/nightly_windows/
+          retention-days: 90
+          if-no-files-found: warn
+          overwrite: true
+      - name: Keep the results (retry 1)
+        id: keepw2
+        if: ${{ always() && steps.keepw1.outcome == 'failure' }}
+        continue-on-error: false
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-windows-${{ github.sha }}-${{ github.run_attempt }}
+          path: results/nightly_windows/
+          retention-days: 90
+          if-no-files-found: warn
+          overwrite: true
+
   linux-updates:
     name: 4 · Nightly Linux Server update
     if: ${{ github.ref == 'refs/heads/main' && (vars.TEAMUP_NIGHTLY_DEPLOYMENT_E2E == 'enabled' || inputs.deployment_e2e == true) }}
@@ -180,7 +277,7 @@ jobs:
 
   report:
     name: 4 · Nightly Report
-    needs: [suites, linux-updates]
+    needs: [suites, linux-updates, windows]
     if: ${{ always() && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04 # trusted: main's scripts only, never suite output as code
     timeout-minutes: 15
@@ -231,6 +328,21 @@ jobs:
         with:
           name: nightly-linux-updates-${{ github.sha }}-${{ github.run_attempt }}
           path: incoming/nightly_linux_updates/
+      - name: Download the Windows results
+        id: fetchw1
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: nightly-windows-${{ github.sha }}-${{ github.run_attempt }}
+          path: incoming/nightly_windows/
+      - name: Download the Windows results (retry 1)
+        id: fetchw2
+        if: ${{ steps.fetchw1.outcome == 'failure' }}
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: nightly-windows-${{ github.sha }}-${{ github.run_attempt }}
+          path: incoming/nightly_windows/
       - name: Publish and judge
         id: judge
         env:
@@ -238,13 +350,15 @@ jobs:
           TEAMUP_SHA: ${{ github.sha }}
           BASE_CONCLUSION: ${{ needs.suites.result }}
           LINUX_UPDATE_CONCLUSION: ${{ needs.linux-updates.result }}
+          WINDOWS_CONCLUSION: ${{ needs.windows.result }}
           URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
           # Re-read runner JSON as data and require each enabled lane's success and evidence.
           python3 -E -s -m scripts.ci.nightly --incoming incoming --out summary.json \
             --sha "$TEAMUP_SHA" --deployment-enabled "$TEAMUP_DEPLOYMENT_E2E" \
-            --base "$BASE_CONCLUSION" --linux-updates "$LINUX_UPDATE_CONCLUSION"
+            --base "$BASE_CONCLUSION" --linux-updates "$LINUX_UPDATE_CONCLUSION" \
+            --windows-enabled true --windows "$WINDOWS_CONCLUSION"
           python3 -E -s -m scripts.ci.results publish --kind nightly summary.json \
             || echo "::warning::could not publish the results to ci-data"
           python3 -E -s -m scripts.ci.results sync-site dashboards/site \

@@ -263,6 +263,16 @@ Windows must cover what Linux covers. Every ID with a result other than `skip` i
 
 The Windows lane is off unless a workflow turns it on, and results are then exactly as before. `python3 -m scripts.ci.nightly` takes `--windows-enabled true` and `--windows <job conclusion>`. `python3 -m scripts.ci.results merge` takes `--windows-perf <path>` and `--windows-conclusion <job conclusion>` together. Both read their suite's `windows_exclusions` from `--policy`, which defaults to `.github/ci/policy.json`. The dashboard keeps separate rows and series for each platform. Failure messages, including the reason in a freeze or `weekly-failure` issue, add `(Windows)` after the ID of a Windows result. Release notes count the scenarios of each platform separately and mark Windows metrics. Records with no platform show as Linux and keep their existing series.
 
+### Nightly Windows job
+
+`.github/workflows/nightly.yml` runs `4 · Nightly Windows` beside the Linux lane: layer 4, `runs-on: windows-2025`, `timeout-minutes: 90` (the limit agreed in #599; report the measured phase and its duration instead of raising it), `main` only, `contents: read`. Its environment follows the pull-request Windows jobs in `pr.yml` — checkout without persisted credentials, Python 3.12, uv 0.11.14, a frozen sync and an isolated Playwright Chromium — because `windows.yml` no longer exists.
+
+- **What it runs.** The same `tests/scenarios/nightly` IDs (`-m "not macos"`) and the same `python -m tests.scenarios.perf` nightly profile as Linux, with no second ID list. Real agents on Windows are out of scope.
+- **Results.** `TEAMUP_RESULTS_DIR=results/nightly_windows`, so the suite writes `results/nightly_windows/nightly/scenarios.json` and the performance run `results/nightly_windows/nightly/perf.json`. The job always merges them with `python -E -s -m scripts.ci.results merge --suite nightly_windows --out results/nightly_windows/summary.json …`, even after a failure, uploads them as `nightly-windows-<sha>-<attempt>`, and the report downloads that artifact to `incoming/nightly_windows/`.
+- **Report.** `4 · Nightly Report` needs the Windows job and passes `--windows-enabled true --windows <job conclusion>`. A failed, cancelled or timed-out job, a missing or unreadable artifact, the wrong suite or SHA, a skipped required ID, or any result other than success turns the summary red.
+- **Freeze.** There is no new gate and no report-only period: the report's existing `scripts.ci.freeze set --source nightly` path freezes merges and holds the patch release exactly as a Linux failure does.
+- **Exclusions.** A scenario Windows cannot run goes in `.github/ci/policy.json` under `windows_exclusions.nightly` with its exact ID, a reason and the covering test, never as a skip marker. Proof runs use `release=false`.
+
 ### Pull request Windows coverage
 
 The `3 · Windows …` pull request jobs (see [README.md](README.md)) must cover what the Linux layer 3 jobs cover, by the rule above, applied to pytest node IDs. `python3 -m scripts.ci.windows_pytest coverage` applies it by calling the same shared function, `results.windows_coverage`.
