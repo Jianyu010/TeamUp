@@ -297,8 +297,9 @@ REPORT = {"state": "ready", "rooms": None}
 @pytest.fixture
 def heartbeats(store):
     token = enroll(store, "member")
-    with TestClient(Gateway(store, Presence(store)).app, raise_server_exceptions=False) as client:
-        yield token, lambda: client.post(
+    presence = Presence(store)
+    with TestClient(Gateway(store, presence).app, raise_server_exceptions=False) as client:
+        yield token, presence, lambda: client.post(
             "/v1/presence/heartbeat", headers=auth(token), json={"reachability": REPORT}
         )
 
@@ -306,7 +307,7 @@ def heartbeats(store):
 def test_a_heartbeat_uses_one_transaction_and_counts_for_the_current_binding(
     store, heartbeats, monkeypatch
 ):
-    token, beat = heartbeats
+    token, _, beat = heartbeats
     transaction, opened = store._transaction, []
 
     def counting(*, write=False):
@@ -326,19 +327,24 @@ def test_a_heartbeat_uses_one_transaction_and_counts_for_the_current_binding(
     }
 
 
-def test_a_heartbeat_that_did_not_commit_is_not_reported(store, heartbeats, monkeypatch):
-    token, beat = heartbeats
+def test_a_heartbeat_that_did_not_commit_is_not_reported(heartbeats, monkeypatch):
+    token, presence, beat = heartbeats
     monkeypatch.setattr(
         core, "end_room_change_group",
         lambda _: (_ for _ in ()).throw(sqlite3.OperationalError("database is locked")),
     )
     assert beat().status_code >= 500
     monkeypatch.undo()
-    member, = Presence(store).snapshot(token)["members"]
+    member, = presence.snapshot(token)["members"]
     assert member["state"] == "unknown"
+
+    # The same Presence does report one that commits.
+    assert beat().status_code == 200
+    member, = presence.snapshot(token)["members"]
+    assert member["state"] != "unknown"
 
 
 def test_a_heartbeat_of_a_retired_member_is_refused(store, heartbeats):
-    token, beat = heartbeats
+    token, _, beat = heartbeats
     store.retire_self(token)
     assert beat().status_code == 401
