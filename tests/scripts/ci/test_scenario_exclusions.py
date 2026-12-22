@@ -2,6 +2,8 @@
 
 import json
 
+import pytest
+
 from scripts.ci import scenario_exclusions
 
 
@@ -68,3 +70,28 @@ def test_report_names_every_missing_result(tmp_path, capsys):
     output = capsys.readouterr().out
     assert "NS-01" not in output and "NP-01" in output
     assert scenario_exclusions.main(["--suite", "weekly", *args]) == 0
+
+
+@pytest.mark.parametrize("rows", ["private", {"id": "NP-01"}, [42], None, [{}]])
+def test_malformed_report_identifies_file_and_missing_id(tmp_path, capsys, rows):
+    policy = tmp_path / "policy.json"
+    policy.write_text(
+        json.dumps({"windows_exclusions": {"weekly": {"NP-01": "no-equivalent: test"}}})
+    )
+    (tmp_path / "perf.json").write_text(json.dumps({"scenarios": rows}))
+    assert (
+        scenario_exclusions.main(
+            [
+                "--suite",
+                "weekly",
+                "--policy",
+                str(policy),
+                "report",
+                "--results",
+                str(tmp_path),
+            ]
+        )
+        == 1
+    )
+    message = capsys.readouterr().out
+    assert "perf.json" in message and "NP-01" in message and "private" not in message

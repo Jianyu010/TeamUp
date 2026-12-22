@@ -522,12 +522,16 @@ async def sample(ws, load, profile, mark):
 async def batching(_ws, quick, profile):
     metrics = []
     for load in loads(profile, quick):
-        work = _stack.Workspace(prefix="tu-codex-")
         progress = BenchmarkProgress(f"{BENCHMARK} {load.name}", "Server setup")
+        work = None
         try:
+            work = _stack.Workspace(prefix="tu-codex-")
             async with asyncio.timeout(300 if profile == "weekly" else 180):
                 metrics.extend(await sample(work, load, profile, progress.stage))
         except (AssertionError, TimeoutError) as exc:
+            if work is None:
+                exc.add_note(progress.failure_detail(exc, include_message=False))
+                raise
             detail = progress.failure_detail(exc)
             print(work.logs(2200))
             raise BenchmarkFailure(detail, metrics) from exc
@@ -535,8 +539,12 @@ async def batching(_ws, quick, profile):
             # The runner records HTTP failures as errors and keeps the traceback.
             exc.add_note(progress.failure_detail(exc))
             raise
+        except Exception as exc:
+            exc.add_note(progress.failure_detail(exc, include_message=False))
+            raise
         finally:
-            await asyncio.to_thread(work.close)
+            if work is not None:
+                await asyncio.to_thread(work.close)
     return metrics
 
 

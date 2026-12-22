@@ -245,8 +245,6 @@ def _failure_log(id_, status, detail, log, *, runner_detail=False):
     with log.open("rb") as stream:
         offset = max(0, log.stat().st_size - 16000)
         stream.seek(offset)
-        if offset:
-            stream.readline()  # discard a partial line that may omit a field name
         tail = stream.read().decode("utf-8", errors="replace")
     _print_lines(id_, tail, 4000, 48)
 
