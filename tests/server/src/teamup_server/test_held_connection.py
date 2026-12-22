@@ -380,6 +380,76 @@ def test_a_stop_that_times_out_during_a_release_can_be_repeated(
     assert storage.wal_when_released is False
 
 
+@pytest.mark.parametrize("draining", [False, True])
+def test_a_stop_reports_a_release_that_failed_in_another_thread(
+    storage, database, monkeypatch, draining
+):
+    collaboration = Collaboration(database, {}, storage_guard=storage, allow_create=True)
+    collaboration.hold_database_open()
+    active, fail, releasing, release = Event(), Event(), Event(), Event()
+    stopped, failures = [], []
+
+    def broken_close():
+        releasing.set()
+        assert release.wait(30)
+        raise OSError("release failed")
+
+    monkeypatch.setattr(storage, "close", broken_close)
+
+    def failing_write():
+        try:
+            with collaboration._transaction(write=True):
+                active.set()
+                assert fail.wait(30)
+                storage.failing = True
+        except OSError as error:
+            failures.append(str(error))
+
+    writer = Thread(target=failing_write, daemon=True)
+    stop = Thread(target=lambda: stopped.append(collaboration.close(timeout=30)), daemon=True)
+    try:
+        writer.start()
+        assert active.wait(30)
+        if draining:
+            stop.start()
+            deadline = time.monotonic() + 30
+            while collaboration._storage_state != "closing":
+                assert time.monotonic() < deadline
+                time.sleep(0.001)
+        fail.set()
+        assert releasing.wait(30)
+        if not draining:
+            stop.start()
+            stop.join(0.2)
+            assert stopped == []
+    finally:
+        fail.set()
+        release.set()
+    stop.join(30)
+    writer.join(30)
+    assert failures == ["release failed"]
+    assert stopped == [False]
+    assert collaboration.close(timeout=5) is False
+
+
+def test_a_failed_open_without_a_guard_keeps_serving(serving, monkeypatch):
+    """Without a guard there is nothing to release, so only that request fails."""
+    error = sqlite3.OperationalError("unable to open database file")
+    error.sqlite_errorcode = sqlite3.SQLITE_CANTOPEN
+
+    def broken(*_, **__):
+        raise error
+
+    with monkeypatch.context() as patched:
+        patched.setattr(core.sqlite3, "connect", broken)
+        with pytest.raises(sqlite3.OperationalError, match="unable to open"):
+            write(serving)
+    write(serving)
+    assert serving._held_connection is not None
+    assert serving.close(timeout=5)
+    assert serving._held_connection is None
+
+
 @pytest.mark.parametrize("code", [sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED])
 def test_a_busy_open_is_not_a_storage_failure(storage, database, monkeypatch, code):
     collaboration = Collaboration(database, {}, storage_guard=storage, allow_create=True)

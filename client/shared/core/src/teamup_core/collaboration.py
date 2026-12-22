@@ -2357,6 +2357,7 @@ class Collaboration:
         self._storage_condition = Condition(Lock())
         # True while a thread closes the storage it took; ``close`` waits for it.
         self._storage_releasing = False
+        self._storage_release_failed = False
         # The Server's idle connection; see hold_database_open.
         self._serving = False
         self._held_connection: sqlite3.Connection | None = None
@@ -3474,14 +3475,17 @@ class Collaboration:
         return storage
 
     def _release_storage(self, storage) -> None:
+        released = False
         try:
             try:
                 self._close_held_connection()
             finally:
                 storage.close()
+            released = True
         finally:
             with self._storage_condition:
                 self._storage_releasing = False
+                self._storage_release_failed = not released
                 self._storage_condition.notify_all()
 
     def _close_held_connection(self) -> None:
@@ -3590,7 +3594,8 @@ class Collaboration:
 
         A timeout is terminal: the guard stays held and new operations remain
         refused until process exit. The exception is a timeout while another
-        thread releases the guard: a later call reports that release.
+        thread releases the guard: a later call reports that release. A release
+        that failed is final too, and every later call returns ``False``.
         """
         if self._storage_drain_timed_out:
             return False
@@ -3630,13 +3635,13 @@ class Collaboration:
                 held, self._held_connection = self._held_connection, None
                 if held is not None:
                     held.close()
-                return True
+                return not self._storage_release_failed
             storage = self._take_storage()
         finally:
             self._storage_condition.release()
         if storage is not None:
             self._release_storage(storage)
-        return True
+        return not self._storage_release_failed
 
     @contextmanager
     def _storage_use(self) -> Iterator[None]:
