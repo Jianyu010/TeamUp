@@ -1334,52 +1334,105 @@ def test_room_page_limit_is_validated_on_the_private_listener():
     asyncio.run(scenario())
 
 
-def test_the_loopback_console_refuses_every_private_only_route():
+def test_the_loopback_console_refuses_every_private_only_route(tmp_path):
     # No win32 skip: the plain loopback Console is what the native Windows shell
-    # attaches to, so these refusals are the Windows-side check (#646).
+    # attaches to, so these refusals are the Windows-side check (#646). The Console
+    # is built with everything the desktop path has -- a real offline cache, a
+    # managed connection and an update hook -- so the plain listener is the only
+    # possible reason for every refusal below.
+    class Connection:
+        async def set_intent(self, intent):
+            return {"state": "ready", "intent": intent}
+
     async def scenario():
-        async with serve_console(ConsoleReader(sessions, Upstream())) as url:
-            base, secret = url.split("/#")
-            headers = {"Authorization": "Bearer " + secret, "Origin": base}
-            async with httpx.AsyncClient(
-                base_url=base, trust_env=False, headers=headers
-            ) as console:
-                admin = await console.post("/api/admin/session")
-                assert admin.status_code == 404
-                assert admin.json() == {"state": "not_found"}
+        with open_console_cache(tmp_path / "client.sock") as cache:
+            async with serve_console(
+                ConsoleReader(sessions, Upstream()),
+                remember_scope="a" * 64,
+                offline_cache=cache,
+                managed_connection=Connection(),
+                finish_update=lambda: None,
+            ) as url:
+                base, secret = url.split("/#")
+                headers = {"Authorization": "Bearer " + secret, "Origin": base}
+                async with httpx.AsyncClient(
+                    base_url=base, trust_env=False, headers=headers
+                ) as console:
+                    admin = await console.post("/api/admin/session")
+                    assert admin.status_code == 404
+                    assert admin.json() == {"state": "not_found"}
 
-                limited = await console.get(
-                    f"/api/room?session=primary&room={ROOM}&before=16&limit=20"
-                )
-                assert limited.status_code == 400
-                assert limited.json() == {"state": "invalid_request"}
+                    password = await console.post(
+                        "/api/password",
+                        json={"current_password": "a" * 12, "new_password": "b" * 12},
+                    )
+                    assert password.status_code == 404
+                    assert password.json() == {"state": "not_found"}
 
-                forget = await console.post(
-                    "/api/offline-forget", headers={"X-TeamUp-Offline-Grant": "a" * 43}
-                )
-                assert forget.status_code == 404
-                assert forget.json() == {"state": "not_found"}
+                    stop = await console.post("/api/connection/stop-for-update")
+                    assert stop.status_code == 404
+                    assert stop.json() == {"state": "not_found"}
 
-                previews = await console.get(
-                    f"/api/room-previews?session=primary&room={ROOM}"
-                )
-                assert previews.status_code == 404
-                assert previews.json() == {"state": "not_found"}
+                    connection = await console.get("/api/connection")
+                    assert connection.status_code == 404
+                    assert connection.json() == {"state": "not_found"}
 
-        # Signed out, an offline grant cannot open a Workspace on the loopback Console.
-        async with serve_console(None) as url:
-            base, secret = url.split("/#")
-            async with httpx.AsyncClient(
-                base_url=base,
-                trust_env=False,
-                headers={
-                    "Authorization": "Bearer " + secret,
-                    "X-TeamUp-Offline-Grant": "a" * 43,
-                },
-            ) as console:
-                workspace = await console.get("/api/workspace")
-                assert workspace.status_code == 409
-                assert workspace.json() == {"state": "sign_in_required"}
+                    intent = await console.post(
+                        "/api/connection", json={"intent": "disconnected"}
+                    )
+                    assert intent.status_code == 404
+                    assert intent.json() == {"state": "not_found"}
+
+                    limited = await console.get(
+                        f"/api/room?session=primary&room={ROOM}&before=16&limit=20"
+                    )
+                    assert limited.status_code == 400
+                    assert limited.json() == {"state": "invalid_request"}
+
+                    forget = await console.post(
+                        "/api/offline-forget", headers={"X-TeamUp-Offline-Grant": "a" * 43}
+                    )
+                    assert forget.status_code == 404
+                    assert forget.json() == {"state": "not_found"}
+
+                    previews = await console.get(
+                        f"/api/room-previews?session=primary&room={ROOM}"
+                    )
+                    assert previews.status_code == 404
+                    assert previews.json() == {"state": "not_found"}
+
+                    # A private-only login option is refused, and the offline grant
+                    # header is ignored on the plain listener.
+                    login = await console.post(
+                        "/api/login",
+                        json={
+                            "username": "alice",
+                            "password": "secret",
+                            "remember_scope": "a" * 64,
+                        },
+                        headers={"X-TeamUp-Offline-Grant": "a" * 43},
+                    )
+                    assert login.status_code == 400
+                    assert login.json() == {"state": "invalid_request"}
+
+        # Signed out, with a cache present, an offline grant still cannot open a
+        # Workspace on the loopback Console.
+        with open_console_cache(tmp_path / "signed-out.sock") as cache:
+            async with serve_console(
+                None, remember_scope="a" * 64, offline_cache=cache
+            ) as url:
+                base, secret = url.split("/#")
+                async with httpx.AsyncClient(
+                    base_url=base,
+                    trust_env=False,
+                    headers={
+                        "Authorization": "Bearer " + secret,
+                        "X-TeamUp-Offline-Grant": "a" * 43,
+                    },
+                ) as console:
+                    workspace = await console.get("/api/workspace")
+                    assert workspace.status_code == 409
+                    assert workspace.json() == {"state": "sign_in_required"}
 
     asyncio.run(scenario())
 
