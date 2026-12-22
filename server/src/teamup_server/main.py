@@ -33,6 +33,7 @@ from .private_paths import (
     create_private_directory,
     private_identity,
     require_windows_private,
+    require_windows_sidecar,
     verify_private_tree,
 )
 
@@ -224,7 +225,7 @@ def _require_windows_database(
         for suffix in ("-wal", "-shm", "-journal"):
             sidecar = Path(str(db) + suffix)
             if sidecar.exists():
-                require_windows_private(sidecar, directory=False)
+                require_windows_sidecar(sidecar)
         if archive is not None:
             if archive.exists():
                 require_windows_private(archive)

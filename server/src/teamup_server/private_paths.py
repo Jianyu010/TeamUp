@@ -485,7 +485,8 @@ if sys.platform == "win32":
                 break
             if error in (_ERROR_FILE_NOT_FOUND, _ERROR_PATH_NOT_FOUND):
                 return False
-            if not path.exists():
+            # A dangling link is still there, so it is refused like any other link.
+            if not os.path.lexists(path):
                 return False
             if error != _ERROR_ACCESS_DENIED or time.monotonic() >= deadline:
                 refusal = PrivatePathError("private_path_type")
@@ -843,6 +844,16 @@ def consume_first_setup_marker(root: str | Path) -> bool:
     except OSError:
         raise PrivatePathError("private_path_marker") from None
     return True
+
+
+def require_windows_sidecar(path: str | Path) -> None:
+    """Enforce the Windows owner-only rule on a SQLite sidecar.
+
+    Another process may delete the sidecar at any time, and one that is gone or
+    going counts as absent. The caller checks the parent folder.
+    """
+    if sys.platform == "win32":
+        _windows_sidecar_private(Path(path))
 
 
 def require_windows_private(path: str | Path, *, directory: bool = True) -> None:
