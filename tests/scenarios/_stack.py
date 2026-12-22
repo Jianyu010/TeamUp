@@ -662,6 +662,25 @@ class _ReadinessFailure:
     )
 
 
+def _wait_for_windows_public_client(path, previous, proc, argv, config_path, env, timeout=20):
+    """Readiness for a Client with no static binding: ask the owner CLI."""
+    args = ["--config", str(config_path)]
+
+    def ready():
+        stamp = _endpoint_stamp(path)
+        if stamp is None or stamp == previous:
+            return False
+        result = run_process(
+            [*argv, "sessions", *args],
+            env=clean_env() | env,
+            capture_output=True,
+            timeout=15,
+        )
+        return result.returncode == 0 and stamp == _endpoint_stamp(path)
+
+    wait_for(ready, proc, timeout, "a listening Client daemon")
+
+
 def _wait_for_windows_client(path, previous, proc, key, timeout=20, *, accept=()):
     from teamup_client.ipc import ClientError, call
 
@@ -862,13 +881,22 @@ class Developer:
         argv += ["serve", "--config", str(self.config_path)]
         windows = sys.platform == "win32"
         if windows:
-            if not self.bindings:
-                raise AssertionError(
-                    "Windows Client readiness needs a binding or a binding-free public IPC call"
-                )
             previous = _endpoint_stamp(self.socket_path)
         self.proc = self.ws.spawn(f"client-{self.name}", argv, env)
-        if windows:
+        if windows and not self.bindings:
+            # An install-backed Client has no binding to probe: ask the owner CLI
+            # for a live IPC answer without fabricating a harness session.
+            base, base_env = command("client", self.bin_dir)
+            _wait_for_windows_public_client(
+                self.socket_path,
+                previous,
+                self.proc,
+                base,
+                self.config_path,
+                base_env,
+                PROCESS_START_TIMEOUT,
+            )
+        elif windows:
             _wait_for_windows_client(
                 self.socket_path,
                 previous,
