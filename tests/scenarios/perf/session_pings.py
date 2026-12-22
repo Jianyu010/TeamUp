@@ -331,7 +331,20 @@ async def _point(ws, count, pings, timeout, poll_interval):
     ]
 
 
-async def session_pings(ws, quick, profile):
+async def _isolated_point(count, pings, timeout, poll_interval):
+    # Every point starts a Server on a new database. On Windows a provisioned root
+    # allows one first setup, so a second database needs a root of its own.
+    ws = _stack.Workspace(prefix="tu-ping-")
+    try:
+        return await _point(ws, count, pings, timeout, poll_interval)
+    except BaseException:
+        print(ws.logs(1500))
+        raise
+    finally:
+        await asyncio.to_thread(ws.close)
+
+
+async def session_pings(_ws, quick, profile):
     points = ((2, 4, 60),) if quick else WEEKLY if profile == "weekly" else NIGHTLY
     # Limit observer traffic while 50 Client watchers drain their Server inboxes.
     poll_interval = 0.5 if profile == "weekly" and not quick else 0.1
@@ -339,7 +352,7 @@ async def session_pings(ws, quick, profile):
     failures = []
     for count, pings, timeout in points:
         try:
-            metrics.extend(await _point(ws, count, pings, timeout, poll_interval))
+            metrics.extend(await _isolated_point(count, pings, timeout, poll_interval))
         except* _LoadPointFailure as case_failures:
             detail = f"{count} sessions, {pings} pings: {case_failures.exceptions[0]}"
             print(detail, flush=True)
