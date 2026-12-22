@@ -155,7 +155,7 @@ NP-22 through NP-26 compare the final roster badges and unreachable members agai
 
 ### Codex batching load
 
-NP-28 submits room mentions to the real Server and drives the real Client through its Unix IPC interface. A local Codex app-server fixture holds an unrelated turn open and records queue adds, edits, and the exact input that reaches each started wake turn. The fixture then completes the turn. Between phases, the room leader publishes a new Board for one room and the sessions read and acknowledge it. Multi-room profiles exercise batches containing both revised and original Boards.
+NP-28 submits room mentions to the real Server and drives the real Client through its platform IPC interface. A load deadline or assertion failure reports the load, stage, elapsed time and exception type and retains completed loads’ metrics. HTTP failures, including transport timeouts and unsuccessful status codes, keep their error verdict and traceback with the same stage information. A local Codex app-server fixture holds an unrelated turn open and records queue adds, edits, and the exact input that reaches each started wake turn. The fixture then completes the turn. Between phases, the room leader publishes a new Board for one room and the sessions read and acknowledge it. Multi-room profiles exercise batches containing both revised and original Boards.
 
 | Profile | Nightly mentions | Weekly mentions | Target mentions per second | Codex sessions | Rooms | Board versions |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
