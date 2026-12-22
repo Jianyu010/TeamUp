@@ -1,4 +1,4 @@
-"""Own only the Windows test processes started by test_loop.process."""
+"""Own the Windows process tree of an integration fixture or benchmark."""
 
 import ctypes as c
 import subprocess
@@ -81,8 +81,37 @@ def _stop(job, child):
             raise subprocess.TimeoutExpired(child.args, 5)
 
 
+def _job_images(job):
+    """Report executable names only. Never read command lines or environments."""
+    class Processes(c.Structure):
+        _fields_ = [
+            ("assigned", w.DWORD),
+            ("count", w.DWORD),
+            ("pids", c.c_size_t * 256),
+        ]
+
+    query = _api("QueryInformationJobObject", w.BOOL, w.HANDLE, w.INT,
+                 w.LPVOID, w.DWORD, w.LPVOID)
+    info = Processes()
+    if not query(job, 3, c.byref(info), c.sizeof(info), None):
+        return {"(names unavailable)"}
+    open_process = _api("OpenProcess", w.HANDLE, w.DWORD, w.BOOL, w.DWORD)
+    image = _api("QueryFullProcessImageNameW", w.BOOL, w.HANDLE, w.DWORD,
+                 w.LPWSTR, c.POINTER(w.DWORD))
+    names = set()
+    for pid in info.pids[:info.count]:
+        handle = open_process(0x1000, False, pid)
+        if handle:
+            with _handle(handle):
+                buffer = c.create_unicode_buffer(32768)
+                size = w.DWORD(len(buffer))
+                if image(handle, 0, buffer, c.byref(size)):
+                    names.add(buffer.value.rsplit("\\", 1)[-1])
+    return names
+
+
 @contextmanager
-def process_tree(*args, **kwargs):
+def process_tree(*args, report_images=None, **kwargs):
     create = _api("CreateJobObjectW", w.HANDLE, w.LPVOID, w.LPCWSTR)
     with _handle(create(None, None)) as job:
         limits = _Limits(flags=_KILL_ON_JOB_CLOSE)
@@ -114,7 +143,11 @@ def process_tree(*args, **kwargs):
         finally:
             try:
                 if assigned:
-                    _stop(job, child)
+                    try:
+                        if report_images is not None:
+                            report_images(_job_images(job))
+                    finally:
+                        _stop(job, child)
                 else:
                     child.kill()
                     child.wait(timeout=5)

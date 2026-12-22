@@ -15,6 +15,7 @@ from tests.scenarios import _results, _stack
 from tests.scenarios._binding_handoff import Installation
 from tests.scenarios._focused_rooms import FocusedApi, until
 from tests.scenarios._scenario_browser import account_cli
+from tests.scenarios.perf._progress import BenchmarkProgress
 from tests.scenarios.perf.benchmarks import BenchmarkFailure, metric, ms
 
 BENCHMARK = "NP-28"
@@ -429,7 +430,7 @@ class Exercise:
         return len(added), updates
 
 
-async def sample(ws, load, profile):
+async def sample(ws, load, profile, mark):
     server = _stack.Server(ws, {})
     password, writer_password = _stack.new_secret(), _stack.new_secret()
     await asyncio.to_thread(
@@ -441,6 +442,7 @@ async def sample(ws, load, profile):
     )
     await asyncio.to_thread(server.start)
     async with httpx.AsyncClient(base_url=server.url, trust_env=False) as http:
+        mark("login")
         login = await http.post(
             "/v1/auth/login", json={"username": "batchowner", "password": password}
         )
@@ -452,20 +454,29 @@ async def sample(ws, load, profile):
         )
         login.raise_for_status()
         api = FocusedApi(http)
+        mark("sender registration")
         sender = await api.enroll(login.json()["access_token"], "Artifact Writer")
         client = Installation(ws, "batch-client", server, owner, codex_mode="load")
+        mark("Client startup")
         await asyncio.to_thread(client.start)
         try:
             exercise = Exercise(load, api, sender, client)
+            mark("session and room setup")
             await exercise.setup()
             started = time.perf_counter()
             for phase in range(load.versions):
+                step = f"phase {phase + 1}/{load.versions}"
                 if phase:
+                    mark(f"{step} Board revision")
                     await exercise.revise_board()
+                mark(f"{step} arrivals")
                 await exercise.arrivals(phase, load.mentions // load.versions)
+                mark(f"{step} notice wait")
                 await exercise.await_notices()
+                mark(f"{step} drain")
                 await exercise.drain()
             duration = ms(time.perf_counter() - started)
+            mark("audit")
             adds, updates = await exercise.audit(owner)
         finally:
             await asyncio.to_thread(client.stop)
@@ -512,12 +523,18 @@ async def batching(_ws, quick, profile):
     metrics = []
     for load in loads(profile, quick):
         work = _stack.Workspace(prefix="tu-codex-")
+        progress = BenchmarkProgress(f"{BENCHMARK} {load.name}", "Server setup")
         try:
             async with asyncio.timeout(300 if profile == "weekly" else 180):
-                metrics.extend(await sample(work, load, profile))
+                metrics.extend(await sample(work, load, profile, progress.stage))
         except (AssertionError, TimeoutError) as exc:
+            detail = progress.failure_detail(exc)
             print(work.logs(2200))
-            raise BenchmarkFailure(f"{BENCHMARK} {load.name}: {exc}", metrics) from exc
+            raise BenchmarkFailure(detail, metrics) from exc
+        except httpx.HTTPError as exc:
+            # The runner records HTTP failures as errors and keeps the traceback.
+            exc.add_note(progress.failure_detail(exc))
+            raise
         finally:
             await asyncio.to_thread(work.close)
     return metrics

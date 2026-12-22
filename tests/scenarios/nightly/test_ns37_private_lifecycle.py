@@ -24,6 +24,7 @@ from tests.scenarios._focused_rooms import FocusedApi, FocusedServer, RoomClock,
 from tests.scenarios._leadership import READY, accounts_cli, operator
 from tests.scenarios._legacy_invitations import seed_legacy_invitation
 from tests.scenarios._stack import Developer, new_secret, tool
+from tests.scenarios._wake import wake_harnesses
 
 NO_DRIVER = {"state": "no_driver", "rooms": None}
 
@@ -161,7 +162,6 @@ def test_private_room_lifecycle_end_to_end(ws) -> None:
         # Real Client daemon + MCP agent on Dave's account (exact NS-29A pattern)
         stand_in = SimpleNamespace(url=f"http://127.0.0.1:{server.port}", tls=None)
         dave_dev = Developer(ws, "dave", stand_in, notify=False)
-        harness = dave_dev.reachable()
         keys["dave"] = dave_dev.enrollment_key
         async with server:
             api = FocusedApi(server.client)
@@ -187,9 +187,10 @@ def test_private_room_lifecycle_end_to_end(ws) -> None:
             )
 
             async with AsyncExitStack() as stack:
+                # Entered before the Client starts, so the Client stops first.
+                await stack.enter_async_context(wake_harnesses(dave_dev, 0))
                 await asyncio.to_thread(dave_dev.start)
                 stack.callback(dave_dev.stop)
-                await stack.enter_async_context(harness.running())
                 dave_agent = await stack.enter_async_context(dave_dev.agent())
                 dave_reg = await tool(
                     dave_agent,

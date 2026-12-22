@@ -472,7 +472,8 @@ def test_unavailable_room_name_retries_after_the_delay(tmp_path, monkeypatch):
                 delivery._room_retries[session.scope][ROOM]
                 - asyncio.get_running_loop().time()
             )
-            assert 59 < remaining <= 60
+            # Subtracting two loop times can round just past the delay.
+            assert 59 < remaining < 60.001
 
             # Before the retry deadline the cached failure is used, with no request.
             assert await delivery._lookup_room_name(token, session, ROOM) is None

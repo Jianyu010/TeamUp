@@ -84,7 +84,8 @@ def console_login(client, username, password):
 
 
 def console_token(client, username, password):
-    return token_from_login(console_login(client, username, password))
+    since = int(time())
+    return token_from_login(console_login(client, username, password), since)
 
 
 def console_rooms(client, token):
