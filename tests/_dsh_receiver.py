@@ -15,11 +15,13 @@ class DshReceiver:
         self.path = path
         self.sessions = sessions
         self.server = None
+        self.attempts = 0
 
     def start(self):
         loop = asyncio.get_running_loop()
         token = secrets.token_urlsafe(32)
         sessions = self.sessions
+        receiver = self
 
         class Handler(BaseHTTPRequestHandler):
             timeout = 5
@@ -28,6 +30,7 @@ class DshReceiver:
                 pass
 
             def do_POST(self):
+                receiver.attempts += 1
                 size = int(self.headers.get("Content-Length", "0"))
                 if not 0 < size <= 1_000_000:
                     self.send_error(400)

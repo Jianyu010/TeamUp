@@ -2,6 +2,7 @@
 
 import argparse
 import ast
+import sys
 from itertools import product
 from pathlib import Path
 
@@ -75,6 +76,7 @@ def required_nodes(case):
 
 # Test infrastructure outside this folder also participates in the audit.
 WINPROC_MODULE = "tests.integration._windows_server"
+DSH_RECEIVER = "tests._dsh_receiver"
 WINPROC_IMPORTS = {"ctypes", "ctypes.wintypes"}
 HARNESS_MODULES = (
     "tests._source",
@@ -145,8 +147,8 @@ ALLOWED_IMPORTS = {
 }
 
 
-# Audit the Windows helper without granting global permission to import it.
-HARNESS_MODULES += (WINPROC_MODULE,)
+# Audit both Windows helpers without granting global permission to import them.
+HARNESS_MODULES += (WINPROC_MODULE, DSH_RECEIVER)
 
 
 # Only the standalone runtime tracer controls child process launch.
@@ -160,7 +162,7 @@ TRACE_IMPORTS = {
 }
 
 
-def prohibited_imports(code, *, integration=False, tracer=False, scoped=()):
+def prohibited_imports(code, *, integration=False, tracer=False, scoped=(), stdlib_only=False):
     """Require reviewed modules, independent of symbol spelling or aliases."""
     for node in ast.walk(ast.parse(code)):
         if isinstance(node, ast.Import):
@@ -178,6 +180,9 @@ def prohibited_imports(code, *, integration=False, tracer=False, scoped=()):
         else:
             continue
         for path in imports:
+            if stdlib_only and path.partition(".")[0] not in sys.stdlib_module_names:
+                yield path
+                continue
             if integration and path in {"test_loop", "test_wake"}:
                 continue
             if tracer and path in TRACE_IMPORTS:
@@ -238,12 +243,15 @@ def audit_sources():
             scoped = WINPROC_IMPORTS
         elif path == root / "tests/integration/test_loop.py":
             scoped = (WINPROC_MODULE,)
+        elif path == root / "tests/integration/test_wake.py":
+            scoped = (DSH_RECEIVER,)
         elif path == root / "scripts/ops/snapshot_sqlite.py":
             # The Windows-only branch shares the Server's published private-path
             # contract; POSIX standalone installs never import it (#492).
             scoped = ("teamup_server.private_paths",)
         for forbidden in prohibited_imports(
-            code, integration=integration, tracer=tracer, scoped=scoped
+            code, integration=integration, tracer=tracer, scoped=scoped,
+            stdlib_only=path == root / "tests/_dsh_receiver.py",
         ):
             problems.add(f"{path.name} unapproved import {forbidden}")
     return problems

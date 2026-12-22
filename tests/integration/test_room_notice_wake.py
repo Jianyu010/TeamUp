@@ -17,7 +17,7 @@ from test_loop import (
     trust_room_accounts,
     wait_for,
 )
-from test_wake import FakeClaudeCode, InstallDeveloper, until
+from test_wake import InstallDeveloper, until, wake_receiver, wake_session
 
 HANDOFF = (
     "After the appointment, hand off to the new leader any context that member "
@@ -39,8 +39,8 @@ async def eligible_successor(incumbent, room_id, member_id):
 async def run_deferred_handoff(root, port):
     leader = Developer(root, "alice", port)
     peer = Developer(root, "bob", port)
-    harness = FakeClaudeCode(root, "leader")
-    successor_harness = FakeClaudeCode(root, "successor")
+    harness = wake_session(root, "leader")
+    successor_harness = wake_session(root, "successor")
     for developer, session in ((leader, harness), (peer, successor_harness)):
         config = json.loads(developer.config_path.read_text())
         config["bindings"][0]["session_key"] = session.session_id
@@ -48,6 +48,8 @@ async def run_deferred_handoff(root, port):
     accounts = seed_accounts(private_data_dir(root) / "server.db", leader, peer)
 
     with (
+        wake_receiver(leader, harness),
+        wake_receiver(peer, successor_harness),
         process(
             "teamup_server.main",
             "server/src",
@@ -61,8 +63,8 @@ async def run_deferred_handoff(root, port):
         async with (
             harness.running(),
             successor_harness.running(),
-            leader.agent(harness.env(), identity_source="claude-code") as incumbent,
-            peer.agent(successor_harness.env(), identity_source="claude-code") as successor,
+            leader.agent(harness.env()) as incumbent,
+            peer.agent(successor_harness.env()) as successor,
         ):
             await tool(
                 incumbent, "register", name="Coordinator",
@@ -99,8 +101,7 @@ async def run_deferred_handoff(root, port):
                 leadership_epoch=ranking["leadership_epoch"], mode="defer",
             )
             assert pending["pending"] and not pending["left"]
-            [auth, user] = await until(lambda: harness.received and harness.received[0])
-            assert auth == {"type": "auth", "token": harness.token}
+            delivery = await until(lambda: harness.received and harness.received[0])
             durable = (
                 f"Choose a successor within two minutes. Use teamup_room_leadership_candidates "
                 f"for {room_id}, then teamup_handoff_room_leadership with leadership_epoch "
@@ -109,7 +110,7 @@ async def run_deferred_handoff(root, port):
             brief = ranking["candidates"][0]
             recent = brief["recent_work"]
             assert recent["kind"] == "task" and recent["task_number"] == work["task_number"]
-            assert user["message"]["content"].splitlines() == [
+            assert harness.content(delivery).splitlines() == [
                 f"TeamUp room {room_id}: {durable}",
                 RANKED,
                 (
@@ -137,11 +138,10 @@ async def run_deferred_handoff(root, port):
                 member_id=brief["member_id"], membership_id=brief["membership_id"],
             )
             assert appointed["leader_member_id"] == candidate["member_id"]
-            [auth, user] = await until(
+            delivery = await until(
                 lambda: successor_harness.received and successor_harness.received[0]
             )
-            assert auth == {"type": "auth", "token": successor_harness.token}
-            assert user["message"]["content"] == (
+            assert successor_harness.content(delivery) == (
                 f"TeamUp room {room_id}: You now lead room {room_id}. "
                 "Read its Board, review open tasks and manage the room."
             )

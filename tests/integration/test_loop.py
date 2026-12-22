@@ -226,12 +226,12 @@ class Developer:
             yield session
 
     def reachable(self):
-        """Attach a fake Claude Code session so this binding reports reachability `ready`
+        """Configure a session so this binding reports reachability `ready`
         once wake is granted (leadership.md#availability). Call before the daemon starts
         and launch the agent with ``harness.env()``."""
-        from test_wake import FakeClaudeCode
+        from test_wake import wake_session
 
-        harness = FakeClaudeCode(self.config_path.parent, "harness")
+        harness = wake_session(self.config_path.parent, "harness")
         config = json.loads(self.config_path.read_text())
         config["bindings"][0]["session_key"] = harness.session_id
         self.config_path.write_text(json.dumps(config))
@@ -736,12 +736,15 @@ async def trust_room_accounts(port, leader_agent, lead_account_token, room_id, *
 
 
 async def run_focused_room_exchange(root, port):
+    from test_wake import wake_receiver
+
     alice = Developer(root, "alice", port)
     bob = Developer(root, "bob", port)
     # The successor must be available, so its session is genuinely wakeable.
     harness = bob.reachable()
     accounts = seed_accounts(private_data_dir(root) / "server.db", alice, bob)
     with (
+        wake_receiver(bob, harness),
         process(
             "teamup_server.main",
             "server/src",
@@ -752,7 +755,7 @@ async def run_focused_room_exchange(root, port):
         bob.daemon(),
     ):
         wait_for(lambda: tcp_is_ready(port), server)
-        async with harness.running(), alice.agent() as leader, bob.agent(harness.env(), identity_source="claude-code") as peer:
+        async with harness.running(), alice.agent() as leader, bob.agent(harness.env()) as peer:
             await tool(leader, "register", name="Build Lead",
                        description="Coordinates the build and team handoffs.")
             bob_member = await tool(peer, "register", name="Test Lead",

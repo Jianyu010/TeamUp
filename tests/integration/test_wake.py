@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import asynccontextmanager, closing
+from contextlib import asynccontextmanager, closing, contextmanager, nullcontext
 from pathlib import Path
 
 import pytest
@@ -23,12 +23,15 @@ from test_loop import (
     wait_for,
 )
 
-from tests._env import minimal_env
+from tests._dsh_receiver import DshReceiver
+from tests._env import assert_isolated_drivers, minimal_env
 from tests._source import CLIENT_PYTHONPATH
 
 
 class FakeClaudeCode:
     """Stands in for one Claude Code session's messaging socket."""
+
+    kind = "claude-code"
 
     def __init__(self, directory, name):
         self.socket_path = directory / f"{name}.sock"
@@ -57,6 +60,63 @@ class FakeClaudeCode:
             "CLAUDE_CODE_MESSAGING_TOKEN": self.token,
         }
 
+    def content(self, frames):
+        auth, user = frames
+        assert auth == {"type": "auth", "token": self.token}
+        assert user["type"] == "user" and user["message"]["role"] == "user"
+        return user["message"]["content"]
+
+
+class DshSession:
+    """One session behind a shared DSH Desktop endpoint."""
+
+    kind = "dsh"
+
+    def __init__(self, name):
+        self.session_id = f"dsh-{name}-{secrets.token_hex(4)}"
+        self.received = []
+
+    def running(self):
+        # The receiver outlives individual MCP connections.
+        return nullcontext(self)
+
+    def env(self):
+        return {"TEAMUP_DSH_SESSION": self.session_id}
+
+    def content(self, text):
+        # The receiver checks the bearer and destination before delivery.
+        return text
+
+
+def wake_session(directory, name):
+    if sys.platform == "win32":
+        return DshSession(name)
+    return FakeClaudeCode(directory, name)
+
+
+@contextmanager
+def wake_receiver(developer, *sessions):
+    """Publish the disposable endpoint before the Client selects its drivers."""
+    if sys.platform != "win32":
+        yield None
+        return
+    path = developer.config_path.with_name("test-dsh-state.json")
+    receiver = DshReceiver(path, {s.session_id: s.received.append for s in sessions})
+    receiver.start()
+    try:
+        config = json.loads(developer.config_path.read_text())
+        config["dsh_state"] = str(path)
+        if config["bindings"]:
+            [binding] = config["bindings"]
+            [session] = sessions
+            assert binding["session_key"] == session.session_id
+            binding["harness"] = session.kind
+        assert_isolated_drivers(config, ("claude-code", "dsh"))
+        developer.config_path.write_text(json.dumps(config))
+        yield receiver
+    finally:
+        receiver.stop()
+
 
 class InstallDeveloper(Developer):
     """A developer whose sessions each receive their own member."""
@@ -76,7 +136,7 @@ class InstallDeveloper(Developer):
         self.config_path.write_text(json.dumps(config))
 
     def session(self, env):
-        return self.agent({"TEAMUP_BINDING_KEY": self.install_key, **env}, identity_source="claude-code")
+        return self.agent({"TEAMUP_BINDING_KEY": self.install_key, **env})
 
     def owner(self, *args):
         result = subprocess.run(
@@ -181,9 +241,7 @@ async def check_sibling_wakes(sender, room_id, developer, siblings):
                 continue
             [event_id] = events
             event_ids[i].append(event_id)
-            auth, user = frames[-1]
-            assert auth == {"type": "auth", "token": session.token}
-            content = user["message"]["content"]
+            content = session.content(frames[-1])
             assert content.count("\nEvent: ") == 1
             assert content.count('client_message_id "wake-') == 1
             assert content.count("wake_event_id ") == 1
@@ -208,8 +266,8 @@ async def run_wake(root, port):
     a = Developer(root, "alice", port)
     b = InstallDeveloper(root, "bob", port)
     keys = json.dumps({"alice": a.enrollment_key, "bob": b.enrollment_key})
-    first = FakeClaudeCode(root, "s1")
-    second = FakeClaudeCode(root, "s2")
+    first = wake_session(root, "s1")
+    second = wake_session(root, "s2")
 
     with (
         process(
@@ -219,6 +277,7 @@ async def run_wake(root, port):
             root / "server.log",
             {"TEAMUP_ENROLLMENT_KEYS": keys},
         ) as server,
+        wake_receiver(b, first, second) as receiver,
         a.daemon(),
         b.daemon(),
     ):
@@ -255,8 +314,8 @@ async def run_wake(root, port):
             assert first.session_id in owner_notice[0][3]
             listed = b.sessions()
             assert listed[first.session_id]["state"] == "pending"
-            assert listed[first.session_id]["attached"] == "claude-code"
-            assert listed[first.session_id]["harness"] == "claude-code"
+            assert listed[first.session_id]["attached"] == first.kind
+            assert listed[first.session_id]["harness"] == first.kind
             assert listed[first.session_id]["wake_capable"] is False  # approval is still pending
             b.owner(
                 "sessions",
@@ -320,10 +379,14 @@ async def run_wake(root, port):
 
             # Without wake permission: a desktop notice, and no turn.
             shown_before = len(b.desktop_notices())
+            if receiver is not None:
+                before_denial = receiver.attempts
             await mention(reviewer, "no-wake", "Ping without permission")
             await until(lambda: len(b.desktop_notices()) == shown_before + 1)
             await asyncio.sleep(1)
             assert first.received == [] and second.received == []
+            if receiver is not None:
+                assert receiver.attempts == before_denial
 
             b.owner(
                 "wake",
@@ -338,15 +401,12 @@ async def run_wake(root, port):
             )
             # The grant replays the unhandled ping it had denied (#336).
             [replayed] = await until(lambda: first.received)
-            assert "Ping without permission" in replayed[1]["message"]["content"]
+            assert "Ping without permission" in first.content(replayed)
             sent = time.time()
             ping = await mention(reviewer, "ping-1", "Please review PR #14")
             _, frames = await until(lambda: len(first.received) == 2 and first.received)
             assert time.time() - sent < 5
-            auth, user = frames
-            assert auth == {"type": "auth", "token": first.token}
-            assert user["type"] == "user" and user["message"]["role"] == "user"
-            content = user["message"]["content"]
+            content = first.content(frames)
             assert "Please review PR #14" in content
             assert f", message msg-{ping['message_id']}\n" in content
             assert "Backend" in content and "Dev Collaboration" in content
@@ -386,15 +446,55 @@ async def run_wake(root, port):
             assert [m["text"] for m in history["messages"]].count("Reviewing now.") == 1
             assert ping["message_id"] < first_reply["message_id"]
 
-        # Session 1 has closed: the next mention waits for it, then arrives once.
-        await mention_after_close(a, b, alice, room_id, reviewer, first)
+        if receiver is not None:
+            await check_persistent_lease(a, b, room_id, reviewer, first, receiver)
+        await mention_after_close(a, b, room_id, reviewer, first, receiver)
 
 
-async def mention_after_close(a, b, alice, room_id, reviewer, first):
-    await until(lambda: b.sessions()[first.session_id]["attached"] is None)
-    first.received = []
+async def check_persistent_lease(a, b, room_id, reviewer, first, receiver):
+    """MCP exit alone keeps a DSH lease, unlike an explicit release (mcp-client-v1)."""
+    attempts = receiver.attempts
+    first.received.clear()
+    async with a.agent() as sender:
+        sent = await tool(
+            sender, "send_message", room_id=room_id, client_message_id="only-mcp-closed",
+            text="Review while MCP is closed.", mention_member_id=reviewer["member_id"],
+        )
+        # No MCP call from the recipient can have renewed the lease yet.
+        [content] = await until(lambda: first.received)
+        assert f", message msg-{sent['message_id']}\n" in content
+    async with b.session(first.env()) as resumed:
+        event_id = await queued_mention(resumed, room_id, sent["message_id"])
+        assert f"Event: {event_id}, message msg-{sent['message_id']}\n" in content
+        await tool(resumed, "notifications", complete_event_ids=[event_id])
+        assert (await tool(resumed, "release_wake"))["wake_connected"] is False
+    assert len(first.received) == 1 and receiver.attempts == attempts + 1
+
+
+async def queued_mention(agent, room_id, message_id):
+    """Wait for the exact inbox event, without completing it or reconnecting."""
+    async with asyncio.timeout(8):
+        while True:
+            page = await tool(agent, "notifications")
+            matches = [
+                row["event_id"] for row in page["notifications"]
+                if row.get("message_id") == message_id and row.get("room_id") == room_id
+            ]
+            if matches:
+                [event_id] = matches
+                return event_id
+            await asyncio.sleep(0.05)
+
+
+async def mention_after_close(a, b, room_id, reviewer, first, receiver):
+    """The next mention waits for the disconnected session, then arrives once."""
+    if receiver is None:
+        await until(lambda: b.sessions()[first.session_id]["attached"] is None)
+    else:
+        attempts = receiver.attempts
+    first.received.clear()
     async with first.running(), a.agent() as agent_a:
-        await tool(
+        sent = await tool(
             agent_a,
             "send_message",
             room_id=room_id,
@@ -404,11 +504,22 @@ async def mention_after_close(a, b, alice, room_id, reviewer, first):
         )
         await asyncio.sleep(1)
         assert first.received == [], "closed session must not be woken"
-        async with b.session(first.env()):
+        async with b.session(first.env()) as resumed:
+            if receiver is not None:
+                assert (await tool(resumed, "binding_status"))["wake_connected"] is False
+                event_id = await queued_mention(resumed, room_id, sent["message_id"])
+                assert receiver.attempts == attempts
+                assert (await tool(resumed, "connect_wake"))["wake_connected"] is True
             [frames] = await until(lambda: first.received)
-            assert "Are you back?" in frames[1]["message"]["content"]
+            content = first.content(frames)
+            assert "Are you back?" in content
+            assert f", message msg-{sent['message_id']}\n" in content
+            if receiver is not None:
+                assert f"Event: {event_id}, message msg-{sent['message_id']}\n" in content
             await asyncio.sleep(0.5)
             assert len(first.received) == 1
+            if receiver is not None:
+                assert receiver.attempts == attempts + 1
 
 
 def test_mention_wakes_only_the_permitted_attached_session():
@@ -422,6 +533,14 @@ def test_mention_wakes_only_the_permitted_attached_session():
 
 
 def test_static_binding_is_reserved_for_its_claude_session():
+    @asynccontextmanager
+    async def claude_identity(session):
+        if sys.platform == "win32":
+            yield {"CLAUDE_CODE_SESSION_ID": session.session_id}
+        else:
+            async with session.running():
+                yield session.env()
+
     async def run(root, port):
         developer = Developer(root, "alice", port)
         first = FakeClaudeCode(root, "one")
@@ -446,10 +565,10 @@ def test_static_binding_is_reserved_for_its_claude_session():
         ):
             wait_for(lambda: tcp_is_ready(port), server)
             async with (
-                first.running(),
-                second.running(),
-                developer.agent(first.env(), identity_source="claude-code") as approved,
-                developer.agent(second.env(), identity_source="claude-code") as unrelated,
+                claude_identity(first) as first_env,
+                claude_identity(second) as second_env,
+                developer.agent(first_env, identity_source="claude-code") as approved,
+                developer.agent(second_env, identity_source="claude-code") as unrelated,
                 developer.agent({"CLAUDECODE": "1"}, identity_source="claude-code") as unnamed,
             ):
                 member = await tool(
