@@ -24,6 +24,13 @@ from teamup_server.collaboration import Collaboration
 
 from tests._env import minimal_env
 from tests._source import SERVER_PYTHONPATH
+from tests.server.src.teamup_server._live_server import (
+    SERVER_REQUEST_TIMEOUT,
+    SERVER_STARTUP_TIMEOUT,
+    _await_ready,
+    _TailClient,
+    server_stderr,
+)
 
 
 def server_command(db_path, *extra):
@@ -65,31 +72,29 @@ def live_server(db_path, *, legacy=True, extra=()):
     env = server_env()
     if not legacy:
         env.pop("TEAMUP_ENROLLMENT_KEYS")
+    # The child's stderr goes to a file, not a pipe: an unread pipe can block
+    # the child once it fills, and a stack dump would have nowhere to land.
+    log_path = Path(f"{db_path}.stderr.log")
     with (
+        open(log_path, "wb") as log,
         subprocess.Popen(
             [*server_command(db_path, "--port", str(port), *extra)],
             env=env,
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
+            stderr=log,
             text=True,
             creationflags=SERVER_CREATIONFLAGS,
         ) as process,
-        httpx.Client(base_url=f"http://127.0.0.1:{port}", trust_env=False) as client,
+        _TailClient(
+            base_url=f"http://127.0.0.1:{port}",
+            trust_env=False,
+            timeout=SERVER_REQUEST_TIMEOUT,
+            stderr_path=log_path,
+        ) as client,
     ):
+        process.stderr_log = log_path
         try:
-            deadline = monotonic() + 5
-            while monotonic() < deadline and process.poll() is None:
-                try:
-                    response = client.get("/v1/members/me")
-                except httpx.ConnectError:
-                    sleep(0.02)
-                    continue
-                assert response.status_code == 401
-                break
-            else:
-                if process.poll() is not None:
-                    pytest.fail(f"Server exited on startup: {process.stderr.read()}")
-                pytest.fail("Server did not start within 5 seconds")
+            _await_ready(client, process, SERVER_STARTUP_TIMEOUT)
             yield client, process
         finally:
             if process.poll() is None:
@@ -946,7 +951,7 @@ def test_sse_signals_committed_visible_changes_and_closes_on_shutdown(tmp_path):
         assert lines.get(timeout=3) is None
         reader.join(timeout=3)
         assert process.wait(timeout=3) in GRACEFUL_EXIT_CODES
-        assert "ERROR:" not in process.stderr.read()
+        assert "ERROR:" not in server_stderr(process)
 
 
 def test_cli_rejects_cleartext_nonloopback_listener(tmp_path):
