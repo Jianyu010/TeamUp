@@ -8,6 +8,8 @@ on:
     types: [opened, reopened, synchronize, ready_for_review, converted_to_draft]
   push:
     branches: [main]
+  # Any branch, a fork's included: runs every job, the Windows ones too (docs/ci/README.md).
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -154,8 +156,18 @@ jobs:
         run: uv sync --frozen --all-packages
       - name: Component and CI unit tests
         run: >-
-          uv run --no-sync pytest -q tests/server tests/client/shared tests/scripts/ci
+          uv run --no-sync python -m pytest -q tests/server tests/client/shared tests/scripts/ci
           --cov --cov-report=term-missing:skip-covered
+          -p scripts.ci.pytest_outcomes --outcomes-file=results/linux-ut.jsonl
+      - name: Keep outcomes
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: outcomes-linux-ut
+          path: results/*.jsonl
+          overwrite: true
+          retention-days: 30
+          if-no-files-found: error
 
   linux-st:
     name: 3 · Linux ST
@@ -175,7 +187,16 @@ jobs:
       - name: Sync the locked workspace
         run: uv sync --frozen --all-packages
       - name: Cross-process tests (server, clients, MCP sessions)
-        run: uv run --no-sync pytest -q tests/integration tests/plugin/mcp
+        run: uv run --no-sync python -m pytest -q tests/integration tests/plugin/mcp -p scripts.ci.pytest_outcomes --outcomes-file=results/linux-st.jsonl
+      - name: Keep outcomes
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: outcomes-linux-st
+          path: results/*.jsonl
+          overwrite: true
+          retention-days: 30
+          if-no-files-found: error
 
   linux-st-cross:
     name: 3 · Linux ST · 跨组件
@@ -195,7 +216,16 @@ jobs:
       - name: Sync the locked workspace
         run: uv sync --frozen --all-packages
       - name: Server, Client daemons and MCP end to end
-        run: uv run --no-sync pytest -q tests/system
+        run: uv run --no-sync python -m pytest -q tests/system -p scripts.ci.pytest_outcomes --outcomes-file=results/linux-st-cross.jsonl
+      - name: Keep outcomes
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: outcomes-linux-st-cross
+          path: results/*.jsonl
+          overwrite: true
+          retention-days: 30
+          if-no-files-found: error
 
   contract:
     name: 3 · Contract
@@ -215,9 +245,18 @@ jobs:
       - name: Sync the locked workspace
         run: uv sync --frozen --all-packages
       - name: Public surface against golden snapshots
-        run: uv run --no-sync pytest -q tests/contract
+        run: uv run --no-sync python -m pytest -q tests/contract -p scripts.ci.pytest_outcomes --outcomes-file=results/linux-contract.jsonl
       - name: Verify transport and single-host collaboration evidence
         run: uv run --no-sync python tests/contract/backend_parity/run_matrix.py --release
+      - name: Keep outcomes
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: outcomes-linux-contract
+          path: results/*.jsonl
+          overwrite: true
+          retention-days: 30
+          if-no-files-found: error
 
   install:
     name: 3 · Install
@@ -237,4 +276,590 @@ jobs:
       - name: Sync the locked workspace
         run: uv sync --frozen --all-packages
       - name: Build wheels and install into fresh venvs
-        run: uv run --no-sync pytest -q tests/install
+        run: uv run --no-sync python -m pytest -q tests/install -p scripts.ci.pytest_outcomes --outcomes-file=results/linux-install.jsonl
+      - name: Keep outcomes
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: outcomes-linux-install
+          path: results/*.jsonl
+          overwrite: true
+          retention-days: 30
+          if-no-files-found: error
+
+  # Native Windows layer 3 (docs/ci/README.md, "Windows test runs"). Informational until
+  # each check has 30 green first-attempt runs (#599).
+
+  windows-server-members:
+    name: 3 · Windows UT · Server Members
+    needs: [lint, architecture]
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    runs-on: windows-2025
+    # Informational until PR B of #599 adds it to required_checks: a red result must not
+    # fail the CI run, because the merge gate fails every PR whose CI run fails.
+    continue-on-error: true
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        run: python -m pip install uv==0.11.14
+      - name: Sync the locked workspace
+        run: uv sync --frozen --all-packages
+      - name: Run the tests, without the listed exclusions
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          mkdir -p results
+          mapfile -t deselect < <(uv run --no-sync python -m scripts.ci.windows_pytest deselect | tr -d '\r')
+          uv run --no-sync python -m pytest -v -rfEs --continue-on-collection-errors -o faulthandler_timeout=300 \
+            --junitxml=results/windows-server-members.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes --outcomes-file=results/windows-server-members.jsonl \
+            "${deselect[@]}" tests/server/src/teamup_server/test_member_*.py 2>&1 | tee results/windows-server-members.log
+      - name: Run the listed exclusions (never fails the job)
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          set -o pipefail
+          uv run --no-sync python -m scripts.ci.windows_pytest run-excluded \
+            --out results/windows-server-members.excluded.jsonl tests/server/src/teamup_server/test_member_*.py 2>&1 | tee results/windows-server-members.excluded.log
+      - name: Keep logs and JUnit
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-server-members-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            results/*.xml
+            results/*.log
+          retention-days: 30
+          if-no-files-found: warn
+      - name: Keep outcomes
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: outcomes-windows-server-members
+          path: results/*.jsonl
+          overwrite: true
+          retention-days: 30
+          if-no-files-found: error
+
+  windows-server:
+    name: 3 · Windows UT · Server
+    needs: [lint, architecture]
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    runs-on: windows-2025
+    # Informational until PR B of #599 adds it to required_checks: a red result must not
+    # fail the CI run, because the merge gate fails every PR whose CI run fails.
+    continue-on-error: true
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        run: python -m pip install uv==0.11.14
+      - name: Sync the locked workspace
+        run: uv sync --frozen --all-packages
+      - name: Run the tests, without the listed exclusions
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          mkdir -p results
+          mapfile -t deselect < <(uv run --no-sync python -m scripts.ci.windows_pytest deselect | tr -d '\r')
+          uv run --no-sync python -m pytest -v -rfEs --continue-on-collection-errors -o faulthandler_timeout=300 \
+            --junitxml=results/windows-server.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes --outcomes-file=results/windows-server.jsonl \
+            "${deselect[@]}" --ignore-glob='*test_member_*.py' tests/server 2>&1 | tee results/windows-server.log
+      - name: Run the listed exclusions (never fails the job)
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          set -o pipefail
+          uv run --no-sync python -m scripts.ci.windows_pytest run-excluded \
+            --out results/windows-server.excluded.jsonl --ignore-glob='*test_member_*.py' tests/server 2>&1 | tee results/windows-server.excluded.log
+      - name: Keep logs and JUnit
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-server-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            results/*.xml
+            results/*.log
+          retention-days: 30
+          if-no-files-found: warn
+      - name: Keep outcomes
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: outcomes-windows-server
+          path: results/*.jsonl
+          overwrite: true
+          retention-days: 30
+          if-no-files-found: error
+
+  windows-client:
+    name: 3 · Windows UT · Client
+    needs: [lint, architecture]
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    runs-on: windows-2025
+    # Informational until PR B of #599 adds it to required_checks: a red result must not
+    # fail the CI run, because the merge gate fails every PR whose CI run fails.
+    continue-on-error: true
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        run: python -m pip install uv==0.11.14
+      - name: Sync the locked workspace
+        run: uv sync --frozen --all-packages
+      - name: Run the tests, without the listed exclusions
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          mkdir -p results
+          mapfile -t deselect < <(uv run --no-sync python -m scripts.ci.windows_pytest deselect | tr -d '\r')
+          uv run --no-sync python -m pytest -v -rfEs --continue-on-collection-errors -o faulthandler_timeout=300 \
+            --junitxml=results/windows-client.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes --outcomes-file=results/windows-client.jsonl \
+            "${deselect[@]}" tests/client/shared 2>&1 | tee results/windows-client.log
+      - name: Run the listed exclusions (never fails the job)
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          set -o pipefail
+          uv run --no-sync python -m scripts.ci.windows_pytest run-excluded \
+            --out results/windows-client.excluded.jsonl tests/client/shared 2>&1 | tee results/windows-client.excluded.log
+      - name: Keep logs and JUnit
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-client-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            results/*.xml
+            results/*.log
+          retention-days: 30
+          if-no-files-found: warn
+      - name: Keep outcomes
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: outcomes-windows-client
+          path: results/*.jsonl
+          overwrite: true
+          retention-days: 30
+          if-no-files-found: error
+
+  windows-unit:
+    name: 3 · Windows UT
+    needs: [lint, architecture]
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    runs-on: windows-2025
+    # Informational until PR B of #599 adds it to required_checks: a red result must not
+    # fail the CI run, because the merge gate fails every PR whose CI run fails.
+    continue-on-error: true
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        run: python -m pip install uv==0.11.14
+      - name: Sync the locked workspace
+        run: uv sync --frozen --all-packages
+      - name: Run the tests, without the listed exclusions
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          mkdir -p results
+          mapfile -t deselect < <(uv run --no-sync python -m scripts.ci.windows_pytest deselect | tr -d '\r')
+          uv run --no-sync python -m pytest -v -rfEs --continue-on-collection-errors -o faulthandler_timeout=300 \
+            --junitxml=results/windows-unit.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes --outcomes-file=results/windows-unit.jsonl \
+            "${deselect[@]}" tests/scripts/ci 2>&1 | tee results/windows-unit.log
+      - name: Run the listed exclusions (never fails the job)
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          set -o pipefail
+          uv run --no-sync python -m scripts.ci.windows_pytest run-excluded \
+            --out results/windows-unit.excluded.jsonl tests/scripts/ci 2>&1 | tee results/windows-unit.excluded.log
+      - name: Keep logs and JUnit
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-unit-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            results/*.xml
+            results/*.log
+          retention-days: 30
+          if-no-files-found: warn
+      - name: Keep outcomes
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: outcomes-windows-unit
+          path: results/*.jsonl
+          overwrite: true
+          retention-days: 30
+          if-no-files-found: error
+
+  windows-st:
+    name: 3 · Windows ST
+    needs: [lint, architecture]
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    runs-on: windows-2025
+    # Informational until PR B of #599 adds it to required_checks: a red result must not
+    # fail the CI run, because the merge gate fails every PR whose CI run fails.
+    continue-on-error: true
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        run: python -m pip install uv==0.11.14
+      - name: Sync the locked workspace
+        run: uv sync --frozen --all-packages
+      - name: Run the tests, without the listed exclusions
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          mkdir -p results
+          mapfile -t deselect < <(uv run --no-sync python -m scripts.ci.windows_pytest deselect | tr -d '\r')
+          uv run --no-sync python -m pytest -v -rfEs --continue-on-collection-errors -o faulthandler_timeout=300 \
+            --junitxml=results/windows-st.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes --outcomes-file=results/windows-st.jsonl \
+            "${deselect[@]}" tests/integration tests/plugin/mcp 2>&1 | tee results/windows-st.log
+      - name: Run the listed exclusions (never fails the job)
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          set -o pipefail
+          uv run --no-sync python -m scripts.ci.windows_pytest run-excluded \
+            --out results/windows-st.excluded.jsonl tests/integration tests/plugin/mcp 2>&1 | tee results/windows-st.excluded.log
+      - name: Keep logs and JUnit
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-st-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            results/*.xml
+            results/*.log
+          retention-days: 30
+          if-no-files-found: warn
+      - name: Keep outcomes
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: outcomes-windows-st
+          path: results/*.jsonl
+          overwrite: true
+          retention-days: 30
+          if-no-files-found: error
+
+  windows-st-cross:
+    name: 3 · Windows ST · 跨组件
+    needs: [lint, architecture]
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    runs-on: windows-2025
+    # Informational until PR B of #599 adds it to required_checks: a red result must not
+    # fail the CI run, because the merge gate fails every PR whose CI run fails.
+    continue-on-error: true
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        run: python -m pip install uv==0.11.14
+      - name: Sync the locked workspace
+        run: uv sync --frozen --all-packages
+      - name: Run the tests, without the listed exclusions
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          mkdir -p results
+          mapfile -t deselect < <(uv run --no-sync python -m scripts.ci.windows_pytest deselect | tr -d '\r')
+          uv run --no-sync python -m pytest -v -rfEs --continue-on-collection-errors -o faulthandler_timeout=300 \
+            --junitxml=results/windows-st-cross.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes --outcomes-file=results/windows-st-cross.jsonl \
+            "${deselect[@]}" tests/system 2>&1 | tee results/windows-st-cross.log
+      - name: Run the listed exclusions (never fails the job)
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          set -o pipefail
+          uv run --no-sync python -m scripts.ci.windows_pytest run-excluded \
+            --out results/windows-st-cross.excluded.jsonl tests/system 2>&1 | tee results/windows-st-cross.excluded.log
+      - name: Keep logs and JUnit
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-st-cross-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            results/*.xml
+            results/*.log
+          retention-days: 30
+          if-no-files-found: warn
+      - name: Keep outcomes
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: outcomes-windows-st-cross
+          path: results/*.jsonl
+          overwrite: true
+          retention-days: 30
+          if-no-files-found: error
+
+  windows-contract:
+    name: 3 · Windows Contract
+    needs: [lint, architecture]
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    runs-on: windows-2025
+    # Informational until PR B of #599 adds it to required_checks: a red result must not
+    # fail the CI run, because the merge gate fails every PR whose CI run fails.
+    continue-on-error: true
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        run: python -m pip install uv==0.11.14
+      - name: Sync the locked workspace
+        run: uv sync --frozen --all-packages
+      - name: Run the tests, without the listed exclusions
+        timeout-minutes: 20
+        run: |
+          set -uo pipefail
+          mkdir -p results
+          mapfile -t deselect < <(uv run --no-sync python -m scripts.ci.windows_pytest deselect | tr -d '\r')
+          status=0
+          uv run --no-sync python -m pytest -v -rfEs --continue-on-collection-errors -o faulthandler_timeout=300 \
+            --junitxml=results/windows-contract.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes --outcomes-file=results/windows-contract.jsonl \
+            "${deselect[@]}" tests/contract 2>&1 | tee results/windows-contract.log || status=1
+          uv run --no-sync python tests/contract/backend_parity/run_matrix.py --release 2>&1 | tee results/windows-contract-matrix.log || status=1
+          exit "$status"
+      - name: Run the listed exclusions (never fails the job)
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          set -o pipefail
+          uv run --no-sync python -m scripts.ci.windows_pytest run-excluded \
+            --out results/windows-contract.excluded.jsonl tests/contract 2>&1 | tee results/windows-contract.excluded.log
+      - name: Keep logs and JUnit
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-contract-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            results/*.xml
+            results/*.log
+          retention-days: 30
+          if-no-files-found: warn
+      - name: Keep outcomes
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: outcomes-windows-contract
+          path: results/*.jsonl
+          overwrite: true
+          retention-days: 30
+          if-no-files-found: error
+
+  windows-install:
+    name: 3 · Windows Install
+    needs: [lint, architecture]
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    runs-on: windows-2025
+    # Informational until PR B of #599 adds it to required_checks: a red result must not
+    # fail the CI run, because the merge gate fails every PR whose CI run fails.
+    continue-on-error: true
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        run: python -m pip install uv==0.11.14
+      - name: Sync the locked workspace
+        run: uv sync --frozen --all-packages
+      - name: Run the tests, without the listed exclusions
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          mkdir -p results
+          mapfile -t deselect < <(uv run --no-sync python -m scripts.ci.windows_pytest deselect | tr -d '\r')
+          uv run --no-sync python -m pytest -v -rfEs --continue-on-collection-errors -o faulthandler_timeout=300 \
+            --junitxml=results/windows-install.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes --outcomes-file=results/windows-install.jsonl \
+            "${deselect[@]}" tests/install 2>&1 | tee results/windows-install.log
+      - name: Run the listed exclusions (never fails the job)
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          set -o pipefail
+          uv run --no-sync python -m scripts.ci.windows_pytest run-excluded \
+            --out results/windows-install.excluded.jsonl tests/install 2>&1 | tee results/windows-install.excluded.log
+      - name: Keep logs and JUnit
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-install-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            results/*.xml
+            results/*.log
+          retention-days: 30
+          if-no-files-found: warn
+      - name: Keep outcomes
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: outcomes-windows-install
+          path: results/*.jsonl
+          overwrite: true
+          retention-days: 30
+          if-no-files-found: error
+
+  windows-javascript:
+    name: 3 · Windows JavaScript
+    needs: [lint, architecture]
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    runs-on: windows-2025
+    # Informational until PR B of #599 adds it to required_checks: a red result must not
+    # fail the CI run, because the merge gate fails every PR whose CI run fails.
+    continue-on-error: true
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.12.0'
+      - name: Run the focused JavaScript tests
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          mkdir -p results
+          for directory in \
+            tests/client/shared/desktop \
+            tests/client/shared/src/teamup_client/console \
+            tests/client/shared/harnesses \
+            tests/client/windows/native-desktop; do
+            test -d "$directory" || { echo "missing test directory: $directory" >&2; exit 1; }
+          done
+          test -f tests/client/windows-wsl/desktop/console-protocol.test.cjs \
+            || { echo "missing WSL console-protocol test" >&2; exit 1; }
+          mapfile -t files < <(
+            find \
+              tests/client/shared/desktop \
+              tests/client/shared/src/teamup_client/console \
+              tests/client/shared/harnesses \
+              tests/client/windows/native-desktop \
+              -type f \( -name '*.test.cjs' -o -name '*.test.mjs' -o -name '*.test.js' \)
+            printf '%s\n' tests/client/windows-wsl/desktop/console-protocol.test.cjs
+          )
+          test "${#files[@]}" -gt 0 || { echo "no JavaScript tests found" >&2; exit 1; }
+          node --test \
+            --test-reporter=spec \
+            --test-reporter-destination=stdout \
+            --test-reporter=junit \
+            --test-reporter-destination=results/windows-javascript.xml \
+            "${files[@]}" 2>&1 | tee results/windows-javascript.log
+      - name: Keep JavaScript results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-javascript-${{ github.sha }}-${{ github.run_attempt }}
+          path: results/
+          retention-days: 30
+          if-no-files-found: warn
+
+  windows-coverage:
+    name: 3 · Windows Coverage
+    needs: [linux-ut, linux-st, linux-st-cross, contract, install, windows-server-members, windows-server, windows-client, windows-unit, windows-st, windows-st-cross, windows-contract, windows-install]
+    # Runs only when every upstream job finished; otherwise ends skipped, which the gate
+    # treats as no verdict (docs/ci/contract.md, "Pull request Windows coverage").
+    if: ${{ always() && !contains(needs.*.result, 'cancelled') && !contains(needs.*.result, 'skipped') }}
+    runs-on: ubuntu-24.04
+    continue-on-error: true  # informational until #599 PR B, as above
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: outcomes-*
+          path: outcomes
+      - name: Windows covers what Linux covers
+        run: |
+          python3 -m scripts.ci.windows_pytest coverage \
+            --linux outcomes/outcomes-linux-ut/linux-ut.jsonl outcomes/outcomes-linux-st/linux-st.jsonl outcomes/outcomes-linux-st-cross/linux-st-cross.jsonl outcomes/outcomes-linux-contract/linux-contract.jsonl outcomes/outcomes-linux-install/linux-install.jsonl \
+            --windows outcomes/outcomes-windows-server-members/windows-server-members.jsonl outcomes/outcomes-windows-server-members/windows-server-members.excluded.jsonl \
+            outcomes/outcomes-windows-server/windows-server.jsonl outcomes/outcomes-windows-server/windows-server.excluded.jsonl \
+            outcomes/outcomes-windows-client/windows-client.jsonl outcomes/outcomes-windows-client/windows-client.excluded.jsonl \
+            outcomes/outcomes-windows-unit/windows-unit.jsonl outcomes/outcomes-windows-unit/windows-unit.excluded.jsonl \
+            outcomes/outcomes-windows-st/windows-st.jsonl outcomes/outcomes-windows-st/windows-st.excluded.jsonl \
+            outcomes/outcomes-windows-st-cross/windows-st-cross.jsonl outcomes/outcomes-windows-st-cross/windows-st-cross.excluded.jsonl \
+            outcomes/outcomes-windows-contract/windows-contract.jsonl outcomes/outcomes-windows-contract/windows-contract.excluded.jsonl \
+            outcomes/outcomes-windows-install/windows-install.jsonl outcomes/outcomes-windows-install/windows-install.excluded.jsonl

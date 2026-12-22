@@ -196,6 +196,9 @@ def test_server_starts_from_a_private_directory_and_refuses_an_unsafe_one(tmp_pa
     finally:
         server.terminate()
         server.wait(timeout=10)
+    # The database the Server created is itself private to its owner: on Windows this is
+    # the ACL check, on POSIX mode 0o600 (test_contract.py's POSIX-only test).
+    assert require_private(database, directory=False) == database
 
     unsafe = tmp_path / "unsafe"
     os.mkdir(unsafe, 0o700)
