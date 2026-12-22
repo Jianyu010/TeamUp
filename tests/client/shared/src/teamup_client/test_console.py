@@ -1334,6 +1334,95 @@ def test_room_page_limit_is_validated_on_the_private_listener():
     asyncio.run(scenario())
 
 
+def test_the_loopback_console_refuses_every_private_only_route():
+    # No win32 skip: the plain loopback Console is what the native Windows shell
+    # attaches to, so these refusals are the Windows-side check (#646).
+    async def scenario():
+        async with serve_console(ConsoleReader(sessions, Upstream())) as url:
+            base, secret = url.split("/#")
+            headers = {"Authorization": "Bearer " + secret, "Origin": base}
+            async with httpx.AsyncClient(
+                base_url=base, trust_env=False, headers=headers
+            ) as console:
+                admin = await console.post("/api/admin/session")
+                assert admin.status_code == 404
+                assert admin.json() == {"state": "not_found"}
+
+                limited = await console.get(
+                    f"/api/room?session=primary&room={ROOM}&before=16&limit=20"
+                )
+                assert limited.status_code == 400
+                assert limited.json() == {"state": "invalid_request"}
+
+                forget = await console.post(
+                    "/api/offline-forget", headers={"X-TeamUp-Offline-Grant": "a" * 43}
+                )
+                assert forget.status_code == 404
+                assert forget.json() == {"state": "not_found"}
+
+                previews = await console.get(
+                    f"/api/room-previews?session=primary&room={ROOM}"
+                )
+                assert previews.status_code == 404
+                assert previews.json() == {"state": "not_found"}
+
+        # Signed out, an offline grant cannot open a Workspace on the loopback Console.
+        async with serve_console(None) as url:
+            base, secret = url.split("/#")
+            async with httpx.AsyncClient(
+                base_url=base,
+                trust_env=False,
+                headers={
+                    "Authorization": "Bearer " + secret,
+                    "X-TeamUp-Offline-Grant": "a" * 43,
+                },
+            ) as console:
+                workspace = await console.get("/api/workspace")
+                assert workspace.status_code == 409
+                assert workspace.json() == {"state": "sign_in_required"}
+
+    asyncio.run(scenario())
+
+
+def test_the_loopback_console_forwards_room_reads_without_widening_them():
+    other_room = "8b7d2f2c-6f2a-4f1e-9f0e-2f1c9a4d6b77"
+
+    async def scenario():
+        class RefusingUpstream(Upstream):
+            async def __call__(self, method, path, token, *, query=None):
+                if path == f"/rooms/{other_room}/messages":
+                    raise ClientError("not_found", "Not a member of this room")
+                return await super().__call__(method, path, token, query=query)
+
+        upstream = RefusingUpstream()
+        async with serve_console(ConsoleReader(sessions, upstream)) as url:
+            base, secret = url.split("/#")
+            headers = {"Authorization": "Bearer " + secret}
+            async with httpx.AsyncClient(
+                base_url=base, trust_env=False, headers=headers
+            ) as console:
+                page = await console.get(
+                    f"/api/room?session=primary&room={ROOM}&before=16"
+                )
+                assert page.status_code == 200
+                assert page.json()["state"] == "ready"
+                assert [message["id"] for message in page.json()["messages"]] == ["15"]
+                assert (
+                    "GET",
+                    f"/rooms/{ROOM}/messages",
+                    "backend-secret",
+                    {"before": 16, "limit": 30},
+                ) in upstream.calls
+
+                refused = await console.get(
+                    f"/api/room?session=primary&room={other_room}&before=16"
+                )
+                assert refused.status_code == 200
+                assert refused.json() == {"state": "not_found"}
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize(
     "route,suffix,body",
     [
