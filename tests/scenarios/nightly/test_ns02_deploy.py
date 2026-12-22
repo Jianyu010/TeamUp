@@ -1,6 +1,7 @@
 import asyncio
 import json
 import stat
+import sys
 
 import pytest
 from _stack import (
@@ -114,7 +115,12 @@ def test_client_rejects_untrusted_certificate(ws):
     config.pop("ca_file")
     devs[0].config_path.write_text(json.dumps(config))
     server.start()
-    devs[0].start()
+    devs[0].start(ready_when_endpoint_answers=True)
+    # The opt-in must not hide a broken Client: on Windows the endpoint has to
+    # answer `unavailable`, which is what an untrusted Server produces.
+    assert devs[0].readiness == (
+        "unavailable" if sys.platform == "win32" else "socket"
+    )
 
     async def run():
         async with devs[0].agent() as agent:

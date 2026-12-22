@@ -729,7 +729,16 @@ class _ReadinessFailure:
     )
 
 
-def _wait_for_windows_client(path, previous, proc, key, timeout=20, *, accept=()):
+def _wait_for_windows_client(
+    path,
+    previous,
+    proc,
+    key,
+    timeout=20,
+    *,
+    accept=(),
+    ready_when_endpoint_answers=False,
+):
     from teamup_client.ipc import ClientError, call
 
     now = time.monotonic
@@ -738,9 +747,10 @@ def _wait_for_windows_client(path, previous, proc, key, timeout=20, *, accept=()
     ready = False
     unexpected = False
     interruption = None
+    answered = None
 
     async def attempt():
-        nonlocal last
+        nonlocal last, answered
         stamp = _endpoint_stamp(path)
         if stamp is None:
             return _ReadinessFailure.MISSING
@@ -755,11 +765,15 @@ def _wait_for_windows_client(path, previous, proc, key, timeout=20, *, accept=()
             try:
                 await call(path, key, "binding_status", {})
             except ClientError as error:
-                if error.code == "unauthorized":
+                if ready_when_endpoint_answers:
+                    # A scenario that starts a Client which cannot reach its
+                    # Server still needs the endpoint, not a healthy binding.
+                    answered = error.code
+                elif error.code == "unauthorized":
                     return _ReadinessFailure.DENIED
-                if error.code != "member_identity_changed":
+                elif error.code != "member_identity_changed":
                     return _ReadinessFailure.UNAVAILABLE
-                if error.code not in accept:
+                elif error.code not in accept:
                     return _ReadinessFailure.IDENTITY
         if stamp != _endpoint_stamp(path):
             return _ReadinessFailure.CHANGED
@@ -820,6 +834,8 @@ def _wait_for_windows_client(path, previous, proc, key, timeout=20, *, accept=()
         raise AssertionError(
             f"Timed out after {timeout}s waiting for client socket: {last}"
         )
+    # What the endpoint answered, for a caller that opted into accepting it.
+    return answered or "ok"
 
 
 class Developer:
@@ -924,7 +940,7 @@ class Developer:
     def log(self):
         return self.proc.log
 
-    def start(self, *, accept=()):
+    def start(self, *, accept=(), ready_when_endpoint_answers=False):
         argv, env = command("client", self.bin_dir)
         argv += ["serve", "--config", str(self.config_path)]
         windows = sys.platform == "win32"
@@ -936,11 +952,17 @@ class Developer:
             previous = _endpoint_stamp(self.socket_path)
         self.proc = self.ws.spawn(f"client-{self.name}", argv, env)
         if windows:
-            _wait_for_windows_client(
-                self.socket_path, previous, self.proc, self.binding_key, accept=accept
+            self.readiness = _wait_for_windows_client(
+                self.socket_path,
+                previous,
+                self.proc,
+                self.binding_key,
+                accept=accept,
+                ready_when_endpoint_answers=ready_when_endpoint_answers,
             )
         else:
             wait_for(self.socket_path.is_socket, self.proc, what="client socket")
+            self.readiness = "socket"
         return self
 
     def stop(self):

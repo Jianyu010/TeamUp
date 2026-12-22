@@ -151,6 +151,7 @@ jobs:
       TEAMUP_SHA: ${{ github.sha }}
       TEAMUP_HOST: windows-2025
       TEAMUP_RESULTS_DIR: results/nightly_windows
+      PYTHONUTF8: "1" # the judge reads every results file as UTF-8
     steps:
       - uses: actions/checkout@v4
         with:
