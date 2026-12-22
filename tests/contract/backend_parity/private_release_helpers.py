@@ -231,6 +231,10 @@ class Harness:
         self.session_id = secrets.token_hex(8)
         self.token = secrets.token_urlsafe(24)
         self.received = []
+        config = json.loads(developer.config_path.read_text())
+        config["bindings"][0].update(session_key=self.session_id, harness="claude-code")
+        developer.config_path.write_text(json.dumps(config))
+        developer.harness = self
 
     async def receive(self, reader, writer):
         frames = [json.loads(line) async for line in reader]
@@ -289,12 +293,12 @@ async def peers_for(*, harness=False, secure_private=True):
             config = json.loads(bob.config_path.read_text())
             if sys.platform == "win32":
                 receiver = DshController(bob.config_path.parent)
+                bob.harness = receiver
                 config["dsh_state"] = str(receiver.path)
                 replacement = {"TEAMUP_DSH_SESSION": "replacement"}
             else:
                 receiver = Harness(bob)
                 replacement = {"CLAUDE_CODE_SESSION_ID": "replacement"}
-            bob.harness = receiver
             config["bindings"] = []
             config["installs"] = [
                 {
