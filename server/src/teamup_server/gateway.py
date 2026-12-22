@@ -2029,6 +2029,7 @@ class Gateway:
 
         The shared check can only renew a stream. One that it did not renew, because it
         was denied, opened too late, failed or takes too long, asks for itself.
+        A change ends the wait at once: its frame needs the stream's own check anyway.
         """
         now = asyncio.get_running_loop().time()
         if self._shared_check is None or self._shared_check.done():
@@ -2037,7 +2038,17 @@ class Gateway:
         previous = stream.authorized_at
         remaining = self._shared_check_started + _SHARED_CHECK_SECONDS - now
         if remaining > 0:
-            await asyncio.wait({self._shared_check}, timeout=remaining)
+            changed = asyncio.create_task(stream.changed.wait())
+            try:
+                await asyncio.wait(
+                    {self._shared_check, changed},
+                    timeout=remaining,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                changed.cancel()
+            if stream.changed.is_set():
+                return
         if stream.authorized_at == previous:
             await self._authorize(collaboration, stream)
 

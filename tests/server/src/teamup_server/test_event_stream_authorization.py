@@ -225,6 +225,38 @@ def test_a_stuck_shared_read_leaves_each_stream_to_its_own_check(store, monkeypa
         release.set()
 
 
+def test_a_notification_does_not_wait_for_a_stuck_shared_read(store, monkeypatch):
+    monkeypatch.setattr(gateway_module, "_SHARED_CHECK_SECONDS", 10)
+    token = enroll(store, "notified")
+    member = store.get_member(token)["member_id"]
+    entered, release = Event(), Event()
+
+    async def scenario():
+        streams = Streams(store, monkeypatch)
+
+        def stick(_):
+            entered.set()
+            release.wait(30)
+            return frozenset()
+
+        streams.shared_read = stick
+        frames = streams.gateway._event_frames(store, token, store.inbox_changes(token))
+        assert await anext(frames) == ": ready\n\n"
+        notified = asyncio.ensure_future(anext(frames))
+        assert await asyncio.to_thread(entered.wait, 10)
+        streams.own.clear()
+        store._notify([member])
+        assert await asyncio.wait_for(notified, 3) == "event: inbox_changed\ndata: {}\n\n"
+        assert streams.own == [token]  # the frame still needed the stream's own check
+        release.set()
+        await frames.aclose()
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        release.set()
+
+
 def test_a_stream_missing_from_the_shared_answer_checks_itself(store, monkeypatch):
     """A stream that opened after the read began is absent from it, denied or not."""
     tokens = [enroll(store, name) for name in ("denied", "kept")]
