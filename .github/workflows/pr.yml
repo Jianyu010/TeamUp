@@ -559,6 +559,8 @@ jobs:
           # A tool call or wake wait still running after 4 s logs the Server's and
           # Client's stacks: function names and lines, never values (#640).
           TEAMUP_TEST_SERVER_STALL_DUMP: "1"
+          # Uploaded with the logs, so a stall in a test that passes is kept too.
+          TEAMUP_TEST_STALL_DUMP_LOG: ${{ github.workspace }}/results/windows-st.stalls.log
         run: |
           set -euo pipefail
           mkdir -p results
@@ -623,6 +625,8 @@ jobs:
           # A tool call or wake wait still running after 4 s logs the Server's and
           # Client's stacks: function names and lines, never values (#640).
           TEAMUP_TEST_SERVER_STALL_DUMP: "1"
+          # Uploaded with the logs, so a stall in a test that passes is kept too.
+          TEAMUP_TEST_STALL_DUMP_LOG: ${{ github.workspace }}/results/windows-st-cross.stalls.log
         run: |
           set -euo pipefail
           mkdir -p results
@@ -687,6 +691,8 @@ jobs:
           # A tool call or wake wait still running after 4 s logs the Server's and
           # Client's stacks: function names and lines, never values (#640).
           TEAMUP_TEST_SERVER_STALL_DUMP: "1"
+          # Uploaded with the logs, so a stall in a test that passes is kept too.
+          TEAMUP_TEST_STALL_DUMP_LOG: ${{ github.workspace }}/results/windows-contract.stalls.log
         run: |
           set -uo pipefail
           mkdir -p results

@@ -61,8 +61,10 @@ async def run(root, port):
 
 
 def test_a_slow_tool_call_puts_the_blocked_server_frame_in_the_report(
-    monkeypatch, capsys
+    monkeypatch, capsys, tmp_path
 ):
+    kept = tmp_path / "stalls.log"
+    monkeypatch.setenv("TEAMUP_TEST_STALL_DUMP_LOG", str(kept))
     monkeypatch.setenv("TEAMUP_TEST_SERVER_STALL_DUMP", "1")
     monkeypatch.setattr(test_loop, "STALL_DUMP_AFTER", 1.0)
     short = None if sys.platform == "win32" else "/tmp"  # Unix socket path limit
@@ -80,6 +82,13 @@ def test_a_slow_tool_call_puts_the_blocked_server_frame_in_the_report(
     assert "in _transaction" in report
     assert "in submit_room_command" in report
     assert PRIVATE_NAME not in report
+    # A test that recovers and passes shows no output, so the file is what remains.
+    log = kept.read_text(encoding="utf-8")
+    assert "=== tests/integration/test_stall_dump_on_slow_call.py::test_a_slow_tool_call" in log
+    assert "teamup_create_room still running after 1s" in log
+    assert "--- -m teamup_server.main" in log and "--- -m teamup_client.main" in log
+    assert "in submit_room_command" in log
+    assert PRIVATE_NAME not in log
 
 
 def test_processes_are_not_watched_without_the_flag(monkeypatch, tmp_path):

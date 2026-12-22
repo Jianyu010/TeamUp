@@ -6,6 +6,9 @@ for that file to appear, writes every thread's stack to ``<trigger>.out`` and to
 stderr, then removes the trigger. The test creates the file while a request is
 still stalled, so there is no fixed timer and no signal (Windows has no usable
 one). A dump holds file names, line numbers and function names, never values.
+
+With ``TEAMUP_TEST_STALL_DUMP_LOG`` set, every dump is also appended to that file.
+pytest hides a passing test's output, so a stall that recovers shows only there.
 """
 
 import faulthandler
@@ -16,6 +19,7 @@ import time
 
 FLAG = "TEAMUP_TEST_SERVER_STALL_DUMP"
 TRIGGER_ENV = "TEAMUP_TEST_SERVER_STALL_TRIGGER"
+LOG_ENV = "TEAMUP_TEST_STALL_DUMP_LOG"
 POLL_SECONDS = 0.05
 
 
@@ -30,6 +34,14 @@ def dump(trigger):
         output.write(header)
         output.flush()
         faulthandler.dump_traceback(file=output, all_threads=True)
+    if kept := os.environ.get(LOG_ENV):
+        # "-m teamup_server.main": which program this is, without its arguments.
+        program = " ".join(sys.orig_argv[1:3]) if "-m" in sys.orig_argv[1:2] else "-c"
+        with open(f"{trigger}.out", encoding="utf-8") as output:
+            text = f"--- {program}, pid {os.getpid()}: {output.read()}\n"
+        # One write, because several processes append to this file.
+        with open(kept, "a", encoding="utf-8") as log:
+            log.write(text)
 
 
 def consume(trigger):

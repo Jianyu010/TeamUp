@@ -8,7 +8,7 @@ import os
 import sys
 import threading
 from collections import deque
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from time import monotonic, sleep
 
@@ -34,6 +34,8 @@ _STDERR_TAIL_BYTES = 4000
 # The test-only stall watcher for a child process; see _stall_watch/sitecustomize.py.
 STALL_DUMP_FLAG = "TEAMUP_TEST_SERVER_STALL_DUMP"
 STALL_TRIGGER_ENV = "TEAMUP_TEST_SERVER_STALL_TRIGGER"
+# Every dump is also appended to this file, if set, with the test that asked for it.
+STALL_LOG_ENV = "TEAMUP_TEST_STALL_DUMP_LOG"
 STALL_WATCH = Path(__file__).resolve().parents[2] / "_stall_watch"
 # How long a failing test waits for the child to write its stacks. It runs only
 # after a request has already timed out, so it changes no test budget.
@@ -48,16 +50,20 @@ def stall_dump_armed():
 def stall_watch_env(env, trigger):
     """``env`` for a child that dumps its stacks when ``trigger`` appears."""
     path = env.get("PYTHONPATH")
+    kept = os.environ.get(STALL_LOG_ENV)
     return env | {
         "PYTHONPATH": os.pathsep.join(filter(None, (path, str(STALL_WATCH)))),
         STALL_DUMP_FLAG: "1",
         STALL_TRIGGER_ENV: str(trigger),
-    }
+    } | ({STALL_LOG_ENV: kept} if kept else {})
 
 
 def request_stack_dump(trigger):
     """Ask the child for its stacks and return them, or say why there are none."""
     trigger, output = Path(trigger), Path(f"{trigger}.out")
+    if kept := os.environ.get(STALL_LOG_ENV):
+        with suppress(OSError), open(kept, "a", encoding="utf-8") as log:
+            log.write(f"=== {os.environ.get('PYTEST_CURRENT_TEST')}\n")
     try:
         output.unlink(missing_ok=True)
         trigger.touch()
