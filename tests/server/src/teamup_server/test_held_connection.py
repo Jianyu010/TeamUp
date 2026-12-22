@@ -481,6 +481,34 @@ def test_the_server_exits_with_5_when_an_idle_stop_cannot_release(
         assert stopped.value.code == 5
 
 
+@pytest.mark.parametrize("fails", [False, True])
+@pytest.mark.parametrize("command", ["accounts", "reconcile-restore", "rotate-sync-generation"])
+def test_a_command_that_cannot_release_the_database_exits_with_5(
+    database, tmp_path, monkeypatch, capsys, command, fails
+):
+    ledger = tmp_path / "ledger.jsonl"
+    Collaboration(database, {}, reconciliation_ledger_path=ledger).close()
+    ledger.touch()
+    arguments = {
+        "accounts": ["accounts", "--db", str(database), "list"],
+        "reconcile-restore": [command, "--db", str(database), "--ledger", str(ledger)],
+        "rotate-sync-generation": [command, "--db", str(database)],
+    }[command]
+    storage = Storage(database)
+    if fails:
+        monkeypatch.setattr(storage, "close", broken_release)
+    monkeypatch.setattr(server_main, "_require_windows_database", lambda *_, **__: {})
+    monkeypatch.setattr(server_main, "_storage_guard", lambda setup: storage)
+    monkeypatch.setattr(sys, "argv", ["teamup-server", *arguments])
+    with pytest.raises(SystemExit) if fails else nullcontext() as stopped:
+        server_main.main()
+    if fails:
+        assert stopped.value.code == 5
+    if command == "reconcile-restore":
+        # The work was done before the release, and the summary still says so.
+        assert capsys.readouterr().out.startswith("{")
+
+
 def stop_once_started(server):
     deadline = time.monotonic() + 30
     while not server.started and time.monotonic() < deadline:
