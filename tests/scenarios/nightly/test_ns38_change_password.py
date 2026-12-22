@@ -1,15 +1,95 @@
-"""Exercise the desktop password flow with installed Client and Server processes."""
+"""Exercise the password change with installed Client and Server processes.
+
+POSIX drives it through the desktop Console's private route. Native Windows has no
+desktop Console and no offline grant (``docs/modules/client-console.md:176``), so it
+drives the account endpoint the Console forwards to
+(``docs/modules/account-login-v1.md``#self-service-password-change-355) and checks
+the same outcome on the plain loopback Console.
+"""
+
+import sys
 
 import pytest
 
 from tests.scenarios._desktop_offline import WORKSPACE, grant_header, live, sign_in
 from tests.scenarios._room_sync import room_sync_stack
-from tests.scenarios._scenario_browser import console_listener
+from tests.scenarios._scenario_browser import console_listener, console_login
 from tests.scenarios._stack import new_secret
+
+
+def supported_password_change(ws, workspace_venv):
+    """The account endpoint, with the outcome checked on the loopback Console."""
+    with (
+        room_sync_stack(ws, workspace_venv) as stack,
+        console_listener(stack.first_reader) as (console, _),
+    ):
+        console_login(console, stack.account, stack.password)
+        other = stack.api.call(
+            "POST",
+            "/v1/auth/login",
+            json={"username": stack.account, "password": stack.password},
+        )["access_token"]
+        changer = stack.api.call(
+            "POST",
+            "/v1/auth/login",
+            json={"username": stack.account, "password": stack.password},
+        )["access_token"]
+        new_password = new_secret()
+
+        def change(current):
+            return stack.api.call(
+                "POST",
+                "/v1/auth/password",
+                changer,
+                json={"current_password": current, "new_password": new_password},
+            )
+
+        assert (
+            stack.api.call(
+                "POST",
+                "/v1/auth/password",
+                changer,
+                json={
+                    "current_password": new_secret(),
+                    "new_password": new_password,
+                },
+                error="unauthorized",
+            )
+            == 401
+        )
+        assert console.get("/api/login").json()["state"] == "ready"
+        assert change(stack.password) == {"state": "ready"}
+        # Every human session ends.
+        assert (
+            stack.api.call(
+                "GET",
+                "/v1/auth/capabilities?include_session_status=true",
+                other,
+                error="session_revoked",
+            )
+            == 401
+        )
+        # The old password stops working and the new one signs in.
+        assert (
+            stack.api.call(
+                "POST",
+                "/v1/auth/login",
+                json={"username": stack.account, "password": stack.password},
+                error="unauthorized",
+            )
+            == 401
+        )
+        console_login(console, stack.account, new_password)
+        # The agent's credentials and grants are unchanged.
+        agent = stack.api.call("GET", "/v1/members/me", stack.reader.token)
+        assert agent["member_id"] == stack.reader.member_id
 
 
 @pytest.mark.scenario("NS-38", "Changing a password ends human sessions and preserves the agent")
 def test_desktop_password_change(ws, workspace_venv):
+    if sys.platform == "win32":
+        supported_password_change(ws, workspace_venv)
+        return
     with (
         room_sync_stack(ws, workspace_venv, desktop=True) as stack,
         console_listener(stack.first_reader, desktop=True) as (desktop, _),
