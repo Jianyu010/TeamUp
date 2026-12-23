@@ -313,6 +313,7 @@ The Windows lane is off unless a workflow turns it on, and results are then exac
 
 The `3 · Windows …` pull request jobs (see [README.md](README.md)) must cover what the Linux layer 3 jobs cover, by the rule above, applied to pytest node IDs. `python3 -m scripts.ci.windows_pytest coverage` applies it by calling the same shared function, `results.windows_coverage`.
 
+- **Test files.** Every Windows layer 3 pytest job keeps its temporary files, including the test databases, on the runner's `D:` drive, through `python -m scripts.ci.windows_pytest use-fast-drive`. A single flush to `C:` can stall for seconds, long enough to time out a healthy Client. A runner without `D:` uses `C:` and prints a warning.
 - **Outcome files.** Every Linux and Windows layer 3 pytest job runs `python -m pytest -p scripts.ci.pytest_outcomes --outcomes-file <path>`. The plugin writes one JSON line per test phase, with `nodeid`, `when` and `outcome`. A test's result is the worst of its phases:
   - a pass in every phase is `pass`;
   - `xfail` and a skip are `skip`;
