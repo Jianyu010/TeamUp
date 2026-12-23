@@ -310,9 +310,9 @@ def test_a_heartbeat_uses_one_transaction_and_counts_for_the_current_binding(
     token, _, beat = heartbeats
     transaction, opened = store._transaction, []
 
-    def counting(*, write=False):
+    def counting(*, write=False, **options):
         opened.append(write)
-        return transaction(write=write)
+        return transaction(write=write, **options)
 
     monkeypatch.setattr(store, "_transaction", counting)
     response = beat()
