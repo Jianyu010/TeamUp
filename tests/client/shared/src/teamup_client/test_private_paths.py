@@ -7,6 +7,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from teamup_client._local import LocalError, private_file
 from teamup_client._private_paths import (
     INHERIT_ONLY_ACE,
     OWNER_RIGHTS_SID,
@@ -156,6 +157,17 @@ def test_the_decision_accepts_an_administrators_owner_with_an_entry_for_the_user
     assert (
         decide_private_path(
             "S-1-5-32-544", [Ace(USER), Ace("S-1-5-18")], USER
+        )
+        is None
+    )
+
+
+def test_the_decision_accepts_a_user_owner_with_owner_rights_and_trusted_entries():
+    assert (
+        decide_private_path(
+            USER,
+            [Ace(OWNER_RIGHTS_SID), Ace("S-1-5-18"), Ace("S-1-5-32-544")],
+            USER,
         )
         is None
     )
@@ -325,12 +337,18 @@ def test_owner_rights_does_not_excuse_a_foreign_owner(monkeypatch):
 @windows_only
 def test_the_documented_icacls_commands_make_a_shared_folder_private():
     folder = _localappdata_folder()
+    path = folder / "config.json"
     try:
-        # An entry added directly, which /inheritance:r alone would not remove.
+        path.write_text("{}", encoding="utf-8")
+        # Entries added directly, which /inheritance:r alone would not remove:
+        # one on the folder and one on a file inside it, which is what /T is for.
         _grant_users_read(folder)
+        _grant_users_read(path)
         with pytest.raises(PrivatePathError) as error:
             require_private_path(folder, directory=True)
         assert error.value.category == "private_path_acl_unsafe"
+        with pytest.raises(LocalError):
+            private_file(path)
         account = _account()
         # These two commands are the ones the Windows guide documents.
         for command in (
@@ -354,6 +372,8 @@ def test_the_documented_icacls_commands_make_a_shared_folder_private():
             )
             assert result.returncode == 0, result.stdout + result.stderr
         assert require_private_path(folder, directory=True) == folder
+        fd = private_file(path)
+        os.close(fd)
     finally:
         shutil.rmtree(folder, ignore_errors=True)
 
