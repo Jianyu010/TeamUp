@@ -26,6 +26,7 @@ import httpx
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
+from tests._cleanup import remove_folder
 from tests._env import (
     PROCESS_START_TIMEOUT,
     assert_isolated_drivers,
@@ -289,7 +290,7 @@ class Workspace:
         for proc in reversed(self.procs):
             with suppress(Exception):
                 proc.stop()
-        shutil.rmtree(self.root, ignore_errors=True)
+        remove_folder(self.root)
 
 
 # Server ----------------------------------------------------------------------
@@ -729,12 +730,15 @@ def _wait_for_windows_public_client(path, previous, proc, argv, config_path, env
         stamp = _endpoint_stamp(path)
         if stamp is None or stamp == previous:
             return False
-        result = run_process(
-            [*argv, "sessions", *args],
-            env=clean_env() | env,
-            capture_output=True,
-            timeout=15,
-        )
+        try:
+            result = run_process(
+                [*argv, "sessions", *args],
+                env=clean_env() | env,
+                capture_output=True,
+                timeout=15,
+            )
+        except subprocess.TimeoutExpired:
+            return False  # A slow answer is not a ready Client. Ask again until the deadline.
         return result.returncode == 0 and stamp == _endpoint_stamp(path)
 
     wait_for(ready, proc, timeout, "a listening Client daemon")
@@ -961,7 +965,7 @@ class Developer:
         self.proc = self.ws.spawn(f"client-{self.name}", argv, env)
         if windows and not self.bindings:
             # An install-backed Client has no binding to probe: ask the owner CLI
-            # for a live IPC answer, as Installation.start does.
+            # for a live IPC answer without fabricating a harness session.
             base, base_env = command("client", self.bin_dir)
             self.readiness = _wait_for_windows_public_client(
                 self.socket_path,

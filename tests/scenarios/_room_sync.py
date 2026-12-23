@@ -34,6 +34,8 @@ class LoopbackRelay:
         self._lock = threading.Lock()
         self._pause = None
         self._member_override = None
+        # A Server that predates the session status check ignores its parameter.
+        self.without_session_status = False
         relay = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -122,6 +124,8 @@ class LoopbackRelay:
         request = urlsplit(handler.path)
         params = parse_qs(request.query)
         query = {key: values[0] for key, values in params.items()}
+        if self.without_session_status:
+            params.pop("include_session_status", None)
         if not self.online.is_set():
             # Closing before any response bytes simulates a transport outage.
             self.record(Exchange(handler.command, request.path, query, None))
@@ -339,10 +343,12 @@ class RoomSyncStack:
 
 
 @contextmanager
-def room_sync_stack(ws, bin_dir=None, *, desktop=False, forward_events=False):
+def room_sync_stack(
+    ws, bin_dir=None, *, desktop=False, forward_events=False, server_args=()
+):
     password, writer_password, key = new_secret(), new_secret(), new_secret()
     # The legacy key stays for scenarios that enroll an outsider without an account.
-    server = Server(ws, {"writer": key}, bin_dir=bin_dir)
+    server = Server(ws, {"writer": key}, bin_dir=bin_dir, server_args=server_args)
     account_cli(server, "create", RoomSyncStack.account, password=password)
     account_cli(
         server, "create", RoomSyncStack.writer_account, password=writer_password

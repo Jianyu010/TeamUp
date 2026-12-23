@@ -2,6 +2,7 @@ import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime, timedelta
+from time import time
 from uuid import uuid4
 
 import pytest
@@ -51,11 +52,13 @@ def test_only_the_owning_account_can_rename_or_retire(lifecycle):
     path = f"/v1/members/{member_id}"
     role = {"role_description": "QA · Accounts"}
     other = login_token(client, "bob", PASSWORD)
+    since = int(time())
     console = token_from_login(
         client.post(
             "/v1/auth/login",
             json={"username": "alice", "password": PASSWORD, "purpose": "console"},
-        )
+        ),
+        since,
     )
 
     for method, url, body in (
@@ -142,11 +145,13 @@ def test_retirement_discards_pending_delivery_and_preserves_history(lifecycle):
 
     store.grant_console_read("bob")
     store.grant_transcript_read("bob", room_id)
+    since = int(time())
     console = token_from_login(
         client.post(
             "/v1/auth/login",
             json={"username": "bob", "password": PASSWORD, "purpose": "console"},
-        )
+        ),
+        since,
     )
     retire = f"/v1/members/{member_id}/retire"
     headers = auth(credential("target")) | {"Accept": "text/event-stream"}

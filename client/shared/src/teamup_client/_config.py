@@ -162,7 +162,7 @@ def _socket_path(value, name="socket_path"):
     return socket_path
 
 
-def _parse(path, data):
+def _parse(path, data, *, load_trust=True):
     socket_path = _socket_path(data["socket_path"])
     server_url = server_origin(data["server_url"])
     server_socket = None
@@ -266,7 +266,12 @@ def _parse(path, data):
             raise ConfigError("Invalid ca_file")
         ca_file = path.parent / data["ca_file"]
     try:
-        tls = ssl.create_default_context(cafile=ca_file)
+        # An empty client context trusts no certificate, so it can never connect by mistake.
+        tls = (
+            ssl.create_default_context(cafile=ca_file)
+            if load_trust
+            else ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        )
     except (OSError, ValueError):
         raise ConfigError("Could not load the TLS trust configuration") from None
     notify_command, codex_command, antigravity_command = (
@@ -431,20 +436,26 @@ def canonical_profile_path(path):
     return Path(os.fsdecode(raw.partition(b"\0")[0]))
 
 
-def read_config(path):
-    """Parse the configuration without taking the Client lock (read-only use)."""
+def read_config(path, *, load_trust=True):
+    """Parse the configuration without taking the Client lock (read-only use).
+
+    Loading the trusted certificates is slow, above all on Windows. A caller that
+    only reads settings passes ``load_trust=False`` and gets a ``tls`` context that
+    trusts nothing. ``ca_file`` is then not opened.
+    """
     data, _ = _read(path)
-    return _parse(path, data)
+    return _parse(path, data, load_trust=load_trust)
 
 
-def read_locked_profile(path, socket_path):
+def read_locked_profile(path, socket_path, *, load_trust=True):
     """Read and parse a profile without taking the endpoint lock.
 
     The caller keeps whatever lock it already holds; this function only reads,
-    parses and checks that the configured socket path is unchanged.
+    parses and checks that the configured socket path is unchanged. ``load_trust``
+    is the same as for ``read_config``.
     """
     data, contents = _read(path)
-    config = _parse(path, data)
+    config = _parse(path, data, load_trust=load_trust)
     if config.socket_path != socket_path:
         raise ConfigError("Client socket path changed while opening the configuration")
     return config, data, contents

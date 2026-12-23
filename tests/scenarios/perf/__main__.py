@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 import json
+import math
 import os
 import shutil
 import signal
@@ -9,9 +10,10 @@ import sys
 import tempfile
 import time
 import traceback
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
+from tests._env import minimal_env
 from tests.scenarios import _results, _stack
 from tests.scenarios.perf.benchmarks import BENCHMARKS, BenchmarkFailure
 
@@ -30,6 +32,15 @@ LIMITS = {
 }
 # Below this the remaining budget cannot start a benchmark at all.
 MINIMUM_START = 60
+
+
+def benchmark_limit(id_, suite):
+    # A hang guard must cover the sum of internal deadlines plus setup.
+    # It never decides performance. NP-28 starts a Server and Client for
+    # each of three loads, each with 180 s nightly or 300 s weekly.
+    if id_ == "NP-28":
+        return 1200 if suite == "weekly" else 720
+    return LIMITS.get(id_, DEFAULT_LIMIT)
 
 
 def _id_list(name):
@@ -77,7 +88,10 @@ def benchmark_registry(profile):
             | WARM_ROOM_RECOVERY
             | PRIVATE_PRESSURE_BENCHMARKS
         )
-        weekly["NP-27"] = ("Concurrent ping delivery across member handoffs", binding_swap)
+        weekly["NP-27"] = (
+            "Concurrent ping delivery across member handoffs",
+            binding_swap,
+        )
         return dict(sorted(weekly.items()))
     return BENCHMARKS | {
         key: value for key, value in sorted(scaled.items()) if key != "NP-10"
@@ -95,139 +109,151 @@ async def run_one(runner, quick, profile):
         ws.close()
 
 
-def _kernel32():
-    """The Windows API entry points this module uses, with their real types."""
-    import ctypes
-    from ctypes import wintypes
-
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
-    kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPWSTR]
-    kernel32.SetInformationJobObject.restype = wintypes.BOOL
-    kernel32.SetInformationJobObject.argtypes = [
-        wintypes.HANDLE,
-        ctypes.c_int,
-        ctypes.c_void_p,
-        wintypes.DWORD,
-    ]
-    kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
-    kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
-    kernel32.TerminateJobObject.restype = wintypes.BOOL
-    kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
-    kernel32.OpenProcess.restype = wintypes.HANDLE
-    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-    kernel32.CloseHandle.restype = wintypes.BOOL
-    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-    return kernel32
-
-
-def _windows_job():
-    """A Job Object that dies with its handle, so no descendant is left behind."""
-    try:
-        import ctypes
-        from ctypes import wintypes
-
-        class Basic(ctypes.Structure):
-            _fields_ = [
-                ("PerProcessUserTimeLimit", ctypes.c_int64),
-                ("PerJobUserTimeLimit", ctypes.c_int64),
-                ("LimitFlags", wintypes.DWORD),
-                ("MinimumWorkingSetSize", ctypes.c_size_t),
-                ("MaximumWorkingSetSize", ctypes.c_size_t),
-                ("ActiveProcessLimit", wintypes.DWORD),
-                ("Affinity", ctypes.c_size_t),
-                ("PriorityClass", wintypes.DWORD),
-                ("SchedulingClass", wintypes.DWORD),
-            ]
-
-        class IoCounters(ctypes.Structure):
-            _fields_ = [
-                ("ReadOperationCount", ctypes.c_uint64),
-                ("WriteOperationCount", ctypes.c_uint64),
-                ("OtherOperationCount", ctypes.c_uint64),
-                ("ReadTransferCount", ctypes.c_uint64),
-                ("WriteTransferCount", ctypes.c_uint64),
-                ("OtherTransferCount", ctypes.c_uint64),
-            ]
-
-        class Extended(ctypes.Structure):
-            _fields_ = [
-                ("BasicLimitInformation", Basic),
-                ("IoInfo", IoCounters),
-                ("ProcessMemoryLimit", ctypes.c_size_t),
-                ("JobMemoryLimit", ctypes.c_size_t),
-                ("PeakProcessMemoryUsed", ctypes.c_size_t),
-                ("PeakJobMemoryUsed", ctypes.c_size_t),
-            ]
-
-        kernel32 = _kernel32()
-        job = kernel32.CreateJobObjectW(None, None)
-        if not job:
-            return None
-        limits = Extended()
-        limits.BasicLimitInformation.LimitFlags = 0x2000  # KILL_ON_JOB_CLOSE
-        # JobObjectExtendedLimitInformation
-        if not kernel32.SetInformationJobObject(
-            job, 9, ctypes.byref(limits), ctypes.sizeof(limits)
-        ):
-            kernel32.CloseHandle(job)
-            return None
-        return job
-    except (OSError, AttributeError, ValueError):
-        return None
-
-
-def _spawn(argv, handle):
-    """Start a benchmark process so that everything it starts can be stopped."""
-    if os.name != "nt":
-        return subprocess.Popen(
-            argv, stdout=handle, stderr=subprocess.STDOUT, start_new_session=True
-        ), None
-    job = _windows_job()
-    proc = subprocess.Popen(argv, stdout=handle, stderr=subprocess.STDOUT)
-    if job is not None:
-        kernel32 = _kernel32()
-        # PROCESS_SET_QUOTA | PROCESS_TERMINATE
-        process = kernel32.OpenProcess(0x0100 | 0x0001, False, proc.pid)
-        if process and kernel32.AssignProcessToJobObject(job, process):
-            kernel32.CloseHandle(process)
+def child_env(home):
+    keys = (
+        "TEAMUP_SHA",
+        "TEAMUP_HOST",
+        "TEAMUP_VERSION",
+        "TEAMUP_SCENARIO_TMPDIR",
+        "TEAMUP_PRIVATE_PRESSURE_SEED",
+        "TEAMUP_CHROMIUM",
+        "TEAMUP_REQUIRE_BROWSER",
+        "PLAYWRIGHT_BROWSERS_PATH",
+        "PYTHONUTF8",
+    )
+    extra = {key: os.environ[key] for key in keys if key in os.environ}
+    # Keep the browser installation discoverable without sharing a user profile.
+    if "PLAYWRIGHT_BROWSERS_PATH" not in extra:
+        if sys.platform == "win32":
+            cache = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData/Local"))
+        elif sys.platform == "darwin":
+            cache = Path.home() / "Library/Caches"
         else:
-            if process:
-                kernel32.CloseHandle(process)
-            kernel32.CloseHandle(job)
-            job = None
-    return proc, job
+            cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
+        extra["PLAYWRIGHT_BROWSERS_PATH"] = str(cache / "ms-playwright")
+    extra["PYTHONIOENCODING"] = "utf-8"
+    extra["PYTHONUNBUFFERED"] = "1"
+    return minimal_env(extra, home=home)
 
 
-def _terminate(proc, job=None):
-    """Stop a benchmark process and everything it started."""
-    if job is not None:
-        kernel32 = _kernel32()
-        kernel32.TerminateJobObject(job, 1)
-        kernel32.CloseHandle(job)
-    elif os.name == "nt":
-        # Without a Job Object a grandchild whose parent already exited survives.
+def _warn_images(images):
+    if images:
         print(
-            "::warning::no Job Object for the benchmark process; "
-            "taskkill /T can leave a descendant behind",
+            "::warning::Stopping benchmark processes: " + ", ".join(sorted(images)),
             flush=True,
         )
-        subprocess.run(
-            ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
-            capture_output=True,
-            check=False,
-        )
-    else:
-        with suppress(ProcessLookupError):
-            os.killpg(proc.pid, signal.SIGKILL)
-    with suppress(subprocess.TimeoutExpired):
-        proc.wait(timeout=30)
+
+
+@contextmanager
+def _spawn(argv, handle, env):
+    if os.name == "nt":
+        # Use the same suspended start and kill-on-close Job Object as integration.
+        from tests.integration._windows_server import process_tree
+
+        with process_tree(
+            argv,
+            stdout=handle,
+            stderr=subprocess.STDOUT,
+            env=env,
+            report_images=_warn_images,
+        ) as proc:
+            yield proc
+        return
+    proc = subprocess.Popen(
+        argv, stdout=handle, stderr=subprocess.STDOUT, env=env, start_new_session=True
+    )
+    try:
+        yield proc
+    finally:
+        # The leader may already have exited while a grandchild is still running.
+        with suppress(ProcessLookupError, PermissionError):
+            os.killpg(proc.pid, 0)
+            try:
+                listing = subprocess.run(
+                    ["ps", "-axo", "pgid=,comm="],
+                    capture_output=True,
+                    timeout=3,
+                    env=env,
+                    text=True,
+                    errors="replace",
+                    check=False,
+                )
+                _warn_images(
+                    {
+                        Path(line.split(None, 1)[1]).name
+                        for line in listing.stdout.splitlines()
+                        if len(line.split(None, 1)) == 2
+                        and line.split(None, 1)[0] == str(proc.pid)
+                    }
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            finally:
+                os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait(timeout=5)
+
+
+def _read_child(out, id_, suite, code):
+    # Return the origin of the detail separately. A child cannot opt its
+    # private output into the CI log by imitating a runner error.
+    try:
+        document = json.loads(out.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "error", f"child exited {code} without a readable result", [], True
+    if not isinstance(document, dict) or document.get("suite") != suite:
+        return "error", "child reported the wrong suite", [], True
+    rows = document.get("scenarios")
+    if not isinstance(rows, list) or len(rows) != 1:
+        return "error", "child must report exactly one scenario", [], True
+    row = rows[0]
+    if not isinstance(row, dict) or row.get("id") != id_:
+        return "error", f"child reported the wrong ID for {id_}", [], True
+    metrics = document.get("metrics")
+    if not isinstance(metrics, list) or not all(
+        isinstance(m, dict)
+        and {"id", "name", "labels", "unit"} <= m.keys()
+        and isinstance(m.get("stats"), dict)
+        and {"n", "p50", "p95", "p99", "max"} <= m["stats"].keys()
+        for m in metrics
+    ):
+        return "error", "child reported invalid metrics", [], True
+    status = row.get("status")
+    if status not in ("pass", "fail", "error"):
+        return "error", "child reported an invalid status", [], True
+    if status == "pass" and code != 0:
+        return "error", f"child exited {code} after reporting a pass", metrics, True
+    return status, str(row.get("detail") or ""), metrics, False
+
+
+def _print_lines(id_, text, byte_limit, line_limit):
+    lines = text.splitlines()[-line_limit:]
+    bounded = "\n".join(lines).encode("utf-8", "replace")[-byte_limit:]
+    for line in bounded.decode("utf-8", "ignore").splitlines():
+        print(f"{id_} | {line}", flush=True)
+
+
+def _failure_log(id_, status, detail, log, *, runner_detail=False):
+    # Only the runner can describe a private child's failure, except for
+    # NP-29's sanitized seed line. Never expose these workspace logs.
+    private = id_ in {"NP-22", "NP-23", "NP-24", "NP-25", "NP-26", "NP-29"}
+    if runner_detail or not private:
+        _print_lines(id_, detail, 2000, 24)
+    elif id_ == "NP-29" and status == "fail" and detail.startswith("NP-29 seed="):
+        _print_lines(id_, detail.splitlines()[0], 2000, 1)
+    if private:
+        return
+    with log.open("rb") as stream:
+        offset = max(0, log.stat().st_size - 16000)
+        stream.seek(offset)
+        if offset:
+            stream.readline()  # discard a partial line that may omit a field name
+        tail = stream.read().decode("utf-8", errors="replace")
+    _print_lines(id_, tail, 4000, 48)
 
 
 def run_in_child(id_, suite, quick, workdir, limit, clipped=False):
     """Run one benchmark in its own process; return (status, detail, took, metrics)."""
     out = workdir / f"{id_}.json"
-    log = workdir / f"{id_}.log"
     argv = [
         sys.executable,
         "-m",
@@ -243,31 +269,18 @@ def run_in_child(id_, suite, quick, workdir, limit, clipped=False):
     if quick:
         argv.append("--quick")
     started = time.monotonic()
-    with log.open("wb") as handle:
-        proc, job = _spawn(argv, handle)
     timed_out = False
-    try:
-        code = proc.wait(timeout=limit)
-    except subprocess.TimeoutExpired:
-        _terminate(proc, job)
-        code, timed_out = None, True
-    took = time.monotonic() - started
-
-    metrics = []
-    status = "error"
-    detail = f"the benchmark process exited with status {code}"
-    if out.exists():
+    env = child_env(workdir / f"{id_}-home")
+    log = workdir / f"{id_}.log"
+    with log.open("wb") as handle, _spawn(argv, handle, env) as proc:
         try:
-            document = json.loads(out.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            detail = "the benchmark wrote no readable results"
-        else:
-            metrics = document.get("metrics") or []
-            rows = document.get("scenarios") or []
-            if rows:
-                status = str(rows[0].get("status") or "error")
-                detail = str(rows[0].get("detail") or "")
+            code = proc.wait(timeout=max(0, limit - (time.monotonic() - started)))
+        except subprocess.TimeoutExpired:
+            code, timed_out = None, True
+    took = time.monotonic() - started
+    status, detail, metrics, runner_detail = _read_child(out, id_, suite, code)
     if timed_out:
+        runner_detail = True
         reason = (
             f"stopped at the run's remaining budget ({limit:.0f}s)"
             if clipped
@@ -275,12 +288,15 @@ def run_in_child(id_, suite, quick, workdir, limit, clipped=False):
         )
         status = "error"
         detail = f"{reason} after {took:.0f}s with {len(metrics)} checkpointed metrics"
+    # Keep the verdict separate from child logs, which may contain private data.
     if status != "pass":
-        detail = f"{detail}\n{log.read_text(errors='replace')[-1500:]}".strip()
+        _failure_log(id_, status, detail, log, runner_detail=runner_detail)
     return status, detail, took, metrics
 
 
 def main(argv=None):
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="backslashreplace")
     parser = argparse.ArgumentParser(prog="python -m tests.scenarios.perf")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--suite", choices=("nightly", "weekly"), default="nightly")
@@ -289,16 +305,22 @@ def main(argv=None):
     parser.add_argument(
         "--budget",
         type=float,
-        help="stop starting benchmarks once this many seconds have been spent",
+        help="cap the current child and all remaining benchmarks at this total time",
     )
     parser.add_argument("--child", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.budget is not None and (not math.isfinite(args.budget) or args.budget < 0):
+        parser.error("--budget must be a finite non-negative number")
     out = args.out or _results.results_dir() / args.suite / "perf.json"
     benchmarks = benchmark_registry(args.suite)
     # One list holds NS and NP ids; drop or keep the ones this runner owns and
     # ignore the rest.
-    excluded = _id_list("TEAMUP_SCENARIO_EXCLUDE")
-    only = _id_list("TEAMUP_SCENARIO_ONLY")
+    if args.child and (not args.only or "," in args.only or not args.only.strip()):
+        parser.error("a child requires exactly one --only ID")
+    excluded = set() if args.child else _id_list("TEAMUP_SCENARIO_EXCLUDE")
+    only = set() if args.child else _id_list("TEAMUP_SCENARIO_ONLY")
+    if only and excluded:
+        parser.error("TEAMUP_SCENARIO_ONLY and TEAMUP_SCENARIO_EXCLUDE conflict")
     dropped = sorted(excluded & benchmarks.keys())
     if dropped:
         print(f"dropped by TEAMUP_SCENARIO_EXCLUDE: {', '.join(dropped)}", flush=True)
@@ -306,7 +328,9 @@ def main(argv=None):
         wanted = only & benchmarks.keys()
         print(f"kept by TEAMUP_SCENARIO_ONLY: {', '.join(sorted(wanted))}", flush=True)
     else:
-        wanted = {x.strip() for x in args.only.split(",")} if args.only else set(benchmarks)
+        wanted = (
+            {x.strip() for x in args.only.split(",")} if args.only else set(benchmarks)
+        )
         wanted -= excluded
     unknown = sorted(wanted - benchmarks.keys())
     if unknown:
@@ -352,7 +376,7 @@ def main(argv=None):
         deadline = None if args.budget is None else time.monotonic() + args.budget
         try:
             for id_, (title, _) in selected.items():
-                limit = LIMITS.get(id_, DEFAULT_LIMIT)
+                limit = benchmark_limit(id_, args.suite)
                 clipped = False
                 if deadline is not None:
                     remaining = deadline - time.monotonic()
@@ -365,14 +389,24 @@ def main(argv=None):
                             "the run's time budget was exhausted before this benchmark started",
                         )
                         checkpoint()
-                        print(f"{id_} error 0.0s  {title} (budget exhausted)", flush=True)
+                        print(
+                            f"{id_} error 0.0s  {title} (budget exhausted)", flush=True
+                        )
                         continue
                     clipped = remaining < limit
                     limit = min(limit, remaining)
                 print(f"{id_} started  {title}", flush=True)
-                status, detail, took, child_metrics = run_in_child(
-                    id_, args.suite, args.quick, workdir, limit, clipped
-                )
+                started = time.monotonic()
+                try:
+                    status, detail, took, child_metrics = run_in_child(
+                        id_, args.suite, args.quick, workdir, limit, clipped
+                    )
+                except (OSError, subprocess.SubprocessError) as error:
+                    status, detail = (
+                        "error",
+                        f"child process failure: {type(error).__name__}",
+                    )
+                    took, child_metrics = time.monotonic() - started, []
                 metrics += child_metrics
                 scenarios[id_] = _results.scenario_entry(
                     id_, title, status, took, detail[-1800:]

@@ -138,6 +138,11 @@ async function read(path, params, action) {
   } catch {
     throw new Error("connection");
   }
+  if (response.status === 409 && result.reason === "session_revoked"
+      && path !== "/api/workspace" && path !== "/api/login") {
+    // The Client ended this sign-in. Let Workspace clear every protected view now.
+    scheduleWorkspacePoll(0);
+  }
   const changedAuthority = epoch !== authorityEpoch;
   const denied = response.ok && (lostRoomStates.has(result.state) || result.state === "board_ack_required");
   const deniedRoom = denied && generation === roomViewGeneration && scope !== null

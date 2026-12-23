@@ -187,7 +187,12 @@ class RoomStore:
         body: dict,
         *,
         blocked: bool = False,
+        dispatching: bool = False,
     ) -> StoredCommand | None:
+        """Record a new command, with its first dispatch marker if ``dispatching``.
+
+        The returned command describes the state before that dispatch.
+        """
         request = json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False)
         operation_id = body["operation_id"]
         with self._db:
@@ -195,14 +200,14 @@ class RoomStore:
                 """
                 INSERT OR IGNORE INTO room_commands (
                     operation_id, actor, room_id, generation, membership_id, kind,
-                    retry_key, intent, request_fingerprint, request, blocked
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    retry_key, intent, request_fingerprint, request, blocked, attempts
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     operation_id, scope.actor, scope.room_id, generation, membership_id,
                     body["kind"], retry_key, intent, sha256(request.encode()).hexdigest(),
                     None if blocked else request,
-                    blocked,
+                    blocked, int(dispatching),
                 ),
             )
             if inserted.rowcount == 1:
@@ -269,15 +274,18 @@ class RoomStore:
         ).fetchone() is not None
 
     def release_command_result(self, operation_id: str) -> bool:
+        """Let the same request start a new command, once its caller has the result.
+
+        A retry key already separates requests, so a keyed command stays unchanged.
+        """
+        if not self.command_result_current(operation_id):
+            return False
         with self._db:
-            result = self._db.execute(
-                """
-                UPDATE room_commands SET released = 1
-                WHERE operation_id = ? AND receipt IS NOT NULL AND blocked = 0
-                """,
+            self._db.execute(
+                "UPDATE room_commands SET released = 1 WHERE operation_id = ? AND retry_key IS NULL",
                 (operation_id,),
             )
-        return result.rowcount == 1
+        return True
 
     def reject_command(self, operation_id: str, code: str, *, keep_draft: bool = False) -> None:
         with self._db:

@@ -16,6 +16,7 @@ from test_loop import (
     ROOT,
     Developer,
     available_port,
+    dump_if_slow,
     private_data_dir,
     process,
     tcp_is_ready,
@@ -135,9 +136,10 @@ class InstallDeveloper(Developer):
 
 
 async def until(predicate, timeout=8):
-    async with asyncio.timeout(timeout):
-        while not (value := predicate()):
-            await asyncio.sleep(0.05)
+    with dump_if_slow("a wake wait"):
+        async with asyncio.timeout(timeout):
+            while not (value := predicate()):
+                await asyncio.sleep(0.05)
     return value
 
 
@@ -501,7 +503,9 @@ async def mention_after_close(a, b, room_id, reviewer, first, receiver):
                 assert receiver.attempts == attempts + 1
 
 
-def test_mention_wakes_only_the_permitted_attached_session():
+def test_mention_wakes_only_the_permitted_attached_session(monkeypatch):
+    # Arm the stall watcher so a slow send or wake leaves stacks behind (#640).
+    monkeypatch.setenv("TEAMUP_TEST_SERVER_STALL_DUMP", "1")
     with tempfile.TemporaryDirectory(prefix="tu-wake-", dir=None if sys.platform == "win32" else "/tmp") as directory:
 
         async def run():

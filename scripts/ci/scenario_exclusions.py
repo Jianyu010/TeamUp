@@ -56,6 +56,9 @@ def _report(args: argparse.Namespace) -> int:
     exclusions = _exclusions(args)
     if exclusions is None:
         return 1
+    if not exclusions:
+        return 0
+    missing = set(exclusions)
     for name in ("scenarios.json", "perf.json"):
         path = Path(args.results) / name
         if not path.exists():
@@ -67,12 +70,15 @@ def _report(args: argparse.Namespace) -> int:
             return 1
         for row in rows:
             id_ = str(row.get("id"))
+            missing.discard(id_)
             if id_ in exclusions and row.get("status") == "pass":
                 print(
                     f"::warning::{id_} passes on Windows; remove it from "
                     f"windows_exclusions.{args.suite}"
                 )
-    return 0
+    for id_ in sorted(missing):
+        print(f"::error::No informational Windows result for {id_} in {args.results}")
+    return int(bool(missing))
 
 
 def main(argv: list[str] | None = None) -> int:

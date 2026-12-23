@@ -17,6 +17,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests._dsh_receiver import DshSession
 from tests.scenarios._focused_rooms import (
     FocusedApi,
     FocusedServer,
@@ -36,6 +37,7 @@ from tests.scenarios._leadership import (
     transitions,
 )
 from tests.scenarios._stack import Developer, tool
+from tests.scenarios._wake import wake_harnesses
 
 UNAUTHORIZED = {401: {"unauthorized"}}
 GRACE = timedelta(minutes=30)  # --leadership-deaf-grace default
@@ -71,12 +73,10 @@ def test_projection_over_http_and_mcp(ws):
     def before(server, keys):
         stand_in = SimpleNamespace(url=f"http://127.0.0.1:{server.port}", tls=None)
         developer = Developer(ws, "deputy", stand_in, notify=False)
-        harness = developer.reachable()
         keys["deputy"] = developer.enrollment_key
-        return developer, harness
+        return developer
 
-    async def steps(crew, extra):
-        developer, harness = extra
+    async def steps(crew, developer):
         api = crew.api
         leader = await crew.enroll("Release Lead", "lead")
         reviewer = await crew.enroll("Reviewer", "review")
@@ -84,10 +84,11 @@ def test_projection_over_http_and_mcp(ws):
         room = await crew.open_room(leader, "Release", [reviewer])
         other = await crew.open_room(leader, "Elsewhere")
         async with AsyncExitStack() as stack:
+            # Entered before the Client starts, so the Client stops first.
+            await stack.enter_async_context(wake_harnesses(developer, 0))
             crew.sign_in(developer, "deputy")
             await asyncio.to_thread(developer.start)
             stack.callback(developer.stop)  # Also on failure or cancellation.
-            await stack.enter_async_context(harness.running())
             agent = await stack.enter_async_context(developer.agent())
             registered = await tool(
                 agent, "register", name="QA Lead", description="Checks releases."
@@ -916,11 +917,9 @@ def test_ungranted_leader_blocker_and_replay(ws):
         Collaboration(server.db, {}).create_account("reviewer", password)
         stand_in = SimpleNamespace(url=f"http://127.0.0.1:{server.port}", tls=None)
         developer = Developer(ws, "reviewer", stand_in, notify=False, credentials=False)
-        harness = developer.reachable()
-        return developer, harness
+        return developer
 
-    async def steps(crew, extra):
-        developer, harness = extra
+    async def steps(crew, developer):
         api = crew.api
         login = await crew.server.client.post(
             "/v1/auth/login", json={"username": "reviewer", "password": password}
@@ -932,9 +931,10 @@ def test_ungranted_leader_blocker_and_replay(ws):
         peer = await crew.enroll("Release Manager", "mgr")
         await crew.beat(peer)
         async with AsyncExitStack() as stack:
+            # Entered before the Client starts, so the Client stops first.
+            [harness] = await stack.enter_async_context(wake_harnesses(developer, 0))
             await asyncio.to_thread(developer.start)
             stack.callback(developer.stop)  # Also on failure or cancellation.
-            await stack.enter_async_context(harness.running())
             agent = await stack.enter_async_context(developer.agent())
             registered = await tool(
                 agent, "register", name="Contract Reviewer",
@@ -1022,8 +1022,12 @@ def test_ungranted_leader_blocker_and_replay(ws):
             async def replayed():
                 return harness.received
 
-            [frames] = await until(replayed, what="the replayed ping", timeout=30)
-            content = frames[1]["message"]["content"]
+            [delivery] = await until(replayed, what="the replayed ping", timeout=30)
+            content = (
+                harness.content(delivery)
+                if isinstance(harness, DshSession)
+                else delivery[1]["message"]["content"]
+            )
             assert "Please review clause 4" in content
             assert f"wake-{events[pending['message_id']]}" in content
             await asyncio.sleep(2)

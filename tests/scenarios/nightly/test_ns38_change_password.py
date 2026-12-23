@@ -131,13 +131,10 @@ def test_desktop_password_change(ws, workspace_venv):
     "NS-38.01",
     "A revoked human sign-in ends the Console session",
 )
-@pytest.mark.xfail(strict=True, reason="expected failure, #663")
 def test_a_revoked_sign_in_ends_the_console_session(ws, workspace_venv):
     """The Console must ask to sign in again once every human session is revoked.
 
-    This is NS-38's sixth assertion, kept on its own so the rest of NS-38 still
-    counts. It is a strict expected failure: when #663 is fixed this test starts
-    passing and the mark has to go.
+    This is NS-38's sixth assertion, on the Console that every platform has.
     """
     with (
         room_sync_stack(ws, workspace_venv) as stack,
@@ -155,4 +152,6 @@ def test_a_revoked_sign_in_ends_the_console_session(ws, workspace_venv):
             changer,
             json={"current_password": stack.password, "new_password": new_secret()},
         )
+        # Loading the workspace is what asks the Server about the account.
+        assert console.get("/api/workspace").status_code == 409
         assert console.get("/api/login").json()["state"] == "sign_in_required"

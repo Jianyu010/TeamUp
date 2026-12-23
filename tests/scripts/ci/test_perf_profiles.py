@@ -3,7 +3,9 @@ import json
 from tests.scenarios.perf import __main__ as perf
 
 
-def test_weekly_profile_records_its_own_results(monkeypatch, tmp_path):
+def test_weekly_profile_records_its_own_results(
+    monkeypatch, tmp_path, inline_perf_children
+):
     calls = []
 
     async def sample(ws, quick, profile):
@@ -43,7 +45,7 @@ def test_codex_batching_load_runs_in_both_scheduled_suites():
 
 
 def test_interrupted_benchmark_keeps_completed_and_unfinished_verdicts(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, inline_perf_children
 ):
     import pytest
 

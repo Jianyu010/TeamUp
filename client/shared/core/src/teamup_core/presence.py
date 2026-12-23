@@ -3,6 +3,7 @@
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from itertools import count
 from threading import Lock
 from time import monotonic_ns
 
@@ -17,6 +18,7 @@ class _Heartbeat:
     received_ns: int
     observed_at: str
     reachability: dict | None = None
+    arrival: int = 0  # orders heartbeats inside one step of a coarse clock (16 ms on Windows)
 
 
 @dataclass(frozen=True)
@@ -31,20 +33,31 @@ class Presence:
         self._collaboration = collaboration
         self._leases: dict[str, _Lease] = {}
         self._lock = Lock()
+        self._arrivals = count()
 
-    def heartbeat(self, token: str, reachability: dict | None = None) -> dict:
-        """Record a heartbeat; its optional reachability report expires with it."""
+    def heartbeat(
+        self, token: str, reachability: dict | None = None, *, member: dict | None = None
+    ) -> dict:
+        """Record a heartbeat; its optional reachability report expires with it.
+
+        ``member`` is the result of ``record_leadership_heartbeat`` for this token, which
+        already authorized the heartbeat. Without it the token is authorized here.
+        """
         with self._lock:
-            receipt = _Heartbeat(monotonic_ns(), _utc_now(), reachability)
-        member = self._collaboration.get_member(token, include_binding=True)
+            receipt = _Heartbeat(
+                monotonic_ns(), _utc_now(), reachability, next(self._arrivals)
+            )
+        if member is None:
+            member = self._collaboration.get_member(token, include_binding=True)
         member_id, epoch = member["member_id"], member["binding_epoch"]
         with self._lock:
             previous = self._leases.get(member_id)
             if previous is None or previous.epoch < epoch:
                 self._leases[member_id] = _Lease(epoch, receipt, receipt)
             elif previous.epoch == epoch:
-                gap_ns = receipt.received_ns - previous.latest.received_ns
-                if gap_ns > 0:
+                latest = previous.latest
+                gap_ns = receipt.received_ns - latest.received_ns
+                if gap_ns > 0 or (gap_ns == 0 and receipt.arrival > latest.arrival):
                     start = previous.start if gap_ns < _LEASE_NS else receipt
                     self._leases[member_id] = _Lease(epoch, receipt, start)
         return {"observed_at": receipt.observed_at}

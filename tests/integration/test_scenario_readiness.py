@@ -1,6 +1,7 @@
 import asyncio
 import json
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -13,7 +14,11 @@ from teamup_client import ipc
 
 from tests._env import PROCESS_START_TIMEOUT
 from tests.scenarios import _stack
-from tests.scenarios._stack import _endpoint_stamp, _wait_for_windows_client
+from tests.scenarios._stack import (
+    _endpoint_stamp,
+    _wait_for_windows_client,
+    _wait_for_windows_public_client,
+)
 
 
 def test_stale_endpoint_is_never_probed(tmp_path, monkeypatch):
@@ -367,9 +372,61 @@ def test_join_and_attempt_share_deadline(monkeypatch, tmp_path):
     assert budgets == [0.25, 0.25]
 
 
-def test_windows_requires_binding_before_spawn_and_checks_after_binding(monkeypatch):
-    # Select the Windows fixture branch only. The daemon and public IPC use the
-    # host's real transport, including on POSIX.
+def _ask_public_client(path, previous, timeout):
+    _wait_for_windows_public_client(
+        path, previous, Mock(), ["client"], path.with_name("client.json"), {}, timeout
+    )
+
+
+@pytest.mark.parametrize("first", ["timeout", "refused", "replaced"])
+def test_a_public_client_is_asked_again_until_it_answers(tmp_path, monkeypatch, first):
+    path = tmp_path / "client.sock"
+    path.touch()
+    asked = []
+
+    def ask(argv, **options):
+        asked.append(argv)
+        if len(asked) == 1:
+            if first == "timeout":
+                raise subprocess.TimeoutExpired(argv, options["timeout"])
+            if first == "replaced":
+                replacement = tmp_path / "new"
+                replacement.write_text("new")
+                replacement.replace(path)
+        refused = first == "refused" and len(asked) == 1
+        return subprocess.CompletedProcess(argv, 1 if refused else 0)
+
+    monkeypatch.setattr(_stack, "run_process", ask)
+    _ask_public_client(path, None, 5)
+    expected = ["client", "sessions", "--config", str(tmp_path / "client.json")]
+    assert asked == [expected, expected]
+
+
+@pytest.mark.parametrize("endpoint", ["silent", "stale", "absent"])
+def test_a_public_client_that_never_answers_fails_at_the_deadline(
+    tmp_path, monkeypatch, endpoint
+):
+    path = tmp_path / "client.sock"
+    if endpoint != "absent":
+        path.touch()
+    asked = []
+
+    def ask(argv, **options):
+        asked.append(argv)
+        if endpoint == "silent":
+            raise subprocess.TimeoutExpired(argv, options["timeout"])
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(_stack, "run_process", ask)
+    previous = _endpoint_stamp(path) if endpoint == "stale" else None
+    with pytest.raises(AssertionError, match="a listening Client daemon"):
+        _ask_public_client(path, previous, 0.3)
+    assert bool(asked) == (endpoint == "silent")
+
+
+def test_windows_asks_the_cli_without_a_binding_and_ipc_with_one(monkeypatch):
+    # Select the Windows fixture branch only. The daemon, the owner CLI and
+    # public IPC use the host's real transport, including on POSIX.
     with closing(_stack.Workspace()) as ws:
         server = _stack.Server(ws, {})
         dev = _stack.Developer(ws, "late", server, bindings=0, notify=False)
@@ -378,16 +435,21 @@ def test_windows_requires_binding_before_spawn_and_checks_after_binding(monkeypa
         monkeypatch.setattr(
             _stack, "sys", Mock(platform="win32", executable=sys.executable)
         )
-        with monkeypatch.context() as guard:
-            spawn = Mock(side_effect=AssertionError("unexpected spawn"))
-            guard.setattr(ws, "spawn", spawn)
-            with pytest.raises(AssertionError) as caught:
-                dev.start()
-            assert str(caught.value) == (
-                "Windows Client readiness needs a binding or a binding-free public IPC call"
-            )
-            spawn.assert_not_called()
-            assert dev.proc is None
+        with monkeypatch.context() as unbound:
+            answers = []
+            public_cli = _stack.run_process
+
+            def ask(argv, **options):
+                result = public_cli(argv, **options)
+                answers.append((argv[-3:], result.returncode))
+                return result
+
+            unbound.setattr(_stack, "run_process", ask)
+            unbound.setattr(ipc, "call", Mock(side_effect=AssertionError("no binding")))
+            dev.start()
+            assert answers[-1] == (["sessions", "--config", str(dev.config_path)], 0)
+            assert dev.proc.alive()
+        dev.stop()
 
         dev.bindings.append(dev._init_binding(0))
         config = json.loads(dev.config_path.read_text())

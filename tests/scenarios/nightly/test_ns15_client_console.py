@@ -1,13 +1,20 @@
 """The browser Console works against a real signed-in Client and Server."""
 
 import re
+import sys
 import time
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
-from _stack import Api, Server, new_secret
+from _stack import (
+    Api,
+    Server,
+    _endpoint_stamp,
+    _wait_for_windows_client,
+    new_secret,
+)
 
 from tests.scenarios._scenario_browser import (
     account_cli,
@@ -109,7 +116,7 @@ def publish(console, params, draft):
 
 
 @pytest.mark.scenario("NS-15.01", "Client console sign-in and loopback guard")
-def test_client_sign_in_and_loopback_guard(client_workspace):
+def test_client_sign_in_and_loopback_guard(ws, client_workspace):
     _, developer, console, _, password, local, _ = client_workspace
     assert console.get("/").status_code == 200
     assert console.get("/api/login").json() == {"state": "sign_in_required"}
@@ -136,9 +143,18 @@ def test_client_sign_in_and_loopback_guard(client_workspace):
     profile_unchanged = developer.config_path.read_bytes() == profile
     assert profile_unchanged
     assert not developer.socket_path.exists()
+    previous_endpoint = _endpoint_stamp(developer.socket_path)
 
     console_login(console, "alice", password)
-    assert developer.socket_path.is_socket()
+    if sys.platform == "win32":
+        # The Windows endpoint is a descriptor file: prove it answers this
+        # binding's authenticated IPC call, not only that the file exists.
+        (client,) = (proc for proc in ws.procs if proc.name == "console-alice")
+        _wait_for_windows_client(
+            developer.socket_path, previous_endpoint, client, developer.binding_key
+        )
+    else:
+        assert developer.socket_path.is_socket()
     assert console.get("/api/login").json() == {"state": "ready"}
     room_session(console, local)
 
