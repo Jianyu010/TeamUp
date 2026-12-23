@@ -52,8 +52,11 @@ async def connected():
             managed_ssh=None, server_socket=None, tls=True,
             server_url=f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}",
         )
-        async with _upstream.connect(config) as upstream:
-            yield local, upstream
+        try:
+            async with _upstream.connect(config) as upstream:
+                yield local, upstream
+        finally:
+            local.release.set()  # A failed test must not leave the server holding requests.
 
 
 async def until(ready):
