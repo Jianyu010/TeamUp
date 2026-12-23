@@ -165,6 +165,10 @@ _MAINTENANCE_SCOPES = ("maintenance_read", "logs_read")
 _LOG_COMPONENTS = ("host", "gateway", "collaboration")
 _LOG_WINDOW_MICROS = 3_600_000_000
 _LOG_RESULT_LIMIT = 500
+# Checkpoints don't block writers, and 0.2 s is ordinary on Windows (#661).
+_SLOW_CHECKPOINT_MS = 1000
+# A maintenance backlog postpones checkpoints by at most this long.
+_CHECKPOINT_BACKLOG_SECONDS = 60
 _OBSERVATION_FIELDS = (
     "db_size_bytes",
     "schema_version",
@@ -2213,6 +2217,14 @@ class _CommandTransaction:
 _FOLD_MARKER = 0x54464C31
 
 
+def _sqlite_busy(error: sqlite3.Error) -> bool:
+    # The low byte of an extended SQLite result code is its primary code.
+    return getattr(error, "sqlite_errorcode", 0) & 0xFF in (
+        sqlite3.SQLITE_BUSY,
+        sqlite3.SQLITE_LOCKED,
+    )
+
+
 class Collaboration:
     """Public operations and post-commit inbox subscriptions.
 
@@ -2348,6 +2360,15 @@ class Collaboration:
         self._storage_drain_timed_out = False
         self._storage_active = 0
         self._storage_condition = Condition(Lock())
+        # True while a thread closes the storage it took; ``close`` waits for it.
+        self._storage_releasing = False
+        self._storage_release_failed = False
+        # The Server's idle connection; see hold_database_open.
+        self._serving = False
+        self._held_connection: sqlite3.Connection | None = None
+        self._checkpoint_due = False
+        self._checkpointed_at = monotonic()
+        self._checkpoint_shortfalls = 0
         if allow_create is None:
             allow_create = storage_guard is None
         if storage_guard is not None:
@@ -3445,20 +3466,123 @@ class Collaboration:
                 self._storage_state = "failed"
             storage = None
             if self._storage_active == 0:
-                storage, self._storage = self._storage, None
-                self._storage_state = "closed"
-                self._storage_closed = True
+                storage = self._take_storage()
         if storage is not None:
-            storage.close()
+            self._release_storage(storage)
 
-    def _connect(self) -> sqlite3.Connection:
+    def _take_storage(self):
+        """Mark the storage closed. The caller holds the condition, then releases it."""
+        storage, self._storage = self._storage, None
+        self._storage_state = "closed"
+        self._storage_closed = True
+        if storage is not None:
+            self._storage_releasing = True
+        return storage
+
+    def _release_storage(self, storage) -> None:
+        released = False
+        try:
+            try:
+                self._close_held_connection()
+            finally:
+                storage.close()
+            released = True
+        finally:
+            with self._storage_condition:
+                self._storage_releasing = False
+                self._storage_release_failed = not released
+                self._storage_condition.notify_all()
+
+    def _close_held_connection(self) -> None:
+        with self._storage_condition:
+            self._serving = False
+            connection, self._held_connection = self._held_connection, None
+        if connection is not None:
+            connection.close()
+
+    def hold_database_open(self) -> None:
+        """Server startup: keep one idle connection open until ``close``.
+
+        SQLite checkpoints and deletes the WAL when the last connection closes.
+        Without this one, every request's own connection would be the last.
+        """
+        with self._storage_condition:
+            self._serving = True
+        self._hold_connection()
+
+    def _hold_connection(self) -> None:
+        with self._storage_condition:
+            if not self._serving or self._held_connection is not None:
+                return
+        with self._storage_use():
+            connection = None
+            held = False
+            try:
+                # Another thread closes this connection, and nothing else uses it.
+                connection = self._connect(check_same_thread=False)
+                # SQLite opens the WAL on the first read. Finishing the read here
+                # leaves no snapshot behind that would hold back checkpoints.
+                with closing(
+                    connection.execute("SELECT name FROM sqlite_master")
+                ) as cursor:
+                    cursor.fetchall()
+                assert not connection.in_transaction
+                self._verify_storage()
+                with self._storage_condition:
+                    if self._serving and self._held_connection is None:
+                        self._held_connection = connection
+                        held = True
+            except sqlite3.Error as error:
+                self._record_sqlite_busy(error)
+                if not _sqlite_busy(error):
+                    raise
+                _LOGGER.warning("The database was busy; the idle connection opens later")
+            finally:
+                if connection is not None and not held:
+                    connection.close()
+
+    def _checkpoint(self) -> None:
+        """Move committed WAL frames into the database without delaying anyone.
+
+        A ``PASSIVE`` checkpoint waits for no reader or writer, so it runs without
+        the write lock. Frames committed meanwhile are due again.
+        """
+        if self._held_connection is None or not self._checkpoint_due:
+            return
+        self._checkpoint_due = False
+        self._checkpointed_at = monotonic()
+        complete = False
+        try:
+            with self._storage_use(), closing(self._connect()) as connection:
+                started = monotonic()
+                busy, frames, moved = connection.execute(
+                    "PRAGMA wal_checkpoint(PASSIVE)"
+                ).fetchone()
+                duration_ms = (monotonic() - started) * 1000
+            complete = not busy and moved >= frames
+        finally:
+            if not complete:
+                self._checkpoint_due = True
+        if not complete:
+            self._checkpoint_shortfalls += 1
+            _LOGGER.warning(
+                "A WAL checkpoint moved %d of %d frames (%d incomplete since start)",
+                moved, frames, self._checkpoint_shortfalls,
+            )
+        if duration_ms > _SLOW_CHECKPOINT_MS:
+            _LOGGER.warning("A WAL checkpoint took %.0f ms", duration_ms)
+
+    def _connect(self, *, check_same_thread: bool = True) -> sqlite3.Connection:
         if self._storage_closed:
             raise CollaborationError("storage_closed")
         self._verify_storage()
         try:
-            connection = sqlite3.connect(self._db_path, isolation_level=None)
-        except BaseException:
-            self._storage_failed()
+            connection = sqlite3.connect(
+                self._db_path, isolation_level=None, check_same_thread=check_same_thread
+            )
+        except BaseException as error:
+            if not (isinstance(error, sqlite3.Error) and _sqlite_busy(error)):
+                self._storage_failed()
             raise
         try:
             self._verify_storage()
@@ -3474,7 +3598,10 @@ class Collaboration:
         """Stop new operations, drain active transactions, release once.
 
         A timeout is terminal: the guard stays held and new operations remain
-        refused until process exit.
+        refused until process exit. The exception is a timeout while another
+        thread releases the guard: a later call reports that release. A release
+        that failed is logged and final too: this call and every later one
+        return ``False``.
         """
         if self._storage_drain_timed_out:
             return False
@@ -3489,108 +3616,122 @@ class Collaboration:
                 self._storage_drain_timed_out = True
                 return False
         try:
-            if self._storage_state in ("closed", "unguarded"):
-                self._storage_closed = True
-                return True
             if self._storage_state == "drain_timeout":
                 return False
-            self._storage_state = "closing"
-            while self._storage_active:
+            draining = self._storage_state not in ("closed", "unguarded")
+            if draining:
+                self._storage_state = "closing"
+            while self._storage_releasing or (draining and self._storage_active):
                 if deadline is None:
                     self._storage_condition.wait()
                 else:
                     remaining = deadline - monotonic()
                     if remaining <= 0:
+                        if self._storage_releasing:
+                            return False
                         self._storage_state = "drain_timeout"
                         self._storage_drain_timed_out = True
                         return False
                     self._storage_condition.wait(remaining)
             if self._storage_drain_timed_out:
                 return False
-            storage, self._storage = self._storage, None
-            self._storage_state = "closed"
             self._storage_closed = True
+            storage = self._take_storage() if draining else None
         finally:
             self._storage_condition.release()
-        if storage is not None:
-            storage.close()
-        return True
+        try:
+            if storage is not None:
+                self._release_storage(storage)
+            else:
+                self._close_held_connection()
+        except Exception:
+            self._storage_release_failed = True
+            _LOGGER.exception("The storage was not released cleanly")
+        return not self._storage_release_failed
 
     @contextmanager
-    def _transaction(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
-        if command := self._command_transaction.get():
-            yield command.connection
-            return
+    def _storage_use(self) -> Iterator[None]:
+        """Count one active user of the storage, which `close` waits for."""
         with self._storage_condition:
             if self._storage_state not in ("open", "unguarded"):
                 raise CollaborationError("storage_closed")
             self._storage_active += 1
-        started = monotonic()
-        with self._metrics_lock:
-            self._transactions_total += 1
         try:
-            # Queue this Server's writers before SQLite's busy timeout starts. Opening needs
-            # no turn: with its storage checks it can take longer than the write itself.
-            # Closing does, because the last close locks the whole file to checkpoint it.
-            with (
-                closing(self._connect()) as connection,
-                self._write_lock if write else nullcontext(),
-                closing(connection),
-            ):
-                try:
-                    if write:
-                        self._verify_storage()
-                    connection.execute("BEGIN IMMEDIATE" if write else "BEGIN")
-                    # The write lock serializes operations. Nested commands share this scope.
-                    if write:
-                        self._id_counts.clear()
-                    grouped = write and self._room_changes_ready
-                    if grouped:
-                        begin_room_change_group(connection, self._new_id)
-                    yield connection
-                    if grouped:
-                        end_room_change_group(connection)
-                    if write:
-                        self._verify_storage()
-                        if self._storage is not None:
-                            with self._storage_condition:
-                                if self._storage_state not in (
-                                    "open", "unguarded", "closing",
-                                ):
-                                    raise CollaborationError("storage_closed")
-                                connection.commit()
-                        else:
-                            connection.commit()
-                    else:
-                        connection.commit()
-                except BaseException:
-                    connection.rollback()
-                    raise
-        except sqlite3.Error as error:
-            self._record_sqlite_busy(error)
-            raise
+            yield
         finally:
             with self._storage_condition:
                 self._storage_active -= 1
                 storage = None
                 if self._storage_active == 0:
                     if self._storage_state == "failed":
-                        storage, self._storage = self._storage, None
-                        self._storage_state = "closed"
-                        self._storage_closed = True
+                        storage = self._take_storage()
                     self._storage_condition.notify_all()
             if storage is not None:
-                storage.close()
+                self._release_storage(storage)
+
+    @contextmanager
+    def _transaction(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
+        if command := self._command_transaction.get():
+            yield command.connection
+            return
+        # Queue this Server's writers before SQLite's busy timeout starts. Opening needs
+        # no turn: with its storage checks it can take longer than the write itself.
+        # Closing does, because the last close locks the whole file to checkpoint it.
+        with (
+            self._storage_use(),
+            self._transaction_metrics(),
+            closing(self._connect()) as connection,
+            self._write_lock if write else nullcontext(),
+            closing(connection),
+        ):
+            try:
+                if write:
+                    self._verify_storage()
+                connection.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+                # The write lock serializes operations. Nested commands share this scope.
+                if write:
+                    self._id_counts.clear()
+                grouped = write and self._room_changes_ready
+                if grouped:
+                    begin_room_change_group(connection, self._new_id)
+                yield connection
+                if grouped:
+                    end_room_change_group(connection)
+                if write:
+                    self._verify_storage()
+                    if self._storage is not None:
+                        with self._storage_condition:
+                            if self._storage_state not in (
+                                "open", "unguarded", "closing",
+                            ):
+                                raise CollaborationError("storage_closed")
+                            connection.commit()
+                    else:
+                        connection.commit()
+                    self._checkpoint_due = True
+                else:
+                    connection.commit()
+            except BaseException:
+                connection.rollback()
+                raise
+
+    @contextmanager
+    def _transaction_metrics(self) -> Iterator[None]:
+        started = monotonic()
+        with self._metrics_lock:
+            self._transactions_total += 1
+        try:
+            yield
+        except sqlite3.Error as error:
+            self._record_sqlite_busy(error)
+            raise
+        finally:
             duration = monotonic() - started
             with self._metrics_lock:
                 self._transaction_duration_seconds_total += duration
 
     def _record_sqlite_busy(self, error: sqlite3.Error) -> None:
-        # The low byte of an extended SQLite result code is its primary code.
-        if getattr(error, "sqlite_errorcode", 0) & 0xFF in (
-            sqlite3.SQLITE_BUSY,
-            sqlite3.SQLITE_LOCKED,
-        ):
+        if _sqlite_busy(error):
             with self._metrics_lock:
                 self._sqlite_busy_errors_total += 1
 
@@ -12623,7 +12764,17 @@ class Collaboration:
             self._sweep_room_log, self.sweep_liveness,
         )
         due = [self._run_sweep(sweep) for sweep in sweeps]
-        return any(due)
+        # The Server repeats a pass with more work due at once, so checkpoint after
+        # the last one, or when a long backlog has postponed it enough.
+        more_due = any(due)
+        waited = monotonic() - self._checkpointed_at
+        try:
+            self._hold_connection()  # Startup may have found the database busy.
+            if not more_due or waited >= _CHECKPOINT_BACKLOG_SECONDS:
+                self._checkpoint()
+        except Exception:
+            _LOGGER.exception("The WAL checkpoint failed")
+        return more_due
 
     def _sweep_room_log(self) -> bool:
         """Run a room-log prune pass at most every ``_ROOM_LOG_PRUNE_INTERVAL``.
