@@ -59,16 +59,17 @@ def supported_password_change(ws, workspace_venv):
         )
         assert console.get("/api/login").json()["state"] == "ready"
         assert change(stack.password) == {"state": "ready"}
-        # Every human session ends.
-        assert (
-            stack.api.call(
-                "GET",
-                "/v1/auth/capabilities?include_session_status=true",
-                other,
-                error="session_revoked",
+        # Every human session ends, including the one that changed the password.
+        for ended in (other, changer):
+            assert (
+                stack.api.call(
+                    "GET",
+                    "/v1/auth/capabilities?include_session_status=true",
+                    ended,
+                    error="session_revoked",
+                )
+                == 401
             )
-            == 401
-        )
         # The old password stops working and the new one signs in.
         assert (
             stack.api.call(

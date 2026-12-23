@@ -177,6 +177,7 @@ def browser_page(*origins, redact=(), required=False):
             if isinstance(exc, AssertionError):
                 exc.add_note(trace)
                 raise
+            # A browser timeout too: the page never drew or asked for something.
             raise AssertionError(f"{detail}\n{trace}") from None
         finally:
             browser.close()

@@ -38,4 +38,7 @@ test("only a slow Windows benchmark leaves a run green", () => {
   assert.equal(run({platform: "windows"}), "fail");
   assert.equal(run({failure: "too_slow"}), "fail");
   assert.equal(run({id: "NS-02", platform: "windows", failure: "too_slow"}), "fail");
+  const slow = {id: "NP-01", platform: "windows", status: "fail", failure: "too_slow"};
+  assert.equal(sandbox.suiteStatus({scenarios: [slow]}), "pass");
+  assert.equal(sandbox.suiteStatus({scenarios: []}), "skip");
 });

@@ -46,13 +46,18 @@ def pytest_collection_modifyitems(config, items):
 
     ``TEAMUP_SCENARIO_EXCLUDE`` drops the listed scenarios; ``TEAMUP_SCENARIO_ONLY``
     keeps only them, which the informational run of the excluded set uses. A run
-    that sets neither — local, Linux or macOS — drops nothing. Drops are reported
+    that sets neither — local, Linux or macOS — drops nothing. Setting both is an
+    error, as it is for the benchmarks. Drops are reported
     as deselections and printed.
     """
     excluded = _id_list("TEAMUP_SCENARIO_EXCLUDE")
     only = _id_list("TEAMUP_SCENARIO_ONLY")
     if not excluded and not only:
         return
+    if excluded and only:
+        raise pytest.UsageError(
+            "TEAMUP_SCENARIO_ONLY and TEAMUP_SCENARIO_EXCLUDE conflict"
+        )
     kept, removed, dropped, selected = [], [], [], []
     for item in items:
         mark = item.get_closest_marker("scenario")

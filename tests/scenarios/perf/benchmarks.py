@@ -7,6 +7,7 @@ Client IPC socket, the Server HTTP/SSE API and the Server database file size
 
 import asyncio
 import os
+import subprocess
 import sys
 import time
 from collections import Counter
@@ -41,7 +42,10 @@ def ran_out_of_time(error):
     """
     if getattr(error, "wrong", ()):
         return False
-    if isinstance(error, (TimeoutError, httpx.TimeoutException, _stack.WaitTimeout)):
+    if isinstance(
+        error,
+        (TimeoutError, httpx.TimeoutException, subprocess.TimeoutExpired, _stack.WaitTimeout),
+    ):
         return True
     if isinstance(error, BaseExceptionGroup):
         return all(ran_out_of_time(part) for part in error.exceptions)

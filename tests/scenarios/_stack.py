@@ -377,7 +377,8 @@ class Server:
             )
         except AssertionError as error:
             # The Server prints why it refused to start, such as an argparse error.
-            raise AssertionError(
+            # Keep the type: a wait that ran out of time is not a crash.
+            raise type(error)(
                 f"{error}\nServer output:\n{self.proc.text()[-1500:] or '(empty)'}"
             ) from None
         return self
@@ -739,7 +740,7 @@ class _ReadinessFailure:
 def _wait_for_windows_public_client(path, previous, proc, argv, config_path, env, timeout=20):
     """Readiness for a Client with no static binding: ask the owner CLI."""
     args = ["--config", str(config_path)]
-    deadline = time.monotonic() + timeout
+    deadline = time.monotonic() + allow(timeout)
 
     def ready():
         stamp = _endpoint_stamp(path)
@@ -775,6 +776,7 @@ def _wait_for_windows_client(
     from teamup_client.ipc import ClientError, call
 
     now = time.monotonic
+    timeout = allow(timeout)
     deadline = now() + timeout
     last = _ReadinessFailure.MISSING
     ready = False
@@ -864,7 +866,9 @@ def _wait_for_windows_client(
             raise AssertionError(last)
         if unexpected:
             raise AssertionError(f"Client readiness failed: {last}")
-        raise AssertionError(
+        # A refused key or the wrong identity is a wrong answer, however long it took.
+        wrong = last in (_ReadinessFailure.DENIED, _ReadinessFailure.IDENTITY)
+        raise (AssertionError if wrong else WaitTimeout)(
             f"Timed out after {timeout}s waiting for client socket: {last}"
         )
     # What the endpoint answered, for a caller that opted into accepting it.

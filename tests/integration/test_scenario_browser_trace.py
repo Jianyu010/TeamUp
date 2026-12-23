@@ -7,10 +7,15 @@ from types import ModuleType, SimpleNamespace
 import pytest
 
 from tests.scenarios._scenario_browser import browser_page
+from tests.scenarios.perf.benchmarks import ran_out_of_time
 
 
 class BrowserError(Exception):
     """Stands in for ``playwright.sync_api.Error``."""
+
+
+class BrowserTimeout(BrowserError):
+    """Stands in for ``playwright.sync_api.TimeoutError``."""
 
 
 class Page:
@@ -91,6 +96,12 @@ def test_a_failure_shows_page_events_without_queries_or_secrets(browser, error):
     assert "401 POST /api/login" in shown
     for secret in ("query-secret", "stack-secret", "bearer", "hunter2", "hunt"):
         assert secret not in shown
+
+
+def test_a_browser_timeout_is_never_excused_as_slow(browser):
+    with pytest.raises(AssertionError) as failure, browser_page("http://127.0.0.1:1"):
+        raise BrowserTimeout("no button")
+    assert not ran_out_of_time(failure.value)
 
 
 def test_a_pass_shows_nothing(browser, capsys):
