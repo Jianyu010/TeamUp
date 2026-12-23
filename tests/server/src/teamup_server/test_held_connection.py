@@ -542,6 +542,97 @@ def test_the_server_exits_with_5_when_an_idle_stop_cannot_release(
         assert stopped.value.code == 5
 
 
+def test_the_server_exits_with_5_when_a_release_never_returns(
+    storage, database, monkeypatch
+):
+    blocked = Event()
+
+    def never_returns():
+        blocked.wait(60)
+
+    monkeypatch.setattr(storage, "close", never_returns)
+    monkeypatch.setattr(server_main, "_storage_guard", lambda setup: storage)
+    monkeypatch.setattr(server_main, "_STORAGE_CLOSE_TIMEOUT_SECONDS", 1.0)
+    monkeypatch.setattr(server_main, "_STORAGE_CLOSE_WAIT_SECONDS", 1.0)
+    gateway = server_main._compose(database, {}, setup={"allow_create": True})
+    server = server_main._Server(
+        uvicorn.Config(gateway.app, host="127.0.0.1", port=0, log_level="error"), gateway
+    )
+    stop = Thread(target=stop_once_started, args=(server,), daemon=True)
+    stop.start()
+    started = time.monotonic()
+    try:
+        with pytest.raises(SystemExit) as stopped:
+            server.run()
+        assert stopped.value.code == 5
+        # A release that never returns must not hold the stop open.
+        assert time.monotonic() - started < 30
+    finally:
+        blocked.set()
+        stop.join(30)
+    assert server.started
+
+
+def test_storage_released_reports_a_running_and_a_finished_release(
+    storage, database, monkeypatch
+):
+    collaboration = Collaboration(database, {}, storage_guard=storage, allow_create=True)
+    collaboration.hold_database_open()
+    assert collaboration.storage_released() is False
+    releasing, finish = Event(), Event()
+
+    def slow_release():
+        releasing.set()
+        finish.wait(10)
+
+    monkeypatch.setattr(storage, "close", slow_release)
+    results = []
+    closer = Thread(target=lambda: results.append(collaboration.close(timeout=5)))
+    closer.start()
+    try:
+        assert releasing.wait(10)
+        assert collaboration.storage_released() is False
+    finally:
+        finish.set()
+        closer.join(10)
+    assert results == [True]
+    assert collaboration.storage_released() is True
+
+
+def test_storage_released_stays_false_after_a_failed_release(
+    storage, database, monkeypatch
+):
+    collaboration = Collaboration(database, {}, storage_guard=storage, allow_create=True)
+    collaboration.hold_database_open()
+    monkeypatch.setattr(storage, "close", broken_release)
+    assert collaboration.close(timeout=5) is False
+    assert collaboration.storage_released() is False
+
+
+def test_storage_released_is_false_after_a_drain_timeout(serving):
+    writing, finish = Event(), Event()
+
+    def slow_write():
+        try:
+            with serving._transaction(write=True) as connection:
+                connection.execute("CREATE TABLE probe (value TEXT)")
+                writing.set()
+                finish.wait(10)
+        except CollaborationError:
+            # The stop already timed out, so the write is refused when it resumes.
+            pass
+
+    writer = Thread(target=slow_write)
+    writer.start()
+    try:
+        assert writing.wait(10)
+        assert serving.close(timeout=0.05) is False
+        assert serving.storage_released() is False
+    finally:
+        finish.set()
+        writer.join(10)
+
+
 @pytest.mark.parametrize("fails", [False, True])
 @pytest.mark.parametrize("command", ["accounts", "reconcile-restore", "rotate-sync-generation"])
 def test_a_command_that_cannot_release_the_database_exits_with_5(

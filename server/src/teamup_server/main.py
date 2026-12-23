@@ -11,6 +11,7 @@ from contextlib import asynccontextmanager, contextmanager, nullcontext
 from datetime import timedelta
 from ipaddress import ip_address
 from pathlib import Path
+from threading import Thread
 
 import uvicorn
 from fastapi import FastAPI
@@ -40,6 +41,10 @@ from .private_paths import (
 
 _TRACER_MAX_PERIOD_SECONDS = 60
 _MAX_LEGACY_RETENTION_HOURS = 876_000
+# The core drains running work for this long; the release itself has no limit.
+_STORAGE_CLOSE_TIMEOUT_SECONDS = 30.0
+# How long the stop waits for that close before it lets the process exit.
+_STORAGE_CLOSE_WAIT_SECONDS = 35.0
 
 
 def create_app(
@@ -152,8 +157,18 @@ def _compose(
                 async with gateway_lifespan(app):
                     yield
         finally:
-            if not collaboration.close(timeout=30):
-                collaboration._storage_drain_timed_out = True
+            # The release itself has no limit, so a hang must not hang the stop.
+            # Close in a daemon thread and wait a fixed time for it; the exit
+            # code then comes from the core's public storage_released().
+            gateway._storage_close_started = True  # type: ignore[attr-defined]
+            closer = Thread(
+                target=collaboration.close,
+                kwargs={"timeout": _STORAGE_CLOSE_TIMEOUT_SECONDS},
+                name="teamup-storage-close",
+                daemon=True,
+            )
+            closer.start()
+            closer.join(_STORAGE_CLOSE_WAIT_SECONDS)
 
     gateway.app.router.lifespan_context = lifespan
     return gateway
@@ -167,7 +182,8 @@ class _Server(uvicorn.Server):
 
     def run(self, *args, **kwargs):
         super().run(*args, **kwargs)
-        if getattr(self._collaboration, "_storage_drain_timed_out", False):
+        started = getattr(self._gateway, "_storage_close_started", False)
+        if started and not self._collaboration.storage_released():
             raise SystemExit(5)
 
     async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:

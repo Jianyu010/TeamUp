@@ -3652,6 +3652,21 @@ class Collaboration:
         with self._storage_condition:
             return not self._storage_release_failed
 
+    def storage_released(self) -> bool:
+        """Report whether the storage release finished successfully.
+
+        ``False`` before ``close()``, while a release is still running, after a
+        drain timeout and after a failed release. A release that another thread
+        finishes later turns this to ``True``.
+        """
+        with self._storage_condition:
+            return (
+                self._storage_closed
+                and not self._storage_releasing
+                and not self._storage_release_failed
+                and not self._storage_drain_timed_out
+            )
+
     @contextmanager
     def _storage_use(self) -> Iterator[None]:
         """Count one active user of the storage, which `close` waits for."""
