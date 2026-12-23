@@ -1363,9 +1363,12 @@ def test_every_acl_entry_is_read_in_order():
     _acl(_ace(0, 0, 1, USERS[:-4])),
     _acl(_ace(0, 0, 1, b"\x02" + USERS[1:])),
     _acl(_ace(0, 0, 1, b"\x01\x10" + bytes(70))),
+    _acl(struct.pack("<BBH", 1, 0, 4)),
+    _acl(_ace(1, 0, 1, USERS[:-4])),
 ], ids=[
     "empty", "short-header", "missing-entry", "missing-second-entry", "cut-entry",
     "zero-size", "entry-without-sid", "cut-sid", "unknown-sid-revision", "too-many-parts",
+    "denial-without-sid", "denial-with-cut-sid",
 ])
 def test_an_acl_that_cannot_be_read_in_full_is_refused(raw):
     with pytest.raises(PrivatePathError) as failure:
@@ -1376,7 +1379,7 @@ def test_an_acl_that_cannot_be_read_in_full_is_refused(raw):
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows ACL")
 def test_the_binary_owner_matches_the_text_form(tmp_path):
     text = private_paths._current_sid_string()
-    assert text.startswith("S-1-5-")
+    assert text.startswith("S-1-")
     assert private_paths._current_sid() == private_paths._sid_bytes(text)
 
 

@@ -56,6 +56,8 @@ class PrivatePathError(Exception):
 # The storage check runs several times for each write. It compares binary SIDs and
 # reads each ACL in one piece, because a Windows call per entry is slow under load.
 _ACCESS_ALLOWED_ACE_TYPE = 0
+_ACCESS_DENIED_ACE_TYPE = 1
+_SID_MAX_PARTS = 15
 
 
 def _sid_bytes(text: str) -> bytes:
@@ -70,7 +72,7 @@ def _sid_bytes(text: str) -> bytes:
 
 def _read_sid(raw: bytes) -> bytes:
     """The SID that ``raw`` starts with. ``raw`` may be longer."""
-    if len(raw) < 8 or raw[0] != 1 or raw[1] > 15 or len(raw) < 8 + 4 * raw[1]:
+    if len(raw) < 8 or raw[0] != 1 or raw[1] > _SID_MAX_PARTS or len(raw) < 8 + 4 * raw[1]:
         raise PrivatePathError("private_path_acl_unavailable")
     return raw[: 8 + 4 * raw[1]]
 
@@ -93,8 +95,9 @@ def _acl_entries(raw: bytes) -> list[tuple[int, int, int, bytes]]:
         entry = raw[offset : offset + size]
         if size < 4 or len(entry) != size:
             raise PrivatePathError("private_path_acl_unavailable")
-        if kind == _ACCESS_ALLOWED_ACE_TYPE:
+        if kind in (_ACCESS_ALLOWED_ACE_TYPE, _ACCESS_DENIED_ACE_TYPE):
             sid = _read_sid(entry[8:])
+        if kind == _ACCESS_ALLOWED_ACE_TYPE:
             entries.append((kind, flags, int.from_bytes(entry[4:8], "little"), sid))
         else:
             entries.append((kind, flags, 0, b""))
@@ -330,6 +333,8 @@ if sys.platform == "win32":
     def _sid_at(sid: ctypes.c_void_p) -> bytes:
         # The second byte is the number of 4-byte parts after the first 8 bytes.
         parts = ctypes.string_at(sid, 8)[1]
+        if parts > _SID_MAX_PARTS:  # never read past a damaged one
+            raise PrivatePathError("private_path_acl_unavailable")
         return _read_sid(ctypes.string_at(sid, 8 + 4 * parts))
 
     def _acl_at(acl: ctypes.c_void_p) -> list[tuple[int, int, int, bytes]]:
