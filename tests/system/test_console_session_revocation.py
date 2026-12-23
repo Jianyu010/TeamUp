@@ -634,15 +634,40 @@ SIGNED_OUT_RESTORE = {
 }
 
 
-def test_a_headless_console_is_signed_out_when_the_account_session_is_revoked(ws):
+@pytest.mark.parametrize("trigger", TRIGGERS)
+def test_a_headless_console_is_signed_out_when_the_account_session_is_revoked(ws, trigger):
     with room_sync_stack(ws) as stack, headless_console(stack) as console:
         assert console.get("/api/login").json() == {"state": "ready"}
-        revoke(stack)
+        revoke(stack, trigger)
         wait_until_signed_out(console)
         assert console.get("/api/login").json() == SIGNED_OUT_RESTORE
         assert console.get("/api/workspace").status_code == 409
         assert_signed_out(console.get("/api/workspace"), SIGNED_OUT_RESTORE)
         assert_signed_out(post(console, WAKE, {"enabled": False}), SIGNED_OUT_RESTORE)
+
+
+@pytest.mark.parametrize("cause", ["expired session", "older Server"])
+def test_a_headless_console_signs_nobody_out_without_a_confirmed_revocation(ws, cause):
+    """Expiry and an older Server's denial leave this Console signed in (#675)."""
+    with room_sync_stack(ws) as stack:
+        room = stack.create_room(name="Not revoked", history_policy="retained")
+        stack.api.send(stack.writer, room, "Protected text")
+        with headless_console(stack) as console:
+            session = console_session_id(console, stack.reader)
+            if cause == "expired session":
+                with closing(sqlite3.connect(stack.relay.upstream.db)) as db, db:
+                    db.execute("UPDATE account_sessions SET expires_at = 1")
+            else:
+                stack.relay.without_session_status = True
+                revoke(stack)
+            after_the_poll_interval()
+            already = len(checks(stack))
+            assert console.get("/api/login").json() == {"state": "ready"}
+            assert console.get("/api/workspace").status_code == 200
+            [answer] = checks(stack)[already:]
+            assert answer.status == 401
+            # The session still reads its rooms, and nothing asked for a sign-in.
+            assert transcript(console_room(console, session, room))
 
 
 def test_a_headless_console_never_answers_409_on_the_login_route(ws):
@@ -674,16 +699,27 @@ def test_a_held_write_on_a_headless_console_is_not_applied_after_revocation(ws):
     with room_sync_stack(ws) as stack:
         room = stack.create_room(name="Held", history_policy="retained")
         task = create_task(stack, room, "Protected task")
+        joins = f"/v1/rooms/{room}/tasks/{task}/join"
         with headless_console(stack) as console:
             session = console_session_id(console, stack.reader)
             joined = post(console, f"/api/tasks/{task}/join", session=session, room=room)
             assert joined.status_code == 200, joined.text
-            revoke(stack)
-            after_the_poll_interval()
-            assert_signed_out(
-                post(console, f"/api/tasks/{task}/join", session=session, room=room),
-                SIGNED_OUT_RESTORE,
-            )
+            before = len(stack.relay.calls(joins, "POST"))
+            with (
+                ThreadPoolExecutor(max_workers=1) as pool,
+                stack.relay.pause_exchange(CHECK) as paused,
+            ):
+                write = pool.submit(
+                    post, console, f"/api/tasks/{task}/join", session=session, room=room
+                )
+                assert paused.reached.wait(5), "the write did not ask about the account"
+                revoke(stack, "administrator reset")
+                # An answer from before the revocation is asked for again once it is a second old.
+                sleep(1)
+                paused.release.set()
+                assert_signed_out(write.result(timeout=9), SIGNED_OUT_RESTORE)
+            # The held write reached neither the Server nor the Client.
+            assert len(stack.relay.calls(joins, "POST")) == before
 
 
 def test_a_headless_console_with_the_old_token_stays_refused_after_a_restart(ws):
@@ -721,28 +757,46 @@ def test_a_headless_console_recovers_after_login_and_a_serve_restart(ws):
 
 
 def test_a_headless_console_reports_unavailable_while_the_server_is_unreachable(ws):
+    """An unreachable Server signs nobody out and never serves a saved page (#675)."""
     with room_sync_stack(ws) as stack:
         room = stack.create_room(name="Unreachable", history_policy="retained")
         stack.api.send(stack.writer, room, "Protected text")
+        task = create_task(stack, room, "Join it")
+        joins = f"/v1/rooms/{room}/tasks/{task}/join"
         with headless_console(stack) as console:
             session = console_session_id(console, stack.reader)
-            console_room(console, session, room)
-            revoke(stack)
-            wait_until_signed_out(console)
+            # Reading the room first leaves a copy in the Client's room store.
+            assert transcript(console_room(console, session, room))
+            before = len(stack.relay.calls(joins, "POST"))
             # A transport outage: the relay closes connections without answering.
             stack.relay.online.clear()
             try:
-                room_read = console.get("/api/room", params={
-                    "session": session, "room": room,
-                })
-                assert room_read.status_code in (200, 409, 503)
-                assert room_read.json().get("state") in {"unavailable", "sign_in_required"}
+                assert console.get("/api/login").json() == {"state": "ready"}
+                room_read = console.get(
+                    "/api/room", params={"session": session, "room": room}
+                )
+                assert room_read.json()["state"] == "unavailable", room_read.text
                 assert room_read.json().get("cached") is None
-                response = post(console, WAKE, {"enabled": False})
-                assert response.status_code == 409
-                assert response.json()["state"] == "sign_in_required"
+                assert not room_read.json().get("messages")
+                # A notices read needs the Server as well, and this Console has
+                # no preview route at all: no saved page can answer for it.
+                assert console.get("/api/maintenance-notice").json()["state"] == "unavailable"
+                assert console.get("/api/retired", params={"session": session}).json()[
+                    "state"
+                ] == "not_found"
+                assert console.get("/api/room-previews").status_code == 404
+                # The action is refused, and it never reaches the Server.
+                write = post(console, f"/api/tasks/{task}/join", session=session, room=room)
+                assert (write.status_code, write.json()) == (503, {"state": "unavailable"})
             finally:
                 stack.relay.online.set()
+            assert len(stack.relay.calls(joins, "POST")) == before
+            # The Console works again as soon as the Server answers.
+            console_session_id(console, stack.reader)
+            assert transcript(console_room(console, session, room))
+            assert post(
+                console, f"/api/tasks/{task}/join", session=session, room=room
+            ).status_code == 200
 
 
 def test_an_enrollment_key_console_still_refuses_data_routes_after_member_retirement(ws):
