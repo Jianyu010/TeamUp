@@ -16,6 +16,7 @@ from ._private_paths import (
     PrivatePathError,
     require_private_file_handle,
     require_private_path,
+    require_unlinked_path,
 )
 from ._protocol import REQUEST_LIMIT, decode_json, frame
 
@@ -60,6 +61,12 @@ def private_file(path, *, create=False):
             flags |= os.O_CREAT | os.O_RDWR
         else:
             flags |= os.O_RDONLY
+        try:
+            # Before opening: os.open follows a symbolic link, so create=True
+            # would create the link's target before anything is checked.
+            require_unlinked_path(path)
+        except PrivatePathError as error:
+            raise LocalError(_private_refusal("File", error)) from None
         fd = os.open(path, flags, 0o600)
         try:
             entry = os.fstat(fd)

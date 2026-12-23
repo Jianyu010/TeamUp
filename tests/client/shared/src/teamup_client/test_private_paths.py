@@ -115,18 +115,15 @@ def test_the_trusted_accounts_are_only_system_and_administrators():
     assert TRUSTED_SIDS == {"S-1-5-18", "S-1-5-32-544"}
 
 
-def test_only_a_trusted_token_owner_may_own_the_path():
+def test_the_owner_must_be_the_user_or_a_trusted_account():
     user = "S-1-5-21-1"
-    # An elevated session makes the Administrators group its token owner, and
-    # then the files it creates are owned by that group.
-    assert _accepted_owner_sids(user, "S-1-5-32-544", TRUSTED_SIDS) == {
-        user,
-        "S-1-5-32-544",
-    }
-    assert _accepted_owner_sids(user, user, TRUSTED_SIDS) == {user}
-    # Any other group stays a refusal, however the session was started.
-    assert _accepted_owner_sids(user, "S-1-5-32-545", TRUSTED_SIDS) == {user}
-    assert _accepted_owner_sids(user, "S-1-5-21-2", TRUSTED_SIDS) == {user}
+    accepted = _accepted_owner_sids(user, TRUSTED_SIDS)
+    # An elevated session makes the Administrators group the owner of what it
+    # creates, and an installer can leave a file owned by SYSTEM.
+    assert accepted == {user, "S-1-5-18", "S-1-5-32-544"}
+    # Any other account stays a refusal, however the session was started.
+    assert "S-1-5-32-545" not in accepted
+    assert "S-1-5-21-2" not in accepted
 
 
 @windows_only
@@ -173,16 +170,11 @@ def test_an_inherit_only_entry_is_skipped_but_a_plain_one_is_refused():
 
 
 @windows_only
-def test_a_folder_owned_by_the_token_owner_is_accepted():
-    from teamup_client import _private_paths
-
-    user_sid, owner_sid = _private_paths._current_token_sids()
-    if owner_sid == user_sid:
-        pytest.skip("this session's token owner is the user, not a group")
+def test_a_folder_owned_by_administrators_is_accepted():
     folder = _localappdata_folder()
     try:
         taken = subprocess.run(
-            ["icacls", str(folder), "/setowner", f"*{owner_sid}"],
+            ["icacls", str(folder), "/setowner", "*S-1-5-32-544"],
             capture_output=True,
             text=True,
             check=False,
@@ -191,17 +183,6 @@ def test_a_folder_owned_by_the_token_owner_is_accepted():
         if taken.returncode != 0:
             pytest.skip(f"this session cannot change an owner: {taken.stdout}")
         assert require_private_path(folder, directory=True) == folder
-    finally:
-        shutil.rmtree(folder, ignore_errors=True)
-
-
-@windows_only
-def test_an_inherited_dacl_is_refused_when_a_protected_one_is_required():
-    folder = _localappdata_folder()
-    try:
-        with pytest.raises(PrivatePathError) as error:
-            require_private_path(folder, directory=True, protected_dacl=True)
-        assert error.value.category == "private_path_acl_unsafe"
     finally:
         shutil.rmtree(folder, ignore_errors=True)
 

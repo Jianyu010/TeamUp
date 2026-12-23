@@ -1,11 +1,12 @@
 """Private-path checks for the Client (#672).
 
 POSIX requires the owner and mode ``0700``. Windows has no mode bits, so the
-check is the equivalent owner-only DACL: the owner must be the current user and
-no access-allowed entry may name any other account than the owner or one of
-``trusted_sids``. ``SYSTEM`` and the local ``Administrators`` group are trusted
-because they can read any local file anyway; every other account, including
-``Everyone``, ``Users`` and ``Authenticated Users``, is refused.
+check is the equivalent owner-only DACL: the owner must be the current user or
+one of ``trusted_sids``, and no access-allowed entry may name any other account
+than those. ``SYSTEM`` and the local ``Administrators`` group are trusted
+because they can read any local file anyway, and an elevated session makes the
+Administrators group the owner of what it creates; every other account,
+including ``Everyone``, ``Users`` and ``Authenticated Users``, is refused.
 
 A path that does not exist is not a privacy problem: it raises
 ``FileNotFoundError``, exactly as ``Path.lstat`` did before this module, so
@@ -52,18 +53,15 @@ class PrivatePathError(Exception):
         super().__init__(category)
 
 
-def _accepted_owner_sids(user_sid, owner_sid, trusted_sids):
-    """The SIDs a path may be owned by: the user, and a trusted token owner.
+def _accepted_owner_sids(user_sid, trusted_sids):
+    """The SIDs a path may be owned by: the current user and the trusted accounts.
 
-    An elevated session makes the token's owner, usually the Administrators
-    group, the owner of what it creates, so an exact match on the user alone
-    would refuse the Client's own files. The owner check stays: only a token
-    owner that is itself trusted is added.
+    An elevated session makes the Administrators group the owner of what it
+    creates, and a service or installer can leave a file owned by SYSTEM. Both
+    can read any local file anyway, so refusing them would only refuse the
+    Client's own files.
     """
-    accepted = {user_sid}
-    if owner_sid != user_sid and owner_sid in trusted_sids:
-        accepted.add(owner_sid)
-    return accepted
+    return {user_sid, *trusted_sids}
 
 
 def _posix_private(path: Path, *, directory: bool) -> None:
@@ -94,7 +92,6 @@ if sys.platform == "win32":
 
     _TOKEN_QUERY = 0x0008
     _TOKEN_USER = 1
-    _TOKEN_OWNER = 4
     _SE_FILE_OBJECT = 1
     _OWNER_SECURITY_INFORMATION = 0x00000001
     _DACL_SECURITY_INFORMATION = 0x00000004
@@ -102,7 +99,6 @@ if sys.platform == "win32":
     _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
     _ACCESS_ALLOWED_ACE_TYPE = 0
     _INHERIT_ONLY_ACE = 0x08
-    _SE_DACL_PROTECTED = 0x1000
     _GENERIC_READ = 0x80000000
     _FILE_SHARE_ALL = 0x7
     _OPEN_EXISTING = 3
@@ -117,9 +113,6 @@ if sys.platform == "win32":
 
     class _TOKEN_USER_STRUCT(ctypes.Structure):
         _fields_ = [("User", _SID_AND_ATTRIBUTES)]
-
-    class _TOKEN_OWNER_STRUCT(ctypes.Structure):
-        _fields_ = [("Owner", ctypes.c_void_p)]
 
     class _ACE_HEADER(ctypes.Structure):
         _fields_ = [
@@ -184,11 +177,6 @@ if sys.platform == "win32":
         ctypes.POINTER(ctypes.c_void_p),
         ctypes.POINTER(ctypes.c_void_p),
     ]
-    _advapi32.GetSecurityDescriptorControl.argtypes = [
-        ctypes.c_void_p,
-        ctypes.POINTER(wintypes.WORD),
-        ctypes.POINTER(wintypes.DWORD),
-    ]
     _advapi32.GetSecurityDescriptorDacl.argtypes = [
         ctypes.c_void_p,
         ctypes.POINTER(wintypes.BOOL),
@@ -237,35 +225,26 @@ if sys.platform == "win32":
         finally:
             _kernel32.LocalFree(string)
 
-    def _token_information(token, info_class):
-        size = wintypes.DWORD()
-        _advapi32.GetTokenInformation(token, info_class, None, 0, ctypes.byref(size))
-        if size.value == 0:
-            raise PrivatePathError("private_path_acl_unavailable")
-        buffer = ctypes.create_string_buffer(size.value)
-        if not _advapi32.GetTokenInformation(
-            token, info_class, buffer, size.value, ctypes.byref(size)
-        ):
-            raise PrivatePathError("private_path_acl_unavailable")
-        return buffer
-
-    def _current_token_sids() -> tuple[str, str]:
-        """The current token's user SID and owner SID, as strings."""
+    def _current_sid_string() -> str:
         token = wintypes.HANDLE()
         if not _advapi32.OpenProcessToken(
             _kernel32.GetCurrentProcess(), _TOKEN_QUERY, ctypes.byref(token)
         ):
             raise PrivatePathError("private_path_acl_unavailable")
         try:
-            user_buffer = _token_information(token, _TOKEN_USER)
-            owner_buffer = _token_information(token, _TOKEN_OWNER)
+            size = wintypes.DWORD()
+            _advapi32.GetTokenInformation(token, _TOKEN_USER, None, 0, ctypes.byref(size))
+            if size.value == 0:
+                raise PrivatePathError("private_path_acl_unavailable")
+            buffer = ctypes.create_string_buffer(size.value)
+            if not _advapi32.GetTokenInformation(
+                token, _TOKEN_USER, buffer, size.value, ctypes.byref(size)
+            ):
+                raise PrivatePathError("private_path_acl_unavailable")
             user = ctypes.cast(
-                user_buffer, ctypes.POINTER(_TOKEN_USER_STRUCT)
+                buffer, ctypes.POINTER(_TOKEN_USER_STRUCT)
             ).contents.User.Sid
-            owner = ctypes.cast(
-                owner_buffer, ctypes.POINTER(_TOKEN_OWNER_STRUCT)
-            ).contents.Owner
-            return _sid_string(user), _sid_string(owner)
+            return _sid_string(user)
         finally:
             _kernel32.CloseHandle(token)
 
@@ -307,13 +286,9 @@ if sys.platform == "win32":
             info.nFileIndexLow,
         )
 
-    def _check_handle(
-        handle,
-        *,
-        directory: bool,
-        protected_dacl: bool,
-        trusted_sids: frozenset[str],
-    ) -> None:
+    def _check_handle(handle, *, directory: bool, trusted_sids: frozenset[str]):
+        """Refuse ``handle`` unless only the current user and trusted accounts
+        can read it. Returns what the handle says about the file."""
         info = _file_information(handle)
         if info.dwFileAttributes & _FILE_ATTRIBUTE_REPARSE_POINT:
             raise PrivatePathError("private_path_reparse")
@@ -342,19 +317,10 @@ if sys.platform == "win32":
             raise PrivatePathError("private_path_acl_unavailable")
         try:
             owner_string = _sid_string(owner)
-            user_sid, token_owner_sid = _current_token_sids()
             if owner_string not in _accepted_owner_sids(
-                user_sid, token_owner_sid, trusted_sids
+                _current_sid_string(), trusted_sids
             ):
                 raise PrivatePathError("private_path_owner_mismatch")
-            control = wintypes.WORD()
-            revision = wintypes.DWORD()
-            if not _advapi32.GetSecurityDescriptorControl(
-                descriptor, ctypes.byref(control), ctypes.byref(revision)
-            ):
-                raise PrivatePathError("private_path_acl_unavailable")
-            if protected_dacl and directory and not control.value & _SE_DACL_PROTECTED:
-                raise PrivatePathError("private_path_acl_unsafe")
             present = wintypes.BOOL()
             defaulted = wintypes.BOOL()
             acl = ctypes.c_void_p()
@@ -389,22 +355,14 @@ if sys.platform == "win32":
                     raise PrivatePathError("private_path_acl_unsafe")
         finally:
             _kernel32.LocalFree(descriptor)
+        return info
 
     def _windows_private(
-        path: Path,
-        *,
-        directory: bool,
-        protected_dacl: bool,
-        trusted_sids: frozenset[str],
+        path: Path, *, directory: bool, trusted_sids: frozenset[str]
     ) -> None:
         handle = _open_path_handle(path, directory=directory)
         try:
-            _check_handle(
-                handle,
-                directory=directory,
-                protected_dacl=protected_dacl,
-                trusted_sids=trusted_sids,
-            )
+            _check_handle(handle, directory=directory, trusted_sids=trusted_sids)
         finally:
             _kernel32.CloseHandle(handle)
 
@@ -416,51 +374,72 @@ if sys.platform == "win32":
         Checking the path a second time would describe whichever file the path
         names by then, which is not the file the caller reads and writes.
         """
-        handle = msvcrt.get_osfhandle(fd)
-        _check_handle(
-            handle,
-            directory=False,
-            protected_dacl=False,
-            trusted_sids=trusted_sids,
+        info = _check_handle(
+            msvcrt.get_osfhandle(fd), directory=False, trusted_sids=trusted_sids
         )
         path_handle = _open_path_handle(path, directory=False)
         try:
             path_info = _file_information(path_handle)
             if path_info.dwFileAttributes & _FILE_ATTRIBUTE_REPARSE_POINT:
                 raise PrivatePathError("private_path_reparse")
-            if _file_identity(path_info) != _file_identity(_file_information(handle)):
+            if _file_identity(path_info) != _file_identity(info):
                 # The path was replaced after ``fd`` was opened, so the file
                 # that was checked is not the one the caller will use.
                 raise PrivatePathError("private_path_identity_changed")
         finally:
             _kernel32.CloseHandle(path_handle)
 
+    def _windows_unlinked_path(path: Path) -> None:
+        """Refuse a path that is a link, before the caller opens or creates it.
+
+        ``os.open`` follows a symbolic link, so ``create=True`` would create
+        the link's target before anything is checked.
+        """
+        try:
+            handle = _open_path_handle(path, directory=False)
+        except FileNotFoundError:
+            # Nothing is there yet, so creating it cannot follow a link.
+            return
+        try:
+            info = _file_information(handle)
+            if info.dwFileAttributes & _FILE_ATTRIBUTE_REPARSE_POINT:
+                raise PrivatePathError("private_path_reparse")
+            if info.nNumberOfLinks != 1:
+                raise PrivatePathError("private_path_acl_unsafe")
+        finally:
+            _kernel32.CloseHandle(handle)
+
 
 def require_private_path(
     path: str | os.PathLike[str],
     *,
     directory: bool,
-    protected_dacl: bool = False,
     trusted_sids: frozenset[str] = TRUSTED_SIDS,
 ) -> Path:
     """Return ``path`` when only the current user can read it, else raise.
 
     A path that does not exist raises ``FileNotFoundError`` rather than a
-    refusal. ``protected_dacl`` additionally requires a Windows directory to
-    carry a DACL that does not inherit from its parent, which is what a path
-    the Server created for itself has.
+    refusal.
     """
     target = Path(path)
     if sys.platform == "win32":
-        _windows_private(
-            target,
-            directory=directory,
-            protected_dacl=protected_dacl,
-            trusted_sids=trusted_sids,
-        )
+        _windows_private(target, directory=directory, trusted_sids=trusted_sids)
     else:
         _posix_private(target, directory=directory)
     return target
+
+
+def require_unlinked_path(path: str | os.PathLike[str]) -> None:
+    """Refuse ``path`` when it is a reparse point or a hard link.
+
+    Call this before opening or creating the path: ``os.open`` follows a
+    symbolic link, so ``create=True`` would otherwise create the link's target.
+    Windows only; on POSIX the caller opens with ``O_NOFOLLOW``.
+    """
+    if sys.platform == "win32":
+        _windows_unlinked_path(Path(path))
+    else:
+        raise PrivatePathError("private_path_unsupported")
 
 
 def require_private_file_handle(

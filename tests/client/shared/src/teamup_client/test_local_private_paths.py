@@ -123,3 +123,33 @@ def test_lock_endpoint_works_in_an_empty_folder(tmp_path):
         endpoint = folder / "client.sock"
         with lock_endpoint(endpoint, remove_stale_socket=True):
             assert not endpoint.exists()
+
+
+@windows_only
+def test_a_symbolic_link_to_a_missing_target_is_refused_and_creates_nothing(tmp_path):
+    with _endpoint_parent(tmp_path) as folder:
+        link = folder / "config.json"
+        target = folder / "absent.json"
+        try:
+            link.symlink_to(target)
+        except OSError as error:
+            pytest.skip(f"this runner cannot create symbolic links: {error}")
+        with pytest.raises(LocalError) as error:
+            private_file(link, create=True)
+        assert "private_path_reparse" in str(error.value)
+        # Opening would have followed the link and created its target.
+        assert not target.exists()
+
+
+@windows_only
+def test_a_hard_link_to_an_existing_file_is_refused_and_changes_nothing(tmp_path):
+    with _endpoint_parent(tmp_path) as folder:
+        original = folder / "original.json"
+        original.write_text("{}", encoding="utf-8")
+        link = folder / "config.json"
+        os.link(original, link)
+        with pytest.raises(LocalError) as error:
+            private_file(link, create=True)
+        assert "private_path_acl_unsafe" in str(error.value)
+        assert original.read_text(encoding="utf-8") == "{}"
+        assert link.read_text(encoding="utf-8") == "{}"
