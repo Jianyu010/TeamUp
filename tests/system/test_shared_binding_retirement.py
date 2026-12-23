@@ -22,6 +22,10 @@ from teamup_client.ipc import attach
 
 from tests.scenarios._wake import assert_wake_session, wake_harnesses
 
+# Above the 18 s the Console itself allows (CONSOLE_REQUEST_SECONDS). httpx's default
+# of 5 s failed these tests on slow Windows runners while an answer was on its way.
+SLOW_ANSWER = 21
+
 
 def manage_member(developer, action, *args):
     argv, env = command("client")
@@ -202,6 +206,7 @@ async def console_client(developer, password):
         async with httpx.AsyncClient(
             base_url=origin,
             headers={"Authorization": f"Bearer {token}", "Origin": origin.rstrip("/")},
+            timeout=SLOW_ANSWER,
             trust_env=False,
         ) as console:
             response = await console.post(
@@ -329,6 +334,7 @@ def test_console_departure_and_retirement_reach_mcp_and_persist_history(
                 async with httpx.AsyncClient(
                     base_url=developer.server.url,
                     headers={"Authorization": f"Bearer {binding['member_token']}"},
+                    timeout=SLOW_ANSWER,
                     trust_env=False,
                 ) as server:
                     departure = await server.post(
