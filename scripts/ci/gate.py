@@ -509,8 +509,9 @@ def tier1_problems(runs: list[dict[str, Any]], required: list[str]) -> list[str]
     A newer run of the same workflow replaces its earlier one (``hygiene.yml`` re-runs when the PR
     body is edited); a run whose workflow is unknown replaces nothing. A run that concluded
     ``skipped`` carries no verdict (the jobs skip drafts, and a PR keeps those runs after it is
-    marked ready), and neither does a ``cancelled`` run superseded by concurrency, so both are
-    left out; at least one other run of the name must exist.
+    marked ready), so it is left out; at least one other run of the name must exist. A
+    ``cancelled`` run that a newer one replaced is left out like any older run. The latest one
+    is not: GitHub also reports a job that hit its time limit as ``cancelled``.
     """
     problems = []
     for name in required:
@@ -529,13 +530,13 @@ def tier1_problems(runs: list[dict[str, Any]], required: list[str]) -> list[str]
 
 
 def latest_runs(runs: list[dict[str, Any]], name: str) -> list[dict[str, Any]]:
-    """The latest run of ``name`` from each workflow, leaving out runs with no verdict.
+    """The latest run of ``name`` from each workflow, leaving out skipped runs.
 
     A run whose workflow is unknown is its own group, so it is always kept.
     """
     latest: dict[Any, dict[str, Any]] = {}
     for i, run in enumerate(runs):
-        if run.get("name") != name or run.get("conclusion") in NO_VERDICT:
+        if run.get("name") != name or run.get("conclusion") == "skipped":
             continue
         key = run.get("workflow") or ("unknown", i)
         if key not in latest or _started(run) >= _started(latest[key]):

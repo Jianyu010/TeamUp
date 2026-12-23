@@ -49,8 +49,9 @@ def test_weekly_windows_missing_job_skip_and_gap_are_red(tmp_path):
     assert ids(merged(tmp_path, win=("NP-9",))) == [
         ("windows-coverage", "Windows result missing or skipped: NP-01")
     ]
-    [(lane, detail)] = ids(merged(tmp_path, windows_conclusion="cancelled"))
-    assert lane == "windows-perf" and "Windows job" in detail
+    for conclusion in ("cancelled", "timed_out"):
+        [(lane, detail)] = ids(merged(tmp_path, windows_conclusion=conclusion))
+        assert lane == "windows-perf" and "Windows job" in detail
 
 
 def test_weekly_missing_windows_file_names_windows(tmp_path):

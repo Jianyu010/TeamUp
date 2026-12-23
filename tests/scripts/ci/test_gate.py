@@ -420,16 +420,23 @@ def test_skipped_runs_carry_no_verdict() -> None:
     ]
 
 
-def test_cancelled_runs_carry_no_verdict() -> None:
-    """A concurrency-cancelled run must not block a later successful run on the same head."""
-    cancelled = [{**run, "conclusion": "cancelled", "started_at": "0"} for run in GREEN]
-    assert tier1_problems(cancelled + GREEN, REQUIRED) == []
-    assert tier1_problems(cancelled, REQUIRED) == [
-        "`check` has not run on this commit",
-        "`hygiene` has not run on this commit",
-    ]
+def test_only_a_replaced_cancelled_run_is_left_out() -> None:
+    """A concurrency-cancelled run must not block a later successful run on the same head.
+
+    The latest run blocks: GitHub reports a job that hit its time limit as cancelled too
+    (run 51113672914), and an earlier green run must not hide it.
+    """
+    green = [{**run, "workflow": "pr.yml", "workflow_run_id": 2} for run in GREEN]
+    cancelled = [{**run, "conclusion": "cancelled"} for run in green]
+    replaced = [{**run, "workflow_run_id": 1} for run in cancelled]
+    timed_out = [{**run, "workflow_run_id": 3} for run in cancelled]
+    blocked = ["`check` concluded cancelled", "`hygiene` concluded cancelled"]
+    assert tier1_problems(replaced + green, REQUIRED) == []
+    assert tier1_problems(green + timed_out, REQUIRED) == blocked
+    assert tier1_problems(green + timed_out[:1], REQUIRED) == blocked[:1]
+    assert tier1_problems(cancelled, REQUIRED) == blocked
     failed = {**GREEN[0], "conclusion": "failure", "started_at": "2"}
-    assert tier1_problems(cancelled + GREEN + [failed], REQUIRED) == [
+    assert tier1_problems(GREEN + [failed], REQUIRED) == [
         "`check` concluded failure"
     ]
 
