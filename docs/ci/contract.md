@@ -279,7 +279,7 @@ Windows speed is monitored, not enforced. Correctness is still enforced.
 
 A benchmark that ran out of time carries `"failure": "too_slow"` beside its real status, detail and metrics. The runner sets it when the benchmark hit its own deadline, a request or wait timed out, the benchmark exceeded its limit, or the run's budget was used up. It never sets it when any other error happened too, even one recorded before time ran out, and a result without it is judged strictly.
 
-A wait that expires without evidence of a delivery error counts as a timeout. A confirmed lost message, wrong answer or crash remains a failure, even if the benchmark also times out. The strict Windows scenarios check delivery itself: NS-09 for inboxes and wake-ups, NS-08B and NS-08C for DMs, NS-20B for sync catching up after a restart, and NS-36 for batched wakes.
+A hang or an expired wait counts as a timeout unless a delivery error is already known. A confirmed lost message, wrong answer or crash remains a failure, even if the benchmark also times out. The strict Windows scenarios check delivery itself: NS-09 for inboxes and wake-ups, NS-08B and NS-08C for DMs, NS-20B for sync catching up after a restart, and NS-36 for batched wakes.
 
 On a Windows result whose ID starts with `NP-`, `too_slow` never turns a nightly or weekly red. It prints a `::warning::`, the job summary marks it `(too slow, recorded only)`, and the dashboard shows its status without counting it in the run's verdict. The nightly freeze, the `weekly-failure` issue and both releases follow the same verdict.
 
