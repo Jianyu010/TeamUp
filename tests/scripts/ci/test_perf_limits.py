@@ -434,6 +434,61 @@ def test_a_child_stopped_at_its_limit_keeps_an_earlier_failure(
     assert "private" not in detail + capsys.readouterr().out
 
 
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "unreadable",
+        "wrong suite",
+        "wrong ID",
+        "no rows",
+        "extra row",
+        "invalid metrics after wrong answer",
+        "invalid metrics after pass",
+        "invalid status",
+        "failure with placeholder text",
+    ],
+)
+def test_timeout_cannot_excuse_invalid_output(tmp_path, monkeypatch, capsys, fault):
+    row = _results.scenario_entry("NP-22", "sample", "fail", 1, "private wrong answer")
+    doc = _results.document("weekly", None, [row], [])
+    if fault == "wrong suite":
+        doc["suite"] = "nightly"
+    elif fault == "wrong ID":
+        row["id"] = "NP-23"
+    elif fault == "no rows":
+        doc["scenarios"] = []
+    elif fault == "extra row":
+        doc["scenarios"].append(row)
+    elif fault == "invalid metrics after pass":
+        row.update(status="pass", detail="")
+        doc["metrics"] = [{}]
+    elif fault == "invalid metrics after wrong answer":
+        doc["metrics"] = [{}]
+    elif fault == "invalid status":
+        row["status"] = "unknown"
+    elif fault == "failure with placeholder text":
+        row["detail"] = perf.UNFINISHED
+
+    @contextmanager
+    def spawn(argv, handle, env):
+        def wait(timeout):
+            out = tmp_path / "NP-22.json"
+            if fault == "unreadable":
+                out.write_bytes(b"private incomplete JSON")
+            else:
+                _results.write(out, doc)
+            raise subprocess.TimeoutExpired(argv, timeout)
+
+        yield SimpleNamespace(wait=wait)
+
+    monkeypatch.setattr(perf, "_spawn", spawn)
+    status, detail, _, _, failure = perf.run_in_child(
+        "NP-22", "weekly", False, tmp_path, 10
+    )
+    assert (status, failure) == ("error", None)
+    assert "private" not in detail + capsys.readouterr().out
+
+
 @pytest.mark.parametrize("violation", [None, "two leaders"])
 def test_running_out_of_time_does_not_hide_a_recorded_violation(monkeypatch, violation):
     from tests.scenarios.perf import leadership_churn as churn

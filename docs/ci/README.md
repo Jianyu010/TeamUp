@@ -4,14 +4,14 @@ TeamUp uses the merge gate to merge changes into `main` automatically. Only the 
 
 ## CI layers
 
-TeamUp follows DigitalMate's naming convention. The job display name is `<layer> · <name>`. Public model-free jobs run on the standard `ubuntu-24.04` image.
+TeamUp follows DigitalMate's naming convention. The job display name is `<layer> · <name>`. Public model-free jobs run on GitHub-hosted `ubuntu-24.04` and `windows-2025` runners.
 
 | Layer | Jobs or checks | When it runs | What happens on failure |
 | --- | --- | --- | --- |
 | 1 · Routing | The merge gate checks for a missing linked issue, changes to protected paths, deleted tests, new skip or xfail markers, and changes spanning more than 300 files | Every gate evaluation | Link an issue or wait for the owner to review and apply `ready` |
 | 2 · Static checks | `2 · Lint` (ruff) and `2 · Architecture` (dependency direction) | Every push, including draft PRs | The gate blocks the merge |
 | 3 · Tests and review | `3 · Linux UT` (component and CI unit tests), `3 · Linux ST` (cross-process and MCP integration), and `3 · AI Review` | After the PR is marked ready for review. The gate dispatches AI Review once CI passes | The gate blocks the merge. `3 · Review Findings` fails when a P0 or P1 finding remains unresolved or a P2 finding goes unanswered |
-| 4 · End-to-end | `4 · Nightly` (model-free scenarios and performance tests) and `4 · Weekly` (real agents) | On a schedule for `main` | A nightly failure freezes `main`. A weekly failure opens a `weekly-failure` issue |
+| 4 · End-to-end | `4 · Nightly` (model-free scenarios and performance tests), `4 · Weekly Real Agents`, `4 · Weekly Performance`, `4 · Weekly Windows Performance` and `4 · Weekly Report` | On a schedule for `main` | A nightly failure freezes `main`. A weekly failure opens a `weekly-failure` issue and blocks the minor release |
 | 5 · Merge | `5 · Merge Gate` (the `merge-gate` status) and `5 · Merge` | When checks finish, labels change, or the 15-minute scan runs | The PR stays in the queue |
 
 Draft PRs run only layer 2, leaving the unit test, system test, and review slots available. Marking a PR ready for review reruns `CI` and starts layer 3.
@@ -83,12 +83,12 @@ During a freeze, a PR can merge if it has `ready` or if it fixes an open freeze 
 
 ## Runners
 
-PR checks, the merge gate, nightly, weekly performance, dashboards, and release publishing run on standard GitHub-hosted Linux runners. The [runner cutover](hosted-runner-cutover.md) documents the private model worker's configuration and acceptance checks.
+GitHub hosts the model-free checks, merge gate, dashboards and release publishing. The [runner cutover](hosted-runner-cutover.md) documents the private model worker's configuration and acceptance checks.
 
 | Runner | Jobs |
 | --- | --- |
-| Standard GitHub-hosted `ubuntu-24.04` | Static checks, test suites, model-free performance, merge gate and queue, scheduling, releases, and reporting |
-| Standard GitHub-hosted `windows-2025` | Native Windows pytest and JavaScript suites in `pr.yml`, on pull requests, pushes to `main` and manual runs from any branch or fork |
+| Standard GitHub-hosted `ubuntu-24.04` | Static checks, test suites, `4 · Weekly Performance`, nightly performance, merge gate and queue, scheduling, releases, and reporting |
+| Standard GitHub-hosted `windows-2025` | Native Windows pytest and JavaScript suites in `pr.yml`, on pull requests, pushes to `main` and manual runs from any branch or fork, plus `4 · Weekly Windows Performance` on `main` |
 | Private hp-laptop `ai-review` | OpenCode review and issue label suggestions |
 | Private hp-laptop `e2e` | Weekly real-agent scenarios |
 
@@ -112,7 +112,19 @@ Nightly reports individual Client Console, Admin Console, archive, and task chec
 
 The nightly report records macOS deployment as skipped. The Linux deployment lane runs when enabled. Its tests install genuine wheels built at the tested commit, drive the Admin and Client Console pages, and verify that the maintenance notice precedes the actual Server stop. They also check that the deployment worker restores the previous version and preserves synthetic room history when a candidate fails its live health check. The local test supervisor runs the actual Server subprocess and supplies the worker's start and stop commands. See the [rollout and result requirements](contract.md#deployment-scenarios).
 
-The pressure profiles vary room count, simultaneous posts, idle SSE streams, heartbeats, and task participants. Nightly covers 100 and 300 rooms. Weekly covers 1,000 and 10,000 rooms and runs a synthetic online backup and recovery drill. The weekly load and real-agent phases run in separate jobs. The weekly report requires both results. A weekly failure opens an issue without freezing merges.
+The pressure profiles vary room count, simultaneous posts, idle SSE streams, heartbeats, and task participants. Nightly covers 100 and 300 rooms. Weekly covers 1,000 and 10,000 rooms and runs a synthetic online backup and recovery drill. Real agents run only on the private Linux worker.
+
+Both weekly performance jobs run `python -m tests.scenarios.perf --suite weekly` from the same benchmark registry. Linux has a 65-minute benchmark budget, a 70-minute step and a 90-minute job. The Windows job limit is 130 minutes. They upload `results/weekly/perf.json` as `weekly-perf-<sha>` on Linux and `weekly-perf-windows-<sha>` on Windows. The report waits for both jobs and the real agents. It downloads the Windows file to `incoming/windows/perf.json` and passes it and the job conclusion to the [platform coverage check](contract.md#platforms). A failed or timed-out job, missing file or uncovered benchmark makes the weekly red immediately. A Windows benchmark that was only [too slow](contract.md#windows-benchmarks-are-baselines) warns instead. The report opens or updates the `weekly-failure` issue and holds the minor release without freezing merges.
+
+The Windows runner has 100 minutes inside the 110-minute performance step. The [52-minute proof](https://github.com/Jianyu010/TeamUp/issues/598#issuecomment-7972199428) ran out of time before six benchmarks started. Two unfiltered diagnostics took [90 minutes](https://github.com/Jianyu010/TeamUp/issues/598#issuecomment-7967361209) and [61 minutes](https://github.com/Jianyu010/TeamUp/issues/598#issuecomment-7970860592) on different revisions. The larger budget gives later benchmarks more time to run with the doubled Windows deadlines. The remaining ten minutes allow time to stop child processes and save results. Its databases are on `D:` when the runner has it, as in the nightly. The job uploads the judged file before checking exclusions.
+
+Windows reads reviewed exceptions from `windows_exclusions.weekly` through `scripts.ci.scenario_exclusions`. Only the Windows performance step sets `TEAMUP_SCENARIO_EXCLUDE`. The report rejects any listed ID absent from Linux. When the list is nonempty, a separate five-minute step gives the runner four minutes to check just those IDs, writes `results/weekly_windows_excluded/perf.json` outside the judged artifact and warns if any pass.
+
+NP-18 checks expiry and revocation of a [private macOS offline grant](../modules/client-console.md#offline-workspace-on-macos). Windows uses an authenticated loopback Console without that grant. The cross-component tests in `tests/system/test_console_transcript.py` verify that disabling an account removes its rooms and blocks transcript access on the plain Console.
+
+NP-22 through NP-26 use the [private desktop listener](../modules/client-console.md) for warm room previews. Linux retains these benchmarks, including switching under load and checking the local cache. On Windows NP-11 verifies the latest page, the older cursor and page, and catch-up after a new post. It checks room names, membership scope, roster acknowledgements and board versions across 1,000 and 3,000 rooms. These checks do not measure switching under load. Windows cross-component tests also cover transport recovery and a member leaving during an in-flight roster read.
+
+The plain Console test `tests/system/test_console_recovery.py::test_console_tracks_presence_across_rooms` keeps one session open across two rooms. It checks that alternating heartbeats update shared and room-specific members without background presence reads. Each roster request reads presence once. After the Server's 45-second heartbeat lifetime, the same rosters must show the peers offline without stale reachability.
 
 The plain Console test `tests/system/test_console_recovery.py::test_console_tracks_presence_across_rooms` keeps one session open across two rooms. It checks that alternating heartbeats update shared and room-specific members without background presence reads. Each roster request reads presence once. After the Server's 45-second heartbeat lifetime, the same rosters must show the peers offline without stale reachability.
 
@@ -129,7 +141,9 @@ The [focused room contract](../modules/focused-rooms.md) adds checks to each sch
 - **Nightly and weekly NP-20** checks that short-lived sessions can join a focused room, work directly on its tasks, and leave and retire while the next set joins. It verifies the room roster and task history after departures. [Focused-room session churn](focused-session-churn.md)
 - **Weekly WE-07** is a compact real-agent scenario. An agent opens a focused room and invites a teammate by DM, the teammate joins through its notifications without a wake, leadership is handed over, and the new leader finishes the verified work and closes the room so the remaining work continues in the parent. The verdict reads DM history, membership, board acknowledgment, task events, leadership notices and the archived room through MCP.
 
-Scenario databases, browser profiles, and recovered snapshots live under a disposable runner directory. The workflow removes the directory after the tests. The recovery drill runs the capture, validation, publication, and restore scripts using a local transport adapter. Deployment SSH and off-host storage remain part of the operator recovery procedure.
+Scenario databases, browser profiles, and recovered snapshots live under a disposable runner directory. The workflow removes the directory after the tests. NP-10 captures a live database during writes, restores it in isolation, reconciles post-snapshot decisions and checks the recovered Server on both platforms. Linux uses a local transport adapter to exercise the off-host receiver. On Windows the [backup contract](../modules/server-backup.md#windows-host-492) supports local snapshot and restore only. NP-10 runs `snapshot_sqlite.py`, hashes the published snapshot and runs the same restore and recovery checks. Windows metrics carry `capture=local_snapshot` because the timing omits the receiver. Deployment SSH and off-host storage remain part of the operator recovery procedure.
+
+NP-10 gives snapshot and restore 20 and 25 seconds respectively, inside a 35-second subprocess limit. Windows doubles all three limits. Only a subprocess timeout or exit code 1 with the tool’s exact SQLite timeout message alone counts as a deadline miss. Extra warnings and concurrent write errors remain visible and block the run.
 
 ## Scheduling
 

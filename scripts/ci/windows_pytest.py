@@ -24,6 +24,7 @@ from typing import Any
 
 from scripts.ci import pytest_outcomes, results
 from scripts.ci.gate import POLICY_PATH
+from scripts.ci.results import covered_by
 
 SUITE = "pytest"
 PREFIXES = ("covered-by:", "no-equivalent:")
@@ -54,26 +55,6 @@ def listed(policy: Path) -> dict[str, Any]:
     return exclusions if isinstance(exclusions, dict) else {}
 
 
-def covered_by(reason: Any) -> list[str]:
-    """The nodes a ``covered-by: <node>[, <node>...] (why)`` reason names; empty if none."""
-    if not (isinstance(reason, str) and reason.startswith("covered-by:")):
-        return []
-    nodes: list[str] = []
-    current: list[str] = []
-    depth = 0
-    for char in reason[len("covered-by:"):]:
-        if depth == 0 and char == "(" and current and current[-1] == " ":
-            break  # the "(why)" after the last node
-        if depth == 0 and char == ",":
-            nodes.append("".join(current))
-            current = []
-            continue
-        depth += {"[": 1, "]": -1}.get(char, 0)
-        current.append(char)
-    nodes.append("".join(current))
-    return [node.strip() for node in nodes if node.strip()]
-
-
 def coverage(
     linux: dict[str, str], windows: dict[str, str], exclusions: Any
 ) -> list[dict[str, Any]]:
@@ -88,7 +69,7 @@ def coverage(
     )
     if malformed:
         issues.append(
-            results._windows_issue(
+            results.windows_issue(
                 "windows-exclusions",
                 "Windows exclusions",
                 "reason must start with covered-by: or no-equivalent: for "
@@ -107,7 +88,7 @@ def coverage(
     )
     if unverified:
         issues.append(
-            results._windows_issue(
+            results.windows_issue(
                 "windows-exclusions",
                 "Windows exclusions",
                 "covering test did not pass on Windows in this run: " + ", ".join(unverified),
@@ -116,7 +97,7 @@ def coverage(
     odd = pytest_outcomes.platform_specific([*linux, *windows])
     if odd:
         issues.append(
-            results._windows_issue(
+            results.windows_issue(
                 "windows-node-ids",
                 "Windows node IDs",
                 "node ID contains a temporary or drive path: " + ", ".join(odd),
@@ -219,6 +200,28 @@ def _coverage(args: argparse.Namespace) -> int:
     windows = pytest_outcomes.merge(*by_file.values())
     exclusions = results.windows_exclusions(SUITE, args.policy)
     issues = coverage(linux, windows, exclusions)
+    # Only the PR run has per-node Windows outcomes. NP/NS references
+    # are checked against the corresponding suite by results.windows_coverage.
+    for suite in ("nightly", "weekly"):
+        entries = results.windows_exclusions(suite, args.policy)
+        if not isinstance(entries, dict):
+            issues.append(results.windows_issue(
+                "windows-exclusions", "Windows exclusions", f"invalid windows_exclusions.{suite}"
+            ))
+            continue
+        for id_, reason in entries.items():
+            for node in covered_by(reason):
+                if results.scenario_id(node):
+                    continue
+                if not results.pytest_node(node):
+                    detail = "invalid coverage reference"
+                elif windows.get(node) != "pass":
+                    detail = "covering test did not pass on Windows in this run"
+                else:
+                    continue
+                issues.append(results.windows_issue(
+                    "windows-exclusions", "Windows exclusions", f"{suite} {id_}: {detail}: {node}",
+                ))
     listed_ids = set(exclusions) if isinstance(exclusions, dict) else set()
     rows = uncovered(linux, windows, listed_ids, by_file)
     # One line per node: error details are capped, so the full list lives here.

@@ -19,6 +19,7 @@ import base64
 import datetime as dt
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -87,7 +88,7 @@ def missing_baselines(
     if not ran or metrics or any(row.get("status") == "pass" for row in ran):
         return []
     return [
-        _windows_issue(
+        windows_issue(
             "windows-baselines",
             "Windows performance baselines",
             "no Windows benchmark passed or recorded a metric",
@@ -95,7 +96,7 @@ def missing_baselines(
     ]
 
 
-def _windows_issue(id_: str, title: str, detail: str) -> dict[str, Any]:
+def windows_issue(id_: str, title: str, detail: str) -> dict[str, Any]:
     return {
         "id": id_,
         "title": title,
@@ -106,8 +107,42 @@ def _windows_issue(id_: str, title: str, detail: str) -> dict[str, Any]:
     }
 
 
+def scenario_id(target: str) -> bool:
+    return (
+        re.fullmatch(r"N[PS]-[0-9]{2}[A-Z]?(?:[.-][A-Za-z0-9]+)*", target) is not None
+    )
+
+
+def pytest_node(target: str) -> bool:
+    path, _, name = target.partition("::")
+    return path.startswith("tests/") and path.endswith(".py") and bool(name.strip())
+
+
+def covered_by(reason: Any) -> list[str]:
+    """The references a ``covered-by: <node>[, <node>...] (why)`` reason names; empty if none."""
+    if not (isinstance(reason, str) and reason.startswith("covered-by:")):
+        return []
+    nodes: list[str] = []
+    current: list[str] = []
+    depth = 0
+    for char in reason[len("covered-by:") :]:
+        if depth == 0 and char == "(" and current and current[-1] == " ":
+            break  # the "(why)" after the last node
+        if depth == 0 and char == ",":
+            nodes.append("".join(current))
+            current = []
+            continue
+        depth += {"[": 1, "]": -1}.get(char, 0)
+        current.append(char)
+    nodes.append("".join(current))
+    return [node.strip() for node in nodes]
+
+
 def windows_coverage(
-    linux: list[dict[str, Any]], windows: list[dict[str, Any]], exclusions: Any
+    linux: list[dict[str, Any]],
+    windows: list[dict[str, Any]],
+    exclusions: Any,
+    metrics: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Error entries for Linux results that Windows does not match (docs/ci/contract.md).
 
@@ -119,7 +154,7 @@ def windows_coverage(
     issues: list[dict[str, Any]] = []
     if not isinstance(exclusions, dict):
         issues.append(
-            _windows_issue(
+            windows_issue(
                 "windows-exclusions",
                 "Windows exclusions",
                 "windows_exclusions must be an object of ID to reason",
@@ -137,9 +172,31 @@ def windows_coverage(
         for id_ in exclusions
         if id_ not in valid or id_ not in reported
     )
+    # A slow benchmark still exercised what it covers, if it recorded its own metrics.
+    measured = {row.get("id") for row in metrics or []}
+    covers = {
+        row.get("id")
+        for row in windows
+        if row.get("status") == "pass" or too_slow(row) and row.get("id") in measured
+    }
+    for id_ in sorted(valid):
+        reason = exclusions[id_]
+        if not id_.startswith(("NP-", "NS-")) or not reason.startswith("covered-by:"):
+            continue
+        for target in covered_by(reason):
+            if pytest_node(target):
+                # Pytest nodes are checked in the pull request gate.
+                continue
+            if (
+                not scenario_id(target)
+                or target not in reported
+                or target not in covers
+                or target in exclusions
+            ):
+                bad.append(f"{id_} (invalid Windows cover: {target or 'missing ID'})")
     if bad:
         issues.append(
-            _windows_issue(
+            windows_issue(
                 "windows-exclusions",
                 "Windows exclusions",
                 "invalid windows_exclusions: " + ", ".join(bad),
@@ -150,7 +207,7 @@ def windows_coverage(
     uncovered = sorted(str(id_) for id_ in ran - done - valid)
     if uncovered:
         issues.append(
-            _windows_issue(
+            windows_issue(
                 "windows-coverage",
                 "Windows coverage",
                 "Windows result missing or skipped: " + ", ".join(uncovered),
@@ -236,7 +293,7 @@ def _merge_windows(
 ) -> None:
     def issue(detail: str) -> None:
         summary["scenarios"].append(
-            _windows_issue("windows-perf", "Windows performance evidence", detail)
+            windows_issue("windows-perf", "Windows performance evidence", detail)
         )
 
     if conclusion != "success":
@@ -252,6 +309,12 @@ def _merge_windows(
     except (OSError, ValueError, AttributeError):
         issue(f"Windows {windows_part.name} was not produced or is unreadable")
         return
+    if data.get("suite") != summary["suite"]:
+        issue(f"Windows results must belong to the {summary['suite']} suite")
+        return
+    if summary["sha"] and data.get("sha") != summary["sha"]:
+        issue("Windows results must belong to the same commit")
+        return
     scenarios = stamp_windows(scenarios)
     summary["scenarios"] += scenarios
     summary["metrics"] += stamp_windows(metrics)
@@ -259,7 +322,9 @@ def _merge_windows(
     linux = next((p for p in parts if p.name == "perf.json" and p.exists()), None)
     if linux is not None:
         base = json.loads(linux.read_text(encoding="utf-8")).get("scenarios") or []
-        summary["scenarios"] += windows_coverage(base, scenarios, exclusions)
+        summary["scenarios"] += windows_coverage(
+            base, scenarios, exclusions, metrics
+        )
 
 
 def red(summary: dict[str, Any]) -> list[dict[str, Any]]:

@@ -786,6 +786,7 @@ def _wait_for_windows_client(
 
     async def attempt():
         nonlocal last, answered
+        answered = None  # An earlier attempt may have reached another endpoint.
         stamp = _endpoint_stamp(path)
         if stamp is None:
             return _ReadinessFailure.MISSING
