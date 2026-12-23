@@ -233,7 +233,8 @@ REQUEST_POOL_COUNT = 8
 # it may keep, busy ones included, httpcore closes each one after its response, and a busy
 # Windows Client runs out of local ports.
 POOL_CONNECTIONS = 32
-# Leaves a waiting request 10 s of the 15 s that a local agent call allows.
+# How long a request waits without being offered a connection. It is not a total: httpcore
+# starts the wait again when another request takes the connection first.
 POOL_WAIT_SECONDS = 4
 SERVER_READ_SECONDS = 30 if sys.platform == "win32" else 10
 

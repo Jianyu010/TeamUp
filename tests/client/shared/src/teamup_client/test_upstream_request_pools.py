@@ -19,6 +19,7 @@ class LocalServer:
     def __init__(self):
         self.opened = 0
         self.paths = []
+        self.answer_seconds = 0.005
         self.release = asyncio.Event()
 
     async def serve(self, reader, writer):
@@ -34,7 +35,7 @@ class LocalServer:
                 ]
                 await reader.readexactly(sum(length))
                 await self.release.wait()
-                await asyncio.sleep(0.005)
+                await asyncio.sleep(self.answer_seconds)
                 writer.write(b'HTTP/1.1 200 OK\r\ncontent-length: 11\r\n\r\n{"ok":true}')
                 await writer.drain()
         except (asyncio.IncompleteReadError, ConnectionError):
@@ -65,8 +66,26 @@ async def until(ready):
             await asyncio.sleep(0.01)
 
 
-def test_a_wait_and_the_next_phase_fit_the_shortest_caller():
-    assert _upstream.POOL_WAIT_SECONDS + 10 < min(CALL_SECONDS, CONSOLE_REQUEST_SECONDS)
+def test_a_stuck_pool_answers_before_the_shortest_caller_gives_up():
+    assert _upstream.POOL_WAIT_SECONDS < min(CALL_SECONDS, CONSOLE_REQUEST_SECONDS)
+
+
+def test_a_moving_queue_is_not_cut_off_at_the_wait_limit(monkeypatch):
+    """The limit restarts whenever a connection frees up, so only a stuck pool reaches it."""
+    monkeypatch.setattr(_upstream, "POOL_WAIT_SECONDS", 1)
+
+    async def scenario():
+        async with connected() as (local, upstream):
+            local.release.set()
+            local.answer_seconds = 0.4
+            began = asyncio.get_running_loop().time()
+            await asyncio.gather(
+                *(upstream.request("GET", "/rooms", "token") for _ in range(5 * LIMIT))
+            )
+            assert asyncio.get_running_loop().time() - began > 1.5
+        assert len(local.paths) == 5 * LIMIT
+
+    asyncio.run(scenario())
 
 
 def test_a_burst_on_one_pool_reuses_its_connections():
