@@ -8,7 +8,6 @@ import re
 import ssl
 import sys
 from collections.abc import AsyncIterator, Callable
-from functools import partial
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -174,8 +173,15 @@ async def submit_zcode(state_path, address, token, text, *, permitted=None):
     return None
 
 
-class WindowsZcodeDriver:
-    """Submit one ordered prefix with an admission receipt, without turn tracking."""
+class ZcodeDriver:
+    """Submit one ordered prefix with an admission receipt, without turn tracking.
+
+    The wake bridge serves only `POST /wake`, accepts only
+    `{sessionId, text, requestId}` and answers with only
+    `{sessionId, requestId, admission, delivery}`, so this driver cannot
+    observe, edit or retract a queued input and advertises no tracked batch.
+    Its transport and limits are the same on every platform.
+    """
 
     one_shot_batch_available = True
 
@@ -204,6 +210,4 @@ def zcode_driver(state_path: str) -> WakeDriver | None:
         _zcode_endpoint(state_path)
     except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError, RecursionError):
         return None
-    if sys.platform == "win32":
-        return WindowsZcodeDriver(state_path)
-    return partial(submit_zcode, state_path)
+    return ZcodeDriver(state_path)

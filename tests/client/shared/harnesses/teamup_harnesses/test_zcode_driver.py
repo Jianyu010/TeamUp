@@ -284,8 +284,8 @@ def test_zcode_configuration_validates_optional_descriptor_path(tmp_path, value)
     assert read_config(path).zcode_state == str(tmp_path / "wake.json")
 
 
-def test_windows_one_shot_capability_respects_bridge_limits():
-    driver = zcode.WindowsZcodeDriver("fixture")
+def test_one_shot_capability_respects_bridge_limits():
+    driver = zcode.ZcodeDriver("fixture")
     assert driver.one_shot_batch_available is True
     assert driver.batch_fits("sess_a", "x" * (256 * 1024))
     assert not driver.batch_fits("sess_a", "x" * (256 * 1024 + 1))
@@ -296,7 +296,7 @@ def test_windows_one_shot_capability_respects_bridge_limits():
     assert not driver.batch_fits("sess_a", " ")
 
 
-def test_windows_one_shot_rechecks_authorization_at_body_write(tmp_path, monkeypatch):
+def test_one_shot_rechecks_authorization_at_body_write(tmp_path, monkeypatch):
     state = tmp_path / "bridge.json"
     state.write_text(json.dumps({
         "version": 1, "lifecycleStatus": "running", "pid": os.getpid(),
@@ -318,20 +318,33 @@ def test_windows_one_shot_rechecks_authorization_at_body_write(tmp_path, monkeyp
         checks.append(True)
         return len(checks) == 1
 
-    driver = zcode.WindowsZcodeDriver(str(state))
+    driver = zcode.ZcodeDriver(str(state))
     assert asyncio.run(driver("sess_a", None, "event one and two", permitted=permitted)) is False
     assert len(checks) == 2
     assert not sent
 
 
-def test_one_shot_capability_only_enabled_on_windows(monkeypatch):
+@pytest.mark.parametrize("platform", ["linux", "darwin", "win32"])
+def test_one_shot_capability_is_platform_independent(monkeypatch, platform):
     from types import SimpleNamespace
 
     monkeypatch.setattr(zcode, "_zcode_endpoint", lambda _: ("http://127.0.0.1:12345/wake", "s" * 43))
-    monkeypatch.setattr(zcode, "sys", SimpleNamespace(platform="linux"))
-    other = zcode.zcode_driver("fixture")
-    assert callable(other)
-    assert not getattr(other, "one_shot_batch_available", False)
-    monkeypatch.setattr(zcode, "sys", SimpleNamespace(platform="win32"))
-    windows = zcode.zcode_driver("fixture")
-    assert getattr(windows, "one_shot_batch_available", False) is True
+    monkeypatch.setattr(zcode, "sys", SimpleNamespace(platform=platform))
+    driver = zcode.zcode_driver("fixture")
+    assert isinstance(driver, zcode.ZcodeDriver)
+    assert driver.one_shot_batch_available is True
+
+
+def test_zcode_driver_advertises_no_tracked_batch_capability():
+    driver = zcode.ZcodeDriver("fixture")
+    for name in (
+        "batch_tracking_available",
+        "batch_updates_available",
+        "delivery_mode",
+        "submit_tracked",
+        "inspect_in_flight",
+        "submit_batch",
+        "inspect_batch",
+        "update_batch",
+    ):
+        assert not hasattr(driver, name), name

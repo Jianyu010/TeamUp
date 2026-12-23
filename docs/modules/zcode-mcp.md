@@ -89,16 +89,27 @@ session or write its backing database.
 
 ### Pending mention merging
 
-On Windows, the Client may combine an already eligible, consecutive prefix of
-mentions for one approved ZCode session into one input using the existing wake
-bridge. The Client checks each event's current binding, room, Board, and sender
-permissions and reserves the exact prefix before sending. It keeps the events in
-order and preserves each event's individual reply and completion identity. A
-single admission receipt covers the combined input; it is not evidence that a
-turn started or completed. The adapter does not advertise tracked queue
-observation or in-place edits. A definite rejection is distinct from an unknown
-outcome. An uncertain send is fenced and never automatically sent again.
-Other platforms retain single-mention submission.
+On every platform, the Client may combine an already eligible, consecutive
+prefix of mentions for one approved ZCode session into one input using the
+existing wake bridge. The Client checks each event's current binding, room,
+Board, and sender permissions and reserves the exact prefix before sending. It
+keeps the events in order and preserves each event's individual reply and
+completion identity. A single admission receipt covers the combined input; it is
+not evidence that a turn started or completed. A definite rejection is distinct
+from an unknown outcome. An uncertain send is fenced and never automatically
+sent again. The platform rule is not a transport limit: the bridge is a loopback
+HTTP service and its limits are the same on every OS. Live acceptance of a
+merged input exists on Windows only.
+
+The adapter does not advertise tracked queue observation, in-place edits or
+retraction, because the bridge cannot provide them. It serves only `POST /wake`,
+accepts only `{sessionId, text, requestId}`, answers with only
+`{sessionId, requestId, admission, delivery}`, and calls only
+`sessions.sendToSession` under the `sessions.write` grant
+(`client/shared/harnesses/zcode-wake-plugin/wake-bridge.js`). It returns no
+queue or item identifier, and a settled receipt is replayed unchanged, so a
+`queued` admission never later reports that it drained. A bridge that offers
+more, such as the [DSH wake queue](dsh-wake-queue.md), is not this one.
 
 The extension accepts text up to 256 Ki UTF-16 code units and a JSON request
 body up to 1 MiB. The Client selects a prefix whose combined request fits both

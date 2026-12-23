@@ -99,6 +99,17 @@ Repeat with a busy chat and confirm ZCode queues the input. Confirm another chat
 does not receive it. These are live acceptance checks, separate from automated
 MCP and bridge tests. Use a disposable room and synthetic text for the trial.
 
+## Merged mentions
+
+When several mentions for one approved chat arrive together, the Client may
+send them as one input instead of one input per mention, on every platform. It
+reserves the exact prefix, re-checks every event's room, Board and sender
+permission before it writes, keeps the events in order and preserves each
+event's own reply identity. One admission receipt covers the combined input and
+is not evidence that a turn ran. A rejected send stays distinct from an unknown
+one, and an uncertain send is never sent again automatically. The bridge cannot
+show a queued input, edit it or withdraw it, so TeamUp does not claim those.
+
 ## Diagnose delivery
 
 - `session_pending`: approve the exact native session, then retry registration.

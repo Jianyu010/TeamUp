@@ -1,4 +1,4 @@
-"""Native Windows Client-to-ZCode admission using a disposable bridge fixture."""
+"""Client-to-ZCode admission using a disposable bridge fixture."""
 import asyncio
 import hashlib
 import json
@@ -78,19 +78,19 @@ def test_zcode_client_delivers_consecutive_mentions_by_platform():
                     board = await zcall(recipient, "get_board", room_id=room)
                     await zcall(recipient, "ack_board", room_id=room, version=board["version"])
                     messages = []
+                    # Pause wake so both mentions wait for one delivery pass. The
+                    # merge then does not depend on both arriving inside the
+                    # coalescing window, which a slow machine can miss (#690).
+                    await zcall(recipient, "release_wake")
                     for index in (1, 2):
                         messages.append(await tool(sender, "send_message", room_id=room,
                                                    client_message_id=f"zcode-batch-{index}",
                                                    text=f"disposable marker {index}", mention_member_id=member["member_id"]))
+                    await zcall(recipient, "connect_wake")
                     await until(lambda: all(harness_states(bob).get(m["message_id"]) == "submitted" for m in messages), timeout=30)
-                    if sys.platform == "win32":
-                        assert len(requests) == 1
-                        text = requests[0]["text"]
-                        assert text.index("disposable marker 1") < text.index("disposable marker 2")
-                    else:
-                        assert len(requests) == 2
-                        assert "disposable marker 1" in requests[0]["text"]
-                        assert "disposable marker 2" in requests[1]["text"]
+                    assert len(requests) == 1
+                    text = requests[0]["text"]
+                    assert text.index("disposable marker 1") < text.index("disposable marker 2")
                     for body in requests:
                         assert body["sessionId"] == "sess_fixture"
                         assert body["requestId"] == hashlib.sha256((body["sessionId"] + "\0" + body["text"]).encode()).hexdigest()

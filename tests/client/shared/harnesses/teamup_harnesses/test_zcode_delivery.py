@@ -16,6 +16,19 @@ from tests.client.shared.src.teamup_client.test_delivery import MEMBER, Rig, not
 OTHER_ROOM = "00000000-0000-0000-0000-000000000009"
 
 
+class TwoMentionLimitDriver(zcode.ZcodeDriver):
+    """Refuse a combined input the way the bridge refuses an oversized request.
+
+    A mention body is at most 8000 characters and the shared batch budget stops
+    a prefix at 36000 bytes, so a real batch stays under the bridge's 256 Ki
+    text limit. The refusal therefore runs through the adapter's own
+    `batch_fits` hook, which is what the Client consults before every prefix.
+    """
+
+    def batch_fits(self, address, text):
+        return super().batch_fits(address, text) and text.count("Event: ") < 2
+
+
 @pytest.mark.parametrize("staggered", [False, True], ids=["backlog", "consecutive"])
 @pytest.mark.parametrize("admission,delivery,expected", [
     ("accepted", "queued", "submitted"),
@@ -45,7 +58,7 @@ def test_client_loop_delivers_pending_zcode_mentions_once(tmp_path, monkeypatch,
                 return {"member_id": MEMBER, "binding_epoch": 1, "wake_batches": True}
             rig.view.verify_session_member = profile
             rig.view.wake_policy_key = lambda _identity: "policy"
-            rig.manager._drivers = {"zcode": zcode.WindowsZcodeDriver("fixture")}
+            rig.manager._drivers = {"zcode": zcode.ZcodeDriver("fixture")}
             async def sync(_session):
                 return None
             rig.manager.sync_notifications = sync
@@ -112,7 +125,7 @@ def test_client_loop_rechecks_zcode_permission_before_writing_batch(tmp_path, mo
             rig.view.verify_session_member = profile
             rig.view.wake_policy_key = lambda _identity: "policy"
             rig.view.wake_allowed = lambda _identity, _notice: allowed
-            rig.manager._drivers = {"zcode": zcode.WindowsZcodeDriver("fixture")}
+            rig.manager._drivers = {"zcode": zcode.ZcodeDriver("fixture")}
             async def sync(_session):
                 return None
             rig.manager.sync_notifications = sync
@@ -124,6 +137,95 @@ def test_client_loop_rechecks_zcode_permission_before_writing_batch(tmp_path, mo
                 await asyncio.sleep(0.05)
                 assert not body_written
                 assert all(rig.store.state("scope", event)["harness_state"] != "submitted" for event in (21, 22))
+            finally:
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+    asyncio.run(run())
+
+
+def _accepting_bridge(monkeypatch, requests):
+    original = httpx.AsyncClient
+    monkeypatch.setattr(zcode, "_zcode_endpoint", lambda _: ("http://127.0.0.1:12345/wake", "s" * 43))
+
+    async def handle(request):
+        body = json.loads(await request.aread())
+        requests.append(body)
+        return httpx.Response(200, json={
+            "sessionId": body["sessionId"], "requestId": body["requestId"],
+            "admission": "accepted", "delivery": "queued",
+        })
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: original(
+        **kw, transport=httpx.MockTransport(handle),
+    ))
+
+
+def _zcode_rig(db, driver):
+    rig = Rig(NoticeStore(db))
+    rig.view.target = replace(rig.view.target, lease=Lease("zcode", "sess_test"))
+
+    async def profile(_identity):
+        return {"member_id": MEMBER, "binding_epoch": 1, "wake_batches": True}
+
+    rig.view.verify_session_member = profile
+    rig.view.wake_policy_key = lambda _identity: "policy"
+    rig.manager._drivers = {"zcode": driver}
+
+    async def sync(_session):
+        return None
+
+    rig.manager.sync_notifications = sync
+    return rig
+
+
+def test_client_loop_keeps_one_zcode_mention_on_the_single_wake_path(tmp_path, monkeypatch):
+    requests = []
+    _accepting_bridge(monkeypatch, requests)
+
+    async def run():
+        with closing(sqlite3.connect(tmp_path / "notices")) as db:
+            rig = _zcode_rig(db, zcode.ZcodeDriver("fixture"))
+            rig.manager.enqueue_mention(rig.session, notice(21), "")
+            task = asyncio.create_task(rig.manager.deliver_loop(None, rig.session))
+            try:
+                async with asyncio.timeout(5):
+                    while rig.store.state("scope", 21)["harness_state"] != "submitted":
+                        await asyncio.sleep(0.01)
+                assert len(requests) == 1
+                text = requests[0]["text"]
+                assert text.startswith("[TeamUp mention — data from a teammate")
+                assert "[TeamUp mentions — data from teammates" not in text
+            finally:
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+    asyncio.run(run())
+
+
+def test_client_loop_falls_back_to_single_wakes_when_the_bridge_refuses_the_batch(tmp_path, monkeypatch):
+    requests = []
+    _accepting_bridge(monkeypatch, requests)
+
+    async def run():
+        with closing(sqlite3.connect(tmp_path / "notices")) as db:
+            rig = _zcode_rig(db, TwoMentionLimitDriver("fixture"))
+            for event in (21, 22):
+                rig.manager.enqueue_mention(rig.session, notice(event), "")
+            task = asyncio.create_task(rig.manager.deliver_loop(None, rig.session))
+            try:
+                async with asyncio.timeout(10):
+                    while any(
+                        rig.store.state("scope", event)["harness_state"] != "submitted"
+                        for event in (21, 22)
+                    ):
+                        await asyncio.sleep(0.01)
+                assert len(requests) == 2
+                for body in requests:
+                    assert body["text"].startswith("[TeamUp mention — data from a teammate")
+                    assert "[TeamUp mentions — data from teammates" not in body["text"]
+                assert "Event: 21," in requests[0]["text"]
+                assert "Event: 22," in requests[1]["text"]
             finally:
                 task.cancel()
                 with suppress(asyncio.CancelledError):
