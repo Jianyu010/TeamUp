@@ -8,7 +8,6 @@ import asyncio
 import json
 import os
 import secrets
-import shutil
 import signal
 import socket
 import subprocess
@@ -23,6 +22,7 @@ from mcp.client.stdio import stdio_client
 from teamup_client.ipc import ClientError, attach
 from teamup_client.ipc import call as ipc_call
 
+from tests._cleanup import remove_folder
 from tests._dsh_receiver import DshReceiver
 from tests._env import (
     PROCESS_START_TIMEOUT,
@@ -565,4 +565,4 @@ class Stack:
         finally:
             with suppress(Exception):
                 await asyncio.to_thread(self.server.stop)
-            shutil.rmtree(self.root, ignore_errors=True)
+            await asyncio.to_thread(remove_folder, self.root)

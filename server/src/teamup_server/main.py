@@ -6,8 +6,9 @@ import logging
 import os
 import socket
 import sys
-from collections.abc import AsyncIterator, Mapping
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Iterator, Mapping
+from contextlib import asynccontextmanager, contextmanager, nullcontext
+from datetime import timedelta
 from ipaddress import ip_address
 from pathlib import Path
 
@@ -33,6 +34,7 @@ from .private_paths import (
     create_private_directory,
     private_identity,
     require_windows_private,
+    require_windows_sidecar,
     verify_private_tree,
 )
 
@@ -48,6 +50,7 @@ def create_app(
     task_reminder_interval: int | None = None,
     leadership_deaf_grace: int | None = None,
     clock=None,
+    maintenance_cadence: timedelta | None = MAINTENANCE_CADENCE,
     liveness: LivenessPolicy | None = None,
     allow_private_room_creation: bool = True,
     private_archive_dir: str | Path | None = None,
@@ -64,6 +67,7 @@ def create_app(
         task_reminder_interval=task_reminder_interval,
         leadership_deaf_grace=leadership_deaf_grace,
         clock=clock,
+        maintenance_cadence=maintenance_cadence,
         liveness=liveness,
         allow_private_room_creation=allow_private_room_creation,
         private_archive_dir=private_archive_dir,
@@ -82,6 +86,7 @@ def _compose(
     task_reminder_interval: int | None = None,
     leadership_deaf_grace: int | None = None,
     clock=None,
+    maintenance_cadence: timedelta | None = MAINTENANCE_CADENCE,
     liveness: LivenessPolicy | None = None,
     allow_private_room_creation: bool = True,
     private_archive_dir: str | Path | None = None,
@@ -137,7 +142,13 @@ def _compose(
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         collaboration.start_liveness()
         try:
-            with Maintenance(collaboration.maintain_rooms, MAINTENANCE_CADENCE):
+            collaboration.hold_database_open()
+            # None leaves maintenance out, for tests that move the clock themselves.
+            with (
+                Maintenance(collaboration.maintain_rooms, maintenance_cadence)
+                if maintenance_cadence is not None
+                else nullcontext()
+            ):
                 async with gateway_lifespan(app):
                     yield
         finally:
@@ -215,16 +226,16 @@ def _require_windows_database(
             identities["db"] = private_identity(db)
         else:
             for suffix in ("-wal", "-shm", "-journal"):
-                if (db.parent / f"{db.name}{suffix}").exists():
+                if os.path.lexists(db.parent / f"{db.name}{suffix}"):
                     raise ValueError("private_path_sidecar")
             marker = db.parent / FIRST_SETUP_MARKER
             if not allow_create or not marker.exists():
                 raise ValueError("private_path_marker_missing")
             require_windows_private(marker, directory=False)
         for suffix in ("-wal", "-shm", "-journal"):
-            sidecar = Path(str(db) + suffix)
-            if sidecar.exists():
-                require_windows_private(sidecar, directory=False)
+            # An absent sidecar passes. A dangling link is refused, as SQLite could
+            # follow it out of the private folder.
+            require_windows_sidecar(f"{db}{suffix}")
         if archive is not None:
             if archive.exists():
                 require_windows_private(archive)
@@ -250,6 +261,22 @@ def _storage_guard(setup: dict):
         expected_identity=setup.get("db"),
         expect_absent=bool(setup.get("allow_create")),
     )
+
+
+@contextmanager
+def _offline_core(db_path: Path, setup: dict) -> Iterator[Collaboration]:
+    """Open the database for one command, which exits with 5 if it cannot be released."""
+    core = Collaboration(
+        db_path, {},
+        storage_guard=_storage_guard(setup),
+        allow_create=bool(setup.get("allow_create")),
+    )
+    try:
+        yield core
+    finally:
+        released = core.close()
+    if not released:
+        raise SystemExit(5)
 
 
 def main() -> None:
@@ -292,15 +319,8 @@ def main() -> None:
             parser.error("--db must point to the existing restored database")
         try:
             setup = _require_windows_database(args.db)
-            core = Collaboration(
-                args.db, {},
-                storage_guard=_storage_guard(setup),
-                allow_create=bool(setup.get("allow_create")),
-            )
-            try:
+            with _offline_core(args.db, setup) as core:
                 core.rotate_server_generation()
-            finally:
-                core.close()
         except (ValueError, CollaborationError, PrivatePathError) as exc:
             parser.error(str(exc))
         return
@@ -321,21 +341,14 @@ def main() -> None:
             parser.error("--db must point to the existing restored database")
         try:
             setup = _require_windows_database(args.db)
-            core = Collaboration(
-                args.db, {},
-                storage_guard=_storage_guard(setup),
-                allow_create=bool(setup.get("allow_create")),
-            )
-            try:
+            with _offline_core(args.db, setup) as core:
                 summary = core.reconcile_restored_database(
                     ledger_path=args.ledger,
                     require_ledger=True,
                 )
-            finally:
-                core.close()
+                print(json.dumps(summary))
         except (ValueError, CollaborationError, PrivatePathError) as exc:
             parser.error(str(exc))
-        print(json.dumps(summary))
         return
 
     if sys.argv[1:2] == ["accounts"]:
@@ -345,15 +358,8 @@ def main() -> None:
             setup = _require_windows_database(
                 args.db, allow_create=args.command == "create"
             )
-            core = Collaboration(
-                args.db, {},
-                storage_guard=_storage_guard(setup),
-                allow_create=bool(setup.get("allow_create")),
-            )
-            try:
+            with _offline_core(args.db, setup) as core:
                 account_cli.run(args, core)
-            finally:
-                core.close()
         except (ValueError, CollaborationError, PrivatePathError) as exc:
             parser.error(str(exc))
         return

@@ -43,6 +43,10 @@ _HISTORY_OPERATIONS = frozenset(
     }
 )
 
+CALL_SECONDS = 15
+HISTORY_CALL_SECONDS = 60
+TIMED_OUT = "TeamUp Client did not answer in time; the request may still have taken effect"
+
 
 class ClientError(Exception):
     """A failed TeamUp Client call."""
@@ -77,7 +81,7 @@ def _encode(socket_path, binding_key, method, params, session):
     return path, request
 
 
-async def _exchange(path, request, *, timeout=15):
+async def _exchange(path, request, *, timeout):
     async with asyncio.timeout(timeout):
         reader, writer = await open_endpoint(path, limit=RESPONSE_LIMIT)
         try:
@@ -104,14 +108,17 @@ async def call(
     """
     path, request = _encode(socket_path, binding_key, method, params, session)
     try:
+        history = method in _HISTORY_OPERATIONS
         response, _, writer = await _exchange(
-            path, request, timeout=60 if method in _HISTORY_OPERATIONS else 15
+            path, request, timeout=HISTORY_CALL_SECONDS if history else CALL_SECONDS
         )
         writer.close()
         with suppress(OSError):
             await writer.wait_closed()
         return _decode(response)
-    except (OSError, LocalError, ValueError, RecursionError, TimeoutError):
+    except TimeoutError:  # An OSError too, so it comes first.
+        raise ClientError("unavailable", TIMED_OUT) from None
+    except (OSError, LocalError, ValueError, RecursionError):
         raise ClientError("unavailable", "TeamUp Client is unavailable") from None
 
 
@@ -135,13 +142,16 @@ async def attach(
         session,
     )
     try:
-        response, reader, writer = await _exchange(path, request)
-        _decode(response)
-    except (OSError, LocalError, ValueError, RecursionError, TimeoutError):
+        response, reader, writer = await _exchange(path, request, timeout=CALL_SECONDS)
+        try:
+            _decode(response)
+        except BaseException:
+            writer.close()
+            raise
+    except TimeoutError:  # An OSError too, so it comes first.
+        raise ClientError("unavailable", TIMED_OUT) from None
+    except (OSError, LocalError, ValueError, RecursionError):
         raise ClientError("unavailable", "TeamUp Client is unavailable") from None
-    except ClientError:
-        writer.close()
-        raise
     closed = asyncio.Event()
 
     async def watch():

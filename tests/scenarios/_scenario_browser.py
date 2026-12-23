@@ -2,7 +2,9 @@
 
 import os
 import re
+import time
 from contextlib import contextmanager
+from urllib.parse import urlsplit
 
 import httpx
 import pytest
@@ -11,6 +13,7 @@ from tests._env import PROCESS_START_TIMEOUT
 from tests.scenarios._stack import (
     ROOT,
     Developer,
+    allow,
     clean_env,
     command,
     run_process,
@@ -103,6 +106,27 @@ def console_login(console, username, password):
     assert set(response.json()) == {"state"}
 
 
+def _record(page):
+    """Keep the page's last events for a failure message: no bodies, headers or queries."""
+    events, began = [], time.monotonic()
+
+    def note(text):
+        # Chromium puts whole URLs in its own messages, and scripts can log them too.
+        text = re.sub(r"[?#][^\s'\"]+", "?...", text)
+        events.append(f"  {time.monotonic() - began:.2f}s {text}")
+        del events[:-30]
+
+    page.on("console", lambda message: note(f"console {message.type}: {message.text}"))
+    page.on("pageerror", lambda error: note(f"page error: {error}"))
+    page.on("requestfailed", lambda request: note(
+        f"failed {request.method} {urlsplit(request.url).path}: {request.failure}"
+    ))
+    page.on("response", lambda response: note(
+        f"{response.status} {response.request.method} {urlsplit(response.url).path}"
+    ))
+    return events
+
+
 @contextmanager
 def browser_page(*origins, redact=(), required=False):
     required = required or os.environ.get("TEAMUP_REQUIRE_BROWSER") == "1"
@@ -125,6 +149,7 @@ def browser_page(*origins, redact=(), required=False):
             ):
                 pytest.skip("Playwright Chromium is not installed")
             raise
+        events = ()  # The page may never open.
         try:
             context = browser.new_context(viewport={"width": 1400, "height": 900})
             allowed = tuple(origin.rstrip("/") + "/" for origin in origins)
@@ -137,13 +162,22 @@ def browser_page(*origins, redact=(), required=False):
                 ),
             )
             page = context.new_page()
-            page.set_default_timeout(8000)
-            sync_api.expect.set_options(timeout=8000)
+            events = _record(page)
+            page.set_default_timeout(allow(8000))
+            sync_api.expect.set_options(timeout=allow(8000))
             yield page, sync_api.expect
-        except sync_api.Error as exc:
+        except (sync_api.Error, AssertionError) as exc:
+            trace = "\n".join(("Last page events:", *events))
             detail = str(exc)
             for value in redact:
                 detail = detail.replace(value, "[redacted]")
-            raise AssertionError(detail) from None
+                trace = trace.replace(value, "[redacted]")
+            # Shorten only now, so that no part of a cut secret is left.
+            trace = "\n".join(line[:300] for line in trace.splitlines())
+            if isinstance(exc, AssertionError):
+                exc.add_note(trace)
+                raise
+            # A browser timeout too: the page never drew or asked for something.
+            raise AssertionError(f"{detail}\n{trace}") from None
         finally:
             browser.close()

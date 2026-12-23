@@ -4,6 +4,7 @@ import ctypes
 import json
 import os
 import re
+import ssl
 import sys
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
@@ -15,6 +16,9 @@ import httpx
 from teamup_client.wake_driver import WakeDriver, WakeObservation, wake_input_digest
 
 DSH_TIMEOUT = 15
+# _dsh_endpoint accepts only loopback HTTP. This context trusts no certificate and is
+# shared, because HTTPX would otherwise load its trusted certificates for every request.
+_NO_TRUST = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
 DSH_STATE = Path.home() / ".dsh/teamup-wake.state.json"
 DSH_SESSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 TRACKED_QUEUE = "tracked-queue-v1"
@@ -156,7 +160,7 @@ async def submit_dsh(state_path, address, token, text, *, permitted=None):
     except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
         return False
     try:
-        async with httpx.AsyncClient(trust_env=False, timeout=DSH_TIMEOUT) as client:
+        async with httpx.AsyncClient(verify=_NO_TRUST, trust_env=False, timeout=DSH_TIMEOUT) as client:
             response = await _post(
                 client, endpoint.url, endpoint.token,
                 {"sessionId": address, "text": text}, permitted,
@@ -217,7 +221,7 @@ class DshQueueDriver:
         if text is not None:
             body["text"] = text
         try:
-            async with httpx.AsyncClient(trust_env=False, timeout=DSH_TIMEOUT) as client:
+            async with httpx.AsyncClient(verify=_NO_TRUST, trust_env=False, timeout=DSH_TIMEOUT) as client:
                 response = await _post(
                     client, endpoint.url + "/queue", endpoint.token, body, permitted,
                 )

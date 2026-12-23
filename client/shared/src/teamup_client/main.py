@@ -19,6 +19,7 @@ from contextlib import (
     suppress,
 )
 from functools import partial
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -44,8 +45,8 @@ from ._config import (
     write_dsh_pin,
 )
 from ._connection import Connection, SSHProvider, SSHSettings, TransportError
-from ._console import desktop_console, serve_console
-from ._console_cache import open_console_cache
+from ._console import ConsoleSession, desktop_console, serve_console
+from ._console_cache import open_console_cache, open_sign_outs
 from ._console_data import ConsoleReader
 from ._coordinator import Coordinator
 from ._daemon import handle
@@ -101,7 +102,7 @@ def _dsh_connect_hook(path, socket_path):
 
     def hook():
         try:
-            config, data, contents = read_locked_profile(path, socket_path)
+            config, data, contents = read_locked_profile(path, socket_path, load_trust=False)
         except ConfigError:
             # A transient read failure keeps the last known value.
             return False, None
@@ -125,7 +126,7 @@ def _dsh_state_reader(path):
     """
 
     def read():
-        return read_config(path).dsh_state
+        return read_config(path, load_trust=False).dsh_state
 
     return read
 
@@ -230,6 +231,11 @@ async def _activate_client(
         return reader
 
 
+def _sign_out_profile(path, config):
+    identity = f"{path}\0{config.server_url}\0{config.server_socket or ''}"
+    return sha256(identity.encode()).hexdigest()
+
+
 async def _serve(path, *, console=False, desktop=False, ssh_provider=None, allow_stop_for_update=False):
     stop = asyncio.Event()
     updating = False
@@ -276,6 +282,11 @@ async def _serve(path, *, console=False, desktop=False, ssh_provider=None, allow
                 )
                 if offline_cache is not None:
                     offline_cache.bind_profile(config.account_token)
+                needs_login = console and config.enrollment_key is None
+                sign_outs = (
+                    runtime.enter_context(open_sign_outs(config.socket_path, _sign_out_profile(path, config)))
+                    if needs_login and offline_cache is None else None
+                )
 
                 async def verify_saved_account():
                     async with connect(config, transport_ready=transport_ready) as upstream:
@@ -320,13 +331,16 @@ async def _serve(path, *, console=False, desktop=False, ssh_provider=None, allow
                                 return reader, updated.remember_scope, updated.account_token, owner
                         updated = await sign_in_profile(path, profile, upstream.login, username, password)
                     await activation.aclose()
+                    if sign_outs is not None:
+                        sign_outs.profile = _sign_out_profile(path, updated)
+                    # An attached Console shares this sign-in, so both end and resume together.
+                    attach = open_desktop if desktop else partial(open_desktop, session=session)
                     reader = await _activate_client(
-                        activation, updated, open_desktop, signed_in_console=True,
+                        activation, updated, attach, signed_in_console=True,
                         transport_ready=transport_ready, profile_path=path,
                     )
                     return reader, updated.remember_scope
 
-                needs_login = console and config.enrollment_key is None
                 reader = None if needs_login else await _activate_client(
                     activation, config, open_desktop, transport_ready=transport_ready,
                     headless_secret=None if console else _headless_renewal.load_secret(path, config),
@@ -339,6 +353,7 @@ async def _serve(path, *, console=False, desktop=False, ssh_provider=None, allow
                         verify_saved_account=verify_saved_account if config.account_token else None,
                         managed_connection=connection,
                         finish_update=finish_update if allow_stop_for_update else None,
+                        sign_outs=sign_outs,
                     )
                     print(endpoint, flush=True)
                     await stop.wait()
@@ -347,11 +362,13 @@ async def _serve(path, *, console=False, desktop=False, ssh_provider=None, allow
                         await runtime.aclose()
                         profile_lock.close()
                     return
+                session = ConsoleSession(
+                    reader, sign_in if needs_login else None, config.remember_scope, sign_outs=sign_outs,
+                )
                 viewer = (
                     serve_console(
                         reader,
-                        sign_in=sign_in if needs_login else None,
-                        remember_scope=config.remember_scope,
+                        session=session,
                         port=config.console_port,
                     )
                     if console

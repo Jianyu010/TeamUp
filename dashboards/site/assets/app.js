@@ -176,10 +176,20 @@ function latestRun(rows) {
   }, null);
 }
 
+// A Windows benchmark that only ran out of time shows, but never decides a run.
+function isTooSlow(scenario) {
+  return (
+    scenario.platform === "windows" &&
+    String(scenario.id || "").startsWith("NP-") &&
+    scenario.failure === "too_slow"
+  );
+}
+
 function suiteStatus(run) {
-  const scenarios = run && Array.isArray(run.scenarios) ? run.scenarios : [];
+  const rows = run && Array.isArray(run.scenarios) ? run.scenarios : [];
+  const scenarios = rows.filter((scenario) => !isTooSlow(scenario));
   if (!scenarios.length) {
-    return "skip";
+    return rows.length ? "pass" : "skip";
   }
   if (scenarios.some((scenario) => scenario.status === "error")) {
     return "error";

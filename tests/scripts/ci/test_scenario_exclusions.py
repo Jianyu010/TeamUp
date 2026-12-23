@@ -5,6 +5,7 @@ import json
 import pytest
 
 from scripts.ci import scenario_exclusions
+from tests.scenarios import conftest
 
 
 def test_helper_selects_one_suite_and_reports_only_listed_passes(tmp_path, capsys):
@@ -69,6 +70,11 @@ def test_report_names_every_missing_result(tmp_path, capsys):
     assert scenario_exclusions.main(args) == 1
     output = capsys.readouterr().out
     assert "NS-01" not in output and "NP-01" in output
+    # Each job names only the IDs it runs, so the other job's are not missing.
+    assert scenario_exclusions.main([*args, "--prefix", "NS-"]) == 0
+    assert capsys.readouterr().out == ""
+    assert scenario_exclusions.main([*args, "--prefix", "NP-"]) == 1
+    assert "NP-01" in capsys.readouterr().out
     assert scenario_exclusions.main(["--suite", "weekly", *args]) == 0
 
 
@@ -95,3 +101,10 @@ def test_malformed_report_identifies_file_and_missing_id(tmp_path, capsys, rows)
     )
     message = capsys.readouterr().out
     assert "perf.json" in message and "NP-01" in message and "private" not in message
+
+
+def test_scenarios_refuse_both_id_lists(monkeypatch):
+    monkeypatch.setenv("TEAMUP_SCENARIO_ONLY", "NS-01")
+    monkeypatch.setenv("TEAMUP_SCENARIO_EXCLUDE", "NS-02")
+    with pytest.raises(pytest.UsageError, match="conflict"):
+        conftest.pytest_collection_modifyitems(None, [])

@@ -64,7 +64,8 @@ def test_console_drops_member_who_left_during_roster_read(ws):
                     pending = pool.submit(roster)
                     assert pause.reached.wait(5), "no in-flight roster response"
                     stack.api.call("POST", f"/v1/rooms/{room}/leave", peer.token)
-                pending.result(timeout=15)
+                # The Server had already answered this read when the member left.
+                assert pending.result(timeout=15) == remaining | {peer.member_id}
             assert roster() == remaining
 
 

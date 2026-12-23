@@ -63,6 +63,39 @@ def stamp_windows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [{**row, "platform": "windows"} for row in rows]
 
 
+def baseline(row: dict[str, Any]) -> bool:
+    """Whether a row is a Windows benchmark (``platform`` must already be stamped)."""
+    return platform_of(row) == "windows" and str(row.get("id") or "").startswith("NP-")
+
+
+def too_slow(row: dict[str, Any]) -> bool:
+    """A Windows benchmark that only ran out of time: recorded, never red."""
+    return (
+        baseline(row) and row.get("status") in RED and row.get("failure") == "too_slow"
+    )
+
+
+def baseline_failures(summary: dict[str, Any]) -> list[dict[str, Any]]:
+    """Windows benchmarks that ran out of time: warnings, not failures."""
+    return [row for row in summary.get("scenarios") or [] if too_slow(row)]
+
+
+def missing_baselines(
+    windows: list[dict[str, Any]], metrics: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """An error entry when Windows benchmarks ran and none passed or recorded a number."""
+    ran = [row for row in windows if baseline(row) and row.get("status") in RAN]
+    if not ran or metrics or any(row.get("status") == "pass" for row in ran):
+        return []
+    return [
+        windows_issue(
+            "windows-baselines",
+            "Windows performance baselines",
+            "no Windows benchmark passed or recorded a metric",
+        )
+    ]
+
+
 def windows_issue(id_: str, title: str, detail: str) -> dict[str, Any]:
     return {
         "id": id_,
@@ -106,7 +139,10 @@ def covered_by(reason: Any) -> list[str]:
 
 
 def windows_coverage(
-    linux: list[dict[str, Any]], windows: list[dict[str, Any]], exclusions: Any
+    linux: list[dict[str, Any]],
+    windows: list[dict[str, Any]],
+    exclusions: Any,
+    metrics: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Error entries for Linux results that Windows does not match (docs/ci/contract.md).
 
@@ -136,7 +172,13 @@ def windows_coverage(
         for id_ in exclusions
         if id_ not in valid or id_ not in reported
     )
-    passed = {row.get("id") for row in windows if row.get("status") == "pass"}
+    # A slow benchmark still exercised what it covers, if it recorded its own metrics.
+    measured = {row.get("id") for row in metrics or []}
+    covers = {
+        row.get("id")
+        for row in windows
+        if row.get("status") == "pass" or too_slow(row) and row.get("id") in measured
+    }
     for id_ in sorted(valid):
         reason = exclusions[id_]
         if not id_.startswith(("NP-", "NS-")) or not reason.startswith("covered-by:"):
@@ -148,7 +190,7 @@ def windows_coverage(
             if (
                 not scenario_id(target)
                 or target not in reported
-                or target not in passed
+                or target not in covers
                 or target in exclusions
             ):
                 bad.append(f"{id_} (invalid Windows cover: {target or 'missing ID'})")
@@ -222,8 +264,13 @@ def merge(
             )
             continue
         data = json.loads(part.read_text(encoding="utf-8"))
-        summary["scenarios"] += data.get("scenarios") or []
-        summary["metrics"] += data.get("metrics") or []
+        # The lane decides the platform. Only ``windows_part`` is Windows here, so a row
+        # in another file cannot claim to be a Windows benchmark.
+        for key in ("scenarios", "metrics"):
+            summary[key] += [
+                {name: value for name, value in row.items() if name != "platform"}
+                for row in data.get(key) or []
+            ]
         for key, pick in (("started_at", min), ("finished_at", max)):
             values = [v for v in (summary[key], data.get(key)) if v]
             summary[key] = pick(values) if values else None
@@ -268,22 +315,29 @@ def _merge_windows(
     if summary["sha"] and data.get("sha") != summary["sha"]:
         issue("Windows results must belong to the same commit")
         return
-    summary["scenarios"] += stamp_windows(scenarios)
+    scenarios = stamp_windows(scenarios)
+    summary["scenarios"] += scenarios
     summary["metrics"] += stamp_windows(metrics)
+    summary["scenarios"] += missing_baselines(scenarios, metrics)
     linux = next((p for p in parts if p.name == "perf.json" and p.exists()), None)
     if linux is not None:
         base = json.loads(linux.read_text(encoding="utf-8")).get("scenarios") or []
-        summary["scenarios"] += windows_coverage(base, scenarios, exclusions)
+        summary["scenarios"] += windows_coverage(
+            base, scenarios, exclusions, metrics
+        )
 
 
 def red(summary: dict[str, Any]) -> list[dict[str, Any]]:
-    """The failed scenarios; a summary with no scenario at all counts as red."""
+    """The failed scenarios; a summary with no scenario at all counts as red.
+
+    A Windows benchmark that only ran out of time is a baseline (docs/ci/contract.md).
+    """
     scenarios = summary.get("scenarios") or []
     if not scenarios:
         return [
             {"id": "-", "title": "no scenario ran", "status": "error", "detail": ""}
         ]
-    return [s for s in scenarios if s.get("status") in RED]
+    return [s for s in scenarios if s.get("status") in RED and not too_slow(s)]
 
 
 def markdown(summary: dict[str, Any]) -> str:
@@ -300,8 +354,9 @@ def markdown(summary: dict[str, Any]) -> str:
     for s in summary.get("scenarios") or []:
         detail = str(s.get("detail") or "").replace("\n", " ").replace("|", "\\|")[:160]
         windows = " (Windows)" if platform_of(s) == "windows" else ""
+        recorded = " (too slow, recorded only)" if too_slow(s) else ""
         lines.append(
-            f"| {s.get('id')}{windows} {s.get('title') or ''} | {s.get('status')} | "
+            f"| {s.get('id')}{windows} {s.get('title') or ''} | {s.get('status')}{recorded} | "
             f"{s.get('duration_s', '')} s | {detail} |"
         )
     metrics = summary.get("metrics") or []
@@ -486,6 +541,11 @@ def main(argv: list[str] | None = None) -> int:
         if os.environ.get("GITHUB_STEP_SUMMARY"):
             with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
                 fh.write(text)
+        for item in baseline_failures(summary):
+            print(
+                f"::warning::{item.get('id')} (Windows) {item.get('title')}: "
+                f"too slow, recorded only"
+            )
         failed = red(summary)
         for item in failed:
             windows = " (Windows)" if platform_of(item) == "windows" else ""

@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import ssl
 import sys
 from collections.abc import AsyncIterator, Callable
 from functools import partial
@@ -15,6 +16,9 @@ import httpx
 from teamup_client.wake_driver import WakeDriver
 
 ZCODE_TIMEOUT = 25
+# _zcode_endpoint accepts only loopback HTTP. This context trusts no certificate and is
+# shared, because HTTPX would otherwise load its trusted certificates for every request.
+_NO_TRUST = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
 ZCODE_SESSION = re.compile(r"(?:sess|session)_[A-Za-z0-9._-]+")
 
 
@@ -135,7 +139,7 @@ async def submit_zcode(state_path, address, token, text, *, permitted=None):
         return False
     request_id = hashlib.sha256((address + "\0" + text).encode()).hexdigest()
     try:
-        async with httpx.AsyncClient(trust_env=False, timeout=ZCODE_TIMEOUT) as client:
+        async with httpx.AsyncClient(verify=_NO_TRUST, trust_env=False, timeout=ZCODE_TIMEOUT) as client:
             response = await _post(
                 client,
                 url,

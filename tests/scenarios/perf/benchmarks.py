@@ -7,12 +7,15 @@ Client IPC socket, the Server HTTP/SSE API and the Server database file size
 
 import asyncio
 import os
+import subprocess
 import sys
 import time
+from collections import Counter
 
 import httpx
 
 from tests.scenarios import _results, _stack
+from tests.scenarios.perf import _http
 
 sys.path.insert(0, str(_stack.ROOT / "client/shared/src"))
 from teamup_client.ipc import call as ipc_call  # public IPC entry point
@@ -24,9 +27,32 @@ ENV = _results.environment()
 class BenchmarkFailure(AssertionError):
     """A workload violated an invariant, with observations retained."""
 
-    def __init__(self, detail, metrics):
-        super().__init__(detail)
+    def __init__(self, detail, metrics, *, too_slow=False, wrong=()):
+        """``wrong`` holds wrong answers seen before the workload stopped."""
+        super().__init__("; ".join((detail, *wrong)))
         self.metrics = metrics
+        self.too_slow = too_slow
+        self.wrong = tuple(wrong)
+
+
+def ran_out_of_time(error):
+    """Whether a benchmark failed only because time ran out.
+
+    Anything unrecognised is a real failure. A group counts only when every part of it
+    ran out of time, so a wrong answer beside a timeout is never excused.
+    """
+    if getattr(error, "wrong", ()):
+        return False
+    if isinstance(
+        error,
+        (TimeoutError, httpx.TimeoutException, subprocess.TimeoutExpired, _stack.WaitTimeout),
+    ):
+        return True
+    if isinstance(error, BaseExceptionGroup):
+        return all(ran_out_of_time(part) for part in error.exceptions)
+    if getattr(error, "too_slow", False):
+        return True
+    return error.__cause__ is not None and ran_out_of_time(error.__cause__)
 
 
 def ms(seconds):
@@ -180,13 +206,13 @@ async def np02_level(server, label, rate, seconds):
     finally:
         api.close()
 
-    limits = httpx.Limits(max_connections=60, max_keepalive_connections=60)
+    limits = _http.limits(max_connections=60, max_keepalive_connections=60)
     clients = [
         httpx.AsyncClient(
             base_url=server.url,
             verify=server.verify,
             limits=limits,
-            timeout=30,
+            timeout=_stack.allow(30),
             trust_env=False,
         )
         for _ in members
@@ -197,15 +223,14 @@ async def np02_level(server, label, rate, seconds):
         asyncio.create_task(consume(c, m, r, rec))
         for c, m, r, rec in zip(clients, members, ready, received, strict=True)
     ]
-    post_ms, errors = [], 0
+    post_ms, errors = [], Counter()
     posted = [set() for _ in members]
     try:
-        await asyncio.wait_for(asyncio.gather(*(r.wait() for r in ready)), 20)
+        await asyncio.wait_for(asyncio.gather(*(r.wait() for r in ready)), _stack.allow(20))
         per_sender = rate / 5
         count = int(seconds * per_sender)
 
         async def post(idx, seq):
-            nonlocal errors
             started = time.perf_counter()
             try:
                 response = await clients[idx].post(
@@ -217,11 +242,12 @@ async def np02_level(server, label, rate, seconds):
                     },
                 )
                 if response.status_code != 200:
-                    raise RuntimeError(response.status_code)
+                    errors[f"HTTP {response.status_code}"] += 1
+                    return
                 post_ms.append(ms(time.perf_counter() - started))
                 posted[idx].add(response.json()["message_id"])
-            except Exception:  # noqa: BLE001 - any failed request counts as an error
-                errors += 1
+            except Exception as error:  # noqa: BLE001 - any failed request counts as an error
+                errors[type(error).__name__] += 1
 
         async def sender(idx):
             origin = time.perf_counter() + idx * (1 / rate)  # stagger the senders
@@ -238,7 +264,7 @@ async def np02_level(server, label, rate, seconds):
         window = time.perf_counter() - window
         expected = expected_deliveries(posted)
         # Wait for fan-out to settle, then stop the consumers.
-        deadline = time.monotonic() + 15
+        deadline = time.monotonic() + _stack.allow(15)
         while time.monotonic() < deadline:
             if all(
                 ids.issubset({message_id for message_id, _ in rec})
@@ -269,13 +295,14 @@ async def np02(ws, quick, profile="nightly"):
     out = []
     failures = []
     for label, rate in LEVELS.items():
-        post_ms, fanout, ok, errors, window, counts = await np02_level(
+        post_ms, fanout, ok, kinds, window, counts = await np02_level(
             server, label, rate, seconds
         )
+        errors = kinds.total()
         missing, duplicate, unexpected = counts
         if any((errors, missing, duplicate, unexpected)):
             failures.append(
-                f"{label}: {errors} post errors, {missing} missing, "
+                f"{label}: {errors} post errors {dict(kinds)}, {missing} missing, "
                 f"{duplicate} duplicate, {unexpected} unexpected deliveries"
             )
         labels = {"agents": 5, "load": label}
@@ -359,8 +386,8 @@ async def np03(ws, quick, profile="nightly"):
     client = httpx.AsyncClient(
         base_url=server.url,
         verify=server.verify,
-        timeout=60,
-        limits=httpx.Limits(max_connections=32),
+        timeout=_stack.allow(60),
+        limits=_http.limits(max_connections=32),
         trust_env=False,
     )
     auth = {

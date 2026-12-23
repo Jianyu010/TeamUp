@@ -11,13 +11,15 @@ import pytest
 from tests.scenarios._binding_handoff import Installation
 from tests.scenarios._focused_rooms import FocusedApi
 from tests.scenarios._scenario_browser import account_cli
+from tests.scenarios._shared_files import write_text
 from tests.scenarios._stack import (
-    FakeHarness,
     Server,
     new_secret,
     run_process,
     wait_for,
+    wake_prompts,
 )
+from tests.scenarios._wake import receiving_harness
 
 BOARD_RULE = "Verify each release against the staging checklist."
 
@@ -214,7 +216,7 @@ async def resolve_race(old, first, pings, ping, outcome):
     await wait_for_records(old, "observed", probes + 1, state="inProgress")
     assert records(old, "wake") == [first]
 
-    (old.directory / f"turn-{first['submission_id']}").write_text("completed")
+    write_text(old.directory / f"turn-{first['submission_id']}", "completed")
     [_, following] = await wait_for_records(old, "wake", 2)
     assert following["thread"] == first["thread"]
     assert following["submission_id"] != first["submission_id"]
@@ -290,7 +292,9 @@ async def transfer(ws, owner, old, codex, mid, room, pings, *, first, power_off)
         ambiguous = set()
 
     new = Installation(ws, "new-claude", old.server, owner)
-    async with FakeHarness("new-claude").running() as harness:
+    # The receiving harness runs before the new Client starts: on Windows the
+    # Client builds its DSH driver from the receiver's state file.
+    async with receiving_harness(new, "new-claude") as harness:
         await asyncio.to_thread(new.start)
         try:
             async with new.session(claude=harness) as claude:
@@ -309,13 +313,7 @@ async def transfer(ws, owner, old, codex, mid, room, pings, *, first, power_off)
                 await claude("connect_wake")
 
                 def prompts():
-                    return [
-                        frame["message"]["content"]
-                        for frames in harness.received
-                        for frame in frames
-                        if frame["type"] == "user"
-                        and "TeamUp mention" in frame["message"]["content"]
-                    ]
+                    return wake_prompts(harness, "TeamUp mention")
 
                 await asyncio.to_thread(
                     wait_for,

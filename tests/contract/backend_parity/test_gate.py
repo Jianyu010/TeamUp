@@ -317,6 +317,35 @@ def test_dsh_receiver_has_one_audited_importer_and_only_stdlib_dependencies(tmp_
     }
 
 
+def test_cleanup_has_one_audited_importer_and_only_stdlib_dependencies(tmp_path, monkeypatch):
+    from . import run_matrix
+
+    folder = tmp_path / "tests/contract/backend_parity"
+    folder.mkdir(parents=True)
+    scenarios = tmp_path / "tests/scenarios"
+    scenarios.mkdir()
+    cleanup = tmp_path / "tests/_cleanup.py"
+    helper = "tests._cleanup"
+    assert helper in run_matrix.HARNESS_MODULES
+    monkeypatch.setattr(run_matrix, "HERE", folder)
+    modules = (helper, "tests.scenarios._stack", "tests.scenarios._room_sync")
+    monkeypatch.setattr(run_matrix, "HARNESS_MODULES", modules)
+    use = f"from {helper} import remove_folder"
+    cleanup.write_text("import shutil")
+    (scenarios / "_stack.py").write_text(use)
+    (scenarios / "_room_sync.py").write_text("import asyncio")
+    assert not audit_sources()
+    (folder / "test_wake.py").write_text(use)
+    (scenarios / "_room_sync.py").write_text(use)
+    cleanup.write_text("import teamup_client.main, httpx")
+    assert audit_sources() == {
+        f"test_wake.py unapproved import {helper}",
+        f"_room_sync.py unapproved import {helper}",
+        "_cleanup.py unapproved import teamup_client.main",
+        "_cleanup.py unapproved import httpx",
+    }
+
+
 @pytest.mark.parametrize("skip_setup", [False, True])
 def test_release_gate_rejects_skipped_setup(monkeypatch, skip_setup):
     from . import run_matrix

@@ -21,7 +21,7 @@ from datetime import datetime, timedelta
 
 import httpx
 
-from tests.scenarios import _results
+from tests.scenarios import _results, _stack
 from tests.scenarios._focused_rooms import (
     FocusedApi,
     FocusedServer,
@@ -651,6 +651,7 @@ class Churn:
 async def leadership_churn(ws, quick, profile):
     level = "quick" if quick else profile
     rooms, size, rounds, concurrency, budget = LEVELS[level]
+    budget = _stack.allow(budget)
     labels = {
         "profile": level,
         "rooms": rooms,
@@ -696,7 +697,9 @@ async def leadership_churn(ws, quick, profile):
         detail = str(failure) or type(failure).__name__
         if isinstance(failure, TimeoutError):
             detail = f"NP-21 {level} did not finish within {budget}s"
-        raise BenchmarkFailure(detail, metrics()) from failure
+        # A wrong answer seen before time ran out still counts as one.
+        wrong = churn.violations if churn else ()
+        raise BenchmarkFailure(detail, metrics(), wrong=wrong) from failure
     if churn.violations:
         raise BenchmarkFailure(
             f"{churn.counts['violations']} invariant violations: "

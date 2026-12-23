@@ -26,6 +26,7 @@ import httpx
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
+from tests._cleanup import remove_folder
 from tests._env import (
     PROCESS_START_TIMEOUT,
     assert_isolated_drivers,
@@ -56,7 +57,21 @@ RECORDER = (
 # Generic helpers -------------------------------------------------------------
 
 
+# Windows runners are slower than Linux ones, so every time limit is this much longer there.
+WINDOWS_TIME = 2
+
+
+def allow(seconds):
+    """A time limit for this platform: ``seconds`` on Linux and macOS, longer on Windows."""
+    return seconds * WINDOWS_TIME if os.name == "nt" else seconds
+
+
+class WaitTimeout(AssertionError):
+    """A condition did not come true in time, which a slow machine can cause."""
+
+
 def wait_for(predicate, proc=None, timeout=20, what="condition"):
+    timeout = allow(timeout)
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if proc is not None and not proc.alive():
@@ -64,7 +79,7 @@ def wait_for(predicate, proc=None, timeout=20, what="condition"):
         if value := predicate():
             return value
         time.sleep(0.03)
-    raise AssertionError(f"Timed out after {timeout}s waiting for {what}")
+    raise WaitTimeout(f"Timed out after {timeout}s waiting for {what}")
 
 
 def free_port():
@@ -96,7 +111,11 @@ def new_secret():
 def command(tool, bin_dir=None):
     """The argv prefix and extra env for a TeamUp tool, from source or installed."""
     if bin_dir is not None:
-        return [str(Path(bin_dir) / SCRIPTS[tool])], {}
+        script = Path(bin_dir) / SCRIPTS[tool]
+        if sys.platform == "win32":
+            # An installed console script is an .exe launcher in the venv's Scripts.
+            script = script.with_name(f"{script.name}.exe")
+        return [str(script)], {}
     module, sources = SOURCES[tool]
     paths = [ROOT / source for source in sources]
     return [sys.executable, "-m", module], {
@@ -122,6 +141,15 @@ def uv():
     return found
 
 
+def venv_scripts(venv):
+    """The directory that holds a venv's executables."""
+    return Path(venv) / ("Scripts" if sys.platform == "win32" else "bin")
+
+
+def venv_python(venv):
+    return venv_scripts(venv) / ("python.exe" if sys.platform == "win32" else "python")
+
+
 def create_venv(venv):
     """Create an empty venv with the running interpreter; return its python."""
     venv = Path(venv)
@@ -133,13 +161,13 @@ def create_venv(venv):
         timeout=120,
     )
     assert created.returncode == 0, created.stderr[-1500:]
-    return venv / "bin" / "python"
+    return venv_python(venv)
 
 
 def pip_install(venv, requirements, *options):
     """``uv pip install`` into ``venv``; requirements are paths or wheel files."""
     installed = run_process(
-        [uv(), "pip", "install", "--python", str(Path(venv) / "bin" / "python")]
+        [uv(), "pip", "install", "--python", str(venv_python(venv))]
         + [*options, *map(str, requirements)],
         capture_output=True,
         text=True,
@@ -182,7 +210,7 @@ def install_venv(venv, packages):
     pip_install(
         venv, [ROOT / package for package in [CORE_PACKAGE, *packages]], "--no-sources"
     )
-    return Path(venv) / "bin"
+    return venv_scripts(venv)
 
 
 # Processes and workspace -----------------------------------------------------
@@ -276,7 +304,7 @@ class Workspace:
         for proc in reversed(self.procs):
             with suppress(Exception):
                 proc.stop()
-        shutil.rmtree(self.root, ignore_errors=True)
+        remove_folder(self.root)
 
 
 # Server ----------------------------------------------------------------------
@@ -343,9 +371,16 @@ class Server:
             argv += ["--tls-cert", str(self.tls[0]), "--tls-key", str(self.tls[1])]
         env["TEAMUP_ENROLLMENT_KEYS"] = json.dumps(self.keys)
         self.proc = self.ws.spawn("server", argv, env)
-        wait_for(
-            lambda: tcp_ready(self.port), self.proc, PROCESS_START_TIMEOUT, "server port"
-        )
+        try:
+            wait_for(
+                lambda: tcp_ready(self.port), self.proc, PROCESS_START_TIMEOUT, "server port"
+            )
+        except AssertionError as error:
+            # The Server prints why it refused to start, such as an argparse error.
+            # Keep the type: a wait that ran out of time is not a crash.
+            raise type(error)(
+                f"{error}\nServer output:\n{self.proc.text()[-1500:] or '(empty)'}"
+            ) from None
         return self
 
     def stop(self):
@@ -566,27 +601,40 @@ runpy.run_module(module, run_name="__main__")
 """
 
 
+def _windows_module_command(argv):
+    """The interpreter, module and arguments of a command, from source or installed."""
+    if len(argv) >= 3 and argv[1] == "-m":
+        return argv[0], argv[2], [str(value) for value in argv[3:]]
+    script = Path(argv[0])
+    tool = next((name for name, entry in SCRIPTS.items() if script.stem == entry), None)
+    python = script.parent / "python.exe"
+    if tool is None or not python.exists():
+        raise AssertionError(
+            "Windows TTY-wrapper tests need `python -m <module>` or an installed "
+            f"console script beside a python.exe: {script.name}"
+        )
+    return str(python), SOURCES[tool][0], [str(value) for value in argv[1:]]
+
+
 def _run_with_tty_windows(argv, answers, env, timeout):
-    """Run a Python module with a scripted terminal on Windows.
+    """Run a command with a scripted terminal on Windows.
 
     This is not a real ConPTY: the wrapper replaces ``getpass`` and reports
     ``isatty()`` true so non-interactive CI can run the public module. It proves
     password handling stays out of argv and the environment, not terminal echo.
+    An installed console script runs through its own venv interpreter, so the
+    same wrapper applies to it.
     """
-    if len(argv) < 3 or argv[1] != "-m":
-        raise AssertionError(
-            "Windows TTY-wrapper tests require the source command form: "
-            "python -m <module> ..."
-        )
+    python, module, arguments = _windows_module_command(argv)
     payload = json.dumps(
         {
-            "module": argv[2],
-            "arguments": [str(value) for value in argv[3:]],
+            "module": module,
+            "arguments": arguments,
             "answers": [str(value) for value in answers],
         }
     ).encode("utf-8")
     result = subprocess.run(
-        [argv[0], "-c", _WINDOWS_TTY_WRAPPER],
+        [python, "-c", _WINDOWS_TTY_WRAPPER],
         input=payload,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -621,6 +669,14 @@ class FakeHarness:
 
     @asynccontextmanager
     async def running(self):
+        if sys.platform == "win32":
+            # The Client refuses every harness address on Windows
+            # (teamup_client.wake_driver.owned_socket), so no socket harness can be
+            # attached. tests.scenarios._wake.wake_harnesses runs DSH sessions there.
+            raise AssertionError(
+                "a socket harness cannot run on Windows; use "
+                "tests.scenarios._wake.wake_harnesses, which runs DSH sessions"
+            )
         with tempfile.TemporaryDirectory(prefix="tu-h-", dir="/tmp") as directory:
             self.socket_path = Path(directory) / f"{self.name}.sock"
             server = await asyncio.start_unix_server(self._accept, self.socket_path)
@@ -637,6 +693,25 @@ class FakeHarness:
             "CLAUDE_CODE_MESSAGING_SOCKET": str(self.socket_path),
             "CLAUDE_CODE_MESSAGING_TOKEN": self.token,
         }
+
+
+def wake_prompts(harness, needle=None):
+    """Every user text a fake harness received, from either transport.
+
+    A socket harness records the frames of each connection; a DSH session records
+    the delivered text. ``needle`` keeps only the texts that contain it.
+    """
+    texts = []
+    for entry in harness.received:
+        if isinstance(entry, str):
+            texts.append(entry)
+            continue
+        texts.extend(
+            frame["message"]["content"]
+            for frame in entry
+            if frame.get("type") == "user"
+        )
+    return [text for text in texts if needle is None or needle in text]
 
 
 def _endpoint_stamp(path):
@@ -662,18 +737,56 @@ class _ReadinessFailure:
     )
 
 
-def _wait_for_windows_client(path, previous, proc, key, timeout=20, *, accept=()):
+def _wait_for_windows_public_client(path, previous, proc, argv, config_path, env, timeout=20):
+    """Readiness for a Client with no static binding: ask the owner CLI."""
+    args = ["--config", str(config_path)]
+    deadline = time.monotonic() + allow(timeout)
+
+    def ready():
+        stamp = _endpoint_stamp(path)
+        remaining = deadline - time.monotonic()
+        if stamp is None or stamp == previous or remaining <= 0:
+            return False
+        try:
+            result = run_process(
+                [*argv, "sessions", *args],
+                env=clean_env() | env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=min(15, remaining),
+            )
+        except subprocess.TimeoutExpired:
+            return False  # A slow answer is not a ready Client. Ask again until the deadline.
+        return result.returncode == 0 and stamp == _endpoint_stamp(path)
+
+    wait_for(ready, proc, timeout, "a listening Client daemon")
+    return "public"
+
+
+def _wait_for_windows_client(
+    path,
+    previous,
+    proc,
+    key,
+    timeout=20,
+    *,
+    accept=(),
+    ready_when_endpoint_answers=False,
+):
     from teamup_client.ipc import ClientError, call
 
     now = time.monotonic
+    timeout = allow(timeout)
     deadline = now() + timeout
     last = _ReadinessFailure.MISSING
     ready = False
     unexpected = False
     interruption = None
+    answered = None
 
     async def attempt():
-        nonlocal last
+        nonlocal last, answered
+        answered = None  # An earlier attempt may have reached another endpoint.
         stamp = _endpoint_stamp(path)
         if stamp is None:
             return _ReadinessFailure.MISSING
@@ -688,11 +801,15 @@ def _wait_for_windows_client(path, previous, proc, key, timeout=20, *, accept=()
             try:
                 await call(path, key, "binding_status", {})
             except ClientError as error:
-                if error.code == "unauthorized":
+                if ready_when_endpoint_answers:
+                    # A scenario that starts a Client which cannot reach its
+                    # Server still needs the endpoint, not a healthy binding.
+                    answered = error.code
+                elif error.code == "unauthorized":
                     return _ReadinessFailure.DENIED
-                if error.code != "member_identity_changed":
+                elif error.code != "member_identity_changed":
                     return _ReadinessFailure.UNAVAILABLE
-                if error.code not in accept:
+                elif error.code not in accept:
                     return _ReadinessFailure.IDENTITY
         if stamp != _endpoint_stamp(path):
             return _ReadinessFailure.CHANGED
@@ -750,9 +867,13 @@ def _wait_for_windows_client(path, previous, proc, key, timeout=20, *, accept=()
             raise AssertionError(last)
         if unexpected:
             raise AssertionError(f"Client readiness failed: {last}")
-        raise AssertionError(
+        # A refused key or the wrong identity is a wrong answer, however long it took.
+        wrong = last in (_ReadinessFailure.DENIED, _ReadinessFailure.IDENTITY)
+        raise (AssertionError if wrong else WaitTimeout)(
             f"Timed out after {timeout}s waiting for client socket: {last}"
         )
+    # What the endpoint answered, for a caller that opted into accepting it.
+    return answered or "ok"
 
 
 class Developer:
@@ -857,25 +978,35 @@ class Developer:
     def log(self):
         return self.proc.log
 
-    def start(self, *, accept=()):
+    def start(self, *, accept=(), ready_when_endpoint_answers=False):
         argv, env = command("client", self.bin_dir)
         argv += ["serve", "--config", str(self.config_path)]
         windows = sys.platform == "win32"
         if windows:
-            if not self.bindings:
-                raise AssertionError(
-                    "Windows Client readiness needs a binding or a binding-free public IPC call"
-                )
             previous = _endpoint_stamp(self.socket_path)
         self.proc = self.ws.spawn(f"client-{self.name}", argv, env)
-        if windows:
-            _wait_for_windows_client(
+        if windows and not self.bindings:
+            # An install-backed Client has no binding to probe: ask the owner CLI
+            # for a live IPC answer without fabricating a harness session.
+            base, base_env = command("client", self.bin_dir)
+            self.readiness = _wait_for_windows_public_client(
+                self.socket_path,
+                previous,
+                self.proc,
+                base,
+                self.config_path,
+                base_env,
+                PROCESS_START_TIMEOUT,
+            )
+        elif windows:
+            self.readiness = _wait_for_windows_client(
                 self.socket_path,
                 previous,
                 self.proc,
                 self.binding_key,
                 PROCESS_START_TIMEOUT,
                 accept=accept,
+                ready_when_endpoint_answers=ready_when_endpoint_answers,
             )
         else:
             wait_for(
@@ -884,6 +1015,7 @@ class Developer:
                 timeout=PROCESS_START_TIMEOUT,
                 what="client socket",
             )
+            self.readiness = "socket"
         return self
 
     def stop(self):
@@ -982,10 +1114,10 @@ class LogTail:
                     self.seen.setdefault(value["message_id"], stamp)
 
     async def wait(self, message_id, timeout=20):
-        deadline = time.monotonic() + timeout
+        deadline = time.monotonic() + allow(timeout)
         while message_id not in self.seen:
             if time.monotonic() > deadline:
-                raise AssertionError(f"no notice for message {message_id}")
+                raise WaitTimeout(f"no notice for message {message_id}")
             await asyncio.sleep(0.0005)
         return self.seen[message_id]
 

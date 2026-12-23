@@ -22,7 +22,7 @@ from functools import partial
 from hashlib import sha256
 from hmac import compare_digest
 from hmac import digest as hmac_digest
-from itertools import pairwise
+from itertools import batched, pairwise
 from pathlib import Path
 from secrets import token_bytes
 from threading import BoundedSemaphore, Condition, Lock
@@ -35,6 +35,7 @@ from argon2.exceptions import VerifyMismatchError
 
 from . import liveness as _liveness
 from ._command_journal import CommandJournal, JournalEntry, JournalError
+from ._heartbeat_groups import HeartbeatGroups, HeartbeatRequest
 from ._room_changes import (
     begin_room_change_group,
     cursor_key,
@@ -165,6 +166,10 @@ _MAINTENANCE_SCOPES = ("maintenance_read", "logs_read")
 _LOG_COMPONENTS = ("host", "gateway", "collaboration")
 _LOG_WINDOW_MICROS = 3_600_000_000
 _LOG_RESULT_LIMIT = 500
+# Checkpoints don't block writers, and 0.2 s is ordinary on Windows (#661).
+_SLOW_CHECKPOINT_MS = 1000
+# A maintenance backlog postpones checkpoints by at most this long.
+_CHECKPOINT_BACKLOG_SECONDS = 60
 _OBSERVATION_FIELDS = (
     "db_size_bytes",
     "schema_version",
@@ -311,6 +316,7 @@ _ROOM_LOG_SCHEMA = (
 )
 _ROOM_LOG_KEEP = 10_000
 _ROOM_LOG_PRUNE_BATCH = 1_000
+_AUTHORIZATION_BATCH = 500  # below every SQLite build's bound-variable limit
 _ROOM_LOG_PRUNE_INTERVAL = timedelta(minutes=10)
 _LEADERSHIP_LINE_REASONS = {
     "handoff_choose": "handoff from {previous}",
@@ -1319,13 +1325,10 @@ def _member(
     return _lookup_member(connection, "token_digest", _credential_digest(token), include_retired)
 
 
-def _lookup_member(
-    connection: sqlite3.Connection, column: str, value: bytes | str | None, include_retired: bool,
-) -> sqlite3.Row:
-    fields = f"{_MEMBER}, retired" if include_retired else _MEMBER
-    record = connection.execute(
-        f"""
-        SELECT {fields} FROM members WHERE {column} = ? AND (retired = 0 OR ?)
+def _authorized_members(fields: str, match: str) -> str:
+    """The one rule for which credentials act as a member. Bind ``include_retired`` last."""
+    return f"""
+        SELECT {fields} FROM members WHERE {match} AND (retired = 0 OR ?)
             AND NOT EXISTS (
                 SELECT 1 FROM accounts
                 WHERE accounts.owner_id = members.owner_id AND disabled = 1
@@ -1334,8 +1337,15 @@ def _lookup_member(
                 SELECT 1 FROM revoked_accounts
                 WHERE revoked_accounts.owner_id = members.owner_id
             )
-        """,
-        (value, include_retired),
+        """
+
+
+def _lookup_member(
+    connection: sqlite3.Connection, column: str, value: bytes | str | None, include_retired: bool,
+) -> sqlite3.Row:
+    fields = f"{_MEMBER}, retired" if include_retired else _MEMBER
+    record = connection.execute(
+        _authorized_members(fields, f"{column} = ?"), (value, include_retired)
     ).fetchone()
     if record is None:
         raise CollaborationError("unauthorized")
@@ -2208,6 +2218,14 @@ class _CommandTransaction:
 _FOLD_MARKER = 0x54464C31
 
 
+def _sqlite_busy(error: sqlite3.Error) -> bool:
+    # The low byte of an extended SQLite result code is its primary code.
+    return getattr(error, "sqlite_errorcode", 0) & 0xFF in (
+        sqlite3.SQLITE_BUSY,
+        sqlite3.SQLITE_LOCKED,
+    )
+
+
 class Collaboration:
     """Public operations and post-commit inbox subscriptions.
 
@@ -2343,6 +2361,15 @@ class Collaboration:
         self._storage_drain_timed_out = False
         self._storage_active = 0
         self._storage_condition = Condition(Lock())
+        # True while a thread closes the storage it took; ``close`` waits for it.
+        self._storage_releasing = False
+        self._storage_release_failed = False
+        # The Server's idle connection; see hold_database_open.
+        self._serving = False
+        self._held_connection: sqlite3.Connection | None = None
+        self._checkpoint_due = False
+        self._checkpointed_at = monotonic()
+        self._checkpoint_shortfalls = 0
         if allow_create is None:
             allow_create = storage_guard is None
         if storage_guard is not None:
@@ -2364,6 +2391,7 @@ class Collaboration:
         self._reconciliation_ledger: ReconciliationLedger | None = None
         self._deployment_id: str = ""
         self._write_lock = Lock()
+        self._heartbeats = HeartbeatGroups(self._save_heartbeats)
         self._command_transaction: ContextVar[_CommandTransaction | None] = ContextVar(
             "room_command_transaction", default=None
         )
@@ -3440,20 +3468,124 @@ class Collaboration:
                 self._storage_state = "failed"
             storage = None
             if self._storage_active == 0:
-                storage, self._storage = self._storage, None
-                self._storage_state = "closed"
-                self._storage_closed = True
+                storage = self._take_storage()
         if storage is not None:
-            storage.close()
+            self._release_storage(storage)
 
-    def _connect(self) -> sqlite3.Connection:
+    def _take_storage(self):
+        """Mark the storage closed. The caller holds the condition, then releases it."""
+        storage, self._storage = self._storage, None
+        self._storage_state = "closed"
+        self._storage_closed = True
+        if storage is not None:
+            self._storage_releasing = True
+        return storage
+
+    def _release_storage(self, storage) -> None:
+        released = False
+        try:
+            try:
+                self._close_held_connection()
+            finally:
+                if storage is not None:
+                    storage.close()
+            released = True
+        finally:
+            with self._storage_condition:
+                self._storage_releasing = False
+                self._storage_release_failed = not released
+                self._storage_condition.notify_all()
+
+    def _close_held_connection(self) -> None:
+        with self._storage_condition:
+            self._serving = False
+            connection, self._held_connection = self._held_connection, None
+        if connection is not None:
+            connection.close()
+
+    def hold_database_open(self) -> None:
+        """Server startup: keep one idle connection open until ``close``.
+
+        SQLite checkpoints and deletes the WAL when the last connection closes.
+        Without this one, every request's own connection would be the last.
+        """
+        with self._storage_condition:
+            self._serving = True
+        self._hold_connection()
+
+    def _hold_connection(self) -> None:
+        with self._storage_condition:
+            if not self._serving or self._held_connection is not None:
+                return
+        with self._storage_use():
+            connection = None
+            held = False
+            try:
+                # Another thread closes this connection, and nothing else uses it.
+                connection = self._connect(check_same_thread=False)
+                # SQLite opens the WAL on the first read. Finishing the read here
+                # leaves no snapshot behind that would hold back checkpoints.
+                with closing(
+                    connection.execute("SELECT name FROM sqlite_master")
+                ) as cursor:
+                    cursor.fetchall()
+                assert not connection.in_transaction
+                self._verify_storage()
+                with self._storage_condition:
+                    if self._serving and self._held_connection is None:
+                        self._held_connection = connection
+                        held = True
+            except sqlite3.Error as error:
+                self._record_sqlite_busy(error)
+                if not _sqlite_busy(error):
+                    raise
+                _LOGGER.warning("The database was busy; the idle connection opens later")
+            finally:
+                if connection is not None and not held:
+                    connection.close()
+
+    def _checkpoint(self) -> None:
+        """Move committed WAL frames into the database without delaying anyone.
+
+        A ``PASSIVE`` checkpoint waits for no reader or writer, so it runs without
+        the write lock. Frames committed meanwhile are due again.
+        """
+        if self._held_connection is None or not self._checkpoint_due:
+            return
+        self._checkpoint_due = False
+        self._checkpointed_at = monotonic()
+        complete = False
+        try:
+            with self._storage_use(), closing(self._connect()) as connection:
+                started = monotonic()
+                busy, frames, moved = connection.execute(
+                    "PRAGMA wal_checkpoint(PASSIVE)"
+                ).fetchone()
+                duration_ms = (monotonic() - started) * 1000
+            complete = not busy and moved >= frames
+        finally:
+            if not complete:
+                self._checkpoint_due = True
+        if not complete:
+            self._checkpoint_shortfalls += 1
+            _LOGGER.warning(
+                "A WAL checkpoint moved %d of %d frames (%d incomplete since start)",
+                moved, frames, self._checkpoint_shortfalls,
+            )
+        if duration_ms > _SLOW_CHECKPOINT_MS:
+            _LOGGER.warning("A WAL checkpoint took %.0f ms", duration_ms)
+
+    def _connect(self, *, check_same_thread: bool = True) -> sqlite3.Connection:
         if self._storage_closed:
             raise CollaborationError("storage_closed")
         self._verify_storage()
         try:
-            connection = sqlite3.connect(self._db_path, isolation_level=None)
-        except BaseException:
-            self._storage_failed()
+            connection = sqlite3.connect(
+                self._db_path, isolation_level=None, check_same_thread=check_same_thread
+            )
+        except BaseException as error:
+            if not (isinstance(error, sqlite3.Error) and _sqlite_busy(error)):
+                self._storage_failed()
             raise
         try:
             self._verify_storage()
@@ -3469,7 +3601,10 @@ class Collaboration:
         """Stop new operations, drain active transactions, release once.
 
         A timeout is terminal: the guard stays held and new operations remain
-        refused until process exit.
+        refused until process exit. The exception is a timeout while another
+        thread releases the guard: a later call reports that release. A release
+        that failed is logged and final too: this call and every later one
+        return ``False``.
         """
         if self._storage_drain_timed_out:
             return False
@@ -3484,105 +3619,132 @@ class Collaboration:
                 self._storage_drain_timed_out = True
                 return False
         try:
-            if self._storage_state in ("closed", "unguarded"):
-                self._storage_closed = True
-                return True
             if self._storage_state == "drain_timeout":
                 return False
-            self._storage_state = "closing"
-            while self._storage_active:
+            draining = self._storage_state != "closed"
+            if draining:
+                self._storage_state = "closing"
+            while self._storage_releasing or (draining and self._storage_active):
                 if deadline is None:
                     self._storage_condition.wait()
                 else:
                     remaining = deadline - monotonic()
                     if remaining <= 0:
+                        if self._storage_releasing:
+                            return False
                         self._storage_state = "drain_timeout"
                         self._storage_drain_timed_out = True
                         return False
                     self._storage_condition.wait(remaining)
             if self._storage_drain_timed_out:
                 return False
-            storage, self._storage = self._storage, None
-            self._storage_state = "closed"
             self._storage_closed = True
+            self._serving = False
+            storage = self._take_storage()
+            # Without a guard there is still the idle connection to close.
+            releasing = storage is not None or self._held_connection is not None
+            self._storage_releasing = releasing
         finally:
             self._storage_condition.release()
-        if storage is not None:
-            storage.close()
-        return True
+        if releasing:
+            try:
+                self._release_storage(storage)
+            except Exception:
+                _LOGGER.exception("The storage was not released cleanly")
+        with self._storage_condition:
+            return not self._storage_release_failed
 
     @contextmanager
-    def _transaction(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
-        if command := self._command_transaction.get():
-            yield command.connection
-            return
+    def _storage_use(self) -> Iterator[None]:
+        """Count one active user of the storage, which `close` waits for."""
         with self._storage_condition:
             if self._storage_state not in ("open", "unguarded"):
                 raise CollaborationError("storage_closed")
             self._storage_active += 1
-        started = monotonic()
-        with self._metrics_lock:
-            self._transactions_total += 1
         try:
-            # Queue this Server's writers before SQLite's busy timeout starts.
-            with (
-                self._write_lock if write else nullcontext(),
-                closing(self._connect()) as connection,
-            ):
-                try:
-                    if write:
-                        self._verify_storage()
-                    connection.execute("BEGIN IMMEDIATE" if write else "BEGIN")
-                    # The write lock serializes operations. Nested commands share this scope.
-                    if write:
-                        self._id_counts.clear()
-                    grouped = write and self._room_changes_ready
-                    if grouped:
-                        begin_room_change_group(connection, self._new_id)
-                    yield connection
-                    if grouped:
-                        end_room_change_group(connection)
-                    if write:
-                        self._verify_storage()
-                        if self._storage is not None:
-                            with self._storage_condition:
-                                if self._storage_state not in (
-                                    "open", "unguarded", "closing",
-                                ):
-                                    raise CollaborationError("storage_closed")
-                                connection.commit()
-                        else:
-                            connection.commit()
-                    else:
-                        connection.commit()
-                except BaseException:
-                    connection.rollback()
-                    raise
-        except sqlite3.Error as error:
-            self._record_sqlite_busy(error)
-            raise
+            yield
         finally:
             with self._storage_condition:
                 self._storage_active -= 1
                 storage = None
                 if self._storage_active == 0:
                     if self._storage_state == "failed":
-                        storage, self._storage = self._storage, None
-                        self._storage_state = "closed"
-                        self._storage_closed = True
+                        storage = self._take_storage()
                     self._storage_condition.notify_all()
             if storage is not None:
-                storage.close()
+                self._release_storage(storage)
+
+    @contextmanager
+    def _transaction(
+        self, *, write: bool = False, shared: bool = False
+    ) -> Iterator[sqlite3.Connection]:
+        """Run one operation, or with ``shared`` several that each use ``_operation``."""
+        if command := self._command_transaction.get():
+            yield command.connection
+            return
+        # Queue this Server's writers before SQLite's busy timeout starts. Opening needs
+        # no turn: with its storage checks it can take longer than the write itself.
+        # Closing does, because the last close locks the whole file to checkpoint it.
+        with (
+            self._storage_use(),
+            self._transaction_metrics(),
+            closing(self._connect()) as connection,
+            self._write_lock if write else nullcontext(),
+            closing(connection),
+        ):
+            try:
+                if write:
+                    self._verify_storage()
+                connection.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+                with self._operation(connection) if write and not shared else nullcontext():
+                    yield connection
+                if write:
+                    self._verify_storage()
+                    if self._storage is not None:
+                        with self._storage_condition:
+                            if self._storage_state not in (
+                                "open", "unguarded", "closing",
+                            ):
+                                raise CollaborationError("storage_closed")
+                            connection.commit()
+                    else:
+                        connection.commit()
+                    self._checkpoint_due = True
+                else:
+                    connection.commit()
+            except BaseException:
+                connection.rollback()
+                raise
+
+    @contextmanager
+    def _operation(self, connection: sqlite3.Connection) -> Iterator[None]:
+        """Give one operation its own IDs and room change group."""
+        # The write lock serializes operations. Nested commands share this scope.
+        self._id_counts.clear()
+        grouped = self._room_changes_ready
+        if grouped:
+            begin_room_change_group(connection, self._new_id)
+        yield
+        if grouped:
+            end_room_change_group(connection)
+
+    @contextmanager
+    def _transaction_metrics(self) -> Iterator[None]:
+        started = monotonic()
+        with self._metrics_lock:
+            self._transactions_total += 1
+        try:
+            yield
+        except sqlite3.Error as error:
+            self._record_sqlite_busy(error)
+            raise
+        finally:
             duration = monotonic() - started
             with self._metrics_lock:
                 self._transaction_duration_seconds_total += duration
 
     def _record_sqlite_busy(self, error: sqlite3.Error) -> None:
-        # The low byte of an extended SQLite result code is its primary code.
-        if getattr(error, "sqlite_errorcode", 0) & 0xFF in (
-            sqlite3.SQLITE_BUSY,
-            sqlite3.SQLITE_LOCKED,
-        ):
+        if _sqlite_busy(error):
             with self._metrics_lock:
                 self._sqlite_busy_errors_total += 1
 
@@ -4746,6 +4908,23 @@ class Collaboration:
             if include_dm_index:
                 profile["dm_index"] = True
             return profile
+
+    def authorized_tokens(self, tokens: Iterable[str]) -> frozenset[str]:
+        """Return the member tokens that ``get_member`` would accept, from one snapshot."""
+        digests = {_credential_digest(token): token for token in tokens}
+        digests.pop(None, None)
+        accepted: set[str] = set()
+        with self._transaction() as connection:
+            for chunk in batched(digests, _AUTHORIZATION_BATCH):
+                marks = ", ".join("?" * len(chunk))
+                accepted.update(
+                    digests[row["token_digest"]]
+                    for row in connection.execute(
+                        _authorized_members("token_digest", f"token_digest IN ({marks})"),
+                        (*chunk, False),
+                    )
+                )
+        return frozenset(accepted)
 
     def list_account_members(self, token: str) -> dict:
         with self._transaction() as connection:
@@ -6403,43 +6582,89 @@ class Collaboration:
             )
             return {"room_id": room_id, **lease}
 
-    def record_leadership_heartbeat(self, token: str, reachability: dict | None = None) -> None:
-        notified: set[str] = set()
-        with self._transaction(write=True) as connection:
-            member_id = _member(connection, token)["member_id"]
-            if not _binding_row(connection, member_id)["wake_connected"]:
-                reachability = {"state": "disabled", "rooms": []}
-            report = None if reachability is None else json.dumps(reachability, separators=(",", ":"))
-            now = _utc_micros(self._now_datetime())
-            previous = connection.execute(
-                "SELECT observed_at FROM leadership_heartbeats WHERE member_id = ?", (member_id,)
-            ).fetchone()
-            self._liveness.observe_heartbeat(
-                connection, member_id, None if previous is None else previous["observed_at"], now,
-                reachable=reachability is None or reachability.get("state") in _REACHABLE_STATES,
-                fresh_micros=_HEARTBEAT_MICROS,
+    def record_leadership_heartbeat(self, token: str, reachability: dict | None = None) -> dict:
+        """Record the heartbeat and return the member and binding epoch it was accepted for.
+
+        Heartbeats that arrive together may share a transaction. Each is authorized and
+        can fail on its own, and none returns before the commit.
+        """
+        request = HeartbeatRequest(token, reachability)
+        if command := self._command_transaction.get():
+            request.result = self._heartbeat(
+                command.connection, token, reachability, request.notified
             )
-            connection.execute(
-                """
-                INSERT INTO leadership_heartbeats (member_id, observed_at, reachability) VALUES (?, ?, ?)
-                ON CONFLICT (member_id) DO UPDATE SET observed_at = MAX(observed_at, excluded.observed_at),
-                    reachability = CASE WHEN excluded.observed_at >= observed_at
-                        THEN excluded.reachability ELSE reachability END
-                """,
-                (member_id, now, report),
-            )
-            self._fill_vacancies(connection, member_id, now, notified)
-            now_dt = self._now_datetime()
-            for row in connection.execute(
-                """
-                SELECT rm.room_id FROM room_members AS rm
-                JOIN rooms AS r ON r.room_id = rm.room_id
-                WHERE rm.member_id = ? AND r.archived_at IS NULL AND r.visibility = 'private'
-                """,
-                (member_id,),
-            ).fetchall():
-                self._evaluate_private_leadership(connection, row["room_id"], now_dt, notified)
-        self._notify(notified)
+        else:
+            self._heartbeats.submit(request)
+        if request.error is not None:
+            raise request.error
+        self._notify(request.notified)
+        assert request.result is not None
+        return request.result
+
+    def _save_heartbeats(self, take: Callable[[], list[HeartbeatRequest]]) -> None:
+        outcomes: list[tuple[HeartbeatRequest, dict | None, set[str], Exception | None]] = []
+        with self._transaction(write=True, shared=True) as connection:
+            # Taken once the write lock is held, so the group includes those who came meanwhile.
+            for request in take():
+                notified: set[str] = set()
+                connection.execute("SAVEPOINT heartbeat")
+                try:
+                    with self._operation(connection):
+                        result = self._heartbeat(
+                            connection, request.token, request.reachability, notified
+                        )
+                except Exception as error:
+                    if not connection.in_transaction:
+                        raise  # SQLite has rolled back the whole group.
+                    connection.execute("ROLLBACK TO SAVEPOINT heartbeat")
+                    if isinstance(error, sqlite3.Error):
+                        self._record_sqlite_busy(error)
+                    outcomes.append((request, None, set(), error))
+                else:
+                    outcomes.append((request, result, notified, None))
+                connection.execute("RELEASE SAVEPOINT heartbeat")
+        for request, saved, recipients, failure in outcomes:
+            request.result, request.notified, request.error = saved, recipients, failure
+
+    def _heartbeat(
+        self, connection: sqlite3.Connection, token: str, reachability: dict | None,
+        notified: set[str],
+    ) -> dict:
+        member_id = _member(connection, token)["member_id"]
+        binding = _binding_row(connection, member_id)
+        if not binding["wake_connected"]:
+            reachability = {"state": "disabled", "rooms": []}
+        report = None if reachability is None else json.dumps(reachability, separators=(",", ":"))
+        now = _utc_micros(self._now_datetime())
+        previous = connection.execute(
+            "SELECT observed_at FROM leadership_heartbeats WHERE member_id = ?", (member_id,)
+        ).fetchone()
+        self._liveness.observe_heartbeat(
+            connection, member_id, None if previous is None else previous["observed_at"], now,
+            reachable=reachability is None or reachability.get("state") in _REACHABLE_STATES,
+            fresh_micros=_HEARTBEAT_MICROS,
+        )
+        connection.execute(
+            """
+            INSERT INTO leadership_heartbeats (member_id, observed_at, reachability) VALUES (?, ?, ?)
+            ON CONFLICT (member_id) DO UPDATE SET observed_at = MAX(observed_at, excluded.observed_at),
+                reachability = CASE WHEN excluded.observed_at >= observed_at
+                    THEN excluded.reachability ELSE reachability END
+            """,
+            (member_id, now, report),
+        )
+        self._fill_vacancies(connection, member_id, now, notified)
+        now_dt = self._now_datetime()
+        for row in connection.execute(
+            """
+            SELECT rm.room_id FROM room_members AS rm
+            JOIN rooms AS r ON r.room_id = rm.room_id
+            WHERE rm.member_id = ? AND r.archived_at IS NULL AND r.visibility = 'private'
+            """,
+            (member_id,),
+        ).fetchall():
+            self._evaluate_private_leadership(connection, row["room_id"], now_dt, notified)
+        return {"member_id": member_id, "binding_epoch": binding["binding_epoch"]}
 
     @staticmethod
     def _leadership_actor(
@@ -12595,7 +12820,17 @@ class Collaboration:
             self._sweep_room_log, self.sweep_liveness,
         )
         due = [self._run_sweep(sweep) for sweep in sweeps]
-        return any(due)
+        # The Server repeats a pass with more work due at once, so checkpoint after
+        # the last one, or when a long backlog has postponed it enough.
+        more_due = any(due)
+        waited = monotonic() - self._checkpointed_at
+        try:
+            self._hold_connection()  # Startup may have found the database busy.
+            if not more_due or waited >= _CHECKPOINT_BACKLOG_SECONDS:
+                self._checkpoint()
+        except Exception:
+            _LOGGER.exception("The WAL checkpoint failed")
+        return more_due
 
     def _sweep_room_log(self) -> bool:
         """Run a room-log prune pass at most every ``_ROOM_LOG_PRUNE_INTERVAL``.

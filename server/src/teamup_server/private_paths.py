@@ -11,10 +11,12 @@ from __future__ import annotations
 import ctypes
 import os
 import stat
+import struct
 import sys
 import time
 from contextlib import contextmanager
 from ctypes import wintypes
+from functools import cache
 from pathlib import Path
 from uuid import uuid4
 
@@ -49,6 +51,58 @@ class PrivatePathError(Exception):
             category = "private_path_unsupported"
         self.category = category
         super().__init__(category)
+
+
+# The storage check runs several times for each write. It compares binary SIDs and
+# reads each ACL in one piece, because a Windows call per entry is slow under load.
+_ACCESS_ALLOWED_ACE_TYPE = 0
+_ACCESS_DENIED_ACE_TYPE = 1
+_SID_MAX_PARTS = 15
+
+
+def _sid_bytes(text: str) -> bytes:
+    """The binary form of a SID such as ``S-1-5-32-545``."""
+    _, revision, authority, *rest = text.split("-")
+    return (
+        bytes([int(revision), len(rest)])
+        + int(authority).to_bytes(6, "big")
+        + struct.pack(f"<{len(rest)}I", *map(int, rest))
+    )
+
+
+def _read_sid(raw: bytes) -> bytes:
+    """The SID that ``raw`` starts with. ``raw`` may be longer."""
+    if len(raw) < 8 or raw[0] != 1 or raw[1] > _SID_MAX_PARTS or len(raw) < 8 + 4 * raw[1]:
+        raise PrivatePathError("private_path_acl_unavailable")
+    return raw[: 8 + 4 * raw[1]]
+
+
+def _acl_entries(raw: bytes) -> list[tuple[int, int, int, bytes]]:
+    """The type, flags, mask and SID of each entry in a binary ACL.
+
+    Only access-allowed entries have a mask and SID here. An ACL that cannot be
+    read in full is refused.
+    """
+    if len(raw) < 8:
+        raise PrivatePathError("private_path_acl_unavailable")
+    count = int.from_bytes(raw[4:6], "little")
+    entries = []
+    offset = 8
+    for _ in range(count):
+        if offset + 4 > len(raw):
+            raise PrivatePathError("private_path_acl_unavailable")
+        kind, flags, size = struct.unpack_from("<BBH", raw, offset)
+        entry = raw[offset : offset + size]
+        if size < 4 or len(entry) != size:
+            raise PrivatePathError("private_path_acl_unavailable")
+        if kind in (_ACCESS_ALLOWED_ACE_TYPE, _ACCESS_DENIED_ACE_TYPE):
+            sid = _read_sid(entry[8:])
+        if kind == _ACCESS_ALLOWED_ACE_TYPE:
+            entries.append((kind, flags, int.from_bytes(entry[4:8], "little"), sid))
+        else:
+            entries.append((kind, flags, 0, b""))
+        offset += size
+    return entries
 
 
 def _posix_private(path: Path, *, directory: bool) -> None:
@@ -103,7 +157,6 @@ if sys.platform == "win32":
     _DACL_SECURITY_INFORMATION = 0x00000004
     _FILE_ATTRIBUTE_DIRECTORY = 0x10
     _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
-    _ACCESS_ALLOWED_ACE_TYPE = 0
     _INHERITED_ACE = 0x10
     _OBJECT_INHERIT_ACE = 0x1
     _CONTAINER_INHERIT_ACE = 0x2
@@ -127,27 +180,14 @@ if sys.platform == "win32":
     _FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
     _INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
     _DANGEROUS_ACCESS = 0x2 | 0x4 | 0x40 | 0x10000 | 0x40000 | 0x80000
-    _UNTRUSTED_SIDS = {"S-1-1-0", "S-1-5-11", "S-1-5-32-545"}
+    # Everyone, Authenticated Users and Users.
+    _UNTRUSTED_SIDS = frozenset(map(_sid_bytes, ("S-1-1-0", "S-1-5-11", "S-1-5-32-545")))
 
     class _SID_AND_ATTRIBUTES(ctypes.Structure):
         _fields_ = [("Sid", ctypes.c_void_p), ("Attributes", wintypes.DWORD)]
 
     class _TOKEN_USER_STRUCT(ctypes.Structure):
         _fields_ = [("User", _SID_AND_ATTRIBUTES)]
-
-    class _ACE_HEADER(ctypes.Structure):
-        _fields_ = [
-            ("AceType", ctypes.c_ubyte),
-            ("AceFlags", ctypes.c_ubyte),
-            ("AceSize", wintypes.WORD),
-        ]
-
-    class _ACCESS_ALLOWED_ACE(ctypes.Structure):
-        _fields_ = [
-            ("Header", _ACE_HEADER),
-            ("Mask", wintypes.DWORD),
-            ("SidStart", wintypes.DWORD),
-        ]
 
     class _FILETIME(ctypes.Structure):
         _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
@@ -222,17 +262,10 @@ if sys.platform == "win32":
         ctypes.c_void_p, ctypes.POINTER(wintypes.BOOL),
         ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.BOOL),
     ]
-    _advapi32.GetAclInformation.argtypes = [
-        ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.c_int,
-    ]
-    _advapi32.GetAce.argtypes = [
-        ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p),
-    ]
     _advapi32.GetSecurityDescriptorControl.argtypes = [
         ctypes.c_void_p, ctypes.POINTER(wintypes.WORD),
         ctypes.POINTER(wintypes.DWORD),
     ]
-    _advapi32.EqualSid.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     _advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
         wintypes.LPWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p),
         ctypes.POINTER(wintypes.ULONG),
@@ -292,12 +325,21 @@ if sys.platform == "win32":
         finally:
             _kernel32.CloseHandle(token)
 
-    class _ACL_SIZE_INFORMATION(ctypes.Structure):
-        _fields_ = [
-            ("AceCount", wintypes.DWORD),
-            ("AclBytesInUse", wintypes.DWORD),
-            ("AclBytesFree", wintypes.DWORD),
-        ]
+    @cache
+    def _current_sid() -> bytes:
+        """The user this process runs as, which cannot change while it runs."""
+        return _sid_bytes(_current_sid_string())
+
+    def _sid_at(sid: ctypes.c_void_p) -> bytes:
+        # The second byte is the number of 4-byte parts after the first 8 bytes.
+        parts = ctypes.string_at(sid, 8)[1]
+        if parts > _SID_MAX_PARTS:  # never read past a damaged one
+            raise PrivatePathError("private_path_acl_unavailable")
+        return _read_sid(ctypes.string_at(sid, 8 + 4 * parts))
+
+    def _acl_at(acl: ctypes.c_void_p) -> list[tuple[int, int, int, bytes]]:
+        size = int.from_bytes(ctypes.string_at(acl, 8)[2:4], "little")
+        return _acl_entries(ctypes.string_at(acl, size))
 
     def _windows_ancestry(path: Path) -> None:
         parent = Path(path).parent
@@ -326,24 +368,11 @@ if sys.platform == "win32":
                     ctypes.byref(defaulted),
                 ) or not present.value or not acl:
                     raise PrivatePathError("private_path_acl_unsafe")
-                info = _ACL_SIZE_INFORMATION()
-                if not _advapi32.GetAclInformation(
-                    acl, ctypes.byref(info), ctypes.sizeof(info), 2
-                ):
-                    raise PrivatePathError("private_path_acl_unavailable")
-                for index in range(info.AceCount):
-                    ace = ctypes.c_void_p()
-                    if not _advapi32.GetAce(acl, index, ctypes.byref(ace)):
-                        raise PrivatePathError("private_path_acl_unavailable")
-                    header = ctypes.cast(ace, ctypes.POINTER(_ACE_HEADER)).contents
-                    if header.AceType != _ACCESS_ALLOWED_ACE_TYPE:
-                        continue
-                    allowed = ctypes.cast(ace, ctypes.POINTER(_ACCESS_ALLOWED_ACE)).contents
-                    sid = ctypes.c_void_p(
-                        ctypes.addressof(allowed) + _ACCESS_ALLOWED_ACE.SidStart.offset
-                    )
-                    if _sid_string(sid) in _UNTRUSTED_SIDS and (
-                        allowed.Mask & _DANGEROUS_ACCESS
+                for kind, _, mask, sid in _acl_at(acl):
+                    if (
+                        kind == _ACCESS_ALLOWED_ACE_TYPE
+                        and sid in _UNTRUSTED_SIDS
+                        and mask & _DANGEROUS_ACCESS
                     ):
                         raise PrivatePathError("private_path_acl_unsafe")
             finally:
@@ -397,8 +426,8 @@ if sys.platform == "win32":
                 _kernel32.LocalFree(descriptor)
             raise PrivatePathError("private_path_acl_unavailable")
         try:
-            owner_string = _sid_string(owner)
-            if owner_string != _current_sid_string():
+            owner_sid = _sid_at(owner)
+            if owner_sid != _current_sid():
                 raise PrivatePathError("private_path_owner_mismatch")
             control = wintypes.WORD()
             revision = wintypes.DWORD()
@@ -416,33 +445,18 @@ if sys.platform == "win32":
                 ctypes.byref(defaulted),
             ) or not present.value or not acl:
                 raise PrivatePathError("private_path_acl_unsafe")
-            acl_info = _ACL_SIZE_INFORMATION()
-            if not _advapi32.GetAclInformation(
-                acl, ctypes.byref(acl_info), ctypes.sizeof(acl_info), 2
-            ):
-                raise PrivatePathError("private_path_acl_unavailable")
-            if acl_info.AceCount == 0:
+            entries = _acl_at(acl)
+            if not entries:
                 raise PrivatePathError("private_path_acl_unsafe")
-            for index in range(acl_info.AceCount):
-                ace = ctypes.c_void_p()
-                if not _advapi32.GetAce(acl, index, ctypes.byref(ace)):
-                    raise PrivatePathError("private_path_acl_unavailable")
-                header = ctypes.cast(ace, ctypes.POINTER(_ACE_HEADER)).contents
-                if header.AceType != _ACCESS_ALLOWED_ACE_TYPE:
+            for kind, flags, mask, sid in entries:
+                if kind != _ACCESS_ALLOWED_ACE_TYPE:
                     raise PrivatePathError("private_path_acl_unsafe")
-                allowed = ctypes.cast(
-                    ace, ctypes.POINTER(_ACCESS_ALLOWED_ACE)
-                ).contents
-                sid = ctypes.c_void_p(
-                    ctypes.addressof(allowed) + _ACCESS_ALLOWED_ACE.SidStart.offset
-                )
-                if _sid_string(sid) != owner_string:
+                if sid != owner_sid:
                     raise PrivatePathError("private_path_acl_unsafe")
-                if allowed.Mask != _FILE_ALL_ACCESS:
+                if mask != _FILE_ALL_ACCESS:
                     raise PrivatePathError("private_path_acl_unsafe")
                 if directory and (
-                    header.AceFlags
-                    & (_OBJECT_INHERIT_ACE | _CONTAINER_INHERIT_ACE)
+                    flags & (_OBJECT_INHERIT_ACE | _CONTAINER_INHERIT_ACE)
                 ) != (_OBJECT_INHERIT_ACE | _CONTAINER_INHERIT_ACE):
                     raise PrivatePathError("private_path_acl_unsafe")
         finally:
@@ -485,7 +499,8 @@ if sys.platform == "win32":
                 break
             if error in (_ERROR_FILE_NOT_FOUND, _ERROR_PATH_NOT_FOUND):
                 return False
-            if not path.exists():
+            # A dangling link is still there, so it is refused like any other link.
+            if not os.path.lexists(path):
                 return False
             if error != _ERROR_ACCESS_DENIED or time.monotonic() >= deadline:
                 refusal = PrivatePathError("private_path_type")
@@ -519,11 +534,8 @@ if sys.platform == "win32":
             _windows_ancestry(self._path)
             _windows_private(self._path, directory=False)
             for suffix in ("-wal", "-shm", "-journal"):
-                sidecar = self._path.with_name(self._path.name + suffix)
-                if not sidecar.exists():
-                    continue
-                if not _windows_sidecar_private(sidecar):
-                    continue
+                # An absent sidecar passes; a dangling link is refused.
+                _windows_sidecar_private(self._path.with_name(self._path.name + suffix))
             if private_identity(self._path) != self._identity:
                 raise PrivatePathError("private_path_identity_changed")
 
@@ -843,6 +855,16 @@ def consume_first_setup_marker(root: str | Path) -> bool:
     except OSError:
         raise PrivatePathError("private_path_marker") from None
     return True
+
+
+def require_windows_sidecar(path: str | Path) -> None:
+    """Enforce the Windows owner-only rule on a SQLite sidecar.
+
+    Another process may delete the sidecar at any time, and one that is gone or
+    going counts as absent. The caller checks the parent folder.
+    """
+    if sys.platform == "win32":
+        _windows_sidecar_private(Path(path))
 
 
 def require_windows_private(path: str | Path, *, directory: bool = True) -> None:

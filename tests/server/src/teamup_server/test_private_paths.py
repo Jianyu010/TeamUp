@@ -1,5 +1,6 @@
 import os
 import sqlite3
+import struct
 import subprocess
 import sys
 from contextlib import closing
@@ -31,7 +32,8 @@ def test_require_private_reports_owner_mismatch_for_directory_and_file(
     assert require_private(directory) == directory
     assert require_private(file, directory=False) == file
     with monkeypatch.context() as patch:
-        patch.setattr(private_paths, "_current_sid_string", lambda: "S-1-5-32-544")
+        administrators = private_paths._sid_bytes("S-1-5-32-544")
+        patch.setattr(private_paths, "_current_sid", lambda: administrators)
         with pytest.raises(PrivatePathError) as failure:
             require_private(directory)
         assert failure.value.category == "private_path_owner_mismatch"
@@ -1315,5 +1317,199 @@ def test_sidecar_denied_past_the_bound_still_refuses(tmp_path, monkeypatch):
         assert failure.value.category == "private_path_type"
         assert "winerror=5" in failure.value.__notes__
         assert 1 < len(calls) < 10_000
+    finally:
+        storage.close()
+
+
+USERS = bytes.fromhex("01020000000000052000000021020000")
+
+
+def _ace(kind, flags, mask, sid):
+    return struct.pack("<BBHI", kind, flags, 8 + len(sid), mask) + sid
+
+
+def _acl(*aces, count=None):
+    body = b"".join(aces)
+    entries = len(aces) if count is None else count
+    return struct.pack("<BBHHH", 2, 0, 8 + len(body), entries, 0) + body
+
+
+def test_a_sid_becomes_its_binary_form():
+    assert private_paths._sid_bytes("S-1-1-0") == bytes.fromhex("010100000000000100000000")
+    assert private_paths._sid_bytes("S-1-5-32-545") == USERS
+    # Parts above 2**31 are unsigned.
+    assert private_paths._sid_bytes("S-1-5-21-4294967295").endswith(b"\xff" * 4)
+
+
+def test_every_acl_entry_is_read_in_order():
+    deny = _ace(1, 0, 0x1F01FF, USERS)
+    allow = _ace(0, 0x13, 0x1F01FF, USERS)
+    # Windows may leave room after the SID, and unused space after the last entry.
+    padded = struct.pack("<BBHI", 0, 0, 8 + len(USERS) + 4, 0x2) + USERS + bytes(4)
+    assert private_paths._acl_entries(_acl(deny, allow, padded) + bytes(16)) == [
+        (1, 0, 0, b""), (0, 0x13, 0x1F01FF, USERS), (0, 0, 0x2, USERS),
+    ]
+    assert private_paths._acl_entries(_acl()) == []
+
+
+@pytest.mark.parametrize("raw", [
+    b"",
+    _acl()[:7],
+    _acl(count=1),
+    _acl(_ace(0, 0, 1, USERS), count=2),
+    _acl(_ace(0, 0, 1, USERS))[:-1],
+    _acl(struct.pack("<BBH", 0, 0, 0)),
+    _acl(struct.pack("<BBH", 0, 0, 4)),
+    _acl(_ace(0, 0, 1, USERS[:-4])),
+    _acl(_ace(0, 0, 1, b"\x02" + USERS[1:])),
+    _acl(_ace(0, 0, 1, b"\x01\x10" + bytes(70))),
+    _acl(struct.pack("<BBH", 1, 0, 4)),
+    _acl(_ace(1, 0, 1, USERS[:-4])),
+], ids=[
+    "empty", "short-header", "missing-entry", "missing-second-entry", "cut-entry",
+    "zero-size", "entry-without-sid", "cut-sid", "unknown-sid-revision", "too-many-parts",
+    "denial-without-sid", "denial-with-cut-sid",
+])
+def test_an_acl_that_cannot_be_read_in_full_is_refused(raw):
+    with pytest.raises(PrivatePathError) as failure:
+        private_paths._acl_entries(raw)
+    assert failure.value.category == "private_path_acl_unavailable"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows ACL")
+def test_the_binary_owner_matches_the_text_form(tmp_path):
+    text = private_paths._current_sid_string()
+    assert text.startswith("S-1-")
+    assert private_paths._current_sid() == private_paths._sid_bytes(text)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows ACL")
+@pytest.mark.parametrize("group", ["S-1-1-0", "S-1-5-11", "S-1-5-32-545"])
+def test_a_parent_that_a_broad_group_can_change_is_refused(tmp_path, group):
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    private = create_private_directory(parent / "private")
+
+    def grant(access):
+        subprocess.run(
+            ["icacls", str(parent), "/grant:r", f"*{group}:{access}"],
+            check=True, capture_output=True, env=minimal_env(),
+        )
+
+    private_paths._windows_ancestry(private)
+    grant("(RX)")
+    private_paths._windows_ancestry(private)
+    grant("(M)")
+    with pytest.raises(PrivatePathError) as failure:
+        private_paths._windows_ancestry(private)
+    assert failure.value.category == "private_path_acl_unsafe"
+
+
+def _sidecar_checks(tmp_path):
+    """Each check that runs before a process opens a database another may be using."""
+    from teamup_server.main import _require_windows_database
+    from teamup_server.maintenance_notices import MaintenanceNotices
+
+    private = create_private_directory(tmp_path / "private")
+    database = private / "teamup.sqlite3"
+    notices = MaintenanceNotices(database)
+    for path in (database, notices._path):
+        path.write_bytes(b"database")
+
+    def guarded():
+        with notices._guarded_path(create=False):
+            pass
+
+    return {
+        "command": (database, lambda: _require_windows_database(database)),
+        "notices": (notices._path, lambda: notices._storage_path(create=False)),
+        "guarded-notices": (notices._path, guarded),
+    }
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows sharing semantics")
+@pytest.mark.parametrize("suffix", ["-wal", "-shm", "-journal"])
+@pytest.mark.parametrize("check", ["command", "notices", "guarded-notices"])
+def test_a_check_before_opening_tolerates_a_sidecar_being_deleted(
+    tmp_path, monkeypatch, check, suffix
+):
+    """A running Server deletes sidecars while a command checks the same database."""
+    from teamup_server import private_paths
+
+    database, run = _sidecar_checks(tmp_path)[check]
+    sidecar = Path(f"{database}{suffix}")
+    sidecar.write_bytes(b"sidecar")
+    real = private_paths._kernel32.CreateFileW
+
+    def create_file(name, *arguments):
+        if name == str(sidecar):
+            sidecar.unlink(missing_ok=True)
+        return real(name, *arguments)
+
+    monkeypatch.setattr(private_paths._kernel32, "CreateFileW", create_file)
+    run()
+    assert not sidecar.exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows ACL")
+@pytest.mark.parametrize("check", ["command", "notices", "guarded-notices"])
+def test_a_check_before_opening_refuses_an_unsafe_sidecar(tmp_path, check):
+    from teamup_server.maintenance_notices import MaintenanceNoticesUnavailable
+
+    database, run = _sidecar_checks(tmp_path)[check]
+    sidecar = Path(f"{database}-wal")
+    sidecar.write_bytes(b"sidecar")
+    subprocess.run(
+        ["icacls", str(sidecar), "/grant", "*S-1-1-0:F"],
+        check=True,
+        capture_output=True,
+        env=minimal_env(),
+    )
+    with pytest.raises(
+        (ValueError, MaintenanceNoticesUnavailable), match="private_path_acl_unsafe"
+    ):
+        run()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows reparse points")
+@pytest.mark.parametrize("check", ["command", "notices", "guarded-notices"])
+def test_a_check_before_opening_refuses_a_dangling_sidecar_link(tmp_path, check):
+    from teamup_server.maintenance_notices import MaintenanceNoticesUnavailable
+
+    database, run = _sidecar_checks(tmp_path)[check]
+    sidecar = Path(f"{database}-wal")
+    sidecar.symlink_to(tmp_path / "absent")
+    assert not sidecar.exists()
+    with pytest.raises(
+        (ValueError, MaintenanceNoticesUnavailable), match="private_path_reparse"
+    ):
+        run()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows reparse points")
+def test_first_setup_refuses_a_dangling_sidecar_link(tmp_path):
+    from teamup_server.main import _require_windows_database
+
+    private = create_private_directory(tmp_path / "private")
+    database = private / "teamup.sqlite3"
+    Path(f"{database}-wal").symlink_to(tmp_path / "absent")
+    with pytest.raises(ValueError, match="private_path_sidecar"):
+        _require_windows_database(database, allow_create=True)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows reparse points")
+def test_open_storage_refuses_a_dangling_sidecar_link(tmp_path):
+    from teamup_server.private_paths import WindowsStorageGuard
+
+    private = create_private_directory(tmp_path / "private")
+    database = private / "teamup.sqlite3"
+    database.write_bytes(b"database")
+    storage = WindowsStorageGuard().acquire(database, create=False)
+    try:
+        storage.verify()
+        Path(f"{database}-wal").symlink_to(tmp_path / "absent")
+        with pytest.raises(PrivatePathError) as failure:
+            storage.verify()
+        assert failure.value.category == "private_path_reparse"
     finally:
         storage.close()

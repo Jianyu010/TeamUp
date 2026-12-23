@@ -56,6 +56,10 @@ def _report(args: argparse.Namespace) -> int:
     exclusions = _exclusions(args)
     if exclusions is None:
         return 1
+    # Scenarios and benchmarks run in separate jobs, so each reports only its own IDs.
+    exclusions = {
+        id_: reason for id_, reason in exclusions.items() if id_.startswith(args.prefix)
+    }
     if not exclusions:
         return 0
     invalid = False
@@ -96,6 +100,7 @@ def main(argv: list[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="command")
     report = commands.add_parser("report")
     report.add_argument("--results", required=True)
+    report.add_argument("--prefix", default="", help="report only IDs starting with this")
     report.set_defaults(run=_report)
     args = parser.parse_args(argv)
     return int(getattr(args, "run", _ids)(args))
