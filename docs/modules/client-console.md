@@ -195,7 +195,14 @@ An account-based loopback Console, used by browsers and the Windows shell, check
 - **Agents** are unaffected. Approved agent sessions, their credentials and wake keep running until the Server ends them, for example when an account is disabled.
 - **Signing in again** restores the Console without restarting the Client. The revoked state survives a Client restart, for the same profile only.
 
-Enrollment-key workspaces have no account session and don't change. The private macOS listener keeps its [own rules](#offline-workspace-on-macos). A Console opened on a Client that was signed in with `teamup-client login` has no human sign-in to end, so this check doesn't cover it yet ([#675](https://github.com/Jianyu010/TeamUp/issues/675)).
+Enrollment-key workspaces have no account session and don't change. The private macOS listener keeps its [own rules](#offline-workspace-on-macos). A Console attached to a headless Client follows the rules below ([#675](https://github.com/Jianyu010/TeamUp/issues/675)).
+
+**Consoles attached to a headless Client** (started with `teamup-client login`, then `serve` without `--console`, and attached through `console-endpoint`):
+
+- Whenever the Client's profile holds a saved account token, the same session-status check and the same response bodies as above apply, using the saved token: every read waits for a shared check no older than 5 seconds, and a write gets its own check that starts after the write arrives. `session_revoked` ends the Console exactly as it ends a signed-in one: `GET /api/login` answers 200 with the signed-out body, data and action routes answer 409 with the same body, an answer already in progress is discarded, and a held write is neither applied nor sent.
+- A Client started with `login --renewable` may learn the revocation from its account-session renewal loop. That loop reports it through the same sign-out, so the Console reflects it without waiting for the next read-level check.
+- The computer's owner restores the Console by running `teamup-client login` again and attaching once more. Until then every route keeps answering `session_revoked`. A Client restart re-checks the saved token before the Console opens, so a revoked state is not re-admitted by restarting.
+- A profile with only an enrollment key and no account token is exempt from **this** account-session check: there is no account session to revoke. The exemption covers only the account-session revocation above. Member identity changes and released bindings still refuse the data routes, which use member tokens, exactly as before.
 
 ### Wake on mention
 
