@@ -1,12 +1,13 @@
 """Performance children report exactly their own result and leave no processes."""
 
+import asyncio
 import io
 import json
 import os
 import subprocess
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -394,3 +395,67 @@ def test_the_runner_keeps_only_a_known_reason(tmp_path, status, failure, kept):
     out = tmp_path / "out.json"
     _results.write(out, _results.document("nightly", None, rows, []))
     assert perf._read_child(out, "NP-01", "nightly", 0)[0::4] == (status, kept)
+
+
+@pytest.mark.parametrize(
+    ("row", "kept"),
+    [
+        (("error", perf.UNFINISHED, None), "too_slow"),
+        (("fail", "late", "too_slow"), "too_slow"),
+        (("pass", "", None), "too_slow"),
+        (("fail", "private wrong answer", None), None),
+        (("error", "private crash", None), None),
+        (None, "too_slow"),
+    ],
+)
+def test_a_child_stopped_at_its_limit_keeps_an_earlier_failure(
+    tmp_path, monkeypatch, capsys, row, kept
+):
+    @contextmanager
+    def spawn(argv, handle, env):
+        def wait(timeout):
+            if row:
+                status, detail, failure = row
+                entry = _results.scenario_entry(
+                    "NP-22", "sample", status, 0, detail, failure=failure
+                )
+                document = _results.document("weekly", None, [entry], [])
+                _results.write(tmp_path / "NP-22.json", document)
+            raise subprocess.TimeoutExpired(argv, timeout)
+
+        yield SimpleNamespace(wait=wait)
+
+    monkeypatch.setattr(perf, "_spawn", spawn)
+    status, detail, _, _, failure = perf.run_in_child(
+        "NP-22", "weekly", False, tmp_path, 10
+    )
+    assert (status, failure) == ("error", kept)
+    assert "private" not in detail + capsys.readouterr().out
+
+
+@pytest.mark.parametrize("violation", [None, "two leaders"])
+def test_running_out_of_time_does_not_hide_a_recorded_violation(monkeypatch, violation):
+    from tests.scenarios.perf import leadership_churn as churn
+    from tests.scenarios.perf.benchmarks import BenchmarkFailure, ran_out_of_time
+
+    @asynccontextmanager
+    async def server(*_args, **_kwargs):
+        yield SimpleNamespace(client=None)
+
+    async def admin(_self):
+        return None
+
+    async def populate(self):
+        if violation:
+            self.violate(violation)
+        raise TimeoutError
+
+    monkeypatch.setattr(churn, "FocusedServer", server)
+    monkeypatch.setattr(churn, "FocusedApi", lambda _client: None)
+    monkeypatch.setattr(churn.Crew, "admin", admin)
+    monkeypatch.setattr(churn.Churn, "populate", populate)
+    with pytest.raises(BenchmarkFailure) as caught:
+        asyncio.run(churn.leadership_churn(None, True, "nightly"))
+    assert "did not finish within" in str(caught.value)
+    assert (violation or "") in str(caught.value)
+    assert ran_out_of_time(caught.value) is (violation is None)

@@ -25,10 +25,12 @@ ENV = _results.environment()
 class BenchmarkFailure(AssertionError):
     """A workload violated an invariant, with observations retained."""
 
-    def __init__(self, detail, metrics, *, too_slow=False):
-        super().__init__(detail)
+    def __init__(self, detail, metrics, *, too_slow=False, wrong=()):
+        """``wrong`` holds wrong answers seen before the workload stopped."""
+        super().__init__("; ".join((detail, *wrong)))
         self.metrics = metrics
         self.too_slow = too_slow
+        self.wrong = tuple(wrong)
 
 
 def ran_out_of_time(error):
@@ -37,6 +39,8 @@ def ran_out_of_time(error):
     Anything unrecognised is a real failure. A group counts only when every part of it
     ran out of time, so a wrong answer beside a timeout is never excused.
     """
+    if getattr(error, "wrong", ()):
+        return False
     if isinstance(error, (TimeoutError, httpx.TimeoutException, _stack.WaitTimeout)):
         return True
     if isinstance(error, BaseExceptionGroup):

@@ -542,6 +542,9 @@ jobs:
               --reason "Nightly on \`${TEAMUP_SHA:0:7}\` is red: ${reason:-the suite did not report}"
             exit 1
           fi
+      - name: Show the Windows benchmarks that were too slow
+        if: ${{ always() && steps.judge.outcome != 'skipped' }}
+        run: grep '^::warning::' status.txt || true
       - name: Patch release
         if: ${{ steps.judge.outputs.green == 'true' && inputs.release != false }}
         env:

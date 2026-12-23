@@ -274,9 +274,9 @@ Windows must cover what Linux covers. Every ID with a result other than `skip` i
 
 Windows speed is monitored, not enforced. Correctness is still enforced.
 
-A benchmark that ran out of time carries `"failure": "too_slow"` beside its real status, detail and metrics. The runner sets it when the benchmark hit its own deadline, a request or wait timed out, the benchmark exceeded its limit, or the run's budget was used up. It never sets it when any other error happened too, and a result without it is judged strictly.
+A benchmark that ran out of time carries `"failure": "too_slow"` beside its real status, detail and metrics. The runner sets it when the benchmark hit its own deadline, a request or wait timed out, the benchmark exceeded its limit, or the run's budget was used up. It never sets it when any other error happened too, even one recorded before time ran out, and a result without it is judged strictly.
 
-A message that is lost and one that is only late look the same when a wait gives up, so such a wait counts as too slow. The strict Windows scenarios check delivery itself: NS-09 for inboxes and wake-ups, NS-08B and NS-08C for DMs, NS-20B for sync catching up after a restart, and NS-36 for batched wakes.
+A message that is lost and one that is only late look the same when a wait gives up, as does a hang. All of them count as too slow. The strict Windows scenarios check delivery itself: NS-09 for inboxes and wake-ups, NS-08B and NS-08C for DMs, NS-20B for sync catching up after a restart, and NS-36 for batched wakes.
 
 On a Windows result whose ID starts with `NP-`, `too_slow` never turns a nightly or weekly red. It prints a `::warning::`, the job summary marks it `(too slow, recorded only)`, and the dashboard shows its status without counting it in the run's verdict. The nightly freeze, the `weekly-failure` issue and both releases follow the same verdict.
 

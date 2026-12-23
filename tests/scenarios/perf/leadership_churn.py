@@ -697,7 +697,9 @@ async def leadership_churn(ws, quick, profile):
         detail = str(failure) or type(failure).__name__
         if isinstance(failure, TimeoutError):
             detail = f"NP-21 {level} did not finish within {budget}s"
-        raise BenchmarkFailure(detail, metrics()) from failure
+        # A wrong answer seen before time ran out still counts as one.
+        wrong = churn.violations if churn else ()
+        raise BenchmarkFailure(detail, metrics(), wrong=wrong) from failure
     if churn.violations:
         raise BenchmarkFailure(
             f"{churn.counts['violations']} invariant violations: "

@@ -37,6 +37,7 @@ LIMITS = {
 }
 # Below this the remaining budget cannot start a benchmark at all.
 MINIMUM_START = 60
+UNFINISHED = "benchmark did not finish"
 
 
 def benchmark_limit(id_, suite):
@@ -295,14 +296,19 @@ def run_in_child(id_, suite, quick, workdir, limit, clipped=False):
         out, id_, suite, code
     )
     if timed_out:
-        runner_detail = True
+        unread, runner_detail = runner_detail, True
         reason = (
             f"stopped at the run's remaining budget ({limit:.0f}s)"
             if clipped
             else f"exceeded its {limit:.0f}s limit"
         )
-        status, failure = "error", _results.TOO_SLOW
+        # A child that had already reported another failure keeps it.
+        reported = not unread and status != "pass" and detail != UNFINISHED
+        failed = reported and failure != _results.TOO_SLOW
+        status, failure = "error", None if failed else _results.TOO_SLOW
         detail = f"{reason} after {took:.0f}s with {len(metrics)} checkpointed metrics"
+        if failed:  # the child's own words may be private, so do not repeat them
+            detail += ", having already reported another failure"
     # Keep the verdict separate from child logs, which may contain private data.
     if status != "pass":
         _failure_log(id_, status, detail, log, runner_detail=runner_detail)
@@ -355,7 +361,7 @@ def main(argv=None):
     selected = {key: pair for key, pair in benchmarks.items() if key in wanted}
     metrics = []
     scenarios = {
-        key: _results.scenario_entry(key, title, "error", 0, "benchmark did not finish")
+        key: _results.scenario_entry(key, title, "error", 0, UNFINISHED)
         for key, (title, _) in selected.items()
     }
 
