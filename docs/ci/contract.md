@@ -138,6 +138,7 @@ Run all commands from the repository root. Set up the Python environment with `u
 | Nightly performance | `uv run --no-sync python -m tests.scenarios.perf --out results/nightly/perf.json` | 25 minutes | No |
 | Weekly agent end-to-end tests | `uv run --no-sync python -m tests.scenarios.weekly --out results/weekly/agents.json` | 90 minutes | Yes, via opencode and the csi gateway |
 | Linux weekly pressure and recovery | `uv run --no-sync python -m tests.scenarios.perf --suite weekly --budget 3900` | 70 minutes | No |
+| Windows weekly pressure and recovery | `uv run --no-sync python -m tests.scenarios.perf --suite weekly --budget 6000` | 110 minutes | No |
 
 The Linux weekly performance job allows 90 minutes for setup, benchmarking and artifact upload. Within its 70-minute performance step, the runner has 65 minutes, leaving five minutes to stop child processes and save results. All 31 benchmarks passed in [35 minutes](https://github.com/Jianyu010/TeamUp/actions/runs/51162928148/job/158012637006). A run with a failing presence check took [49 minutes](https://github.com/Jianyu010/TeamUp/actions/runs/51149925091/job/157967445125). The budget caps the active benchmark and preserves an error row for every unfinished ID. Each benchmark keeps its own deadline.
 
@@ -278,7 +279,7 @@ Windows speed is monitored, not enforced. Correctness is still enforced.
 
 A benchmark that ran out of time carries `"failure": "too_slow"` beside its real status, detail and metrics. The runner sets it when the benchmark hit its own deadline, a request or wait timed out, the benchmark exceeded its limit, or the run's budget was used up. It never sets it when any other error happened too, even one recorded before time ran out, and a result without it is judged strictly.
 
-A message that is lost and one that is only late look the same when a wait gives up, as does a hang. All of them count as too slow. The strict Windows scenarios check delivery itself: NS-09 for inboxes and wake-ups, NS-08B and NS-08C for DMs, NS-20B for sync catching up after a restart, and NS-36 for batched wakes.
+A wait that expires without evidence of a delivery error counts as a timeout. A confirmed lost message, wrong answer or crash remains a failure, even if the benchmark also times out. The strict Windows scenarios check delivery itself: NS-09 for inboxes and wake-ups, NS-08B and NS-08C for DMs, NS-20B for sync catching up after a restart, and NS-36 for batched wakes.
 
 On a Windows result whose ID starts with `NP-`, `too_slow` never turns a nightly or weekly red. It prints a `::warning::`, the job summary marks it `(too slow, recorded only)`, and the dashboard shows its status without counting it in the run's verdict. The nightly freeze, the `weekly-failure` issue and both releases follow the same verdict.
 
