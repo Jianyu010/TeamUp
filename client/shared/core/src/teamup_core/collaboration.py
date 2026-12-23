@@ -35,6 +35,7 @@ from argon2.exceptions import VerifyMismatchError
 
 from . import liveness as _liveness
 from ._command_journal import CommandJournal, JournalEntry, JournalError
+from ._heartbeat_groups import HeartbeatGroups, HeartbeatRequest
 from ._room_changes import (
     begin_room_change_group,
     cursor_key,
@@ -2390,6 +2391,7 @@ class Collaboration:
         self._reconciliation_ledger: ReconciliationLedger | None = None
         self._deployment_id: str = ""
         self._write_lock = Lock()
+        self._heartbeats = HeartbeatGroups(self._save_heartbeats)
         self._command_transaction: ContextVar[_CommandTransaction | None] = ContextVar(
             "room_command_transaction", default=None
         )
@@ -3485,7 +3487,8 @@ class Collaboration:
             try:
                 self._close_held_connection()
             finally:
-                storage.close()
+                if storage is not None:
+                    storage.close()
             released = True
         finally:
             with self._storage_condition:
@@ -3618,7 +3621,7 @@ class Collaboration:
         try:
             if self._storage_state == "drain_timeout":
                 return False
-            draining = self._storage_state not in ("closed", "unguarded")
+            draining = self._storage_state != "closed"
             if draining:
                 self._storage_state = "closing"
             while self._storage_releasing or (draining and self._storage_active):
@@ -3636,18 +3639,35 @@ class Collaboration:
             if self._storage_drain_timed_out:
                 return False
             self._storage_closed = True
-            storage = self._take_storage() if draining else None
+            self._serving = False
+            storage = self._take_storage()
+            # Without a guard there is still the idle connection to close.
+            releasing = storage is not None or self._held_connection is not None
+            self._storage_releasing = releasing
         finally:
             self._storage_condition.release()
-        try:
-            if storage is not None:
+        if releasing:
+            try:
                 self._release_storage(storage)
-            else:
-                self._close_held_connection()
-        except Exception:
-            self._storage_release_failed = True
-            _LOGGER.exception("The storage was not released cleanly")
-        return not self._storage_release_failed
+            except Exception:
+                _LOGGER.exception("The storage was not released cleanly")
+        with self._storage_condition:
+            return not self._storage_release_failed
+
+    def storage_released(self) -> bool:
+        """Report whether the storage release finished successfully.
+
+        ``False`` before ``close()``, while a release is still running, after a
+        drain timeout and after a failed release. A release that another thread
+        finishes later turns this to ``True``.
+        """
+        with self._storage_condition:
+            return (
+                self._storage_closed
+                and not self._storage_releasing
+                and not self._storage_release_failed
+                and not self._storage_drain_timed_out
+            )
 
     @contextmanager
     def _storage_use(self) -> Iterator[None]:
@@ -3670,30 +3690,29 @@ class Collaboration:
                 self._release_storage(storage)
 
     @contextmanager
-    def _transaction(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
+    def _transaction(
+        self, *, write: bool = False, shared: bool = False
+    ) -> Iterator[sqlite3.Connection]:
+        """Run one operation, or with ``shared`` several that each use ``_operation``."""
         if command := self._command_transaction.get():
             yield command.connection
             return
-        # Queue this Server's writers before SQLite's busy timeout starts.
+        # Queue this Server's writers before SQLite's busy timeout starts. Opening needs
+        # no turn: with its storage checks it can take longer than the write itself.
+        # Closing does, because the last close locks the whole file to checkpoint it.
         with (
             self._storage_use(),
             self._transaction_metrics(),
-            self._write_lock if write else nullcontext(),
             closing(self._connect()) as connection,
+            self._write_lock if write else nullcontext(),
+            closing(connection),
         ):
             try:
                 if write:
                     self._verify_storage()
                 connection.execute("BEGIN IMMEDIATE" if write else "BEGIN")
-                # The write lock serializes operations. Nested commands share this scope.
-                if write:
-                    self._id_counts.clear()
-                grouped = write and self._room_changes_ready
-                if grouped:
-                    begin_room_change_group(connection, self._new_id)
-                yield connection
-                if grouped:
-                    end_room_change_group(connection)
+                with self._operation(connection) if write and not shared else nullcontext():
+                    yield connection
                 if write:
                     self._verify_storage()
                     if self._storage is not None:
@@ -3711,6 +3730,18 @@ class Collaboration:
             except BaseException:
                 connection.rollback()
                 raise
+
+    @contextmanager
+    def _operation(self, connection: sqlite3.Connection) -> Iterator[None]:
+        """Give one operation its own IDs and room change group."""
+        # The write lock serializes operations. Nested commands share this scope.
+        self._id_counts.clear()
+        grouped = self._room_changes_ready
+        if grouped:
+            begin_room_change_group(connection, self._new_id)
+        yield
+        if grouped:
+            end_room_change_group(connection)
 
     @contextmanager
     def _transaction_metrics(self) -> Iterator[None]:
@@ -6567,44 +6598,87 @@ class Collaboration:
             return {"room_id": room_id, **lease}
 
     def record_leadership_heartbeat(self, token: str, reachability: dict | None = None) -> dict:
-        """Record the heartbeat and return the member and binding epoch it was accepted for."""
-        notified: set[str] = set()
-        with self._transaction(write=True) as connection:
-            member_id = _member(connection, token)["member_id"]
-            binding = _binding_row(connection, member_id)
-            if not binding["wake_connected"]:
-                reachability = {"state": "disabled", "rooms": []}
-            report = None if reachability is None else json.dumps(reachability, separators=(",", ":"))
-            now = _utc_micros(self._now_datetime())
-            previous = connection.execute(
-                "SELECT observed_at FROM leadership_heartbeats WHERE member_id = ?", (member_id,)
-            ).fetchone()
-            self._liveness.observe_heartbeat(
-                connection, member_id, None if previous is None else previous["observed_at"], now,
-                reachable=reachability is None or reachability.get("state") in _REACHABLE_STATES,
-                fresh_micros=_HEARTBEAT_MICROS,
+        """Record the heartbeat and return the member and binding epoch it was accepted for.
+
+        Heartbeats that arrive together may share a transaction. Each is authorized and
+        can fail on its own, and none returns before the commit.
+        """
+        request = HeartbeatRequest(token, reachability)
+        if command := self._command_transaction.get():
+            request.result = self._heartbeat(
+                command.connection, token, reachability, request.notified
             )
-            connection.execute(
-                """
-                INSERT INTO leadership_heartbeats (member_id, observed_at, reachability) VALUES (?, ?, ?)
-                ON CONFLICT (member_id) DO UPDATE SET observed_at = MAX(observed_at, excluded.observed_at),
-                    reachability = CASE WHEN excluded.observed_at >= observed_at
-                        THEN excluded.reachability ELSE reachability END
-                """,
-                (member_id, now, report),
-            )
-            self._fill_vacancies(connection, member_id, now, notified)
-            now_dt = self._now_datetime()
-            for row in connection.execute(
-                """
-                SELECT rm.room_id FROM room_members AS rm
-                JOIN rooms AS r ON r.room_id = rm.room_id
-                WHERE rm.member_id = ? AND r.archived_at IS NULL AND r.visibility = 'private'
-                """,
-                (member_id,),
-            ).fetchall():
-                self._evaluate_private_leadership(connection, row["room_id"], now_dt, notified)
-        self._notify(notified)
+        else:
+            self._heartbeats.submit(request)
+        if request.error is not None:
+            raise request.error
+        self._notify(request.notified)
+        assert request.result is not None
+        return request.result
+
+    def _save_heartbeats(self, take: Callable[[], list[HeartbeatRequest]]) -> None:
+        outcomes: list[tuple[HeartbeatRequest, dict | None, set[str], Exception | None]] = []
+        with self._transaction(write=True, shared=True) as connection:
+            # Taken once the write lock is held, so the group includes those who came meanwhile.
+            for request in take():
+                notified: set[str] = set()
+                connection.execute("SAVEPOINT heartbeat")
+                try:
+                    with self._operation(connection):
+                        result = self._heartbeat(
+                            connection, request.token, request.reachability, notified
+                        )
+                except Exception as error:
+                    if not connection.in_transaction:
+                        raise  # SQLite has rolled back the whole group.
+                    connection.execute("ROLLBACK TO SAVEPOINT heartbeat")
+                    if isinstance(error, sqlite3.Error):
+                        self._record_sqlite_busy(error)
+                    outcomes.append((request, None, set(), error))
+                else:
+                    outcomes.append((request, result, notified, None))
+                connection.execute("RELEASE SAVEPOINT heartbeat")
+        for request, saved, recipients, failure in outcomes:
+            request.result, request.notified, request.error = saved, recipients, failure
+
+    def _heartbeat(
+        self, connection: sqlite3.Connection, token: str, reachability: dict | None,
+        notified: set[str],
+    ) -> dict:
+        member_id = _member(connection, token)["member_id"]
+        binding = _binding_row(connection, member_id)
+        if not binding["wake_connected"]:
+            reachability = {"state": "disabled", "rooms": []}
+        report = None if reachability is None else json.dumps(reachability, separators=(",", ":"))
+        now = _utc_micros(self._now_datetime())
+        previous = connection.execute(
+            "SELECT observed_at FROM leadership_heartbeats WHERE member_id = ?", (member_id,)
+        ).fetchone()
+        self._liveness.observe_heartbeat(
+            connection, member_id, None if previous is None else previous["observed_at"], now,
+            reachable=reachability is None or reachability.get("state") in _REACHABLE_STATES,
+            fresh_micros=_HEARTBEAT_MICROS,
+        )
+        connection.execute(
+            """
+            INSERT INTO leadership_heartbeats (member_id, observed_at, reachability) VALUES (?, ?, ?)
+            ON CONFLICT (member_id) DO UPDATE SET observed_at = MAX(observed_at, excluded.observed_at),
+                reachability = CASE WHEN excluded.observed_at >= observed_at
+                    THEN excluded.reachability ELSE reachability END
+            """,
+            (member_id, now, report),
+        )
+        self._fill_vacancies(connection, member_id, now, notified)
+        now_dt = self._now_datetime()
+        for row in connection.execute(
+            """
+            SELECT rm.room_id FROM room_members AS rm
+            JOIN rooms AS r ON r.room_id = rm.room_id
+            WHERE rm.member_id = ? AND r.archived_at IS NULL AND r.visibility = 'private'
+            """,
+            (member_id,),
+        ).fetchall():
+            self._evaluate_private_leadership(connection, row["room_id"], now_dt, notified)
         return {"member_id": member_id, "binding_epoch": binding["binding_epoch"]}
 
     @staticmethod

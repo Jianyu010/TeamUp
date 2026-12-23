@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, suppress
 from pathlib import Path
 
 from mcp import ClientSession, StdioServerParameters
@@ -46,15 +46,19 @@ STALL_DUMP_AFTER = 4.0
 # Spelled out here: the release gate keeps this helper free of other test imports.
 _STALL_DUMP_FLAG = "TEAMUP_TEST_SERVER_STALL_DUMP"
 _ON_DEMAND_WATCH = ROOT / "tests" / "server" / "_stall_watch"
+_STALL_DUMP_LOG = "TEAMUP_TEST_STALL_DUMP_LOG"
 _STALL_TRIGGERS: list[Path] = []
 
 
 def _ask_for_stacks(waiting_on):
-    print(
+    asked = (
         f"stall-watch: {waiting_on} still running after {STALL_DUMP_AFTER:g}s at "
-        f"{time.strftime('%H:%M:%S')}; asking {len(_STALL_TRIGGERS)} processes for stacks",
-        file=sys.stderr,
+        f"{time.strftime('%H:%M:%S')}; asking {len(_STALL_TRIGGERS)} processes for stacks"
     )
+    print(asked, file=sys.stderr)
+    if kept := os.environ.get(_STALL_DUMP_LOG):
+        with suppress(OSError), open(kept, "a", encoding="utf-8") as log:
+            log.write(f"=== {os.environ.get('PYTEST_CURRENT_TEST')}\n{asked}\n")
     for trigger in _STALL_TRIGGERS:
         try:
             trigger.touch()
@@ -92,6 +96,8 @@ def _launch_env(module, source, env, home, trigger=None):
         values["PYTHONPATH"] = f"{values['PYTHONPATH']}{os.pathsep}{_ON_DEMAND_WATCH}"
         values[_STALL_DUMP_FLAG] = "1"
         values["TEAMUP_TEST_SERVER_STALL_TRIGGER"] = str(trigger)
+        if kept := os.environ.get(_STALL_DUMP_LOG):
+            values[_STALL_DUMP_LOG] = kept
     return minimal_env(values | (env or {}), home=home)
 
 

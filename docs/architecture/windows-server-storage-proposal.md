@@ -150,7 +150,10 @@ connections, so without another open connection each one pays that cost
   stop can still succeed. If a release fails, in either thread, the stop reports
   failure and the Server exits with code 5. So do the one-shot commands
   `accounts`, `reconcile-restore` and `rotate-sync-generation`, whose own work is
-  already done by then. A clean stop still leaves no WAL.
+  already done by then. A release that never returns cannot hold the stop open:
+  the Server closes in a background thread, waits at most 35 seconds for it, and
+  then exits with code 5 without waiting for that thread. A clean stop still
+  leaves no WAL.
 - **Storage failure.** A failed storage check, or SQLite failing to create a
   connection to guarded storage, stays final until restart, and the held
   connection closes with the guard. `SQLITE_BUSY` and `SQLITE_LOCKED` are never
@@ -223,7 +226,8 @@ success text on stdout, and print one path-free stderr warning that private
 staging was retained; an unconfirmed publication stays exit 4 and prints the
 same warning. A pre-publication failure keeps its original error. Stable
 exit results: `published_unconfirmed` is exit 4 and is propagated unchanged by
-restore; `shutdown_drain_timeout` is exit 5. For exit 4, inspect the
+restore; `shutdown_drain_timeout` is exit 5, and so is a release that never
+returns, after the Server waited at most 35 seconds for it. For exit 4, inspect the
 destination and do not retry automatically; for exit 5, stop writers and
 retain protection until process exit. The source read and the separate
 maintenance-notice store use their own guards. POSIX remains unchanged.
