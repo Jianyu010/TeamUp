@@ -6,8 +6,8 @@ import logging
 import os
 import socket
 import sys
-from collections.abc import AsyncIterator, Mapping
-from contextlib import asynccontextmanager, nullcontext
+from collections.abc import AsyncIterator, Iterator, Mapping
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from datetime import timedelta
 from ipaddress import ip_address
 from pathlib import Path
@@ -141,6 +141,7 @@ def _compose(
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         collaboration.start_liveness()
         try:
+            collaboration.hold_database_open()
             # None leaves maintenance out, for tests that move the clock themselves.
             with (
                 Maintenance(collaboration.maintain_rooms, maintenance_cadence)
@@ -261,6 +262,22 @@ def _storage_guard(setup: dict):
     )
 
 
+@contextmanager
+def _offline_core(db_path: Path, setup: dict) -> Iterator[Collaboration]:
+    """Open the database for one command, which exits with 5 if it cannot be released."""
+    core = Collaboration(
+        db_path, {},
+        storage_guard=_storage_guard(setup),
+        allow_create=bool(setup.get("allow_create")),
+    )
+    try:
+        yield core
+    finally:
+        released = core.close()
+    if not released:
+        raise SystemExit(5)
+
+
 def main() -> None:
     if sys.argv[1:2] in (["provision"], ["verify"]):
         command = sys.argv[1]
@@ -301,15 +318,8 @@ def main() -> None:
             parser.error("--db must point to the existing restored database")
         try:
             setup = _require_windows_database(args.db)
-            core = Collaboration(
-                args.db, {},
-                storage_guard=_storage_guard(setup),
-                allow_create=bool(setup.get("allow_create")),
-            )
-            try:
+            with _offline_core(args.db, setup) as core:
                 core.rotate_server_generation()
-            finally:
-                core.close()
         except (ValueError, CollaborationError, PrivatePathError) as exc:
             parser.error(str(exc))
         return
@@ -330,21 +340,14 @@ def main() -> None:
             parser.error("--db must point to the existing restored database")
         try:
             setup = _require_windows_database(args.db)
-            core = Collaboration(
-                args.db, {},
-                storage_guard=_storage_guard(setup),
-                allow_create=bool(setup.get("allow_create")),
-            )
-            try:
+            with _offline_core(args.db, setup) as core:
                 summary = core.reconcile_restored_database(
                     ledger_path=args.ledger,
                     require_ledger=True,
                 )
-            finally:
-                core.close()
+                print(json.dumps(summary))
         except (ValueError, CollaborationError, PrivatePathError) as exc:
             parser.error(str(exc))
-        print(json.dumps(summary))
         return
 
     if sys.argv[1:2] == ["accounts"]:
@@ -354,15 +357,8 @@ def main() -> None:
             setup = _require_windows_database(
                 args.db, allow_create=args.command == "create"
             )
-            core = Collaboration(
-                args.db, {},
-                storage_guard=_storage_guard(setup),
-                allow_create=bool(setup.get("allow_create")),
-            )
-            try:
+            with _offline_core(args.db, setup) as core:
                 account_cli.run(args, core)
-            finally:
-                core.close()
         except (ValueError, CollaborationError, PrivatePathError) as exc:
             parser.error(str(exc))
         return
