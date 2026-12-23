@@ -11,6 +11,7 @@ from tests._env import PROCESS_START_TIMEOUT
 from tests.scenarios._stack import (
     ROOT,
     Developer,
+    allow,
     clean_env,
     command,
     run_process,
@@ -137,8 +138,8 @@ def browser_page(*origins, redact=(), required=False):
                 ),
             )
             page = context.new_page()
-            page.set_default_timeout(8000)
-            sync_api.expect.set_options(timeout=8000)
+            page.set_default_timeout(allow(8000))
+            sync_api.expect.set_options(timeout=allow(8000))
             yield page, sync_api.expect
         except sync_api.Error as exc:
             detail = str(exc)

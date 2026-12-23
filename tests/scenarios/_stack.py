@@ -57,7 +57,21 @@ RECORDER = (
 # Generic helpers -------------------------------------------------------------
 
 
+# Windows runners are slower than Linux ones, so every time limit is this much longer there.
+WINDOWS_TIME = 2
+
+
+def allow(seconds):
+    """A time limit for this platform: ``seconds`` on Linux and macOS, longer on Windows."""
+    return seconds * WINDOWS_TIME if os.name == "nt" else seconds
+
+
+class WaitTimeout(AssertionError):
+    """A condition did not come true in time, which a slow machine can cause."""
+
+
 def wait_for(predicate, proc=None, timeout=20, what="condition"):
+    timeout = allow(timeout)
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if proc is not None and not proc.alive():
@@ -65,7 +79,7 @@ def wait_for(predicate, proc=None, timeout=20, what="condition"):
         if value := predicate():
             return value
         time.sleep(0.03)
-    raise AssertionError(f"Timed out after {timeout}s waiting for {what}")
+    raise WaitTimeout(f"Timed out after {timeout}s waiting for {what}")
 
 
 def free_port():
@@ -1092,10 +1106,10 @@ class LogTail:
                     self.seen.setdefault(value["message_id"], stamp)
 
     async def wait(self, message_id, timeout=20):
-        deadline = time.monotonic() + timeout
+        deadline = time.monotonic() + allow(timeout)
         while message_id not in self.seen:
             if time.monotonic() > deadline:
-                raise AssertionError(f"no notice for message {message_id}")
+                raise WaitTimeout(f"no notice for message {message_id}")
             await asyncio.sleep(0.0005)
         return self.seen[message_id]
 

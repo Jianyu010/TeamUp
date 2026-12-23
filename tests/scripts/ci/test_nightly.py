@@ -275,6 +275,23 @@ def test_windows_failure_is_red(both):
     assert [r["id"] for r in results.red(windows_report(both))] == ["NS-01"]
 
 
+def test_only_a_slow_windows_benchmark_is_excused(both):
+    path = both / "nightly_windows/summary.json"
+    linux = both / "nightly/summary.json"
+    data = json.loads(linux.read_text())
+    data["scenarios"].append(_results.scenario_entry("NP-01", "Speed", "pass", 1))
+    linux.write_text(json.dumps(data))
+    _write(path, "nightly_windows", ("NS-01",))
+    assert details(windows_report(both)) == [
+        ("windows-coverage", "Windows result missing or skipped: NP-01")
+    ]
+    windows = json.loads(path.read_text())
+    for failure, red in (("too_slow", ["windows-baselines"]), (None, ["NP-01", "windows-baselines"])):
+        row = _results.scenario_entry("NP-01", "Speed", "fail", 1, failure=failure)
+        path.write_text(json.dumps(windows | {"scenarios": [*windows["scenarios"], row]}))
+        assert [r["id"] for r in results.red(windows_report(both))] == red
+
+
 def test_missing_windows_file_names_windows(both):
     (both / "nightly_windows/summary.json").unlink()
     [(lane, detail)] = details(windows_report(both))

@@ -525,7 +525,7 @@ async def batching(_ws, quick, profile):
         work = _stack.Workspace(prefix="tu-codex-")
         progress = BenchmarkProgress(f"{BENCHMARK} {load.name}", "Server setup")
         try:
-            async with asyncio.timeout(300 if profile == "weekly" else 180):
+            async with asyncio.timeout(_stack.allow(300 if profile == "weekly" else 180)):
                 metrics.extend(await sample(work, load, profile, progress.stage))
         except (AssertionError, TimeoutError) as exc:
             detail = progress.failure_detail(exc)

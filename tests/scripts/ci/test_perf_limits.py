@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from tests._env import minimal_env
@@ -132,7 +133,7 @@ def test_wrong_child_rows_cannot_pass(tmp_path, ids):
     out = tmp_path / "child.json"
     rows = [_results.scenario_entry(key, "sample", "pass", 0) for key in ids]
     _results.write(out, _results.document("nightly", None, rows, []))
-    status, detail, _, runner_detail = perf._read_child(out, "NP-01", "nightly", 0)
+    status, detail, _, runner_detail, _ = perf._read_child(out, "NP-01", "nightly", 0)
     assert status == "error" and "child" in detail and runner_detail
 
 
@@ -209,7 +210,16 @@ def test_budget_caps_running_child_and_preserves_remaining_rows(monkeypatch, tmp
 
 @pytest.mark.parametrize("suite,limit", [("nightly", 720), ("weekly", 1200)])
 def test_batching_guard_covers_all_three_loads_and_setup(suite, limit):
-    assert perf.benchmark_limit("NP-28", suite) == limit
+    assert perf.benchmark_limit("NP-28", suite) == perf._stack.allow(limit)
+
+
+def test_windows_gets_longer_limits(monkeypatch):
+    monkeypatch.setattr(perf._stack.os, "name", "posix")
+    linux = [perf.benchmark_limit(id_, "nightly") for id_ in ("NP-01", "NP-19")]
+    assert linux == [600, 1800]
+    monkeypatch.setattr(perf._stack.os, "name", "nt")
+    windows = [perf.benchmark_limit(id_, "nightly") for id_ in ("NP-01", "NP-19")]
+    assert windows == [2 * limit for limit in linux]
 
 
 def test_invalid_metric_cannot_break_parent_summary(tmp_path):
@@ -334,3 +344,53 @@ def test_linux_process_liveness_distinguishes_zombies(monkeypatch, state, alive)
         Path, "read_bytes", lambda _: b"12 (name ) with spaces) " + state + b" 1"
     )
     assert _linux_zombie(12) is not alive
+
+
+def test_only_running_out_of_time_counts_as_too_slow():
+    from tests.scenarios import _stack
+    from tests.scenarios.perf.benchmarks import BenchmarkFailure, ran_out_of_time
+
+    def caused_by(error, cause):
+        error.__cause__ = cause
+        return error
+
+    late, wrong = TimeoutError(), AssertionError("wrong answer")
+    for error in (
+        late,
+        httpx.ReadTimeout("slow"),
+        _stack.WaitTimeout("Timed out after 20s"),
+        BenchmarkFailure("late", [], too_slow=True),
+        caused_by(BenchmarkFailure("late", []), late),
+        caused_by(RuntimeError("late"), httpx.ConnectTimeout("slow")),
+        ExceptionGroup("late", [late, ExceptionGroup("more", [late])]),
+    ):
+        assert ran_out_of_time(error), error
+    for error in (
+        wrong,
+        RuntimeError("crash"),
+        httpx.ConnectError("refused"),
+        BenchmarkFailure("wrong", []),
+        caused_by(BenchmarkFailure("wrong", []), wrong),
+        ExceptionGroup("both", [late, wrong]),
+        caused_by(BenchmarkFailure("both", []), ExceptionGroup("both", [late, wrong])),
+    ):
+        assert not ran_out_of_time(error), error
+    # A wrong answer found while handling a timeout is still a wrong answer.
+    try:
+        try:
+            raise late
+        except TimeoutError:
+            raise wrong
+    except AssertionError as error:
+        assert not ran_out_of_time(error)
+
+
+@pytest.mark.parametrize(
+    ("status", "failure", "kept"),
+    [("fail", "too_slow", "too_slow"), ("fail", None, None), ("error", "odd", None), ("pass", "too_slow", None)],
+)
+def test_the_runner_keeps_only_a_known_reason(tmp_path, status, failure, kept):
+    rows = [_results.scenario_entry("NP-01", "sample", status, 0, failure=failure)]
+    out = tmp_path / "out.json"
+    _results.write(out, _results.document("nightly", None, rows, []))
+    assert perf._read_child(out, "NP-01", "nightly", 0)[0::4] == (status, kept)

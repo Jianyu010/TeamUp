@@ -23,7 +23,7 @@ def _client(server, connections):
         limits=httpx.Limits(
             max_connections=connections, max_keepalive_connections=connections
         ),
-        timeout=30,
+        timeout=_stack.allow(30),
     )
 
 
@@ -89,7 +89,7 @@ async def room_scale(ws, quick, profile):
                 return samples
 
             # Bound the database seeding phase and keep at most eight writes in flight.
-            async with asyncio.timeout(300):
+            async with asyncio.timeout(_stack.allow(300)):
                 create_samples = [
                     elapsed
                     for worker_samples in await _parallel(
@@ -292,7 +292,7 @@ async def idle_connections(ws, quick, profile):
     metrics = []
     async with _client(server, max(counts)) as client:
         for count in counts:
-            async with AsyncExitStack() as streams, asyncio.timeout(50):
+            async with AsyncExitStack() as streams, asyncio.timeout(_stack.allow(50)):
                 opened = await _parallel(
                     _connect_stream(client, streams, member)
                     for member in members[:count]
@@ -424,7 +424,7 @@ async def writes_with_idle_streams(ws, quick, profile):
         _client(server, max(counts)) as sse,
     ):
         for count, room in zip(counts, rooms, strict=True):
-            async with AsyncExitStack() as streams, asyncio.timeout(90):
+            async with AsyncExitStack() as streams, asyncio.timeout(_stack.allow(90)):
                 opened = await _parallel(
                     _connect_stream(sse, streams, member) for member in idle[:count]
                 )
@@ -506,7 +506,7 @@ async def direct_delivery(ws, quick, profile):
 
     async def receive(dev, message):
         expected = _dm_notice(message)
-        async with asyncio.timeout(20):
+        async with asyncio.timeout(_stack.allow(20)):
             while True:
                 page = await _ipc(dev, "notifications", after=cursors[dev.name])
                 observed_at = time.perf_counter()
@@ -613,7 +613,7 @@ async def direct_reconnect(ws, quick, profile):
     started = time.perf_counter()
     bob.start()
     after, samples = 0, []
-    async with asyncio.timeout(30):
+    async with asyncio.timeout(_stack.allow(30)):
         while len(samples) < count:
             page = await _ipc(bob, "notifications", after=after, limit=100)
             elapsed = (time.perf_counter() - started) * 1_000

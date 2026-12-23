@@ -304,6 +304,15 @@ jobs:
           set -euo pipefail
           ids=$(python -E -s -m scripts.ci.scenario_exclusions --suite nightly | paste -sd, -)
           echo "TEAMUP_SCENARIO_EXCLUDE=$ids" >> "$GITHUB_ENV"
+      - name: Keep the benchmark databases on the faster drive
+        run: |
+          set -euo pipefail
+          # C: is far slower and varies more, which would hide changes in the baselines.
+          if [ -d /d ]; then
+            fast='D:\tu-ci-np'
+            uv run --no-sync python -m teamup_server.main provision --path "$fast"
+            { echo "TEAMUP_SCENARIO_TMPDIR=$fast"; echo "TEMP=$fast"; echo "TMP=$fast"; } >> "$GITHUB_ENV"
+          fi
       - name: Performance (NP)
         timeout-minutes: 85
         continue-on-error: true # the report judges

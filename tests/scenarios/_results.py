@@ -68,8 +68,16 @@ def environment():
     }
 
 
-def scenario_entry(id_, title, status, duration_s, detail="", platform=None):
-    """A scenario row; ``platform`` is set only for Windows (a missing value means Linux)."""
+TOO_SLOW = "too_slow"
+
+
+def scenario_entry(
+    id_, title, status, duration_s, detail="", platform=None, failure=None
+):
+    """A scenario row; ``platform`` is set only for Windows (a missing value means Linux).
+
+    ``failure`` is ``TOO_SLOW`` when a benchmark ran out of time, and absent otherwise.
+    """
     entry = {
         "id": id_,
         "title": title,
@@ -77,7 +85,11 @@ def scenario_entry(id_, title, status, duration_s, detail="", platform=None):
         "duration_s": rounded(duration_s),
         "detail": str(detail)[:DETAIL_LIMIT],
     }
-    return entry | {"platform": platform} if platform else entry
+    if platform:
+        entry["platform"] = platform
+    if failure:
+        entry["failure"] = failure
+    return entry
 
 
 def document(suite, started_at, scenarios, metrics):

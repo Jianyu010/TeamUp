@@ -15,12 +15,17 @@ from pathlib import Path
 
 from tests._env import minimal_env
 from tests.scenarios import _results, _stack
-from tests.scenarios.perf.benchmarks import BENCHMARKS, BenchmarkFailure
+from tests.scenarios.perf.benchmarks import (
+    BENCHMARKS,
+    BenchmarkFailure,
+    ran_out_of_time,
+)
 
 # One benchmark must never cost the whole run: each one runs in its own process
 # under its own wall-clock limit. A benchmark that hangs or runs long turns only
 # its own ID red. The default is a hang limit, not a speed requirement, so the
-# IDs that legitimately need longer carry their measured reason here.
+# IDs that legitimately need longer carry their measured reason here. Windows gets
+# longer limits through ``_stack.allow``.
 DEFAULT_LIMIT = 600
 LIMITS = {
     # 656.9 s on Windows in the split run of 2026-12-22.
@@ -39,8 +44,8 @@ def benchmark_limit(id_, suite):
     # It never decides performance. NP-28 starts a Server and Client for
     # each of three loads, each with 180 s nightly or 300 s weekly.
     if id_ == "NP-28":
-        return 1200 if suite == "weekly" else 720
-    return LIMITS.get(id_, DEFAULT_LIMIT)
+        return _stack.allow(1200 if suite == "weekly" else 720)
+    return _stack.allow(LIMITS.get(id_, DEFAULT_LIMIT))
 
 
 def _id_list(name):
@@ -199,15 +204,15 @@ def _read_child(out, id_, suite, code):
     try:
         document = json.loads(out.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return "error", f"child exited {code} without a readable result", [], True
+        return "error", f"child exited {code} without a readable result", [], True, None
     if not isinstance(document, dict) or document.get("suite") != suite:
-        return "error", "child reported the wrong suite", [], True
+        return "error", "child reported the wrong suite", [], True, None
     rows = document.get("scenarios")
     if not isinstance(rows, list) or len(rows) != 1:
-        return "error", "child must report exactly one scenario", [], True
+        return "error", "child must report exactly one scenario", [], True, None
     row = rows[0]
     if not isinstance(row, dict) or row.get("id") != id_:
-        return "error", f"child reported the wrong ID for {id_}", [], True
+        return "error", f"child reported the wrong ID for {id_}", [], True, None
     metrics = document.get("metrics")
     if not isinstance(metrics, list) or not all(
         isinstance(m, dict)
@@ -216,13 +221,21 @@ def _read_child(out, id_, suite, code):
         and {"n", "p50", "p95", "p99", "max"} <= m["stats"].keys()
         for m in metrics
     ):
-        return "error", "child reported invalid metrics", [], True
+        return "error", "child reported invalid metrics", [], True, None
     status = row.get("status")
     if status not in ("pass", "fail", "error"):
-        return "error", "child reported an invalid status", [], True
+        return "error", "child reported an invalid status", [], True, None
     if status == "pass" and code != 0:
-        return "error", f"child exited {code} after reporting a pass", metrics, True
-    return status, str(row.get("detail") or ""), metrics, False
+        return (
+            "error",
+            f"child exited {code} after reporting a pass",
+            metrics,
+            True,
+            None,
+        )
+    slow = status != "pass" and row.get("failure") == _results.TOO_SLOW
+    failure = _results.TOO_SLOW if slow else None
+    return status, str(row.get("detail") or ""), metrics, False, failure
 
 
 def _print_lines(id_, text, byte_limit, line_limit):
@@ -252,7 +265,7 @@ def _failure_log(id_, status, detail, log, *, runner_detail=False):
 
 
 def run_in_child(id_, suite, quick, workdir, limit, clipped=False):
-    """Run one benchmark in its own process; return (status, detail, took, metrics)."""
+    """Run one benchmark in its own process; return (status, detail, took, metrics, failure)."""
     out = workdir / f"{id_}.json"
     argv = [
         sys.executable,
@@ -278,7 +291,9 @@ def run_in_child(id_, suite, quick, workdir, limit, clipped=False):
         except subprocess.TimeoutExpired:
             code, timed_out = None, True
     took = time.monotonic() - started
-    status, detail, metrics, runner_detail = _read_child(out, id_, suite, code)
+    status, detail, metrics, runner_detail, failure = _read_child(
+        out, id_, suite, code
+    )
     if timed_out:
         runner_detail = True
         reason = (
@@ -286,12 +301,12 @@ def run_in_child(id_, suite, quick, workdir, limit, clipped=False):
             if clipped
             else f"exceeded its {limit:.0f}s limit"
         )
-        status = "error"
+        status, failure = "error", _results.TOO_SLOW
         detail = f"{reason} after {took:.0f}s with {len(metrics)} checkpointed metrics"
     # Keep the verdict separate from child logs, which may contain private data.
     if status != "pass":
         _failure_log(id_, status, detail, log, runner_detail=runner_detail)
-    return status, detail, took, metrics
+    return status, detail, took, metrics, failure
 
 
 def main(argv=None):
@@ -355,20 +370,28 @@ def main(argv=None):
         # The parent asked for exactly these IDs; run them in this process.
         for id_, (title, runner) in selected.items():
             started = time.monotonic()
+            problem = None
             try:
                 metrics += asyncio.run(run_one(runner, args.quick, args.suite))
                 status, detail = "pass", ""
-            except BenchmarkFailure as failure:
-                metrics.extend(failure.metrics)
-                status, detail = "fail", str(failure)
-            except AssertionError:
+            except BenchmarkFailure as error:
+                problem = error
+                metrics.extend(error.metrics)
+                status, detail = "fail", str(error)
+            except AssertionError as error:
+                problem = error
                 status, detail = "fail", traceback.format_exc()[-1800:]
                 print(detail)
-            except Exception:  # noqa: BLE001 - a failed benchmark is reported, not raised
+            except Exception as error:  # noqa: BLE001 - a failed benchmark is reported, not raised
+                problem = error
                 status, detail = "error", traceback.format_exc()[-1800:]
                 print(detail)
             took = time.monotonic() - started
-            scenarios[id_] = _results.scenario_entry(id_, title, status, took, detail)
+            slow = problem is not None and ran_out_of_time(problem)
+            failure = _results.TOO_SLOW if slow else None
+            scenarios[id_] = _results.scenario_entry(
+                id_, title, status, took, detail, failure=failure
+            )
             checkpoint()
             print(f"{id_} {status} {took:.1f}s  {title}", flush=True)
     else:
@@ -387,6 +410,7 @@ def main(argv=None):
                             "error",
                             0,
                             "the run's time budget was exhausted before this benchmark started",
+                            failure=_results.TOO_SLOW,
                         )
                         checkpoint()
                         print(
@@ -398,7 +422,7 @@ def main(argv=None):
                 print(f"{id_} started  {title}", flush=True)
                 started = time.monotonic()
                 try:
-                    status, detail, took, child_metrics = run_in_child(
+                    status, detail, took, child_metrics, failure = run_in_child(
                         id_, args.suite, args.quick, workdir, limit, clipped
                     )
                 except (OSError, subprocess.SubprocessError) as error:
@@ -407,9 +431,10 @@ def main(argv=None):
                         f"child process failure: {type(error).__name__}",
                     )
                     took, child_metrics = time.monotonic() - started, []
+                    failure = None
                 metrics += child_metrics
                 scenarios[id_] = _results.scenario_entry(
-                    id_, title, status, took, detail[-1800:]
+                    id_, title, status, took, detail[-1800:], failure=failure
                 )
                 checkpoint()
                 print(f"{id_} {status} {took:.1f}s  {title}", flush=True)
