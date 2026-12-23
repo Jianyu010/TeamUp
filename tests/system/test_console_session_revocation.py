@@ -106,13 +106,15 @@ def read_within(path, timeout=2.0):
 
     On Windows the token scan can hit a ``PermissionError`` on
     ``client.sock.lock`` right after the last Console listener stops (#725).
-    Recorded at that moment: every process the test started — the Client and
+    The file opens and only ``f.read()`` fails: ``lock_endpoint`` in
+    ``_local.py`` locks one byte of that file with ``msvcrt.locking``, and
+    Windows refuses another process a read over a locked byte. Recorded at the
+    moment the read failed: every process the test started — the Client and
     its children, tracked by pid — had already exited, and no process
     referenced the profile, yet the file became readable about a second later.
-    The holder is therefore not the test's own process tree; it is either
-    Windows' delayed close of the exited process's handle or a system service
-    such as Defender or the indexer briefly opening the file. The holder itself
-    could not be named: no handle.exe on this machine.
+    So the lock outlives its process here rather than belonging to a live one;
+    which process still held it could not be named, because this machine has
+    no handle.exe.
 
     A file that stays locked past the deadline is a real leak: this fails
     instead of skipping the file, so the token check keeps covering every file
