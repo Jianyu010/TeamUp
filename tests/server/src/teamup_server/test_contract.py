@@ -75,7 +75,7 @@ def live_server(db_path, *, legacy=True, extra=()):
     env = server_env()
     if not legacy:
         env.pop("TEAMUP_ENROLLMENT_KEYS")
-    client_class = _TailClient
+    client_class, dump_trigger = _TailClient, None
     if stall_dump_armed():
         dump_trigger = Path(f"{db_path}.stall-dump")
         env = stall_watch_env(env, dump_trigger)
@@ -101,10 +101,10 @@ def live_server(db_path, *, legacy=True, extra=()):
         ) as client,
     ):
         process.stderr_log = log_path
-        if client_class is _TimedClient:
-            client.watch(process, dump_trigger)
         try:
-            _await_ready(client, process, SERVER_STARTUP_TIMEOUT)
+            _await_ready(client, process, SERVER_STARTUP_TIMEOUT, dump_trigger)
+            if client_class is _TimedClient:
+                client.watch(process, dump_trigger)
             yield client, process
         finally:
             if process.poll() is None:

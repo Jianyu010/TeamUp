@@ -3692,12 +3692,15 @@ class Collaboration:
         if command := self._command_transaction.get():
             yield command.connection
             return
-        # Queue this Server's writers before SQLite's busy timeout starts.
+        # Queue this Server's writers before SQLite's busy timeout starts. Opening needs
+        # no turn: with its storage checks it can take longer than the write itself.
+        # Closing does, because the last close locks the whole file to checkpoint it.
         with (
             self._storage_use(),
             self._transaction_metrics(),
-            self._write_lock if write else nullcontext(),
             closing(self._connect()) as connection,
+            self._write_lock if write else nullcontext(),
+            closing(connection),
         ):
             try:
                 if write:
