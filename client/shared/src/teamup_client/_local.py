@@ -12,7 +12,11 @@ from contextlib import asynccontextmanager, contextmanager, suppress
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from ._private_paths import PrivatePathError, require_private_path
+from ._private_paths import (
+    PrivatePathError,
+    require_private_file_handle,
+    require_private_path,
+)
 from ._protocol import REQUEST_LIMIT, decode_json, frame
 
 if sys.platform == "win32":
@@ -63,12 +67,12 @@ def private_file(path, *, create=False):
                 raise LocalError(
                     "File must be regular, owned by the current user, and private"
                 )
-            require_private_path(path, directory=False)
+            # The handle that is already open is checked, not the path: by now
+            # the path may name a different file from the one this fd reads.
+            require_private_file_handle(fd, path)
         except PrivatePathError as error:
             os.close(fd)
-            raise LocalError(
-                _private_refusal("File", error)
-            ) from None
+            raise LocalError(_private_refusal("File", error)) from None
         except BaseException:
             os.close(fd)
             raise
