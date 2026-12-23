@@ -102,12 +102,21 @@ def after_the_poll_interval():
 
 
 def read_within(path, timeout=2.0):
-    """Read a profile file, waiting briefly for a stopped Client's handle.
+    """Read a profile file, waiting briefly for a handle that outlives its process.
 
-    Windows releases a stopped process's handle to the profile lock a moment
-    after it exits (#725). A file that stays locked past the deadline is a real
-    leak: this fails instead of skipping the file, so the token check keeps
-    covering every file in the profile.
+    On Windows the token scan can hit a ``PermissionError`` on
+    ``client.sock.lock`` right after the last Console listener stops (#725).
+    Recorded at that moment: every process the test started — the Client and
+    its children, tracked by pid — had already exited, and no process
+    referenced the profile, yet the file became readable about a second later.
+    The holder is therefore not the test's own process tree; it is either
+    Windows' delayed close of the exited process's handle or a system service
+    such as Defender or the indexer briefly opening the file. The holder itself
+    could not be named: no handle.exe on this machine.
+
+    A file that stays locked past the deadline is a real leak: this fails
+    instead of skipping the file, so the token check keeps covering every file
+    in the profile.
     """
     deadline = monotonic() + timeout
     while True:
