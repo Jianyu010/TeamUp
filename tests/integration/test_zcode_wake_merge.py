@@ -77,11 +77,19 @@ def test_zcode_client_delivers_consecutive_mentions_by_platform():
                     await zcall(recipient, "join_room", room_id=room)
                     board = await zcall(recipient, "get_board", room_id=room)
                     await zcall(recipient, "ack_board", room_id=room, version=board["version"])
+                    # Both mentions have to be in the Client's notices before the
+                    # one-shot merge window opens, however slow this machine is
+                    # (#690). Releasing wake holds them undecided; connecting wake
+                    # again drains them in one batch, so the window never has to
+                    # wait for the second mention to arrive.
+                    await zcall(recipient, "release_wake")
                     messages = []
                     for index in (1, 2):
                         messages.append(await tool(sender, "send_message", room_id=room,
                                                    client_message_id=f"zcode-batch-{index}",
                                                    text=f"disposable marker {index}", mention_member_id=member["member_id"]))
+                    await until(lambda: all(m["message_id"] in harness_states(bob) for m in messages), timeout=30)
+                    await zcall(recipient, "connect_wake")
                     await until(lambda: all(harness_states(bob).get(m["message_id"]) == "submitted" for m in messages), timeout=30)
                     if sys.platform == "win32":
                         assert len(requests) == 1
