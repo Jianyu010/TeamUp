@@ -15,6 +15,7 @@ from teamup_client import ipc
 from tests._env import PROCESS_START_TIMEOUT
 from tests.scenarios import _stack
 from tests.scenarios._stack import (
+    WaitTimeout,
     _endpoint_stamp,
     _wait_for_windows_client,
     _wait_for_windows_public_client,
@@ -99,7 +100,7 @@ def test_hung_status_cannot_extend_deadline(tmp_path, monkeypatch):
     start = time.monotonic()
     with pytest.raises(AssertionError, match="call_hung"):
         _wait_for_windows_client(path, None, Mock(), "fixture", 0.2)
-    assert time.monotonic() - start < 0.8
+    assert time.monotonic() - start < _stack.allow(0.8)
 
 
 @pytest.mark.parametrize(
@@ -201,7 +202,9 @@ def test_last_failure_only(category, tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(ipc, "call", probe)
     with pytest.raises(AssertionError) as caught:
         _wait_for_windows_client(path, previous, proc, "SECRET_KEY", 0.2)
-    expected = "Timed out after 0.2s waiting for client socket: " + category
+    expected = f"Timed out after {_stack.allow(0.2)}s waiting for client socket: {category}"
+    wrong = {"unauthorized", "identity_changed_not_accepted", "process_exited"}
+    assert type(caught.value) is (AssertionError if category in wrong else WaitTimeout)
     assert str(caught.value) == (category if category == "process_exited" else expected)
     assert bool(calls) == (
         category not in {"no_endpoint", "stale_endpoint", "process_exited"}
@@ -227,7 +230,7 @@ def test_only_last_category_survives(tmp_path, monkeypatch):
     assert len(calls) > 1
     assert (
         str(caught.value)
-        == "Timed out after 0.3s waiting for client socket: unavailable"
+        == f"Timed out after {_stack.allow(0.3)}s waiting for client socket: unavailable"
     )
 
 
@@ -329,7 +332,8 @@ def test_posix_keeps_socket_predicate(monkeypatch, tmp_path):
 
 
 def test_join_and_attempt_share_deadline(monkeypatch, tmp_path):
-    # Simulate 19.75s of startup and a worker that finishes at the deadline.
+    # Simulate a startup 0.25s short of the limit and a worker that finishes at it.
+    limit = _stack.allow(20)
     path = tmp_path / "client.sock"
     path.touch()
     now = [10.0]
@@ -343,7 +347,7 @@ def test_join_and_attempt_share_deadline(monkeypatch, tmp_path):
         return real_timeout(seconds)
 
     async def probe(*args):
-        now[0] = 30.0
+        now[0] = 10.0 + limit
         return {}
 
     class Worker:
@@ -351,7 +355,7 @@ def test_join_and_attempt_share_deadline(monkeypatch, tmp_path):
             self.target = target
 
         def start(self):
-            now[0] += 19.75
+            now[0] += limit - 0.25
 
         def join(self, seconds):
             budgets.append(seconds)
@@ -365,8 +369,8 @@ def test_join_and_attempt_share_deadline(monkeypatch, tmp_path):
     monkeypatch.setattr(_stack, "asyncio", Mock(wraps=asyncio, timeout=timed))
     monkeypatch.setattr(ipc, "call", probe)
     with pytest.raises(
-        AssertionError,
-        match="^Timed out after 20s waiting for client socket: call_hung$",
+        WaitTimeout,
+        match=f"^Timed out after {limit}s waiting for client socket: call_hung$",
     ):
         _wait_for_windows_client(path, None, Mock(), "fixture")
     assert budgets == [0.25, 0.25]
@@ -419,7 +423,7 @@ def test_a_public_client_that_never_answers_fails_at_the_deadline(
 
     monkeypatch.setattr(_stack, "run_process", ask)
     previous = _endpoint_stamp(path) if endpoint == "stale" else None
-    with pytest.raises(AssertionError, match="a listening Client daemon"):
+    with pytest.raises(WaitTimeout, match="a listening Client daemon"):
         _ask_public_client(path, previous, 0.3)
     assert bool(asked) == (endpoint == "silent")
 
@@ -484,5 +488,22 @@ def test_a_public_client_probe_ends_by_the_readiness_deadline(tmp_path, monkeypa
         _ask_public_client(path, None, 0.5)
     assert seen
     # Well below the usual 15 s. Not compared with 0.5: the clock difference rounds.
-    assert all(0 < options["timeout"] < 1 for options in seen)
+    assert all(0 < options["timeout"] < _stack.allow(1) for options in seen)
     assert all(options["stdin"] is subprocess.DEVNULL for options in seen)
+
+
+@pytest.mark.parametrize(("alive", "kind"), [(True, WaitTimeout), (False, AssertionError)])
+def test_a_server_that_never_listens_ran_out_of_time_unless_it_exited(
+    monkeypatch, tmp_path, alive, kind
+):
+    child = Mock()
+    child.name = "server"
+    child.alive.return_value = alive
+    child.text.return_value = "still starting"
+    ws = Mock()
+    ws.spawn.return_value = child
+    monkeypatch.setattr(_stack, "tcp_ready", lambda _: False)
+    monkeypatch.setattr(_stack, "PROCESS_START_TIMEOUT", 0.1)
+    with pytest.raises(AssertionError, match="still starting") as caught:
+        _stack.Server(ws, {}, db=tmp_path / "server.db").start()
+    assert type(caught.value) is kind

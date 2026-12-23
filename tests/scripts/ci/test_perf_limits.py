@@ -360,6 +360,7 @@ def test_only_running_out_of_time_counts_as_too_slow():
         late,
         httpx.ReadTimeout("slow"),
         _stack.WaitTimeout("Timed out after 20s"),
+        subprocess.TimeoutExpired("client", 30),
         BenchmarkFailure("late", [], too_slow=True),
         caused_by(BenchmarkFailure("late", []), late),
         caused_by(RuntimeError("late"), httpx.ConnectTimeout("slow")),

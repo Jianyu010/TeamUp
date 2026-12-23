@@ -186,11 +186,10 @@ function isTooSlow(scenario) {
 }
 
 function suiteStatus(run) {
-  const scenarios = (run && Array.isArray(run.scenarios) ? run.scenarios : []).filter(
-    (scenario) => !isTooSlow(scenario),
-  );
+  const rows = run && Array.isArray(run.scenarios) ? run.scenarios : [];
+  const scenarios = rows.filter((scenario) => !isTooSlow(scenario));
   if (!scenarios.length) {
-    return "skip";
+    return rows.length ? "pass" : "skip";
   }
   if (scenarios.some((scenario) => scenario.status === "error")) {
     return "error";

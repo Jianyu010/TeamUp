@@ -230,7 +230,7 @@ jobs:
           set -o pipefail
           uv run --no-sync pytest tests/scenarios/nightly -m "not macos" -q -p no:cacheprovider 2>&1 | tail -20 || true
           python -E -s -m scripts.ci.scenario_exclusions --suite nightly report \
-            --results results/nightly_windows_excluded/nightly || true
+            --prefix NS- --results results/nightly_windows_excluded/nightly || true
       - name: Keep the informational results
         if: ${{ always() }}
         continue-on-error: true
@@ -354,7 +354,7 @@ jobs:
           set -o pipefail
           uv run --no-sync python -m tests.scenarios.perf --budget 150 --out results/nightly_windows_perf_excluded/nightly/perf.json 2>&1 | tail -20 || true
           python -E -s -m scripts.ci.scenario_exclusions --suite nightly report \
-            --results results/nightly_windows_perf_excluded/nightly || true
+            --prefix NP- --results results/nightly_windows_perf_excluded/nightly || true
       - name: Keep the informational results
         if: ${{ always() }}
         continue-on-error: true
