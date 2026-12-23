@@ -13,7 +13,6 @@ from tests._env import PROCESS_START_TIMEOUT
 from tests.scenarios._stack import (
     ROOT,
     Developer,
-    WaitTimeout,
     allow,
     clean_env,
     command,
@@ -178,7 +177,7 @@ def browser_page(*origins, redact=(), required=False):
             if isinstance(exc, AssertionError):
                 exc.add_note(trace)
                 raise
-            late = isinstance(exc, sync_api.TimeoutError)
-            raise (WaitTimeout if late else AssertionError)(f"{detail}\n{trace}") from None
+            # A browser timeout too: the page never drew or asked for something.
+            raise AssertionError(f"{detail}\n{trace}") from None
         finally:
             browser.close()

@@ -7,7 +7,7 @@ from types import ModuleType, SimpleNamespace
 import pytest
 
 from tests.scenarios._scenario_browser import browser_page
-from tests.scenarios._stack import WaitTimeout
+from tests.scenarios.perf.benchmarks import ran_out_of_time
 
 
 class BrowserError(Exception):
@@ -47,7 +47,6 @@ def browser(monkeypatch):
     playwright = SimpleNamespace(chromium=SimpleNamespace(launch=lambda **_: opened))
     sync_api = ModuleType("playwright.sync_api")
     sync_api.Error = BrowserError
-    sync_api.TimeoutError = BrowserTimeout
     sync_api.sync_playwright = lambda: nullcontext(playwright)
     sync_api.expect = SimpleNamespace(set_options=lambda **_: None)
     package = ModuleType("playwright")
@@ -99,13 +98,10 @@ def test_a_failure_shows_page_events_without_queries_or_secrets(browser, error):
         assert secret not in shown
 
 
-@pytest.mark.parametrize(
-    ("error", "kind"), [(BrowserTimeout, WaitTimeout), (BrowserError, AssertionError)]
-)
-def test_only_a_browser_timeout_is_a_wait_that_ran_out(browser, error, kind):
+def test_a_browser_timeout_is_never_excused_as_slow(browser):
     with pytest.raises(AssertionError) as failure, browser_page("http://127.0.0.1:1"):
-        raise error("no button")
-    assert type(failure.value) is kind
+        raise BrowserTimeout("no button")
+    assert not ran_out_of_time(failure.value)
 
 
 def test_a_pass_shows_nothing(browser, capsys):
