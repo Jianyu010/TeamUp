@@ -22,7 +22,7 @@ from functools import partial
 from hashlib import sha256
 from hmac import compare_digest
 from hmac import digest as hmac_digest
-from itertools import pairwise
+from itertools import batched, pairwise
 from pathlib import Path
 from secrets import token_bytes
 from threading import BoundedSemaphore, Condition, Lock
@@ -311,6 +311,7 @@ _ROOM_LOG_SCHEMA = (
 )
 _ROOM_LOG_KEEP = 10_000
 _ROOM_LOG_PRUNE_BATCH = 1_000
+_AUTHORIZATION_BATCH = 500  # below every SQLite build's bound-variable limit
 _ROOM_LOG_PRUNE_INTERVAL = timedelta(minutes=10)
 _LEADERSHIP_LINE_REASONS = {
     "handoff_choose": "handoff from {previous}",
@@ -1319,13 +1320,10 @@ def _member(
     return _lookup_member(connection, "token_digest", _credential_digest(token), include_retired)
 
 
-def _lookup_member(
-    connection: sqlite3.Connection, column: str, value: bytes | str | None, include_retired: bool,
-) -> sqlite3.Row:
-    fields = f"{_MEMBER}, retired" if include_retired else _MEMBER
-    record = connection.execute(
-        f"""
-        SELECT {fields} FROM members WHERE {column} = ? AND (retired = 0 OR ?)
+def _authorized_members(fields: str, match: str) -> str:
+    """The one rule for which credentials act as a member. Bind ``include_retired`` last."""
+    return f"""
+        SELECT {fields} FROM members WHERE {match} AND (retired = 0 OR ?)
             AND NOT EXISTS (
                 SELECT 1 FROM accounts
                 WHERE accounts.owner_id = members.owner_id AND disabled = 1
@@ -1334,8 +1332,15 @@ def _lookup_member(
                 SELECT 1 FROM revoked_accounts
                 WHERE revoked_accounts.owner_id = members.owner_id
             )
-        """,
-        (value, include_retired),
+        """
+
+
+def _lookup_member(
+    connection: sqlite3.Connection, column: str, value: bytes | str | None, include_retired: bool,
+) -> sqlite3.Row:
+    fields = f"{_MEMBER}, retired" if include_retired else _MEMBER
+    record = connection.execute(
+        _authorized_members(fields, f"{column} = ?"), (value, include_retired)
     ).fetchone()
     if record is None:
         raise CollaborationError("unauthorized")
@@ -4747,6 +4752,23 @@ class Collaboration:
                 profile["dm_index"] = True
             return profile
 
+    def authorized_tokens(self, tokens: Iterable[str]) -> frozenset[str]:
+        """Return the member tokens that ``get_member`` would accept, from one snapshot."""
+        digests = {_credential_digest(token): token for token in tokens}
+        digests.pop(None, None)
+        accepted: set[str] = set()
+        with self._transaction() as connection:
+            for chunk in batched(digests, _AUTHORIZATION_BATCH):
+                marks = ", ".join("?" * len(chunk))
+                accepted.update(
+                    digests[row["token_digest"]]
+                    for row in connection.execute(
+                        _authorized_members("token_digest", f"token_digest IN ({marks})"),
+                        (*chunk, False),
+                    )
+                )
+        return frozenset(accepted)
+
     def list_account_members(self, token: str) -> dict:
         with self._transaction() as connection:
             owner = self._enrollment_owner(connection, token, allow_legacy=False)
@@ -6403,11 +6425,13 @@ class Collaboration:
             )
             return {"room_id": room_id, **lease}
 
-    def record_leadership_heartbeat(self, token: str, reachability: dict | None = None) -> None:
+    def record_leadership_heartbeat(self, token: str, reachability: dict | None = None) -> dict:
+        """Record the heartbeat and return the member and binding epoch it was accepted for."""
         notified: set[str] = set()
         with self._transaction(write=True) as connection:
             member_id = _member(connection, token)["member_id"]
-            if not _binding_row(connection, member_id)["wake_connected"]:
+            binding = _binding_row(connection, member_id)
+            if not binding["wake_connected"]:
                 reachability = {"state": "disabled", "rooms": []}
             report = None if reachability is None else json.dumps(reachability, separators=(",", ":"))
             now = _utc_micros(self._now_datetime())
@@ -6440,6 +6464,7 @@ class Collaboration:
             ).fetchall():
                 self._evaluate_private_leadership(connection, row["room_id"], now_dt, notified)
         self._notify(notified)
+        return {"member_id": member_id, "binding_epoch": binding["binding_epoch"]}
 
     @staticmethod
     def _leadership_actor(
