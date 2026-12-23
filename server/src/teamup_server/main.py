@@ -11,6 +11,7 @@ from contextlib import asynccontextmanager, contextmanager, nullcontext
 from datetime import timedelta
 from ipaddress import ip_address
 from pathlib import Path
+from threading import Thread
 
 import uvicorn
 from fastapi import FastAPI
@@ -40,6 +41,10 @@ from .private_paths import (
 
 _TRACER_MAX_PERIOD_SECONDS = 60
 _MAX_LEGACY_RETENTION_HOURS = 876_000
+# The core drains running work for this long; the release itself has no limit.
+_STORAGE_CLOSE_TIMEOUT_SECONDS = 30.0
+# How long the stop waits for that close before it lets the process exit.
+_STORAGE_CLOSE_WAIT_SECONDS = 35.0
 
 
 def create_app(
@@ -78,6 +83,13 @@ def create_app(
     ).app
 
 
+class _StorageClose:
+    """Whether the Server started closing its storage, shared with `_Server`."""
+
+    def __init__(self) -> None:
+        self.started = False
+
+
 def _compose(
     db_path: str | Path,
     enrollment_keys: Mapping[str, str],
@@ -95,7 +107,9 @@ def _compose(
     ordinary_backup_summary: str | None = None,
     reconciliation_ledger_path: Path | None = None,
     setup: dict | None = None,
+    storage_close: _StorageClose | None = None,
 ) -> Gateway:
+    storage_close = storage_close if storage_close is not None else _StorageClose()
     if setup is None:
         archive = Path(private_archive_dir) if private_archive_dir is not None else None
         setup = _require_windows_database(Path(db_path), archive, allow_create=True)
@@ -152,22 +166,35 @@ def _compose(
                 async with gateway_lifespan(app):
                     yield
         finally:
-            if not collaboration.close(timeout=30):
-                collaboration._storage_drain_timed_out = True
+            # The release itself has no limit, so a hang must not hang the stop.
+            # Close in a daemon thread and wait a fixed time for it; the exit
+            # code then comes from the core's public storage_released().
+            storage_close.started = True
+            closer = Thread(
+                target=collaboration.close,
+                kwargs={"timeout": _STORAGE_CLOSE_TIMEOUT_SECONDS},
+                name="teamup-storage-close",
+                daemon=True,
+            )
+            closer.start()
+            closer.join(_STORAGE_CLOSE_WAIT_SECONDS)
 
     gateway.app.router.lifespan_context = lifespan
     return gateway
 
 
 class _Server(uvicorn.Server):
-    def __init__(self, config: uvicorn.Config, gateway: Gateway):
+    def __init__(
+        self, config: uvicorn.Config, gateway: Gateway, *, storage_close: _StorageClose
+    ):
         super().__init__(config)
         self._gateway = gateway
         self._collaboration = getattr(gateway, "_collaboration", None)
+        self._storage_close = storage_close
 
     def run(self, *args, **kwargs):
         super().run(*args, **kwargs)
-        if getattr(self._collaboration, "_storage_drain_timed_out", False):
+        if self._storage_close.started and not self._collaboration.storage_released():
             raise SystemExit(5)
 
     async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
@@ -434,6 +461,7 @@ def main() -> None:
     host = "127.0.0.1" if args.host.lower() == "localhost" else args.host
     if not _loopback(host) and not args.tls_cert:
         parser.error("Non-loopback listeners require TLS")
+    storage_close = _StorageClose()
     try:
         setup = _require_windows_database(
             args.db, args.private_archive_dir, allow_create=True
@@ -456,6 +484,7 @@ def main() -> None:
             private_archive_dir=args.private_archive_dir,
             reconciliation_ledger_path=args.reconciliation_ledger,
             setup=setup,
+            storage_close=storage_close,
         )
     except (ValueError, CollaborationError, PrivatePathError) as exc:
         parser.error(str(exc))
@@ -466,8 +495,10 @@ def main() -> None:
         ssl_certfile=args.tls_cert,
         ssl_keyfile=args.tls_key,
         timeout_graceful_shutdown=5,
+        # Polling Clients would fill the host's disk with one line per request (#719).
+        access_log=False,
     )
-    _Server(config, gateway).run()
+    _Server(config, gateway, storage_close=storage_close).run()
 
 
 if __name__ == "__main__":

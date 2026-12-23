@@ -6,8 +6,9 @@ import a test module.
 
 import os
 import sys
+import threading
 from collections import deque
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from time import monotonic, sleep
 
@@ -33,6 +34,8 @@ _STDERR_TAIL_BYTES = 4000
 # The test-only stall watcher for a child process; see _stall_watch/sitecustomize.py.
 STALL_DUMP_FLAG = "TEAMUP_TEST_SERVER_STALL_DUMP"
 STALL_TRIGGER_ENV = "TEAMUP_TEST_SERVER_STALL_TRIGGER"
+# Every dump is also appended to this file, if set, with the test that asked for it.
+STALL_LOG_ENV = "TEAMUP_TEST_STALL_DUMP_LOG"
 STALL_WATCH = Path(__file__).resolve().parents[2] / "_stall_watch"
 # How long a failing test waits for the child to write its stacks. It runs only
 # after a request has already timed out, so it changes no test budget.
@@ -47,16 +50,20 @@ def stall_dump_armed():
 def stall_watch_env(env, trigger):
     """``env`` for a child that dumps its stacks when ``trigger`` appears."""
     path = env.get("PYTHONPATH")
+    kept = os.environ.get(STALL_LOG_ENV)
     return env | {
         "PYTHONPATH": os.pathsep.join(filter(None, (path, str(STALL_WATCH)))),
         STALL_DUMP_FLAG: "1",
         STALL_TRIGGER_ENV: str(trigger),
-    }
+    } | ({STALL_LOG_ENV: kept} if kept else {})
 
 
 def request_stack_dump(trigger):
     """Ask the child for its stacks and return them, or say why there are none."""
     trigger, output = Path(trigger), Path(f"{trigger}.out")
+    if kept := os.environ.get(STALL_LOG_ENV):
+        with suppress(OSError), open(kept, "a", encoding="utf-8") as log:
+            log.write(f"=== {os.environ.get('PYTEST_CURRENT_TEST')}\n")
     try:
         output.unlink(missing_ok=True)
         trigger.touch()
@@ -138,42 +145,67 @@ def _described(request):
 
 
 class _TimedClient(_TailClient):
-    """With the watcher armed, a read timeout also reports the Server's stacks."""
+    """Once ``watch`` is called, a read timeout also reports the Server's stacks."""
+
+    _process = None
 
     def watch(self, process, dump_trigger):
-        self._process = process
         self._dump_trigger = dump_trigger
         self._history = deque(maxlen=_REQUEST_HISTORY)
+        # A test may use one client from several threads. Reports take turns, because
+        # they share one trigger file, and never hold up a request that succeeds.
+        self._history_lock = threading.Lock()
+        self._dump_lock = threading.Lock()
+        # Last: requests and reports use the rest as soon as this is set.
+        self._process = process
 
     def send(self, request, *args, **kwargs):
+        if self._process is None:
+            return super().send(request, *args, **kwargs)
         started = request.extensions["teamup_test_started"] = monotonic()
         response = super().send(request, *args, **kwargs)
-        self._history.append((_described(request), monotonic() - started))
+        with self._history_lock:
+            self._history.append((_described(request), monotonic() - started))
         return response
 
     def _report(self, error):
+        if self._process is None:
+            return super()._report(error)
         request = error.request
         started = request.extensions.get("teamup_test_started")
         waited = "an unknown time" if started is None else f"{monotonic() - started:.2f}s"
+        with self._history_lock:
+            history = list(self._history)
         # Read the tail before asking for the dump, which also goes to stderr.
         tail = super()._report(error)
-        exit_code = self._process.poll()
-        state = "running" if exit_code is None else f"exited {exit_code}"
+        with self._dump_lock:
+            # Checked in turn: the Server may exit while another report has the lock.
+            exit_code = self._process.poll()
+            if exit_code is None:
+                state = "running"
+                stacks = request_stack_dump(self._dump_trigger)
+            else:
+                state = f"exited {exit_code}"
+                stacks = "(none: the Server has exited)"
         return "\n".join(
             [
                 f"Stalled request: {_described(request)} after {waited}",
                 f"Server process: {state}",
                 "Earlier requests (method, path, seconds):",
-                *(f"  {name} {seconds:.2f}" for name, seconds in self._history),
+                *(f"  {name} {seconds:.2f}" for name, seconds in history),
                 tail,
                 "Server stacks at the timeout:",
-                request_stack_dump(self._dump_trigger),
+                stacks,
             ]
         )
 
 
-def _await_ready(client, process, timeout):
-    """Poll the Server until it answers unauthenticated, or fail the test."""
+def _await_ready(client, process, timeout, dump_trigger=None):
+    """Poll the Server until it answers unauthenticated, or fail the test.
+
+    With ``dump_trigger``, a Server that never answers is asked for its stacks, but
+    only once the budget is spent: a probe must not use it up waiting for a dump.
+    """
     deadline = monotonic() + timeout
     last_error = None
     while monotonic() < deadline and process.poll() is None:
@@ -196,4 +228,9 @@ def _await_ready(client, process, timeout):
         f"Server did not start within {timeout:g} seconds "
         f"(last probe error: {last_error or 'none'})\n"
         f"Server stderr tail:\n{_stderr_tail(process.stderr_log)}"
+        + (
+            f"\nServer stacks at the timeout:\n{request_stack_dump(dump_trigger)}"
+            if dump_trigger
+            else ""
+        )
     )

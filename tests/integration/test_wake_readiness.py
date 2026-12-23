@@ -9,6 +9,7 @@ from pathlib import Path
 from test_loop import (
     Developer,
     available_port,
+    dump_if_slow,
     private_data_dir,
     process,
     seed_accounts,
@@ -21,13 +22,14 @@ from test_wake import wake_receiver, wake_session
 
 async def at_risk_notice(agent, room_id):
     """The leader's `leadership_at_risk` notice, once the Server's sweep writes it."""
-    async with asyncio.timeout(45):
-        while True:
-            page = await tool(agent, "notifications")
-            for notice in page["notifications"]:
-                if notice.get("kind") == "leadership_at_risk" and notice.get("room_id") == room_id:
-                    return notice
-            await asyncio.sleep(0.5)
+    with dump_if_slow("the leadership_at_risk notice"):
+        async with asyncio.timeout(45):
+            while True:
+                page = await tool(agent, "notifications")
+                for notice in page["notifications"]:
+                    if notice.get("kind") == "leadership_at_risk" and notice.get("room_id") == room_id:
+                        return notice
+                await asyncio.sleep(0.5)
 
 
 async def run(root, port):
@@ -63,12 +65,13 @@ async def run(root, port):
 
             # Every membership has wake by default: with no owner record the
             # leader is wakeable in its new room without any connect_wake call.
-            async with asyncio.timeout(30):
-                while True:
-                    status = await tool(agent, "binding_status")
-                    if status["wake_readiness"]["state"] == "ready":
-                        break
-                    await asyncio.sleep(0.2)
+            with dump_if_slow("wake readiness"):
+                async with asyncio.timeout(30):
+                    while True:
+                        status = await tool(agent, "binding_status")
+                        if status["wake_readiness"]["state"] == "ready":
+                            break
+                        await asyncio.sleep(0.2)
             assert status["wake_connected"] is True
             assert status["wake_readiness"] == {
                 "state": "ready", "rooms": None, "blocker": None, "action": None, "poll": None,
