@@ -1,0 +1,559 @@
+"""A revoked account session ends the browser and Windows Console sign-in (#663)."""
+
+import asyncio
+import json
+import os
+import signal
+import sqlite3
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager, suppress
+from pathlib import Path
+from time import monotonic, sleep
+from urllib.parse import urlsplit
+
+import httpx
+import pytest
+
+from tests.scenarios._room_sync import (
+    console_room,
+    console_session_id,
+    room_sync_stack,
+    transcript,
+)
+from tests.scenarios._scenario_browser import (
+    account_cli,
+    console_listener,
+    console_login,
+)
+from tests.scenarios._stack import (
+    ROOT,
+    Developer,
+    clean_env,
+    command,
+    new_secret,
+    run_process,
+    tool,
+    wait_for,
+)
+
+CHECK = "/v1/auth/capabilities"
+WAKE = "/api/wake-settings"
+SIGNED_OUT = {"state": "sign_in_required", "reason": "session_revoked"}
+TRIGGERS = ("password change", "administrator reset", "disabled account")
+
+
+def revoke(stack, trigger="password change"):
+    if trigger == "disabled account":
+        account_cli(stack.relay.upstream, "disable", stack.account)
+        return
+    replacement = new_secret()
+    if trigger == "administrator reset":
+        account_cli(
+            stack.relay.upstream, "reset-password", stack.account, password=replacement
+        )
+    else:
+        elsewhere = stack.api.call(
+            "POST",
+            "/v1/auth/login",
+            json={"username": stack.account, "password": stack.password},
+        )["access_token"]
+        stack.api.call(
+            "POST",
+            "/v1/auth/password",
+            elsewhere,
+            json={"current_password": stack.password, "new_password": replacement},
+        )
+    stack.password = replacement
+
+
+def post(console, path, body=None, **params):
+    return console.post(
+        path,
+        params=params,
+        headers={"Origin": str(console.base_url).rstrip("/")},
+        **({} if body is None else {"json": body}),
+    )
+
+
+def checks(stack):
+    return [
+        call
+        for call in stack.relay.calls(CHECK)
+        if "include_session_status" in call.query
+    ]
+
+
+def assert_signed_out(response):
+    assert (response.status_code, response.json()) == (409, SIGNED_OUT)
+
+
+def wait_until_signed_out(console):
+    wait_for(
+        lambda: console.get("/api/workspace").status_code == 409,
+        timeout=9,
+        what="the Console to notice the revoked session",
+    )
+
+
+def after_the_poll_interval():
+    """Let the next Workspace poll ask the Server again."""
+    sleep(5.1)
+
+
+def create_task(stack, room, title):
+    return stack.api.call(
+        "POST",
+        f"/v1/rooms/{room}/tasks",
+        stack.reader.token,
+        json={"client_task_id": title, "title": title},
+    )["task_id"]
+
+
+async def exchange_messages(stack, room, text):
+    """The agent sends through its own Client session, and receives a reply."""
+    async with stack.first_reader.agent() as agent:
+        sent = await tool(
+            agent,
+            "send_message",
+            room_id=room,
+            text=text,
+            client_message_id=new_secret()[:16],
+        )
+        stack.api.send(stack.writer, room, f"Reply to {text}")
+        page = await tool(agent, "read_messages", room_id=room, after=0)
+        assert f"Reply to {text}" in [item["text"] for item in page["messages"]]
+        return sent
+
+
+@contextmanager
+def signed_in_console(stack):
+    with stack.console(stack.first_reader) as console:
+        console_session_id(console, stack.reader)
+        yield console
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+def test_a_revocation_ends_the_sign_in_and_every_route_says_why(ws, trigger):
+    with room_sync_stack(ws) as stack:
+        room = stack.create_room(name="Revoked", history_policy="retained")
+        stack.api.send(stack.writer, room, "Protected text")
+        task = create_task(stack, room, "Protected task")
+        with signed_in_console(stack) as console:
+            session = console_session_id(console, stack.reader)
+            assert transcript(console_room(console, session, room))
+            scope = {"session": session, "room": room}
+            revoke(stack, trigger)
+            wait_until_signed_out(console)
+
+            login = console.get("/api/login")
+            assert (login.status_code, login.json()) == (200, SIGNED_OUT)
+            for path, params in (
+                ("/api/workspace", {}),
+                ("/api/room", scope),
+                ("/api/room-members", scope),
+                ("/api/room-board", scope),
+                ("/api/tasks", {"room": room}),
+                ("/api/team", {"session": session}),
+                ("/api/my-invitations", {"session": session}),
+                (WAKE, {}),
+                ("/api/access", {}),
+            ):
+                assert_signed_out(console.get(path, params=params))
+            assert_signed_out(post(console, WAKE, {"enabled": False}))
+            assert_signed_out(post(console, f"/api/tasks/{task}/join", **scope))
+            assert_signed_out(
+                post(console, "/api/sessions/retire", session=session)
+            )
+            # The Client and its agent socket are still there.
+            assert stack.first_reader.socket_path.exists()
+
+
+@pytest.mark.parametrize("path", ["/api/room", "/api/tasks", WAKE])
+def test_a_page_that_never_polls_workspace_is_signed_out_too(ws, path):
+    with room_sync_stack(ws) as stack:
+        room = stack.create_room(name="No polling", history_policy="retained")
+        stack.api.send(stack.writer, room, "Protected text")
+        with signed_in_console(stack) as console:
+            session = console_session_id(console, stack.reader)
+            params = {
+                "/api/room": {"session": session, "room": room},
+                "/api/tasks": {"room": room},
+                WAKE: {},
+            }[path]
+            assert console.get(path, params=params).status_code == 200
+            revoke(stack)
+            after_the_poll_interval()
+            assert_signed_out(console.get(path, params=params))
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS[:2])
+def test_agents_still_send_and_receive_after_a_password_change(ws, trigger):
+    with room_sync_stack(ws) as stack:
+        room = stack.create_room(name="Agents", history_policy="retained")
+        with signed_in_console(stack) as console:
+            assert console.get(WAKE).json() == {"state": "ready", "enabled": True}
+            revoke(stack, trigger)
+            wait_until_signed_out(console)
+            asyncio.run(
+                asyncio.wait_for(exchange_messages(stack, room, "while signed out"), 60)
+            )
+            console_login(console, stack.account, stack.password)
+            asyncio.run(
+                asyncio.wait_for(exchange_messages(stack, room, "signed in again"), 60)
+            )
+            assert console.get(WAKE).json() == {"state": "ready", "enabled": True}
+        texts = [item["text"] for item in stack.api.history(stack.reader, room)]
+        assert "while signed out" in texts and "signed in again" in texts
+
+
+def test_writes_right_after_a_poll_are_refused_and_reach_neither_server_nor_client(ws):
+    with room_sync_stack(ws) as stack:
+        room = stack.create_room(name="Writes", history_policy="retained")
+        with signed_in_console(stack) as console:
+            session = console_session_id(console, stack.reader)
+            # The reader leads its own room, so only the account check can refuse a Board.
+            own = stack.api.create_room(stack.reader, name="Reader's room")
+            stack.api.read_and_ack_board(stack.reader, own)
+            task = create_task(stack, room, "Report on it")
+            stack.api.call(
+                "POST", f"/v1/rooms/{room}/tasks/{task}/join", stack.reader.token
+            )
+            board = stack.api.call("GET", f"/v1/rooms/{own}/board", stack.reader.token)
+            events = f"/v1/rooms/{room}/tasks/{task}/events"
+            history = stack.api.call("GET", events, stack.reader.token)
+
+            def note(text):
+                return post(
+                    console,
+                    f"/api/tasks/{task}/progress",
+                    {"client_progress_id": text, "note": text},
+                    session=session,
+                    room=room,
+                )
+
+            def publish(rules):
+                return post(
+                    console,
+                    "/api/room-board",
+                    {"version": board["version"], "rules": rules, "protocol": "P"},
+                    session=session,
+                    room=own,
+                )
+
+            polled = monotonic()
+            assert console.get("/api/workspace").status_code == 200
+            revoke(stack)
+            before = len(stack.relay.calls(f"/v1/rooms/{room}/tasks/{task}/progress", "POST"))
+            assert monotonic() - polled < 5, "the write has to follow the poll closely"
+            refused = note("After the revocation")
+            assert_signed_out(refused)
+            assert_signed_out(publish("After the revocation"))
+            assert_signed_out(post(console, WAKE, {"enabled": False}))
+
+            assert stack.api.call("GET", events, stack.reader.token) == history
+            assert (
+                stack.api.call("GET", f"/v1/rooms/{own}/board", stack.reader.token) == board
+            )
+            assert before == len(
+                stack.relay.calls(f"/v1/rooms/{room}/tasks/{task}/progress", "POST")
+            )
+
+            # The same writes work, and the setting is unchanged, after signing in again.
+            console_login(console, stack.account, stack.password)
+            console_session_id(console, stack.reader)
+            assert console.get(WAKE).json() == {"state": "ready", "enabled": True}
+            assert note("After signing in").status_code == 200
+            assert publish("After signing in").status_code == 200
+
+
+@pytest.mark.parametrize("before", [True, False], ids=["request held", "answer held"])
+def test_a_write_held_at_the_check_is_not_applied(ws, before):
+    with room_sync_stack(ws) as stack, signed_in_console(stack) as console:
+        with (
+            ThreadPoolExecutor(max_workers=1) as pool,
+            stack.relay.pause_exchange(CHECK, before=before) as paused,
+        ):
+            write = pool.submit(post, console, WAKE, {"enabled": False})
+            assert paused.reached.wait(5), "the write did not ask about the account"
+            revoke(stack, "administrator reset")
+            # An answer from before the revocation is asked for again once it is a second old.
+            sleep(1)
+            paused.release.set()
+            assert_signed_out(write.result(timeout=9))
+        console_login(console, stack.account, stack.password)
+        assert console.get(WAKE).json() == {"state": "ready", "enabled": True}
+
+
+def test_a_write_never_reuses_a_check_that_started_before_it(ws):
+    with room_sync_stack(ws) as stack, signed_in_console(stack) as console:
+        after_the_poll_interval()
+        with (
+            ThreadPoolExecutor(max_workers=1) as pool,
+            stack.relay.pause_exchange(CHECK) as paused,
+        ):
+            # The Server has confirmed the account, and that answer is still on its way.
+            poll = pool.submit(console.get, "/api/workspace")
+            assert paused.reached.wait(5)
+            revoke(stack, "disabled account")
+            assert_signed_out(post(console, WAKE, {"enabled": False}))
+            paused.release.set()
+            assert_signed_out(poll.result(timeout=9))
+
+
+def test_an_answer_in_progress_is_discarded(ws):
+    with room_sync_stack(ws) as stack:
+        room = stack.create_room(name="Late", history_policy="retained")
+        create_task(stack, room, "Protected task")
+        with (
+            signed_in_console(stack) as console,
+            ThreadPoolExecutor(max_workers=1) as pool,
+            stack.relay.pause_exchange(f"/v1/rooms/{room}/tasks") as paused,
+        ):
+            late = pool.submit(console.get, "/api/tasks", params={"room": room})
+            assert paused.reached.wait(5)
+            revoke(stack)
+            assert_signed_out(post(console, WAKE, {"enabled": False}))
+            paused.release.set()
+            assert_signed_out(late.result(timeout=9))
+
+
+def test_workspace_polling_checks_at_most_once_every_five_seconds(ws):
+    with room_sync_stack(ws) as stack, signed_in_console(stack) as console:
+        after_the_poll_interval()
+        already = len(checks(stack))
+        started = monotonic()
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            polls = [pool.submit(console.get, "/api/workspace") for _ in range(4)]
+            assert [poll.result().status_code for poll in polls] == [200] * 4
+        while monotonic() - started < 3:
+            assert console.get("/api/workspace").status_code == 200
+        assert len(checks(stack)) == already + 1
+        after_the_poll_interval()
+        assert console.get("/api/workspace").status_code == 200
+        assert len(checks(stack)) == already + 2
+
+
+@pytest.mark.parametrize("cause", ["expired session", "older Server"])
+def test_expiry_and_an_older_server_do_not_sign_anyone_out(ws, cause):
+    with room_sync_stack(ws) as stack, signed_in_console(stack) as console:
+        if cause == "expired session":
+            with closing(sqlite3.connect(stack.relay.upstream.db)) as db, db:
+                db.execute("UPDATE account_sessions SET expires_at = 1")
+        else:
+            stack.relay.without_session_status = True
+            revoke(stack)
+        after_the_poll_interval()
+        already = len(checks(stack))
+        assert console.get("/api/workspace").status_code == 200
+        [answer] = checks(stack)[already:]
+        assert answer.status == 401
+        assert console.get("/api/login").json() == {"state": "ready"}
+        assert post(console, WAKE, {"enabled": True}).json() == {
+            "state": "ready",
+            "enabled": True,
+        }
+        assert console.get("/api/workspace").status_code == 200
+
+
+def test_an_unreachable_server_signs_nobody_out_and_only_wake_can_be_turned_off(ws):
+    with room_sync_stack(ws) as stack:
+        room = stack.create_room(name="Offline", history_policy="retained")
+        task = create_task(stack, room, "Join it")
+        with signed_in_console(stack) as console:
+            session = console_session_id(console, stack.reader)
+            stack.relay.online.clear()
+            after_the_poll_interval()
+            assert console.get("/api/workspace").status_code == 200
+            assert console.get("/api/login").json() == {"state": "ready"}
+            unavailable = {"state": "unavailable"}
+            for response in (
+                post(console, f"/api/tasks/{task}/join", session=session, room=room),
+                post(console, WAKE, {"enabled": True}),
+            ):
+                assert (response.status_code, response.json()) == (503, unavailable)
+            off = post(console, WAKE, {"enabled": False})
+            assert (off.status_code, off.json()) == (
+                200,
+                {"state": "ready", "enabled": False},
+            )
+            assert post(console, WAKE, {"enabled": True}).status_code == 503
+            assert console.get(WAKE).json() == {"state": "ready", "enabled": False}
+
+            stack.relay.online.set()
+            assert post(console, WAKE, {"enabled": True}).status_code == 200
+            revoke(stack)
+            assert_signed_out(post(console, WAKE, {"enabled": True}))
+            # Known to be revoked: not even turning wake off is possible now.
+            stack.relay.online.clear()
+            assert_signed_out(post(console, WAKE, {"enabled": False}))
+            stack.relay.online.set()
+            console_login(console, stack.account, stack.password)
+            assert console.get(WAKE).json() == {"state": "ready", "enabled": True}
+
+
+def test_another_account_can_sign_in_and_sees_nothing_of_the_first(ws):
+    with room_sync_stack(ws) as stack:
+        room = stack.create_room(name="First account's room", history_policy="retained")
+        other_password = new_secret()
+        account_cli(
+            stack.relay.upstream, "create", "newcomer", password=other_password
+        )
+        with signed_in_console(stack) as console:
+            session = console_session_id(console, stack.reader)
+            assert console_room(console, session, room)["state"] == "ready"
+            revoke(stack, "disabled account")
+            wait_until_signed_out(console)
+
+            console_login(console, "newcomer", other_password)
+            assert console.get("/api/login").json() == {"state": "ready"}
+            workspace = console.get("/api/workspace")
+            assert workspace.status_code == 200
+            assert workspace.json()["rooms"] == []
+            for shown in ("First account's room", stack.reader.member_id):
+                assert shown not in workspace.text
+            late = console.get("/api/room", params={"session": session, "room": room})
+            assert late.json()["state"] != "ready", late.text
+            assert "messages" not in late.json() or late.json()["messages"] == []
+            assert post(console, WAKE, {"enabled": False}).status_code == 200
+
+
+def test_the_revoked_state_survives_a_restart_for_the_same_profile_only(ws):
+    with room_sync_stack(ws) as stack:
+        developer = stack.first_reader
+        with signed_in_console(stack) as console:
+            revoke(stack)
+            wait_until_signed_out(console)
+        original = developer.config_path.read_text()
+        token = json.loads(original)["account_token"]
+
+        with console_listener(developer) as (console, _):
+            assert console.get("/api/login").json() == SIGNED_OUT
+            assert_signed_out(console.get("/api/workspace"))
+            assert_signed_out(post(console, WAKE, {"enabled": False}))
+
+        # The same private directory, reconfigured for another Server.
+        changed = json.loads(original)
+        changed["server_url"] = stack.relay.upstream.url
+        developer.config_path.write_text(json.dumps(changed))
+        with console_listener(developer) as (console, _):
+            assert console.get("/api/login").json() == {"state": "sign_in_required"}
+        with console_listener(stack.profile("neighbor")) as (console, _):
+            assert console.get("/api/login").json() == {"state": "sign_in_required"}
+
+        developer.config_path.write_text(original)
+        with console_listener(developer) as (console, _):
+            assert console.get("/api/login").json() == SIGNED_OUT
+            console_login(console, stack.account, stack.password)
+            assert console.get("/api/workspace").status_code == 200
+        with console_listener(developer) as (console, _):
+            assert console.get("/api/login").json() == {"state": "sign_in_required"}
+
+        # Only the profile itself holds the account token.
+        for path in developer.directory.iterdir():
+            if path != developer.config_path and path.is_file():
+                assert token.encode() not in path.read_bytes(), path.name
+
+
+def test_an_attached_console_shares_the_sign_in(ws):
+    """The Console a desktop shell attaches to must not outlive the browser's sign-in."""
+    with room_sync_stack(ws) as stack, signed_in_console(stack) as console:
+        argv, env = command("client", stack.first_reader.bin_dir)
+        result = run_process(
+            [*argv, "console-endpoint", "--config", str(stack.first_reader.config_path)],
+            env=clean_env() | env, capture_output=True, text=True, timeout=30,
+        )
+        assert result.returncode == 0, result.stderr
+        url = urlsplit(result.stdout.splitlines()[0])
+        with httpx.Client(
+            base_url=f"http://{url.netloc}",
+            headers={"Authorization": f"Bearer {url.fragment}"},
+            timeout=21,
+            trust_env=False,
+        ) as attached:
+            assert attached.get("/api/workspace").status_code == 200
+            revoke(stack)
+            assert_signed_out(post(attached, WAKE, {"enabled": False}))
+            assert_signed_out(console.get("/api/workspace"))
+            assert attached.get("/api/login").json() == SIGNED_OUT
+            console_login(console, stack.account, stack.password)
+            console_session_id(attached, stack.reader)
+            assert attached.get("/api/login").json() == {"state": "ready"}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the WSL launcher runs on POSIX")
+def test_the_windows_launcher_reopens_a_revoked_console(ws):
+    """Reopening TeamUp has to show the sign-in form, and later the renewed Console."""
+    with room_sync_stack(ws) as stack:
+        developer = stack.first_reader
+        state = ws.path("launcher")
+
+        def launch():
+            # The endpoint is only handed over a private pipe.
+            result = run_process(
+                [
+                    sys.executable, "-I", str(ROOT / "client/windows-wsl/desktop/launch.py"),
+                    "--client", str(Path(sys.executable).with_name("teamup-client")),
+                    "--config", str(developer.config_path), "--state-dir", str(state),
+                ],
+                env=clean_env() | command("client")[1],
+                capture_output=True, text=True, timeout=30,
+            )
+            assert result.returncode == 0, result.stderr
+            return result.stdout.strip()
+
+        try:
+            endpoint = launch()
+            [pidfile] = state.glob("*/client.pid")
+            pid = int(pidfile.read_text())
+            url = urlsplit(endpoint)
+            with httpx.Client(
+                base_url=f"http://{url.netloc}",
+                headers={"Authorization": f"Bearer {url.fragment}"},
+                timeout=21,
+                trust_env=False,
+            ) as console:
+                console_login(console, stack.account, stack.password)
+                assert launch() == endpoint
+                revoke(stack)
+                wait_until_signed_out(console)
+                assert console.get("/api/login").json() == SIGNED_OUT
+                assert launch() == endpoint
+                first_socket = developer.socket_path.stat()
+                console_login(console, stack.account, stack.password)
+                assert not os.path.samestat(first_socket, developer.socket_path.stat())
+                assert launch() == endpoint
+                assert console.get("/api/workspace").status_code == 200
+            assert int(pidfile.read_text()) == pid
+        finally:
+            for pidfile in state.glob("*/client.pid"):
+                with suppress(ProcessLookupError):
+                    os.kill(int(pidfile.read_text()), signal.SIGTERM)
+            wait_for(
+                lambda: not developer.socket_path.exists(), what="launched Client shutdown"
+            )
+
+
+def test_an_enrollment_key_workspace_has_no_account_session_to_check(ws):
+    with room_sync_stack(ws) as stack:
+        developer = Developer(ws, "legacy", stack.relay, credentials=True, notify=False)
+        config = json.loads(developer.config_path.read_text())
+        [config["enrollment_key"]] = stack.relay.upstream.keys.values()
+        developer.config_path.write_text(json.dumps(config))
+        binding = developer.bindings[0]
+        member = stack.api.enroll(
+            config["enrollment_key"], "Legacy member",
+            harness=binding["harness_instance_id"], session=binding["session_key"],
+            token=binding["member_token"],
+        )
+        room = stack.create_room(name="Legacy", history_policy="retained")
+        stack.api.join(member, room)
+        stack.api.read_and_ack_board(member, room)
+        task = create_task(stack, room, "Legacy task")
+        with console_listener(developer) as (console, _):
+            session = console_session_id(console, member)
+            joined = post(console, f"/api/tasks/{task}/join", session=session, room=room)
+            assert joined.status_code == 200, joined.text
+            assert console.get(WAKE).json() == {"state": "unavailable"}
+            assert console.get("/api/login").json() == {"state": "ready"}
+        assert checks(stack) == []

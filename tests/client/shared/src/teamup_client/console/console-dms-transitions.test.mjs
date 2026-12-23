@@ -190,10 +190,11 @@ async function loadConsole(answers) {
   globalThis.fetch = async (url, init) => {
     const target = new URL(url);
     requests.push({path: target.pathname, query: target.search});
-    const answer = answers(target.pathname, init);
+    const reply = answers(target.pathname, init);
+    const {status, answer} = reply?.httpStatus ? {status: reply.httpStatus, answer: reply.body} : {status: 200, answer: reply};
     return {
-      ok: true,
-      status: 200,
+      ok: status < 400,
+      status,
       headers: {get: () => "application/json"},
       json: async () => answer,
     };
@@ -357,6 +358,48 @@ test("a session removed from the workspace clears the DM transcript and module s
   assert.equal(harness.get("dm-nav").hidden, true, "a revoked session offers no DM entry");
   await assertModuleStateEmpty(harness, answersByPath, "revoked session");
 })(), "a session removed from the workspace clears the DM transcript and module state"));
+
+const revoked = {httpStatus: 409, body: {state: "sign_in_required", reason: "session_revoked"}};
+
+test("a revoked account session clears protected views and asks to sign in", async () => within((async () => {
+    installDom();
+    const answersByPath = {workspace: liveWorkspace, dm: DM};
+    const harness = await loadConsole(answers(answersByPath));
+    await harness.refresh();
+    await flush();
+    await openTranscript(harness);
+
+    answersByPath.workspace = () => revoked;
+    await harness.refresh();
+    await flush();
+    assertNoVisiblePrivateData(harness, "revoked account session");
+    assert.deepEqual(harness.state.workspace, {sessions: [], rooms: []});
+    assert.equal(harness.get("stage").hidden, true);
+    assert.equal(harness.get("sign-in").hidden, false);
+    assert.equal(harness.get("sign-out-title").textContent, "Session revoked");
+    assert.equal(harness.get("sign-out-dialog").open, true);
+})(), "a revoked account session clears protected views and asks to sign in"));
+
+test("a write refused for a revoked session has Workspace clear the views at once", async () => within((async () => {
+    installDom();
+    const delays = [];
+    globalThis.setTimeout = (_callback, delay) => { delays.push(delay); return 0; };
+    let refusal = {httpStatus: 503, body: {state: "unavailable"}};
+    const harness = await loadConsole((path, init) => {
+      if (path === "/api/workspace") return liveWorkspace();
+      if (path === "/api/wake-settings") return init.method === "POST" ? refusal : {state: "ready", enabled: true};
+      return {};
+    });
+    await harness.refresh();
+    await flush();
+    delays.length = 0;
+    const toggle = async () => { harness.get("wake-on-mention").fire("change"); await flush(); };
+    await toggle();
+    assert.equal(delays.includes(0), false, "an unreachable Server signs nobody out");
+    refusal = revoked;
+    await toggle();
+    assert.equal(delays.includes(0), true, "the next Workspace poll has to run now");
+})(), "a write refused for a revoked session has Workspace clear the views at once"));
 
 // The Board editor on Native: each outcome of a publication, as the page shows it.
 async function openBoardEditor(publish) {

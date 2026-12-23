@@ -9,6 +9,7 @@ import asyncio
 import os
 import sys
 import time
+from collections import Counter
 
 import httpx
 
@@ -197,7 +198,7 @@ async def np02_level(server, label, rate, seconds):
         asyncio.create_task(consume(c, m, r, rec))
         for c, m, r, rec in zip(clients, members, ready, received, strict=True)
     ]
-    post_ms, errors = [], 0
+    post_ms, errors = [], Counter()
     posted = [set() for _ in members]
     try:
         await asyncio.wait_for(asyncio.gather(*(r.wait() for r in ready)), 20)
@@ -205,7 +206,6 @@ async def np02_level(server, label, rate, seconds):
         count = int(seconds * per_sender)
 
         async def post(idx, seq):
-            nonlocal errors
             started = time.perf_counter()
             try:
                 response = await clients[idx].post(
@@ -217,11 +217,12 @@ async def np02_level(server, label, rate, seconds):
                     },
                 )
                 if response.status_code != 200:
-                    raise RuntimeError(response.status_code)
+                    errors[f"HTTP {response.status_code}"] += 1
+                    return
                 post_ms.append(ms(time.perf_counter() - started))
                 posted[idx].add(response.json()["message_id"])
-            except Exception:  # noqa: BLE001 - any failed request counts as an error
-                errors += 1
+            except Exception as error:  # noqa: BLE001 - any failed request counts as an error
+                errors[type(error).__name__] += 1
 
         async def sender(idx):
             origin = time.perf_counter() + idx * (1 / rate)  # stagger the senders
@@ -269,13 +270,14 @@ async def np02(ws, quick, profile="nightly"):
     out = []
     failures = []
     for label, rate in LEVELS.items():
-        post_ms, fanout, ok, errors, window, counts = await np02_level(
+        post_ms, fanout, ok, kinds, window, counts = await np02_level(
             server, label, rate, seconds
         )
+        errors = kinds.total()
         missing, duplicate, unexpected = counts
         if any((errors, missing, duplicate, unexpected)):
             failures.append(
-                f"{label}: {errors} post errors, {missing} missing, "
+                f"{label}: {errors} post errors {dict(kinds)}, {missing} missing, "
                 f"{duplicate} duplicate, {unexpected} unexpected deliveries"
             )
         labels = {"agents": 5, "load": label}

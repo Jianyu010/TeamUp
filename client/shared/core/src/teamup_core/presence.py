@@ -35,13 +35,20 @@ class Presence:
         self._lock = Lock()
         self._arrivals = count()
 
-    def heartbeat(self, token: str, reachability: dict | None = None) -> dict:
-        """Record a heartbeat; its optional reachability report expires with it."""
+    def heartbeat(
+        self, token: str, reachability: dict | None = None, *, member: dict | None = None
+    ) -> dict:
+        """Record a heartbeat; its optional reachability report expires with it.
+
+        ``member`` is the result of ``record_leadership_heartbeat`` for this token, which
+        already authorized the heartbeat. Without it the token is authorized here.
+        """
         with self._lock:
             receipt = _Heartbeat(
                 monotonic_ns(), _utc_now(), reachability, next(self._arrivals)
             )
-        member = self._collaboration.get_member(token, include_binding=True)
+        if member is None:
+            member = self._collaboration.get_member(token, include_binding=True)
         member_id, epoch = member["member_id"], member["binding_epoch"]
         with self._lock:
             previous = self._leases.get(member_id)
