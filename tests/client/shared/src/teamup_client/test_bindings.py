@@ -4,7 +4,9 @@ import asyncio
 from types import SimpleNamespace
 from uuid import uuid4
 
+import httpx
 import pytest
+from teamup_client import _upstream
 from teamup_client._bindings import BindingManager
 from teamup_client._config import Binding, Install
 from teamup_client._notices import open_store
@@ -407,5 +409,59 @@ def test_binding_status_survives_expired_account_token(tmp_path, member_valid):
                 assert status["bound_member"]["member_id"] == MEMBER
             else:
                 assert status["bound_member"] is None
+
+    asyncio.run(exercise())
+
+
+def test_a_check_that_waits_too_long_in_the_client_keeps_the_binding(tmp_path, monkeypatch):
+    """A full request pool must not suspend the session, as commands in progress would fail."""
+
+    async def exercise():
+        server, release = BindingServer(), asyncio.Event()
+        started, reachable = 0, True
+
+        async def answer(request):
+            nonlocal started
+            if not reachable:
+                raise httpx.ConnectError("refused")
+            started += 1
+            await release.wait()
+            return httpx.Response(200, json={"ok": True})
+
+        http = httpx.AsyncClient(
+            base_url="https://teamup.example.test", transport=httpx.MockTransport(answer)
+        )
+        with open_store(tmp_path / "client.sock") as store:
+            manager = setup(store, server)
+            session = await caller(manager)
+            await manager.connect_binding(session, MEMBER, not_retired)
+            assert session.identity_ready.is_set()
+            revision = session.revision
+            busy = _upstream.Upstream([http], http)
+            manager._upstream = busy
+            async with http, asyncio.TaskGroup() as group:
+                for _ in range(_upstream.POOL_REQUESTS):
+                    group.create_task(busy.request("GET", "/rooms", "another-session"))
+                async with asyncio.timeout(20):
+                    while started < _upstream.POOL_REQUESTS:
+                        await asyncio.sleep(0.01)
+                monkeypatch.setattr(_upstream, "POOL_WAIT_SECONDS", 0.01)
+                with pytest.raises(ClientError) as waited:
+                    await manager.verify_member(session, not_retired)
+                assert waited.value.code == "unavailable"
+                assert session.revision == revision and session.identity_ready.is_set()
+                manager.require_binding(session, revision)  # Commands in progress go on.
+                release.set()
+
+            # A check that can't reach the Server still suspends the binding.
+            reachable = False
+            http = httpx.AsyncClient(
+                base_url="https://teamup.example.test", transport=httpx.MockTransport(answer)
+            )
+            async with http:
+                manager._upstream = _upstream.Upstream([http], http)
+                with pytest.raises(ClientError):
+                    await manager.verify_member(session, not_retired)
+            assert session.revision != revision and not session.identity_ready.is_set()
 
     asyncio.run(exercise())

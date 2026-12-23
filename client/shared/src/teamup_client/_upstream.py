@@ -1,6 +1,7 @@
 import asyncio
 import re
 import sys
+from collections import deque
 from collections.abc import Awaitable
 from contextlib import AsyncExitStack, asynccontextmanager
 from secrets import token_urlsafe
@@ -234,8 +235,49 @@ REQUEST_KEEPALIVE_CONNECTIONS = 256
 # busy ones included, httpcore closes each one after its response, and a busy Windows Client
 # runs out of local ports.
 POOL_REQUESTS = 16
-POOL_WAIT_SECONDS = 10
+# Leaves a waiting request 10 s of the 15 s that a local agent call allows.
+POOL_WAIT_SECONDS = 4
 SERVER_READ_SECONDS = 30 if sys.platform == "win32" else 10
+
+
+class NoTurn(ClientError):
+    """The request waited too long inside the Client. It says nothing about the Server."""
+
+    def __init__(self):
+        super().__init__("unavailable", "TeamUp Client is busy; try again")
+
+
+class _Turns:
+    """Limit requests in progress. Waiting tokens take turns, so one can't hold up the others."""
+
+    def __init__(self, limit):
+        self._free = limit
+        self._waiting = {}  # Token to its waiting requests, next token first.
+
+    async def take(self, token):
+        if self._free:  # Nothing waits while a turn is free.
+            self._free -= 1
+            return
+        turn = asyncio.get_running_loop().create_future()
+        self._waiting.setdefault(token, deque()).append(turn)
+        try:
+            await turn
+        except asyncio.CancelledError:
+            if not turn.cancelled():  # The turn arrived just before the cancellation.
+                self.give_back()
+            raise
+
+    def give_back(self):
+        while self._waiting:
+            token = next(iter(self._waiting))
+            turns = self._waiting.pop(token)
+            turn = turns.popleft()
+            if turns:
+                self._waiting[token] = turns  # Behind every other waiting token.
+            if not turn.cancelled():
+                turn.set_result(None)
+                return
+        self._free += 1
 
 
 @asynccontextmanager
@@ -287,7 +329,7 @@ async def connect(config, *, transport_ready=None):
 class Upstream:
     def __init__(self, request_clients, streams, *, server_socket=None, transport_ready=None):
         self._request_clients = request_clients
-        self._slots = [asyncio.Semaphore(POOL_REQUESTS) for _ in request_clients]
+        self._turns = [_Turns(POOL_REQUESTS) for _ in request_clients]
         self._streams = streams
         self.server_socket = server_socket
         self._transport_ready = transport_ready
@@ -299,18 +341,18 @@ class Upstream:
             raise unavailable()
 
     @asynccontextmanager
-    async def _slot(self, pool, *, send):
+    async def _turn(self, pool, token, *, send):
         """Wait for a turn on this pool. Nothing has been sent if the wait runs out."""
-        slot = self._slots[pool]
+        turns = self._turns[pool]
         try:
             async with asyncio.timeout(POOL_WAIT_SECONDS):
-                await slot.acquire()
+                await turns.take(token)
         except TimeoutError:
-            raise (not_sent() if send else unavailable()) from None
+            raise (not_sent() if send else NoTurn()) from None
         try:
             yield
         finally:
-            slot.release()
+            turns.give_back()
 
     async def login_workspace(self, username: str, password: str, *, required: bool = False) -> tuple[str, str | None]:
         secret = token_urlsafe(32)
@@ -368,7 +410,7 @@ class Upstream:
         )
         if required_renewal:
             options["follow_redirects"] = False
-        async with self._slot(pool, send=send):
+        async with self._turn(pool, token, send=send):
             for attempt in range(2):
                 self._require_transport(send=send)
                 try:

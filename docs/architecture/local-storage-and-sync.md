@@ -41,7 +41,13 @@ Room Sync, Room Commands, and Room Store belong inside `client/shared/src/teamup
 
 The Client transport keeps long-lived SSE streams in their own connection pool. It assigns each ordinary request to one of several connection pools using its bearer token. Requests with the same token can reuse connections, and opening more bindings adds less work to each pool. The ordinary pools share the Client's keep-alive connection budget.
 
-Each ordinary pool has at most 16 requests in progress. Later requests wait in arrival order for up to 10 seconds. A request that is still waiting then was never sent, so a send reports `not_sent` and any other request reports `unavailable`. The limit is lower than the number of idle connections the pool keeps, so a burst reuses connections instead of opening and closing one for each request. On Windows a closed connection holds its local port for about two minutes, and a Client that opens a connection per request can use up every port under load. Event streams have their own pool and don't count towards the limit.
+Each ordinary pool has at most 16 requests in progress. Later requests wait for up to 4 seconds. Bearer tokens with waiting requests take turns, and requests with the same token go in arrival order, so one busy session cannot hold up another session's request behind its own backlog.
+
+A request that is still waiting after 4 seconds was never sent, so a send reports `not_sent` and any other request reports `unavailable`. The Client does not retry it automatically. A caller's retry joins the queue again like any new request. The wait is added to the existing limits, which are 10 seconds each for connecting, writing and reading, with 30 seconds for reads on Windows. The caller's own limit still ends a request that takes longer: 15 seconds for a local agent call and 18 seconds for the Console.
+
+Identity checks and session renewals wait like other requests. A member check that never got its turn says nothing about the Server, so it leaves the session's binding and its revision unchanged, and commands in progress continue. A check that could not reach the Server still suspends the binding.
+
+The limit is lower than the number of idle connections the pool keeps, so a burst reuses connections instead of opening and closing one for each request. On Windows a closed connection holds its local port for about two minutes, and a Client that opens a connection per request can use up every port under load. Event streams have their own pool and don't count towards the limit.
 
 ### Client room database
 

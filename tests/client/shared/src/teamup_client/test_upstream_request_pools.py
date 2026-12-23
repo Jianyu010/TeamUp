@@ -6,16 +6,20 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from teamup_client import _upstream
-from teamup_client.ipc import ClientError
+from teamup_client._console import CONSOLE_REQUEST_SECONDS
+from teamup_client.ipc import CALL_SECONDS, ClientError
 
 LIMIT = _upstream.POOL_REQUESTS
 KEPT = _upstream.REQUEST_KEEPALIVE_CONNECTIONS // _upstream.REQUEST_POOL_COUNT
 MESSAGES = "/rooms/00000000-0000-4000-8000-000000000001/messages"
 
 
-def held_upstream(started, release):
+def held_upstream(started, release, order=None):
+    order = [] if order is None else order
+
     async def handler(request):
         started.append(request.url.path)
+        order.append(request.headers["authorization"].removeprefix("Bearer "))
         await release.wait()
         return httpx.Response(200, json={"ok": True})
 
@@ -31,8 +35,9 @@ async def until(ready):
             await asyncio.sleep(0.01)
 
 
-def test_the_limit_stays_below_the_connections_a_pool_keeps():
+def test_the_limits_fit_the_pool_and_the_shortest_caller():
     assert LIMIT < KEPT
+    assert _upstream.POOL_WAIT_SECONDS + 10 < min(CALL_SECONDS, CONSOLE_REQUEST_SECONDS)
 
 
 def test_a_burst_on_one_pool_reuses_its_connections():
@@ -120,5 +125,45 @@ def test_failed_and_cancelled_requests_give_their_turn_back():
                     *(upstream.request("GET", "/after", "token") for _ in range(2 * LIMIT))
                 )
         assert started.count("/v1/after") == 2 * LIMIT
+
+    asyncio.run(scenario())
+
+
+def test_a_busy_session_does_not_hold_up_another_sessions_send():
+    """The backlog of one token is far longer than the queue the send has to wait in."""
+
+    async def scenario():
+        started, release, order = [], asyncio.Event(), []
+        http, upstream = held_upstream(started, release, order)
+        async with http, asyncio.TaskGroup() as group:
+            for _ in range(LIMIT + 200):
+                group.create_task(upstream.request("GET", "/backlog", "busy"))
+            await until(lambda: len(started) == LIMIT)
+            group.create_task(upstream.request("POST", MESSAGES, "light"))
+            group.create_task(upstream.request("GET", "/later", "busy"))
+            await asyncio.sleep(0)
+            release.set()
+        assert order.index("light") <= LIMIT + 1
+        assert started[-1] == "/v1/later"  # One token's requests keep their order.
+        assert len(order) == LIMIT + 202
+
+    asyncio.run(scenario())
+
+
+def test_a_turn_given_to_a_cancelled_request_goes_to_the_next():
+    async def scenario():
+        turns = _upstream._Turns(1)
+        await turns.take("a")
+        cancelled = asyncio.create_task(turns.take("a"))
+        waiting = asyncio.create_task(turns.take("b"))
+        await asyncio.sleep(0)
+        turns.give_back()  # The first waiter has its turn but hasn't run yet.
+        cancelled.cancel()
+        async with asyncio.timeout(20):
+            await waiting
+        assert cancelled.cancelled()
+        turns.give_back()
+        async with asyncio.timeout(20):
+            await turns.take("c")
 
     asyncio.run(scenario())
