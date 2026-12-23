@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
-from _stack import Server, new_secret
+from _stack import Server, allow, new_secret
 from teamup_server.collaboration import Collaboration
 from teamup_server.main import create_app
 
@@ -210,7 +210,7 @@ def test_archive_inactivity_at_exact_deadline(ws):
                 # restarted Server, whose lifespan starts the maintenance worker.
                 transport.app = app = create_app(db, {}, clock=lambda: now)
                 async with app.router.lifespan_context(app):
-                    async with asyncio.timeout(5):
+                    async with asyncio.timeout(allow(5)):
                         while True:
                             archives = (await call("GET", "/v1/rooms/archive"))["rooms"]
                             archived = {row["room_id"]: row for row in archives}
@@ -294,4 +294,4 @@ def test_archive_inactivity_at_exact_deadline(ws):
             assert await call("POST", f"/v1/rooms/{active}/archive") == archives[active]
             assert (await call("GET", chat_url))["messages"] == [original]
 
-    asyncio.run(asyncio.wait_for(run(), 25))
+    asyncio.run(asyncio.wait_for(run(), allow(25)))
