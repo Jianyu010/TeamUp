@@ -1,0 +1,58 @@
+"""The shared stall log has one writer at a time, and says so when it skips."""
+
+import importlib.util
+
+import _live_server
+from _live_server import STALL_WATCH, append_stall_log
+
+
+def _log_turn():
+    """The lock module, loaded by path the way the parent loads it."""
+    spec = importlib.util.spec_from_file_location(
+        "teamup_test_stall_log_turn_unit", STALL_WATCH / "log_turn.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_append_writes_the_block(tmp_path):
+    kept = tmp_path / "stalls.log"
+    _log_turn().append(kept, "=== a test\n")
+    assert kept.read_text(encoding="utf-8") == "=== a test\n"
+
+
+def test_append_says_when_it_skips_the_shared_log(tmp_path, capsys, monkeypatch):
+    module = _log_turn()
+
+    def busy(kept):
+        raise OSError("locked")
+
+    monkeypatch.setattr(module, "turn", busy)
+    kept = tmp_path / "stalls.log"
+    module.append(kept, "=== a test\n")
+    assert not kept.exists()
+    assert "shared log skipped (OSError)" in capsys.readouterr().err
+
+
+def test_the_parent_appends_through_the_child_lock(tmp_path, monkeypatch):
+    module = _log_turn()
+    calls = []
+    monkeypatch.setattr(module, "append", lambda kept, text: calls.append((kept, text)))
+    monkeypatch.setattr(_live_server, "_STALL_LOG_MODULE", module)
+    kept = tmp_path / "stalls.log"
+    append_stall_log(kept, "=== a test\n")
+    assert calls == [(kept, "=== a test\n")]
+
+
+def test_the_parent_says_when_the_lock_module_is_unavailable(
+    tmp_path, capsys, monkeypatch
+):
+    def missing():
+        raise ImportError("no module")
+
+    monkeypatch.setattr(_live_server, "_stall_log", missing)
+    kept = tmp_path / "stalls.log"
+    append_stall_log(kept, "=== a test\n")
+    assert not kept.exists()
+    assert "shared log skipped (ImportError)" in capsys.readouterr().err

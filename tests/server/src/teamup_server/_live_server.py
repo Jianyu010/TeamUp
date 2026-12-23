@@ -4,11 +4,12 @@ Kept out of ``test_contract`` so the tests that exercise these pieces do not
 import a test module.
 """
 
+import importlib.util
 import os
 import sys
 import threading
 from collections import deque
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from pathlib import Path
 from time import monotonic, sleep
 
@@ -58,12 +59,38 @@ def stall_watch_env(env, trigger):
     } | ({STALL_LOG_ENV: kept} if kept else {})
 
 
+_STALL_LOG_MODULE = None
+
+
+def _stall_log():
+    """The lock both sides use for the shared stall log, loaded by path."""
+    global _STALL_LOG_MODULE
+    if _STALL_LOG_MODULE is None:
+        spec = importlib.util.spec_from_file_location(
+            "teamup_test_stall_log_turn", STALL_WATCH / "log_turn.py"
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _STALL_LOG_MODULE = module
+    return _STALL_LOG_MODULE
+
+
+def append_stall_log(kept, text):
+    """Append a block to the shared stall log under the lock the children use."""
+    try:
+        _stall_log().append(kept, text)
+    except (OSError, ImportError, AttributeError) as error:
+        print(
+            f"stall-watch: shared log skipped ({type(error).__name__})",
+            file=sys.stderr,
+        )
+
+
 def request_stack_dump(trigger):
     """Ask the child for its stacks and return them, or say why there are none."""
     trigger, output = Path(trigger), Path(f"{trigger}.out")
     if kept := os.environ.get(STALL_LOG_ENV):
-        with suppress(OSError), open(kept, "a", encoding="utf-8") as log:
-            log.write(f"=== {os.environ.get('PYTEST_CURRENT_TEST')}\n")
+        append_stall_log(kept, f"=== {os.environ.get('PYTEST_CURRENT_TEST')}\n")
     try:
         output.unlink(missing_ok=True)
         trigger.touch()
