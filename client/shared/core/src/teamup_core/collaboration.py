@@ -3529,10 +3529,13 @@ class Collaboration:
         with self._metrics_lock:
             self._transactions_total += 1
         try:
-            # Queue this Server's writers before SQLite's busy timeout starts.
+            # Queue this Server's writers before SQLite's busy timeout starts. Opening needs
+            # no turn: with its storage checks it can take longer than the write itself.
+            # Closing does, because the last close locks the whole file to checkpoint it.
             with (
-                self._write_lock if write else nullcontext(),
                 closing(self._connect()) as connection,
+                self._write_lock if write else nullcontext(),
+                closing(connection),
             ):
                 try:
                     if write:
