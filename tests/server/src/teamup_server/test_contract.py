@@ -68,7 +68,7 @@ GRACEFUL_EXIT_CODES = (0, 3) if sys.platform == "win32" else (0, -15)
 
 
 @contextmanager
-def live_server(db_path, *, legacy=True, extra=()):
+def live_server(db_path, *, legacy=True, extra=(), stdout=subprocess.DEVNULL):
     with socket.socket() as candidate:
         candidate.bind(("127.0.0.1", 0))
         port = candidate.getsockname()[1]
@@ -88,7 +88,7 @@ def live_server(db_path, *, legacy=True, extra=()):
         subprocess.Popen(
             [*server_command(db_path, "--port", str(port), *extra)],
             env=env,
-            stdout=subprocess.DEVNULL,
+            stdout=stdout,
             stderr=log,
             text=True,
             creationflags=SERVER_CREATIONFLAGS,
@@ -1533,3 +1533,19 @@ def test_v2_upgrade_defaults_rooms_to_since_joining_and_keeps_ids_durable(tmp_pa
         assert get(client, "old", f"{room_path}/messages").json()["messages"] == [
             recreated.json()
         ]
+
+
+def test_the_server_logs_its_lifecycle_but_no_requests(tmp_path):
+    output = tmp_path / "stdout.log"
+    with (
+        open(output, "wb") as stdout,
+        live_server(tmp_path / "server.db", stdout=stdout) as (client, process),
+    ):
+        assert client.get("/v1/version").status_code == 200
+        assert client.get("/v1/members/me").status_code == 401
+        stop_server(process)
+        process.wait(timeout=10)
+        log = server_stderr(process)
+    assert "Uvicorn running on" in log
+    assert "Finished server process" in log
+    assert "/v1/" not in log + output.read_text(encoding="utf-8", errors="replace")
