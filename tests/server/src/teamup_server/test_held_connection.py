@@ -461,6 +461,67 @@ def test_a_stop_without_a_guard_reports_a_connection_that_did_not_close(serving,
 
 
 @pytest.mark.parametrize("fails", [False, True])
+def test_a_second_stop_without_a_guard_waits_for_the_first(serving, fails):
+    held, closing_now, finish = serving._held_connection, Event(), Event()
+
+    class Slow:
+        def close(self):
+            closing_now.set()
+            assert finish.wait(10)
+            held.close()
+            if fails:
+                broken_release()
+
+    serving._held_connection = Slow()
+    results = {}
+    first = Thread(target=lambda: results.update(first=serving.close(timeout=10)))
+    second = Thread(target=lambda: results.update(second=serving.close(timeout=10)))
+    first.start()
+    try:
+        assert closing_now.wait(10)
+        second.start()
+        second.join(0.2)
+        assert second.is_alive()
+        assert serving.close(timeout=0.01) is False
+    finally:
+        finish.set()
+        first.join(10)
+        if second.ident:
+            second.join(10)
+    assert results == {"first": not fails, "second": not fails}
+
+
+def test_a_stop_without_a_guard_waits_for_a_running_write(serving, database):
+    writing, finish, results = Event(), Event(), []
+
+    def slow_write():
+        with serving._transaction(write=True) as connection:
+            connection.execute("CREATE TABLE probe (value TEXT)")
+            connection.execute("INSERT INTO probe VALUES ('kept')")
+            writing.set()
+            assert finish.wait(10)
+
+    writer = Thread(target=slow_write)
+    stop = Thread(target=lambda: results.append(serving.close(timeout=10)))
+    writer.start()
+    try:
+        assert writing.wait(10)
+        stop.start()
+        stop.join(0.2)
+        assert stop.is_alive()
+        with pytest.raises(CollaborationError, match="storage_closed"):
+            write(serving)
+    finally:
+        finish.set()
+        writer.join(10)
+        if stop.ident:
+            stop.join(10)
+    assert results == [True]
+    assert not wal(database).exists()
+    assert in_main_file(database) == 1
+
+
+@pytest.mark.parametrize("fails", [False, True])
 def test_the_server_exits_with_5_when_an_idle_stop_cannot_release(
     storage, database, monkeypatch, fails
 ):
