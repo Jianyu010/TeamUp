@@ -139,7 +139,7 @@ Run all commands from the repository root. Set up the Python environment with `u
 | Weekly agent end-to-end tests | `uv run --no-sync python -m tests.scenarios.weekly --out results/weekly/agents.json` | 90 minutes | Yes, via opencode and the csi gateway |
 | Linux weekly pressure and recovery | `uv run --no-sync python -m tests.scenarios.perf --suite weekly --budget 3900` | 70 minutes | No |
 
-The Linux weekly performance job allows 90 minutes for setup, benchmarking and artifact upload. Within its 70-minute performance step, the runner has 65 minutes, leaving five minutes to stop child processes and save results. A [full Linux weekly run](https://github.com/Jianyu010/TeamUp/actions/runs/51149925091/job/157967445125) recorded 49 minutes of benchmark time. The budget caps the active benchmark and preserves an error row for every unfinished ID. Each benchmark keeps its own deadline.
+The Linux weekly performance job allows 90 minutes for setup, benchmarking and artifact upload. Within its 70-minute performance step, the runner has 65 minutes, leaving five minutes to stop child processes and save results. All 31 benchmarks passed in [35 minutes](https://github.com/Jianyu010/TeamUp/actions/runs/51162928148/job/158012637006). A run with a failing presence check took [49 minutes](https://github.com/Jianyu010/TeamUp/actions/runs/51149925091/job/157967445125). The budget caps the active benchmark and preserves an error row for every unfinished ID. Each benchmark keeps its own deadline.
 
 The `TEAMUP_RESULTS_DIR` environment variable controls where the summary goes and defaults to `results`. The `conftest.py` file writes `results/nightly/scenarios.json`. The workflow then runs `scripts/ci/results.py merge` to produce `results/nightly/summary.json`.
 
