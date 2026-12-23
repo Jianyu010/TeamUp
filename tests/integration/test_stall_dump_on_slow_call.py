@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -161,6 +162,7 @@ def test_processes_that_dump_together_all_reach_the_shared_log(tmp_path):
             child.wait(timeout=5)
             child.stderr.close()
     log = kept.read_text(encoding="utf-8")
-    for child, trigger in zip(children, triggers, strict=True):
-        dump = Path(f"{trigger}.out").read_text(encoding="utf-8")
-        assert f"--- -c, pid {child.pid}: {dump}\n" in log
+    # Not `child.pid`: a Windows virtual environment starts the real Python as another process.
+    kept_dumps = re.findall(r"^--- -c, pid \d+: (.*?\n)\n(?=--- |\Z)", log, re.DOTALL | re.MULTILINE)
+    dumps = [Path(f"{trigger}.out").read_text(encoding="utf-8") for trigger in triggers]
+    assert sorted(kept_dumps) == sorted(dumps)
