@@ -12,7 +12,17 @@
     "3 · Linux ST",
     "3 · Linux ST · 跨组件",
     "3 · Contract",
-    "3 · Install"
+    "3 · Install",
+    "3 · Windows UT · Server Members",
+    "3 · Windows UT · Server",
+    "3 · Windows UT · Client",
+    "3 · Windows UT",
+    "3 · Windows ST",
+    "3 · Windows ST · 跨组件",
+    "3 · Windows Contract",
+    "3 · Windows Install",
+    "3 · Windows JavaScript",
+    "3 · Windows Coverage"
   ],
   "protected_paths": [
     ".github/",

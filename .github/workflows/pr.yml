@@ -287,17 +287,14 @@ jobs:
           retention-days: 30
           if-no-files-found: error
 
-  # Native Windows layer 3 (docs/ci/README.md, "Windows test runs"). Informational until
-  # each check has 30 green first-attempt runs (#599).
+  # Native Windows layer 3 (docs/ci/README.md, "Windows test runs"). Required, like the
+  # Linux layer 3 jobs (#599).
 
   windows-server-members:
     name: 3 · Windows UT · Server Members
     needs: [lint, architecture]
     if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     runs-on: windows-2025
-    # Informational until PR B of #599 adds it to required_checks: a red result must not
-    # fail the CI run, because the merge gate fails every PR whose CI run fails.
-    continue-on-error: true
     timeout-minutes: 30
     defaults:
       run:
@@ -360,9 +357,6 @@ jobs:
     needs: [lint, architecture]
     if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     runs-on: windows-2025
-    # Informational until PR B of #599 adds it to required_checks: a red result must not
-    # fail the CI run, because the merge gate fails every PR whose CI run fails.
-    continue-on-error: true
     timeout-minutes: 30
     defaults:
       run:
@@ -425,9 +419,6 @@ jobs:
     needs: [lint, architecture]
     if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     runs-on: windows-2025
-    # Informational until PR B of #599 adds it to required_checks: a red result must not
-    # fail the CI run, because the merge gate fails every PR whose CI run fails.
-    continue-on-error: true
     timeout-minutes: 30
     defaults:
       run:
@@ -485,9 +476,6 @@ jobs:
     needs: [lint, architecture]
     if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     runs-on: windows-2025
-    # Informational until PR B of #599 adds it to required_checks: a red result must not
-    # fail the CI run, because the merge gate fails every PR whose CI run fails.
-    continue-on-error: true
     timeout-minutes: 30
     defaults:
       run:
@@ -545,9 +533,6 @@ jobs:
     needs: [lint, architecture]
     if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     runs-on: windows-2025
-    # Informational until PR B of #599 adds it to required_checks: a red result must not
-    # fail the CI run, because the merge gate fails every PR whose CI run fails.
-    continue-on-error: true
     timeout-minutes: 30
     defaults:
       run:
@@ -611,9 +596,6 @@ jobs:
     needs: [lint, architecture]
     if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     runs-on: windows-2025
-    # Informational until PR B of #599 adds it to required_checks: a red result must not
-    # fail the CI run, because the merge gate fails every PR whose CI run fails.
-    continue-on-error: true
     timeout-minutes: 30
     defaults:
       run:
@@ -677,9 +659,6 @@ jobs:
     needs: [lint, architecture]
     if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     runs-on: windows-2025
-    # Informational until PR B of #599 adds it to required_checks: a red result must not
-    # fail the CI run, because the merge gate fails every PR whose CI run fails.
-    continue-on-error: true
     timeout-minutes: 30
     defaults:
       run:
@@ -746,9 +725,6 @@ jobs:
     needs: [lint, architecture]
     if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     runs-on: windows-2025
-    # Informational until PR B of #599 adds it to required_checks: a red result must not
-    # fail the CI run, because the merge gate fails every PR whose CI run fails.
-    continue-on-error: true
     timeout-minutes: 30
     defaults:
       run:
@@ -806,9 +782,6 @@ jobs:
     needs: [lint, architecture]
     if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     runs-on: windows-2025
-    # Informational until PR B of #599 adds it to required_checks: a red result must not
-    # fail the CI run, because the merge gate fails every PR whose CI run fails.
-    continue-on-error: true
     timeout-minutes: 30
     defaults:
       run:
@@ -866,7 +839,6 @@ jobs:
     # treats as no verdict (docs/ci/contract.md, "Pull request Windows coverage").
     if: ${{ always() && !contains(needs.*.result, 'cancelled') && !contains(needs.*.result, 'skipped') }}
     runs-on: ubuntu-24.04
-    continue-on-error: true  # informational until #599 PR B, as above
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4

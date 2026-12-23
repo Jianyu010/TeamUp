@@ -48,6 +48,16 @@ GATE_LABELS = {
     "3 · Linux ST · 跨组件": "gate/linux-st-cross-failed",
     "3 · Contract": "gate/contract-failed",
     "3 · Install": "gate/install-failed",
+    "3 · Windows UT · Server Members": "gate/windows-ut-server-members-failed",
+    "3 · Windows UT · Server": "gate/windows-ut-server-failed",
+    "3 · Windows UT · Client": "gate/windows-ut-client-failed",
+    "3 · Windows UT": "gate/windows-ut-failed",
+    "3 · Windows ST": "gate/windows-st-failed",
+    "3 · Windows ST · 跨组件": "gate/windows-st-cross-failed",
+    "3 · Windows Contract": "gate/windows-contract-failed",
+    "3 · Windows Install": "gate/windows-install-failed",
+    "3 · Windows JavaScript": "gate/windows-javascript-failed",
+    "3 · Windows Coverage": "gate/windows-coverage-failed",
 }
 REVIEW_LABEL = "gate/ai-review-failed"
 FAILED = frozenset({"failure", "timed_out", "startup_failure"})
