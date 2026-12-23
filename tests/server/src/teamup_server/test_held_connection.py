@@ -528,9 +528,14 @@ def test_the_server_exits_with_5_when_an_idle_stop_cannot_release(
     if fails:
         monkeypatch.setattr(storage, "close", broken_release)
     monkeypatch.setattr(server_main, "_storage_guard", lambda setup: storage)
-    gateway = server_main._compose(database, {}, setup={"allow_create": True})
+    storage_close = server_main._StorageClose()
+    gateway = server_main._compose(
+        database, {}, setup={"allow_create": True}, storage_close=storage_close
+    )
     server = server_main._Server(
-        uvicorn.Config(gateway.app, host="127.0.0.1", port=0, log_level="error"), gateway
+        uvicorn.Config(gateway.app, host="127.0.0.1", port=0, log_level="error"),
+        gateway,
+        storage_close=storage_close,
     )
     stop = Thread(target=stop_once_started, args=(server,), daemon=True)
     stop.start()
@@ -554,9 +559,14 @@ def test_the_server_exits_with_5_when_a_release_never_returns(
     monkeypatch.setattr(server_main, "_storage_guard", lambda setup: storage)
     monkeypatch.setattr(server_main, "_STORAGE_CLOSE_TIMEOUT_SECONDS", 1.0)
     monkeypatch.setattr(server_main, "_STORAGE_CLOSE_WAIT_SECONDS", 1.0)
-    gateway = server_main._compose(database, {}, setup={"allow_create": True})
+    storage_close = server_main._StorageClose()
+    gateway = server_main._compose(
+        database, {}, setup={"allow_create": True}, storage_close=storage_close
+    )
     server = server_main._Server(
-        uvicorn.Config(gateway.app, host="127.0.0.1", port=0, log_level="error"), gateway
+        uvicorn.Config(gateway.app, host="127.0.0.1", port=0, log_level="error"),
+        gateway,
+        storage_close=storage_close,
     )
     stop = Thread(target=stop_once_started, args=(server,), daemon=True)
     stop.start()
