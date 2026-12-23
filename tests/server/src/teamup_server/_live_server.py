@@ -150,13 +150,14 @@ class _TimedClient(_TailClient):
     _process = None
 
     def watch(self, process, dump_trigger):
-        self._process = process
         self._dump_trigger = dump_trigger
         self._history = deque(maxlen=_REQUEST_HISTORY)
         # A test may use one client from several threads. Reports take turns, because
         # they share one trigger file, and never hold up a request that succeeds.
         self._history_lock = threading.Lock()
         self._dump_lock = threading.Lock()
+        # Last: requests and reports use the rest as soon as this is set.
+        self._process = process
 
     def send(self, request, *args, **kwargs):
         if self._process is None:

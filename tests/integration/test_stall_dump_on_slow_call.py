@@ -129,3 +129,38 @@ def test_the_windows_client_watcher_also_dumps_on_demand(tmp_path):
     # Every thread is in it: the sleeping main thread and the watcher itself.
     assert dump.count("most recent call first") >= 2
     assert "in <module>" in dump and "in dump" in dump
+
+
+def test_processes_that_dump_together_all_reach_the_shared_log(tmp_path):
+    kept = tmp_path / "stalls.log"
+    triggers = [tmp_path / f"child-{index}.stall-dump" for index in range(6)]
+    children = []
+    try:
+        for trigger in triggers:
+            children.append(subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(60)"],
+                env=minimal_env({
+                    "PYTHONPATH": str(test_loop._ON_DEMAND_WATCH),
+                    "TEAMUP_TEST_SERVER_STALL_DUMP": "1",
+                    "TEAMUP_TEST_SERVER_STALL_TRIGGER": str(trigger),
+                    "TEAMUP_TEST_STALL_DUMP_LOG": str(kept),
+                }),
+                stderr=subprocess.PIPE, text=True,
+            ))
+        for child in children:
+            assert "stall-watch armed: on demand" in child.stderr.readline()
+        for trigger in triggers:
+            trigger.touch()
+        deadline = time.monotonic() + PROCESS_START_TIMEOUT
+        while any(map(Path.exists, triggers)) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not any(map(Path.exists, triggers))
+    finally:
+        for child in children:
+            child.kill()
+            child.wait(timeout=5)
+            child.stderr.close()
+    log = kept.read_text(encoding="utf-8")
+    for child, trigger in zip(children, triggers, strict=True):
+        dump = Path(f"{trigger}.out").read_text(encoding="utf-8")
+        assert f"--- -c, pid {child.pid}: {dump}\n" in log

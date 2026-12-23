@@ -16,11 +16,31 @@ import os
 import sys
 import threading
 import time
+from contextlib import contextmanager
 
 FLAG = "TEAMUP_TEST_SERVER_STALL_DUMP"
 TRIGGER_ENV = "TEAMUP_TEST_SERVER_STALL_TRIGGER"
 LOG_ENV = "TEAMUP_TEST_STALL_DUMP_LOG"
 POLL_SECONDS = 0.05
+
+
+@contextmanager
+def turn(kept):
+    """Let one process append at a time: Windows seeks to the end, then writes."""
+    if sys.platform != "win32":
+        yield
+        return
+    import msvcrt
+
+    with open(f"{kept}.lock", "a+b") as lock:
+        # Waits up to ten seconds. Windows releases it if this process is killed.
+        lock.seek(0)
+        msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        try:
+            yield
+        finally:
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
 
 
 def dump(trigger):
@@ -40,7 +60,7 @@ def dump(trigger):
         with open(f"{trigger}.out", encoding="utf-8") as output:
             text = f"--- {program}, pid {os.getpid()}: {output.read()}\n"
         # One write, because several processes append to this file.
-        with open(kept, "a", encoding="utf-8") as log:
+        with turn(kept), open(kept, "a", encoding="utf-8") as log:
             log.write(text)
 
 
