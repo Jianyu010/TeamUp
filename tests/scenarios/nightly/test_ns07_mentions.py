@@ -20,7 +20,7 @@ def notifications_cli(dev):
             "TEAMUP_BINDING_KEY": dev.binding_key,
         },
         cwd=ROOT,
-        timeout=30,
+        timeout=allow(30),
     )
     assert out.returncode == 0, out.stderr
     return json.loads(out.stdout)["notifications"]

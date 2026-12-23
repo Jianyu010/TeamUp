@@ -128,7 +128,7 @@ def test_account_login_and_disable(ws):
         text=True,
         env=clean_env() | env,
         cwd=ROOT,
-        timeout=30,
+        timeout=allow(30),
     )
     assert out.returncode == 0, out.stderr
     argv, env = server_cli(server, "list")
@@ -138,7 +138,7 @@ def test_account_login_and_disable(ws):
         text=True,
         env=clean_env() | env,
         cwd=ROOT,
-        timeout=30,
+        timeout=allow(30),
     )
     # Disabling deletes the live account row and keeps only a revocation entry
     # (account-login-v1.md, #293), so the account no longer lists at all.

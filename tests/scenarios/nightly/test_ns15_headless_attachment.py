@@ -47,7 +47,7 @@ def launch(developer, profile, state):
         [str(developer.bin_dir / "python"), "-I", str(ROOT / "client/macos/desktop/launch.py"),
          "--client", str(developer.bin_dir / "teamup-client"),
          "--config", str(profile), "--state-dir", str(state)],
-        env=clean_env(), capture_output=True, text=True, timeout=30,
+        env=clean_env(), capture_output=True, text=True, timeout=allow(30),
     )
 
 

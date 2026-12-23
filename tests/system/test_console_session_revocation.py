@@ -277,12 +277,12 @@ def test_a_write_held_at_the_check_is_not_applied(ws, before):
             stack.relay.pause_exchange(CHECK, before=before) as paused,
         ):
             write = pool.submit(post, console, WAKE, {"enabled": False})
-            assert paused.reached.wait(5), "the write did not ask about the account"
+            assert paused.reached.wait(allow(5)), "the write did not ask about the account"
             revoke(stack, "administrator reset")
             # An answer from before the revocation is asked for again once it is a second old.
             sleep(1)
             paused.release.set()
-            assert_signed_out(write.result(timeout=9))
+            assert_signed_out(write.result(timeout=allow(9)))
         console_login(console, stack.account, stack.password)
         assert console.get(WAKE).json() == {"state": "ready", "enabled": True}
 
@@ -296,11 +296,11 @@ def test_a_write_never_reuses_a_check_that_started_before_it(ws):
         ):
             # The Server has confirmed the account, and that answer is still on its way.
             poll = pool.submit(console.get, "/api/workspace")
-            assert paused.reached.wait(5)
+            assert paused.reached.wait(allow(5))
             revoke(stack, "disabled account")
             assert_signed_out(post(console, WAKE, {"enabled": False}))
             paused.release.set()
-            assert_signed_out(poll.result(timeout=9))
+            assert_signed_out(poll.result(timeout=allow(9)))
 
 
 def test_an_answer_in_progress_is_discarded(ws):
@@ -313,11 +313,11 @@ def test_an_answer_in_progress_is_discarded(ws):
             stack.relay.pause_exchange(f"/v1/rooms/{room}/tasks") as paused,
         ):
             late = pool.submit(console.get, "/api/tasks", params={"room": room})
-            assert paused.reached.wait(5)
+            assert paused.reached.wait(allow(5))
             revoke(stack)
             assert_signed_out(post(console, WAKE, {"enabled": False}))
             paused.release.set()
-            assert_signed_out(late.result(timeout=9))
+            assert_signed_out(late.result(timeout=allow(9)))
 
 
 def test_workspace_polling_checks_at_most_once_every_five_seconds(ws):
@@ -500,7 +500,7 @@ def test_an_attached_console_shares_the_sign_in(ws):
         argv, env = command("client", stack.first_reader.bin_dir)
         result = run_process(
             [*argv, "console-endpoint", "--config", str(stack.first_reader.config_path)],
-            env=clean_env() | env, capture_output=True, text=True, timeout=30,
+            env=clean_env() | env, capture_output=True, text=True, timeout=allow(30),
         )
         assert result.returncode == 0, result.stderr
         url = urlsplit(result.stdout.splitlines()[0])
@@ -536,7 +536,7 @@ def test_the_windows_launcher_reopens_a_revoked_console(ws):
                     "--config", str(developer.config_path), "--state-dir", str(state),
                 ],
                 env=clean_env() | command("client")[1],
-                capture_output=True, text=True, timeout=30,
+                capture_output=True, text=True, timeout=allow(30),
             )
             assert result.returncode == 0, result.stderr
             return result.stdout.strip()

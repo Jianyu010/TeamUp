@@ -46,7 +46,7 @@ def send_racing_with_removal(stack, room, *, send_first):
                     tool(agent, "send_message", error=expected, **arguments)
                 )
                 try:
-                    assert await asyncio.to_thread(pause.reached.wait, 5), (
+                    assert await asyncio.to_thread(pause.reached.wait, allow(5)), (
                         "Client did not dispatch the durable send"
                     )
                     api.call(
@@ -99,7 +99,7 @@ def test_send_before_removal_with_lost_reply(stack):
 
 
 def local_process(argv, **kwargs):
-    completed = run_process(argv, capture_output=True, text=True, timeout=20, **kwargs)
+    completed = run_process(argv, capture_output=True, text=True, timeout=allow(20), **kwargs)
     assert completed.returncode == 0, completed.stderr[-1000:]
 
 

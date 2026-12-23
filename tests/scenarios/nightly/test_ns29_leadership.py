@@ -58,7 +58,7 @@ def run(ws, steps, accounts, *, timeout=120, before=None):
             await crew.admin()
             await steps(crew, extra) if before else await steps(crew)
 
-    asyncio.run(asyncio.wait_for(scenario(), timeout))
+    asyncio.run(asyncio.wait_for(scenario(), allow(timeout)))
 
 
 def ids(*members):

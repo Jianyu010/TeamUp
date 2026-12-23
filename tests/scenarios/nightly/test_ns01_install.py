@@ -25,7 +25,7 @@ def run(bin_dir, script, *args, **kwargs):
         text=True,
         env=clean_env(),
         cwd="/",
-        timeout=60,
+        timeout=allow(60),
         **kwargs,
     )
 
@@ -42,7 +42,7 @@ def imported_from(bin_dir, module):
         text=True,
         env=clean_env(),
         cwd="/",
-        timeout=60,
+        timeout=allow(60),
         check=True,
     )
     return Path(out.stdout.strip())
@@ -105,7 +105,7 @@ def test_install_each_package(workspace_venv):
             capture_output=True,
             text=True,
             env=clean_env(),
-            timeout=60,
+            timeout=allow(60),
             stdin=subprocess.DEVNULL,
         )
         assert bare.returncode != 0 and "TEAMUP_SOCKET" in bare.stderr

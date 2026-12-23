@@ -13,6 +13,7 @@ from tests._env import PROCESS_START_TIMEOUT
 from tests.scenarios._stack import (
     ROOT,
     Developer,
+    allow,
     clean_env,
     command,
     run_process,
@@ -38,7 +39,7 @@ def account_cli(server, *args, password=None):
         text=True,
         env=clean_env() | env,
         cwd=ROOT,
-        timeout=30,
+        timeout=allow(30),
     )
     assert result.returncode == 0, result.stderr
 

@@ -56,7 +56,7 @@ def allow_dm_sender(developer, binding_index, sender_id):
         env=clean_env() | env,
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=allow(30),
     )
     assert result.returncode == 0, result.stderr
 

@@ -26,7 +26,7 @@ def sessions(dev, bin_dir):
         text=True,
         env=clean_env() | env,
         cwd=ROOT,
-        timeout=30,
+        timeout=allow(30),
     )
     assert out.returncode == 0, out.stderr
     return json.loads(out.stdout)["sessions"]
@@ -126,7 +126,7 @@ def test_client_refuses_a_shared_folder(ws):
         capture_output=True,
         text=True,
         env=clean_env(),
-        timeout=30,
+        timeout=allow(30),
         check=False,
     )
     assert granted.returncode == 0, granted.stdout + granted.stderr

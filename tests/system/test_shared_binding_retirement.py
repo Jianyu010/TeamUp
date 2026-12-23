@@ -35,7 +35,7 @@ def manage_member(developer, action, *args):
         env=clean_env() | env,
         capture_output=True,
         text=True,
-        timeout=10,
+        timeout=allow(10),
     )
     assert result.returncode == 0, result.stderr
     return json.loads(result.stdout)
