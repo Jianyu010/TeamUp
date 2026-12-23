@@ -13,13 +13,16 @@ from tests._env import PROCESS_START_TIMEOUT
 from tests.scenarios._stack import (
     ROOT,
     Developer,
-    allow,
     clean_env,
     command,
     run_process,
     run_with_tty,
     wait_for,
 )
+
+# How long a page may take to show something. It is above the 18 s the Console allows a
+# read (CONSOLE_REQUEST_SECONDS), so a slow answer is shown, not reported as a stuck page.
+PAGE_WAIT_MS = 21_000
 
 
 def account_cli(server, *args, password=None):
@@ -187,8 +190,8 @@ def browser_page(*origins, redact=(), required=False):
             )
             pages = _record(context)
             page = context.new_page()
-            page.set_default_timeout(allow(8000))
-            sync_api.expect.set_options(timeout=allow(8000))
+            page.set_default_timeout(PAGE_WAIT_MS)
+            sync_api.expect.set_options(timeout=PAGE_WAIT_MS)
             yield page, sync_api.expect
         except (sync_api.Error, AssertionError) as exc:
             trace = "\n".join(
