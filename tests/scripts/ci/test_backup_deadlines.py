@@ -38,7 +38,8 @@ def test_real_sqlite_deadline_message(tmp_path, script):
         ]
     # Exercise the tools' actual exception handling and stderr, including the prefix.
     with pytest.raises(TimeoutError) as caught:
-        recovery._run_cli(script, *args, "--timeout-seconds", "1e-12")
+        # Too small to change the clock's value, so it has passed even if the clock never ticks.
+        recovery._run_cli(script, *args, "--timeout-seconds", "1e-300")
     assert ran_out_of_time(caught.value)
     assert not destination.exists()
 
