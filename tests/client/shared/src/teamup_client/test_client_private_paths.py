@@ -125,6 +125,8 @@ def test_a_linked_folder_is_refused():
     folder = _localappdata_folder()
     target = folder / "target"
     target.mkdir()
+    sentinel = target / "keep.txt"
+    sentinel.write_text("keep", encoding="utf-8")
     link = folder / "link"
     try:
         # A junction needs no special rights, unlike a directory symlink.
@@ -136,11 +138,16 @@ def test_a_linked_folder_is_refused():
             env=minimal_env(),
         )
         assert made.returncode == 0, made.stdout + made.stderr
+        assert link.is_junction()
         with pytest.raises(PrivatePathError) as error:
             require_private_path(link, directory=True)
         assert error.value.category == "private_path_reparse"
+        # Nothing was created or changed through the junction.
+        assert link.is_junction()
+        assert sorted(path.name for path in target.iterdir()) == ["keep.txt"]
+        assert sentinel.read_text(encoding="utf-8") == "keep"
     finally:
-        if link.exists():
+        if link.is_junction():
             os.rmdir(link)
         shutil.rmtree(folder, ignore_errors=True)
 
