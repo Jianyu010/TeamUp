@@ -101,7 +101,7 @@ def after_the_poll_interval():
     sleep(5.1)
 
 
-def read_within(path, timeout=2.0):
+def read_within(path, timeout=2.0, read=None):
     """Read a profile file, waiting briefly for a handle that outlives its process.
 
     On Windows the token scan can hit a ``PermissionError`` on
@@ -118,16 +118,25 @@ def read_within(path, timeout=2.0):
 
     A file that stays locked past the deadline is a real leak: this fails
     instead of skipping the file, so the token check keeps covering every file
-    in the profile.
+    in the profile. ``read`` lets a test supply the read itself instead of
+    reaching into the path class.
     """
-    deadline = monotonic() + timeout
+    read = path.read_bytes if read is None else read
+    started = monotonic()
+    deadline = started + timeout
     while True:
         try:
-            return path.read_bytes()
+            data = read()
         except PermissionError:
             if monotonic() >= deadline:
                 raise
             sleep(0.05)
+        else:
+            waited = monotonic() - started
+            if waited > 0.05:
+                # How long Windows took to release the handle, for future runs.
+                print(f"waited {waited:.2f}s for {path.name}")
+            return data
 
 
 def test_a_file_that_stays_locked_fails_the_token_scan_instead_of_being_skipped(tmp_path):
@@ -135,16 +144,11 @@ def test_a_file_that_stays_locked_fails_the_token_scan_instead_of_being_skipped(
     path = tmp_path / "client.sock.lock"
     path.write_bytes(b"held")
 
-    def locked(self):
+    def locked():
         raise PermissionError(13, "Permission denied")
 
-    original = type(path).read_bytes
-    type(path).read_bytes = locked
-    try:
-        with pytest.raises(PermissionError):
-            read_within(path, timeout=0.2)
-    finally:
-        type(path).read_bytes = original
+    with pytest.raises(PermissionError):
+        read_within(path, timeout=0.2, read=locked)
     # The scan still reads the file once the handle is gone.
     assert read_within(path) == b"held"
 
