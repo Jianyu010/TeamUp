@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -23,6 +24,9 @@ from test_loop import (
 )
 
 from tests._env import PROCESS_START_TIMEOUT, isolated_home, minimal_env
+
+# A value held by the blocked frames. A dump must name the frames, never this.
+PRIVATE_NAME = "planted-private-name"
 
 
 class _Failed(Exception):
@@ -49,7 +53,7 @@ async def run(root, port):
             )
             with closing(connect(database)) as blocker:
                 blocker.execute("BEGIN IMMEDIATE")
-                call = asyncio.create_task(tool(agent, "create_room", name="Stalled"))
+                call = asyncio.create_task(tool(agent, "create_room", name=PRIVATE_NAME))
                 # Inside the Server's 5 s busy timeout, so the call then succeeds.
                 await asyncio.sleep(2.5)
                 blocker.rollback()
@@ -58,8 +62,10 @@ async def run(root, port):
 
 
 def test_a_slow_tool_call_puts_the_blocked_server_frame_in_the_report(
-    monkeypatch, capsys
+    monkeypatch, capsys, tmp_path
 ):
+    kept = tmp_path / "stalls.log"
+    monkeypatch.setenv("TEAMUP_TEST_STALL_DUMP_LOG", str(kept))
     monkeypatch.setenv("TEAMUP_TEST_SERVER_STALL_DUMP", "1")
     monkeypatch.setattr(test_loop, "STALL_DUMP_AFTER", 1.0)
     short = None if sys.platform == "win32" else "/tmp"  # Unix socket path limit
@@ -76,6 +82,14 @@ def test_a_slow_tool_call_puts_the_blocked_server_frame_in_the_report(
     assert "asking 2 processes for stacks" in report
     assert "in _transaction" in report
     assert "in submit_room_command" in report
+    assert PRIVATE_NAME not in report
+    # A test that recovers and passes shows no output, so the file is what remains.
+    log = kept.read_text(encoding="utf-8")
+    assert "=== tests/integration/test_stall_dump_on_slow_call.py::test_a_slow_tool_call" in log
+    assert "teamup_create_room still running after 1s" in log
+    assert "--- -m teamup_server.main" in log and "--- -m teamup_client.main" in log
+    assert "in submit_room_command" in log
+    assert PRIVATE_NAME not in log
 
 
 def test_processes_are_not_watched_without_the_flag(monkeypatch, tmp_path):
@@ -85,6 +99,20 @@ def test_processes_are_not_watched_without_the_flag(monkeypatch, tmp_path):
         assert test_loop._STALL_TRIGGERS == []
         assert child.wait(timeout=PROCESS_START_TIMEOUT) == 0
     assert "stall-watch" not in log.read_text(encoding="utf-8")
+
+
+IDLE = "import sys; sys.stdin.read()"  # exits once its input is closed
+
+
+def stop(child):
+    """Killing a Windows virtual environment's Python would leave the real one running."""
+    child.stdin.close()
+    try:
+        child.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        child.wait(timeout=5)
+    child.stderr.close()
 
 
 def test_the_windows_client_watcher_also_dumps_on_demand(tmp_path):
@@ -98,8 +126,8 @@ def test_the_windows_client_watcher_also_dumps_on_demand(tmp_path):
         "TEAMUP_TEST_SERVER_STALL_TRIGGER": str(trigger),
     })
     child = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(60)"],
-        env=env, stderr=subprocess.PIPE, text=True,
+        [sys.executable, "-c", IDLE],
+        env=env, stdin=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
     try:
         assert "stall-watch armed: on demand" in child.stderr.readline()
@@ -109,8 +137,42 @@ def test_the_windows_client_watcher_also_dumps_on_demand(tmp_path):
             time.sleep(0.05)
         assert not trigger.exists()
     finally:
-        child.kill()
-        child.wait(timeout=5)
-        child.stderr.close()
+        stop(child)
     dump = Path(f"{trigger}.out").read_text(encoding="utf-8")
-    assert "most recent call first" in dump
+    # Every thread is in it: the sleeping main thread and the watcher itself.
+    assert dump.count("most recent call first") >= 2
+    assert "in <module>" in dump and "in dump" in dump
+
+
+def test_processes_that_dump_together_all_reach_the_shared_log(tmp_path):
+    kept = tmp_path / "stalls.log"
+    triggers = [tmp_path / f"child-{index}.stall-dump" for index in range(6)]
+    children = []
+    try:
+        for trigger in triggers:
+            children.append(subprocess.Popen(
+                [sys.executable, "-c", IDLE],
+                env=minimal_env({
+                    "PYTHONPATH": str(test_loop._ON_DEMAND_WATCH),
+                    "TEAMUP_TEST_SERVER_STALL_DUMP": "1",
+                    "TEAMUP_TEST_SERVER_STALL_TRIGGER": str(trigger),
+                    "TEAMUP_TEST_STALL_DUMP_LOG": str(kept),
+                }),
+                stdin=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            ))
+        for child in children:
+            assert "stall-watch armed: on demand" in child.stderr.readline()
+        for trigger in triggers:
+            trigger.touch()
+        deadline = time.monotonic() + PROCESS_START_TIMEOUT
+        while any(map(Path.exists, triggers)) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not any(map(Path.exists, triggers))
+    finally:
+        for child in children:
+            stop(child)
+    log = kept.read_text(encoding="utf-8")
+    # Not `child.pid`: a Windows virtual environment starts the real Python as another process.
+    kept_dumps = re.findall(r"^--- -c, pid \d+: (.*?\n)\n(?=--- |\Z)", log, re.DOTALL | re.MULTILINE)
+    dumps = [Path(f"{trigger}.out").read_text(encoding="utf-8") for trigger in triggers]
+    assert sorted(kept_dumps) == sorted(dumps)

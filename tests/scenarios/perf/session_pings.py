@@ -4,7 +4,7 @@ import asyncio
 import json
 import sys
 import time
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, ExitStack
 from functools import partial
 
 from teamup_client.ipc import ClientError, attach, call
@@ -197,17 +197,20 @@ async def _point(ws, count, pings, timeout, poll_interval):
     # builds its driver list when it starts, so the receiver has to run first.
     windows = sys.platform == "win32"
     sessions = []
-    receiver = None
-    if windows:
-        sessions = [DshSession(f"session-{index}") for index in range(count)]
-        state = client.directory / "wake-state.json"
-        receiver = DshReceiver(
-            state,
-            {session.session_id: session.received.append for session in sessions},
-        )
-        receiver.start()
-        config["dsh_state"] = str(state)
-    try:
+    # Every stop runs, last added first, even if an earlier one fails.
+    with ExitStack() as cleanup:
+        if windows:
+            sessions = [DshSession(f"session-{index}") for index in range(count)]
+            state = client.directory / "wake-state.json"
+            receiver = DshReceiver(
+                state,
+                {session.session_id: session.received.append for session in sessions},
+            )
+            cleanup.callback(receiver.stop)
+            receiver.start()
+            config["dsh_state"] = str(state)
+        cleanup.callback(server.stop)
+        cleanup.callback(client.stop)
         assert_isolated_drivers(
             config, ("claude-code", "dsh") if windows else ("claude-code",)
         )
@@ -289,11 +292,6 @@ async def _point(ws, count, pings, timeout, poll_interval):
                 raise _LoadPointFailure("a daemon exited during the load")
             if any(connection.is_set() for connection in connections):
                 raise _LoadPointFailure("a session lost its IPC attachment")
-    finally:
-        client.stop()
-        server.stop()
-        if receiver is not None:
-            receiver.stop()
 
     labels = {"sessions": count, "pings": pings, "rooms": len(rooms)}
     return [
