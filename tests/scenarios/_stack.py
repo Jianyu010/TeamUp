@@ -158,7 +158,7 @@ def create_venv(venv):
         capture_output=True,
         text=True,
         env=clean_env(real_home=True),
-        timeout=120,
+        timeout=allow(120),
     )
     assert created.returncode == 0, created.stderr[-1500:]
     return venv_python(venv)
@@ -172,7 +172,7 @@ def pip_install(venv, requirements, *options):
         capture_output=True,
         text=True,
         env=clean_env(real_home=True),
-        timeout=600,
+        timeout=allow(600),
         cwd=ROOT,
     )
     assert installed.returncode == 0, installed.stderr[-1500:]
@@ -191,7 +191,7 @@ def build_wheels(
             capture_output=True,
             text=True,
             env=clean_env(real_home=True),
-            timeout=300,
+            timeout=allow(300),
             cwd=ROOT,
         )
         assert built.returncode == 0, built.stderr[-1500:]
@@ -239,10 +239,10 @@ class Proc:
         if self.child.poll() is None:
             self.child.terminate()
             try:
-                self.child.wait(timeout=8)
+                self.child.wait(timeout=allow(8))
             except subprocess.TimeoutExpired:
                 self.child.kill()
-                self.child.wait(timeout=5)
+                self.child.wait(timeout=allow(5))
         self._output.close()
 
     def text(self):
@@ -267,7 +267,7 @@ def scenario_temp_dir(prefix):
             capture_output=True,
             text=True,
             env=clean_env() | env,
-            timeout=60,
+            timeout=allow(60),
         )
         if result.returncode != 0:
             raise AssertionError(
@@ -335,7 +335,7 @@ def make_certificate(directory):
             "subjectAltName=IP:127.0.0.1,DNS:localhost",
         ],
         capture_output=True,
-        timeout=60,
+        timeout=allow(60),
     )
     if result.returncode != 0 or not cert.exists():
         return None
@@ -522,7 +522,7 @@ def accounts_cli(db, *args, password=None, bin_dir=None):
         assert status == 0, output.replace(password, "[redacted]")[-1500:]
         return
     result = run_process(
-        argv, capture_output=True, text=True, env=clean_env() | env, timeout=60
+        argv, capture_output=True, text=True, env=clean_env() | env, timeout=allow(60)
     )
     assert result.returncode == 0, result.stderr[-1500:]
 
@@ -786,6 +786,7 @@ def _wait_for_windows_client(
 
     async def attempt():
         nonlocal last, answered
+        answered = None  # An earlier attempt may have reached another endpoint.
         stamp = _endpoint_stamp(path)
         if stamp is None:
             return _ReadinessFailure.MISSING
@@ -925,7 +926,7 @@ class Developer:
             text=True,
             env=clean_env() | env,
             cwd=ROOT,
-            timeout=60,
+            timeout=allow(60),
             check=True,
         ).stdout
         binding = json.loads(out)
@@ -968,7 +969,7 @@ class Developer:
             text=True,
             env=clean_env() | env,
             cwd=ROOT,
-            timeout=60,
+            timeout=allow(60),
             check=False,
         )
         assert result.returncode == 0, result.stderr

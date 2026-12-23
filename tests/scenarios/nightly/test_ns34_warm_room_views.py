@@ -12,6 +12,7 @@ from tests.scenarios._desktop_renderer import (
     view_on_next_frame,
 )
 from tests.scenarios._scenario_browser import browser_page
+from tests.scenarios._stack import allow
 
 ORIGIN = "http://127.0.0.1:41831"
 ALPHA = "3606be57-6b1e-43bf-b45a-0692d72ba03a"
@@ -228,7 +229,7 @@ def test_delayed_preview_cannot_change_the_visible_room():
         # The next preview includes Beta's update only after the held result completes.
         page.evaluate('window.dispatchEvent(new Event("focus"))')
         expect(page.get_by_text("Beta message 41", exact=True)).to_be_visible(
-            timeout=15000
+            timeout=allow(15000)
         )
         expect(page.locator("#messages")).not_to_contain_text("Alpha message")
         assert not page.evaluate("window.wrongRoomRendered")

@@ -128,7 +128,7 @@ class FocusedServer:
         )
         self._server = uvicorn.Server(config)
         self._serving = asyncio.create_task(self._server.serve())
-        async with asyncio.timeout(20):
+        async with asyncio.timeout(allow(20)):
             while not self._server.started:
                 if self._serving.done():
                     await self._serving

@@ -7,14 +7,18 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
 
+import pytest
+
 from tests._env import minimal_env
+from tests.scenarios._shared_files import read_text, write_text
+from tests.scenarios._stack import allow
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scenarios" / "_binding_codex.py"
 
 
 def test_concurrent_codex_appends_keep_every_record(tmp_path):
     workers, per_worker = 8, 160
-    start = Barrier(workers, timeout=30)
+    start = Barrier(workers, timeout=allow(30))
 
     def submit(worker):
         requests = []
@@ -33,7 +37,7 @@ def test_concurrent_codex_appends_keep_every_record(tmp_path):
             text=True,
             capture_output=True,
             env=minimal_env(home=tmp_path / f"home-{worker}"),
-            timeout=60,
+            timeout=allow(60),
             check=True,
         )
         replies = [json.loads(line) for line in result.stdout.splitlines()]
@@ -80,3 +84,42 @@ def test_concurrent_codex_appends_keep_every_record(tmp_path):
         )
         for row in read_log("submissions.jsonl")
     } == expected
+
+
+HOLD = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from _shared_files import writer_lock
+path = Path(sys.argv[2])
+with writer_lock(path), path.open() as turn:
+    print("open", flush=True)
+    sys.stdin.readline()
+    print(turn.read())
+"""
+
+
+def test_a_turn_changes_only_after_the_fake_codex_has_read_it(tmp_path):
+    # Windows refuses to replace a file that another process has open.
+    turn = tmp_path / "turn-1"
+    write_text(turn, "inProgress")
+    reader = subprocess.Popen(
+        [sys.executable, "-c", HOLD, str(SCRIPT.parent), str(turn)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+        env=minimal_env(home=tmp_path),
+    )
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            assert reader.stdout.readline() == "open\n"
+            written = pool.submit(write_text, turn, "completed")
+            with pytest.raises(TimeoutError):
+                written.result(timeout=0.5)
+            seen, _ = reader.communicate("\n", timeout=30)
+            written.result(timeout=30)
+        finally:
+            reader.kill()
+            reader.wait()
+    assert seen == "inProgress\n"
+    assert read_text(turn) == "completed"

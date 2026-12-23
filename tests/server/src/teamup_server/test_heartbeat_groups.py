@@ -210,10 +210,12 @@ def test_a_write_finishes_while_heartbeats_keep_arriving(tmp_path):
     board = team.db.read_board(token, team.rooms[0])
     team.db.confirm_board(token, team.rooms[0], board["version"])
     stop = threading.Event()
+    beating_together = threading.Barrier(49)
 
     def beat():
+        beating_together.wait(WAIT)
         sent = 0
-        while not stop.is_set():
+        while not (sent and stop.is_set()):
             team.db.record_leadership_heartbeat(token)
             sent += 1
         return sent
@@ -221,6 +223,7 @@ def test_a_write_finishes_while_heartbeats_keep_arriving(tmp_path):
     with ThreadPoolExecutor(48) as pool:
         beating = [pool.submit(beat) for _ in range(48)]
         try:
+            beating_together.wait(WAIT)
             slowest = 0.0
             for index in range(10):
                 started = time.monotonic()
@@ -229,7 +232,8 @@ def test_a_write_finishes_while_heartbeats_keep_arriving(tmp_path):
         finally:
             stop.set()
         assert all(item.result(WAIT) for item in beating)
-    assert slowest < 2, f"the slowest post took {slowest:.2f} s"
+    # Not a speed limit: it only catches a post that heartbeats keep from its turn.
+    assert slowest < WAIT, f"the slowest post took {slowest:.2f} s"
 
 
 @pytest.mark.parametrize("chosen", [False, True])

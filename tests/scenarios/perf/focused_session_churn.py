@@ -12,6 +12,7 @@ from teamup_client.ipc import ClientError
 from teamup_client.ipc import call as ipc_call
 
 from tests.scenarios import _results, _stack
+from tests.scenarios.perf import _http
 from tests.scenarios.perf.benchmarks import metric, ms
 
 BENCHMARK = "NP-20"
@@ -330,6 +331,7 @@ async def focused_session_churn(ws, quick, profile):
                 "Authorization": f"Bearer {developer.bindings[0]['member_token']}"
             },
             timeout=_stack.allow(10),
+            limits=_http.limits(),
             trust_env=False,
         ) as api,
     ):

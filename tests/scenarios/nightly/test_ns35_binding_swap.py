@@ -10,7 +10,8 @@ import pytest
 from tests.scenarios._binding_handoff import Installation
 from tests.scenarios._focused_rooms import FocusedApi, FocusedServer, RoomClock
 from tests.scenarios._scenario_browser import account_cli
-from tests.scenarios._stack import new_secret, wait_for, wake_prompts
+from tests.scenarios._shared_files import write_text
+from tests.scenarios._stack import allow, new_secret, wait_for, wake_prompts
 from tests.scenarios._wake import receiving_harness
 
 
@@ -98,7 +99,7 @@ def test_five_pings_follow_the_member_after_remote_takeover(ws, mode):
                     await asyncio.to_thread(old.stop)
                     await asyncio.to_thread(new.stop)
 
-    asyncio.run(asyncio.wait_for(run(), 100))
+    asyncio.run(asyncio.wait_for(run(), allow(100)))
 
 
 async def handoff(
@@ -130,7 +131,7 @@ async def handoff(
         return [row for row in old.codex_log() if row["operation"] == "wake"]
 
     def set_turn_state(wake, status):
-        (old.directory / f"turn-{wake['submission_id']}").write_text(status)
+        write_text(old.directory / f"turn-{wake['submission_id']}", status)
 
     first = await ping(1)
     await asyncio.to_thread(wait_for, wakes, old.proc, 15, "first Codex submission")

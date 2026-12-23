@@ -21,6 +21,10 @@ from tests.scenarios._stack import (
     wait_for,
 )
 
+# How long a page may take to show something. It is above the 18 s the Console allows a
+# read (CONSOLE_REQUEST_SECONDS), so a slow answer is shown, not reported as a stuck page.
+PAGE_WAIT_MS = 21_000
+
 
 def account_cli(server, *args, password=None):
     argv, env = command("server", server.bin_dir)
@@ -35,7 +39,7 @@ def account_cli(server, *args, password=None):
         text=True,
         env=clean_env() | env,
         cwd=ROOT,
-        timeout=30,
+        timeout=allow(30),
     )
     assert result.returncode == 0, result.stderr
 
@@ -106,9 +110,18 @@ def console_login(console, username, password):
     assert set(response.json()) == {"state"}
 
 
-def _record(page):
-    """Keep the page's last events for a failure message: no bodies, headers or queries."""
-    events, began = [], time.monotonic()
+def _record(context):
+    """Keep each page's last events for a failure message: no bodies, headers or queries.
+
+    Returns one function per page. It gives the page's lines, with unanswered requests last.
+    """
+    pages = []
+    context.on("page", lambda page: pages.append(_record_page(page)))
+    return pages
+
+
+def _record_page(page):
+    events, waiting, began = [], {}, time.monotonic()
 
     def note(text):
         # Chromium puts whole URLs in its own messages, and scripts can log them too.
@@ -118,13 +131,28 @@ def _record(page):
 
     page.on("console", lambda message: note(f"console {message.type}: {message.text}"))
     page.on("pageerror", lambda error: note(f"page error: {error}"))
-    page.on("requestfailed", lambda request: note(
-        f"failed {request.method} {urlsplit(request.url).path}: {request.failure}"
-    ))
-    page.on("response", lambda response: note(
-        f"{response.status} {response.request.method} {urlsplit(response.url).path}"
-    ))
-    return events
+    def asked(request):
+        waiting[request] = time.monotonic() - began
+
+    def failed(request):
+        waiting.pop(request, None)
+        note(f"failed {request.method} {urlsplit(request.url).path}: {request.failure}")
+
+    def answered(response):
+        waiting.pop(response.request, None)
+        note(f"{response.status} {response.request.method} {urlsplit(response.url).path}")
+
+    page.on("request", asked)
+    page.on("requestfailed", failed)
+    page.on("response", answered)
+
+    def lines():
+        return events + [
+            f"  no answer since {since:.2f}s: {request.method} {urlsplit(request.url).path}"
+            for request, since in waiting.items()
+        ]
+
+    return lines
 
 
 @contextmanager
@@ -149,7 +177,7 @@ def browser_page(*origins, redact=(), required=False):
             ):
                 pytest.skip("Playwright Chromium is not installed")
             raise
-        events = ()  # The page may never open.
+        pages = ()  # No page may ever open.
         try:
             context = browser.new_context(viewport={"width": 1400, "height": 900})
             allowed = tuple(origin.rstrip("/") + "/" for origin in origins)
@@ -161,13 +189,17 @@ def browser_page(*origins, redact=(), required=False):
                     else route.abort()
                 ),
             )
+            pages = _record(context)
             page = context.new_page()
-            events = _record(page)
-            page.set_default_timeout(allow(8000))
-            sync_api.expect.set_options(timeout=allow(8000))
+            page.set_default_timeout(PAGE_WAIT_MS)
+            sync_api.expect.set_options(timeout=PAGE_WAIT_MS)
             yield page, sync_api.expect
         except (sync_api.Error, AssertionError) as exc:
-            trace = "\n".join(("Last page events:", *events))
+            trace = "\n".join(
+                line
+                for number, lines in enumerate(pages, 1)
+                for line in (f"Last events of page {number}:", *lines())
+            )
             detail = str(exc)
             for value in redact:
                 detail = detail.replace(value, "[redacted]")

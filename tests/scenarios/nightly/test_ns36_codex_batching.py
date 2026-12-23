@@ -11,8 +11,10 @@ import pytest
 from tests.scenarios._binding_handoff import Installation
 from tests.scenarios._focused_rooms import FocusedApi
 from tests.scenarios._scenario_browser import account_cli
+from tests.scenarios._shared_files import write_text
 from tests.scenarios._stack import (
     Server,
+    allow,
     new_secret,
     run_process,
     wait_for,
@@ -199,7 +201,7 @@ def test_codex_batch_growth_and_recovery(ws, outcome):
                 await asyncio.to_thread(old.stop)
 
     try:
-        asyncio.run(asyncio.wait_for(run(), 100))
+        asyncio.run(asyncio.wait_for(run(), allow(100)))
     finally:
         server.stop()
 
@@ -215,7 +217,7 @@ async def resolve_race(old, first, pings, ping, outcome):
     await wait_for_records(old, "observed", probes + 1, state="inProgress")
     assert records(old, "wake") == [first]
 
-    (old.directory / f"turn-{first['submission_id']}").write_text("completed")
+    write_text(old.directory / f"turn-{first['submission_id']}", "completed")
     [_, following] = await wait_for_records(old, "wake", 2)
     assert following["thread"] == first["thread"]
     assert following["submission_id"] != first["submission_id"]

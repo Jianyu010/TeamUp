@@ -314,11 +314,11 @@ jobs:
             { echo "TEAMUP_SCENARIO_TMPDIR=$fast"; echo "TEMP=$fast"; echo "TMP=$fast"; } >> "$GITHUB_ENV"
           fi
       - name: Performance (NP)
-        timeout-minutes: 85
+        timeout-minutes: 75 # leaves 15 minutes of the job for setup, uploads and exclusions
         continue-on-error: true # the report judges
         env:
           TMPDIR: ${{ env.TEAMUP_SCENARIO_TMPDIR }}
-        run: uv run --no-sync python -m tests.scenarios.perf --budget 4800 --out results/nightly_windows_perf/nightly/perf.json
+        run: uv run --no-sync python -m tests.scenarios.perf --budget 4200 --out results/nightly_windows_perf/nightly/perf.json
       - name: Keep the results
         id: keepwp1
         if: ${{ always() }}

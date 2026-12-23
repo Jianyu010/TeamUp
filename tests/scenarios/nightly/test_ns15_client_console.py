@@ -13,6 +13,7 @@ from _stack import (
     Server,
     _endpoint_stamp,
     _wait_for_windows_client,
+    allow,
     new_secret,
 )
 
@@ -417,7 +418,7 @@ def test_browser_retires_the_session_from_its_context_menu(client_workspace):
         original_card = editor_card.element_handle()
         api.create_room(peer, "Retirement refresh check")
         marker = page.locator("#rooms").get_by_text("Retirement refresh check", exact=True)
-        expect(marker).to_have_count(1, timeout=12000)
+        expect(marker).to_have_count(1, timeout=allow(12000))
         assert original_card.evaluate("(card) => !card.isConnected")
         page.keyboard.press("Enter")
         expect(dialog).to_be_hidden()
@@ -615,13 +616,13 @@ def test_browser_client_publishes_board(client_workspace):
         expect(page.locator("#board-status")).to_contain_text("Version 2")
         expect(page.locator("#board-rules")).to_have_text("Share the final review.")
         expect(page.locator("#chat-status")).to_contain_text(
-            "must read and acknowledge", timeout=12000
+            "must read and acknowledge", timeout=allow(12000)
         )
         expect(page.locator("#messages")).not_to_contain_text("Review is in progress")
 
         api.read_and_ack_board(local, room)
         expect(page.locator("#messages")).to_contain_text(
-            "Review is in progress", timeout=12000
+            "Review is in progress", timeout=allow(12000)
         )
 
 
@@ -752,7 +753,7 @@ def test_browser_task_board_displays_thousands_of_tasks(client_workspace):
         for lane in ("Available", "Taken", "Ongoing"):
             panel = page.get_by_role("region", name=f"{lane} tasks")
             expect(panel.get_by_role("heading")).to_have_text(
-                f"{lane} ({count})", timeout=30000,
+                f"{lane} ({count})", timeout=allow(30000),
             )
             cards = panel.locator(".task-card")
             expect(cards).to_have_count(count)
@@ -773,7 +774,7 @@ def test_browser_task_board_displays_thousands_of_tasks(client_workspace):
         for _ in range(2):
             with page.expect_response(
                 lambda response: urlsplit(response.url).path == "/api/workspace",
-                timeout=15000,
+                timeout=allow(15000),
             ):
                 pass
         assert not task_requests
@@ -782,7 +783,7 @@ def test_browser_task_board_displays_thousands_of_tasks(client_workspace):
         archive.click()
         finished = page.get_by_role("region", name="Finished tasks")
         expect(finished.get_by_role("heading")).to_have_text(
-            f"Finished ({count})", timeout=30000,
+            f"Finished ({count})", timeout=allow(30000),
         )
         cards = finished.locator(".task-card")
         # Finished is newest-first and loads the next page as the list nears its end.
@@ -814,10 +815,10 @@ def test_browser_task_board_displays_thousands_of_tasks(client_workspace):
         last = available.locator(".task-card").filter(
             has_text=f"Available backlog {count:04d}",
         )
-        last.locator("summary").click(timeout=30000)
+        last.locator("summary").click(timeout=allow(30000))
         last.get_by_role("button", name="Join task").click()
         expect(available.get_by_role("heading")).to_have_text(
-            f"Available ({count - 1})", timeout=30000,
+            f"Available ({count - 1})", timeout=allow(30000),
         )
         for lane in ("Taken", "Ongoing"):
             panel = page.get_by_role("region", name=f"{lane} tasks")
@@ -868,10 +869,10 @@ def test_browser_creates_child_room_and_invites(client_workspace):
         page.get_by_role("button", name="Focused rooms").click()
         # Invitations live in the Room Settings menu and drawer (#303).
         open_room_settings(page, "Invite members")
-        expect(page.locator("#focus-invite-member")).to_have_value(peer.member_id, timeout=12000)
+        expect(page.locator("#focus-invite-member")).to_have_value(peer.member_id, timeout=allow(12000))
         page.get_by_role("button", name="Send invitation").click()
         expect(page.locator("#focus-invite-status")).to_have_text(
-            "Invitation sent to Remote reviewer.", timeout=12000
+            "Invitation sent to Remote reviewer.", timeout=allow(12000)
         )
         page.get_by_role("button", name="Close settings").click()
         expect(page.locator("#focus-status")).to_have_text("Invitation sent to Remote reviewer.")
@@ -882,7 +883,7 @@ def test_browser_creates_child_room_and_invites(client_workspace):
         page.get_by_label("Child name", exact=True).fill("Investigation")
         page.get_by_role("button", name="Create child room").click()
         expect(page.locator("#focus-children")).to_contain_text(
-            "Investigation", timeout=12000
+            "Investigation", timeout=allow(12000)
         )
         (child,) = api.call("GET", children, local.token)["rooms"]
         assert child["name"] == "Investigation"
@@ -903,10 +904,10 @@ def test_browser_creates_child_room_and_invites(client_workspace):
         page.get_by_label("Child name", exact=True).fill("Follow-up")
         page.get_by_role("button", name="Create child room").click()
         expect(page.locator("#focus-status")).to_contain_text(
-            "A retry repeats the same request", timeout=12000
+            "A retry repeats the same request", timeout=allow(12000)
         )
         page.get_by_role("button", name="Create child room").click()
-        expect(page.locator("#focus-children")).to_contain_text("Follow-up", timeout=12000)
+        expect(page.locator("#focus-children")).to_contain_text("Follow-up", timeout=allow(12000))
         assert len(attempts) == 2
         assert attempts[0] == attempts[1]
         assert child_names(api, local, room) == ["Follow-up", "Investigation"]
@@ -941,11 +942,11 @@ def test_browser_creates_child_room_and_invites(client_workspace):
         page.route(re.compile(r"/api/workspace$"), lease_workspace)
         page.route(re.compile(r"/api/room-lease\?"), renew)
         extend = page.get_by_role("button", name="Extend lease")
-        expect(extend).to_be_enabled(timeout=12000)
+        expect(extend).to_be_enabled(timeout=allow(12000))
         page.get_by_label("Extend by").select_option("1800")
         extend.click()
         expect(page.locator("#focus-status")).to_contain_text(
-            "Lease extended. Investigation now closes", timeout=12000
+            "Lease extended. Investigation now closes", timeout=allow(12000)
         )
         assert renewals == [{"seconds": 1800, "expected_expires_at": due}]
         page.locator("#focus-lease").get_by_role("button", name="Browser focused").click()
@@ -974,7 +975,7 @@ def test_browser_leader_leaves_through_successor_dialog(client_workspace):
         successor = open_leave_dialog(page, expect, room, local.member_id)
         expect(dialog).to_contain_text("Local reviewer leads Browser handoff")
         expect(successor.locator("option")).to_have_text(
-            ["Choose a successor", "1. Remote reviewer"], timeout=12000
+            ["Choose a successor", "1. Remote reviewer"], timeout=allow(12000)
         )
         assert page.get_by_role("button", name="Hand off and leave").is_disabled()
 
@@ -997,7 +998,7 @@ def test_browser_leader_leaves_through_successor_dialog(client_workspace):
         deferred = f"/v1/rooms/{deferral}/leadership/candidates"
         successor = open_leave_dialog(page, expect, deferral, local.member_id)
         expect(successor.locator("option")).to_have_text(
-            ["Choose a successor", "1. Remote reviewer"], timeout=12000
+            ["Choose a successor", "1. Remote reviewer"], timeout=allow(12000)
         )
         page.get_by_role("button", name="Let Leader Decide").click()
         expect(dialog).not_to_be_visible()
@@ -1009,7 +1010,7 @@ def test_browser_leader_leaves_through_successor_dialog(client_workspace):
 
         successor = open_leave_dialog(page, expect, deferral, local.member_id)
         expect(successor.locator("option")).to_have_text(
-            ["Choose a successor", "1. Remote reviewer"], timeout=12000
+            ["Choose a successor", "1. Remote reviewer"], timeout=allow(12000)
         )
         successor.select_option(peer.member_id)
         page.get_by_role("button", name="Hand off and leave").click()
@@ -1117,7 +1118,7 @@ def test_browser_connections_follow_both_scroll_panels(ws):
             expect(selected).to_be_in_viewport()
             api.join(members[1], first_room)
             expect(page.locator("#sessions button").nth(1)).to_have_attribute(
-                "data-session", selected_id, timeout=12000
+                "data-session", selected_id, timeout=allow(12000)
             )
             expect(selected).to_be_in_viewport()
 
@@ -1158,13 +1159,13 @@ def test_browser_private_creation_approval(client_workspace):
 
         room_id = room["room_id"]
         page.goto(url, wait_until="domcontentloaded")
-        page.locator(f'#rooms button[data-room="{room_id}"]').dblclick(timeout=15000)
+        page.locator(f'#rooms button[data-room="{room_id}"]').dblclick(timeout=allow(15000))
         page.get_by_role("button", name="Focused rooms").click()
         expect(page.locator("#focus-private")).to_be_checked()
         expect(page.locator("#focus-private")).to_be_disabled()
         page.locator("#focus-create-name").fill("Private child")
         page.locator("#focus-indefinite").check()
         page.locator("#focus-create").click()
-        expect(page.locator("#focus-children")).to_contain_text("Private child", timeout=12000)
+        expect(page.locator("#focus-children")).to_contain_text("Private child", timeout=allow(12000))
         (child,) = api.call("GET", f"/v1/rooms/{room_id}/children", local.token)["rooms"]
         assert child["visibility"] == "private"

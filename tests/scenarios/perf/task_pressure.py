@@ -9,6 +9,7 @@ from functools import partial
 import httpx
 
 from tests.scenarios import _results, _stack
+from tests.scenarios.perf import _http
 from tests.scenarios.perf.benchmarks import BenchmarkFailure, metric, ms
 
 GROUPS = {"nightly": (3, 4, 5), "weekly": (10, 30, 50, 100)}
@@ -122,18 +123,11 @@ def joined_room(api, members, label):
     return room
 
 
-def http_client(server, *, tracer=False):
+def http_client(server):
     return httpx.AsyncClient(
         base_url=server.url,
         verify=server.verify,
-        # Uvicorn starts its five-second idle timer when it finishes
-        # sending. HTTPX starts its timer later, after reading the response.
-        # Retire idle burst connections early before the next sparse request.
-        limits=httpx.Limits(
-            max_connections=64,
-            max_keepalive_connections=64,
-            keepalive_expiry=2.0 if tracer else 5.0,
-        ),
+        limits=_http.limits(max_connections=64, max_keepalive_connections=64),
         timeout=_stack.allow(30),
         trust_env=False,
     )
@@ -456,7 +450,7 @@ async def tracer_pattern(ws, quick, profile, *, enabled):
     finally:
         api.close()
 
-    async with http_client(server, tracer=True) as client:
+    async with http_client(server) as client:
         traffic = TaskTraffic(client, server=server, phase="seed-create")
         load = TaskTraffic(client, server=server, phase="foreground")
         room_tasks = f"/v1/rooms/{room}/tasks"

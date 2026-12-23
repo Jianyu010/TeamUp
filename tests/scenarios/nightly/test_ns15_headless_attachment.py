@@ -10,6 +10,7 @@ from _stack import (
     ROOT,
     Developer,
     Server,
+    allow,
     clean_env,
     command,
     new_secret,
@@ -46,7 +47,7 @@ def launch(developer, profile, state):
         [str(developer.bin_dir / "python"), "-I", str(ROOT / "client/macos/desktop/launch.py"),
          "--client", str(developer.bin_dir / "teamup-client"),
          "--config", str(profile), "--state-dir", str(state)],
-        env=clean_env(), capture_output=True, text=True, timeout=30,
+        env=clean_env(), capture_output=True, text=True, timeout=allow(30),
     )
 
 
@@ -83,7 +84,7 @@ def test_desktop_attachment_keeps_headless_client_online(headless_client):
             same_endpoint = first.stdout == second.stdout
             assert same_endpoint, "Reopening the desktop Console changed the endpoint"
 
-    asyncio.run(asyncio.wait_for(attach_while_connected(), 90))
+    asyncio.run(asyncio.wait_for(attach_while_connected(), allow(90)))
     assert developer.proc.alive()
     assert os.path.samestat(original_socket, developer.socket_path.stat())
     assert not list(state.glob("*/client.pid"))
