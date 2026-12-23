@@ -12,6 +12,7 @@ from test_contract import KEYS, credential, live_server
 from tests._env import PROCESS_START_TIMEOUT, minimal_env
 from tests.server.src.teamup_server._live_server import (
     STALL_DUMP_FLAG,
+    STALL_LOG_ENV,
     STALL_TRIGGER_ENV,
     STALL_WATCH,
     _TailClient,
@@ -54,6 +55,8 @@ def test_live_server_is_not_watched_without_the_flag(tmp_path, monkeypatch):
 def test_the_blocked_server_frame_reaches_the_failure_report(tmp_path, monkeypatch):
     """Stall a real Server: hold the database lock it needs for a write."""
     monkeypatch.setenv(STALL_DUMP_FLAG, "1")
+    kept = tmp_path / "stalls.log"
+    monkeypatch.setenv(STALL_LOG_ENV, str(kept))
     database = tmp_path / "team.sqlite3"
     with live_server(database) as (client, _):
         assert type(client) is _TimedClient
@@ -81,3 +84,8 @@ def test_the_blocked_server_frame_reaches_the_failure_report(tmp_path, monkeypat
     assert "in _transaction" in stacks
     assert KEYS["alice"] not in report
     assert credential("member-stalled") not in report
+    log = kept.read_text(encoding="utf-8")
+    assert "::test_the_blocked_server_frame_reaches_the_failure_report" in log
+    assert "in _transaction" in log
+    assert KEYS["alice"] not in log
+    assert credential("member-stalled") not in log
