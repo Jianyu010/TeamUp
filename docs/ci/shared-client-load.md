@@ -2,6 +2,8 @@
 
 Nightly and weekly run the model-free `NP-19` benchmark. Each point starts an isolated Server and one Client daemon on the same machine. Distinct sessions maintain IPC attachments and send directed room mentions in both directions while reading their own notification feeds through the public Client interface.
 
+The Client accepts no harness socket on Windows. There the sessions are DSH sessions behind one loopback receiver. They identify themselves on every call instead of holding an attachment. The load, checks and deadlines are the same.
+
 The guard checks that every send receives a unique receipt and that each intended session observes exactly one notice with the correct sender and room. It also checks that both daemons and all IPC attachments remain live. Retryable send failures reuse the original `client_message_id`. Retryable reads reuse the original notification cursor. The verdict requires the complete batch before its deadline.
 
 | Profile | Sessions | Rooms | Total pings | Batch deadline |
