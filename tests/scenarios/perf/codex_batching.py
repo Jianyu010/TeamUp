@@ -15,6 +15,7 @@ from tests.scenarios import _results, _stack
 from tests.scenarios._binding_handoff import Installation
 from tests.scenarios._focused_rooms import FocusedApi, until
 from tests.scenarios._scenario_browser import account_cli
+from tests.scenarios._shared_files import write_text
 from tests.scenarios.perf import _http
 from tests.scenarios.perf._progress import BenchmarkProgress
 from tests.scenarios.perf.benchmarks import BenchmarkFailure, metric, ms
@@ -316,10 +317,7 @@ class Exercise:
         return events
 
     def set_turn(self, submission, state):
-        path = self.client.directory / f"turn-{submission}"
-        staging = path.with_suffix(".tmp")
-        staging.write_text(state)
-        staging.replace(path)
+        write_text(self.client.directory / f"turn-{submission}", state)
 
     async def consume(self, submission, queued):
         self.set_turn(submission, "inProgress")

@@ -74,6 +74,27 @@ def test_endpoint_must_recover_and_remain_stable(tmp_path, monkeypatch):
     assert attempts == [1, 2, 3, 4]
 
 
+def test_an_answer_from_a_replaced_endpoint_is_forgotten(tmp_path, monkeypatch):
+    path = tmp_path / "client.sock"
+    path.write_text("first")
+    answers = [ipc.ClientError("unauthorized", "refused"), None]
+
+    async def probe(*_):
+        answer = answers.pop(0)
+        if answer is not None:
+            replacement = tmp_path / "new"
+            replacement.write_text("second")
+            replacement.replace(path)
+            raise answer
+
+    monkeypatch.setattr(ipc, "call", probe)
+    status = _wait_for_windows_client(
+        path, None, Mock(), "fixture", 5, ready_when_endpoint_answers=True
+    )
+    assert status == "ok"
+    assert not answers
+
+
 def test_client_exit_during_status_is_fatal(tmp_path, monkeypatch):
     path = tmp_path / "client.sock"
     path.touch()
