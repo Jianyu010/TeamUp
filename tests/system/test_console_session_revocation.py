@@ -743,3 +743,54 @@ def test_a_headless_console_reports_unavailable_while_the_server_is_unreachable(
                 assert response.json()["state"] == "sign_in_required"
             finally:
                 stack.relay.online.set()
+
+
+def test_an_enrollment_key_console_still_refuses_data_routes_after_member_retirement(ws):
+    """The enrollment exemption covers only the account-session check (#675).
+
+    Retiring the member ends its member token, and the data routes refuse it
+    exactly as before; the Console itself is never asked to sign in.
+    """
+    with room_sync_stack(ws) as stack:
+        developer = Developer(ws, "legacy-denied", stack.relay, credentials=True, notify=False)
+        config = json.loads(developer.config_path.read_text())
+        [config["enrollment_key"]] = stack.relay.upstream.keys.values()
+        developer.config_path.write_text(json.dumps(config))
+        binding = developer.bindings[0]
+        member = stack.api.enroll(
+            config["enrollment_key"], "Legacy member",
+            harness=binding["harness_instance_id"], session=binding["session_key"],
+            token=binding["member_token"],
+        )
+        room = stack.create_room(name="Legacy denial", history_policy="retained")
+        stack.api.join(member, room)
+        stack.api.read_and_ack_board(member, room)
+        task = create_task(stack, room, "Legacy task")
+        with console_listener(developer) as (console, _):
+            session = console_session_id(console, member)
+            scope = {"session": session, "room": room}
+            joined = post(console, f"/api/tasks/{task}/join", session=session, room=room)
+            assert joined.status_code == 200, joined.text
+            # No account token: this revocation path never touches the Console.
+            assert console.get("/api/login").json() == {"state": "ready"}
+
+            # Self-retirement needs only the member's own bearer; a legacy-key
+            # member belongs to no account, so no owner route applies.
+            retired = stack.api.call(
+                "POST", "/v1/members/me/retire", member.token,
+            )
+            assert retired["member_id"] == member.member_id
+            assert retired["retired"] is True
+
+            def refused():
+                response = console.get("/api/room", params=scope)
+                return (
+                    response if response.status_code != 200
+                    or response.json().get("state") != "ready" else None
+                )
+
+            denied = wait_for(refused, timeout=15, what="the data routes to refuse")
+            assert denied.json().get("state") != "sign_in_required", denied.text
+            # The account-session exemption holds: no sign-in was demanded.
+            assert console.get("/api/login").json() == {"state": "ready"}
+            assert checks(stack) == []

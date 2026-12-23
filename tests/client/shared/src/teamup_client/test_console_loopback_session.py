@@ -5,7 +5,7 @@ import sys
 
 import httpx
 import pytest
-from teamup_client._console import ConsoleSession, serve_console
+from teamup_client._console import ACCOUNT_READ_SECONDS, ConsoleSession, serve_console
 from teamup_client._console_cache import open_sign_outs
 from teamup_client.ipc import ClientError
 
@@ -54,6 +54,11 @@ class Reader:
         return {"state": "ready", "enabled": enabled}
 
 
+async def serve_headless(reader, **kwargs):
+    """A Console attached to a headless Client: checked, but no sign-in callback."""
+    return serve_console(reader, account_checked=True, **kwargs)
+
+
 def run(scenario, readers=2):
     async def main():
         available = [Reader(name) for name in ("first", "second")[:readers]]
@@ -97,6 +102,108 @@ def test_a_late_answer_is_not_served_to_the_next_account():
         assert first.writes == second.writes == []
 
     run(scenario)
+
+
+def test_a_headless_console_needs_no_sign_in_to_ask_the_server():
+    """A saved account token alone puts the Console under the session check (#675)."""
+    async def scenario():
+        reader = Reader()
+        async with serve_console(reader, account_checked=True) as url:
+            base, token = url.split("/#")
+            headers = {"Authorization": f"Bearer {token}", "Origin": base}
+            async with httpx.AsyncClient(base_url=base, headers=headers, trust_env=False) as client:
+                assert (await client.get("/api/access")).status_code == 200
+        assert reader.checks == 1
+
+    asyncio.run(scenario())
+
+
+def test_a_headless_console_answers_unavailable_when_the_server_cannot_be_reached():
+    """An unreachable Server refuses writes but keeps answering its own state."""
+    async def scenario():
+        reader = Reader()
+        reader.answer = OSError("the Server is unreachable")
+        async with serve_console(reader, account_checked=True) as url:
+            base, token = url.split("/#")
+            headers = {"Authorization": f"Bearer {token}", "Origin": base}
+            async with httpx.AsyncClient(base_url=base, headers=headers, trust_env=False) as client:
+                assert (await client.get("/api/login")).json() == {"state": "ready"}
+                response = await client.post(WAKE, json={"enabled": True})
+                assert (response.status_code, response.json()) == (503, {"state": "unavailable"})
+
+    asyncio.run(scenario())
+
+
+def test_a_revoked_headless_console_never_serves_the_local_room_store_again():
+    """Room pages stop at the session check once the account session is revoked (#675)."""
+    room = "247629c4-8e54-4d0e-8b25-7a8c43bf85b2"
+
+    class Stored(Reader):
+        def __init__(self):
+            super().__init__()
+            self.room_reads = 0
+
+        async def room(self, identity, room_id, before, *, after=None, limit=None, scope=None):
+            self.room_reads += 1
+            return {"state": "ready", "messages": [{"message_id": 1, "text": "Protected"}]}
+
+    async def scenario():
+        reader = Stored()
+        # Advance the injectable clock past the shared-check window so the
+        # second read asks the Server again and observes the revocation.
+        now = 0.0
+        session = ConsoleSession(reader, None, None, account_checked=True, clock=lambda: now)
+        async with serve_console(reader, session=session) as url:
+            base, token = url.split("/#")
+            headers = {"Authorization": f"Bearer {token}", "Origin": base}
+            async with httpx.AsyncClient(base_url=base, headers=headers, trust_env=False) as client:
+                page = await client.get("/api/room", params={"session": "primary", "room": room})
+                assert (page.status_code, page.json()["state"]) == (200, "ready")
+                now += ACCOUNT_READ_SECONDS
+                reader.answer = revoked()
+                denied = await client.get("/api/room", params={"session": "primary", "room": room})
+                assert denied.status_code == 409
+                assert denied.json() == {**SIGNED_OUT, "restore": "client_login"}
+                # The check ended the session: the in-flight store answer was
+                # discarded, and later reads answer before any operation starts.
+                again = await client.get("/api/room", params={"session": "primary", "room": room})
+                assert (again.status_code, again.json()) == (
+                    409, {**SIGNED_OUT, "restore": "client_login"},
+                )
+                assert reader.room_reads == 2
+
+    asyncio.run(scenario())
+
+
+def test_a_revoked_headless_console_stays_signed_out_while_the_server_is_unreachable():
+    """After a confirmed revocation, an outage must not resurrect local pages (#675)."""
+    room = "247629c4-8e54-4d0e-8b25-7a8c43bf85b2"
+
+    class Stored(Reader):
+        async def room(self, identity, room_id, before, *, after=None, limit=None, scope=None):
+            return {"state": "ready", "messages": [{"message_id": 1, "text": "Protected"}]}
+
+    async def scenario():
+        reader = Stored()
+        now = 0.0
+        session = ConsoleSession(reader, None, None, account_checked=True, clock=lambda: now)
+        async with serve_console(reader, session=session) as url:
+            base, token = url.split("/#")
+            headers = {"Authorization": f"Bearer {token}", "Origin": base}
+            async with httpx.AsyncClient(base_url=base, headers=headers, trust_env=False) as client:
+                page = await client.get("/api/room", params={"session": "primary", "room": room})
+                assert page.status_code == 200
+                now += ACCOUNT_READ_SECONDS
+                reader.answer = revoked()
+                denied = await client.get("/api/room", params={"session": "primary", "room": room})
+                assert denied.status_code == 409
+                # The transport dies after the revocation is already confirmed.
+                reader.answer = OSError("the Server is unreachable")
+                still = await client.get("/api/room", params={"session": "primary", "room": room})
+                assert still.status_code in (409, 503)
+                assert still.json()["state"] == "sign_in_required"
+
+    asyncio.run(scenario())
 
 
 def test_the_next_account_never_waits_for_or_reuses_the_last_accounts_check():
