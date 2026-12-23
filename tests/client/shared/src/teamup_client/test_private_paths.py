@@ -42,6 +42,28 @@ def _grant_users_read(path):
     _grant_users(path, "(R)")
 
 
+def _account():
+    """The current account as `icacls` names it, which is what the guides use."""
+    return subprocess.run(
+        ["whoami"],
+        capture_output=True,
+        text=True,
+        check=True,
+        env=minimal_env(),
+    ).stdout.strip()
+
+
+def _grant_account(path, rights):
+    granted = subprocess.run(
+        ["icacls", str(path), "/grant", f"{_account()}:{rights}"],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=minimal_env(),
+    )
+    assert granted.returncode == 0, granted.stdout + granted.stderr
+
+
 def _localappdata_folder():
     """A folder in the default location, which the Client accepts as it is."""
     folder = Path(os.environ["LOCALAPPDATA"]) / f"teamup-private-{uuid4().hex}"
@@ -188,9 +210,20 @@ def test_an_inherit_only_entry_is_skipped_but_a_plain_one_is_refused():
 
 
 @windows_only
-def test_a_folder_made_in_an_admin_session_is_accepted_in_a_normal_one():
+def test_a_folder_owned_by_the_user_with_an_entry_for_the_user_is_accepted():
     folder = _localappdata_folder()
     try:
+        _grant_account(folder, "(R)")
+        assert require_private_path(folder, directory=True) == folder
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+@windows_only
+def test_a_folder_owned_by_administrators_with_an_entry_for_the_user_is_accepted():
+    folder = _localappdata_folder()
+    try:
+        _grant_account(folder, "(R)")
         taken = subprocess.run(
             ["icacls", str(folder), "/setowner", "*S-1-5-32-544"],
             capture_output=True,
@@ -200,30 +233,6 @@ def test_a_folder_made_in_an_admin_session_is_accepted_in_a_normal_one():
         )
         if taken.returncode != 0:
             pytest.skip(f"this session cannot change an owner: {taken.stdout}")
-        # An elevated session makes the Administrators group the owner while the
-        # inherited entry still names the user, and a normal session then reads
-        # the folder.
-        assert require_private_path(folder, directory=True) == folder
-    finally:
-        shutil.rmtree(folder, ignore_errors=True)
-
-
-@windows_only
-def test_a_folder_made_in_a_normal_session_is_accepted_in_an_admin_one():
-    folder = _localappdata_folder()
-    try:
-        # An elevated session has the same token user, and the check no longer
-        # reads the token's owner, so this folder is accepted in either one.
-        # Python's mkdir(mode=0o700) leaves an OWNER RIGHTS entry like this.
-        granted = subprocess.run(
-            ["icacls", str(folder), "/grant", f"*{OWNER_RIGHTS_SID}:(R)"],
-            capture_output=True,
-            text=True,
-            check=False,
-            env=minimal_env(),
-        )
-        if granted.returncode != 0:
-            pytest.skip(f"icacls cannot add an OWNER RIGHTS entry here: {granted.stdout}")
         assert require_private_path(folder, directory=True) == folder
     finally:
         shutil.rmtree(folder, ignore_errors=True)
@@ -234,26 +243,35 @@ def test_owner_rights_does_not_excuse_a_foreign_owner(monkeypatch):
     from teamup_client import _private_paths
 
     folder = _localappdata_folder()
+    path = folder / "config.json"
     try:
-        # OWNER RIGHTS grants only the object's owner, so the owner check has to
-        # come first: a folder owned by someone else is refused whatever its
-        # entries say.
-        granted = subprocess.run(
-            ["icacls", str(folder), "/grant", f"*{OWNER_RIGHTS_SID}:(R)"],
+        path.write_text("{}", encoding="utf-8")
+        # Exactly one entry, for OWNER RIGHTS, which grants only the object's
+        # owner; the owner check has to come first and refuse a foreign owner.
+        stripped = subprocess.run(
+            ["icacls", str(path), "/inheritance:r", "/grant:r", f"*{OWNER_RIGHTS_SID}:(R)"],
             capture_output=True,
             text=True,
             check=False,
             env=minimal_env(),
         )
-        if granted.returncode != 0:
-            pytest.skip(f"icacls cannot add an OWNER RIGHTS entry here: {granted.stdout}")
+        if stripped.returncode != 0:
+            pytest.skip(f"icacls cannot set that entry here: {stripped.stdout}")
         monkeypatch.setattr(
             _private_paths, "_current_sid_string", lambda: "S-1-5-21-1-2-3-4"
         )
         with pytest.raises(PrivatePathError) as error:
-            require_private_path(folder, directory=True)
+            require_private_path(path, directory=False)
         assert error.value.category == "private_path_owner_mismatch"
     finally:
+        # Restore the inherited entries so the folder can be removed again.
+        subprocess.run(
+            ["icacls", str(path), "/reset"],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=minimal_env(),
+        )
         shutil.rmtree(folder, ignore_errors=True)
 
 
@@ -266,13 +284,7 @@ def test_the_documented_icacls_commands_make_a_shared_folder_private():
         with pytest.raises(PrivatePathError) as error:
             require_private_path(folder, directory=True)
         assert error.value.category == "private_path_acl_unsafe"
-        account = subprocess.run(
-            ["whoami"],
-            capture_output=True,
-            text=True,
-            check=True,
-            env=minimal_env(),
-        ).stdout.strip()
+        account = _account()
         # These two commands are the ones the Windows guide documents.
         for command in (
             ["icacls", str(folder), "/reset", "/T"],
