@@ -101,6 +101,43 @@ def after_the_poll_interval():
     sleep(5.1)
 
 
+def read_within(path, timeout=2.0):
+    """Read a profile file, waiting briefly for a stopped Client's handle.
+
+    Windows releases a stopped process's handle to the profile lock a moment
+    after it exits (#725). A file that stays locked past the deadline is a real
+    leak: this fails instead of skipping the file, so the token check keeps
+    covering every file in the profile.
+    """
+    deadline = monotonic() + timeout
+    while True:
+        try:
+            return path.read_bytes()
+        except PermissionError:
+            if monotonic() >= deadline:
+                raise
+            sleep(0.05)
+
+
+def test_a_file_that_stays_locked_fails_the_token_scan_instead_of_being_skipped(tmp_path):
+    """A real leak must fail the scan; the file is never skipped (#725)."""
+    path = tmp_path / "client.sock.lock"
+    path.write_bytes(b"held")
+
+    def locked(self):
+        raise PermissionError(13, "Permission denied")
+
+    original = type(path).read_bytes
+    type(path).read_bytes = locked
+    try:
+        with pytest.raises(PermissionError):
+            read_within(path, timeout=0.2)
+    finally:
+        type(path).read_bytes = original
+    # The scan still reads the file once the handle is gone.
+    assert read_within(path) == b"held"
+
+
 def create_task(stack, room, title):
     return stack.api.call(
         "POST",
@@ -452,7 +489,7 @@ def test_the_revoked_state_survives_a_restart_for_the_same_profile_only(ws):
         # Only the profile itself holds the account token.
         for path in developer.directory.iterdir():
             if path != developer.config_path and path.is_file():
-                assert token.encode() not in path.read_bytes(), path.name
+                assert token.encode() not in read_within(path), path.name
 
 
 def test_an_attached_console_shares_the_sign_in(ws):
