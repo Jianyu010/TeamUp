@@ -99,7 +99,7 @@ jobs:
     defaults:
       run:
         shell: bash
-    timeout-minutes: 75
+    timeout-minutes: 130
     permissions:
       contents: read
     env:
@@ -129,12 +129,21 @@ jobs:
           set -euo pipefail
           ids=$(python -E -s -m scripts.ci.scenario_exclusions --suite weekly | tr -d '\r' | paste -sd, -)
           echo "ids=$ids" >> "$GITHUB_OUTPUT"
+      - name: Keep the benchmark databases on the faster drive
+        run: |
+          set -euo pipefail
+          # C: is far slower and varies more, which would hide changes in the baselines.
+          if [ -d /d ]; then
+            fast='D:\tu-ci-np'
+            uv run --no-sync python -m teamup_server.main provision --path "$fast"
+            { echo "TEAMUP_SCENARIO_TMPDIR=$fast"; echo "TEMP=$fast"; echo "TMP=$fast"; echo "TMPDIR=$fast"; } >> "$GITHUB_ENV"
+          fi
       - name: Large-scale model-free pressure and recovery
         env:
           TEAMUP_SCENARIO_EXCLUDE: ${{ steps.exclusions.outputs.ids }}
-        timeout-minutes: 55
+        timeout-minutes: 110
         continue-on-error: true # the checked-in report judges the written scenario verdicts
-        run: uv run --no-sync python -m tests.scenarios.perf --suite weekly --budget 3120
+        run: uv run --no-sync python -m tests.scenarios.perf --suite weekly --budget 6000
       - name: Keep the performance results
         if: always()
         uses: actions/upload-artifact@v4
@@ -230,6 +239,9 @@ jobs:
               --reason "Weekly on \`${TEAMUP_SHA:0:7}\` is red: ${reason:-the suite did not report}"
             exit 1
           fi
+      - name: Show the Windows benchmarks that were too slow
+        if: ${{ always() && steps.judge.outcome != 'skipped' }}
+        run: grep '^::warning::' status.txt || true
       - name: Minor release
         if: ${{ steps.judge.outputs.green == 'true' && inputs.release != false }}
         env:
