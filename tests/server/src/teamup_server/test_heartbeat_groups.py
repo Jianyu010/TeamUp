@@ -197,6 +197,7 @@ def test_no_heartbeat_succeeds_when_the_commit_fails(tmp_path, monkeypatch):
         results = together(team.db, team.peers)
     assert len(recorded) == 2
     assert [getattr(result, "code", None) for result in results] == ["storage_unavailable"] * 2
+    assert results[0] is not results[1]
     assert team.observed() == {}
     assert announced == []
     assert team.db.record_leadership_heartbeat(team.peers[0])

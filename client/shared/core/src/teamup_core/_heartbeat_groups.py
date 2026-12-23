@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Callable
+from contextlib import suppress
+from copy import copy
 from threading import Event, Lock
 
 # The most heartbeats in one transaction, which other writes have to wait for.
@@ -68,8 +70,13 @@ class HeartbeatGroups:
         try:
             self._save(take)
         except BaseException as error:  # noqa: BLE001 - every caller raises it
-            for request in group:
+            own.error = error
+            for request in group[1:]:
                 request.error = error
+                # Raising one exception in several threads would mix their tracebacks.
+                with suppress(Exception):
+                    request.error = copy(error)
+                    request.error.__cause__ = error
         finally:
             self._pass_on()
             for request in group[1:]:
