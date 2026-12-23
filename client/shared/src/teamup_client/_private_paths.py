@@ -62,28 +62,6 @@ class PrivatePathError(Exception):
         super().__init__(category)
 
 
-def _accepted_owner_sids(user_sid, trusted_sids):
-    """The SIDs a path may be owned by: the current user and the trusted accounts.
-
-    An elevated session makes the Administrators group the owner of what it
-    creates, and a service or installer can leave a file owned by SYSTEM. Both
-    can read any local file anyway, so refusing them would only refuse the
-    Client's own files.
-    """
-    return {user_sid, *trusted_sids}
-
-
-def _accepted_entry_sids(owner_sid, user_sid, trusted_sids):
-    """The SIDs an access-allowed entry may name.
-
-    The owner, the current user and the trusted accounts can read the path
-    anyway, and OWNER RIGHTS applies only to the owner the check already made.
-    In an elevated session the owner is the Administrators group while the
-    inherited entry names the user, so both have to be accepted.
-    """
-    return {owner_sid, user_sid, OWNER_RIGHTS_SID, *trusted_sids}
-
-
 # An entry with this flag grants nothing on the object itself, only on what is
 # created inside it.
 INHERIT_ONLY_ACE = 0x08
@@ -100,20 +78,28 @@ class Ace(NamedTuple):
 def decide_private_path(owner_sid, aces, user_sid, trusted_sids=TRUSTED_SIDS):
     """Accept, or name the refusal, from SIDs and flags alone.
 
-    No Windows call is made here, so the rule is tested on every platform.
-    Returns ``None`` when only the current user and the trusted accounts can
-    read the path, else a refusal category.
+    This is the whole rule. No Windows call is made here, so it is tested on
+    every platform. Returns ``None`` when only the current user and the trusted
+    accounts can read the path, else a refusal category.
 
     The owner is decided first: an entry for OWNER RIGHTS grants only the
     object's owner, so it must never stand in for the owner check. The kind of
     path, its link count and reparse points stay with the caller.
     """
-    if owner_sid not in _accepted_owner_sids(user_sid, trusted_sids):
+    # An elevated session makes the Administrators group the owner of what it
+    # creates, and a service or installer can leave a file owned by SYSTEM.
+    # Both can read any local file anyway, so refusing them would only refuse
+    # the Client's own files.
+    if owner_sid not in {user_sid, *trusted_sids}:
         return "private_path_owner_mismatch"
     if not aces:
         # An empty DACL is not a private one.
         return "private_path_acl_unsafe"
-    accepted = _accepted_entry_sids(owner_sid, user_sid, trusted_sids)
+    # The owner, the current user and the trusted accounts can read the path
+    # anyway, and OWNER RIGHTS applies only to the owner decided above. In an
+    # elevated session the owner is the Administrators group while the
+    # inherited entry names the user, so both have to be accepted.
+    accepted = {owner_sid, user_sid, OWNER_RIGHTS_SID, *trusted_sids}
     for ace in aces:
         if ace.flags & INHERIT_ONLY_ACE:
             # Whatever it passes on to a child is checked when that child is

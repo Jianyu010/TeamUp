@@ -13,8 +13,6 @@ from teamup_client._private_paths import (
     TRUSTED_SIDS,
     Ace,
     PrivatePathError,
-    _accepted_entry_sids,
-    _accepted_owner_sids,
     decide_private_path,
     require_private_path,
 )
@@ -147,28 +145,6 @@ def test_the_trusted_accounts_are_only_system_and_administrators():
     assert OWNER_RIGHTS_SID == "S-1-3-4"
 
 
-def test_the_owner_must_be_the_user_or_a_trusted_account():
-    user = "S-1-5-21-1"
-    accepted = _accepted_owner_sids(user, TRUSTED_SIDS)
-    # An elevated session makes the Administrators group the owner of what it
-    # creates, and an installer can leave a file owned by SYSTEM.
-    assert accepted == {user, "S-1-5-18", "S-1-5-32-544"}
-    # Any other account stays a refusal, however the session was started.
-    assert "S-1-5-32-545" not in accepted
-    assert "S-1-5-21-2" not in accepted
-
-
-def test_an_entry_may_name_the_owner_the_user_a_trusted_account_or_owner_rights():
-    # In an elevated session the owner is the Administrators group while the
-    # inherited entry names the user, so both have to be accepted.
-    accepted = _accepted_entry_sids("S-1-5-32-544", "S-1-5-21-1", TRUSTED_SIDS)
-    assert accepted == {"S-1-5-32-544", "S-1-5-21-1", "S-1-3-4", "S-1-5-18"}
-    # Everyone else, including the Users group, stays a refusal.
-    assert "S-1-5-32-545" not in accepted
-    assert "S-1-1-0" not in accepted
-    assert "S-1-5-11" not in accepted
-
-
 # The rule itself, decided from SIDs and flags with no Windows call, so it is
 # checked on Linux and macOS too even when a Windows case has to be skipped.
 USER = "S-1-5-21-1"
@@ -194,11 +170,26 @@ def test_the_decision_refuses_another_owner_with_only_owner_rights():
     )
 
 
+def test_the_decision_refuses_an_owner_that_is_neither_the_user_nor_trusted():
+    assert (
+        decide_private_path(OTHER, [Ace(OTHER), Ace("S-1-5-18")], USER)
+        == "private_path_owner_mismatch"
+    )
+
+
 def test_the_decision_refuses_an_entry_for_another_account():
     assert (
         decide_private_path(USER, [Ace(USER), Ace(USERS_GROUP)], USER)
         == "private_path_acl_unsafe"
     )
+
+
+def test_the_decision_refuses_everyone_and_authenticated_users():
+    for sid in ("S-1-1-0", "S-1-5-11"):
+        assert (
+            decide_private_path(USER, [Ace(USER), Ace(sid)], USER)
+            == "private_path_acl_unsafe"
+        )
 
 
 def test_the_decision_skips_an_inherit_only_entry():
