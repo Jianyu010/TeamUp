@@ -112,6 +112,8 @@ def _record(page):
     events, began = deque(maxlen=30), time.monotonic()
 
     def note(text):
+        # Chromium puts whole URLs in its own messages, and scripts can log them too.
+        text = re.sub(r"[?#][^\s'\"]+", "?...", text)
         events.append(f"  {time.monotonic() - began:.2f}s {text}")
 
     page.on("console", lambda message: note(f"console {message.type}: {message.text}"))
@@ -147,6 +149,7 @@ def browser_page(*origins, redact=(), required=False):
             ):
                 pytest.skip("Playwright Chromium is not installed")
             raise
+        events = ()  # The page may never open.
         try:
             context = browser.new_context(viewport={"width": 1400, "height": 900})
             allowed = tuple(origin.rstrip("/") + "/" for origin in origins)
