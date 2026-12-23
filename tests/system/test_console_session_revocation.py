@@ -457,6 +457,15 @@ def test_a_cli_login_as_another_account_shows_nothing_of_the_first(ws):
             assert not former.json().get("messages")
 
 
+def _read_once_released(path):
+    """A file's bytes. Windows can keep a killed Client's file locks for a moment after it ends."""
+    def read():
+        with suppress(PermissionError):
+            return [path.read_bytes()]
+
+    return wait_for(read, what=f"Windows to release {path.name}")[0]
+
+
 def test_the_revoked_state_survives_a_restart_for_the_same_profile_only(ws):
     with room_sync_stack(ws) as stack:
         developer = stack.first_reader
@@ -491,7 +500,7 @@ def test_the_revoked_state_survives_a_restart_for_the_same_profile_only(ws):
         # Only the profile itself holds the account token.
         for path in developer.directory.iterdir():
             if path != developer.config_path and path.is_file():
-                assert token.encode() not in path.read_bytes(), path.name
+                assert token.encode() not in _read_once_released(path), path.name
 
 
 def test_an_attached_console_shares_the_sign_in(ws):
