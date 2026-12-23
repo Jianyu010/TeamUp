@@ -448,6 +448,8 @@ def test_a_check_that_waits_too_long_in_the_client_keeps_the_binding(tmp_path, m
                 monkeypatch.setattr(_upstream, "POOL_WAIT_SECONDS", 0.01)
                 with pytest.raises(ClientError) as waited:
                     await manager.verify_member(session, not_retired)
+                # An OSError such as TimeoutError would suspend the binding in verify_member.
+                assert type(waited.value) is _upstream.NoTurn
                 assert waited.value.code == "unavailable"
                 assert session.revision == revision and session.identity_ready.is_set()
                 manager.require_binding(session, revision)  # Commands in progress go on.
