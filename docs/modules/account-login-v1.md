@@ -42,7 +42,7 @@ Verification on macOS arm64 with Python 3.13 used `python -m pytest -q tests/sys
 
 ### Session status for the macOS Workspace
 
-Gateway exposes `GET /v1/auth/capabilities?include_session_status=true` to the macOS Workspace Client through its configured verified transport. Collaboration classifies the presented enrollment-purpose bearer in the same transaction that reads account capabilities. A current credential returns the usual capabilities and honors `include_owner=true`.
+Gateway exposes `GET /v1/auth/capabilities?include_session_status=true` to the Client through its configured verified transport. The macOS Workspace and the [browser and Windows Consoles](client-console.md#revoked-sessions-on-browser-and-windows-consoles) use it. Collaboration classifies the presented enrollment-purpose bearer in the same transaction that reads account capabilities. A current credential returns the usual capabilities and honors `include_owner=true`.
 
 - A known enrollment session that reached its normal lifetime returns HTTP 401 `session_expired`.
 - A known enrollment session invalidated by an administrator, including account deactivation or password reset, returns HTTP 401 `session_revoked`. Revocation takes precedence over normal expiry.

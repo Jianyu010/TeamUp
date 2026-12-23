@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import runpy
@@ -256,3 +257,30 @@ def test_launcher_reuses_pending_sign_in_and_activates_the_same_client(monkeypat
                     sleep(0.05)
             server.shutdown()
             thread.join()
+
+
+def test_launcher_returns_to_a_client_whose_repeated_sign_in_lost_its_socket(tmp_path, monkeypatch):
+    launcher = runpy.run_path(str(LAUNCHER))
+    ensure_console = launcher["ensure_console"]
+    profile = tmp_path / "client.json"
+    profile.write_text(json.dumps({"socket_path": str(tmp_path / "client.sock")}))
+    profile.chmod(0o600)
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    key = hashlib.sha256(os.fsencode(launcher["configured_socket"](profile))).hexdigest()[:24]
+    directory = state / key
+    directory.mkdir(mode=0o700)
+    url = "http://127.0.0.1:49152/#" + "a" * 43
+    for name, content in (
+        ("console.url", url),
+        ("endpoint.json", json.dumps({"config": str(profile), "socket": [1, 2], "pid": os.getpid()})),
+    ):
+        path = directory / name
+        path.write_text(content)
+        path.chmod(0o600)
+    answers = iter(["sign_in_required", None])
+    monkeypatch.setitem(ensure_console.__globals__, "console_state", lambda _: next(answers))
+    missing = tmp_path / "missing-client"
+    assert ensure_console(profile, missing, state) == url
+    with pytest.raises(launcher["LaunchError"], match="runtime is missing"):
+        ensure_console(profile, missing, state)
