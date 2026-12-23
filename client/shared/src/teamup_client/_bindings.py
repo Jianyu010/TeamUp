@@ -512,7 +512,9 @@ class BindingManager:
     async def verify_console_account(
         self, *, include_session_status: bool = False
     ) -> str | None:
-        if not self._signed_in_console:
+        # A headless Client's saved account token also backs the Console's
+        # session check (#675), so an account token is enough to ask.
+        if not self._signed_in_console and not self.account_token:
             return None
         return await console_account_owner(
             self._upstream.request,

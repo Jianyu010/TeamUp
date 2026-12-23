@@ -108,11 +108,16 @@ class ConsoleSession:
         self, reader, sign_in, remember_scope, offline_cache=None, *,
         verify_saved_account=None, managed_connection=None, finish_update=None,
         sign_outs=None, clock=None, no_grant_max_view_age=NO_GRANT_MAX_VIEW_AGE_SECONDS,
+        account_checked=False,
     ):
         self.reader = reader
         self.remember_scope = remember_scope
         self._sign_in = sign_in
         self.account_based = sign_in is not None
+        # A Console with a saved account token is session-checked even without
+        # a sign-in callback (#675): being checked is separate from being able
+        # to sign in.
+        self.account_checked = account_checked or self.account_based
         self._lock = asyncio.Lock()
         self._login_task = None
         self.cache = offline_cache
@@ -198,6 +203,10 @@ class ConsoleSession:
         result = {"state": "sign_in_required"}
         if self._sign_out_reason == "session_revoked":
             result["reason"] = self._sign_out_reason
+            if self.account_checked and not self.account_based:
+                # Only a Console attached to a headless Client: the page shows
+                # the two restore steps instead of a sign-in form (#675).
+                result["restore"] = "client_login"
         return result
 
     def loopback_status(self):
@@ -1207,10 +1216,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def _guarded(self):
         """Whether this request needs the browser and Windows account session check."""
-        return self._loopback_host is None and self._session.account_based
+        return self._loopback_host is None and self._session.account_checked
 
     def _signed_out(self):
-        return self._session.loopback_signed_out() if self._guarded() else {"state": "sign_in_required"}
+        if self._guarded():
+            return self._session.loopback_signed_out()
+        return {"state": "sign_in_required"}
 
     def do_GET(self):
         if not self._origin_allowed():
@@ -2198,7 +2209,7 @@ async def desktop_console(profile):
         async def open_console(
             requested_profile, reader, *, sign_in=None, remember_scope=None, offline_cache=None,
             verify_saved_account=None, managed_connection=None, finish_update=None,
-            sign_outs=None, session=None,
+            sign_outs=None, session=None, account_checked=False,
         ):
             nonlocal endpoint
             if requested_profile != profile:
@@ -2212,7 +2223,7 @@ async def desktop_console(profile):
                             reader, sign_in=sign_in, desktop=sys.platform != "win32", remember_scope=remember_scope,
                             offline_cache=offline_cache, verify_saved_account=verify_saved_account,
                             managed_connection=managed_connection, finish_update=finish_update,
-                            sign_outs=sign_outs, session=session,
+                            sign_outs=sign_outs, session=session, account_checked=account_checked,
                         ))
                     except OSError:
                         raise ClientError("unavailable", "Could not open the desktop Console") from None
@@ -2229,7 +2240,7 @@ async def desktop_console(profile):
 async def serve_console(
     reader: ConsoleReader | None, *, sign_in=None, desktop=False, remember_scope=None,
     offline_cache=None, verify_saved_account=None, port: int = 0, managed_connection=None,
-    finish_update=None, sign_outs=None, session=None,
+    finish_update=None, sign_outs=None, session=None, account_checked=False,
 ):
     """Serve a Console. A shared session gives its listeners one human sign-in."""
     loop = asyncio.get_running_loop()
@@ -2238,6 +2249,7 @@ async def serve_console(
         session = ConsoleSession(
             reader, sign_in, remember_scope, offline_cache, verify_saved_account=verify_saved_account,
             managed_connection=managed_connection, finish_update=finish_update, sign_outs=sign_outs,
+            account_checked=account_checked,
         )
     handler = partial(
         Handler, loop=loop, session=session, secret=f"Bearer {token}".encode()

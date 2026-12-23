@@ -84,8 +84,8 @@ def checks(stack):
     ]
 
 
-def assert_signed_out(response):
-    assert (response.status_code, response.json()) == (409, SIGNED_OUT)
+def assert_signed_out(response, body=SIGNED_OUT):
+    assert (response.status_code, response.json()) == (409, body)
 
 
 def wait_until_signed_out(console):
@@ -110,9 +110,10 @@ def create_task(stack, room, title):
     )["task_id"]
 
 
-async def exchange_messages(stack, room, text):
+async def exchange_messages(stack, room, text, developer=None):
     """The agent sends through its own Client session, and receives a reply."""
-    async with stack.first_reader.agent() as agent:
+    client = developer or stack.first_reader
+    async with client.agent() as agent:
         sent = await tool(
             agent,
             "send_message",
@@ -131,6 +132,73 @@ def signed_in_console(stack):
     with stack.console(stack.first_reader) as console:
         console_session_id(console, stack.reader)
         yield console
+
+
+@contextmanager
+def headless_console(stack, developer=None, fresh_token=None):
+    """A Console attached to a headless Client with a saved account token (#675).
+
+    The profile holds an account token and an agent binding, the Client runs
+    `serve` without `--console`, and the Console is attached later through
+    `console-endpoint`, exactly as an owner does after `teamup-client login`.
+    """
+    developer = developer or stack.profile("headless")
+    first_run = "account_token" not in json.loads(developer.config_path.read_text())
+    # The saved account token: what `teamup-client login` would leave behind.
+    token = stack.api.call(
+        "POST",
+        "/v1/auth/login",
+        json={"username": stack.account, "password": stack.password},
+    )["access_token"]
+    config = json.loads(developer.config_path.read_text())
+    if first_run:
+        config["account_token"] = token
+        config["bindings"] = [stack.binding.copy()]
+        developer.config_path.write_text(json.dumps(config))
+        # Keep the in-memory Developer view in sync with the profile it serves.
+        developer.bindings = [config["bindings"][0]]
+        # One agent session bound to that account, so the workspace has content.
+        stack.api.enroll(
+            token,
+            "Headless",
+            harness=stack.binding["harness_instance_id"],
+            session=stack.binding["session_key"],
+            token=stack.binding["member_token"],
+        )
+    elif fresh_token is not None:
+        config["account_token"] = fresh_token
+        developer.config_path.write_text(json.dumps(config))
+    argv, env = command("client", stack.bin_dir)
+    proc = developer.ws.spawn(
+        f"serve-{developer.name}",
+        [*argv, "serve", "--config", str(developer.config_path)],
+        clean_env() | env,
+    )
+    try:
+        # A stopped Client leaves the socket file behind; serve replaces it.
+        developer.socket_path.unlink(missing_ok=True)
+        (developer.socket_path.parent / (developer.socket_path.name + ".lock")).unlink(
+            missing_ok=True
+        )
+        wait_for(
+            developer.socket_path.exists, proc=proc,
+            timeout=30, what="the headless Client socket",
+        )
+        result = run_process(
+            [*argv, "console-endpoint", "--config", str(developer.config_path)],
+            env=clean_env() | env, capture_output=True, text=True, timeout=30,
+        )
+        assert result.returncode == 0, result.stderr
+        url = urlsplit(result.stdout.splitlines()[0])
+        with httpx.Client(
+            base_url=f"http://{url.netloc}",
+            headers={"Authorization": f"Bearer {url.fragment}"},
+            timeout=21,
+            trust_env=False,
+        ) as console:
+            yield console
+    finally:
+        proc.stop()
 
 
 @pytest.mark.parametrize("trigger", TRIGGERS)
@@ -557,3 +625,121 @@ def test_an_enrollment_key_workspace_has_no_account_session_to_check(ws):
             assert console.get(WAKE).json() == {"state": "unavailable"}
             assert console.get("/api/login").json() == {"state": "ready"}
         assert checks(stack) == []
+
+
+SIGNED_OUT_RESTORE = {
+    "state": "sign_in_required",
+    "reason": "session_revoked",
+    "restore": "client_login",
+}
+
+
+def test_a_headless_console_is_signed_out_when_the_account_session_is_revoked(ws):
+    with room_sync_stack(ws) as stack, headless_console(stack) as console:
+        assert console.get("/api/login").json() == {"state": "ready"}
+        revoke(stack)
+        wait_until_signed_out(console)
+        assert console.get("/api/login").json() == SIGNED_OUT_RESTORE
+        assert console.get("/api/workspace").status_code == 409
+        assert_signed_out(console.get("/api/workspace"), SIGNED_OUT_RESTORE)
+        assert_signed_out(post(console, WAKE, {"enabled": False}), SIGNED_OUT_RESTORE)
+
+
+def test_a_headless_console_never_answers_409_on_the_login_route(ws):
+    """The Windows launcher reads this route; it answers 200 with the restore field."""
+    with room_sync_stack(ws) as stack, headless_console(stack) as console:
+        revoke(stack)
+        wait_until_signed_out(console)
+        assert console.get("/api/login").status_code == 200
+        assert console.get("/api/login").json() == SIGNED_OUT_RESTORE
+
+
+def test_an_agent_session_survives_a_headless_console_revocation(ws):
+    """The agent session keeps working after the account session is revoked."""
+    with room_sync_stack(ws) as stack:
+        room = stack.create_room(name="Headless", history_policy="retained")
+        stack.api.send(stack.writer, room, "Protected text")
+        developer = stack.profile("headless")
+        with headless_console(stack, developer) as console:
+            console_session_id(console, stack.reader)
+            revoke(stack)
+            wait_until_signed_out(console)
+            assert_signed_out(console.get("/api/workspace"), SIGNED_OUT_RESTORE)
+            # The agent's own member token is unaffected by the account
+            # revocation: it keeps working through the same headless Client.
+            asyncio.run(exchange_messages(stack, room, "Still working", developer))
+
+
+def test_a_held_write_on_a_headless_console_is_not_applied_after_revocation(ws):
+    with room_sync_stack(ws) as stack:
+        room = stack.create_room(name="Held", history_policy="retained")
+        task = create_task(stack, room, "Protected task")
+        with headless_console(stack) as console:
+            session = console_session_id(console, stack.reader)
+            joined = post(console, f"/api/tasks/{task}/join", session=session, room=room)
+            assert joined.status_code == 200, joined.text
+            revoke(stack)
+            after_the_poll_interval()
+            assert_signed_out(
+                post(console, f"/api/tasks/{task}/join", session=session, room=room),
+                SIGNED_OUT_RESTORE,
+            )
+
+
+def test_a_headless_console_with_the_old_token_stays_refused_after_a_restart(ws):
+    with room_sync_stack(ws) as stack:
+        developer = stack.profile("headless")
+        with headless_console(stack, developer) as console:
+            revoke(stack)
+            wait_until_signed_out(console)
+        # A restart: the same profile, still holding the old (revoked) token.
+        # The revoked state is not saved: the first guarded read asks the Server.
+        with headless_console(stack, developer) as console:
+            wait_until_signed_out(console)
+            assert console.get("/api/login").json() == SIGNED_OUT_RESTORE
+            assert_signed_out(console.get("/api/workspace"), SIGNED_OUT_RESTORE)
+
+
+def test_a_headless_console_recovers_after_login_and_a_serve_restart(ws):
+    with room_sync_stack(ws) as stack:
+        developer = stack.profile("headless")
+        with headless_console(stack, developer) as console:
+            revoke(stack)
+            wait_until_signed_out(console)
+        # A fresh login saves a new token; the restart reloads it.
+        token = stack.api.call(
+            "POST",
+            "/v1/auth/login",
+            json={"username": stack.account, "password": stack.password},
+        )["access_token"]
+        with headless_console(stack, developer, fresh_token=token) as console:
+            assert console.get("/api/login").json() == {"state": "ready"}
+            wait_for(
+                lambda: console.get("/api/workspace").status_code == 200,
+                timeout=9, what="the Console to recover after the new login",
+            )
+
+
+def test_a_headless_console_reports_unavailable_while_the_server_is_unreachable(ws):
+    with room_sync_stack(ws) as stack:
+        room = stack.create_room(name="Unreachable", history_policy="retained")
+        stack.api.send(stack.writer, room, "Protected text")
+        with headless_console(stack) as console:
+            session = console_session_id(console, stack.reader)
+            console_room(console, session, room)
+            revoke(stack)
+            wait_until_signed_out(console)
+            # A transport outage: the relay closes connections without answering.
+            stack.relay.online.clear()
+            try:
+                room_read = console.get("/api/room", params={
+                    "session": session, "room": room,
+                })
+                assert room_read.status_code in (200, 409, 503)
+                assert room_read.json().get("state") in {"unavailable", "sign_in_required"}
+                assert room_read.json().get("cached") is None
+                response = post(console, WAKE, {"enabled": False})
+                assert response.status_code == 409
+                assert response.json()["state"] == "sign_in_required"
+            finally:
+                stack.relay.online.set()

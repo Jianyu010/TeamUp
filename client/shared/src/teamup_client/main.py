@@ -167,7 +167,12 @@ async def _activate_client(
         dsh = config.dsh_state if config.dsh_state is not None else config.dsh_state_pinned
 
         async def open_console(profile):
-            return await open_desktop(profile, reader, remember_scope=config.remember_scope)
+            # A headless Client with a saved account token is session-checked
+            # even though its Console has no sign-in callback (#675).
+            return await open_desktop(
+                profile, reader, remember_scope=config.remember_scope,
+                account_checked=config.account_token is not None,
+            )
 
         coordinator = build_coordinator(
             config,
