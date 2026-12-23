@@ -1383,3 +1383,29 @@ def test_a_check_before_opening_refuses_an_unsafe_sidecar(tmp_path, check):
         (ValueError, MaintenanceNoticesUnavailable), match="private_path_acl_unsafe"
     ):
         run()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows reparse points")
+@pytest.mark.parametrize("check", ["command", "notices", "guarded-notices"])
+def test_a_check_before_opening_refuses_a_dangling_sidecar_link(tmp_path, check):
+    from teamup_server.maintenance_notices import MaintenanceNoticesUnavailable
+
+    database, run = _sidecar_checks(tmp_path)[check]
+    sidecar = Path(f"{database}-wal")
+    sidecar.symlink_to(tmp_path / "absent")
+    assert not sidecar.exists()
+    with pytest.raises(
+        (ValueError, MaintenanceNoticesUnavailable), match="private_path_reparse"
+    ):
+        run()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows reparse points")
+def test_first_setup_refuses_a_dangling_sidecar_link(tmp_path):
+    from teamup_server.main import _require_windows_database
+
+    private = create_private_directory(tmp_path / "private")
+    database = private / "teamup.sqlite3"
+    Path(f"{database}-wal").symlink_to(tmp_path / "absent")
+    with pytest.raises(ValueError, match="private_path_sidecar"):
+        _require_windows_database(database, allow_create=True)

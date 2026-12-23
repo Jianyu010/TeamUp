@@ -216,16 +216,16 @@ def _require_windows_database(
             identities["db"] = private_identity(db)
         else:
             for suffix in ("-wal", "-shm", "-journal"):
-                if (db.parent / f"{db.name}{suffix}").exists():
+                if os.path.lexists(db.parent / f"{db.name}{suffix}"):
                     raise ValueError("private_path_sidecar")
             marker = db.parent / FIRST_SETUP_MARKER
             if not allow_create or not marker.exists():
                 raise ValueError("private_path_marker_missing")
             require_windows_private(marker, directory=False)
         for suffix in ("-wal", "-shm", "-journal"):
-            sidecar = Path(str(db) + suffix)
-            if sidecar.exists():
-                require_windows_sidecar(sidecar)
+            # An absent sidecar passes. A dangling link is refused, as SQLite could
+            # follow it out of the private folder.
+            require_windows_sidecar(f"{db}{suffix}")
         if archive is not None:
             if archive.exists():
                 require_windows_private(archive)
