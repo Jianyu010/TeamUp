@@ -778,6 +778,9 @@ def test_a_headless_console_reports_unavailable_while_the_server_is_unreachable(
                 assert room_read.json()["state"] == "unavailable", room_read.text
                 assert room_read.json().get("cached") is None
                 assert not room_read.json().get("messages")
+                # The stored copy's own text never reaches the answer, whatever
+                # the field names are.
+                assert "Protected" not in room_read.text
                 # A notices read needs the Server as well, and this Console has
                 # no preview route at all: no saved page can answer for it.
                 assert console.get("/api/maintenance-notice").json()["state"] == "unavailable"
