@@ -15,6 +15,7 @@ from tests.scenarios import _results, _stack
 from tests.scenarios._binding_handoff import Installation
 from tests.scenarios._focused_rooms import FocusedApi, until
 from tests.scenarios._scenario_browser import account_cli
+from tests.scenarios.perf import _http
 from tests.scenarios.perf._progress import BenchmarkProgress
 from tests.scenarios.perf.benchmarks import BenchmarkFailure, metric, ms
 
@@ -441,7 +442,9 @@ async def sample(ws, load, profile, mark):
         account_cli, server, "create", "batchwriter", password=writer_password
     )
     await asyncio.to_thread(server.start)
-    async with httpx.AsyncClient(base_url=server.url, trust_env=False) as http:
+    async with httpx.AsyncClient(
+        base_url=server.url, limits=_http.limits(), trust_env=False
+    ) as http:
         mark("login")
         login = await http.post(
             "/v1/auth/login", json={"username": "batchowner", "password": password}

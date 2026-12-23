@@ -16,6 +16,7 @@ import httpx
 from tests._private import provision_private_root
 from tests.scenarios import _results, _stack
 from tests.scenarios._legacy_invitations import seed_legacy_invitation
+from tests.scenarios.perf import _http
 from tests.scenarios.perf.benchmarks import metric, ms
 
 OPS = _stack.ROOT / "scripts" / "ops"
@@ -86,7 +87,11 @@ async def archive_writes(ws, quick, profile):
         creator = api.enroll(key, "Archive load creator", session="creator")
 
     async with httpx.AsyncClient(
-        base_url=server.url, headers=_auth(creator), timeout=_stack.allow(10), trust_env=False
+        base_url=server.url,
+        headers=_auth(creator),
+        timeout=_stack.allow(10),
+        limits=_http.limits(),
+        trust_env=False,
     ) as client:
         await _bounded_map(
             lambda number: _create_room(client, number), range(background), workers=8
@@ -173,7 +178,11 @@ async def archive_reads(ws, quick, profile):
         live = api.create_room(creator, "Active room")
 
     async with httpx.AsyncClient(
-        base_url=server.url, headers=_auth(creator), timeout=_stack.allow(10), trust_env=False
+        base_url=server.url,
+        headers=_auth(creator),
+        timeout=_stack.allow(10),
+        limits=_http.limits(),
+        trust_env=False,
     ) as client:
 
         async def seed(number):
@@ -518,7 +527,11 @@ async def backup_restore(ws, quick, profile):
         roster = api.call("GET", f"{archived_path}/members", creator.token)
 
     async with httpx.AsyncClient(
-        base_url=source.url, headers=_auth(creator), timeout=_stack.allow(5), trust_env=False
+        base_url=source.url,
+        headers=_auth(creator),
+        timeout=_stack.allow(5),
+        limits=_http.limits(),
+        trust_env=False,
     ) as client:
         seeded = await _send_backup_messages(client, live_room, 0, seed_count)
         capture, written = await _live_capture(

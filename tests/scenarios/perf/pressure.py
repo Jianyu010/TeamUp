@@ -7,6 +7,7 @@ from contextlib import AsyncExitStack
 import httpx
 
 from tests.scenarios import _results, _stack
+from tests.scenarios.perf import _http
 
 
 def _samples(id_, name, labels, values, **extra):
@@ -20,7 +21,7 @@ def _client(server, connections):
         base_url=server.url,
         verify=server.verify,
         trust_env=False,
-        limits=httpx.Limits(
+        limits=_http.limits(
             max_connections=connections, max_keepalive_connections=connections
         ),
         timeout=_stack.allow(30),

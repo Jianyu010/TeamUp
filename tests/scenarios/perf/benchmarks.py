@@ -15,6 +15,7 @@ from collections import Counter
 import httpx
 
 from tests.scenarios import _results, _stack
+from tests.scenarios.perf import _http
 
 sys.path.insert(0, str(_stack.ROOT / "client/shared/src"))
 from teamup_client.ipc import call as ipc_call  # public IPC entry point
@@ -205,7 +206,7 @@ async def np02_level(server, label, rate, seconds):
     finally:
         api.close()
 
-    limits = httpx.Limits(max_connections=60, max_keepalive_connections=60)
+    limits = _http.limits(max_connections=60, max_keepalive_connections=60)
     clients = [
         httpx.AsyncClient(
             base_url=server.url,
@@ -386,7 +387,7 @@ async def np03(ws, quick, profile="nightly"):
         base_url=server.url,
         verify=server.verify,
         timeout=_stack.allow(60),
-        limits=httpx.Limits(max_connections=32),
+        limits=_http.limits(max_connections=32),
         trust_env=False,
     )
     auth = {

@@ -9,6 +9,7 @@ import httpx
 
 from tests.scenarios import _results, _stack
 from tests.scenarios._scenario_browser import account_cli, client_console, console_login
+from tests.scenarios.perf import _http
 from tests.scenarios.perf.benchmarks import metric, ms
 
 CLIENT_CHAT_PAGE_SIZE = 30
@@ -100,7 +101,10 @@ async def client_console_refresh(ws, quick, profile):
     server.start()
     room_name = "Client Console active room"
     async with httpx.AsyncClient(
-        base_url=server.url, timeout=_stack.allow(10), trust_env=False
+        base_url=server.url,
+        timeout=_stack.allow(10),
+        limits=_http.limits(),
+        trust_env=False,
     ) as writer:
         with client_console(ws, server, username) as (developer, launch, _):
             with closing(_stack.Api(server.url, trust_env=False)) as api:
@@ -127,6 +131,7 @@ async def client_console_refresh(ws, quick, profile):
                 base_url=launch.base_url,
                 headers=launch.headers,
                 timeout=_stack.allow(10),
+                limits=_http.limits(),
                 trust_env=False,
             ) as console:
                 return await _client_refreshes(
@@ -373,7 +378,7 @@ async def admin_console_polling(ws, quick, profile):
             )["access_token"]
             for username, password in accounts
         ]
-    limits = httpx.Limits(
+    limits = _http.limits(
         max_connections=max(ROOM_SETUP_WORKERS, operators * 3 + concurrency)
     )
     metrics, cursor = [], 0
