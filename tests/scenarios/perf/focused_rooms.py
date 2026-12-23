@@ -345,7 +345,7 @@ class Workload:
 
         limit = 30 + 0.05 * len(due)
         try:
-            async with asyncio.timeout(limit):
+            async with asyncio.timeout(_stack.allow(limit)):
                 await asyncio.gather(
                     *(observe(token, rooms) for token, rooms in expected.items())
                 )
@@ -592,6 +592,7 @@ class Workload:
 async def focused_pressure(ws, quick, profile):
     level = "quick" if quick else profile
     parents, children, rounds, concurrency, budget = LEVELS[level]
+    budget = _stack.allow(budget)
     labels = {
         "profile": level,
         "parents": parents,

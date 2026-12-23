@@ -272,12 +272,12 @@ def _writes(server_url, room_ids, writers, mode, waves, stop, started):
 
 
 def _browser_until(page, test, *, timeout=35, message):
-    deadline = time.monotonic() + timeout
+    deadline = time.monotonic() + _stack.allow(timeout)
     while time.monotonic() < deadline:
         if test():
             return
         page.wait_for_timeout(50)
-    raise AssertionError(message() if callable(message) else message)
+    raise _stack.WaitTimeout(message() if callable(message) else message)
 
 
 def _switch(page, room, *, first=False):

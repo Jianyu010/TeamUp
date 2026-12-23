@@ -1,15 +1,17 @@
 """Performance children report exactly their own result and leave no processes."""
 
+import asyncio
 import io
 import json
 import os
 import subprocess
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from tests._env import minimal_env
@@ -132,7 +134,7 @@ def test_wrong_child_rows_cannot_pass(tmp_path, ids):
     out = tmp_path / "child.json"
     rows = [_results.scenario_entry(key, "sample", "pass", 0) for key in ids]
     _results.write(out, _results.document("nightly", None, rows, []))
-    status, detail, _, runner_detail = perf._read_child(out, "NP-01", "nightly", 0)
+    status, detail, _, runner_detail, _ = perf._read_child(out, "NP-01", "nightly", 0)
     assert status == "error" and "child" in detail and runner_detail
 
 
@@ -209,7 +211,16 @@ def test_budget_caps_running_child_and_preserves_remaining_rows(monkeypatch, tmp
 
 @pytest.mark.parametrize("suite,limit", [("nightly", 720), ("weekly", 1200)])
 def test_batching_guard_covers_all_three_loads_and_setup(suite, limit):
-    assert perf.benchmark_limit("NP-28", suite) == limit
+    assert perf.benchmark_limit("NP-28", suite) == perf._stack.allow(limit)
+
+
+def test_windows_gets_longer_limits(monkeypatch):
+    monkeypatch.setattr(perf._stack.os, "name", "posix")
+    linux = [perf.benchmark_limit(id_, "nightly") for id_ in ("NP-01", "NP-19")]
+    assert linux == [600, 1800]
+    monkeypatch.setattr(perf._stack.os, "name", "nt")
+    windows = [perf.benchmark_limit(id_, "nightly") for id_ in ("NP-01", "NP-19")]
+    assert windows == [2 * limit for limit in linux]
 
 
 def test_invalid_metric_cannot_break_parent_summary(tmp_path):
@@ -334,3 +345,118 @@ def test_linux_process_liveness_distinguishes_zombies(monkeypatch, state, alive)
         Path, "read_bytes", lambda _: b"12 (name ) with spaces) " + state + b" 1"
     )
     assert _linux_zombie(12) is not alive
+
+
+def test_only_running_out_of_time_counts_as_too_slow():
+    from tests.scenarios import _stack
+    from tests.scenarios.perf.benchmarks import BenchmarkFailure, ran_out_of_time
+
+    def caused_by(error, cause):
+        error.__cause__ = cause
+        return error
+
+    late, wrong = TimeoutError(), AssertionError("wrong answer")
+    for error in (
+        late,
+        httpx.ReadTimeout("slow"),
+        _stack.WaitTimeout("Timed out after 20s"),
+        subprocess.TimeoutExpired("client", 30),
+        BenchmarkFailure("late", [], too_slow=True),
+        caused_by(BenchmarkFailure("late", []), late),
+        caused_by(RuntimeError("late"), httpx.ConnectTimeout("slow")),
+        ExceptionGroup("late", [late, ExceptionGroup("more", [late])]),
+    ):
+        assert ran_out_of_time(error), error
+    for error in (
+        wrong,
+        RuntimeError("crash"),
+        httpx.ConnectError("refused"),
+        BenchmarkFailure("wrong", []),
+        caused_by(BenchmarkFailure("wrong", []), wrong),
+        ExceptionGroup("both", [late, wrong]),
+        caused_by(BenchmarkFailure("both", []), ExceptionGroup("both", [late, wrong])),
+    ):
+        assert not ran_out_of_time(error), error
+    # A wrong answer found while handling a timeout is still a wrong answer.
+    try:
+        try:
+            raise late
+        except TimeoutError:
+            raise wrong
+    except AssertionError as error:
+        assert not ran_out_of_time(error)
+
+
+@pytest.mark.parametrize(
+    ("status", "failure", "kept"),
+    [("fail", "too_slow", "too_slow"), ("fail", None, None), ("error", "odd", None), ("pass", "too_slow", None)],
+)
+def test_the_runner_keeps_only_a_known_reason(tmp_path, status, failure, kept):
+    rows = [_results.scenario_entry("NP-01", "sample", status, 0, failure=failure)]
+    out = tmp_path / "out.json"
+    _results.write(out, _results.document("nightly", None, rows, []))
+    assert perf._read_child(out, "NP-01", "nightly", 0)[0::4] == (status, kept)
+
+
+@pytest.mark.parametrize(
+    ("row", "kept"),
+    [
+        (("error", perf.UNFINISHED, None), "too_slow"),
+        (("fail", "late", "too_slow"), "too_slow"),
+        (("pass", "", None), "too_slow"),
+        (("fail", "private wrong answer", None), None),
+        (("error", "private crash", None), None),
+        (None, "too_slow"),
+    ],
+)
+def test_a_child_stopped_at_its_limit_keeps_an_earlier_failure(
+    tmp_path, monkeypatch, capsys, row, kept
+):
+    @contextmanager
+    def spawn(argv, handle, env):
+        def wait(timeout):
+            if row:
+                status, detail, failure = row
+                entry = _results.scenario_entry(
+                    "NP-22", "sample", status, 0, detail, failure=failure
+                )
+                document = _results.document("weekly", None, [entry], [])
+                _results.write(tmp_path / "NP-22.json", document)
+            raise subprocess.TimeoutExpired(argv, timeout)
+
+        yield SimpleNamespace(wait=wait)
+
+    monkeypatch.setattr(perf, "_spawn", spawn)
+    status, detail, _, _, failure = perf.run_in_child(
+        "NP-22", "weekly", False, tmp_path, 10
+    )
+    assert (status, failure) == ("error", kept)
+    assert "private" not in detail + capsys.readouterr().out
+
+
+@pytest.mark.parametrize("violation", [None, "two leaders"])
+def test_running_out_of_time_does_not_hide_a_recorded_violation(monkeypatch, violation):
+    from tests.scenarios.perf import leadership_churn as churn
+    from tests.scenarios.perf.benchmarks import BenchmarkFailure, ran_out_of_time
+
+    @asynccontextmanager
+    async def server(*_args, **_kwargs):
+        yield SimpleNamespace(client=None)
+
+    async def admin(_self):
+        return None
+
+    async def populate(self):
+        if violation:
+            self.violate(violation)
+        raise TimeoutError
+
+    monkeypatch.setattr(churn, "FocusedServer", server)
+    monkeypatch.setattr(churn, "FocusedApi", lambda _client: None)
+    monkeypatch.setattr(churn.Crew, "admin", admin)
+    monkeypatch.setattr(churn.Churn, "populate", populate)
+    with pytest.raises(BenchmarkFailure) as caught:
+        asyncio.run(churn.leadership_churn(None, True, "nightly"))
+    assert "did not finish within" in str(caught.value)
+    assert (violation or "") in str(caught.value)
+    assert ran_out_of_time(caught.value) is (violation is None)

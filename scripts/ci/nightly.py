@@ -201,6 +201,10 @@ def judge(
             )
         summary["scenarios"].extend(data["scenarios"])
         summary["metrics"].extend(data["metrics"])
+        if platform == "windows":
+            summary["scenarios"].extend(
+                results.missing_baselines(data["scenarios"], data["metrics"])
+            )
         for key in ("host", "version"):
             summary[key] = summary[key] or data.get(key)
         for key, pick in (("started_at", min), ("finished_at", max)):

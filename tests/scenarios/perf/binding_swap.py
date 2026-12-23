@@ -98,7 +98,7 @@ class Machine:
             capture_output=True,
             text=True,
             env=_stack.clean_env() | env,
-            timeout=30,
+            timeout=_stack.allow(30),
         )
         assert result.returncode == 0, result.stderr[-400:]
 
@@ -330,7 +330,7 @@ async def binding_swap(ws, quick, profile):
     clock = RoomClock()
     sender_key = _stack.new_secret()
     async with (
-        asyncio.timeout(90 if quick else 420),
+        asyncio.timeout(_stack.allow(90 if quick else 420)),
         FocusedServer(
             ws, {"senders": sender_key}, clock, connections=concurrency + 12
         ) as server,

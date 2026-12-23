@@ -14,7 +14,7 @@ import httpx
 import uvicorn
 from teamup_server.main import LivenessPolicy, create_app
 
-from tests.scenarios._stack import Member, free_port, new_secret
+from tests.scenarios._stack import Member, WaitTimeout, allow, free_port, new_secret
 
 LEASE = timedelta(hours=5)
 NOTICE_WINDOW = timedelta(minutes=15)
@@ -270,10 +270,11 @@ def task_path(room, task):
 
 async def until(predicate, *, what, timeout, interval=0.05):
     """Await the first truthy value of ``predicate``; maintenance work is asynchronous."""
+    timeout = allow(timeout)
     try:
         async with asyncio.timeout(timeout):
             while not (value := await predicate()):
                 await asyncio.sleep(interval)
             return value
     except TimeoutError:
-        raise AssertionError(f"Timed out after {timeout}s waiting for {what}") from None
+        raise WaitTimeout(f"Timed out after {timeout}s waiting for {what}") from None

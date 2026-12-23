@@ -33,6 +33,7 @@ from tests.scenarios._stack import (
     command,
     new_secret,
     run_process,
+    run_with_tty,
     tool,
     wait_for,
 )
@@ -416,6 +417,43 @@ def test_another_account_can_sign_in_and_sees_nothing_of_the_first(ws):
             assert late.json()["state"] != "ready", late.text
             assert "messages" not in late.json() or late.json()["messages"] == []
             assert post(console, WAKE, {"enabled": False}).status_code == 200
+
+
+def test_a_cli_login_as_another_account_shows_nothing_of_the_first(ws):
+    """The loopback counterpart of nightly NS-24A, for every platform."""
+    with room_sync_stack(ws) as stack:
+        developer = stack.first_reader
+        room = stack.create_room(name="First account's room", history_policy="retained")
+        stack.api.send(stack.writer, room, "Protected text")
+        with signed_in_console(stack) as console:
+            session = console_session_id(console, stack.reader)
+            assert transcript(console_room(console, session, room))
+
+        password = new_secret()
+        account_cli(stack.relay.upstream, "create", "newcomer", password=password)
+        argv, env = command("client", developer.bin_dir)
+        status, output = run_with_tty(
+            [*argv, "login", "--config", str(developer.config_path), "--username", "newcomer"],
+            [password],
+            clean_env() | env,
+        )
+        assert status == 0, output.replace(password, "[redacted]")
+
+        scope = {"session": session, "room": room}
+        with console_listener(developer) as (console, _):
+            for path, params in (("/api/workspace", {}), ("/api/room", scope)):
+                refused = console.get(path, params=params)
+                assert refused.status_code == 409, refused.text
+                assert "Protected text" not in refused.text
+            console_login(console, "newcomer", password)
+            workspace = console.get("/api/workspace")
+            assert workspace.status_code == 200
+            assert workspace.json()["rooms"] == []
+            for shown in ("First account's room", stack.reader.member_id):
+                assert shown not in workspace.text
+            former = console.get("/api/room", params=scope)
+            assert former.json()["state"] != "ready", former.text
+            assert not former.json().get("messages")
 
 
 def test_the_revoked_state_survives_a_restart_for_the_same_profile_only(ws):
