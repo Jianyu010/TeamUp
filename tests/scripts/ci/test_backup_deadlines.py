@@ -83,5 +83,9 @@ def test_capture_timeout_preserves_concurrent_error(monkeypatch, write_error):
     )
     with pytest.raises(ExceptionGroup) as caught:
         asyncio.run(recovery._live_capture(None, None, None, None, None, 0, 1))
-    assert caught.value.exceptions == (write_error, capture_error)
+    write, capture = caught.value.exceptions
+    assert write is write_error
+    # Python 3.12 recreates TimeoutError when crossing the worker thread boundary.
+    assert type(capture) is TimeoutError
+    assert capture.args == capture_error.args
     assert ran_out_of_time(caught.value) is isinstance(write_error, TimeoutError)
