@@ -1409,3 +1409,21 @@ def test_first_setup_refuses_a_dangling_sidecar_link(tmp_path):
     Path(f"{database}-wal").symlink_to(tmp_path / "absent")
     with pytest.raises(ValueError, match="private_path_sidecar"):
         _require_windows_database(database, allow_create=True)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows reparse points")
+def test_open_storage_refuses_a_dangling_sidecar_link(tmp_path):
+    from teamup_server.private_paths import WindowsStorageGuard
+
+    private = create_private_directory(tmp_path / "private")
+    database = private / "teamup.sqlite3"
+    database.write_bytes(b"database")
+    storage = WindowsStorageGuard().acquire(database, create=False)
+    try:
+        storage.verify()
+        Path(f"{database}-wal").symlink_to(tmp_path / "absent")
+        with pytest.raises(PrivatePathError) as failure:
+            storage.verify()
+        assert failure.value.category == "private_path_reparse"
+    finally:
+        storage.close()

@@ -520,11 +520,8 @@ if sys.platform == "win32":
             _windows_ancestry(self._path)
             _windows_private(self._path, directory=False)
             for suffix in ("-wal", "-shm", "-journal"):
-                sidecar = self._path.with_name(self._path.name + suffix)
-                if not sidecar.exists():
-                    continue
-                if not _windows_sidecar_private(sidecar):
-                    continue
+                # An absent sidecar passes; a dangling link is refused.
+                _windows_sidecar_private(self._path.with_name(self._path.name + suffix))
             if private_identity(self._path) != self._identity:
                 raise PrivatePathError("private_path_identity_changed")
 
