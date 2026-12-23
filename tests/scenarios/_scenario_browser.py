@@ -3,7 +3,6 @@
 import os
 import re
 import time
-from collections import deque
 from contextlib import contextmanager
 from urllib.parse import urlsplit
 
@@ -109,12 +108,13 @@ def console_login(console, username, password):
 
 def _record(page):
     """Keep the page's last events for a failure message: no bodies, headers or queries."""
-    events, began = deque(maxlen=30), time.monotonic()
+    events, began = [], time.monotonic()
 
     def note(text):
         # Chromium puts whole URLs in its own messages, and scripts can log them too.
         text = re.sub(r"[?#][^\s'\"]+", "?...", text)
         events.append(f"  {time.monotonic() - began:.2f}s {text}")
+        del events[:-30]
 
     page.on("console", lambda message: note(f"console {message.type}: {message.text}"))
     page.on("pageerror", lambda error: note(f"page error: {error}"))

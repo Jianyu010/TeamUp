@@ -98,3 +98,16 @@ def test_a_pass_shows_nothing(browser, capsys):
         page.handlers["console"](SimpleNamespace(type="log", text="hello"))
     assert capsys.readouterr() == ("", "")
     assert browser.closed
+
+
+def test_a_failure_keeps_only_the_last_events(browser):
+    with (
+        pytest.raises(AssertionError) as failure,
+        browser_page("http://127.0.0.1:1"),
+    ):
+        for number in range(40):
+            browser.page.handlers["pageerror"](f"event {number}.")
+        raise AssertionError("no button")
+    heading, *shown = failure.value.__notes__[0].splitlines()
+    assert heading == "Last page events:"
+    assert [line.split("error: ")[1] for line in shown] == [f"event {n}." for n in range(10, 40)]
