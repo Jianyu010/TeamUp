@@ -19,7 +19,7 @@ ORDER = ("error", "fail", "skip", "pass")
 # A node ID that names a runtime temporary directory can never match across platforms.
 # Literal paths a test passes as parameters are the same everywhere, so they are allowed.
 PLATFORM_PATH = re.compile(
-    r"(?i)(?:pytest-of-|/var/folders/|/private/var/|\\appdata\\local\\temp\\|"
+    r"(?i)(?:pytest-of-|tu-ci-tests|/var/folders/|/private/var/|\\appdata\\local\\temp\\|"
     r"[\\/]_temp[\\/]|/tmp/tmp)"
 )
 

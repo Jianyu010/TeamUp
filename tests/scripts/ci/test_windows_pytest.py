@@ -128,8 +128,9 @@ def test_a_missing_or_unreadable_outcome_file_is_refused(tmp_path):
         "t.py::test[D:\\a\\_temp\\pytest-0\\x]",
         "t.py::test[/var/folders/ab/x]",
         "t.py::test[/tmp/tmpab12cd]",
+        "t.py::test[D:\\tu-ci-tests\\tmpab12cd\\x]",
     ],
-    ids=["appdata-temp", "pytest-of", "runner-temp", "var-folders", "mkdtemp"],
+    ids=["appdata-temp", "pytest-of", "runner-temp", "var-folders", "mkdtemp", "fast-drive"],
 )
 def test_a_node_id_with_a_runtime_temporary_path_is_flagged(node):
     assert pytest_outcomes.platform_specific([node, "t.py::fine[a/b]"]) == [node]
@@ -278,8 +279,8 @@ def test_the_fast_drive_holds_a_private_folder_for_later_steps(tmp_path, monkeyp
 
 def test_every_windows_pytest_job_keeps_its_files_on_the_faster_drive():
     workflow = (ROOT / ".github/workflows/pr.yml").read_text(encoding="utf-8")
-    jobs = re.split(r"\n  (?=windows-[a-z-]+:\n)", workflow)[1:]
-    tested = [job for job in jobs if "python -m pytest" in job]
+    jobs = re.split(r"\n  (?=[\w-]+:\n)", workflow)[1:]
+    tested = [job for job in jobs if job.startswith("windows-") and "python -m pytest" in job]
     assert len(tested) == 8
     for job in tested:
         drive = job.index("python -m scripts.ci.windows_pytest use-fast-drive")
