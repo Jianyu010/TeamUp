@@ -3485,7 +3485,8 @@ class Collaboration:
             try:
                 self._close_held_connection()
             finally:
-                storage.close()
+                if storage is not None:
+                    storage.close()
             released = True
         finally:
             with self._storage_condition:
@@ -3618,7 +3619,7 @@ class Collaboration:
         try:
             if self._storage_state == "drain_timeout":
                 return False
-            draining = self._storage_state not in ("closed", "unguarded")
+            draining = self._storage_state != "closed"
             if draining:
                 self._storage_state = "closing"
             while self._storage_releasing or (draining and self._storage_active):
@@ -3636,18 +3637,20 @@ class Collaboration:
             if self._storage_drain_timed_out:
                 return False
             self._storage_closed = True
-            storage = self._take_storage() if draining else None
+            self._serving = False
+            storage = self._take_storage()
+            # Without a guard there is still the idle connection to close.
+            releasing = storage is not None or self._held_connection is not None
+            self._storage_releasing = releasing
         finally:
             self._storage_condition.release()
-        try:
-            if storage is not None:
+        if releasing:
+            try:
                 self._release_storage(storage)
-            else:
-                self._close_held_connection()
-        except Exception:
-            self._storage_release_failed = True
-            _LOGGER.exception("The storage was not released cleanly")
-        return not self._storage_release_failed
+            except Exception:
+                _LOGGER.exception("The storage was not released cleanly")
+        with self._storage_condition:
+            return not self._storage_release_failed
 
     @contextmanager
     def _storage_use(self) -> Iterator[None]:
