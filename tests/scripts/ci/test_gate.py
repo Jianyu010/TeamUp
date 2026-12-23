@@ -44,6 +44,7 @@ from scripts.ci.gate import (
     revoke,
     sweep,
     tier1_problems,
+    tier1_workflow_failed,
 )
 
 SHA = "a" * 40
@@ -603,12 +604,30 @@ def test_a_missing_check_is_a_problem() -> None:
 def test_a_failed_tier1_run_revokes_the_gate_and_others_do_not() -> None:
     gh = FakeGitHub()
     revoke(gh, SHA, "PR hygiene", "failure", "run")
-    revoke(gh, SHA, "CI", "cancelled", "run")
+    revoke(gh, SHA, "CI", "skipped", "run")
     assert [state for _, state, _ in gh.posted] == ["failure"]
     assert gh.posted[0][2] == "PR hygiene concluded failure; fix it and push"
     gh = FakeGitHub()
     revoke(gh, SHA, "CI", "success", "run")
     assert gh.posted == []
+
+
+def test_a_cancelled_run_revokes_the_gate_until_a_newer_one_passes() -> None:
+    """A job that hit its time limit cancels its run; an earlier green run must not hide it."""
+    ci = {"path": ".github/workflows/pr.yml", "event": "pull_request"}
+    ci["status"] = "completed"
+    passed = {**ci, "conclusion": "success"}
+    cancelled = {**ci, "id": 11, "conclusion": "cancelled"}
+    gh = FakeGitHub()
+    gh.workflow_run_list = [{**passed, "id": 10}, cancelled]
+    revoke(gh, SHA, "CI", "cancelled", "run", run_id=11)
+    assert [state for _, state, _ in gh.posted] == ["failure"]
+    assert tier1_workflow_failed(gh, SHA)
+    gh = FakeGitHub()
+    gh.workflow_run_list = [cancelled, {**passed, "id": 12}]
+    revoke(gh, SHA, "CI", "cancelled", "run", run_id=11)
+    assert gh.posted == []
+    assert not tier1_workflow_failed(gh, SHA)
 
 
 def test_a_tier1_rerun_resets_the_gate_while_it_runs() -> None:
@@ -657,8 +676,8 @@ def test_revoke_skips_a_run_a_newer_run_of_its_workflow_replaced() -> None:
     gh.workflow_run_list += [{**hygiene, "id": 12, "event": "push"}]
     revoke(gh, SHA, "PR hygiene", "failure", "run", run_id=11)
     assert [state for _, state, _ in gh.posted] == ["failure", "failure"]
-    # Only a newer run that passed replaces the failure: one that was cancelled or skipped carries
-    # no verdict, and one still running may yet be cancelled (its success re-greens the gate).
+    # Only a newer run that passed replaces the failure: one that was cancelled or skipped did
+    # not pass, and one still running may not (its success re-greens the gate).
     gh = FakeGitHub()
     for later in ("cancelled", "skipped", "failure", None):
         gh.posted.clear()
