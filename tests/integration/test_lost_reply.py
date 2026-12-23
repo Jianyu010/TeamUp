@@ -16,6 +16,7 @@ from threading import Event, Thread
 
 import httpx
 import pytest
+from teamup_client import ipc
 from teamup_client.ipc import ClientError, call
 
 from tests.contract.backend_parity.private_release_helpers import fixture_directory
@@ -108,6 +109,8 @@ class _Relay(BaseHTTPRequestHandler):
             if request["kind"] == self.server.kind:
                 self.server.posts.append((request, response.json()))
                 self.server.trace.append(response.status_code)
+                if self.server.hold is not None:
+                    self.server.hold.wait(30)
                 if self.server.drop and response.status_code == 200:
                     self.server.drop = False
                     self.server.trace.append("dropped")
@@ -142,6 +145,7 @@ def _relay(kind, drop):
         relay.posts = []
         relay.trace = []
         relay.drop = drop
+        relay.hold = None
         thread = Thread(target=relay.serve_forever, args=(0.05,), daemon=True)
         thread.start()
         try:
@@ -245,4 +249,46 @@ def test_committed_reply(kind, drop):
             assert retry == request
             assert replay == reply
             assert recovered[effect_key] == effect
+            assert _visible(api, sender, params) == [effect]
+
+
+async def _time_out_after_the_commit(monkeypatch, relay, sender, params):
+    """Send a message whose time limit runs out once the Server has committed it."""
+    limits = []
+    timeout = asyncio.timeout
+
+    def recording(delay):
+        limits.append(timeout(delay))
+        return limits[-1]
+
+    with monkeypatch.context() as patched:
+        patched.setattr(asyncio, "timeout", recording)
+        sending = asyncio.create_task(
+            call(sender.socket_path, sender.binding_key, "send_message", params)
+        )
+        while not relay.posts and not sending.done():
+            await asyncio.sleep(0.02)
+        if not sending.done():
+            [limit] = limits
+            limit.reschedule(asyncio.get_running_loop().time())
+        await sending
+
+
+def test_a_call_that_times_out_after_the_commit_is_retried_without_a_duplicate(monkeypatch):
+    """The Client commits the message, then takes too long to answer its caller."""
+    with fixture_directory() as directory, _relay("send_message", False) as relay:
+        sender = Developer(Path(directory), "alice", relay.server_port)
+        with _stack(Path(directory), 1, sender, relay) as (api, _, _):
+            params = _prepare(api, sender, "send_message")
+            relay.hold = Event()
+            try:
+                with pytest.raises(ClientError) as error:
+                    asyncio.run(_time_out_after_the_commit(monkeypatch, relay, sender, params))
+                assert error.value.code == "unavailable"
+                assert error.value.message == ipc.TIMED_OUT
+                # The message is there although its sender saw a failure.
+                [effect] = _visible(api, sender, params)
+            finally:
+                relay.hold.set()
+            assert _call(sender, "send_message", **params)["message_id"] == effect
             assert _visible(api, sender, params) == [effect]

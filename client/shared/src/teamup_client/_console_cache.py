@@ -79,6 +79,44 @@ def open_console_cache(socket_path, *, clock=time.time):
         yield ConsoleCache(db, clock)
 
 
+@contextmanager
+def open_sign_outs(socket_path, profile):
+    """Remember why the browser or Windows Console signed out, for one profile."""
+    private_directory(socket_path.parent)
+    path = socket_path.with_name(f"{socket_path.name}.console.sqlite3")
+    os.close(private_file(path, create=True))
+    with closing(sqlite3.connect(path)) as db:
+        # The macOS Workspace keeps its own reason, bound to its offline grant.
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS loopback_sign_out (
+                profile TEXT PRIMARY KEY, reason TEXT NOT NULL
+            )
+        """)
+        yield SignOuts(db, profile)
+
+
+class SignOuts:
+    def __init__(self, db, profile):
+        self._db = db
+        self.profile = profile
+
+    def reason(self):
+        row = self._db.execute(
+            "SELECT reason FROM loopback_sign_out WHERE profile = ?", (self.profile,),
+        ).fetchone()
+        return row[0] if row else None
+
+    def record(self, reason):
+        with self._db:
+            self._db.execute(
+                "INSERT OR REPLACE INTO loopback_sign_out VALUES (?, ?)", (self.profile, reason),
+            )
+
+    def clear(self):
+        with self._db:
+            self._db.execute("DELETE FROM loopback_sign_out WHERE profile = ?", (self.profile,))
+
+
 class ConsoleCache:
     def __init__(self, db, clock):
         self._db = db

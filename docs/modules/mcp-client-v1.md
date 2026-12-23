@@ -74,6 +74,13 @@ The Client provides the additive IPC method `list_joinable_rooms` to the MCP ada
 
 Each call uses one connection and sends one newline-terminated UTF-8 JSON request. The request is `{"version":1,"binding_key":"...","method":"...","params":{}}`, with an optional `session` object `{"id":"...","kind":"claude-code"|"codex"|"kimi"|"antigravity"|"dsh"|"zcode"}`. On native Windows loopback IPC, the transport additionally authenticates each connection with a per-start `ipc_token` read from the private endpoint file at `socket_path` before dispatching the request. The `id` must be nonempty and at most 128 characters long. The response is `{"result":{}}` or `{"error":{"code":"...","message":"..."}}`, with an optional `reason` on a typed refusal such as a handoff conflict, terminated by a newline. The Client then closes the connection. A request can be at most 128 KiB, and the receiving client accepts responses up to 16 MiB each. IPC accepts no fields that can override the binding identity. The Python wrapper in `teamup_client.ipc` exposes the async function `call(socket_path, binding_key, method, params, session=None)`, the async context manager `attach(socket_path, binding_key, session, address, token)`, and the `ClientError` exception with `code`, `message` and an optional `reason`.
 
+When a call gets no valid reply, `teamup_client.ipc` raises `ClientError` with the code `unavailable`. The message tells two cases apart:
+
+- `TeamUp Client did not answer in time; the request may still have taken effect`: the call reached its time limit. The Client may have carried out the request already, or may still do so.
+- `TeamUp Client is unavailable`: the connection failed, or the reply was missing or invalid. This message doesn't prove that nothing happened either.
+
+The message is for people and logs. Callers branch on the code only. To retry a write safely, repeat the same call with the same `client_message_id`, `client_task_id` or `client_request_id`, or follow the operation's own [retry rules](room-sync.md).
+
 The Client owner can use `console_open` with the owner credential to attach the macOS app to an active Client. The [Console attachment contract](client-console.md#attachment-to-an-active-client) defines its profile check, result, and failure behavior. The MCP plugin does not expose this method to agents.
 
 | MCP tool | IPC method | Parameters (pass `{}` when empty) | Result |

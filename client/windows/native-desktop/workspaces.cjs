@@ -151,6 +151,9 @@ class Workspaces {
       return await Promise.race([timeout, (async () => {
         const response = await this.call(profile, new Request(target, {signal:controller.signal}), target);
         if (controller.signal.aborted) { discard(response); throw controller.signal.reason; }
+        if (response.status === 409 && (await response.json().catch(() => null))?.reason === 'session_revoked') {
+          throw new Error('session_revoked');
+        }
         if (response.status !== 200) { await response.body?.cancel(); throw new Error('unavailable'); }
         const snapshot = await response.json();
         if (controller.signal.aborted) { discard(response); throw controller.signal.reason; }
@@ -193,6 +196,7 @@ class Workspaces {
     const rooms = new Map();
     const seenMemberships = new Map();
     let available = 0;
+    let revoked = false;
     let directory = false;
     const historyScopes = [];
     for (let i = 0; i < results.length; i++) {
@@ -201,6 +205,7 @@ class Workspaces {
       if (!current.has(attachmentKey(profile))) continue;
       const snapshot = result.status === 'fulfilled' ? result.value : null;
       if (!snapshot || !Array.isArray(snapshot.sessions) || !Array.isArray(snapshot.rooms)) {
+        revoked ||= result.reason?.message === 'session_revoked';
         historyScopes.push([attachmentKey(profile), 'unavailable']);
         sessions.push({id:identifier(profile,'unavailable'),label:profile.name,harness:'native',state:'unavailable',member_id:null});
         continue;
@@ -252,7 +257,8 @@ class Workspaces {
         }
       }
     }
-    if (!available && current.size) throw new Error('unavailable');
+    // A revoked profile answered: publish its empty Workspace so that its views clear.
+    if (!available && !revoked && current.size) throw new Error('unavailable');
     this.routes = routes;
     historyScopes.sort((a,b)=>a[0].localeCompare(b[0]));
     const room_history_epoch = createHash('sha256').update(JSON.stringify(historyScopes)).digest('hex');
