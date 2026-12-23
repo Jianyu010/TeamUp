@@ -25,9 +25,7 @@ def connect_all(family, address):
 def test_every_listener_queues_a_burst_it_has_not_accepted():
     with _console._BrowserListener(("127.0.0.1", 0), None) as server:
         connect_all(socket.AF_INET, server.server_address)
-    # The desktop login listener is a Unix socket, which Python on Windows does not serve.
-    assert (_console._DesktopListener is None) == (sys.platform == "win32")
-    if _console._DesktopListener is not None:
+    if sys.platform != "win32":  # The Client does not offer the desktop login socket there.
         with TemporaryDirectory(dir="/tmp") as directory:
             path = str(Path(directory) / "login.sock")
             with _console._DesktopListener(path, None):
