@@ -2,11 +2,14 @@
 
 POSIX requires the owner and mode ``0700``. Windows has no mode bits, so the
 check is the equivalent owner-only DACL: the owner must be the current user or
-one of ``trusted_sids``, and no access-allowed entry may name any other account
-than those. ``SYSTEM`` and the local ``Administrators`` group are trusted
-because they can read any local file anyway, and an elevated session makes the
-Administrators group the owner of what it creates; every other account,
-including ``Everyone``, ``Users`` and ``Authenticated Users``, is refused.
+one of ``trusted_sids``, and no access-allowed entry may name any account other
+than the owner, the current user, one of ``trusted_sids`` or OWNER RIGHTS
+(``S-1-3-4``), which applies only to the owner. ``SYSTEM`` and the local
+``Administrators`` group are trusted because they can read any local file
+anyway, and an elevated session makes the Administrators group the owner of
+what it creates while the inherited entry still names the user; every other
+account, including ``Everyone``, ``Users`` and ``Authenticated Users``, is
+refused.
 
 A path that does not exist is not a privacy problem: it raises
 ``FileNotFoundError``, exactly as ``Path.lstat`` did before this module, so
@@ -42,6 +45,11 @@ CATEGORIES = frozenset(
 # S-1-5-18 is SYSTEM and S-1-5-32-544 is the local Administrators group.
 TRUSTED_SIDS = frozenset({"S-1-5-18", "S-1-5-32-544"})
 
+# S-1-3-4 is OWNER RIGHTS: an entry that applies only to the object's owner,
+# which the owner check already covers. Windows grants it to a folder created
+# with mkdir(mode=0o700) on Python 3.12+, and files inside inherit it.
+OWNER_RIGHTS_SID = "S-1-3-4"
+
 
 class PrivatePathError(Exception):
     """A stable private-path refusal. The message is a category, not a path."""
@@ -62,6 +70,17 @@ def _accepted_owner_sids(user_sid, trusted_sids):
     Client's own files.
     """
     return {user_sid, *trusted_sids}
+
+
+def _accepted_entry_sids(owner_sid, user_sid, trusted_sids):
+    """The SIDs an access-allowed entry may name.
+
+    The owner, the current user and the trusted accounts can read the path
+    anyway, and OWNER RIGHTS applies only to the owner the check already made.
+    In an elevated session the owner is the Administrators group while the
+    inherited entry names the user, so both have to be accepted.
+    """
+    return {owner_sid, user_sid, OWNER_RIGHTS_SID, *trusted_sids}
 
 
 def _posix_private(path: Path, *, directory: bool) -> None:
@@ -317,9 +336,8 @@ if sys.platform == "win32":
             raise PrivatePathError("private_path_acl_unavailable")
         try:
             owner_string = _sid_string(owner)
-            if owner_string not in _accepted_owner_sids(
-                _current_sid_string(), trusted_sids
-            ):
+            user_sid = _current_sid_string()
+            if owner_string not in _accepted_owner_sids(user_sid, trusted_sids):
                 raise PrivatePathError("private_path_owner_mismatch")
             present = wintypes.BOOL()
             defaulted = wintypes.BOOL()
@@ -351,7 +369,9 @@ if sys.platform == "win32":
                 sid = ctypes.c_void_p(
                     ctypes.addressof(allowed) + _ACCESS_ALLOWED_ACE.SidStart.offset
                 )
-                if _sid_string(sid) not in {owner_string, *trusted_sids}:
+                if _sid_string(sid) not in _accepted_entry_sids(
+                    owner_string, user_sid, trusted_sids
+                ):
                     raise PrivatePathError("private_path_acl_unsafe")
         finally:
             _kernel32.LocalFree(descriptor)

@@ -8,8 +8,10 @@ from uuid import uuid4
 
 import pytest
 from teamup_client._private_paths import (
+    OWNER_RIGHTS_SID,
     TRUSTED_SIDS,
     PrivatePathError,
+    _accepted_entry_sids,
     _accepted_owner_sids,
     require_private_path,
 )
@@ -113,6 +115,7 @@ def test_a_missing_path_is_not_a_privacy_refusal(tmp_path):
 
 def test_the_trusted_accounts_are_only_system_and_administrators():
     assert TRUSTED_SIDS == {"S-1-5-18", "S-1-5-32-544"}
+    assert OWNER_RIGHTS_SID == "S-1-3-4"
 
 
 def test_the_owner_must_be_the_user_or_a_trusted_account():
@@ -124,6 +127,17 @@ def test_the_owner_must_be_the_user_or_a_trusted_account():
     # Any other account stays a refusal, however the session was started.
     assert "S-1-5-32-545" not in accepted
     assert "S-1-5-21-2" not in accepted
+
+
+def test_an_entry_may_name_the_owner_the_user_a_trusted_account_or_owner_rights():
+    # In an elevated session the owner is the Administrators group while the
+    # inherited entry names the user, so both have to be accepted.
+    accepted = _accepted_entry_sids("S-1-5-32-544", "S-1-5-21-1", TRUSTED_SIDS)
+    assert accepted == {"S-1-5-32-544", "S-1-5-21-1", "S-1-3-4", "S-1-5-18"}
+    # Everyone else, including the Users group, stays a refusal.
+    assert "S-1-5-32-545" not in accepted
+    assert "S-1-1-0" not in accepted
+    assert "S-1-5-11" not in accepted
 
 
 @windows_only
@@ -170,7 +184,7 @@ def test_an_inherit_only_entry_is_skipped_but_a_plain_one_is_refused():
 
 
 @windows_only
-def test_a_folder_owned_by_administrators_is_accepted():
+def test_a_folder_owned_by_administrators_with_an_entry_for_the_user_is_accepted():
     folder = _localappdata_folder()
     try:
         taken = subprocess.run(
@@ -182,6 +196,50 @@ def test_a_folder_owned_by_administrators_is_accepted():
         )
         if taken.returncode != 0:
             pytest.skip(f"this session cannot change an owner: {taken.stdout}")
+        # The folder keeps its inherited entry for the user, which is what an
+        # elevated session leaves behind and what a normal session then reads.
+        assert require_private_path(folder, directory=True) == folder
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+@windows_only
+def test_the_documented_icacls_commands_make_a_shared_folder_private():
+    folder = _localappdata_folder()
+    try:
+        # An entry added directly, which /inheritance:r alone would not remove.
+        _grant_users_read(folder)
+        with pytest.raises(PrivatePathError) as error:
+            require_private_path(folder, directory=True)
+        assert error.value.category == "private_path_acl_unsafe"
+        account = subprocess.run(
+            ["whoami"],
+            capture_output=True,
+            text=True,
+            check=True,
+            env=minimal_env(),
+        ).stdout.strip()
+        # These two commands are the ones the Windows guide documents.
+        for command in (
+            ["icacls", str(folder), "/reset", "/T"],
+            [
+                "icacls",
+                str(folder),
+                "/inheritance:r",
+                "/grant:r",
+                f"{account}:(OI)(CI)F",
+                "*S-1-5-18:(OI)(CI)F",
+                "*S-1-5-32-544:(OI)(CI)F",
+            ],
+        ):
+            result = subprocess.run(
+                command,
+                capture_output=True,
+                text=True,
+                check=False,
+                env=minimal_env(),
+            )
+            assert result.returncode == 0, result.stdout + result.stderr
         assert require_private_path(folder, directory=True) == folder
     finally:
         shutil.rmtree(folder, ignore_errors=True)

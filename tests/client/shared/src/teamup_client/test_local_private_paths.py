@@ -8,6 +8,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from teamup_client._config import create_connection_profile
 from teamup_client._local import (
     LocalError,
     lock_endpoint,
@@ -153,3 +154,15 @@ def test_a_hard_link_to_an_existing_file_is_refused_and_changes_nothing(tmp_path
         assert "private_path_acl_unsafe" in str(error.value)
         assert original.read_text(encoding="utf-8") == "{}"
         assert link.read_text(encoding="utf-8") == "{}"
+
+
+@windows_only
+def test_a_profile_the_client_creates_can_be_read_back(tmp_path):
+    with _endpoint_parent(tmp_path) as folder:
+        # The Client creates this folder itself, with mkdir(mode=0o700), which
+        # on Windows grants SYSTEM, Administrators and OWNER RIGHTS; the file
+        # inherits all three.
+        profile = folder / "profile" / "client.json"
+        create_connection_profile(profile, "https://teamup.example.com")
+        fd = private_file(profile)
+        os.close(fd)
