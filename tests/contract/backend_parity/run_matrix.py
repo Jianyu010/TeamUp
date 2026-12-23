@@ -78,6 +78,7 @@ def required_nodes(case):
 WINPROC_MODULE = "tests.integration._windows_server"
 PRIVATE_STORAGE = "tests._private"
 DSH_RECEIVER = "tests._dsh_receiver"
+CLEANUP = "tests._cleanup"
 WINPROC_IMPORTS = {"ctypes", "ctypes.wintypes"}
 HARNESS_MODULES = (
     "tests._source",
@@ -149,7 +150,7 @@ ALLOWED_IMPORTS = {
 
 
 # Audit the helpers without granting global permission to import them.
-HARNESS_MODULES += (WINPROC_MODULE, PRIVATE_STORAGE, DSH_RECEIVER)
+HARNESS_MODULES += (WINPROC_MODULE, PRIVATE_STORAGE, DSH_RECEIVER, CLEANUP)
 
 
 # Only the standalone runtime tracer controls child process launch.
@@ -246,13 +247,15 @@ def audit_sources():
             scoped = (WINPROC_MODULE, PRIVATE_STORAGE)
         elif path == root / "tests/integration/test_wake.py":
             scoped = (DSH_RECEIVER,)
+        elif path == root / "tests/scenarios/_stack.py":
+            scoped = (CLEANUP,)
         elif path == root / "scripts/ops/snapshot_sqlite.py":
             # The Windows-only branch shares the Server's published private-path
             # contract; POSIX standalone installs never import it (#492).
             scoped = ("teamup_server.private_paths",)
         for forbidden in prohibited_imports(
             code, integration=integration, tracer=tracer, scoped=scoped,
-            stdlib_only=path == root / "tests/_dsh_receiver.py",
+            stdlib_only=path in {root / "tests/_dsh_receiver.py", root / "tests/_cleanup.py"},
         ):
             problems.add(f"{path.name} unapproved import {forbidden}")
     return problems

@@ -227,14 +227,16 @@ def test_two_login_accounts_exchange_and_disable_over_public_entry_points():
             if password:
                 password_command(args, password, prompts=2, env=env)
             else:
-                subprocess.run(
+                command = subprocess.run(
                     args,
                     cwd=ROOT,
                     env=minimal_env(env),
-                    check=True,
                     capture_output=True,
+                    text=True,
                     timeout=PROCESS_START_TIMEOUT,
+                    check=False,
                 )
+                assert command.returncode == 0, command.stderr
 
         with process(
             "teamup_server.main",
