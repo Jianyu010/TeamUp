@@ -143,6 +143,8 @@ The [focused room contract](../modules/focused-rooms.md) adds checks to each sch
 
 Scenario databases, browser profiles, and recovered snapshots live under a disposable runner directory. The workflow removes the directory after the tests. NP-10 captures a live database during writes, restores it in isolation, reconciles post-snapshot decisions and checks the recovered Server on both platforms. Linux uses a local transport adapter to exercise the off-host receiver. On Windows the [backup contract](../modules/server-backup.md#windows-host-492) supports local snapshot and restore only. NP-10 runs `snapshot_sqlite.py`, hashes the published snapshot and runs the same restore and recovery checks. Windows metrics carry `capture=local_snapshot` because the timing omits the receiver. Deployment SSH and off-host storage remain part of the operator recovery procedure.
 
+NP-10 gives snapshot and restore 20 and 25 seconds respectively, inside a 35-second subprocess limit. Windows doubles all three limits. Only a subprocess timeout or exit code 1 with the tool’s exact SQLite timeout message alone counts as a deadline miss. Extra warnings and concurrent write errors remain visible and block the run.
+
 ## Scheduling
 
 GitHub cron runs often start 3–5 hours late. `gate-tick.yml` runs every 15 minutes to advance the merge queue and dispatch nightly, weekly, and dashboard jobs when they are due under the `cadence` settings in `policy.json`.
