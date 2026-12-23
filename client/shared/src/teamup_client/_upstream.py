@@ -1,7 +1,6 @@
 import asyncio
 import re
 import sys
-from collections import deque
 from collections.abc import Awaitable
 from contextlib import AsyncExitStack, asynccontextmanager
 from secrets import token_urlsafe
@@ -230,11 +229,10 @@ class WorkspaceRenewal:
 
 
 REQUEST_POOL_COUNT = 8
-REQUEST_KEEPALIVE_CONNECTIONS = 256
-# Stay below each pool's keep-alive limit (32). Once a pool holds more connections than that,
-# busy ones included, httpcore closes each one after its response, and a busy Windows Client
-# runs out of local ports.
-POOL_REQUESTS = 16
+# Also the number of idle connections each pool keeps. Once a pool holds more connections than
+# it may keep, busy ones included, httpcore closes each one after its response, and a busy
+# Windows Client runs out of local ports.
+POOL_CONNECTIONS = 32
 # Leaves a waiting request 10 s of the 15 s that a local agent call allows.
 POOL_WAIT_SECONDS = 4
 SERVER_READ_SECONDS = 30 if sys.platform == "win32" else 10
@@ -245,39 +243,6 @@ class NoTurn(ClientError):
 
     def __init__(self):
         super().__init__("unavailable", "TeamUp Client is busy; try again")
-
-
-class _Turns:
-    """Limit requests in progress. Waiting tokens take turns, so one can't hold up the others."""
-
-    def __init__(self, limit):
-        self._free = limit
-        self._waiting = {}  # Token to its waiting requests, next token first.
-
-    async def take(self, token):
-        if self._free:  # Nothing waits while a turn is free.
-            self._free -= 1
-            return
-        turn = asyncio.get_running_loop().create_future()
-        self._waiting.setdefault(token, deque()).append(turn)
-        try:
-            await turn
-        except asyncio.CancelledError:
-            if not turn.cancelled():  # The turn arrived just before the cancellation.
-                self.give_back()
-            raise
-
-    def give_back(self):
-        while self._waiting:
-            token = next(iter(self._waiting))
-            turns = self._waiting.pop(token)
-            turn = turns.popleft()
-            if turns:
-                self._waiting[token] = turns  # Behind every other waiting token.
-            if not turn.cancelled():
-                turn.set_result(None)
-                return
-        self._free += 1
 
 
 @asynccontextmanager
@@ -302,7 +267,7 @@ async def connect(config, *, transport_ready=None):
         return httpx.AsyncClient(
             base_url=config.server_url,
             verify=config.tls,
-            timeout=10,
+            timeout=httpx.Timeout(10, pool=POOL_WAIT_SECONDS),
             trust_env=False,
             follow_redirects=False,
             limits=limits,
@@ -311,8 +276,7 @@ async def connect(config, *, transport_ready=None):
 
     # Use smaller pools so each request scans fewer connections.
     request_limits = httpx.Limits(
-        max_connections=None,
-        max_keepalive_connections=REQUEST_KEEPALIVE_CONNECTIONS // REQUEST_POOL_COUNT,
+        max_connections=POOL_CONNECTIONS, max_keepalive_connections=POOL_CONNECTIONS
     )
     stream_limits = httpx.Limits(max_connections=None, max_keepalive_connections=0)
     async with AsyncExitStack() as stack:
@@ -329,7 +293,6 @@ async def connect(config, *, transport_ready=None):
 class Upstream:
     def __init__(self, request_clients, streams, *, server_socket=None, transport_ready=None):
         self._request_clients = request_clients
-        self._turns = [_Turns(POOL_REQUESTS) for _ in request_clients]
         self._streams = streams
         self.server_socket = server_socket
         self._transport_ready = transport_ready
@@ -339,20 +302,6 @@ class Upstream:
             if send:
                 raise not_sent()
             raise unavailable()
-
-    @asynccontextmanager
-    async def _turn(self, pool, token, *, send):
-        """Wait for a turn on this pool. Nothing has been sent if the wait runs out."""
-        turns = self._turns[pool]
-        try:
-            async with asyncio.timeout(POOL_WAIT_SECONDS):
-                await turns.take(token)
-        except TimeoutError:
-            raise (not_sent() if send else NoTurn()) from None
-        try:
-            yield
-        finally:
-            turns.give_back()
 
     async def login_workspace(self, username: str, password: str, *, required: bool = False) -> tuple[str, str | None]:
         secret = token_urlsafe(32)
@@ -402,37 +351,37 @@ class Upstream:
         headers = {"Accept": "application/json"}
         if token is not None:
             headers["Authorization"] = f"Bearer {token}"
-        pool = hash(token) % len(self._request_clients)
-        client = self._request_clients[pool]
+        client = self._request_clients[hash(token) % len(self._request_clients)]
         options: dict[str, httpx.Timeout | bool] = (
-            {"timeout": httpx.Timeout(10, read=SERVER_READ_SECONDS)}
+            {"timeout": httpx.Timeout(10, read=SERVER_READ_SECONDS, pool=POOL_WAIT_SECONDS)}
             if method == "GET" and SERVER_READ_SECONDS != 10 else {}
         )
         if required_renewal:
             options["follow_redirects"] = False
-        async with self._turn(pool, token, send=send):
-            for attempt in range(2):
-                self._require_transport(send=send)
-                try:
-                    response = await client.request(
-                        method, f"/v1{path}", headers=headers, params=query, json=body,
-                        **options,
-                    )
-                    break
-                except (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError, httpx.ConnectError) as exc:
-                    if send:
-                        raise (not_sent() if isinstance(exc, httpx.ConnectError)
-                               else outcome_unknown()) from None
-                    if method != "GET" or attempt:
-                        raise unavailable() from None
-                except (httpx.ConnectTimeout, httpx.PoolTimeout):
-                    raise (not_sent() if send else unavailable()) from None
-                except httpx.HTTPError:
-                    raise (outcome_unknown() if send else unavailable()) from None
-                except RuntimeError:
-                    if not client.is_closed:
-                        raise
-                    raise (outcome_unknown() if send else unavailable()) from None
+        for attempt in range(2):
+            self._require_transport(send=send)
+            try:
+                response = await client.request(
+                    method, f"/v1{path}", headers=headers, params=query, json=body,
+                    **options,
+                )
+                break
+            except (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError, httpx.ConnectError) as exc:
+                if send:
+                    raise (not_sent() if isinstance(exc, httpx.ConnectError)
+                           else outcome_unknown()) from None
+                if method != "GET" or attempt:
+                    raise unavailable() from None
+            except httpx.PoolTimeout:
+                raise (not_sent() if send else NoTurn()) from None
+            except httpx.ConnectTimeout:
+                raise (not_sent() if send else unavailable()) from None
+            except httpx.HTTPError:
+                raise (outcome_unknown() if send else unavailable()) from None
+            except RuntimeError:
+                if not client.is_closed:
+                    raise
+                raise (outcome_unknown() if send else unavailable()) from None
         if required_renewal and response.status_code >= 300:
             raise _required_renewal_error(response)
         if response.status_code == 404:
