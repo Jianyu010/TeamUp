@@ -41,6 +41,8 @@ Room Sync, Room Commands, and Room Store belong inside `client/shared/src/teamup
 
 The Client transport keeps long-lived SSE streams in their own connection pool. It assigns each ordinary request to one of several connection pools using its bearer token. Requests with the same token can reuse connections, and opening more bindings adds less work to each pool. The ordinary pools share the Client's keep-alive connection budget.
 
+Each ordinary pool has at most 16 requests in progress. Later requests wait in arrival order for up to 10 seconds. A request that is still waiting then was never sent, so a send reports `not_sent` and any other request reports `unavailable`. The limit is lower than the number of idle connections the pool keeps, so a burst reuses connections instead of opening and closing one for each request. On Windows a closed connection holds its local port for about two minutes, and a Client that opens a connection per request can use up every port under load. Event streams have their own pool and don't count towards the limit.
+
 ### Client room database
 
 Use a separate private, per-profile file alongside the existing Client state database. The table names below describe ownership and keys. SQL and connection details belong to the Room Store.

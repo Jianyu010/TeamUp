@@ -230,6 +230,11 @@ class WorkspaceRenewal:
 
 REQUEST_POOL_COUNT = 8
 REQUEST_KEEPALIVE_CONNECTIONS = 256
+# Stay below each pool's keep-alive limit (32). Once a pool holds more connections than that,
+# busy ones included, httpcore closes each one after its response, and a busy Windows Client
+# runs out of local ports.
+POOL_REQUESTS = 16
+POOL_WAIT_SECONDS = 10
 SERVER_READ_SECONDS = 30 if sys.platform == "win32" else 10
 
 
@@ -282,6 +287,7 @@ async def connect(config, *, transport_ready=None):
 class Upstream:
     def __init__(self, request_clients, streams, *, server_socket=None, transport_ready=None):
         self._request_clients = request_clients
+        self._slots = [asyncio.Semaphore(POOL_REQUESTS) for _ in request_clients]
         self._streams = streams
         self.server_socket = server_socket
         self._transport_ready = transport_ready
@@ -291,6 +297,20 @@ class Upstream:
             if send:
                 raise not_sent()
             raise unavailable()
+
+    @asynccontextmanager
+    async def _slot(self, pool, *, send):
+        """Wait for a turn on this pool. Nothing has been sent if the wait runs out."""
+        slot = self._slots[pool]
+        try:
+            async with asyncio.timeout(POOL_WAIT_SECONDS):
+                await slot.acquire()
+        except TimeoutError:
+            raise (not_sent() if send else unavailable()) from None
+        try:
+            yield
+        finally:
+            slot.release()
 
     async def login_workspace(self, username: str, password: str, *, required: bool = False) -> tuple[str, str | None]:
         secret = token_urlsafe(32)
@@ -340,35 +360,37 @@ class Upstream:
         headers = {"Accept": "application/json"}
         if token is not None:
             headers["Authorization"] = f"Bearer {token}"
-        client = self._request_clients[hash(token) % len(self._request_clients)]
+        pool = hash(token) % len(self._request_clients)
+        client = self._request_clients[pool]
         options: dict[str, httpx.Timeout | bool] = (
             {"timeout": httpx.Timeout(10, read=SERVER_READ_SECONDS)}
             if method == "GET" and SERVER_READ_SECONDS != 10 else {}
         )
         if required_renewal:
             options["follow_redirects"] = False
-        for attempt in range(2):
-            self._require_transport(send=send)
-            try:
-                response = await client.request(
-                    method, f"/v1{path}", headers=headers, params=query, json=body,
-                    **options,
-                )
-                break
-            except (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError, httpx.ConnectError) as exc:
-                if send:
-                    raise (not_sent() if isinstance(exc, httpx.ConnectError)
-                           else outcome_unknown()) from None
-                if method != "GET" or attempt:
-                    raise unavailable() from None
-            except (httpx.ConnectTimeout, httpx.PoolTimeout):
-                raise (not_sent() if send else unavailable()) from None
-            except httpx.HTTPError:
-                raise (outcome_unknown() if send else unavailable()) from None
-            except RuntimeError:
-                if not client.is_closed:
-                    raise
-                raise (outcome_unknown() if send else unavailable()) from None
+        async with self._slot(pool, send=send):
+            for attempt in range(2):
+                self._require_transport(send=send)
+                try:
+                    response = await client.request(
+                        method, f"/v1{path}", headers=headers, params=query, json=body,
+                        **options,
+                    )
+                    break
+                except (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError, httpx.ConnectError) as exc:
+                    if send:
+                        raise (not_sent() if isinstance(exc, httpx.ConnectError)
+                               else outcome_unknown()) from None
+                    if method != "GET" or attempt:
+                        raise unavailable() from None
+                except (httpx.ConnectTimeout, httpx.PoolTimeout):
+                    raise (not_sent() if send else unavailable()) from None
+                except httpx.HTTPError:
+                    raise (outcome_unknown() if send else unavailable()) from None
+                except RuntimeError:
+                    if not client.is_closed:
+                        raise
+                    raise (outcome_unknown() if send else unavailable()) from None
         if required_renewal and response.status_code >= 300:
             raise _required_renewal_error(response)
         if response.status_code == 404:
