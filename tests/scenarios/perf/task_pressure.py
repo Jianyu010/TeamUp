@@ -134,7 +134,7 @@ def http_client(server, *, tracer=False):
             max_keepalive_connections=64,
             keepalive_expiry=2.0 if tracer else 5.0,
         ),
-        timeout=30,
+        timeout=_stack.allow(30),
         trust_env=False,
     )
 
@@ -485,7 +485,7 @@ async def tracer_pattern(ws, quick, profile, *, enabled):
             traffic.phase = "reminders"
             if enabled:
                 try:
-                    async with asyncio.timeout(45):
+                    async with asyncio.timeout(_stack.allow(45)):
                         collected = await asyncio.gather(
                             *(
                                 drain_reminders(

@@ -35,6 +35,52 @@ def pytest_configure(config):
     )
 
 
+def _id_list(name):
+    return {
+        value.strip() for value in os.environ.get(name, "").split(",") if value.strip()
+    }
+
+
+def pytest_collection_modifyitems(config, items):
+    """Apply the ID lists a workflow passed in, before pytest_collection_finish records them.
+
+    ``TEAMUP_SCENARIO_EXCLUDE`` drops the listed scenarios; ``TEAMUP_SCENARIO_ONLY``
+    keeps only them, which the informational run of the excluded set uses. A run
+    that sets neither — local, Linux or macOS — drops nothing. Setting both is an
+    error, as it is for the benchmarks. Drops are reported
+    as deselections and printed.
+    """
+    excluded = _id_list("TEAMUP_SCENARIO_EXCLUDE")
+    only = _id_list("TEAMUP_SCENARIO_ONLY")
+    if not excluded and not only:
+        return
+    if excluded and only:
+        raise pytest.UsageError(
+            "TEAMUP_SCENARIO_ONLY and TEAMUP_SCENARIO_EXCLUDE conflict"
+        )
+    kept, removed, dropped, selected = [], [], [], []
+    for item in items:
+        mark = item.get_closest_marker("scenario")
+        id_ = str(mark.args[0]) if mark is not None and len(mark.args) >= 2 else None
+        if id_ is not None and id_ in excluded:
+            dropped.append(id_)
+            removed.append(item)
+            continue
+        if only and (id_ is None or id_ not in only):
+            removed.append(item)
+            continue
+        kept.append(item)
+        if only and id_ is not None:
+            selected.append(id_)
+    if removed:
+        config.hook.pytest_deselected(items=removed)
+    if dropped:
+        print(f"dropped by TEAMUP_SCENARIO_EXCLUDE: {', '.join(sorted(set(dropped)))}")
+    if only:
+        print(f"kept by TEAMUP_SCENARIO_ONLY: {', '.join(sorted(set(selected)))}")
+    items[:] = kept
+
+
 def pytest_sessionstart(session):
     global _session_start
     import _results
