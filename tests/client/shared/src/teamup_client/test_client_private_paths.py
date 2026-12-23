@@ -120,6 +120,31 @@ def test_a_link_is_refused(tmp_path):
     assert error.value.category == "private_path_reparse"
 
 
+@windows_only
+def test_a_linked_folder_is_refused():
+    folder = _localappdata_folder()
+    target = folder / "target"
+    target.mkdir()
+    link = folder / "link"
+    try:
+        # A junction needs no special rights, unlike a directory symlink.
+        made = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=minimal_env(),
+        )
+        assert made.returncode == 0, made.stdout + made.stderr
+        with pytest.raises(PrivatePathError) as error:
+            require_private_path(link, directory=True)
+        assert error.value.category == "private_path_reparse"
+    finally:
+        if link.exists():
+            os.rmdir(link)
+        shutil.rmtree(folder, ignore_errors=True)
+
+
 def test_the_wrong_kind_of_path_is_refused(tmp_path):
     path = tmp_path / "config.json"
     path.write_text("{}", encoding="utf-8")
