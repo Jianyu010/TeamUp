@@ -14,6 +14,7 @@ from tests.scenarios._scenario_browser import account_cli
 from tests.scenarios._shared_files import write_text
 from tests.scenarios._stack import (
     Server,
+    allow,
     new_secret,
     run_process,
     wait_for,
@@ -200,7 +201,7 @@ def test_codex_batch_growth_and_recovery(ws, outcome):
                 await asyncio.to_thread(old.stop)
 
     try:
-        asyncio.run(asyncio.wait_for(run(), 100))
+        asyncio.run(asyncio.wait_for(run(), allow(100)))
     finally:
         server.stop()
 

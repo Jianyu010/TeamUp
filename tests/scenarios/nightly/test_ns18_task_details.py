@@ -3,7 +3,7 @@
 import asyncio
 
 import pytest
-from _stack import Server, deploy, new_secret, tool, wait_for
+from _stack import Server, allow, deploy, new_secret, tool, wait_for
 
 
 @pytest.mark.scenario(
@@ -175,7 +175,7 @@ def test_task_tools_and_persistence(ws):
                 ("finished", None),
             ]
 
-    asyncio.run(asyncio.wait_for(run(), 75))
+    asyncio.run(asyncio.wait_for(run(), allow(75)))
 
 
 @pytest.mark.scenario(

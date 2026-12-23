@@ -6,7 +6,7 @@ import sys
 from contextlib import AsyncExitStack
 from uuid import uuid4
 
-from _stack import deploy, tool
+from _stack import allow, deploy, tool
 
 
 async def registered(session, name):
@@ -108,4 +108,4 @@ def test_handoff_refusal_reasons_over_mcp(ws):
             assert "reason: defer_pending" in text, text
             assert owner_id != peer_id
 
-    asyncio.run(asyncio.wait_for(scenario(), 65))
+    asyncio.run(asyncio.wait_for(scenario(), allow(65)))

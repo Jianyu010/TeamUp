@@ -16,7 +16,15 @@ from tests.scenarios._room_sync import (
     sync_page,
     transcript,
 )
-from tests.scenarios._stack import ROOT, clean_env, command, run_process, tool, wait_for
+from tests.scenarios._stack import (
+    ROOT,
+    allow,
+    clean_env,
+    command,
+    run_process,
+    tool,
+    wait_for,
+)
 
 
 def send_racing_with_removal(stack, room, *, send_first):
@@ -38,7 +46,7 @@ def send_racing_with_removal(stack, room, *, send_first):
                     tool(agent, "send_message", error=expected, **arguments)
                 )
                 try:
-                    assert await asyncio.to_thread(pause.reached.wait, 5), (
+                    assert await asyncio.to_thread(pause.reached.wait, allow(5)), (
                         "Client did not dispatch the durable send"
                     )
                     api.call(
@@ -49,7 +57,7 @@ def send_racing_with_removal(stack, room, *, send_first):
                     )
                 finally:
                     pause.release.set()
-                await asyncio.wait_for(pending, 8)
+                await asyncio.wait_for(pending, allow(8))
 
     async def replay():
         async with stack.first_reader.agent() as agent:
@@ -70,7 +78,7 @@ def send_racing_with_removal(stack, room, *, send_first):
     if send_first:
         with stack.console(stack.first_reader) as console:
             session = console_session_id(console, reader)
-            asyncio.run(asyncio.wait_for(replay(), 10))
+            asyncio.run(asyncio.wait_for(replay(), allow(10)))
             assert console_room(console, session, room) == {"state": "not_found"}
         assert stack.relay.calls(COMMANDS, "POST") == [attempt]
         assert api.history(writer, room) == history
@@ -91,7 +99,7 @@ def test_send_before_removal_with_lost_reply(stack):
 
 
 def local_process(argv, **kwargs):
-    completed = run_process(argv, capture_output=True, text=True, timeout=20, **kwargs)
+    completed = run_process(argv, capture_output=True, text=True, timeout=allow(20), **kwargs)
     assert completed.returncode == 0, completed.stderr[-1000:]
 
 
@@ -150,7 +158,7 @@ def test_restore_rotates_the_room_sync_scope(stack):
         ]
         with stack.relay.pause_exchange(COMMANDS, "POST", drop=True) as pause:
             pause.release.set()
-            asyncio.run(asyncio.wait_for(send(), timeout=10))
+            asyncio.run(asyncio.wait_for(send(), timeout=allow(10)))
             assert pause.reached.is_set()
         assert [row["text"] for row in api.history(writer, room)] == [
             "In the backup",
@@ -208,7 +216,7 @@ def test_restore_rotates_the_room_sync_scope(stack):
     with stack.console(stack.first_reader) as console:
         session = console_session_id(console, reader)
         assert console_room(console, session, room) == initial_view
-        asyncio.run(asyncio.wait_for(send(), timeout=10))
+        asyncio.run(asyncio.wait_for(send(), timeout=allow(10)))
     assert len(stack.relay.calls(COMMANDS, "POST")) == 1
     assert [row["text"] for row in api.history(writer, room)] == ["In the backup"]
 
@@ -241,7 +249,7 @@ def test_receipt_and_peer_write_share_the_catchup_path(stack):
         )
         with stack.relay.pause_exchange(COMMANDS, "POST", drop=True) as pause:
             pause.release.set()
-            asyncio.run(asyncio.wait_for(send("command_outcome_unknown"), timeout=10))
+            asyncio.run(asyncio.wait_for(send("command_outcome_unknown"), timeout=allow(10)))
             assert pause.reached.is_set()
         peer = api.send(writer, room, "Peer committed before receipt recovery")
 
@@ -251,7 +259,7 @@ def test_receipt_and_peer_write_share_the_catchup_path(stack):
         # only the explicit same-key retry recovers the original receipt.
         time.sleep(1.5)
         assert len(stack.relay.calls(COMMANDS, "POST")) == 1
-        committed = asyncio.run(asyncio.wait_for(send(), timeout=10))
+        committed = asyncio.run(asyncio.wait_for(send(), timeout=allow(10)))
         assert [row["text"] for row in api.history(writer, room)] == [
             seed["text"],
             committed["text"],
@@ -286,12 +294,12 @@ def test_lost_enrollment_reply_recovers_original_member(stack):
         stack.relay.pause_exchange("/v1/members", "POST", drop=True) as pause,
     ):
         pause.release.set()
-        asyncio.run(asyncio.wait_for(register("unavailable"), timeout=10))
+        asyncio.run(asyncio.wait_for(register("unavailable"), timeout=allow(10)))
         assert pause.reached.is_set()
     binding_token = profile.bindings[0]["member_token"]
     member = stack.api.call("GET", "/v1/members/me", binding_token)
     with stack.console(profile):
-        recovered = asyncio.run(asyncio.wait_for(register(), timeout=10))
+        recovered = asyncio.run(asyncio.wait_for(register(), timeout=allow(10)))
     assert recovered["member_id"] == member["member_id"]
     [enrollment] = stack.relay.calls("/v1/members", "POST")
     assert enrollment.status == 200
@@ -340,7 +348,7 @@ def test_changed_member_on_reconnect_blocks_durable_work(stack):
         stack.relay.report_member_as(reader.member_id, writer.member_id),
         stack.console(profile) as console,
     ):
-        asyncio.run(asyncio.wait_for(blocked_actions(), timeout=10))
+        asyncio.run(asyncio.wait_for(blocked_actions(), timeout=allow(10)))
         hidden = console_room(console, session, room)
         assert hidden["state"] != "ready" and not hidden.get("messages")
     assert any(

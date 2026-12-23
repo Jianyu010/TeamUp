@@ -7,6 +7,7 @@ import pytest
 from _stack import (
     Developer,
     Server,
+    allow,
     clean_env,
     command,
     new_secret,
@@ -55,7 +56,7 @@ def allow_dm_sender(developer, binding_index, sender_id):
         env=clean_env() | env,
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=allow(30),
     )
     assert result.returncode == 0, result.stderr
 
@@ -247,4 +248,4 @@ def test_dm_alert_and_wake(ws, same_account):
                 alice, recipient, recipient_index, sender_harness, recipient_harness
             )
 
-    asyncio.run(asyncio.wait_for(run(), 90))
+    asyncio.run(asyncio.wait_for(run(), allow(90)))

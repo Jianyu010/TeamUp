@@ -9,6 +9,7 @@ from tests.scenarios._room_sync import (
     room_sync_stack,
     transcript,
 )
+from tests.scenarios._stack import allow
 
 
 def test_console_catches_up_after_transport_loss(ws):
@@ -62,10 +63,10 @@ def test_console_drops_member_who_left_during_roster_read(ws):
             with ThreadPoolExecutor(max_workers=1) as pool:
                 with stack.relay.pause_exchange(f"/v1/rooms/{room}/members") as pause:
                     pending = pool.submit(roster)
-                    assert pause.reached.wait(5), "no in-flight roster response"
+                    assert pause.reached.wait(allow(5)), "no in-flight roster response"
                     stack.api.call("POST", f"/v1/rooms/{room}/leave", peer.token)
                 # The Server had already answered this read when the member left.
-                assert pending.result(timeout=15) == remaining | {peer.member_id}
+                assert pending.result(timeout=allow(15)) == remaining | {peer.member_id}
             assert roster() == remaining
 
 

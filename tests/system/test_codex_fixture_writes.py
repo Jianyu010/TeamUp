@@ -11,13 +11,14 @@ import pytest
 
 from tests._env import minimal_env
 from tests.scenarios._shared_files import read_text, write_text
+from tests.scenarios._stack import allow
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scenarios" / "_binding_codex.py"
 
 
 def test_concurrent_codex_appends_keep_every_record(tmp_path):
     workers, per_worker = 8, 160
-    start = Barrier(workers, timeout=30)
+    start = Barrier(workers, timeout=allow(30))
 
     def submit(worker):
         requests = []
@@ -36,7 +37,7 @@ def test_concurrent_codex_appends_keep_every_record(tmp_path):
             text=True,
             capture_output=True,
             env=minimal_env(home=tmp_path / f"home-{worker}"),
-            timeout=60,
+            timeout=allow(60),
             check=True,
         )
         replies = [json.loads(line) for line in result.stdout.splitlines()]

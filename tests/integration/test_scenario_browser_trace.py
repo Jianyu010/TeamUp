@@ -29,21 +29,43 @@ class Page:
         pass
 
 
+class Request:
+    def __init__(self, method, path, failure=None):
+        self.method = method
+        self.url = "http://127.0.0.1:1" + path
+        self.failure = failure
+
+
+class Context:
+    def __init__(self, state):
+        self.state = state
+        self.opened = None
+
+    def route(self, *_):
+        pass
+
+    def on(self, event, handler):
+        assert event == "page"
+        self.opened = handler
+
+    def new_page(self):
+        if self.state.fails:
+            raise self.state.fails
+        self.state.page = Page()
+        self.opened(self.state.page)
+        return self.state.page
+
+
 @pytest.fixture
 def browser(monkeypatch):
-    """A browser that opens ``page``, or fails to when ``fails`` is set."""
-    state = SimpleNamespace(page=Page(), fails=None, closed=False)
-
-    def new_page():
-        if state.fails:
-            raise state.fails
-        return state.page
+    """A browser whose last opened page is ``page``. It opens none when ``fails`` is set."""
+    state = SimpleNamespace(page=None, context=None, fails=None, closed=False)
 
     def close():
         state.closed = True
 
-    context = SimpleNamespace(route=lambda *_: None, new_page=new_page)
-    opened = SimpleNamespace(new_context=lambda **_: context, close=close)
+    state.context = Context(state)
+    opened = SimpleNamespace(new_context=lambda **_: state.context, close=close)
     playwright = SimpleNamespace(chromium=SimpleNamespace(launch=lambda **_: opened))
     sync_api = ModuleType("playwright.sync_api")
     sync_api.Error = BrowserError
@@ -80,13 +102,12 @@ def test_a_failure_shows_page_events_without_queries_or_secrets(browser, error):
             text="Failed to load http://127.0.0.1:1/api/rooms?token=query-secret (http://127.0.0.1:1/#bearer)",
         ))
         seen["pageerror"]("Error: no\n    at http://127.0.0.1:1/app.js?key=stack-secret:3:7")
-        seen["requestfailed"](SimpleNamespace(
-            method="GET", url="http://127.0.0.1:1/api/me?token=query-secret", failure="net::ERR_FAILED",
-        ))
+        seen["requestfailed"](Request("GET", "/api/me?token=query-secret", "net::ERR_FAILED"))
         seen["response"](SimpleNamespace(
             status=401, url="http://127.0.0.1:1/api/login?token=query-secret",
-            request=SimpleNamespace(method="POST"),
+            request=Request("POST", "/api/login?token=query-secret"),
         ))
+        seen["request"](Request("GET", "/api/slow?token=query-secret"))
         seen["console"](SimpleNamespace(type="log", text="x" * 290 + " hunter2"))
         raise error("no button")
     shown = "\n".join([str(failure.value), *getattr(failure.value, "__notes__", ())])
@@ -94,8 +115,35 @@ def test_a_failure_shows_page_events_without_queries_or_secrets(browser, error):
     assert "http://127.0.0.1:1/api/rooms?..." in shown
     assert "failed GET /api/me: net::ERR_FAILED" in shown
     assert "401 POST /api/login" in shown
+    assert "GET /api/slow" in shown
     for secret in ("query-secret", "stack-secret", "bearer", "hunter2", "hunt"):
         assert secret not in shown
+
+
+def test_a_failure_shows_every_page_and_only_its_unanswered_requests(browser):
+    with (
+        pytest.raises(AssertionError) as failure,
+        browser_page("http://127.0.0.1:1") as (page, _),
+    ):
+        browser.context.new_page()
+        other = browser.page
+        page.handlers["pageerror"]("first page")
+        served, refused, hung = (
+            Request("GET", "/served"), Request("GET", "/refused", "net::ERR_CONNECTION_REFUSED"),
+            Request("GET", "/hung"),
+        )
+        for request in (served, refused, hung):
+            other.handlers["request"](request)
+        other.handlers["response"](SimpleNamespace(status=200, url=served.url, request=served))
+        other.handlers["requestfailed"](refused)
+        raise AssertionError("still connecting")
+    first, second = failure.value.__notes__[0].split("Last events of page 2:\n")
+    assert first.startswith("Last events of page 1:\n") and "first page" in first
+    assert "no answer" not in first
+    answered, failed, waiting = second.splitlines()
+    assert answered.endswith("200 GET /served")
+    assert failed.endswith("failed GET /refused: net::ERR_CONNECTION_REFUSED")
+    assert "no answer since" in waiting and waiting.endswith("GET /hung")
 
 
 def test_a_browser_timeout_is_never_excused_as_slow(browser):
@@ -120,5 +168,5 @@ def test_a_failure_keeps_only_the_last_events(browser):
             browser.page.handlers["pageerror"](f"event {number}.")
         raise AssertionError("no button")
     heading, *shown = failure.value.__notes__[0].splitlines()
-    assert heading == "Last page events:"
+    assert heading == "Last events of page 1:"
     assert [line.split("error: ")[1] for line in shown] == [f"event {n}." for n in range(10, 40)]
