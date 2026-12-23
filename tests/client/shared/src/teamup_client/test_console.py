@@ -2981,3 +2981,37 @@ def test_room_share_requires_explicit_profile_permission(profile):
     assert asyncio.run(reader.room_shares("primary", BACKEND, ROOM)) == {
         "state": "private_transport_unavailable",
     }
+
+
+def test_room_reads_discard_a_late_response_after_a_session_switch():
+    """An account switch must not let the former account's room reach the Console."""
+
+    async def scenario():
+        upstream = Upstream()
+        active = list(sessions())
+        rotations = 0
+
+        async def switched(method, path, token, *, query=None):
+            nonlocal rotations
+            result = await upstream(method, path, token, query=query)
+            if path == "/members":
+                # The account switch rebinds the session while the room read's
+                # last request is in flight, so only the post-response re-check
+                # in ConsoleReader._read can discard the answer.
+                rotations += 1
+                active[0] = ConsoleSession(
+                    "primary",
+                    "codex",
+                    "api",
+                    f"rotated-{rotations}",
+                    revision=rotations,
+                    member_id=None,
+                )
+            return result
+
+        reader = ConsoleReader(lambda: tuple(active), switched)
+        assert await reader.room("primary", ROOM) == {"state": "not_found"}
+        assert rotations == 1
+        assert {call[2] for call in upstream.calls} == {"backend-secret"}
+
+    asyncio.run(scenario())

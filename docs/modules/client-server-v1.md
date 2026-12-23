@@ -20,6 +20,8 @@ An administrator assigns each developer an enrollment key, which the Server maps
 
 At startup, the Server reads `TEAMUP_ENROLLMENT_KEYS`, a JSON object that maps owner IDs to enrollment keys. The supported command is `teamup-server --db PATH [--host 127.0.0.1] [--port 8765] [--tls-cert PATH --tls-key PATH] [--room-retention-hours HOURS] [--dm-retention-hours HOURS]`. Listening on a non-loopback address requires TLS. A reverse proxy that terminates TLS on the same host can connect over loopback. The former retention flags still accept whole numbers from 1 to 876,000 for compatibility. The Server logs that message expiration is disabled. [Room archiving](room-archive.md) removes inactive rooms from the active list while preserving their messages and membership history.
 
+The Server logs startup, shutdown, warnings and errors to stderr. It writes no line per request, because polling Clients would fill the host's disk. Gateway errors remain available as [redacted operational events](maintenance-console.md#redacted-logs).
+
 ### Build version ([#54](https://github.com/Jianyu010/TeamUp/issues/54))
 
 The Server Gateway provides `GET /v1/version`. It returns HTTP 200, `Cache-Control: no-store`, and `{"version":"X.Y.Z"}`. Development versions follow the [build version rules](../ci/contract.md#versioning). The version comes from the installed package of the running Server. If the build version is unavailable, `version` is null.

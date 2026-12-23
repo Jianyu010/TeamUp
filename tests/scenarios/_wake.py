@@ -47,3 +47,31 @@ async def wake_harnesses(developer, *indices):
         yield harnesses
     finally:
         receiver.stop()
+
+
+@asynccontextmanager
+async def receiving_harness(developer, name="claude"):
+    """One receiving harness session for an install-backed developer.
+
+    POSIX runs a Claude Code socket stand-in. Native Windows accepts no harness
+    socket address (``teamup_client.wake_driver.owned_socket``), so it runs a DSH
+    session behind a loopback receiver and points the Client at it. The Client
+    builds its driver list when it starts, so enter this before ``start()``.
+    """
+    if sys.platform != "win32":
+        async with FakeHarness(name).running() as harness:
+            yield harness
+        return
+
+    session = DshSession(name)
+    path = developer.directory / "wake-state.json"
+    receiver = DshReceiver(path, {session.session_id: session.received.append})
+    receiver.start()
+    try:
+        config = json.loads(developer.config_path.read_text())
+        config["dsh_state"] = str(path)
+        assert_isolated_drivers(config, ("claude-code", "dsh"))
+        developer.config_path.write_text(json.dumps(config))
+        yield session
+    finally:
+        receiver.stop()

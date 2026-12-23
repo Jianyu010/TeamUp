@@ -12,7 +12,7 @@ import pytest
 from tests.scenarios._desktop_offline import WORKSPACE, grant_header, live, sign_in
 from tests.scenarios._room_sync import room_sync_stack
 from tests.scenarios._scenario_browser import account_cli
-from tests.scenarios._stack import ROOT, clean_env, run_process, wait_for
+from tests.scenarios._stack import ROOT, allow, clean_env, run_process, wait_for
 
 pytestmark = pytest.mark.macos
 
@@ -30,7 +30,7 @@ def test_revoked_desktop_reopens_existing_pending_listener(ws, workspace_venv):
                     "--client", str(workspace_venv / "teamup-client"),
                     "--config", str(developer.config_path), "--state-dir", str(state),
                 ],
-                env=clean_env(), capture_output=True, text=True, timeout=30,
+                env=clean_env(), capture_output=True, text=True, timeout=allow(30),
             )
 
         try:

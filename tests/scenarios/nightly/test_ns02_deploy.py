@@ -1,10 +1,13 @@
 import asyncio
 import json
 import stat
+import subprocess
+import sys
 
 import pytest
 from _stack import (
     ROOT,
+    allow,
     clean_env,
     command,
     deploy,
@@ -23,7 +26,7 @@ def sessions(dev, bin_dir):
         text=True,
         env=clean_env() | env,
         cwd=ROOT,
-        timeout=30,
+        timeout=allow(30),
     )
     assert out.returncode == 0, out.stderr
     return json.loads(out.stdout)["sessions"]
@@ -65,15 +68,21 @@ def check_deployment(ws, bin_dir, tls):
     assert server.proc.alive()
     for dev in devs:
         assert dev.proc.alive()
-        # Quickstart permissions: private directory and config, private socket.
-        assert stat.S_IMODE(dev.directory.stat().st_mode) == 0o700
-        assert stat.S_IMODE(dev.config_path.stat().st_mode) == 0o600
-        assert dev.socket_path.is_socket()
-        assert not dev.socket_path.stat().st_mode & 0o077
+        if sys.platform == "win32":
+            # The endpoint is a descriptor file, and start() waited until it answered
+            # this binding's authenticated call. Mode bits say nothing about who can
+            # read a Windows folder: NS-02.01 checks its permissions there.
+            assert dev.socket_path.is_file() and dev.readiness == "ok"
+        else:
+            # Quickstart permissions: private directory and config, private socket.
+            assert stat.S_IMODE(dev.directory.stat().st_mode) == 0o700
+            assert stat.S_IMODE(dev.config_path.stat().st_mode) == 0o600
+            assert dev.socket_path.is_socket()
+            assert not dev.socket_path.stat().st_mode & 0o077
         [entry] = sessions(dev, bin_dir)
         assert entry["state"] == "approved" and entry["static"] is True
         assert entry["session_key"] == dev.bindings[0]["session_key"]
-    asyncio.run(asyncio.wait_for(wire_check(server, devs, bin_dir), 60))
+    asyncio.run(asyncio.wait_for(wire_check(server, devs, bin_dir), allow(60)))
     # Stopping a daemon removes its liveness; the Server keeps serving.
     devs[1].stop()
     api = server.api()
@@ -88,6 +97,46 @@ def check_deployment(ws, bin_dir, tls):
 )
 def test_deploy_installed_http(ws, workspace_venv):
     check_deployment(ws, workspace_venv, None)
+
+
+class SharedFolderAccepted(Exception):
+    """The Client started from a folder that another local user can read."""
+
+
+@pytest.mark.scenario(
+    "NS-02.01", "Windows Client refuses a config folder other users can read"
+)
+@pytest.mark.skipif(
+    sys.platform != "win32", reason="NS-02 and NS-11 check the mode bits here"
+)
+@pytest.mark.xfail(
+    strict=True, raises=SharedFolderAccepted, reason="expected failure, #672"
+)
+def test_client_refuses_a_shared_folder(ws):
+    """The permission check of NS-02 and NS-11, kept on its own so the rest counts.
+
+    Only a Client that starts from the shared folder is the expected failure. When
+    #672 is fixed this test starts passing and the mark has to go.
+    """
+    server, [dev] = deploy(ws, names=("alice",), start=False)
+    server.start()
+    granted = subprocess.run(
+        # S-1-1-0 is Everyone, under any display language.
+        ["icacls", str(dev.directory), "/grant", "*S-1-1-0:(OI)(CI)R", "/T"],
+        capture_output=True,
+        text=True,
+        env=clean_env(),
+        timeout=allow(30),
+        check=False,
+    )
+    assert granted.returncode == 0, granted.stdout + granted.stderr
+    try:
+        dev.start()
+    except AssertionError as error:
+        assert dev.proc.returncode(), f"the Client neither started nor refused: {error}"
+        assert "private" in dev.proc.text()
+        return
+    raise SharedFolderAccepted(dev.directory.name)
 
 
 @pytest.mark.scenario(
@@ -114,7 +163,12 @@ def test_client_rejects_untrusted_certificate(ws):
     config.pop("ca_file")
     devs[0].config_path.write_text(json.dumps(config))
     server.start()
-    devs[0].start()
+    devs[0].start(ready_when_endpoint_answers=True)
+    # The opt-in must not hide a broken Client: on Windows the endpoint has to
+    # answer `unavailable`, which is what an untrusted Server produces.
+    assert devs[0].readiness == (
+        "unavailable" if sys.platform == "win32" else "socket"
+    )
 
     async def run():
         async with devs[0].agent() as agent:
@@ -126,4 +180,4 @@ def test_client_rejects_untrusted_certificate(ws):
                 description="Checks registration while the Server is unavailable.",
             )
 
-    asyncio.run(asyncio.wait_for(run(), 60))
+    asyncio.run(asyncio.wait_for(run(), allow(60)))

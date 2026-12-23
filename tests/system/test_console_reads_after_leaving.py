@@ -9,7 +9,7 @@ import pytest
 from tests.scenarios._desktop_offline import live, sign_in
 from tests.scenarios._room_sync import console_session_id, room_sync_stack
 from tests.scenarios._scenario_browser import console_listener
-from tests.scenarios._stack import wait_for
+from tests.scenarios._stack import allow, wait_for
 
 # Each Console read, the Server reply it is still waiting for, and what it shows.
 READS = {
@@ -102,7 +102,7 @@ def test_a_late_room_read_shows_nothing_after_the_member_left(ws, listener, read
                 stack.relay.pause_exchange(held.format(room=left)) as paused,
             ):
                 pending = pool.submit(ask, left)
-                assert paused.reached.wait(5)
+                assert paused.reached.wait(allow(5))
                 stack.api.call("POST", f"/v1/rooms/{left}/leave", stack.reader.token)
                 # The Console has to know about the leave before the reply lands.
                 workspace = console.get("/api/workspace").json()
@@ -110,7 +110,7 @@ def test_a_late_room_read_shows_nothing_after_the_member_left(ws, listener, read
                 assert joined == {kept}, workspace
                 assert not pending.done()
                 paused.release.set()
-                late = pending.result(timeout=8)
+                late = pending.result(timeout=allow(8))
 
             body = late.json()
             # The saved-view listener rejects the whole answer by its own revision.
@@ -199,7 +199,7 @@ def test_late_leader_and_task_reads_show_nothing_after_the_member_left(ws, liste
                     ) as paused,
                 ):
                     pending = pool.submit(ask, path, left)
-                    assert paused.reached.wait(5), path
+                    assert paused.reached.wait(allow(5)), path
                     stack.api.call("POST", f"/v1/rooms/{left}/leave", stack.reader.token)
                     joined.remove(left)
                     assert wait_for(
@@ -207,7 +207,7 @@ def test_late_leader_and_task_reads_show_nothing_after_the_member_left(ws, liste
                     ) == joined
                     assert not pending.done(), path
                     paused.release.set()
-                    late[path] = pending.result(timeout=8)
+                    late[path] = pending.result(timeout=allow(8))
             still_served = {path: ask(path, kept)["state"] for path in LEADER_READS}
 
     denied = {"state": "unavailable" if saved_views else "not_found"}
@@ -225,7 +225,7 @@ def test_a_late_room_preview_is_not_published_after_the_member_left(ws):
             stack.relay.pause_exchange(f"/v1/rooms/{left}/members") as paused,
             unwarmed_saved_view_console(stack) as console,
         ):
-            assert paused.reached.wait(5)
+            assert paused.reached.wait(allow(5))
             stack.api.call("POST", f"/v1/rooms/{left}/leave", stack.reader.token)
 
             def left_room_gone():
@@ -269,10 +269,10 @@ def test_a_late_read_of_a_closed_room_is_kept(ws):
                     pending = pool.submit(
                         console.get, path, params={"session": session, "room": room}
                     )
-                    assert paused.reached.wait(5), path
+                    assert paused.reached.wait(allow(5)), path
                     assert console.get("/api/workspace").json()["rooms"] == []
                     paused.release.set()
-                    late[path] = pending.result(timeout=8).json()["state"]
+                    late[path] = pending.result(timeout=allow(8)).json()["state"]
             assert late == dict.fromkeys(late, "ready")
 
 
@@ -293,8 +293,8 @@ def test_an_invitee_still_sees_a_late_invitation(ws):
                 pending = pool.submit(
                     console.get, "/api/my-invitations", params={"session": session}
                 )
-                assert paused.reached.wait(5)
+                assert paused.reached.wait(allow(5))
                 console.get("/api/workspace").raise_for_status()
                 paused.release.set()
-                reply = pending.result(timeout=8).json()
+                reply = pending.result(timeout=allow(8)).json()
             assert [item["room_id"] for item in reply["invitations"]] == [room], reply

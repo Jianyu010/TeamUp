@@ -29,7 +29,7 @@ from tests.scenarios._leadership import (
     kinds,
     room_log,
 )
-from tests.scenarios._stack import Developer, tool
+from tests.scenarios._stack import Developer, allow, tool
 from tests.scenarios._wake import wake_harnesses
 
 REPLY = timedelta(minutes=10)
@@ -53,7 +53,7 @@ def run(ws, steps, accounts, *, timeout=150, before=None):
             await crew.admin()
             await (steps(crew, extra) if before else steps(crew))
 
-    asyncio.run(asyncio.wait_for(scenario(), timeout))
+    asyncio.run(asyncio.wait_for(scenario(), allow(timeout)))
 
 
 def iso(moment):

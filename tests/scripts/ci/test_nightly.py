@@ -74,11 +74,11 @@ def test_duplicate_scenario_id_across_lanes_fails(incoming):
     assert results.red(report(incoming))[0]["id"] == "linux-updates"
 
 
-def test_nightly_source_declares_unique_scenario_ids():
+def _scenario_definitions(pattern):
     root = Path(__file__).resolve().parents[3] / "tests" / "scenarios"
     definitions = defaultdict(list)
-    for file in root.glob("nightly*/test_*.py"):
-        for call in ast.walk(ast.parse(file.read_text())):
+    for file in root.glob(pattern):
+        for call in ast.walk(ast.parse(file.read_text(encoding="utf-8"))):
             if (
                 isinstance(call, ast.Call)
                 and isinstance(call.func, ast.Attribute)
@@ -90,6 +90,11 @@ def test_nightly_source_declares_unique_scenario_ids():
                 definitions[call.args[0].value].append(
                     f"{file.relative_to(root)}:{call.lineno}"
                 )
+    return definitions
+
+
+def test_nightly_source_declares_unique_scenario_ids():
+    definitions = _scenario_definitions("nightly*/test_*.py")
     assert definitions
     assert {name: paths for name, paths in definitions.items() if len(paths) > 1} == {}
 
@@ -275,10 +280,38 @@ def test_windows_failure_is_red(both):
     assert [r["id"] for r in results.red(windows_report(both))] == ["NS-01"]
 
 
+def test_only_a_slow_windows_benchmark_is_excused(both):
+    path = both / "nightly_windows/summary.json"
+    linux = both / "nightly/summary.json"
+    data = json.loads(linux.read_text())
+    data["scenarios"].append(_results.scenario_entry("NP-01", "Speed", "pass", 1))
+    linux.write_text(json.dumps(data))
+    _write(path, "nightly_windows", ("NS-01",))
+    assert details(windows_report(both)) == [
+        ("windows-coverage", "Windows result missing or skipped: NP-01")
+    ]
+    windows = json.loads(path.read_text())
+    for failure, red in (("too_slow", ["windows-baselines"]), (None, ["NP-01", "windows-baselines"])):
+        row = _results.scenario_entry("NP-01", "Speed", "fail", 1, failure=failure)
+        path.write_text(json.dumps(windows | {"scenarios": [*windows["scenarios"], row]}))
+        assert [r["id"] for r in results.red(windows_report(both))] == red
+
+
 def test_missing_windows_file_names_windows(both):
     (both / "nightly_windows/summary.json").unlink()
     [(lane, detail)] = details(windows_report(both))
     assert lane == "windows" and "Windows" in detail
+
+
+def test_windows_results_without_the_linux_base_lane_are_red(both):
+    # A Windows-only judgment has no Linux rows to compare against, so it is red
+    # rather than a silent pass with the coverage check skipped.
+    (both / "nightly/summary.json").unlink()
+    summary = windows_report(both)
+    assert details(summary) == [
+        ("base", "nightly/summary.json: unreadable or missing artifact")
+    ]
+    assert not any(row["id"] == "windows-coverage" for row in summary["scenarios"])
 
 
 @pytest.mark.parametrize("conclusion", ["failure", "cancelled", "timed_out", ""])
@@ -394,3 +427,16 @@ def test_windows_off_is_exactly_linux_only_output(incoming):
         windows_exclusions={"NS-01": ""},
     )
     assert all("platform" not in row for row in off["scenarios"] + off["metrics"])
+
+
+@pytest.mark.parametrize("suite", ["weekly", "nightly"])
+def test_scenario_cover_references_exist_in_their_suite(suite):
+    from tests.scenarios.perf.__main__ import benchmark_registry
+
+    known = set(benchmark_registry(suite))
+    if suite == "nightly":
+        known.update(_scenario_definitions("nightly/test_*.py"))
+    for source, reason in results.windows_exclusions(suite).items():
+        for target in results.covered_by(reason):
+            if not results.pytest_node(target):
+                assert target in known, f"{suite} {source} references unknown scenario {target}"

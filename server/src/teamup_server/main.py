@@ -495,6 +495,8 @@ def main() -> None:
         ssl_certfile=args.tls_cert,
         ssl_keyfile=args.tls_key,
         timeout_graceful_shutdown=5,
+        # Polling Clients would fill the host's disk with one line per request (#719).
+        access_log=False,
     )
     _Server(config, gateway, storage_close=storage_close).run()
 

@@ -1,19 +1,22 @@
 """Archive pressure and the weekly isolated online backup/restore drill."""
 
 import asyncio
+import hashlib
 import json
 import subprocess
 import sys
 import time
 from contextlib import closing
-from datetime import datetime
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import httpx
 
+from tests._private import provision_private_root
 from tests.scenarios import _results, _stack
 from tests.scenarios._legacy_invitations import seed_legacy_invitation
+from tests.scenarios.perf import _http
 from tests.scenarios.perf.benchmarks import metric, ms
 
 OPS = _stack.ROOT / "scripts" / "ops"
@@ -41,7 +44,7 @@ def _reconcile_restore(db_path, ledger_path) -> None:
         capture_output=True,
         text=True,
         env=_stack.clean_env() | srv_env,
-        timeout=30,
+        timeout=_stack.allow(30),
         check=False,
     )
     assert reconcile.returncode == 0, reconcile.stderr or reconcile.stdout
@@ -84,7 +87,11 @@ async def archive_writes(ws, quick, profile):
         creator = api.enroll(key, "Archive load creator", session="creator")
 
     async with httpx.AsyncClient(
-        base_url=server.url, headers=_auth(creator), timeout=10, trust_env=False
+        base_url=server.url,
+        headers=_auth(creator),
+        timeout=_stack.allow(10),
+        limits=_http.limits(),
+        trust_env=False,
     ) as client:
         await _bounded_map(
             lambda number: _create_room(client, number), range(background), workers=8
@@ -171,7 +178,11 @@ async def archive_reads(ws, quick, profile):
         live = api.create_room(creator, "Active room")
 
     async with httpx.AsyncClient(
-        base_url=server.url, headers=_auth(creator), timeout=10, trust_env=False
+        base_url=server.url,
+        headers=_auth(creator),
+        timeout=_stack.allow(10),
+        limits=_http.limits(),
+        trust_env=False,
     ) as client:
 
         async def seed(number):
@@ -235,17 +246,50 @@ async def archive_reads(ws, quick, profile):
     ]
 
 
-def _run_cli(script, *args, timeout=35):
+# Both tools also exit 1 for storage errors. A cleanup warning must stay blocking.
+SQLITE_TIMEOUTS = {
+    "snapshot_sqlite.py": "Snapshot failed: SQLite snapshot deadline exceeded",
+    "restore_backup.py": "Restore failed: SQLite backup timed out. Retry the restore",
+}
+
+
+def _run_cli(script, *args):
     command = [sys.executable, str(OPS / script), *map(str, args)]
     result = _stack.run_process(
-        command, capture_output=True, text=True, timeout=timeout
+        command, capture_output=True, text=True, timeout=_stack.allow(35)
     )
+    if (
+        result.returncode == 1
+        and script in SQLITE_TIMEOUTS
+        and result.stderr == SQLITE_TIMEOUTS[script] + "\n"
+    ):
+        raise TimeoutError(SQLITE_TIMEOUTS[script])
     assert result.returncode == 0, f"{script} failed: {result.stderr[-500:]}"
     return result.stdout
 
 
 def _capture_and_receive(source, scratch, receiver):
-    """Exercise receiver publication using the production capture process as transport."""
+    """Capture online, including off-host publication where supported."""
+    if sys.platform == "win32":
+        snapshot = receiver / "snapshot.sqlite3"
+        started = time.perf_counter()
+        _run_cli(
+            "snapshot_sqlite.py", source, snapshot, "--timeout-seconds", _stack.allow(20)
+        )
+        published = time.perf_counter()
+        published_at = datetime.now(UTC).isoformat()
+        with snapshot.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        return (
+            snapshot,
+            digest,
+            published_at,
+            started,
+            published,
+            time.perf_counter(),
+            (started, published),
+        )
+
     from scripts.ops import pull_backup
     host, label = "teamup-recovery-drill", "synthetic"
     options = ["--root", str(receiver), "--source", label]
@@ -350,10 +394,16 @@ async def _live_capture(client, room, source, scratch, receiver, seed_end, write
         writes = await _send_backup_messages(
             client, room, seed_end, seed_end + write_count
         )
-    finally:
-        # The workspace must not be deleted while the capture subprocess uses it.
-        result = await asyncio.shield(capture)
-    return result, writes
+    except BaseException as write_error:
+        # Wait for the capture before workspace teardown, even on cancellation.
+        # A capture timeout must never mask a failed write.
+        (outcome,) = await asyncio.shield(asyncio.gather(capture, return_exceptions=True))
+        if isinstance(outcome, BaseException):
+            raise BaseExceptionGroup(
+                "live backup and writes failed", [write_error, outcome]
+            ) from None
+        raise
+    return await asyncio.shield(capture), writes
 
 
 def _read_history(api, member, room, expected_count):
@@ -373,8 +423,12 @@ async def backup_restore(ws, quick, profile):
     scratch, receiver, restore = (
         ws.path(name) for name in ("capture", "receiver", "restore")
     )
-    for directory in (scratch, receiver, restore):
-        directory.mkdir(mode=0o700)
+    if sys.platform == "win32":
+        provision_private_root(receiver)
+        provision_private_root(restore)
+    else:
+        for directory in (scratch, receiver, restore):
+            directory.mkdir(mode=0o700)
 
     ledger_path = ws.path("reconciliation.jsonl")
     keys = {"owner": _stack.new_secret(), "peer": _stack.new_secret()}
@@ -473,7 +527,11 @@ async def backup_restore(ws, quick, profile):
         roster = api.call("GET", f"{archived_path}/members", creator.token)
 
     async with httpx.AsyncClient(
-        base_url=source.url, headers=_auth(creator), timeout=5, trust_env=False
+        base_url=source.url,
+        headers=_auth(creator),
+        timeout=_stack.allow(5),
+        limits=_http.limits(),
+        trust_env=False,
     ) as client:
         seeded = await _send_backup_messages(client, live_room, 0, seed_count)
         capture, written = await _live_capture(
@@ -532,7 +590,7 @@ async def backup_restore(ws, quick, profile):
         "--destination",
         destination,
         "--timeout-seconds",
-        "25",
+        _stack.allow(25),
     )
     # Reconcile restored DB against the post-snapshot ledger before promotion (#316).
     _reconcile_restore(destination, ledger_path)
@@ -610,15 +668,20 @@ async def backup_restore(ws, quick, profile):
             after_capture
         ], "restored Server writes changed the source"
 
+    labels = {"profile": profile, "seed_messages": seed_count}
+    transport = "local subprocess carrying the production capture stream"
+    if sys.platform == "win32":
+        labels["capture"] = "local_snapshot"
+        transport = "local snapshot without off-host receiver"
     # Recovery time ends when the replacement Server passes its API checks.
     return [
         metric(
             "NP-10",
             name,
             unit,
-            {"profile": profile, "seed_messages": seed_count},
+            labels,
             _results.single(value),
-            transport="local subprocess carrying the production capture stream",
+            transport=transport,
             source_writes_during_capture=live_commits,
             rows_recovered=len(history),
             recovery_point_at=history[-1]["created_at"],

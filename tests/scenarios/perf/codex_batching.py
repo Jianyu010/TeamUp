@@ -15,6 +15,8 @@ from tests.scenarios import _results, _stack
 from tests.scenarios._binding_handoff import Installation
 from tests.scenarios._focused_rooms import FocusedApi, until
 from tests.scenarios._scenario_browser import account_cli
+from tests.scenarios._shared_files import write_text
+from tests.scenarios.perf import _http
 from tests.scenarios.perf._progress import BenchmarkProgress
 from tests.scenarios.perf.benchmarks import BenchmarkFailure, metric, ms
 
@@ -315,10 +317,7 @@ class Exercise:
         return events
 
     def set_turn(self, submission, state):
-        path = self.client.directory / f"turn-{submission}"
-        staging = path.with_suffix(".tmp")
-        staging.write_text(state)
-        staging.replace(path)
+        write_text(self.client.directory / f"turn-{submission}", state)
 
     async def consume(self, submission, queued):
         self.set_turn(submission, "inProgress")
@@ -441,7 +440,9 @@ async def sample(ws, load, profile, mark):
         account_cli, server, "create", "batchwriter", password=writer_password
     )
     await asyncio.to_thread(server.start)
-    async with httpx.AsyncClient(base_url=server.url, trust_env=False) as http:
+    async with httpx.AsyncClient(
+        base_url=server.url, limits=_http.limits(), trust_env=False
+    ) as http:
         mark("login")
         login = await http.post(
             "/v1/auth/login", json={"username": "batchowner", "password": password}
@@ -525,7 +526,7 @@ async def batching(_ws, quick, profile):
         work = _stack.Workspace(prefix="tu-codex-")
         progress = BenchmarkProgress(f"{BENCHMARK} {load.name}", "Server setup")
         try:
-            async with asyncio.timeout(300 if profile == "weekly" else 180):
+            async with asyncio.timeout(_stack.allow(300 if profile == "weekly" else 180)):
                 metrics.extend(await sample(work, load, profile, progress.stage))
         except (AssertionError, TimeoutError) as exc:
             detail = progress.failure_detail(exc)

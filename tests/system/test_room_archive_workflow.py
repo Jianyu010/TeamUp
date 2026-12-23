@@ -2,7 +2,7 @@
 
 import asyncio
 
-from _stack import deploy, tool
+from _stack import allow, deploy, tool
 
 
 async def archive_room(alice, bob):
@@ -60,4 +60,4 @@ def test_room_archive_over_stdio(ws):
     server.start()
     for dev in developers:
         dev.start()
-    asyncio.run(asyncio.wait_for(archive_room(*developers), 30))
+    asyncio.run(asyncio.wait_for(archive_room(*developers), allow(30)))

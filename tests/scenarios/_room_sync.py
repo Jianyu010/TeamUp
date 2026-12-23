@@ -15,7 +15,7 @@ from tests.scenarios._scenario_browser import (
     console_listener,
     console_login,
 )
-from tests.scenarios._stack import Api, Developer, Server, new_secret, wait_for
+from tests.scenarios._stack import Api, Developer, Server, allow, new_secret, wait_for
 
 COMMANDS = "/v1/room-commands"
 
@@ -251,7 +251,7 @@ class LoopbackRelay:
                 return True
             pause.claimed = True
         pause.reached.set()
-        return pause.release.wait(8) and not pause.drop
+        return pause.release.wait(allow(8)) and not pause.drop
 
 
 @dataclass

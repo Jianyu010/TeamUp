@@ -13,6 +13,7 @@ from mcp.client.stdio import stdio_client
 from tests.scenarios._stack import (
     Developer,
     _endpoint_stamp,
+    allow,
     clean_env,
     command,
     new_secret,
@@ -71,7 +72,7 @@ class Installation(Developer):
                     [*argv, "sessions", *args],
                     env=clean_env() | env,
                     capture_output=True,
-                    timeout=15,
+                    timeout=allow(15),
                 )
                 return result.returncode == 0 and stamp == _endpoint_stamp(self.socket_path)
 
@@ -95,7 +96,7 @@ class Installation(Developer):
 
     def power_off(self):
         self.proc.child.kill()
-        self.proc.child.wait(timeout=5)
+        self.proc.child.wait(timeout=allow(5))
         self.stop()
 
     @asynccontextmanager
