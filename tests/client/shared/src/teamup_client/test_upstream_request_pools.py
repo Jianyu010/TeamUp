@@ -72,18 +72,18 @@ def test_a_stuck_pool_answers_before_the_shortest_caller_gives_up():
 
 def test_a_moving_queue_is_not_cut_off_at_the_wait_limit(monkeypatch):
     """The limit restarts whenever a connection frees up, so only a stuck pool reaches it."""
-    monkeypatch.setattr(_upstream, "POOL_WAIT_SECONDS", 1)
+    monkeypatch.setattr(_upstream, "POOL_WAIT_SECONDS", 3)
 
     async def scenario():
         async with connected() as (local, upstream):
             local.release.set()
-            local.answer_seconds = 0.4
+            local.answer_seconds = 0.5
             began = asyncio.get_running_loop().time()
             await asyncio.gather(
-                *(upstream.request("GET", "/rooms", "token") for _ in range(5 * LIMIT))
+                *(upstream.request("GET", "/rooms", "token") for _ in range(8 * LIMIT))
             )
-            assert asyncio.get_running_loop().time() - began > 1.5
-        assert len(local.paths) == 5 * LIMIT
+            assert asyncio.get_running_loop().time() - began > 3.5
+        assert len(local.paths) == 8 * LIMIT
 
     asyncio.run(scenario())
 
