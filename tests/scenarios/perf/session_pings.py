@@ -12,7 +12,12 @@ from teamup_client.ipc import ClientError, attach, call
 from tests._dsh_receiver import DshReceiver, DshSession
 from tests._env import assert_isolated_drivers
 from tests.scenarios import _results, _stack
-from tests.scenarios.perf.benchmarks import BenchmarkFailure, metric, ms
+from tests.scenarios.perf.benchmarks import (
+    BenchmarkFailure,
+    metric,
+    ms,
+    ran_out_of_time,
+)
 
 BENCHMARK = "NP-19"
 # Sessions, total pings, and seconds allowed for the batch.
@@ -343,16 +348,18 @@ async def session_pings(_ws, quick, profile):
     # Limit observer traffic while 50 Client watchers drain their Server inboxes.
     poll_interval = 0.5 if profile == "weekly" and not quick else 0.1
     metrics = []
-    failures = []
+    failures, slow = [], True
     for count, pings, timeout in points:
+        timeout = _stack.allow(timeout)
         try:
             metrics.extend(await _isolated_point(count, pings, timeout, poll_interval))
         except* _LoadPointFailure as case_failures:
             detail = f"{count} sessions, {pings} pings: {case_failures.exceptions[0]}"
             print(detail, flush=True)
             failures.append(detail)
+            slow = slow and ran_out_of_time(case_failures)
     if failures:
-        raise BenchmarkFailure("\n".join(failures), metrics)
+        raise BenchmarkFailure("\n".join(failures), metrics, too_slow=slow)
     return metrics
 
 

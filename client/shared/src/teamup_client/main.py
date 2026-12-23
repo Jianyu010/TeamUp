@@ -102,7 +102,7 @@ def _dsh_connect_hook(path, socket_path):
 
     def hook():
         try:
-            config, data, contents = read_locked_profile(path, socket_path)
+            config, data, contents = read_locked_profile(path, socket_path, load_trust=False)
         except ConfigError:
             # A transient read failure keeps the last known value.
             return False, None
@@ -126,7 +126,7 @@ def _dsh_state_reader(path):
     """
 
     def read():
-        return read_config(path).dsh_state
+        return read_config(path, load_trust=False).dsh_state
 
     return read
 

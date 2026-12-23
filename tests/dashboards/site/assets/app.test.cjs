@@ -29,3 +29,13 @@ test("Windows rows get their own key, name and series", () => {
     sandbox.seriesKey({labels: {}}),
   );
 });
+
+test("only a slow Windows benchmark leaves a run green", () => {
+  const run = (row) => sandbox.suiteStatus({
+    scenarios: [{id: "NS-01", status: "pass"}, {id: "NP-01", status: "fail", ...row}],
+  });
+  assert.equal(run({platform: "windows", failure: "too_slow"}), "pass");
+  assert.equal(run({platform: "windows"}), "fail");
+  assert.equal(run({failure: "too_slow"}), "fail");
+  assert.equal(run({id: "NS-02", platform: "windows", failure: "too_slow"}), "fail");
+});

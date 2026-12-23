@@ -148,6 +148,7 @@ def judge(
     }
     seen = set()
     base_rows = windows_rows = None
+    windows_metrics = []
     for lane, path, suite, required in (
         BASE,
         *(DEPLOYMENT if deployment_enabled else ()),
@@ -182,6 +183,7 @@ def judge(
                 for key in ("scenarios", "metrics")
             }
             windows_rows = data["scenarios"]
+            windows_metrics = data["metrics"]
         elif lane == "base":
             base_rows = data["scenarios"]
 
@@ -201,6 +203,10 @@ def judge(
             )
         summary["scenarios"].extend(data["scenarios"])
         summary["metrics"].extend(data["metrics"])
+        if platform == "windows":
+            summary["scenarios"].extend(
+                results.missing_baselines(data["scenarios"], data["metrics"])
+            )
         for key in ("host", "version"):
             summary[key] = summary[key] or data.get(key)
         for key, pick in (("started_at", min), ("finished_at", max)):
@@ -213,7 +219,9 @@ def judge(
 
     if base_rows is not None and windows_rows is not None:
         summary["scenarios"].extend(
-            results.windows_coverage(base_rows, windows_rows, windows_exclusions or {})
+            results.windows_coverage(
+                base_rows, windows_rows, windows_exclusions or {}, windows_metrics
+            )
         )
     summary["scenarios"].append(
         _issue("macos", "macOS deployment tests are manual", "skip")

@@ -15,6 +15,7 @@ from ..private_paths import (
     PrivatePathError,
     WindowsStorageGuard,
     require_windows_private,
+    require_windows_sidecar,
 )
 
 Outcome = Literal["completed", "rolled_back", "failed"]
@@ -143,7 +144,7 @@ class MaintenanceNotices:
                     # A dangling link is still storage: refuse it rather than
                     # letting SQLite open a path that may resolve outside.
                     if os.path.lexists(sidecar):
-                        require_windows_private(sidecar, directory=False)
+                        require_windows_sidecar(sidecar)
                 if os.path.lexists(self._path):
                     require_windows_private(self._path, directory=False)
                     return self._path
@@ -189,7 +190,7 @@ class MaintenanceNotices:
                 # A dangling link is still storage: refuse it rather than
                 # letting SQLite open a path that may resolve outside.
                 if os.path.lexists(sidecar):
-                    require_windows_private(sidecar, directory=False)
+                    require_windows_sidecar(sidecar)
             if os.path.lexists(self._path):
                 guard = WindowsStorageGuard().acquire(self._path, create=False)
             elif not create:

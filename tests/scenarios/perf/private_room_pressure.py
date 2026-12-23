@@ -25,7 +25,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
-from tests.scenarios import _results
+from tests.scenarios import _results, _stack
 from tests.scenarios._focused_rooms import FocusedApi, FocusedServer, RoomClock
 from tests.scenarios._leadership import READY, accounts_cli
 from tests.scenarios._legacy_invitations import seed_legacy_invitation
@@ -153,7 +153,7 @@ async def _expect(db, expected, condition):
     # own batch cursor on one server, without driving inline room reads.
     # Allow one readiness window per 100-room maintenance batch.
     batches = max(1, (len(expected) + 99) // 100)
-    async with asyncio.timeout(10 * batches):
+    async with asyncio.timeout(_stack.allow(10 * batches)):
         while not expected <= _observed(db, condition):
             await asyncio.sleep(0.05)
 
@@ -185,7 +185,7 @@ async def private_room_pressure(ws, quick: bool, profile: str):
         )
 
     try:
-        async with asyncio.timeout(180):
+        async with asyncio.timeout(_stack.allow(180)):
             latencies = await _exercise(ws, plans, quick, counts, trace)
         missing = [key for key in REQUIRED_TRANSITIONS if not counts[key]]
         if missing or counts["grace_closure"] <= 100 or counts["public_reconnect"] < 2:

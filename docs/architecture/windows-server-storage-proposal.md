@@ -129,6 +129,45 @@ under its name and make the open fail with access denied; that path fails
 storage closed. This fail-closed behavior is an accepted NTFS assumption, not a
 recovery guarantee.
 
+### Held connection while serving
+
+This applies on every platform. SQLite checkpoints and deletes the WAL when the
+last connection to a database closes. Requests open and close their own
+connections, so without another open connection each one pays that cost
+([#661](https://github.com/Jianyu010/TeamUp/issues/661)).
+
+- **Owner and lifetime.** While the Server serves, `Collaboration` holds one
+  idle connection. Command-line tools never hold one.
+- **Opening.** It uses the same verified open as a request connection. It reads
+  the schema once, because SQLite opens the WAL on the first read. The result is
+  read to the end and the cursor closed, so the connection holds no transaction
+  or snapshot that could stop a checkpoint. If the database is busy, the Server
+  serves without the connection and the next maintenance pass tries again.
+- **Use.** No request uses it. Every check above still runs for each request.
+- **Release.** It closes after active transactions drain and before the storage
+  guard is released. A stop reports success only after both are done, even when
+  another thread is releasing them. If it times out during that release, a later
+  stop can still succeed. If a release fails, in either thread, the stop reports
+  failure and the Server exits with code 5. So do the one-shot commands
+  `accounts`, `reconcile-restore` and `rotate-sync-generation`, whose own work is
+  already done by then. A clean stop still leaves no WAL.
+- **Storage failure.** A failed storage check, or SQLite failing to create a
+  connection to guarded storage, stays final until restart, and the held
+  connection closes with the guard. `SQLITE_BUSY` and `SQLITE_LOCKED` are never
+  storage failures.
+- **Checkpoints.** After a write, the next maintenance pass that leaves no sweep
+  work due runs one `PASSIVE` checkpoint. Passes that repeat at once to clear a
+  backlog don't checkpoint, so there is at most one per 15-second interval. A
+  backlog that lasts gets one a minute. The checkpoint runs without the write
+  lock, because `PASSIVE` waits for no reader or writer. The
+  Server logs a warning with a running count when a checkpoint leaves frames in
+  the WAL, and when one takes longer than a second.
+- **Recovery.** Each commit is still flushed to the WAL before it is
+  acknowledged, so a crash loses nothing. Committed data now stays in the WAL of
+  an idle Server until the next checkpoint. If the WAL is also damaged, those
+  writes can be lost, as [#554](https://github.com/Jianyu010/TeamUp/issues/554)
+  describes. This section does not address that issue.
+
 For Windows solo setup, `serve` and `accounts create` may initialize a missing
 database only under a verified private root. Other account commands,
 `rotate-sync-generation` and `reconcile-restore` require an initialized TeamUp
