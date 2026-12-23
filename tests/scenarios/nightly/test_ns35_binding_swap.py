@@ -10,7 +10,7 @@ import pytest
 from tests.scenarios._binding_handoff import Installation
 from tests.scenarios._focused_rooms import FocusedApi, FocusedServer, RoomClock
 from tests.scenarios._scenario_browser import account_cli
-from tests.scenarios._stack import new_secret, wait_for, wake_prompts
+from tests.scenarios._stack import allow, new_secret, wait_for, wake_prompts
 from tests.scenarios._wake import receiving_harness
 
 
@@ -98,7 +98,7 @@ def test_five_pings_follow_the_member_after_remote_takeover(ws, mode):
                     await asyncio.to_thread(old.stop)
                     await asyncio.to_thread(new.stop)
 
-    asyncio.run(asyncio.wait_for(run(), 100))
+    asyncio.run(asyncio.wait_for(run(), allow(100)))
 
 
 async def handoff(

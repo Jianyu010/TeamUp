@@ -10,6 +10,7 @@ import pytest
 from _stack import (
     Developer,
     Server,
+    allow,
     clean_env,
     command,
     new_secret,
@@ -178,7 +179,7 @@ def developer(ws):
 def test_retirement_revokes_every_mcp_connection_using_the_same_member(developer):
     developer, _ = developer
     developer.start()
-    asyncio.run(asyncio.wait_for(walk(developer), 30))
+    asyncio.run(asyncio.wait_for(walk(developer), allow(30)))
 
 
 @asynccontextmanager
@@ -341,7 +342,7 @@ def test_console_departure_and_retirement_reach_mcp_and_persist_history(
                         f"/v1/rooms/{paths['Passive']}/leave?notify=true"
                     )
                     assert departure.status_code == 200
-                    async with asyncio.timeout(5):
+                    async with asyncio.timeout(allow(5)):
                         while (await server.get("/v1/inbox?kinds=room_left")).json()[
                             "events"
                         ]:
@@ -353,7 +354,7 @@ def test_console_departure_and_retirement_reach_mcp_and_persist_history(
                     response = await console.post("/api/sessions/leave", params=params)
                     assert response.status_code == 200, response.text
                 if messages is not None:
-                    text = await asyncio.wait_for(messages.get(), timeout=10)
+                    text = await asyncio.wait_for(messages.get(), timeout=allow(10))
                     assert paths["Depart"] in text
             recorded = (await tool(target, "notifications"))["notifications"]
             assert [(item["kind"], item["room_id"]) for item in recorded] == [
@@ -366,7 +367,7 @@ def test_console_departure_and_retirement_reach_mcp_and_persist_history(
             # attaches a harness, so both parameter cases may also surface
             # leadership_at_risk notices for the rooms; the member_joined
             # evidence is unaffected.
-            async with asyncio.timeout(10):
+            async with asyncio.timeout(allow(10)):
                 while True:
                     rows = (await tool(peer, "notifications"))["notifications"]
                     joined = [n for n in rows if n["kind"] == "member_joined"]
@@ -438,7 +439,7 @@ def test_console_departure_and_retirement_reach_mcp_and_persist_history(
                 {**item, "event_id": str(item["event_id"])} for item in recorded
             ]
 
-    asyncio.run(asyncio.wait_for(scenario(), 45))
+    asyncio.run(asyncio.wait_for(scenario(), allow(45)))
 
 
 def test_transferred_leadership_controls_console_and_mcp_room_actions(developer):
@@ -500,7 +501,7 @@ def test_transferred_leadership_controls_console_and_mcp_room_actions(developer)
             assert board["board"]["can_edit"] is False
 
             async def transfer(source, destination):
-                async with asyncio.timeout(20):
+                async with asyncio.timeout(allow(20)):
                     while True:
                         ranking = await tool(
                             source, "room_leadership_candidates", room_id=room

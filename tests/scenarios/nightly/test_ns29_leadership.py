@@ -36,7 +36,7 @@ from tests.scenarios._leadership import (
     room_log,
     transitions,
 )
-from tests.scenarios._stack import Developer, tool
+from tests.scenarios._stack import Developer, allow, tool
 from tests.scenarios._wake import wake_harnesses
 
 UNAUTHORIZED = {401: {"unauthorized"}}
@@ -897,7 +897,7 @@ def test_trusted_pools_and_outsider_coordination(ws):
             assert recovered["joined"] is True
             assert recovered["leadership"]["leader"]["member_id"] == lead_a1.member_id
 
-    asyncio.run(asyncio.wait_for(scenario(), 120))
+    asyncio.run(asyncio.wait_for(scenario(), allow(120)))
 
 
 @pytest.mark.scenario(

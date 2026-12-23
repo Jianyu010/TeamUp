@@ -3,7 +3,7 @@ import json
 import time
 
 import pytest
-from _stack import ROOT, clean_env, command, deploy, run_process, tool, wait_for
+from _stack import ROOT, allow, clean_env, command, deploy, run_process, tool, wait_for
 
 
 def notifications_cli(dev):
@@ -151,4 +151,4 @@ async def run(alice, bob):
 )
 def test_mention_delivery(ws):
     _, (alice, bob) = deploy(ws)
-    asyncio.run(asyncio.wait_for(run(alice, bob), 90))
+    asyncio.run(asyncio.wait_for(run(alice, bob), allow(90)))

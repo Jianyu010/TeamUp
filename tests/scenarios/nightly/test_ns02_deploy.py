@@ -7,6 +7,7 @@ import sys
 import pytest
 from _stack import (
     ROOT,
+    allow,
     clean_env,
     command,
     deploy,
@@ -81,7 +82,7 @@ def check_deployment(ws, bin_dir, tls):
         [entry] = sessions(dev, bin_dir)
         assert entry["state"] == "approved" and entry["static"] is True
         assert entry["session_key"] == dev.bindings[0]["session_key"]
-    asyncio.run(asyncio.wait_for(wire_check(server, devs, bin_dir), 60))
+    asyncio.run(asyncio.wait_for(wire_check(server, devs, bin_dir), allow(60)))
     # Stopping a daemon removes its liveness; the Server keeps serving.
     devs[1].stop()
     api = server.api()
@@ -179,4 +180,4 @@ def test_client_rejects_untrusted_certificate(ws):
                 description="Checks registration while the Server is unavailable.",
             )
 
-    asyncio.run(asyncio.wait_for(run(), 60))
+    asyncio.run(asyncio.wait_for(run(), allow(60)))

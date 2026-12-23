@@ -7,7 +7,7 @@ from uuid import uuid4
 
 from tests.scenarios._binding_handoff import Installation
 from tests.scenarios._scenario_browser import account_cli
-from tests.scenarios._stack import Api, Server, new_secret
+from tests.scenarios._stack import Api, Server, allow, new_secret
 from tests.scenarios._wake import assert_wake_session, wake_harnesses
 
 
@@ -37,7 +37,7 @@ def test_voluntary_session_handoff_and_owner_override(ws):
         async with wake_harnesses(successor) as (harness,):
             codex.start()
             successor.start()
-            await asyncio.wait_for(exercise(harness), 60)
+            await asyncio.wait_for(exercise(harness), allow(60))
 
     async def exercise(harness):
         async with (

@@ -7,6 +7,7 @@ from _stack import (
     ROOT,
     Developer,
     Server,
+    allow,
     clean_env,
     command,
     new_secret,
@@ -107,7 +108,7 @@ def test_account_login_and_disable(ws):
             room = (await tool(a, "create_room", name="mine", rules="R"))["room_id"]
             return member, room
 
-    member, room = asyncio.run(asyncio.wait_for(register(), 60))
+    member, room = asyncio.run(asyncio.wait_for(register(), allow(60)))
     token = dev.bindings[0]["member_token"]
     assert api.call("GET", "/v1/members/me", token)["member_id"] == member["member_id"]
 
@@ -208,5 +209,5 @@ def test_account_login_and_disable(ws):
                 "member_identity_changed",
             )
 
-    asyncio.run(asyncio.wait_for(after(), 30))
+    asyncio.run(asyncio.wait_for(after(), allow(30)))
     api.close()

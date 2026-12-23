@@ -8,6 +8,7 @@ from _stack import (
     CLIENT_PACKAGE,
     ROOT,
     agent_tool_names,
+    allow,
     clean_env,
     install_venv,
     run_process,
@@ -111,7 +112,7 @@ def test_install_each_package(workspace_venv):
 
         # With the environment it speaks MCP over stdio and lists the TeamUp tools.
         for bin_dir in (mcp, workspace_venv):
-            names = asyncio.run(asyncio.wait_for(mcp_tools(bin_dir), 60))
+            names = asyncio.run(asyncio.wait_for(mcp_tools(bin_dir), allow(60)))
             assert {
                 "teamup_register",
                 "teamup_send_message",

@@ -2,7 +2,7 @@
 
 import asyncio
 
-from _stack import deploy, tool
+from _stack import allow, deploy, tool
 
 
 async def acknowledge(agent, room):
@@ -75,4 +75,4 @@ async def walk(alice, bob, carol):
 
 def test_room_task_lifecycle_over_stdio(ws):
     _, developers = deploy(ws, names=("alice", "bob", "carol"))
-    asyncio.run(asyncio.wait_for(walk(*developers), 30))
+    asyncio.run(asyncio.wait_for(walk(*developers), allow(30)))

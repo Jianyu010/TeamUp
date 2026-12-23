@@ -29,6 +29,7 @@ from tests.scenarios._scenario_browser import (
 from tests.scenarios._stack import (
     ROOT,
     Developer,
+    allow,
     clean_env,
     command,
     new_secret,
@@ -197,11 +198,11 @@ def test_agents_still_send_and_receive_after_a_password_change(ws, trigger):
             revoke(stack, trigger)
             wait_until_signed_out(console)
             asyncio.run(
-                asyncio.wait_for(exchange_messages(stack, room, "while signed out"), 60)
+                asyncio.wait_for(exchange_messages(stack, room, "while signed out"), allow(60))
             )
             console_login(console, stack.account, stack.password)
             asyncio.run(
-                asyncio.wait_for(exchange_messages(stack, room, "signed in again"), 60)
+                asyncio.wait_for(exchange_messages(stack, room, "signed in again"), allow(60))
             )
             assert console.get(WAKE).json() == {"state": "ready", "enabled": True}
         texts = [item["text"] for item in stack.api.history(stack.reader, room)]
