@@ -8,11 +8,14 @@ from uuid import uuid4
 
 import pytest
 from teamup_client._private_paths import (
+    INHERIT_ONLY_ACE,
     OWNER_RIGHTS_SID,
     TRUSTED_SIDS,
+    Ace,
     PrivatePathError,
     _accepted_entry_sids,
     _accepted_owner_sids,
+    decide_private_path,
     require_private_path,
 )
 
@@ -166,6 +169,56 @@ def test_an_entry_may_name_the_owner_the_user_a_trusted_account_or_owner_rights(
     assert "S-1-5-11" not in accepted
 
 
+# The rule itself, decided from SIDs and flags with no Windows call, so it is
+# checked on Linux and macOS too even when a Windows case has to be skipped.
+USER = "S-1-5-21-1"
+OTHER = "S-1-5-21-2"
+USERS_GROUP = "S-1-5-32-545"
+
+
+def test_the_decision_accepts_an_administrators_owner_with_an_entry_for_the_user():
+    assert (
+        decide_private_path(
+            "S-1-5-32-544", [Ace(USER), Ace("S-1-5-18")], USER
+        )
+        is None
+    )
+
+
+def test_the_decision_refuses_another_owner_with_only_owner_rights():
+    # The owner is decided first: an OWNER RIGHTS entry grants only the
+    # object's owner, so it never stands in for the owner check.
+    assert (
+        decide_private_path(OTHER, [Ace(OWNER_RIGHTS_SID)], USER)
+        == "private_path_owner_mismatch"
+    )
+
+
+def test_the_decision_refuses_an_entry_for_another_account():
+    assert (
+        decide_private_path(USER, [Ace(USER), Ace(USERS_GROUP)], USER)
+        == "private_path_acl_unsafe"
+    )
+
+
+def test_the_decision_skips_an_inherit_only_entry():
+    assert (
+        decide_private_path(USER, [Ace(USER), Ace(USERS_GROUP, INHERIT_ONLY_ACE)], USER)
+        is None
+    )
+
+
+def test_the_decision_refuses_an_entry_that_is_not_an_allow():
+    assert (
+        decide_private_path(USER, [Ace(USER), Ace(USER, allow=False)], USER)
+        == "private_path_acl_unsafe"
+    )
+
+
+def test_the_decision_refuses_an_empty_dacl():
+    assert decide_private_path(USER, [], USER) == "private_path_acl_unsafe"
+
+
 @windows_only
 def test_the_default_localappdata_folder_is_accepted():
     folder = _localappdata_folder()
@@ -202,8 +255,11 @@ def test_an_inherit_only_entry_is_skipped_but_a_plain_one_is_refused():
             env=minimal_env(),
         )
         assert listing.returncode == 0, listing.stdout + listing.stderr
-        if not any("Users" in line and "(IO)" in line for line in listing.stdout.splitlines()):
-            pytest.skip("icacls did not keep an inherit-only entry on this runner")
+        # Only a /setowner failure may skip a Windows case, so the entry the
+        # test depends on has to be there.
+        assert any(
+            "Users" in line and "(IO)" in line for line in listing.stdout.splitlines()
+        ), listing.stdout
         assert require_private_path(folder, directory=True) == folder
     finally:
         shutil.rmtree(folder, ignore_errors=True)
@@ -248,6 +304,7 @@ def test_owner_rights_does_not_excuse_a_foreign_owner(monkeypatch):
         path.write_text("{}", encoding="utf-8")
         # Exactly one entry, for OWNER RIGHTS, which grants only the object's
         # owner; the owner check has to come first and refuse a foreign owner.
+        # Only a /setowner failure may skip a Windows case, so this is asserted.
         stripped = subprocess.run(
             ["icacls", str(path), "/inheritance:r", "/grant:r", f"*{OWNER_RIGHTS_SID}:(R)"],
             capture_output=True,
@@ -255,8 +312,7 @@ def test_owner_rights_does_not_excuse_a_foreign_owner(monkeypatch):
             check=False,
             env=minimal_env(),
         )
-        if stripped.returncode != 0:
-            pytest.skip(f"icacls cannot set that entry here: {stripped.stdout}")
+        assert stripped.returncode == 0, stripped.stdout + stripped.stderr
         monkeypatch.setattr(
             _private_paths, "_current_sid_string", lambda: "S-1-5-21-1-2-3-4"
         )

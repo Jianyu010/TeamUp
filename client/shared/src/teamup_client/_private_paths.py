@@ -29,6 +29,7 @@ import stat
 import sys
 from ctypes import wintypes
 from pathlib import Path
+from typing import NamedTuple
 
 CATEGORIES = frozenset(
     {
@@ -83,6 +84,46 @@ def _accepted_entry_sids(owner_sid, user_sid, trusted_sids):
     return {owner_sid, user_sid, OWNER_RIGHTS_SID, *trusted_sids}
 
 
+# An entry with this flag grants nothing on the object itself, only on what is
+# created inside it.
+INHERIT_ONLY_ACE = 0x08
+
+
+class Ace(NamedTuple):
+    """One access-control entry, as far as the decision needs it."""
+
+    sid: str
+    flags: int = 0
+    allow: bool = True
+
+
+def decide_private_path(owner_sid, aces, user_sid, trusted_sids=TRUSTED_SIDS):
+    """Accept, or name the refusal, from SIDs and flags alone.
+
+    No Windows call is made here, so the rule is tested on every platform.
+    Returns ``None`` when only the current user and the trusted accounts can
+    read the path, else a refusal category.
+
+    The owner is decided first: an entry for OWNER RIGHTS grants only the
+    object's owner, so it must never stand in for the owner check. The kind of
+    path, its link count and reparse points stay with the caller.
+    """
+    if owner_sid not in _accepted_owner_sids(user_sid, trusted_sids):
+        return "private_path_owner_mismatch"
+    if not aces:
+        # An empty DACL is not a private one.
+        return "private_path_acl_unsafe"
+    accepted = _accepted_entry_sids(owner_sid, user_sid, trusted_sids)
+    for ace in aces:
+        if ace.flags & INHERIT_ONLY_ACE:
+            # Whatever it passes on to a child is checked when that child is
+            # opened.
+            continue
+        if not ace.allow or ace.sid not in accepted:
+            return "private_path_acl_unsafe"
+    return None
+
+
 def _posix_private(path: Path, *, directory: bool) -> None:
     try:
         info = os.lstat(path)
@@ -117,7 +158,6 @@ if sys.platform == "win32":
     _FILE_ATTRIBUTE_DIRECTORY = 0x10
     _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
     _ACCESS_ALLOWED_ACE_TYPE = 0
-    _INHERIT_ONLY_ACE = 0x08
     _GENERIC_READ = 0x80000000
     _FILE_SHARE_ALL = 0x7
     _OPEN_EXISTING = 3
@@ -337,8 +377,6 @@ if sys.platform == "win32":
         try:
             owner_string = _sid_string(owner)
             user_sid = _current_sid_string()
-            if owner_string not in _accepted_owner_sids(user_sid, trusted_sids):
-                raise PrivatePathError("private_path_owner_mismatch")
             present = wintypes.BOOL()
             defaulted = wintypes.BOOL()
             acl = ctypes.c_void_p()
@@ -351,28 +389,31 @@ if sys.platform == "win32":
                 acl, ctypes.byref(acl_info), ctypes.sizeof(acl_info), 2
             ):
                 raise PrivatePathError("private_path_acl_unavailable")
-            if acl_info.AceCount == 0:
-                raise PrivatePathError("private_path_acl_unsafe")
+            aces = []
             for index in range(acl_info.AceCount):
                 ace = ctypes.c_void_p()
                 if not _advapi32.GetAce(acl, index, ctypes.byref(ace)):
                     raise PrivatePathError("private_path_acl_unavailable")
                 header = ctypes.cast(ace, ctypes.POINTER(_ACE_HEADER)).contents
-                if header.AceFlags & _INHERIT_ONLY_ACE:
-                    # An inherit-only entry grants nothing on this object, and
-                    # anything it passes on to a child is checked when that
-                    # child is opened.
-                    continue
-                if header.AceType != _ACCESS_ALLOWED_ACE_TYPE:
-                    raise PrivatePathError("private_path_acl_unsafe")
-                allowed = ctypes.cast(ace, ctypes.POINTER(_ACCESS_ALLOWED_ACE)).contents
-                sid = ctypes.c_void_p(
-                    ctypes.addressof(allowed) + _ACCESS_ALLOWED_ACE.SidStart.offset
-                )
-                if _sid_string(sid) not in _accepted_entry_sids(
-                    owner_string, user_sid, trusted_sids
-                ):
-                    raise PrivatePathError("private_path_acl_unsafe")
+                allow = header.AceType == _ACCESS_ALLOWED_ACE_TYPE
+                sid_string = ""
+                if allow:
+                    # Any other kind of entry is refused without reading its
+                    # SID, whose place in the entry is not the same for all of
+                    # them.
+                    allowed = ctypes.cast(
+                        ace, ctypes.POINTER(_ACCESS_ALLOWED_ACE)
+                    ).contents
+                    sid = ctypes.c_void_p(
+                        ctypes.addressof(allowed) + _ACCESS_ALLOWED_ACE.SidStart.offset
+                    )
+                    sid_string = _sid_string(sid)
+                aces.append(Ace(sid_string, header.AceFlags, allow))
+            category = decide_private_path(
+                owner_string, aces, user_sid, trusted_sids
+            )
+            if category is not None:
+                raise PrivatePathError(category)
         finally:
             _kernel32.LocalFree(descriptor)
         return info
