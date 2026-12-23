@@ -204,7 +204,10 @@ def _read_child(out, id_, suite, code):
     # private output into the CI log by imitating a runner error.
     try:
         document = json.loads(out.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError) as exc:
+        # Only a timeout before the first checkpoint can excuse an absent file.
+        if code is None and isinstance(exc, FileNotFoundError):
+            return "error", UNFINISHED, [], True, _results.TOO_SLOW
         return "error", f"child exited {code} without a readable result", [], True, None
     if not isinstance(document, dict) or document.get("suite") != suite:
         return "error", "child reported the wrong suite", [], True, None
@@ -226,7 +229,7 @@ def _read_child(out, id_, suite, code):
     status = row.get("status")
     if status not in ("pass", "fail", "error"):
         return "error", "child reported an invalid status", [], True, None
-    if status == "pass" and code != 0:
+    if status == "pass" and code not in (0, None):
         return (
             "error",
             f"child exited {code} after reporting a pass",
@@ -296,15 +299,15 @@ def run_in_child(id_, suite, quick, workdir, limit, clipped=False):
         out, id_, suite, code
     )
     if timed_out:
-        unread, runner_detail = runner_detail, True
         reason = (
             f"stopped at the run's remaining budget ({limit:.0f}s)"
             if clipped
             else f"exceeded its {limit:.0f}s limit"
         )
-        # A child that had already reported another failure keeps it.
-        reported = not unread and status != "pass" and detail != UNFINISHED
-        failed = reported and failure != _results.TOO_SLOW
+        # Validation errors and recorded failures survive a later timeout.
+        placeholder = status == "error" and detail == UNFINISHED and not runner_detail
+        failed = status != "pass" and not placeholder and failure != _results.TOO_SLOW
+        runner_detail = True
         status, failure = "error", None if failed else _results.TOO_SLOW
         detail = f"{reason} after {took:.0f}s with {len(metrics)} checkpointed metrics"
         if failed:  # the child's own words may be private, so do not repeat them
