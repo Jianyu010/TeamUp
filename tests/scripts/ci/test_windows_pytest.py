@@ -356,7 +356,7 @@ def test_windows_checks_cannot_fail_the_ci_run_until_they_are_required():
     import re
 
     workflow = (ROOT / ".github/workflows/pr.yml").read_text(encoding="utf-8")
-    required = set(_json.loads((ROOT / ".github/ci/policy.json").read_text())["required_checks"])
+    required = set(_json.loads((ROOT / ".github/ci/policy.json").read_text(encoding="utf-8"))["required_checks"])
     jobs = re.split(r"\n  (?=[a-z][a-z0-9-]*:\n)", workflow.split("\njobs:\n", 1)[1])
     windows = {}
     for job in jobs:
