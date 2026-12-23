@@ -2,12 +2,12 @@
 
 import asyncio
 import socket
+import sys
 import threading
 from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-import pytest
 from teamup_client import _console
 
 BURST = 40
@@ -22,17 +22,16 @@ def connect_all(family, address):
             client.connect(address)
 
 
-def test_the_browser_listener_queues_a_burst_it_has_not_accepted():
+def test_every_listener_queues_a_burst_it_has_not_accepted():
     with _console._BrowserListener(("127.0.0.1", 0), None) as server:
         connect_all(socket.AF_INET, server.server_address)
-
-
-@pytest.mark.skipif(_console._DesktopListener is None, reason="The desktop listener is a Unix socket")
-def test_the_desktop_listener_queues_a_burst_it_has_not_accepted():
-    with TemporaryDirectory(dir="/tmp") as directory:
-        path = str(Path(directory) / "login.sock")
-        with _console._DesktopListener(path, None):
-            connect_all(socket.AF_UNIX, path)
+    # The desktop login listener is a Unix socket, which Python on Windows does not serve.
+    assert (_console._DesktopListener is None) == (sys.platform == "win32")
+    if _console._DesktopListener is not None:
+        with TemporaryDirectory(dir="/tmp") as directory:
+            path = str(Path(directory) / "login.sock")
+            with _console._DesktopListener(path, None):
+                connect_all(socket.AF_UNIX, path)
 
 
 def test_the_console_serves_every_file_of_a_burst_after_a_stall(monkeypatch):
