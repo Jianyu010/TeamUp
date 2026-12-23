@@ -665,17 +665,20 @@ class _ReadinessFailure:
 def _wait_for_windows_public_client(path, previous, proc, argv, config_path, env, timeout=20):
     """Readiness for a Client with no static binding: ask the owner CLI."""
     args = ["--config", str(config_path)]
+    deadline = time.monotonic() + timeout
 
     def ready():
         stamp = _endpoint_stamp(path)
-        if stamp is None or stamp == previous:
+        remaining = deadline - time.monotonic()
+        if stamp is None or stamp == previous or remaining <= 0:
             return False
         try:
             result = run_process(
                 [*argv, "sessions", *args],
                 env=clean_env() | env,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
-                timeout=15,
+                timeout=min(15, remaining),
             )
         except subprocess.TimeoutExpired:
             return False  # A slow answer is not a ready Client. Ask again until the deadline.

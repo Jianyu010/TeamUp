@@ -468,3 +468,20 @@ def test_windows_asks_the_cli_without_a_binding_and_ipc_with_one(monkeypatch):
         monkeypatch.setattr(ipc, "call", observe)
         dev.start()
         assert verified == [("binding_status", True, True)]
+
+
+def test_a_public_client_probe_ends_by_the_readiness_deadline(tmp_path, monkeypatch):
+    path = tmp_path / "client.sock"
+    path.touch()
+    seen = []
+
+    def ask(argv, **options):
+        seen.append(options)
+        raise subprocess.TimeoutExpired(argv, options["timeout"])
+
+    monkeypatch.setattr(_stack, "run_process", ask)
+    with pytest.raises(AssertionError, match="a listening Client daemon"):
+        _ask_public_client(path, None, 0.1)
+    assert seen
+    assert all(0 < options["timeout"] <= 0.1 for options in seen)
+    assert all(options["stdin"] is subprocess.DEVNULL for options in seen)
