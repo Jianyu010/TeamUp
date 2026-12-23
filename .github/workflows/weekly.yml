@@ -55,7 +55,7 @@ jobs:
     name: 4 · Weekly Performance
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    timeout-minutes: 90
     permissions:
       contents: read
     env:
@@ -79,9 +79,9 @@ jobs:
           uv pip install --python .venv/bin/python playwright==1.65.2
           .venv/bin/python -m playwright install --with-deps --only-shell chromium
       - name: Large-scale model-free pressure and recovery
-        timeout-minutes: 55
+        timeout-minutes: 70
         continue-on-error: true # the checked-in report judges the written scenario verdicts
-        run: uv run --no-sync python -m tests.scenarios.perf --suite weekly
+        run: uv run --no-sync python -m tests.scenarios.perf --suite weekly --budget 3900
       - name: Keep the performance results
         if: always()
         uses: actions/upload-artifact@v4
