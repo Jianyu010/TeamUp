@@ -101,6 +101,20 @@ def test_processes_are_not_watched_without_the_flag(monkeypatch, tmp_path):
     assert "stall-watch" not in log.read_text(encoding="utf-8")
 
 
+IDLE = "import sys; sys.stdin.read()"  # exits once its input is closed
+
+
+def stop(child):
+    """Killing a Windows virtual environment's Python would leave the real one running."""
+    child.stdin.close()
+    try:
+        child.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        child.wait(timeout=5)
+    child.stderr.close()
+
+
 def test_the_windows_client_watcher_also_dumps_on_demand(tmp_path):
     """On Windows the Client imports its own ``sitecustomize``, which chains."""
     trigger = tmp_path / "client.stall-dump"
@@ -112,8 +126,8 @@ def test_the_windows_client_watcher_also_dumps_on_demand(tmp_path):
         "TEAMUP_TEST_SERVER_STALL_TRIGGER": str(trigger),
     })
     child = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(60)"],
-        env=env, stderr=subprocess.PIPE, text=True,
+        [sys.executable, "-c", IDLE],
+        env=env, stdin=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
     try:
         assert "stall-watch armed: on demand" in child.stderr.readline()
@@ -123,9 +137,7 @@ def test_the_windows_client_watcher_also_dumps_on_demand(tmp_path):
             time.sleep(0.05)
         assert not trigger.exists()
     finally:
-        child.kill()
-        child.wait(timeout=5)
-        child.stderr.close()
+        stop(child)
     dump = Path(f"{trigger}.out").read_text(encoding="utf-8")
     # Every thread is in it: the sleeping main thread and the watcher itself.
     assert dump.count("most recent call first") >= 2
@@ -139,14 +151,14 @@ def test_processes_that_dump_together_all_reach_the_shared_log(tmp_path):
     try:
         for trigger in triggers:
             children.append(subprocess.Popen(
-                [sys.executable, "-c", "import time; time.sleep(60)"],
+                [sys.executable, "-c", IDLE],
                 env=minimal_env({
                     "PYTHONPATH": str(test_loop._ON_DEMAND_WATCH),
                     "TEAMUP_TEST_SERVER_STALL_DUMP": "1",
                     "TEAMUP_TEST_SERVER_STALL_TRIGGER": str(trigger),
                     "TEAMUP_TEST_STALL_DUMP_LOG": str(kept),
                 }),
-                stderr=subprocess.PIPE, text=True,
+                stdin=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             ))
         for child in children:
             assert "stall-watch armed: on demand" in child.stderr.readline()
@@ -158,9 +170,7 @@ def test_processes_that_dump_together_all_reach_the_shared_log(tmp_path):
         assert not any(map(Path.exists, triggers))
     finally:
         for child in children:
-            child.kill()
-            child.wait(timeout=5)
-            child.stderr.close()
+            stop(child)
     log = kept.read_text(encoding="utf-8")
     # Not `child.pid`: a Windows virtual environment starts the real Python as another process.
     kept_dumps = re.findall(r"^--- -c, pid \d+: (.*?\n)\n(?=--- |\Z)", log, re.DOTALL | re.MULTILINE)

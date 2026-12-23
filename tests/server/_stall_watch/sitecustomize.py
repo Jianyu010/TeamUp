@@ -22,6 +22,8 @@ FLAG = "TEAMUP_TEST_SERVER_STALL_DUMP"
 TRIGGER_ENV = "TEAMUP_TEST_SERVER_STALL_TRIGGER"
 LOG_ENV = "TEAMUP_TEST_STALL_DUMP_LOG"
 POLL_SECONDS = 0.05
+# Well below the 5 seconds a test waits for the dump.
+LOG_TURN_SECONDS = 2
 
 
 @contextmanager
@@ -33,9 +35,17 @@ def turn(kept):
     import msvcrt
 
     with open(f"{kept}.lock", "a+b") as lock:
-        # Waits up to ten seconds. Windows releases it if this process is killed.
-        lock.seek(0)
-        msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        # LK_LOCK would retry only once a second. Windows releases it if this process is killed.
+        deadline = time.monotonic() + LOG_TURN_SECONDS
+        while True:
+            lock.seek(0)
+            try:
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.01)
         try:
             yield
         finally:
