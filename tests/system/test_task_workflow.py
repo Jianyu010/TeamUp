@@ -1,6 +1,7 @@
 """Exercise tasks across the published Gateway, local Client and MCP boundaries."""
 
 import asyncio
+from datetime import UTC, datetime, timedelta
 
 from _stack import allow, deploy, tool
 
@@ -149,20 +150,28 @@ async def outcomes(a, b, c, room, author, reviewer):
 
 
 async def quiet_pages(b, c, room, post):
-    """Page quiet open tasks with the ascending ``after`` cursor past active ones."""
+    """Page quiet open tasks with the ascending ``after`` cursor past active ones.
+
+    The Server's clock is real here, so nothing is asserted about how fast a call
+    returns. Each read is bracketed by two readings of the same clock, and every
+    task is judged by the ``last_activity_at`` the Server reports: older than the
+    threshold before the read began, it must be listed; newer than the threshold
+    after the read ended, it must not be. A task between the two may go either way.
+    """
     for task in (await tool(b, "list_tasks", room_id=room, status="open"))["tasks"]:
         await tool(b, "finish_task", room_id=room, task_id=task["task_id"])
     made = [await post(f"page-{number}") for number in range(4)]
-    quiet = [made[0][0]["task_number"], made[2][0]["task_number"]]
+    quiet = {made[0][0]["task_number"], made[2][0]["task_number"]}
     active = (made[1], made[3])
     for _, ids in active:
         await tool(c, "join_task", **ids)
-    seconds = 6
-    await asyncio.sleep(seconds + 0.5)
+    threshold = timedelta(seconds=6)
+    grain = timedelta(seconds=1)  # Covers a timestamp stored to the whole second.
+    await asyncio.sleep((threshold + grain).total_seconds() + 0.5)
 
-    async def page(round_number, **cursor):
-        # The second and fourth task stay active: both report progress together, and the
-        # read is the next call, so it has the whole threshold to arrive.
+    seen, cursor, counted = [], 0, None
+    for round_number in range(1, 6):
+        # The second and fourth task stay active: progress lands just before each read.
         await asyncio.gather(*(
             tool(
                 c, "report_progress", **ids, note="Still working",
@@ -170,21 +179,38 @@ async def quiet_pages(b, c, room, post):
             )
             for task, ids in active
         ))
-        return await tool(
-            b, "list_tasks", room_id=room, status="open", inactive_for=seconds, limit=1, **cursor
+        began = datetime.now(UTC)
+        page = await tool(
+            b, "list_tasks", room_id=room, status="open",
+            inactive_for=int(threshold.total_seconds()), limit=1, after=cursor,
         )
-
-    first = await page(1)
-    assert [task["task_number"] for task in first["tasks"]] == quiet[:1]
-    assert (first["next_after"], first["total_count"], first["inactive_for"]) == (
-        quiet[0], 2, seconds,
-    )
-    second = await page(2, after=first["next_after"])
-    assert [task["task_number"] for task in second["tasks"]] == quiet[1:]
-    assert (second["next_after"], second["inactive_for"]) == (None, seconds)
-    everything = await tool(b, "list_tasks", room_id=room, status="open")
-    assert len(everything["tasks"]) == 4
-
+        ended = datetime.now(UTC)
+        tasks = (await tool(b, "list_tasks", room_id=room, status="open"))["tasks"]
+        assert len(tasks) == 4
+        activity = {
+            task["task_number"]: datetime.fromisoformat(task["last_activity_at"]) for task in tasks
+        }
+        must = sorted(n for n, at in activity.items() if at <= began - threshold - grain)
+        may = {n for n, at in activity.items() if at <= ended - threshold}
+        assert quiet <= set(must)  # The wait alone made these quiet, whatever the runner's speed.
+        assert page["inactive_for"] == threshold.total_seconds()
+        if counted is None:
+            counted = page["total_count"]
+            assert len(must) <= counted <= len(may)
+        listed = [task["task_number"] for task in page["tasks"]]
+        owed = [number for number in must if number > cursor]
+        assert set(listed) <= may and all(number > cursor for number in listed)
+        if owed:
+            assert listed and listed[0] <= owed[0]
+        seen += listed
+        if page["next_after"] is None:
+            assert all(number in seen for number in owed)
+            break
+        assert page["next_after"] == listed[-1]
+        cursor = page["next_after"]
+    else:
+        raise AssertionError("Paging quiet tasks did not end")
+    assert seen == sorted(set(seen)) and quiet <= set(seen)
 
 
 def test_room_task_lifecycle_over_stdio(ws):
