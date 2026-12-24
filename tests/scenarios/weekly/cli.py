@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import http.client
 import json
 import math
 import os
@@ -85,10 +86,11 @@ def metrics_for(scenario: Scenario, run) -> list[dict]:
 
 
 def relay_refusal(model: str, base_url: str) -> str | None:
-    """Why the relay rejects `model`, or None when it does not say so.
+    """Why the relay denies access to `model`, or None when it does not say so.
 
-    Only an explicit 4xx answer counts. An unreachable or failing relay is left to the
-    scenarios, so this check cannot turn a working week red.
+    Only an access denial counts: 401 or 403, or a 400 or 404 whose message names the
+    model. A rate limit, any other 4xx, a 5xx and an unreachable or broken relay are
+    left to the scenarios, so this check cannot turn a working week red.
     """
     body = {
         "model": model,
@@ -104,15 +106,22 @@ def relay_refusal(model: str, base_url: str) -> str | None:
         with urllib.request.urlopen(request, timeout=60):
             return None
     except urllib.error.HTTPError as error:
-        if not 400 <= error.code < 500:
-            return None
-        text = error.read(4096).decode(errors="replace")
+        with error:
+            if error.code not in (400, 401, 403, 404):
+                return None
+            try:
+                text = error.read(4096).decode(errors="replace")
+            except (OSError, http.client.HTTPException):
+                return None
         try:
             reason = json.loads(text)["error"]["message"]
         except (ValueError, KeyError, TypeError):
             reason = text
-        return f"HTTP {error.code}: {' '.join(str(reason).split())[:400]}"
-    except (OSError, ValueError):
+        reason = " ".join(str(reason).split())[:400]
+        if error.code in (400, 404) and model not in reason:
+            return None
+        return f"HTTP {error.code}: {reason}"
+    except (OSError, ValueError, http.client.HTTPException):
         return None
 
 
@@ -209,7 +218,7 @@ async def suite(args) -> bool:
             else:
                 rows.append(row | {"status": "error", "detail": detail})
         write()
-        return False
+        return not any(row["status"] in ("fail", "error") for row in rows)
     try:
         await scenarios(chosen, options, rows, metrics, started, write)
     finally:

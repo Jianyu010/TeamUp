@@ -1,7 +1,9 @@
 """The weekly agents' model: one default, and a relay refusal reported as itself."""
 
+import dataclasses
 import json
 import re
+import socket
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -18,7 +20,12 @@ REFUSAL = "key not allowed to access model. This key can only access models=['ot
 @pytest.fixture
 def relay():
     """A loopback stand-in for the relay that admits exactly one model."""
-    state = {"allowed": "allowed-model", "status": 401, "requests": []}
+    state = {
+        "allowed": "allowed-model",
+        "status": 401,
+        "message": REFUSAL,
+        "requests": [],
+    }
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
@@ -27,7 +34,10 @@ def relay():
             if body["model"] == state["allowed"]:
                 status, answer = 200, {"choices": []}
             else:
-                status, answer = state["status"], {"error": {"message": REFUSAL}}
+                status, answer = (
+                    state["status"],
+                    {"error": {"message": state["message"]}},
+                )
             data = json.dumps(answer).encode()
             self.send_response(status)
             self.send_header("Content-Length", str(len(data)))
@@ -73,13 +83,40 @@ def test_weekly_sources_state_the_default_once():
     assert stated == ["agents.py"]
 
 
-def test_probe_reports_only_an_explicit_refusal(relay):
+def test_probe_reports_only_a_denial_of_the_model(relay):
     assert cli.relay_refusal("allowed-model", relay["url"]) is None
-    assert cli.relay_refusal("retired", relay["url"]) == f"HTTP 401: {REFUSAL}"
     assert relay["requests"][0][0] == "/v1/chat/completions"
-    relay["status"] = 503
-    assert cli.relay_refusal("retired", relay["url"]) is None
+    for status in (401, 403):
+        relay["status"] = status
+        assert cli.relay_refusal("retired", relay["url"]) == f"HTTP {status}: {REFUSAL}"
+    # A rate limit, a timeout, a bad request that is not about the model, a wrong
+    # path and a failing relay say nothing about the model: the scenarios judge.
+    for status in (400, 404, 408, 409, 422, 429, 500, 503):
+        relay["status"] = status
+        assert cli.relay_refusal("retired", relay["url"]) is None, status
     assert cli.relay_refusal("retired", "http://127.0.0.1:1/v1") is None
+
+
+def test_probe_reports_an_unknown_model_named_by_the_relay(relay):
+    relay["status"] = 400
+    relay["message"] = "Invalid model name passed in model=retired"
+    assert cli.relay_refusal("retired", relay["url"]) == f"HTTP 400: {relay['message']}"
+
+
+def test_probe_survives_a_relay_that_breaks_the_connection():
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+
+        def answer():
+            connection, _ = listener.accept()
+            with connection:
+                connection.recv(65536)
+                connection.sendall(b"not http\r\n\r\n")
+
+        thread = threading.Thread(target=answer, daemon=True)
+        thread.start()
+        url = f"http://127.0.0.1:{listener.getsockname()[1]}/v1"
+        assert cli.relay_refusal("retired", url) is None
+        thread.join()
 
 
 def test_refused_model_is_reported_once_per_scenario(
@@ -101,3 +138,19 @@ def test_refused_model_is_reported_once_per_scenario(
         assert REFUSAL in row["detail"]
     assert [body["model"] for _, body in relay["requests"]] == [DEFAULT_MODEL]
     assert "::error::model preflight" in capsys.readouterr().out
+
+
+def test_refused_model_does_not_fail_a_selection_that_is_all_skipped(
+    relay, tmp_path, monkeypatch
+):
+    skipped = dataclasses.replace(cli.SCENARIOS[0], skip="not run on this host")
+    monkeypatch.setattr(cli, "SCENARIOS", [skipped])
+    monkeypatch.setenv("TEAMUP_LLM_BASE_URL", relay["url"])
+    monkeypatch.setenv("TEAMUP_RESULTS_DIR", str(tmp_path))
+    monkeypatch.delenv("TEAMUP_AGENT_MODEL", raising=False)
+    out = tmp_path / "summary.json"
+
+    assert cli.main(["--out", str(out)]) == 0
+
+    (row,) = json.loads(out.read_text())["scenarios"]
+    assert (row["status"], row["detail"]) == ("skip", "not run on this host")
