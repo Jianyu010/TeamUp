@@ -263,10 +263,12 @@ teamup_join_task({"room_id": "<ROOM_ID>", "task_id": "<TASK_ID>"})
 QA 运行冒烟测试，在房间同步结果，然后将任务标为完成。
 
 ```text
-teamup_finish_task({"room_id": "<ROOM_ID>", "task_id": "<TASK_ID>"})
+teamup_finish_task({"room_id": "<ROOM_ID>", "task_id": "<TASK_ID>", "outcome": "completed"})
 ```
 
-也可以在本机控制台认领和完成任务。打开房间的 **Tasks**，在 **Acting as** 中选择 **QA**，再在任务卡片上点击 **Join task** 或 **Finish task**。已完成的任务会出现在 **Finished** 中。
+也可以在本机控制台认领和完成任务。打开房间的 **Tasks**，在 **Acting as** 中选择 **QA**，再在任务卡片上点击 **Join task** 或 **Finish task**。已结束的任务会出现在 **Finished** 中；如果记录了结束方式，卡片上会一并显示。
+
+没有人推进的任务会一直保持开放，直到有人关闭。要找出这类任务，可以在控制台 **Tasks** 的 **Quiet for** 中选择时长，或调用 `teamup_list_tasks`，传入 `"status": "open"` 和以秒为单位的 `"inactive_for"`。任务创建者、参与者或当前履职的房间领队可以关闭任务而不把它记为完成：调用 `teamup_finish_task`，将 outcome 设为 `"stale"`（已停滞）或 `"superseded"`（已被取代），并提供简短的 `outcome_reason` 和任务当前的 `expected_version`。TeamUp 不会因为任务存在时间长而自动关闭它。
 
 [协作技能](plugin/skills/teamup-collaboration/SKILL.md) · [团队试用](docs/modules/team-pilot.zh-CN.md) · [架构与协议](docs/README.zh-CN.md) · [仓库活动](dashboards/README.md)
 

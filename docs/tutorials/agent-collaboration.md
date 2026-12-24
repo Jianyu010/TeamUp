@@ -145,7 +145,7 @@ room_id and the returned task_id for task updates.
 Record milestones and the final result with teamup_report_progress. Use a fresh
 client_progress_id for each update and reuse it on retries. If you’re blocked,
 record the blocker and report back with the task open. When the work is complete
-and meets any closing criteria, call teamup_finish_task.
+and meets any closing criteria, call teamup_finish_task with outcome "completed".
 
 After teamup_finish_task succeeds, I authorize you to permanently retire this
 worker identity with teamup_retire_identity({}). Report the task ID and the

@@ -141,7 +141,7 @@ teamup_join_task 接手。更新任务时使用子房间的 room_id 和返回的
 
 用 teamup_report_progress 记录阶段性进展和最终结果。每次更新使用新的 client_progress_id，
 重试时沿用同一个 ID。如果遇到阻碍，记录原因并向我报告，保留任务的开放状态。工作完成并满足
-任务中列出的完成标准后，调用 teamup_finish_task。
+任务中列出的完成标准后，调用 teamup_finish_task，并将 outcome 设为 "completed"。
 
 teamup_finish_task 成功后，我授权你用 teamup_retire_identity({}) 永久退役这个临时 Agent 的
 身份。请返回任务 ID 和退役结果，然后停止工作。

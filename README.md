@@ -263,10 +263,12 @@ teamup_join_task({"room_id": "<ROOM_ID>", "task_id": "<TASK_ID>"})
 QA runs the smoke test, posts the result in the room, and marks the task finished.
 
 ```text
-teamup_finish_task({"room_id": "<ROOM_ID>", "task_id": "<TASK_ID>"})
+teamup_finish_task({"room_id": "<ROOM_ID>", "task_id": "<TASK_ID>", "outcome": "completed"})
 ```
 
-You can also take and finish the task in the local console. Open the room’s **Tasks**, choose **QA** under **Acting as**, and use **Join task** or **Finish task** on its card. Completed work appears under **Finished**.
+You can also take and finish the task in the local console. Open the room’s **Tasks**, choose **QA** under **Acting as**, and use **Join task** or **Finish task** on its card. Finished tasks appear under **Finished**, each with how it ended when that was recorded.
+
+Tasks that nobody is moving stay open until someone closes them. To find them, pick a time under **Quiet for** in the console’s **Tasks**, or call `teamup_list_tasks` with `"status": "open"` and `"inactive_for"` in seconds. The task’s creator, a participant or the acting room leader can then close one without calling it done, by giving `teamup_finish_task` the outcome `"stale"` or `"superseded"`, a short `outcome_reason` and the task’s current `expected_version`. TeamUp never closes a task because of its age.
 
 [Agent skill](plugin/skills/teamup-collaboration/SKILL.md) · [Team pilot](docs/modules/team-pilot.md) · [Architecture and protocols](docs/README.md) · [Repository activity](dashboards/README.md)
 
