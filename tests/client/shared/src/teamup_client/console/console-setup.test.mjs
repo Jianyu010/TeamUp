@@ -209,7 +209,7 @@ test("a failed check is reported in plain words and can be retried", async () =>
   await fx.pick("https");
   fx.fill({url: "https://team.example"});
   await fx.connect();
-  assert.match(status.textContent, /could not verify a TeamUp Server at this address.*CA certificate\.$/);
+  assert.equal(status.textContent, "No TeamUp Server answered at this address. Check the address and port with your team operator.");
   await fx.pick("http");
   reachable = true;
   await fx.connect();
@@ -378,4 +378,40 @@ test("the first-run markup has labelled groups, a status region and no password 
   assert.deepEqual([...section.matchAll(/<button id="([^"]+)" type="([^"]+)"/g)].map(match => [match[1], match[2]]),
     [["setup-test", "button"], ["setup-connect", "submit"], ["setup-retry", "button"]]);
   assert.doesNotMatch(html, /id="ssh-setup"|id="setup-options"/);
+});
+
+// Connection failure classes (#572).
+test("a failed check says whether the network, the certificate or the Server was the problem", async () => {
+  const {checkMessage} = await import(new URL("console-settings.mjs", consoleDirectory));
+  let code;
+  const fx = screen(body => body.op === "list" ? list() : {error: code});
+  fx.setup.show();
+  await fx.settle();
+  const status = fx.node("setup-status");
+  const seen = new Set();
+  for (const [type, error, text] of [
+    ["https", "connection_failed", /^TeamUp could not reach this address\. Check the address and your network or VPN\.$/],
+    ["https", "certificate_untrusted", /could not confirm that this address is your team's Server, so it sent nothing\. If your team operator gave you a CA certificate file, choose it under Custom CA certificate path\./],
+    ["https", "server_unavailable", /^No TeamUp Server answered at this address\./],
+    ["http", "connection_failed", /could not reach this address\. Check the address and that a TeamUp Server is running there\.$/],
+    ["http", "server_unavailable", /^No TeamUp Server answered at this address\./],
+    ["ssh", "server_unavailable", /^SSH connected, but no TeamUp Server answered on that port\./],
+  ]) {
+    code = error;
+    await fx.pick(type);
+    fx.fill(type === "ssh" ? {host: "office"} : {url: type + "://team.example"});
+    await fx.testConnection();
+    assert.match(status.textContent, text, type + " " + error);
+    assert.equal(status.dataset.error, "true");
+    // Settings words the same code the same way for the same connection type.
+    assert.equal(checkMessage(error, type), status.textContent);
+    assert.doesNotMatch(status.textContent, /_|SSL|TLS|\binstall\b/);
+    seen.add(status.textContent);
+  }
+  assert.equal(seen.size, 6);
+  // A code with no wording for the type, and a type the form does not name, fall back to a general line.
+  assert.match(checkMessage("certificate_untrusted", "ssh"), /could not confirm that this address is your team's Server/);
+  assert.match(checkMessage("connection_failed", undefined), /could not reach this address/);
+  assert.match(checkMessage("connection_failed", "constructor"), /could not reach this address/);
+  assert.match(checkMessage("some_new_code", "https"), /^Could not complete the request/);
 });

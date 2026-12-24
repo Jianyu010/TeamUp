@@ -1,8 +1,8 @@
 import {roomShareDialog} from "/console-room-share.mjs";
-import {startSettings, startSetup} from "/console-settings.mjs";
+import {startSettings, startSetup, connectionAlternatives, selectConnection} from "/console-settings.mjs";
 import {directMessages, dmAvailable} from "/console-dms.mjs";
 import {maintenanceNoticePanel} from "/console-maintenance-notice.mjs";
-import {destinationPanel} from "/console-destination.mjs";
+import {destinationPanel, signInProblem} from "/console-destination.mjs";
 import {
   OlderTranscriptRead, RoomDenials, RoomViewCache, isStaleFallbackBoard, mergeRecentTranscript, messageRow,
   readSavedTranscript, readTranscript, reconcileRecentTranscript, roomViewKey, sameBoard,
@@ -207,7 +207,7 @@ const maintenanceNotice = maintenanceNoticePanel({
 
 // Connection details beside the Live status (#573). The read is a plain fetch:
 // it must not change sign-in or connection state, whatever the answer is.
-destinationPanel({
+const destination = destinationPanel({
   read: async () => {
     const response = await fetch(new URL("/api/destination", location.href), {
       headers: key ? {Authorization: "Bearer " + key} : {},
@@ -225,6 +225,19 @@ destinationPanel({
   create: (tag) => document.createElement(tag),
   observe: (node, changed) => new MutationObserver(changed)
     .observe(node, {childList: true, characterData: true, subtree: true}),
+  // Connection problem notice (#572). Only a desktop with Settings can list
+  // and open saved connections; elsewhere the notice has no actions.
+  problem: {
+    notice: get("connection-problem"),
+    message: get("connection-problem-text"),
+    actions: get("connection-problem-actions"),
+    note: get("connection-problem-note"),
+    ...(desktop && location.hash !== "#no-host-settings" ? {
+      alternatives: connectionAlternatives,
+      select: selectConnection,
+      settings: () => get("open-settings").hidden ? null : () => get("open-settings").click(),
+    } : {}),
+  },
 });
 
 function supports(capability) {
@@ -2088,13 +2101,17 @@ get("sign-in-form").addEventListener("submit", async (event) => {
       clearCachedViews();
       await refresh();
     } else if (Object.hasOwn(loginMessages, result.state)) {
-      status.textContent = loginMessages[result.state];
+      const problem = result.state === "unavailable" ? signInProblem(result.failure) : "";
+      if (problem) await destination.recheck();
+      status.textContent = problem ? signInProblem(result.failure, destination.problemShown) : loginMessages[result.state];
     } else {
       status.textContent = loginMessages.unavailable;
     }
   } catch {
     status.textContent = loginMessages.unavailable;
   } finally {
+    // The answer may have changed why the Server cannot be reached (#572).
+    void destination.recheck();
     submit.disabled = false;
     if (!signIn.hidden) signInPassword.focus();
   }
@@ -2228,6 +2245,7 @@ async function refresh({poll = false} = {}) {
     const params = poll && state.workspace?.workspace_poll_supported ? {poll: "1"} : undefined;
     const snapshot = await read("/api/workspace", params);
     if (request === workspaceRequest) {
+      void destination.recheck();
       clientStartup.hidden = true;
       const finishingUpdate = readOnly() && snapshot.connection === "live";
       if (snapshot.connection === "live") choosingSignIn = false;
@@ -2258,6 +2276,7 @@ async function refresh({poll = false} = {}) {
     }
   } catch (error) {
     if (request !== workspaceRequest) return;
+    void destination.recheck();
     browserWorkspaceAvailable = false;
     showAdminEntry();
     if (error.message === "client_startup_failed") {

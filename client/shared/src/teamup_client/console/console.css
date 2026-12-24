@@ -587,6 +587,23 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
   color: var(--muted);
   font-size: 12px;
 }
+.connection-problem {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  background: #393222;
+  border-bottom: 1px solid #5d5035;
+  color: #f0d9a5;
+  overflow-wrap: anywhere;
+}
+.connection-problem[hidden] { display: none; }
+.connection-problem > [role="status"] { flex: 1 1 36ch; user-select: text; }
+.connection-problem-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.connection-problem-actions:empty { display: none; }
+.connection-problem button { border-color: #5d5035; background: #4a4029; color: #f6e6bd; }
+.connection-problem button[aria-disabled="true"] { opacity: .6; cursor: wait; }
+.connection-problem small { flex-basis: 100%; color: #d9c591; }
 #connection[data-phase="connecting"]::after,
 #connection[data-phase="updating"]::after {
   content: "";

@@ -17,6 +17,42 @@ const kept = {
   unauthorized: "This window can no longer read from the local TeamUp Client. This is the destination it last reported.",
 };
 
+// Why a direct HTTPS or Local destination could not be used (#572). The Client
+// names the class; these sentences are all a person is told. None of them asks
+// the person to install or trust a certificate.
+const problems = {
+  connection_failed: {
+    https: origin => "TeamUp could not reach " + origin + ". Check your network or VPN, then try again. " +
+      "If it keeps failing, ask your team operator whether this address is still right.",
+    http: origin => "TeamUp could not reach " + origin + ". Check that a TeamUp Server is running at this address.",
+  },
+  certificate_untrusted: {
+    https: origin => "TeamUp could not confirm that " + origin + " is your team's Server, so it sent nothing. " +
+      "This can happen on a guest network, behind a network sign-in page or a security proxy, or when the " +
+      "Server's certificate has expired or changed. Try another network, or ask your team operator.",
+  },
+  server_unavailable: {
+    https: origin => origin + " answered, but not as a TeamUp Server. The Server may be restarting or down " +
+      "for maintenance. Try again later, or ask your team operator.",
+    http: origin => origin + " answered, but not as a TeamUp Server. The Server may be restarting or down " +
+      "for maintenance. Try again later, or ask your team operator.",
+  },
+};
+
+// The line under the sign-in form after an attempt that did not reach an answer.
+const signInProblems = {
+  connection_failed: "TeamUp could not reach the Server, so sign-in did not finish.",
+  certificate_untrusted: "TeamUp could not confirm the Server's identity, so your password was not sent.",
+  server_unavailable: "The address answered, but not as a TeamUp Server, so sign-in did not finish.",
+};
+
+// `explained` says that the connection problem notice is on screen. A host
+// without the destination route shows none, so the line must not point at it.
+export function signInProblem(failure, explained = false) {
+  if (!Object.hasOwn(signInProblems, failure)) return "";
+  return signInProblems[failure] + (explained ? " See the connection message above." : "");
+}
+
 // Text that may be shown: bounded, and free of control and format characters
 // (line breaks, bidirectional overrides, zero-width characters).
 function text(value) {
@@ -36,6 +72,18 @@ function destinationRows(destination) {
     return [["Connection", transports[transport] + through], ["Server", origin]];
   }
   return null;
+}
+
+// The sentence for a failed direct destination, or "" when the answer names no
+// failure class, an unknown one, or a destination that is not direct.
+export function problemText(answer) {
+  const destination = answer?.destination;
+  if (!destination || typeof destination !== "object" || destination.private_socket === true) return "";
+  if (typeof answer.failure !== "string" || !Object.hasOwn(problems, answer.failure)) return "";
+  const {transport, origin} = destination;
+  const word = text(origin) && typeof transport === "string" && Object.hasOwn(problems[answer.failure], transport)
+    ? problems[answer.failure][transport] : null;
+  return word ? word(origin) : "";
 }
 
 // Rows for the panel. `answer` is the body of GET /api/destination and
@@ -58,13 +106,131 @@ export function destinationView(answer, status, last = null) {
   }
   if (described) rows.push(...described);
   if (text(status)) rows.push(["Status", status]);
+  const problem = problemText(answer);
+  if (problem) rows.push(["Problem", problem]);
   return {rows, note};
+}
+
+// The connection problem notice under the Live status (#572). It shows the
+// classified sentence for as long as the destination answer carries a failure,
+// and, for an HTTPS destination with a saved SSH connection, an explicit
+// button that switches this window to it. Nothing here switches by itself.
+//
+// `alternatives()` resolves the other saved connections as {id, name,
+// transport}; `select(id)` asks the host to open one; `settings()` returns a
+// function that opens Settings, or null. All three are optional.
+function problemNotice({notice, message, actions, note, create, alternatives, select, settings}) {
+  let shown = "";
+  let origin = "";
+  let profile = "";
+  let offers = [];
+  let episode = 0;
+  let busy = false;
+  let outcome = "";
+  let drawn = "";
+  let buttons = [];
+
+  function noteText() {
+    if (outcome || !offers.length) return outcome;
+    // TeamUp compares nothing between the two connections, so it must not
+    // suggest that they lead to the same Server.
+    return "Only this window switches. Agents connected through " + profile + " stay on that connection. " +
+      (offers.length === 1 ? "\u201c" + offers[0].name + "\u201d" : "Each SSH connection") +
+      " uses its own sign-in, and TeamUp cannot check whether it leads to the same TeamUp Server.";
+  }
+
+  function draw() {
+    const open = settings?.();
+    // The buttons are replaced only when they differ: this runs after every
+    // Workspace poll, and a rebuilt button loses the keyboard focus.
+    const wanted = JSON.stringify([offers.map(({id, name}) => [id, name]), Boolean(open)]);
+    if (wanted !== drawn) {
+      drawn = wanted;
+      buttons = offers.map(offer => {
+        const button = create("button");
+        button.textContent = "Switch this window to \u201c" + offer.name + "\u201d (SSH)";
+        button.addEventListener("click", () => { void choose(offer); });
+        return button;
+      });
+      if (open) {
+        const button = create("button");
+        button.textContent = "Open Settings";
+        button.addEventListener("click", () => { if (!busy) settings()?.(); });
+        buttons.push(button);
+      }
+      for (const button of buttons) button.type = "button";
+      actions.replaceChildren(...buttons);
+    }
+    // aria-disabled, not disabled: a disabled button drops the focus too.
+    for (const button of buttons) button.setAttribute("aria-disabled", String(busy));
+    const words = noteText();
+    if (note.textContent !== words) note.textContent = words;
+    note.hidden = !words;
+  }
+
+  async function choose(offer) {
+    if (busy) return;
+    busy = true;
+    outcome = "Opening \u201c" + offer.name + "\u201d\u2026";
+    draw();
+    const current = episode;
+    try {
+      await select(offer.id);
+    } catch (error) {
+      if (current !== episode) return;
+      busy = false;
+      outcome = error?.message === "switching" ? "TeamUp is already opening a connection."
+        : "TeamUp could not switch connections. Open Settings to choose a connection.";
+      draw();
+    }
+  }
+
+  return {
+    get visible() { return Boolean(shown); },
+    update(answer) {
+      const next = problemText(answer);
+      const where = next ? answer.destination.origin : "";
+      const appeared = Boolean(next) && where !== origin;
+      origin = where;
+      notice.hidden = !next;
+      // Setting the same words again would make a screen reader repeat them.
+      if (next !== shown) message.textContent = next;
+      shown = next;
+      if (!shown || appeared) {
+        episode++;
+        offers = [];
+        outcome = "";
+        busy = false;
+      }
+      if (!shown) {
+        drawn = "";
+        buttons = [];
+        actions.replaceChildren();
+        note.textContent = "";
+        note.hidden = true;
+        return;
+      }
+      profile = text(answer.profile_name) ? "\u201c" + answer.profile_name + "\u201d" : "this connection";
+      draw();
+      // Ask once each time a failure appears, never per poll, and only for HTTPS.
+      if (!appeared || answer.destination.transport !== "https" || !alternatives || !select) return;
+      const current = episode;
+      void (async () => {
+        let saved = [];
+        try { saved = await alternatives(); } catch { /* Any error means no offer. */ }
+        if (current !== episode) return;
+        offers = (Array.isArray(saved) ? saved : []).filter(entry =>
+          entry && entry.transport === "ssh" && text(entry.id) && text(entry.name));
+        draw();
+      })();
+    },
+  };
 }
 
 // `read` resolves the body of GET /api/destination. It rejects with an error
 // whose `status` is the HTTP status when the host answered without one, and
 // with any other error when nothing answered.
-export function destinationPanel({read, group, button, panel, status, create, observe, root}) {
+export function destinationPanel({read, group, button, panel, status, create, observe, root, problem}) {
   let answer = null;
   let last = null;
   let open = false;
@@ -73,6 +239,7 @@ export function destinationPanel({read, group, button, panel, status, create, ob
   let focused = false;
   let dismissed = false;
   let request = 0;
+  const notice = problem ? problemNotice({...problem, create}) : null;
 
   function render() {
     const {rows, note} = destinationView(answer, status.textContent.trim(), last);
@@ -127,6 +294,7 @@ export function destinationPanel({read, group, button, panel, status, create, ob
     if (answer?.destination) last = answer;
     else if (!answer || !Object.hasOwn(kept, answer.reason) ||
         (last && (last.profile_name ?? null) !== (answer.profile_name ?? null))) last = null;
+    notice?.update(answer);
     button.hidden = answer === null;
     if (answer === null) {
       last = null;
@@ -188,5 +356,11 @@ export function destinationPanel({read, group, button, panel, status, create, ob
   button.hidden = true;
   show(false);
   void refresh();
-  return {refresh, isOpen: () => open};
+  return {
+    refresh, isOpen: () => open,
+    // After a sign-in answer or a Workspace poll (#572): the failure class can
+    // change without the Live text changing. A host without the route is not asked again.
+    recheck: () => answer === null ? Promise.resolve() : refresh(),
+    get problemShown() { return Boolean(notice?.visible); },
+  };
 }

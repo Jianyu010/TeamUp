@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {test} from "node:test";
 import {
-  destinationPanel, destinationView,
+  destinationPanel, destinationView, problemText, signInProblem,
 } from "../../../../../../client/shared/src/teamup_client/console/console-destination.mjs";
 
 const https = {profile_name: "Work", destination: {transport: "https", origin: "https://team.example.com:8765"}};
@@ -424,7 +424,7 @@ test("the page keeps the Live status as it was and adds a labelled details butto
 
 test("the page loads the panel with a read that cannot change sign-in state", async () => {
   const script = await readFile(new URL("console.js", consoleDirectory), "utf8");
-  assert.match(script, /import \{destinationPanel\} from "\/console-destination\.mjs";/);
+  assert.match(script, /import \{destinationPanel[^}]*\} from "\/console-destination\.mjs";/);
   const wiring = /destinationPanel\(\{[\s\S]*?\n\}\);/.exec(script)?.[0];
   assert.ok(wiring);
   assert.match(wiring, /fetch\(new URL\("\/api\/destination", location\.href\)/);
@@ -435,4 +435,248 @@ test("the page loads the panel with a read that cannot change sign-in state", as
   }
   // It never goes through the shared read helper, Settings, or a profile's fields.
   assert.doesNotMatch(wiring, /\bread\("|\/api\/settings|\.fields\b/);
+});
+
+// Direct connection failures and the saved SSH connection offer (#572).
+const CLASSES = ["connection_failed", "certificate_untrusted", "server_unavailable"];
+const outage = (failure, answer = https) => ({...answer, failure});
+const OFFICE = {id: "office", name: "Office SSH", transport: "ssh"};
+
+function noticeFixture({first = https, alternatives, settings = true, withActions = true} = {}) {
+  const base = fixture(first);
+  const notice = element(), message = element("span"), actions = element("span"), note = element("small");
+  notice.hidden = note.hidden = true;
+  const asked = [], selected = [], opened = [];
+  let select = async () => {};
+  const group = element(), button = element("button"), panel = element(), status = element("span");
+  status.textContent = "Sign-in required";
+  let next = first;
+  const view = destinationPanel({
+    group, button, panel, status, root: element("document"), create: element, observe: () => {},
+    read: async () => next,
+    problem: {
+      notice, message, actions, note,
+      ...(withActions ? {
+        alternatives: async () => { asked.push(1); return typeof alternatives === "function" ? alternatives() : alternatives; },
+        select: async id => { selected.push(id); return select(id); },
+        settings: () => settings ? () => opened.push(1) : null,
+      } : {}),
+    },
+  });
+  const labels = () => actions.children.map(child => child.textContent);
+  return {
+    ...base, view, panel, notice, message, actions, note, asked, selected, opened, labels,
+    async answer(value) { next = value; await view.refresh(); await base.settle(); },
+    click(label) { actions.children.find(child => child.textContent === label).fire("click"); return base.settle(); },
+    failSelect(code) { select = async () => { throw new Error(code); }; },
+  };
+}
+
+test("each failure class has its own plain sentence that keeps the destination visible", () => {
+  const sentences = new Set();
+  for (const failure of CLASSES) {
+    const sentence = problemText(outage(failure));
+    assert.ok(sentence.includes("https://team.example.com:8765"), failure);
+    sentences.add(sentence);
+    assert.deepEqual(destinationView(outage(failure), "Sign-in required").rows.at(-1), ["Problem", sentence]);
+    // Plain words: no code, no library or protocol text, and no advice to install or trust a certificate.
+    assert.doesNotMatch(sentence, /_|SSL|TLS|errno|verify failed|\binstall\b|\btrust (it|this|the|a)\b|\baccept\b/i);
+    assert.ok(signInProblem(failure));
+    assert.doesNotMatch(signInProblem(failure), /above/);
+    assert.equal(signInProblem(failure, true), signInProblem(failure) + " See the connection message above.");
+  }
+  assert.equal(sentences.size, 3);
+  assert.match(problemText(outage("connection_failed")), /^TeamUp could not reach https:\/\/team\.example\.com:8765\. Check your network or VPN/);
+  assert.match(problemText(outage("certificate_untrusted")), /could not confirm that .* is your team's Server, so it sent nothing\..*Try another network, or ask your team operator\.$/);
+  assert.match(problemText(outage("server_unavailable")), /answered, but not as a TeamUp Server/);
+  assert.match(problemText(outage("connection_failed", local)), /^TeamUp could not reach http:\/\/127\.0\.0\.1:8765\. Check that a TeamUp Server is running at this address\.$/);
+  // Only the certificate line says the password stayed here; the other two make no such claim.
+  assert.match(signInProblem("certificate_untrusted"), /your password was not sent/);
+  assert.doesNotMatch(signInProblem("connection_failed") + signInProblem("server_unavailable"), /not sent/);
+});
+
+test("an answer without a class, with an unknown one, or for a profile that is not direct shows nothing", async () => {
+  for (const answer of [
+    https, outage(null), outage("unavailable"), outage("toString"), outage("[SSL: CERTIFICATE_VERIFY_FAILED]"),
+    outage(["connection_failed"]), outage("connection_failed", ssh),
+    outage("connection_failed", {destination: {...local.destination, private_socket: true}}),
+    outage("certificate_untrusted", local),
+    {profile_name: "Work", destination: null, reason: "client_unavailable", failure: "connection_failed"},
+  ]) {
+    assert.equal(problemText(answer), "", JSON.stringify(answer));
+    assert.ok(!destinationView(answer, "Live").rows.some(([label]) => label === "Problem"));
+    const fx = noticeFixture({first: answer, alternatives: [OFFICE]});
+    await fx.settle();
+    assert.equal(fx.notice.hidden, true);
+    assert.deepEqual(fx.labels(), []);
+    // An older Client or host: no notice, and the saved connections are not even asked for.
+    assert.deepEqual(fx.asked, []);
+  }
+  assert.equal(signInProblem(undefined), "");
+  assert.equal(signInProblem("constructor"), "");
+});
+
+test("a failed HTTPS destination with a saved SSH connection offers an explicit switch", async () => {
+  const fx = noticeFixture({first: outage("connection_failed"), alternatives: [
+    OFFICE, {id: "lab", name: "Lab", transport: "https"}, {id: "", name: "Nameless", transport: "ssh"},
+    {id: "x", transport: "ssh"}, null,
+  ]});
+  await fx.settle();
+  assert.equal(fx.notice.hidden, false);
+  assert.equal(fx.message.textContent, problemText(outage("connection_failed")));
+  assert.deepEqual(fx.labels(), ["Switch this window to \u201cOffice SSH\u201d (SSH)", "Open Settings"]);
+  assert.equal(fx.note.hidden, false);
+  assert.equal(fx.note.textContent, "Only this window switches. Agents connected through \u201cWork\u201d stay on " +
+    "that connection. \u201cOffice SSH\u201d uses its own sign-in, and TeamUp cannot check whether it leads to the same TeamUp Server.");
+  // Nothing is selected until the person clicks, however often the answer is read again.
+  for (let i = 0; i < 4; i++) await fx.answer(outage("connection_failed"));
+  await fx.answer(outage("certificate_untrusted"));
+  assert.deepEqual(fx.selected, []);
+  assert.deepEqual(fx.asked, [1], "the saved connections are asked for once per failure, not per poll");
+  assert.equal(fx.message.textContent, problemText(outage("certificate_untrusted")));
+
+  await fx.click("Switch this window to \u201cOffice SSH\u201d (SSH)");
+  // The click passes on the saved connection's id and nothing else.
+  assert.deepEqual(fx.selected, ["office"]);
+  assert.equal(fx.note.textContent, "Opening \u201cOffice SSH\u201d\u2026");
+  assert.ok(fx.actions.children.every(child => child.attributes["aria-disabled"] === "true"));
+  await fx.click("Switch this window to \u201cOffice SSH\u201d (SSH)");
+  assert.deepEqual(fx.selected, ["office"]);
+});
+
+test("without a saved SSH connection the notice has the message and a way to Settings, and no offer", async () => {
+  for (const alternatives of [[], [{id: "lab", name: "Lab", transport: "https"}, {id: "loop", name: "Loop", transport: "http"}],
+    () => { throw new Error("unavailable"); }, undefined, {alternatives: [OFFICE]}]) {
+    const fx = noticeFixture({first: outage("server_unavailable"), alternatives});
+    await fx.settle();
+    assert.equal(fx.notice.hidden, false);
+    assert.equal(fx.message.textContent, problemText(outage("server_unavailable")));
+    assert.deepEqual(fx.labels(), ["Open Settings"]);
+    assert.equal(fx.note.hidden, true);
+    await fx.click("Open Settings");
+    assert.deepEqual(fx.opened, [1]);
+    assert.deepEqual(fx.selected, []);
+  }
+  // A browser Console, and a desktop without Settings: the message alone.
+  for (const options of [{withActions: false}, {settings: false, alternatives: []}]) {
+    const fx = noticeFixture({first: outage("connection_failed"), ...options});
+    await fx.settle();
+    assert.equal(fx.notice.hidden, false);
+    assert.deepEqual(fx.labels(), []);
+  }
+});
+
+test("a Local destination gets the message but never the SSH offer", async () => {
+  const fx = noticeFixture({first: outage("connection_failed", local), alternatives: [OFFICE]});
+  await fx.settle();
+  assert.equal(fx.notice.hidden, false);
+  assert.deepEqual(fx.labels(), ["Open Settings"]);
+  assert.deepEqual(fx.asked, []);
+});
+
+test("the notice and the offer leave when the failure does, and are asked for again when it returns", async () => {
+  const fx = noticeFixture({first: outage("connection_failed"), alternatives: [OFFICE]});
+  await fx.settle();
+  assert.equal(fx.view.problemShown, true);
+  await fx.answer(https);
+  assert.equal(fx.notice.hidden, true);
+  assert.equal(fx.view.problemShown, false);
+  assert.deepEqual(fx.labels(), []);
+  assert.equal(fx.note.textContent, "");
+  await fx.answer(outage("certificate_untrusted"));
+  assert.deepEqual(fx.labels(), ["Switch this window to \u201cOffice SSH\u201d (SSH)", "Open Settings"]);
+  assert.deepEqual(fx.asked, [1, 1]);
+  assert.deepEqual(fx.selected, []);
+});
+
+test("a refused switch is reported and leaves the offer usable", async () => {
+  for (const [code, text] of [["switching", "TeamUp is already opening a connection."],
+    ["access_denied", "TeamUp could not switch connections. Open Settings to choose a connection."]]) {
+    const fx = noticeFixture({first: outage("connection_failed"), alternatives: [OFFICE]});
+    await fx.settle();
+    fx.failSelect(code);
+    await fx.click("Switch this window to \u201cOffice SSH\u201d (SSH)");
+    assert.equal(fx.note.textContent, text);
+    assert.ok(fx.actions.children.every(child => child.attributes["aria-disabled"] === "false"));
+    assert.ok(!fx.note.textContent.includes(code) || code === "switching");
+  }
+});
+
+test("a recheck asks again only on a host that publishes the route", async () => {
+  const fx = fixture(https);
+  await fx.settle();
+  const before = fx.reads.length;
+  await fx.view.recheck();
+  assert.equal(fx.reads.length, before + 1);
+  const absent = fixture(failed(404));
+  await absent.settle();
+  const asked = absent.reads.length;
+  await absent.view.recheck();
+  assert.equal(absent.reads.length, asked);
+});
+
+test("the page shows the notice under the Live status and rechecks after sign-in and Workspace answers", async () => {
+  const html = await readFile(new URL("index.html", consoleDirectory), "utf8");
+  const notices = /<div class="console-notices">([\s\S]*?)\n    <\/div>/.exec(html)?.[1];
+  assert.match(notices, /<div id="connection-problem"[^>]* hidden>\s*<span id="connection-problem-text" role="status"><\/span>\s*<span id="connection-problem-actions"[^>]*><\/span>\s*<small id="connection-problem-note" hidden><\/small>\s*<\/div>/);
+  const script = await readFile(new URL("console.js", consoleDirectory), "utf8");
+  const wiring = /destinationPanel\(\{[\s\S]*?\n\}\);/.exec(script)?.[0];
+  // The offer uses the settings bridge's list and select, and only on a desktop with Settings.
+  assert.match(wiring, /desktop && location\.hash !== "#no-host-settings" \? \{\s*alternatives: connectionAlternatives,\s*select: selectConnection,/);
+  const submit = /get\("sign-in-form"\)\.addEventListener\("submit"[\s\S]*?\n\}\);/.exec(script)?.[0];
+  // The line points at the notice only when the notice is on screen.
+  assert.match(submit, /await destination\.recheck\(\);\s*status\.textContent = problem \? signInProblem\(result\.failure, destination\.problemShown\)/);
+  assert.match(submit, /finally \{[\s\S]*destination\.recheck\(\)/);
+  // The rejection line is still chosen by the state alone.
+  assert.match(script, /wrong_credentials: "Wrong username or password\."/);
+  assert.equal(script.match(/void destination\.recheck\(\);/g).length, 3);
+});
+
+test("the offer never says that the SSH connection leads to the same Server", async () => {
+  // A saved SSH connection can belong to another team's Server, and TeamUp
+  // compares nothing between the two, so the offer has to say so.
+  const fx = noticeFixture({first: outage("connection_failed"), alternatives: [
+    {id: "other", name: "Another team", transport: "ssh"}, OFFICE,
+  ]});
+  await fx.settle();
+  assert.deepEqual(fx.labels(), ["Switch this window to \u201cAnother team\u201d (SSH)",
+    "Switch this window to \u201cOffice SSH\u201d (SSH)", "Open Settings"]);
+  assert.match(fx.note.textContent,
+    /Each SSH connection uses its own sign-in, and TeamUp cannot check whether it leads to the same TeamUp Server\.$/);
+  // The failed address is named only in the message about it, never beside the offer.
+  assert.ok(!(fx.labels().join() + fx.note.textContent).includes("team.example.com"));
+});
+
+test("a poll with the same answer keeps the very same buttons, so the keyboard focus stays", async () => {
+  const fx = noticeFixture({first: outage("connection_failed"), alternatives: [OFFICE]});
+  await fx.settle();
+  const before = [...fx.actions.children];
+  assert.equal(before.length, 2);
+  let announced = 0;
+  let words = fx.message.textContent;
+  Object.defineProperty(fx.message, "textContent", {get: () => words, set(value) { announced++; words = value; }});
+  for (let i = 0; i < 3; i++) await fx.answer(outage("connection_failed"));
+  assert.ok(fx.actions.children.every((button, index) => button === before[index]));
+  assert.equal(announced, 0, "a screen reader hears the message once");
+  // Another class changes the words, not the buttons.
+  await fx.answer(outage("certificate_untrusted"));
+  assert.equal(announced, 1);
+  assert.ok(fx.actions.children.every((button, index) => button === before[index]));
+  // Nor does a click: the buttons say that they are busy and stay focusable.
+  await fx.click("Switch this window to \u201cOffice SSH\u201d (SSH)");
+  assert.ok(fx.actions.children.every((button, index) => button === before[index] && !button.disabled));
+  await fx.click("Open Settings");
+  assert.deepEqual(fx.opened, []);
+});
+
+test("a failure at another address is a new failure with its own offer", async () => {
+  const other = {profile_name: "Work", destination: {transport: "https", origin: "https://new.example.com"}};
+  const fx = noticeFixture({first: outage("connection_failed", local), alternatives: [OFFICE]});
+  await fx.settle();
+  assert.deepEqual(fx.asked, []);
+  await fx.answer(outage("connection_failed", other));
+  assert.deepEqual(fx.asked, [1]);
+  assert.deepEqual(fx.labels(), ["Switch this window to \u201cOffice SSH\u201d (SSH)", "Open Settings"]);
+  await fx.answer(outage("connection_failed", local));
+  assert.deepEqual(fx.labels(), ["Open Settings"]);
 });
