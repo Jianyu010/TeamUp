@@ -37,6 +37,37 @@ HISTORY = PAGE | {"before": {"type": "integer", "minimum": 1}}
 RETRY = {"type": "string", "minLength": 1, "maxLength": 128}
 DESCRIPTION = {"type": ["string", "null"], "minLength": 1, "maxLength": 8_000}
 TASK_STATUS = {"type": "string", "enum": ["open", "finished"]}
+TASK_OUTCOME = {
+    "type": "string",
+    "enum": ["completed", "stale", "superseded"],
+    "description": (
+        "How the task ended: completed (the work was done), stale (the work stopped "
+        "and nobody is continuing it) or superseded (other work replaced it)."
+    ),
+}
+OUTCOME_REASON = {
+    "type": "string",
+    "minLength": 1,
+    "maxLength": 500,
+    "description": "Why, in a sentence. Required with stale and superseded.",
+}
+EXPECTED_TASK_VERSION = {
+    "type": "integer",
+    "minimum": 1,
+    "description": (
+        "The task version you last read. Required with stale and superseded; the "
+        "close is refused with conflict if the task changed since."
+    ),
+}
+INACTIVE_FOR = {
+    "type": "integer",
+    "minimum": 1,
+    "maximum": 31_536_000,
+    "description": (
+        "Only open tasks with no progress for at least this many seconds, for "
+        "example 86400 for one day. Needs status open."
+    ),
+}
 ADDRESSED = {
     "type": "array",
     "items": {"type": "string", "format": "uuid"},
@@ -409,9 +440,12 @@ TOOLS = [
     tool(
         "list_tasks",
         "List authorized room tasks after a task number, optionally filtered by "
-        "status. Read and acknowledge a stale board first.",
+        "status. Read and acknowledge a stale board first. To find open tasks that "
+        "have gone quiet, pass status open and inactive_for; each task's "
+        "last_activity_at says when it last moved. Finished tasks show outcome, "
+        "outcome_reason and finished_by_member_id.",
         ROOM,
-        PAGE | {"status": TASK_STATUS},
+        PAGE | {"status": TASK_STATUS, "inactive_for": INACTIVE_FOR},
     ),
     tool("get_task", "Read one authorized room task.", TASK),
     tool(
@@ -427,13 +461,28 @@ TOOLS = [
     ),
     tool(
         "finish_task",
-        "Finish a task you created or participate in. Finishing is terminal.",
+        "Finish a task you created or participate in, and say how it ended with "
+        "outcome. Finishing is terminal. Use stale or superseded, with "
+        "outcome_reason and expected_version, to close work that was not completed. "
+        "An acting trusted leader or deputy may close any task it can read as stale "
+        "or superseded, but not as completed. Nothing is ever closed automatically: "
+        "decide first, and ask in the room if the state is unclear. Without outcome "
+        "the task is finished with no recorded outcome. If a finish with outcome "
+        "completed is refused because the Server or the local Client does not "
+        "support outcomes (unsupported_capability, or invalid_request from an older "
+        "Client), finish again without outcome. Never do that for stale or "
+        "superseded: leave the task open and say so in the room.",
         TASK,
+        {
+            "outcome": TASK_OUTCOME,
+            "outcome_reason": OUTCOME_REASON,
+            "expected_version": EXPECTED_TASK_VERSION,
+        },
     ),
     tool(
         "task_history",
         "Read a task's created, joined, progress and finished events after an "
-        "event number.",
+        "event number. The finished event carries outcome and outcome_reason.",
         TASK,
         PAGE,
     ),
@@ -630,6 +679,59 @@ async def unread_hint(
     return hint
 
 
+def outcome_support_hint(name, arguments, code):
+    """Say what to do when a peer that predates task outcomes refuses their fields.
+
+    An older Server is reported by the Client as unsupported_capability. An older
+    local Client rejects the fields it does not know as a bare invalid_request,
+    which a current peer also returns for arguments that are wrong, so that case
+    is worded as a possibility and only offered for a request that is complete.
+    """
+    if code not in {"unsupported_capability", "invalid_request"}:
+        return ""
+    if not isinstance(arguments, dict):
+        return ""
+    certain = code == "unsupported_capability"
+    cause = (
+        " The Server predates"
+        if certain
+        else " Check the arguments first. If they are valid, the local Client predates"
+    )
+    if name == "teamup_list_tasks" and "inactive_for" in arguments:
+        if not certain and arguments.get("status") != "open":
+            return " inactive_for needs status open."
+        return (
+            f"{cause} the inactive_for filter: list open tasks without it and compare "
+            "each task's timestamps yourself."
+        )
+    if name != "teamup_finish_task":
+        return ""
+    outcome = arguments.get("outcome")
+    # A tuple, not a set: a malformed outcome such as a list cannot be hashed.
+    if outcome in ("stale", "superseded"):
+        if not certain and not {"outcome_reason", "expected_version"} <= set(arguments):
+            return f" Closing a task as {outcome} needs outcome_reason and expected_version."
+        return (
+            f"{cause} task outcomes and cannot record this close. Do not finish the "
+            "task without an outcome instead: leave it open and say in the room why "
+            "it should be closed."
+        )
+    if outcome == "completed":
+        return (
+            f"{cause} task outcomes: finish again without outcome, outcome_reason and "
+            "expected_version. The task is then finished with no recorded outcome."
+        )
+    if outcome is None and "outcome_reason" in arguments:
+        return " outcome_reason needs an outcome."
+    if outcome is None and "expected_version" in arguments:
+        return (
+            f"{cause} expected_version on a finish and cannot check it. Read the task "
+            "again and, if it is still as you expect, finish again without "
+            "expected_version."
+        )
+    return ""
+
+
 def create_mcp(
     socket_path: str,
     binding_key: str,
@@ -714,7 +816,12 @@ def create_mcp(
             "Reply privately to the creator if you need clarification. "
             "Use teamup_join_task to take eligible open work, report progress with "
             "teamup_report_progress using a fresh client_progress_id reused on "
-            "retry, and finish with teamup_finish_task. Read the current room board "
+            "retry, and finish with teamup_finish_task, naming the outcome: completed, "
+            "or stale or superseded with a reason for work that was not completed. "
+            "If completed is refused because the Server or Client does not support "
+            "outcomes, finish again without outcome; never do that for stale or "
+            "superseded. "
+            "Read the current room board "
             "and task history with teamup_list_tasks, teamup_get_task and "
             "teamup_task_history; keep ordinary chat and mentions unchanged. "
             "Open a pair DM with the teammate's member ID; teamup_open_dm returns "
@@ -812,6 +919,7 @@ def create_mcp(
                         "remove any global conversation pin and reconnect with its own dedicated "
                         "launch and the existing installation key."
                     )
+            detail += outcome_support_hint(name, arguments, error.code)
             return CallToolResult(
                 isError=True,
                 content=[

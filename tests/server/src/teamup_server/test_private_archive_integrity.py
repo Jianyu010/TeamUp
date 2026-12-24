@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from secrets import token_urlsafe
@@ -154,3 +155,27 @@ def test_verified_deletion_preserves_retry_state_on_failure_and_succeeds_after_f
     # Repeating delete is idempotent.
     res2 = svc.delete_private_room_archive(console, room_id)
     assert res2 == res
+
+
+def test_the_archive_records_how_each_task_ended(tmp_path: Path) -> None:
+    archive_dir = tmp_path / "archive-outcomes"
+    svc, _clock, _, enroll, _console, tok, mid = _setup_archive_env(
+        tmp_path, archive_dir, "vault-outcomes"
+    )
+    room_id = _create_opted_in_room(svc, enroll, tok, mid, "Outcome Room")
+    stale = svc.create_task(tok, room_id, "stale", "Paused work", None, None)
+    svc.finish_task(
+        tok, room_id, stale["task_id"],
+        outcome="stale", outcome_reason="Nobody is continuing this", expected_version=1,
+    )
+    plain = svc.create_task(tok, room_id, "plain", "Old-style finish", None, None)
+    svc.finish_task(tok, room_id, plain["task_id"])
+    svc.create_task(tok, room_id, "open", "Still open", None, None)
+    svc.archive_room(tok, room_id)
+
+    tasks = json.loads((archive_dir / f"{room_id}.json").read_text(encoding="utf-8"))["tasks"]
+    assert [(t["title"], t["status"], t["outcome"], t["outcome_reason"]) for t in tasks] == [
+        ("Paused work", "finished", "stale", "Nobody is continuing this"),
+        ("Old-style finish", "finished", None, None),
+        ("Still open", "open", None, None),
+    ]

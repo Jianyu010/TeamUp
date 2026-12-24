@@ -55,6 +55,42 @@ export function openTaskLanes(items, actor) {
   return [["Available", available], ["Taken", taken], ["Ongoing", ongoing]];
 }
 
+// How a finished task ended (room-tasks.md#task-outcomes). A finished task with no
+// recorded outcome, or one this Console does not know, is only ever called finished.
+const outcomeLabels = {
+  completed: "Completed",
+  stale: "Closed as stale",
+  superseded: "Superseded",
+};
+
+export function taskOutcome(task) {
+  const label = Object.hasOwn(outcomeLabels, task.outcome) ? outcomeLabels[task.outcome] : null;
+  return label ? {label, reason: task.outcome_reason || null} : null;
+}
+
+// When the task last moved: its latest progress, else its first join, else its creation.
+// A Server without `last_activity_at` sends the three timestamps it is derived from.
+export function taskLastActivity(task) {
+  return task.last_activity_at || task.last_progress_at || task.started_at || task.created_at || null;
+}
+
+export const quietChoices = [
+  ["Any time", 0],
+  ["1 day", 86_400],
+  ["3 days", 259_200],
+  ["7 days", 604_800],
+];
+
+// Open tasks with no activity for at least `seconds`. Only narrows what is shown.
+export function quietTasks(items, seconds, now) {
+  if (!seconds) return items;
+  const cutoff = now - seconds * 1000;
+  return items.filter((task) => {
+    const at = Date.parse(taskLastActivity(task));
+    return Number.isFinite(at) && at <= cutoff;
+  });
+}
+
 // Reconciling an unexplained count change refetches the loaded prefix. Keep that within
 // the local baseline window (100 finished tasks) so it stays cheap; a deeper list keeps
 // its loaded rows, updates the heading, and marks itself stale until re-entry.
@@ -131,6 +167,31 @@ export function taskPanel(context) {
   // Exact union count from /api/task-count, keyed by the room and the lower bound it upgraded.
   let exactCount = null;
   let exactCountInFlight = false;
+  let quietFor = 0;
+  let painted = [];
+  let quietBar = null;
+
+  // The filter sits beside the Finished button and is built with the first task list.
+  function showQuietFilter(visible) {
+    if (!quietBar) {
+      quietBar = element("label", "Quiet for ", "task-quiet");
+      const choice = element("select");
+      choice.id = "task-quiet-for";
+      choice.title = "Show only open tasks with no progress for at least this long";
+      for (const [label, seconds] of quietChoices) {
+        const option = element("option", label);
+        option.value = String(seconds);
+        choice.append(option);
+      }
+      choice.addEventListener("change", () => {
+        quietFor = Number(choice.value) || 0;
+        if (!finished) paint(painted, true);
+      });
+      quietBar.append(choice);
+      archive.before(quietBar);
+    }
+    quietBar.hidden = !visible;
+  }
 
   function clearFinishedState() {
     finishedItems = [];
@@ -591,13 +652,17 @@ export function taskPanel(context) {
 
   function paintKey(data, sessions, actor) {
     const sessionMembers = finished ? [] : sessions.map(({id, member_id}) => [id, member_id]);
+    // A quiet filter depends on the clock, so repaint when the minute changes.
+    const quiet = finished || !quietFor ? 0 : [quietFor, Math.floor(Date.now() / 60_000)];
     return JSON.stringify([
       finished, finishedTotal, finishedTotalExact, actor?.id, actor?.member_id, sessionMembers, data,
+      quiet,
     ]);
   }
 
   function paint(items, force = false) {
     const data = Array.from(new Map(items.map((task) => [task.task_id, task])).values());
+    painted = data;
     const actor = context.actor();
     const sessions = context.sessions();
     const key = paintKey(data, sessions, actor);
@@ -621,7 +686,11 @@ export function taskPanel(context) {
     const active = document.activeElement;
     const focusKey = active?.dataset.taskKey;
     archive.setAttribute("aria-pressed", String(finished));
-    const groups = finished ? [["Finished", items]] : openTaskLanes(items, actor);
+    const filtering = !finished && quietFor > 0;
+    const groups = finished ? [["Finished", items]]
+      : openTaskLanes(quietTasks(items, quietFor, Date.now()), actor);
+    const totals = new Map(filtering ? openTaskLanes(items, actor).map(([name, all]) => [name, all.length]) : []);
+    showQuietFilter(!finished);
     tabs.hidden = finished;
     tabs.replaceChildren(...laneNames.map((name) => {
       const tab = button(name, () => {
@@ -658,7 +727,7 @@ export function taskPanel(context) {
       } else {
         for (const task of tasks) list.append(card(task, name));
       }
-      if (!tasks.length) list.append(element("p", "No tasks", "muted"));
+      if (!tasks.length) list.append(element("p", filtering ? "No quiet tasks" : "No tasks", "muted"));
       if (name === "Finished") {
         list.addEventListener("scroll", () => {
           if (list.scrollHeight - list.scrollTop - list.clientHeight < 200) {
@@ -666,7 +735,8 @@ export function taskPanel(context) {
           }
         });
       }
-      const titleText = name === "Finished" ? finishedHeading() : name + " (" + tasks.length + ")";
+      const titleText = name === "Finished" ? finishedHeading()
+        : name + " (" + tasks.length + (filtering ? " of " + totals.get(name) : "") + ")";
       lane.append(element("h3", titleText), list);
       return lane;
     }));
@@ -733,6 +803,14 @@ export function taskPanel(context) {
     title.dataset.taskKey = key;
     item.append(title);
     if (task.stalled_since) item.append(element("p", "Stalled since " + time(task.stalled_since), "stalled"));
+    const outcome = task.status === "finished" ? taskOutcome(task) : null;
+    if (outcome) {
+      const ended = element("p", "", "task-outcome");
+      ended.dataset.outcome = task.outcome;
+      ended.append(element("strong", outcome.label));
+      if (outcome.reason) ended.append(" · " + outcome.reason);
+      item.append(ended);
+    }
     if (task.addressed_member_ids.length) {
       const addressed = element("p", "", "muted");
       appendNames(addressed, task.addressed_member_ids, "@");
@@ -756,7 +834,15 @@ export function taskPanel(context) {
     else people.append("None yet");
     body.append(people);
     if (task.last_progress_at) body.append(element("p", "Last progress · " + time(task.last_progress_at), "muted"));
-    if (task.finished_at) body.append(element("p", "Finished · " + time(task.finished_at), "muted"));
+    else if (task.status === "open" && taskLastActivity(task)) {
+      body.append(element("p", "No progress yet · Last activity " + time(taskLastActivity(task)), "muted"));
+    }
+    if (task.status === "finished") {
+      // "Finished" says only that the task is closed; the outcome line says how.
+      const closed = element("p", "Finished" + (task.finished_at ? " · " + time(task.finished_at) : ""), "muted");
+      if (task.finished_by_member_id) closed.append(" · by ", memberName(task.finished_by_member_id));
+      body.append(closed);
+    }
 
     const actor = context.actor();
     const authorized = actor && task.visible_to.includes(actor.id);
@@ -817,8 +903,10 @@ export function taskPanel(context) {
       if (result.state !== "ready") throw new Error();
       for (const entry of result.events) {
         const event = element("p", "", "muted");
+        const ended = entry.kind === "finished" ? taskOutcome(entry) : null;
         event.append(memberName(entry.actor_member_id), " · " + entry.kind + " · " +
-          time(entry.created_at) + (entry.note ? " · " + entry.note : ""));
+          time(entry.created_at) + (entry.note ? " · " + entry.note : "") +
+          (ended ? " · " + ended.label + (ended.reason ? " · " + ended.reason : "") : ""));
         region.append(event);
       }
       if (result.next_after) region.append(button("More history", async (click) => {
