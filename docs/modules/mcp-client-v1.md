@@ -414,7 +414,8 @@ authorized by a per-install ticket grant and by nothing else (#428).
   `base64url(HMAC-SHA256(secret, "teamup-antigravity-ticket-v1" || 0x00 || harness_instance_id))`
   without padding, where `secret` is the profile's `account_token` or
   `enrollment_key`. Only an entry of `installs` has a grant. A profile with
-  neither secret has none. The grant is not the owner credential and neither can
+  neither secret has none, and an empty secret never produces one (profile
+  loading already rejects an empty `account_token` or `enrollment_key`). The grant is not the owner credential and neither can
   be computed from the other. An installation `binding_key` cannot produce it.
 - **Parameters.** `conversation` (UUID), `tool` (a published `teamup_*` MCP tool
   name), `payload_digest` (64 lowercase hex characters) and optional
@@ -437,6 +438,8 @@ owner capability.
 | Request | Answer |
 | --- | --- |
 | `antigravity_mint_ticket` with the owner credential, an installation or static `binding_key`, an unknown key, or the grant of an installation removed from the profile | `invalid_request`, `Invalid Antigravity authorization` |
+| Any method with a `binding_key` that is not a JSON string (null, number, list, object, Boolean) | `invalid_request`, `Invalid IPC request`, before the method is looked at. The connection gets its answer and closes normally. |
+| A `binding_key` string that is not ASCII or cannot be encoded as UTF-8 (for example a lone surrogate) | It matches no ticket grant and never mints. On a profile with an owner secret, `antigravity_mint_ticket` and every other call get `invalid_request`, `Invalid IPC request`. On a profile without one it is an unknown key: `Invalid Antigravity authorization` for mint, `unauthorized` for the rest. `attach` always treats it as an unknown binding (`unauthorized` on POSIX). No traceback is logged and the connection gets its answer. |
 | `antigravity_mint_ticket` with a session reference, a `harness_instance_id` or other unlisted parameter, or a malformed value | `invalid_request`, `Invalid Antigravity authorization` |
 | `antigravity_mint_ticket` repeated with a live `tool_call_id` whose conversation, tool or digest differs, or whose ticket is consumed | `invalid_request`, `Invalid Antigravity authorization` |
 | `antigravity_mint_ticket` beyond 16 live records for the conversation or 128 for the installation | `authorization_capacity_exceeded` |
