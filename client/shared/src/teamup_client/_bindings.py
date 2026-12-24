@@ -500,6 +500,8 @@ class BindingManager:
         # Each comparison takes the same time whatever the key. Returning at the
         # match shows only which installation an already valid grant belongs to;
         # a key that matches nothing is compared against every grant.
+        if not isinstance(key, str) or not key.isascii():
+            return None  # A grant is ASCII; anything else matches none and cannot be encoded.
         for grant, installation in self._ticket_grants.items():
             if secrets.compare_digest(key.encode(), grant.encode()):
                 return installation

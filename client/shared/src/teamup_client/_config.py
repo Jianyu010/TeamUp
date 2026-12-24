@@ -430,7 +430,8 @@ def ticket_grant(config, harness_instance_id):
     computed from the other, and an installation key cannot produce it.
     """
     secret = config.account_token or config.enrollment_key
-    if secret is None or not any(
+    # An empty secret would make the grant computable by anyone.
+    if not secret or not any(
         install.harness_instance_id == harness_instance_id for install in config.installs
     ):
         return None

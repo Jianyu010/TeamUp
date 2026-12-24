@@ -1,6 +1,9 @@
 """The native Antigravity hook may obtain a ticket for its own installation only (#428)."""
 
 import asyncio
+import base64
+import hashlib
+import hmac
 import json
 import socket
 import sys
@@ -22,6 +25,12 @@ TOOL = "teamup_list_rooms"
 DIGEST = argument_digest({})
 MEMBER = "109e4cdd-e64e-44a5-a64b-6e0c1ff6d7b2"
 DENIED = {"decision": "deny", "reason": "TeamUp could not authorize this call."}
+# What anyone could compute if an empty secret produced a grant for "ag-a".
+PUBLIC_GRANT = (
+    base64.urlsafe_b64encode(
+        hmac.new(b"", b"teamup-antigravity-ticket-v1\0ag-a", hashlib.sha256).digest()
+    ).decode().rstrip("=")
+)
 RESTART = {
     "decision": "deny",
     "reason": "TeamUp could not authorize this call. If TeamUp was updated or its "
@@ -374,3 +383,127 @@ def test_hook_credential_cannot_attach(client, monkeypatch, tmp_path):
     assert not coordinator.bindings.leases
     report = asyncio.run(coordinator.execute(owner_key(config), "sessions", {}))
     assert "launcher_warning" not in report
+
+
+@pytest.mark.parametrize("account_token", [None, ""])
+@pytest.mark.parametrize("enrollment_key", [None, ""])
+def test_no_grant_without_an_owner_secret(tmp_path, account_token, enrollment_key):
+    """An empty secret must not yield a grant anyone could compute (#428)."""
+    from teamup_client._config import ticket_grant
+
+    config = profile(account_token=account_token, enrollment_key=enrollment_key)
+    assert ticket_grant(config, "ag-a") is None
+    with open_store(tmp_path / "client.sock") as notices:
+        coordinator = main.build_coordinator(config, None, notices, None, None, {})
+        assert coordinator.bindings.ticket_installation(PUBLIC_GRANT) is None
+        request = {"conversation": str(uuid4()), "tool": TOOL, "payload_digest": DIGEST}
+        assert refused(coordinator, PUBLIC_GRANT, "antigravity_mint_ticket", request) == (
+            "invalid_request", "Invalid Antigravity authorization",
+        )
+
+
+def test_a_profile_cannot_carry_an_empty_owner_secret(tmp_path):
+    from teamup_client._config import ConfigError, read_config
+
+    for name in ("account_token", "enrollment_key"):
+        path = tmp_path / f"{name}.json"
+        path.write_text(json.dumps({
+            "server_url": "http://localhost", "bindings": [], name: "",
+            "socket_path": str(tmp_path / "client.sock"),
+        }))
+        path.chmod(0o600)
+        with pytest.raises(ConfigError, match=f"Invalid {name}"):
+            read_config(path)
+
+
+def ipc(coordinator, requests):
+    """Send raw request lines through the daemon's connection handler."""
+    from teamup_client._daemon import handle
+
+    async def exercise():
+        unhandled = []
+        asyncio.get_running_loop().set_exception_handler(
+            lambda loop, context: unhandled.append(context)
+        )
+        answers = []
+        for request in requests:
+            near, far = socket.socketpair()
+            reader, writer = await asyncio.open_connection(sock=far)
+            served = asyncio.create_task(handle(reader, writer, coordinator))
+            mine, sender = await asyncio.open_connection(sock=near)
+            sender.write(request + b"\n")
+            await sender.drain()
+            async with asyncio.timeout(5):
+                line = await mine.readline()
+                sender.close()
+                await served
+            answers.append(json.loads(line)["error"] if line else None)
+        return answers, unhandled
+
+    return asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("credential", ["null", "7", '["key-a"]', "{}", "true"])
+def test_a_credential_that_is_not_a_string_is_refused_cleanly(client, caplog, credential):
+    _, coordinator = client
+    requests = [
+        b'{"version":1,"binding_key":%s,"method":"%s","params":{}}'
+        % (credential.encode(), method.encode())
+        for method in ("antigravity_mint_ticket", "list_rooms", "sessions", "attach")
+    ]
+    answers, unhandled = ipc(coordinator, requests)
+    assert answers == [{"code": "invalid_request", "message": "Invalid IPC request"}] * 4
+    assert not unhandled and not caplog.records
+    assert "launcher_warning" not in asyncio.run(
+        coordinator.execute(owner_key(profile()), "sessions", {})
+    )
+
+
+def test_an_unencodable_credential_is_refused_cleanly(client, caplog, tmp_path):
+    """A lone surrogate is valid JSON and a Python string, but not UTF-8 text."""
+    _, coordinator = client
+    surrogate = b'"\\ud800"'
+    mint = b'{"conversation":"%s","tool":"%s","payload_digest":"%s"}' % (
+        str(uuid4()).encode(), TOOL.encode(), DIGEST.encode(),
+    )
+    short = None if sys.platform == "win32" or not Path("/tmp").exists() else "/tmp"
+    with tempfile.TemporaryDirectory(dir=short) as directory:
+        address = str(Path(directory) / "wake.sock")
+        listener = None
+        if sys.platform != "win32":
+            listener = socket.socket(socket.AF_UNIX)
+            listener.bind(address)
+        attach = json.dumps({"address": address, "token": "token"}).encode()
+        try:
+            answers, unhandled = ipc(coordinator, [
+                b'{"version":1,"binding_key":%s,"method":"antigravity_mint_ticket","params":%s}'
+                % (surrogate, mint),
+                b'{"version":1,"binding_key":%s,"method":"list_rooms","params":{}}' % surrogate,
+                b'{"version":1,"binding_key":%s,"method":"sessions","params":{}}' % surrogate,
+                b'{"version":1,"binding_key":%s,"method":"attach","params":%s,'
+                b'"session":{"kind":"claude-code","id":"session"}}' % (surrogate, attach),
+            ])
+        finally:
+            if listener is not None:
+                listener.close()
+    invalid = {"code": "invalid_request", "message": "Invalid IPC request"}
+    assert answers[:3] == [invalid] * 3
+    # An attachment resolves the credential as a binding: unknown, as before #428.
+    assert answers[3]["code"] == ("invalid_request" if sys.platform == "win32" else "unauthorized")
+    assert not unhandled and not caplog.records
+    assert not coordinator.bindings.leases and not coordinator.bindings.sessions
+    # Without an owner secret nothing encodes the key: it is simply unknown.
+    with open_store(tmp_path / "ownerless.sock") as notices:
+        ownerless = main.build_coordinator(
+            profile(account_token=None), None, notices, None, None, {}
+        )
+        answers, unhandled = ipc(ownerless, [
+            b'{"version":1,"binding_key":%s,"method":"antigravity_mint_ticket","params":%s}'
+            % (surrogate, mint),
+            b'{"version":1,"binding_key":%s,"method":"list_rooms","params":{}}' % surrogate,
+        ])
+    assert answers[0] == {"code": "invalid_request", "message": "Invalid Antigravity authorization"}
+    assert answers[1]["code"] == "unauthorized" and not unhandled and not caplog.records
+    # Called directly, the lookup answers instead of raising.
+    for malformed in ("\ud800", "gr\u00e4nt", None, 7, ["key-a"], b"key-a"):
+        assert coordinator.bindings.ticket_installation(malformed) is None
