@@ -117,7 +117,12 @@ as a directory (for example an existing file, a missing drive, or a parent the
 account cannot write) is refused the same way: the error names the switch, the
 path, and the system error code (or, when the error carries none, the first
 line of its message), without a stack trace, the status is 2, and no lock is
-taken. A failure to create the default directory, when the switch is
+taken. This refusal also covers a relative path whose working directory can
+no longer be read; the message then names the value as given. Unlike the
+refusal of a malformed value, where the shell creates nothing, an unusable
+path may be refused after the shell has already created the requested
+directory or some of its parents; it leaves them in place, empty, and does
+not delete anything. A failure to create the default directory, when the switch is
 absent, is not part of this refusal and is unchanged. No environment
 variable selects it. The switch does not move the Client profile directory
 (`TEAMUP_DESKTOP_PROFILES`), so an isolated run sets both.
