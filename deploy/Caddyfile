@@ -1,17 +1,53 @@
 {
 	admin off
 	auto_https off
+	servers {
+		protocols h1 h2
+	}
 }
 
-https://{$TEAMUP_HTTPS_HOST}:{$TEAMUP_HTTPS_PORT} {
+https://{$TEAMUP_HTTPS_HOST}:{$TEAMUP_HTTPS_PORT:443} {
 	bind {$TEAMUP_HTTPS_BIND:127.0.0.1}
 	vars teamup_https_bind {$TEAMUP_HTTPS_BIND:127.0.0.1}
 	vars teamup_https_host {$TEAMUP_HTTPS_HOST}
-	vars teamup_https_port {$TEAMUP_HTTPS_PORT}
+	vars teamup_https_port {$TEAMUP_HTTPS_PORT:443}
+	vars teamup_https_state_dir {$TEAMUP_HTTPS_STATE_DIR}
 	vars teamup_tls_cert {$TEAMUP_TLS_CERT}
 	vars teamup_tls_key {$TEAMUP_TLS_KEY}
 	vars teamup_upstream_port {$TEAMUP_UPSTREAM_PORT}
 	tls {$TEAMUP_TLS_CERT} {$TEAMUP_TLS_KEY}
+
+	# Sign-in evidence for `python -m scripts.ops.https_ingress`: one line per
+	# account login and nothing else. See docs/modules/https-ingress-readiness.md.
+	@not_sign_in not {
+		method POST
+		path /v1/auth/login
+	}
+	log_skip @not_sign_in
+	log {
+		output file {$TEAMUP_HTTPS_STATE_DIR}/sign-ins.log {
+			mode 0600
+			roll_size 1MiB
+			roll_keep 2
+			roll_uncompressed
+		}
+		format filter {
+			wrap json
+			fields {
+				request>uri regexp \?.* ""
+				request>headers delete
+				request>tls delete
+				request>remote_port delete
+				request>client_ip delete
+				request>proto delete
+				resp_headers delete
+				user_id delete
+				bytes_read delete
+				duration delete
+				size delete
+			}
+		}
+	}
 
 	@teamup path /v1/* /console/ /dashboard/ /console/console.css /console/console.js /console/maintenance.js /console/accounts.js /console/server-updates.js
 	handle @teamup {
