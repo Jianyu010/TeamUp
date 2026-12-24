@@ -70,6 +70,10 @@ async def check(offline):
         authority = peers.authority
         assert ("GET", "/v1/members/me") in authority.requests
         await denied(lead, peers, actor, offline)
+        if offline:
+            # The Client itself must find the Server down, so the refusals
+            # above were policy and not an unreachable Server.
+            await tool(lead, "binding_status", error="unavailable")
         # Ignore background heartbeat and inbox synchronization, but never
         # permit a private request or a room command on this connection.
         assert not [
