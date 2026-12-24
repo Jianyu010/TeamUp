@@ -340,3 +340,65 @@ def test_settings_refuses_to_publish_a_forward_with_no_teamup_listener(ws, manag
     with pytest.raises(TransportError, match="server_unavailable"):
         asyncio.run(handle(draft, provider))
     assert not target.exists()
+
+
+def test_first_run_setup_publishes_the_original_ssh_profile_and_the_launcher_opens_sign_in(ws, managed_stack):
+    # First run (#571): the screen's SSH choice goes through the settings
+    # helper's `setup` operation, with a user, port and key the old form lacked.
+    from teamup_client.communication import ProviderError
+    from teamup_client.settings import handle
+
+    server, ssh, provider, _ = managed_stack
+    ssh.client_config.write_text("\n".join(
+        line for line in ssh.client_config.read_text().splitlines()
+        if not line.strip().startswith(("IdentityFile ", "Port "))
+    ) + "\n")
+    profile = ws.path("client.json")
+    assert json.loads(launch(ws, provider).stdout) == {"state": "setup_required", "intent": "disconnected"}
+    values = {
+        "host": ssh.host, "ssh_port": str(ssh.port), "remote_port": str(server.port),
+        "identity_file": str(ssh.root / "user_key"),
+    }
+    draft = {"op": "setup", "provider": "ssh", "config": str(profile)}
+
+    # An unverified host publishes nothing and can be retried.
+    known_hosts = ssh.root / "known_hosts"
+    trusted = known_hosts.read_text()
+    known_hosts.write_text("")
+    from teamup_client._connection import TransportError
+
+    with pytest.raises(TransportError, match="host_verification_failed"):
+        asyncio.run(handle({**draft, "values": values}, provider))
+    assert not profile.exists()
+    known_hosts.write_text(trusted)
+
+    assert asyncio.run(handle({**draft, "values": values}, provider)) == {"state": "ready"}
+    saved = json.loads(profile.read_text())
+    assert saved["managed_ssh"] == {
+        "host": ssh.host, "remote_port": server.port, "ssh_port": ssh.port,
+        "identity_file": str(ssh.root / "user_key"),
+    }
+    assert "account_token" not in saved and saved["bindings"] == []
+    agent_socket = Path(saved["socket_path"])
+    assert agent_socket.parent.name.startswith(".teamup-") and agent_socket.parent.parent == profile.parent.resolve()
+
+    # A second attempt never replaces the published profile.
+    before = profile.read_bytes()
+    with pytest.raises(ProviderError, match="profile_exists"):
+        asyncio.run(handle({**draft, "values": {**values, "remote_port": "1"}}, provider))
+    assert profile.read_bytes() == before
+
+    # The desktop launcher now opens the Client, which waits for sign-in.
+    opened = launch(ws, provider)
+    assert opened.returncode == 0, opened.stderr
+    pid = int(agent_socket.with_name(agent_socket.name + ".desktop").joinpath("client.pid").read_text())
+    try:
+        with private_console(opened.stdout) as (console, _):
+            assert console.get("/api/login").json()["state"] == "sign_in_required"
+            assert console.get("/api/destination").json() == {
+                "destination": {"transport": "ssh", "host": ssh.host, "port": server.port},
+            }
+    finally:
+        with suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGTERM)
+        wait_for(lambda: not agent_socket.exists(), None, 10, "first-run Client shutdown")

@@ -144,3 +144,161 @@ def test_invalid_probe_response_fails_closed(legacy):
         pytest.raises(ProviderError, match="server_unavailable"),
     ):
         call("test", "https", values={"url": "https://test.example"})
+
+
+# First run (#571): the helper's `setup` operation publishes the original
+# profile. The layout is POSIX-only; on Windows the helper runs inside WSL.
+posix_only = pytest.mark.skipif(sys.platform == "win32", reason="the helper runs in WSL on Windows")
+
+
+def short_directory():
+    # A Unix socket path must stay under 104 bytes, which the default macOS
+    # temporary directory does not leave room for.
+    return TemporaryDirectory(prefix="tu-", dir="/tmp")
+
+
+@posix_only
+@pytest.mark.parametrize(
+    "kind,values",
+    [
+        ("http", {"url": "http://127.0.0.1:8765"}),
+        ("https", {"url": "https://test.example"}),
+        ("ssh", {"host": "office", "user": "alex", "remote_port": "8765", "ssh_port": "2222"}),
+    ],
+)
+def test_setup_probes_then_publishes_the_original_profile_with_private_sockets(kind, values):
+    @asynccontextmanager
+    async def forward(self):
+        order.append("probe")
+        yield
+
+    async def probe(origin, ca):
+        order.append("probe")
+
+    order = []
+    with (
+        short_directory() as directory,
+        patch.object(SSHProvider, "open", forward),
+        patch("teamup_client._server_settings._probe", probe),
+    ):
+        target = Path(directory) / "client.json"
+        assert call("setup", kind, values=values, config=str(target)) == {"state": "ready"}
+        assert order == ["probe"]
+        config = read_config(target)
+        sockets = config.socket_path.parent
+        assert sockets.parent == target.parent.resolve() and sockets.name.startswith(".teamup-")
+        assert config.account_token is None and not config.bindings
+        if kind == "ssh":
+            assert config.managed_ssh == SSHSettings("alex@office", 8765, 2222, None)
+            assert config.server_socket == sockets / "server.sock"
+        else:
+            assert config.server_url == values["url"] and config.managed_ssh is None
+        assert target.stat().st_mode & 0o077 == 0
+        # The helper leaves the socket directory to the launcher and Client.
+        assert not sockets.exists()
+
+
+@posix_only
+def test_setup_publishes_the_private_ca_and_matches_the_connection_setup_layout():
+    from teamup_client._config import managed_profile
+
+    with short_directory() as directory, patch("teamup_client._server_settings._probe"):
+        target = Path(directory) / "client.json"
+        ca = Path(directory) / "ca.pem"
+        ca.write_text("not read by this test")
+        with patch("teamup_client._config._parse"):
+            call("setup", "https", values={"url": "https://test.example", "ca_file": str(ca)}, config=str(target))
+        import json
+
+        saved = json.loads(target.read_text())
+        assert saved["ca_file"] == str(ca)
+        assert saved["socket_path"] == managed_profile(target, "office", 8765)["socket_path"]
+
+
+@posix_only
+def test_a_failed_setup_probe_publishes_nothing_and_can_be_retried():
+    async def refused(origin, ca):
+        raise ProviderError("server_unavailable")
+
+    with short_directory() as directory:
+        target = Path(directory) / "client.json"
+        other = Path(directory) / "other.json"
+        other.write_bytes(b"{}")
+        with patch("teamup_client._server_settings._probe", refused):
+            with pytest.raises(ProviderError, match="server_unavailable"):
+                call("setup", "http", values={"url": "http://127.0.0.1:8765"}, config=str(target))
+        assert sorted(path.name for path in Path(directory).iterdir()) == ["other.json"]
+        assert other.read_bytes() == b"{}"
+        with patch("teamup_client._server_settings._probe"):
+            assert call("setup", "http", values={"url": "http://127.0.0.1:8765"}, config=str(target)) == {
+                "state": "ready"
+            }
+
+
+@posix_only
+def test_setup_never_replaces_an_existing_profile_and_refuses_before_probing():
+    with short_directory() as directory, patch("teamup_client._server_settings._probe") as probe:
+        target = Path(directory) / "client.json"
+        target.write_bytes(b'{"mine": true}')
+        with pytest.raises(ProviderError, match="profile_exists"):
+            call("setup", "http", values={"url": "http://127.0.0.1:8765"}, config=str(target))
+        dangling = Path(directory) / "link.json"
+        dangling.symlink_to(Path(directory) / "missing")
+        with pytest.raises(ProviderError, match="profile_exists"):
+            call("setup", "http", values={"url": "http://127.0.0.1:8765"}, config=str(dangling))
+        probe.assert_not_called()
+        assert target.read_bytes() == b'{"mine": true}'
+
+
+@posix_only
+def test_setup_reports_a_profile_that_appears_during_the_probe():
+    with short_directory() as directory:
+        target = Path(directory) / "client.json"
+
+        async def racing(origin, ca):
+            target.write_bytes(b'{"winner": true}')
+
+        with patch("teamup_client._server_settings._probe", racing):
+            with pytest.raises(ProviderError, match="profile_exists"):
+                call("setup", "http", values={"url": "http://127.0.0.1:8765"}, config=str(target))
+        assert target.read_bytes() == b'{"winner": true}'
+        assert [path.name for path in Path(directory).iterdir()] == ["client.json"]
+
+
+@posix_only
+def test_setup_refuses_a_relative_path_a_shared_socket_directory_and_a_running_client():
+    import socket
+
+    from teamup_client._config import private_socket_directory
+
+    with short_directory() as directory, patch("teamup_client._server_settings._probe") as probe:
+        target = Path(directory) / "client.json"
+        values = {"url": "http://127.0.0.1:8765"}
+        with pytest.raises(ProviderError, match="invalid_configuration"):
+            call("setup", "http", values=values, config="relative/client.json")
+        sockets = private_socket_directory(target)
+        sockets.mkdir(mode=0o755)
+        sockets.chmod(0o755)
+        with pytest.raises(ProviderError, match="invalid_configuration"):
+            call("setup", "http", values=values, config=str(target))
+        sockets.chmod(0o700)
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(sockets / "client.sock"))
+            listener.listen(1)
+            with pytest.raises(ProviderError, match="client_running"):
+                call("setup", "http", values=values, config=str(target))
+        probe.assert_not_called()
+        assert not target.exists()
+        # A socket file nobody listens on is a leftover, not a running Client.
+        assert call("setup", "http", values=values, config=str(target)) == {"state": "ready"}
+
+
+def test_the_helper_reports_fixed_codes_for_setup_refusals(monkeypatch, capsys):
+    import io
+    import json
+
+    request = {"op": "setup", "provider": "http", "values": {"url": "http://127.0.0.1:8765"}, "config": "relative.json"}
+    monkeypatch.setattr(sys, "argv", ["settings", "/trusted/ssh.py"])
+    monkeypatch.setattr(sys, "stdin", type("Input", (), {"buffer": io.BytesIO(json.dumps(request).encode())})())
+    settings.main()
+    assert json.loads(capsys.readouterr().out) == {"error": "invalid_configuration"}
