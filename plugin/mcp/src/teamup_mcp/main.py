@@ -467,7 +467,11 @@ TOOLS = [
         "An acting trusted leader or deputy may close any task it can read as stale "
         "or superseded, but not as completed. Nothing is ever closed automatically: "
         "decide first, and ask in the room if the state is unclear. Without outcome "
-        "the task is finished with no recorded outcome.",
+        "the task is finished with no recorded outcome. If a finish with outcome "
+        "completed is refused because the Server or the local Client does not "
+        "support outcomes (unsupported_capability, or invalid_request from an older "
+        "Client), finish again without outcome. Never do that for stale or "
+        "superseded: leave the task open and say so in the room.",
         TASK,
         {
             "outcome": TASK_OUTCOME,
@@ -675,6 +679,37 @@ async def unread_hint(
     return hint
 
 
+def outcome_support_hint(name, arguments, code):
+    """Say what to do when a peer that predates task outcomes refuses their fields.
+
+    An older Server is reported by the Client as unsupported_capability. An older
+    local Client rejects the fields it does not know as a bare invalid_request.
+    """
+    if code not in {"unsupported_capability", "invalid_request"}:
+        return ""
+    if name == "teamup_list_tasks" and "inactive_for" in arguments:
+        return (
+            " If the arguments are valid, the Server or the local Client predates the "
+            "inactive_for filter: list open tasks without it and compare each task's "
+            "timestamps yourself."
+        )
+    if name != "teamup_finish_task" or not {
+        "outcome", "outcome_reason", "expected_version"
+    } & set(arguments):
+        return ""
+    if arguments.get("outcome") == "completed":
+        return (
+            " If the arguments are valid, the Server or the local Client predates task "
+            "outcomes: finish again without outcome, outcome_reason and "
+            "expected_version. The task is then finished with no recorded outcome."
+        )
+    return (
+        " If the arguments are valid, the Server or the local Client predates task "
+        "outcomes and cannot record this close. Do not finish the task without an "
+        "outcome instead: leave it open and say in the room why it should be closed."
+    )
+
+
 def create_mcp(
     socket_path: str,
     binding_key: str,
@@ -761,6 +796,9 @@ def create_mcp(
             "teamup_report_progress using a fresh client_progress_id reused on "
             "retry, and finish with teamup_finish_task, naming the outcome: completed, "
             "or stale or superseded with a reason for work that was not completed. "
+            "If completed is refused because the Server or Client does not support "
+            "outcomes, finish again without outcome; never do that for stale or "
+            "superseded. "
             "Read the current room board "
             "and task history with teamup_list_tasks, teamup_get_task and "
             "teamup_task_history; keep ordinary chat and mentions unchanged. "
@@ -859,6 +897,7 @@ def create_mcp(
                         "remove any global conversation pin and reconnect with its own dedicated "
                         "launch and the existing installation key."
                     )
+            detail += outcome_support_hint(name, arguments, error.code)
             return CallToolResult(
                 isError=True,
                 content=[

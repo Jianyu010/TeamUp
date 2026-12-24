@@ -558,6 +558,62 @@ def test_mcp_task_schemas_and_guidance():
         assert text in instructions
 
 
+def test_mcp_says_what_to_do_when_a_peer_predates_outcomes(monkeypatch):
+    """An older Server or local Client refuses the new fields; the agent is told the next step."""
+    from mcp.shared.memory import create_connected_server_and_client_session
+    from teamup_mcp import main
+
+    refusal = {}
+
+    async def ipc(socket, key, method, params, session):
+        if method == "mention_status":
+            return {"unread_mentions": 0}
+        raise ClientError(*refusal["error"])
+
+    monkeypatch.setattr(main, "call", ipc)
+    target = {"room_id": ROOM, "task_id": TASK}
+    close = {"outcome": "stale", "outcome_reason": "Owner left", "expected_version": 2}
+
+    async def exercise():
+        server = main.create_mcp("test.sock", "key", {"kind": "claude-code", "id": "session"})
+        async with create_connected_server_and_client_session(server) as client:
+
+            async def text(tool, error, **arguments):
+                refusal["error"] = error
+                result = await client.call_tool(tool, arguments)
+                assert result.isError
+                return result.content[0].text
+
+            old_server = ("unsupported_capability", "The Server does not record task outcomes")
+            old_client = ("invalid_request", "Invalid parameters")
+            for error in (old_server, old_client):
+                done = await text("teamup_finish_task", error, **target, outcome="completed")
+                assert done.startswith(f"{error[0]}: {error[1]}")
+                assert "finish again without outcome" in done
+                assert "no recorded outcome" in done
+                # A close that was not a completion is never turned into a plain finish.
+                stale = await text("teamup_finish_task", error, **target, **close)
+                assert "Do not finish the task without an outcome" in stale
+                assert "leave it open" in stale
+                assert "finish again" not in stale
+                quiet = await text(
+                    "teamup_list_tasks", error, room_id=ROOM, status="open", inactive_for=60
+                )
+                assert "list open tasks without it" in quiet
+            # Refusals that have nothing to do with outcomes are reported as before.
+            assert await text("teamup_finish_task", old_client, **target) == (
+                "invalid_request: Invalid parameters"
+            )
+            assert await text(
+                "teamup_finish_task", ("not_found", "Missing"), **target, **close
+            ) == "not_found: Missing"
+            assert await text("teamup_list_tasks", old_client, room_id=ROOM) == (
+                "invalid_request: Invalid parameters"
+            )
+
+    asyncio.run(exercise())
+
+
 def test_assignment_metadata_passes_through_ipc():
     async def scenario():
         client, upstream = coordinator()
