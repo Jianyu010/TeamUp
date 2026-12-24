@@ -199,6 +199,18 @@ class ConsoleSession:
             result["reason"] = self._sign_out_reason
         return result
 
+    def checks_listener(self, *, private):
+        """Whether requests on one of this Console's listeners wait for the session check.
+
+        The TCP listener of every checked Console does. The private Unix socket
+        does only for a Console attached to a headless Client (#675): it has no
+        sign-in of its own and no offline cache, so nothing else on that socket
+        asks the Server. A Console with its own sign-in keeps its socket's rules.
+        """
+        if not private:
+            return self.account_checked
+        return self.account_checked and not self.account_based and self.cache is None
+
     def loopback_signed_out(self):
         result = {"state": "sign_in_required"}
         if self._sign_out_reason == "session_revoked":
@@ -1216,8 +1228,8 @@ class Handler(BaseHTTPRequestHandler):
         )
 
     def _guarded(self):
-        """Whether this request needs the browser and Windows account session check."""
-        return self._loopback_host is None and self._session.account_checked
+        """Whether this request needs the account session check on its listener."""
+        return self._session.checks_listener(private=self._loopback_host is not None)
 
     def _private(self, *, explicit=False):
         """Note a private write: a profile that disables them answers it without the Server."""
@@ -1269,6 +1281,16 @@ class Handler(BaseHTTPRequestHandler):
                 self._action_body(required=False)
             except ValueError:
                 self._json(400, {"state": "invalid_request"})
+                return
+            if self._guarded():
+                # The notice comes from the Server: a checked Console reads it
+                # under the shared check and signs out with the same body.
+                if self._reader is None:
+                    self._json(409, self._signed_out())
+                    return
+                self._run(self._session.loopback_read(
+                    self._reader, self._session.maintenance_notice(self._reader),
+                ), desktop=True)
                 return
             self._run(self._session.maintenance_notice(self._reader), desktop=True)
             return
@@ -1395,7 +1417,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
             else:
                 operation = self._write_operation(target.path, target.query)
-                if operation is not None and self._session.cache is not None:
+                refused = self._guarded() and self._refused_locally
+                if operation is not None and self._session.cache is not None and not refused:
+                    # A write the profile refuses itself changes nothing and asks
+                    # the Server nothing, so the offline cache has no say in it.
                     operation = self._session.desktop_write(
                         self._reader, operation, path=target.path, query=target.query,
                     )
@@ -1552,8 +1577,6 @@ class Handler(BaseHTTPRequestHandler):
                 or ("invitation_token" in body and not is_string(body["invitation_token"], 256))
             ):
                 raise ValueError
-            if body:
-                self._private()
             return self._reader.accept_room_invitation(
                 params["session"], params["room"], body
             )

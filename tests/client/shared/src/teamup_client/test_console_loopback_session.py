@@ -2,11 +2,12 @@
 
 import asyncio
 import sys
+from contextlib import AsyncExitStack, asynccontextmanager
 
 import httpx
 import pytest
 from teamup_client._console import ACCOUNT_READ_SECONDS, ConsoleSession, serve_console
-from teamup_client._console_cache import open_sign_outs
+from teamup_client._console_cache import open_console_cache, open_sign_outs
 from teamup_client._console_data import ConsoleReader
 from teamup_client._console_data import ConsoleSession as AgentSession
 from teamup_client.ipc import ClientError
@@ -383,11 +384,15 @@ PUBLIC_WRITE = ("/api/child-rooms", IN_ROOM, {"name": "Public", "client_request_
 PRIVATE_IDS = [path.removeprefix("/api/") for path, _, _ in PRIVATE_WRITES]
 
 
+UNSET = object()
+
+
 class Profile:
     """The Client behind a real Console reader, recording everything meant for the Server."""
 
     def __init__(self, *, secure_private):
-        self.secure_private = secure_private
+        if secure_private is not UNSET:
+            self.secure_private = secure_private
         self.answer = None
         self.checks = 0
         self.sent = []
@@ -415,8 +420,31 @@ class Profile:
         return ConsoleReader(lambda: (agent,), self.request, self, secure_private=lambda _: True)
 
 
+@asynccontextmanager
+async def listeners(console):
+    """The TCP client of a Console and, where it has one, its private Unix socket client."""
+    async with console as endpoint:
+        url, *socket = endpoint.split("\n")
+        base, token = url.split("/#")
+        options = {
+            "base_url": base, "trust_env": False, "timeout": 10,
+            "headers": {"Authorization": f"Bearer {token}", "Origin": base},
+        }
+        async with AsyncExitStack() as clients:
+            tcp = await clients.enter_async_context(httpx.AsyncClient(**options))
+            private = await clients.enter_async_context(httpx.AsyncClient(
+                **options, transport=httpx.AsyncHTTPTransport(uds=socket[0]),
+            )) if socket else None
+            yield tcp, private
+
+
 def checked_console(kind, scenario, *, secure_private=False):
-    """Run against a checked Console: signed in on loopback, or attached to a headless Client."""
+    """Run against one listener of a checked Console.
+
+    `signed-in` is a browser or Windows Console, `headless` the TCP listener of a
+    Console attached to a headless Client and `headless socket` that Console's
+    private Unix socket, which the macOS app uses.
+    """
     async def main():
         profile = Profile(secure_private=secure_private)
         reader = profile.reader()
@@ -426,22 +454,23 @@ def checked_console(kind, scenario, *, secure_private=False):
 
         console = (
             serve_console(None, sign_in=sign_in) if kind == "signed-in"
-            else serve_console(reader, account_checked=True)
+            else serve_console(reader, account_checked=True, desktop=kind == "headless socket")
         )
-        async with console as url:
-            base, token = url.split("/#")
-            async with httpx.AsyncClient(
-                base_url=base, trust_env=False, timeout=10,
-                headers={"Authorization": f"Bearer {token}", "Origin": base},
-            ) as client:
-                if kind == "signed-in":
-                    assert (await login(client)).json() == {"state": "ready"}
-                await asyncio.wait_for(scenario(client, profile), 15)
+        async with listeners(console) as (tcp, private):
+            client = private if kind == "headless socket" else tcp
+            if kind == "signed-in":
+                assert (await login(client)).json() == {"state": "ready"}
+            await asyncio.wait_for(scenario(client, profile), 15)
 
     asyncio.run(main())
 
 
-CHECKED = pytest.mark.parametrize("kind", ["signed-in", "headless"])
+UNIX_SOCKET = pytest.mark.skipif(
+    sys.platform == "win32", reason="the private listener uses a Unix socket",
+)
+CHECKED = pytest.mark.parametrize("kind", [
+    "signed-in", "headless", pytest.param("headless socket", marks=UNIX_SOCKET),
+])
 
 
 @CHECKED
@@ -458,7 +487,7 @@ def test_a_private_disabled_profile_refuses_private_writes_itself_while_the_serv
         )
         # The account-session check is the only thing the Console asked the Server.
         assert (profile.checks, profile.sent) == (1, [])
-        assert (await client.get("/api/login")).json() == {"state": "ready"}
+        assert (await client.get("/api/login")).json()["state"] == "ready"
 
     checked_console(kind, scenario)
 
@@ -507,3 +536,184 @@ def test_a_profile_with_private_operations_holds_them_while_the_server_is_away(
         assert (profile.checks, profile.sent) == (1, [])
 
     checked_console(kind, scenario, secure_private=True)
+
+
+@CHECKED
+@pytest.mark.parametrize("path, params, body", PRIVATE_WRITES[:3], ids=PRIVATE_IDS[:3])
+def test_a_profile_that_does_not_say_refuses_shares_itself_and_nothing_else(
+    kind, path, params, body,
+):
+    """Shares need the profile flag to be present and true; other private writes don't."""
+    async def scenario(client, profile):
+        profile.answer = OSError("the Server is unreachable")
+        response = await client.post(path, params=params, json=body)
+        assert (response.status_code, response.json()) == (
+            503, {"state": "private_transport_unavailable"},
+        )
+        path_, params_, body_ = PRIVATE_WRITES[3]
+        response = await client.post(path_, params=params_, json=body_)
+        assert (response.status_code, response.json()) == (503, {"state": "unavailable"})
+        assert (profile.checks, profile.sent) == (2, [])
+
+    checked_console(kind, scenario, secure_private=UNSET)
+
+
+class Stored(Reader):
+    """A reader with room data and a notice that only a live sign-in may see."""
+
+    async def room(self, identity, room_id, before, *, after=None, limit=None, scope=None):
+        return {"state": "ready", "messages": [{"message_id": 1, "text": "Protected"}]}
+
+    async def maintenance_notice(self):
+        return {"state": "ready", "notice": "Protected notice"}
+
+
+ROOM_PAGE = {"session": "primary", "room": ROOM}
+RESTORE = {**SIGNED_OUT, "restore": "client_login"}
+
+
+def headless(scenario, *, reader=None):
+    """Both listeners of a Console attached to a headless Client."""
+    async def main():
+        stored = reader or Stored()
+        console = serve_console(stored, account_checked=True, desktop=True)
+        async with listeners(console) as (tcp, private):
+            await asyncio.wait_for(scenario(tcp, private, stored), 15)
+
+    asyncio.run(main())
+
+
+@UNIX_SOCKET
+@pytest.mark.parametrize("first", ["/api/room", "/api/maintenance-notice", WAKE])
+def test_the_private_socket_of_a_headless_console_asks_the_server_too(first):
+    """The macOS app reads and acts over the socket, so the socket is checked as well (#675)."""
+    async def scenario(_tcp, private, reader):
+        reader.answer = revoked()
+        # Nothing was detected yet, and nothing is asked on TCP at any point.
+        assert (await private.get("/api/login")).json()["state"] == "ready"
+        if first == WAKE:
+            response = await private.post(WAKE, json={"enabled": False})
+        else:
+            response = await private.get(first, params=ROOM_PAGE if first == "/api/room" else None)
+        assert (response.status_code, response.json()) == (409, RESTORE)
+        assert reader.checks == 1 and reader.writes == []
+        # Once known, every route on the socket says why and how to restore.
+        status = await private.get("/api/login")
+        assert status.status_code == 200
+        assert status.json() == {**RESTORE, "remember_scope": None}
+        for response in (
+            await private.get("/api/workspace"),
+            await private.get("/api/room", params=ROOM_PAGE),
+            await private.get("/api/maintenance-notice"),
+            await private.post(WAKE, json={"enabled": False}),
+            await private.post("/api/admin/session"),
+        ):
+            assert (response.status_code, response.json()) == (409, RESTORE)
+            assert "Protected" not in response.text
+        # This Console cannot sign in: the page needs the restore steps, not a form.
+        signed_in = await login(private)
+        assert (signed_in.status_code, signed_in.json()) == (503, {"state": "unavailable"})
+        assert reader.checks == 1 and reader.writes == []
+
+    headless(scenario)
+
+
+@UNIX_SOCKET
+def test_the_private_socket_of_a_headless_console_holds_writes_while_the_server_is_away():
+    async def scenario(_tcp, private, reader):
+        reader.answer = OSError("the Server is unreachable")
+        assert (await private.get("/api/login")).json()["state"] == "ready"
+        assert (await private.get("/api/workspace")).status_code == 200
+        response = await private.post(WAKE, json={"enabled": True})
+        assert (response.status_code, response.json()) == (503, {"state": "unavailable"})
+        assert (await private.post(WAKE, json={"enabled": False})).status_code == 200
+        assert reader.writes == [False]
+        # One shared check for the read, and one for each write.
+        assert reader.checks == 3
+
+    headless(scenario)
+
+
+@UNIX_SOCKET
+def test_both_listeners_of_a_headless_console_share_one_sign_out():
+    async def scenario(tcp, private, reader):
+        assert (await private.get("/api/room", params=ROOM_PAGE)).status_code == 200
+        reader.answer = revoked()
+        response = await tcp.post(WAKE, json={"enabled": True})
+        assert (response.status_code, response.json()) == (409, RESTORE)
+        response = await private.get("/api/room", params=ROOM_PAGE)
+        assert (response.status_code, response.json()) == (409, RESTORE)
+        assert (await tcp.get("/api/login")).json() == RESTORE
+
+    headless(scenario)
+
+
+@pytest.mark.parametrize("kind", ["signed-in", "headless"])
+def test_a_maintenance_notice_waits_for_the_check_and_signs_out_with_the_same_body(kind):
+    async def scenario():
+        reader = Stored()
+
+        async def sign_in(_username, _password, _scope):
+            return reader, None
+
+        console = (
+            serve_console(None, sign_in=sign_in) if kind == "signed-in"
+            else serve_console(reader, account_checked=True)
+        )
+        signed_out = SIGNED_OUT if kind == "signed-in" else RESTORE
+        async with listeners(console) as (client, _):
+            if kind == "signed-in":
+                assert (await login(client)).json() == {"state": "ready"}
+            notice = await client.get("/api/maintenance-notice")
+            assert (notice.status_code, notice.json()["notice"]) == (200, "Protected notice")
+            assert reader.checks == 1
+            # A read within five seconds shares that check; a write asks again.
+            reader.answer = revoked()
+            assert (await client.post(WAKE, json={"enabled": True})).json() == signed_out
+            notice = await client.get("/api/maintenance-notice")
+            assert (notice.status_code, notice.json()) == (409, signed_out)
+
+    asyncio.run(scenario())
+
+
+def test_a_revoked_maintenance_notice_is_never_served():
+    async def scenario():
+        reader = Stored()
+        reader.answer = revoked()
+        async with listeners(serve_console(reader, account_checked=True)) as (client, _):
+            notice = await client.get("/api/maintenance-notice")
+            assert (notice.status_code, notice.json()) == (409, RESTORE)
+            assert reader.checks == 1
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("path, params, body", PRIVATE_WRITES, ids=PRIVATE_IDS)
+def test_an_offline_cache_does_not_answer_for_a_write_the_profile_refuses(
+    tmp_path, path, params, body,
+):
+    """The answer order is the same on a checked Console that keeps an offline cache."""
+    async def scenario():
+        profile = Profile(secure_private=False)
+        reader = profile.reader()
+        scope = "a" * 64
+
+        async def sign_in(_username, _password, _scope):
+            return reader, scope, "fixture-account-credential", "alice"
+
+        with open_console_cache(tmp_path / "client.sock") as cache:
+            console = serve_console(None, sign_in=sign_in, remember_scope=scope, offline_cache=cache)
+            async with listeners(console) as (client, _):
+                assert (await login(client)).json() == {"state": "ready"}
+                profile.answer = OSError("the Server is unreachable")
+                response = await client.post(path, params=params, json=body)
+                assert (response.status_code, response.json()) == (
+                    503, {"state": "private_transport_unavailable"},
+                )
+                assert profile.sent == []
+                profile.answer = revoked()
+                response = await client.post(path, params=params, json=body)
+                assert (response.status_code, response.json()) == (409, SIGNED_OUT)
+                assert profile.sent == []
+
+    asyncio.run(scenario())

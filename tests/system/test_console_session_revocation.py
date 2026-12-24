@@ -137,12 +137,14 @@ def signed_in_console(stack):
 
 
 @contextmanager
-def headless_console(stack, developer=None, fresh_token=None):
+def headless_console(stack, developer=None, fresh_token=None, *, private=False):
     """A Console attached to a headless Client with a saved account token (#675).
 
     The profile holds an account token and an agent binding, the Client runs
     `serve` without `--console`, and the Console is attached later through
     `console-endpoint`, exactly as an owner does after `teamup-client login`.
+    With `private`, requests use the Unix socket that `console-endpoint` reports
+    on its second line, as the macOS app does, and never the TCP listener.
     """
     developer = developer or stack.profile("headless")
     first_run = "account_token" not in json.loads(developer.config_path.read_text())
@@ -191,12 +193,14 @@ def headless_console(stack, developer=None, fresh_token=None):
             env=clean_env() | env, capture_output=True, text=True, timeout=30,
         )
         assert result.returncode == 0, result.stderr
-        url = urlsplit(result.stdout.splitlines()[0])
+        endpoint = result.stdout.splitlines()
+        url = urlsplit(endpoint[0])
         with httpx.Client(
             base_url=f"http://{url.netloc}",
             headers={"Authorization": f"Bearer {url.fragment}"},
             timeout=21,
             trust_env=False,
+            **({"transport": httpx.HTTPTransport(uds=endpoint[1])} if private else {}),
         ) as console:
             yield console
     finally:
@@ -845,6 +849,94 @@ def test_a_headless_console_reports_unavailable_while_the_server_is_unreachable(
             # The Console works again as soon as the Server answers.
             console_session_id(console, stack.reader)
             assert transcript(console_room(console, session, room))
+            assert post(
+                console, f"/api/tasks/{task}/join", session=session, room=room
+            ).status_code == 200
+
+
+UNIX_SOCKET = pytest.mark.skipif(
+    sys.platform == "win32", reason="the private listener uses a Unix socket",
+)
+
+
+@UNIX_SOCKET
+def test_the_private_socket_of_a_headless_console_is_signed_out_by_a_revocation(ws):
+    """The macOS app uses only the socket, so the socket asks the Server itself (#675)."""
+    with room_sync_stack(ws) as stack:
+        room = stack.create_room(name="Socket", history_policy="retained")
+        stack.api.send(stack.writer, room, "Protected text")
+        with headless_console(stack, private=True) as console:
+            session = console_session_id(console, stack.reader)
+            assert transcript(console_room(console, session, room))
+            assert console.get("/api/login").json()["state"] == "ready"
+            revoke(stack)
+            wait_until_signed_out(console)
+            status = console.get("/api/login")
+            assert status.status_code == 200
+            assert status.json().items() >= SIGNED_OUT_RESTORE.items()
+            for response in (
+                console.get("/api/workspace"),
+                console.get("/api/room", params={"session": session, "room": room}),
+                console.get("/api/maintenance-notice"),
+                post(console, WAKE, {"enabled": False}),
+            ):
+                assert_signed_out(response, SIGNED_OUT_RESTORE)
+                assert "Protected" not in response.text
+            # No sign-in form can help here: the page shows the restore steps.
+            signed_in = post(console, "/api/login", {"username": "u", "password": "p"})
+            assert (signed_in.status_code, signed_in.json()) == (503, {"state": "unavailable"})
+
+
+@UNIX_SOCKET
+def test_a_write_on_the_private_socket_of_a_headless_console_gets_its_own_check(ws):
+    """A write right after a read is still refused once the session is revoked (#675)."""
+    with room_sync_stack(ws) as stack:
+        room = stack.create_room(name="Socket write", history_policy="retained")
+        task = create_task(stack, room, "Join it")
+        joins = f"/v1/rooms/{room}/tasks/{task}/join"
+        with headless_console(stack, private=True) as console:
+            session = console_session_id(console, stack.reader)
+            after_the_poll_interval()
+            assert console.get("/api/workspace").status_code == 200
+            asked = len(checks(stack))
+            other = create_task(stack, room, "Join this first")
+            joined = post(console, f"/api/tasks/{other}/join", session=session, room=room)
+            assert joined.status_code == 200
+            assert len(checks(stack)) == asked + 1
+            before = len(stack.relay.calls(joins, "POST"))
+            revoke(stack)
+            # Within five seconds of the read's check: only the write's own check can know.
+            write = post(console, f"/api/tasks/{task}/join", session=session, room=room)
+            assert_signed_out(write, SIGNED_OUT_RESTORE)
+            assert len(stack.relay.calls(joins, "POST")) == before
+            assert_signed_out(console.get("/api/workspace"), SIGNED_OUT_RESTORE)
+
+
+@UNIX_SOCKET
+def test_the_private_socket_of_a_headless_console_holds_writes_while_the_server_is_away(ws):
+    with room_sync_stack(ws) as stack:
+        room = stack.create_room(name="Socket outage", history_policy="retained")
+        stack.api.send(stack.writer, room, "Protected text")
+        task = create_task(stack, room, "Join it")
+        joins = f"/v1/rooms/{room}/tasks/{task}/join"
+        with headless_console(stack, private=True) as console:
+            session = console_session_id(console, stack.reader)
+            assert transcript(console_room(console, session, room))
+            before = len(stack.relay.calls(joins, "POST"))
+            stack.relay.online.clear()
+            try:
+                assert console.get("/api/login").json()["state"] == "ready"
+                room_read = console.get("/api/room", params={"session": session, "room": room})
+                assert room_read.json()["state"] == "unavailable", room_read.text
+                assert "Protected" not in room_read.text
+                assert console.get("/api/maintenance-notice").json()["state"] == "unavailable"
+                write = post(console, f"/api/tasks/{task}/join", session=session, room=room)
+                assert (write.status_code, write.json()) == (503, {"state": "unavailable"})
+            finally:
+                stack.relay.online.set()
+            assert len(stack.relay.calls(joins, "POST")) == before
+            # Nobody was signed out, and the socket works again with the Server.
+            console_session_id(console, stack.reader)
             assert post(
                 console, f"/api/tasks/{task}/join", session=session, room=room
             ).status_code == 200
