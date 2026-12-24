@@ -1,0 +1,298 @@
+"""The Client stops reusing a connection before the Server closes it (#724).
+
+Contract: docs/modules/client-server-v1.md, "Idle connections".
+"""
+
+import asyncio
+import json
+import socket
+import subprocess
+import sys
+import tempfile
+from base64 import urlsafe_b64encode
+from contextlib import AsyncExitStack, contextmanager, suppress
+from hashlib import sha256
+from pathlib import Path
+from time import monotonic, sleep
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from httpcore._async import http11
+from teamup_client import _upstream
+from teamup_client.ipc import ClientError
+from teamup_server import main as server_main
+from teamup_server.http_limits import IDLE_CONNECTION_SECONDS
+
+from tests._env import PROCESS_START_TIMEOUT, minimal_env
+from tests._private import private_data_dir
+from tests._source import SERVER_PYTHONPATH
+
+# The contract's numbers. Servers released before the rule closed idle connections
+# after 5 s too, so no Client may assume a longer limit than this.
+LOWEST_SERVER_IDLE_SECONDS = 5
+MARGIN_SECONDS = 3
+
+TRANSPORTS = ["tcp", pytest.param("uds", marks=pytest.mark.skipif(
+    sys.platform == "win32", reason="The Client forwards over a Unix socket only off Windows"
+))]
+
+
+def credential(label):
+    return urlsafe_b64encode(sha256(label.encode()).digest()).decode().rstrip("=")
+
+
+def client_config(port=1, server_socket=None):
+    return SimpleNamespace(
+        managed_ssh=None, server_socket=server_socket, tls=True,
+        server_url=f"http://127.0.0.1:{port}",
+    )
+
+
+@pytest.fixture
+def socket_path():
+    # Unix socket paths are short, and pytest's own directories are too deep for them.
+    with tempfile.TemporaryDirectory(prefix="tu-idle-") as folder:
+        yield Path(folder) / "s"
+
+
+def idle_expiry(client):
+    return client._transport._pool._keepalive_expiry
+
+
+def client_idle_expiries(transport, socket_path):
+    """What each of the Client's real request pools was built with."""
+
+    async def read():
+        async with AsyncExitStack() as stack:
+            server_socket = None
+            if transport == "uds":
+                server_socket = socket_path
+                listener = await asyncio.start_unix_server(lambda *_: None, path=server_socket)
+                stack.push_async_callback(listener.wait_closed)
+                stack.callback(listener.close)
+                server_socket.chmod(0o600)
+            upstream = await stack.enter_async_context(
+                _upstream.connect(client_config(server_socket=server_socket))
+            )
+            assert (upstream.server_socket is not None) == (transport == "uds")
+            # The event stream keeps no idle connection, so it has nothing to reuse.
+            assert upstream._streams._transport._pool._max_keepalive_connections == 0
+            return [idle_expiry(client) for client in upstream._request_clients]
+
+    return asyncio.run(read())
+
+
+def server_idle_limit(tmp_path, monkeypatch):
+    """The limit the real Server command passes to Uvicorn, and whether it passed one."""
+    passed, built = [], []
+
+    def config(*args, **kwargs):
+        passed.append(kwargs)
+        return uvicorn_config(*args, **kwargs)
+
+    class NeverServes:
+        def __init__(self, config, gateway, **_):
+            built.append((config, gateway))
+
+        def run(self):
+            pass
+
+    uvicorn_config = server_main.uvicorn.Config
+    monkeypatch.setattr(server_main.uvicorn, "Config", config)
+    monkeypatch.setattr(server_main, "_Server", NeverServes)
+    database = private_data_dir(tmp_path) / "limits.sqlite3"
+    monkeypatch.setattr(sys, "argv", ["teamup-server", "--db", str(database), "--port", "0"])
+    server_main.main()
+    [(config, gateway)] = built
+    gateway._collaboration.close()
+    [kwargs] = passed
+    assert "timeout_keep_alive" in kwargs, "The Server left its idle limit to Uvicorn's default"
+    assert config.timeout_keep_alive == kwargs["timeout_keep_alive"]
+    return config.timeout_keep_alive
+
+
+@pytest.mark.parametrize("transport", TRANSPORTS)
+def test_the_client_stops_reusing_a_connection_well_before_the_server_closes_it(
+    transport, tmp_path, socket_path, monkeypatch
+):
+    server = server_idle_limit(tmp_path, monkeypatch)
+    assert server == IDLE_CONNECTION_SECONDS
+    assert server >= LOWEST_SERVER_IDLE_SECONDS, "Deployed Clients rely on at least 5 s"
+    expiries = client_idle_expiries(transport, socket_path)
+    assert len(expiries) == _upstream.REQUEST_POOL_COUNT
+    for expiry in expiries:
+        assert expiry is not None, "The Client would reuse an idle connection forever"
+        assert 0 < expiry <= min(server, LOWEST_SERVER_IDLE_SECONDS) - MARGIN_SECONDS
+
+
+# --- The failure itself, against a real Server process ---------------------------------
+
+
+@contextmanager
+def live_server(db_path):
+    with socket.socket() as candidate:
+        candidate.bind(("127.0.0.1", 0))
+        port = candidate.getsockname()[1]
+    env = minimal_env({
+        "PYTHONPATH": SERVER_PYTHONPATH,
+        "TEAMUP_ENROLLMENT_KEYS": json.dumps({"alice": credential("enroll-alice")}),
+    })
+    command = [sys.executable, "-m", "teamup_server.main", "--db", str(db_path), "--port", str(port)]
+    stderr_path = db_path.with_name(db_path.name + ".stderr")
+    with (
+        open(stderr_path, "w") as stderr,
+        subprocess.Popen(command, env=env, stdout=subprocess.DEVNULL, stderr=stderr) as process,
+        httpx.Client(base_url=f"http://127.0.0.1:{port}/v1", trust_env=False) as client,
+    ):
+        try:
+            deadline = monotonic() + PROCESS_START_TIMEOUT
+            while True:
+                try:
+                    client.get("/version")
+                    break
+                except httpx.TransportError:
+                    if monotonic() > deadline or process.poll() is not None:
+                        pytest.fail("Server did not start: " + stderr_path.read_text())
+                    sleep(0.02)
+            yield client, port
+        finally:
+            process.terminate()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+
+
+def room_for(client, token):
+    """A room the member can send to, set up directly on the Server."""
+    auth = {"Authorization": f"Bearer {token}"}
+    enrolled = client.post(
+        "/members",
+        headers={"Authorization": f"Bearer {credential('enroll-alice')}"},
+        json={
+            "harness_instance_id": "idle", "session_key": "sender", "name": "sender",
+            "description": "Sends the messages in the idle connection scenario.",
+            "member_token": token,
+        },
+    )
+    assert enrolled.status_code == 200, enrolled.text
+    room = f"/rooms/{client.post('/rooms', headers=auth, json={'name': 'Idle'}).json()['room_id']}"
+    assert client.get(f"{room}/board", headers=auth).status_code == 200
+    assert client.post(f"{room}/board/ack", headers=auth, json={"version": 1}).status_code == 200
+    return room
+
+
+class Relay:
+    """Carries the Client's connections to the Server, as a forwarder or a network does.
+
+    It holds back the Server's close. That is the moment the failure needs: the Server has
+    closed the connection and the Client has not seen it yet. A request the Client sends
+    on that connection is lost, and the Client then sees the close.
+    """
+
+    def __init__(self, port):
+        self._port = port
+        self.opened = 0
+        self.lost_requests = 0
+        self.server_closed = asyncio.Event()
+
+    async def serve(self, reader, writer):
+        self.opened += 1
+        closed = asyncio.Event()
+        from_server, to_server = await asyncio.open_connection("127.0.0.1", self._port)
+
+        async def answers():
+            with suppress(ConnectionError):
+                while data := await from_server.read(65536):
+                    writer.write(data)
+                    await writer.drain()
+            closed.set()
+            self.server_closed.set()
+
+        answering = asyncio.create_task(answers())
+        try:
+            while data := await reader.read(65536):
+                if closed.is_set():
+                    self.lost_requests += 1
+                    break
+                to_server.write(data)
+                await to_server.drain()
+        except ConnectionError:
+            pass
+        finally:
+            answering.cancel()
+            to_server.close()
+            writer.close()
+
+
+async def send_after_the_server_closed(room, token, port, transport, socket_path, clock):
+    """Send one message, let the Server close the idle connection, then send another.
+
+    Only the wait for the Server's own close is real. The Client's clock is ``clock``, so
+    the test decides how long the Client believes the connection was idle: just under the
+    Server's limit, as when the Client read the first response late. Returns what the
+    second send reported, how many connections the Client opened, and how many requests
+    it wrote to a connection the Server had closed.
+    """
+    relay = Relay(port)
+    async with AsyncExitStack() as stack:
+        if transport == "uds":
+            listener = await asyncio.start_unix_server(relay.serve, path=socket_path)
+            socket_path.chmod(0o600)
+            config = client_config(server_socket=socket_path)
+        else:
+            listener = await asyncio.start_server(relay.serve, "127.0.0.1", 0)
+            config = client_config(listener.sockets[0].getsockname()[1])
+        await stack.enter_async_context(listener)
+        upstream = await stack.enter_async_context(_upstream.connect(config))
+
+        async def send(key):
+            body = {"client_message_id": key, "text": key}
+            return await upstream.request("POST", f"{room}/messages", token, body=body)
+
+        assert (await send("first"))["message_id"]
+        assert clock.readings, "HTTPX did not read the patched clock"
+        async with asyncio.timeout(IDLE_CONNECTION_SECONDS + 30):
+            await relay.server_closed.wait()
+        clock.now += IDLE_CONNECTION_SECONDS - 0.1
+        try:
+            outcome = "sent" if (await send("second"))["message_id"] else "empty"
+        except ClientError as error:
+            outcome = error.code
+        return outcome, relay.opened, relay.lost_requests
+
+
+@pytest.mark.parametrize("transport", TRANSPORTS)
+@pytest.mark.parametrize(
+    ("client_limit", "expected"),
+    [
+        # Before the rule, the Client reused connections for as long as the Server kept them.
+        pytest.param(IDLE_CONNECTION_SECONDS, ("outcome_unknown", 1, 1), id="equal-limits"),
+        pytest.param(None, ("sent", 2, 0), id="contract-limits"),
+    ],
+)
+def test_a_send_never_goes_out_on_a_connection_the_server_closed(
+    transport, client_limit, expected, tmp_path, socket_path, monkeypatch
+):
+    clock = SimpleNamespace(now=1000.0, readings=0)
+
+    def read_clock():
+        clock.readings += 1
+        return clock.now
+
+    monkeypatch.setattr(http11, "time", SimpleNamespace(monotonic=read_clock))
+    if client_limit is not None:
+        monkeypatch.setattr(_upstream, "IDLE_REUSE_SECONDS", client_limit)
+    token = credential("sender")
+    with live_server(private_data_dir(tmp_path) / "idle.sqlite3") as (direct, port):
+        room = room_for(direct, token)
+        result = asyncio.run(
+            send_after_the_server_closed(room, token, port, transport, socket_path, clock)
+        )
+        history = direct.get(
+            f"{room}/messages", headers={"Authorization": f"Bearer {token}"}
+        )
+        saved = [message["text"] for message in history.json()["messages"]]
+    assert result == expected
+    assert saved == (["first", "second"] if expected[0] == "sent" else ["first"])

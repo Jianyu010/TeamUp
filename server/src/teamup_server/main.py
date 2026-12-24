@@ -21,6 +21,7 @@ from .admin_updates import ServerUpdateSocket
 from .collaboration import Collaboration, CollaborationError
 from .gateway import Gateway
 from .host_observations import HostObservations
+from .http_limits import IDLE_CONNECTION_SECONDS
 from .liveness import LivenessPolicy
 from .maintenance import MAINTENANCE_CADENCE, Maintenance
 from .maintenance_notices import MaintenanceNotices
@@ -494,6 +495,7 @@ def main() -> None:
         port=args.port,
         ssl_certfile=args.tls_cert,
         ssl_keyfile=args.tls_key,
+        timeout_keep_alive=IDLE_CONNECTION_SECONDS,
         timeout_graceful_shutdown=5,
         # Polling Clients would fill the host's disk with one line per request (#719).
         access_log=False,

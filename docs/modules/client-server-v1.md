@@ -22,6 +22,20 @@ At startup, the Server reads `TEAMUP_ENROLLMENT_KEYS`, a JSON object that maps o
 
 The Server logs startup, shutdown, warnings and errors to stderr. It writes no line per request, because polling Clients would fill the host's disk. Gateway errors remain available as [redacted operational events](maintenance-console.md#redacted-logs).
 
+### Idle connections ([#724](https://github.com/Jianyu010/TeamUp/issues/724))
+
+The Server and the Client each close a connection that has carried no request for a while. A request sent on a connection that the other side is closing fails, and the Client cannot tell whether a write was applied. The two limits therefore differ by a fixed margin.
+
+- **Server.** The Server closes a connection 5 seconds after it finishes a response on it. The Server sets this value itself (`IDLE_CONNECTION_SECONDS` in `teamup_server.http_limits`) and does not rely on its HTTP library's default. The value can rise in a later release. It never drops below 5 seconds, because deployed Clients rely on it.
+- **Client.** The Client stops reusing a connection 2 seconds after it reads a response on it (`IDLE_REUSE_SECONDS` in `teamup_client._upstream`), and opens a new connection for the next request. This applies to every request pool, over TCP and over a forwarded Unix socket. The event stream pool keeps no idle connections at all. The Client's limit stays at least 3 seconds below the Server's lowest limit of 5 seconds.
+- **What the margin covers.** The Client starts counting later than the Server does, by the time the response takes to arrive and be read. The Server's close also takes time to reach the Client. The rule holds while those delays add up to less than 3 seconds. Beyond that, the request can still meet the close, and the failure rules below apply.
+- **SSH forwarder.** A forwarded socket carries each Client connection to its own Server connection, and by default the forwarder has no idle limit of its own. It delays the Server's close on its way to the Client, which is part of what the margin covers.
+- **Reverse proxy.** Behind a proxy such as the one in [direct HTTPS access](team-https.md), the Client's connections end at the proxy, so the proxy's idle limit takes the Server's place in this rule: the proxy must keep an idle Client connection open for at least 5 seconds. The proxy is in turn the Server's HTTP client and should stop reusing its own connections to the Server at least 3 seconds before the Server closes them. `deploy/Caddyfile` does not configure that hop yet. A proxy or network device that drops idle connections sooner than 5 seconds is outside this rule.
+- **Failures.** This rule makes the failure rare and does not change how it is reported. A message send or room command that fails after the Client started writing it reports `outcome_unknown`, and the caller reconciles by request ID. The Client never resends a write on its own. It repeats a failed `GET` once.
+- **Cost.** A Client that sends requests more than 2 seconds apart opens a new connection for each, including a TLS handshake when it connects over HTTPS.
+
+Compatibility: nothing changes on the wire. A Client with this rule is safe against an older Server, which closes idle connections after the same 5 seconds. An older Client reuses connections for 5 seconds against any Server and stays exposed until it is upgraded. `tests/contract/test_idle_connection_limits.py` reads both values from the running code and fails when the margin is lost.
+
 ### Build version ([#54](https://github.com/Jianyu010/TeamUp/issues/54))
 
 The Server Gateway provides `GET /v1/version`. It returns HTTP 200, `Cache-Control: no-store`, and `{"version":"X.Y.Z"}`. Development versions follow the [build version rules](../ci/contract.md#versioning). The version comes from the installed package of the running Server. If the build version is unavailable, `version` is null.
