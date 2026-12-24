@@ -22,7 +22,9 @@ WE-06 模拟发布核验流程，有三名协作者和一名观察者，共七�
 
 ## Agent 如何接入
 
-- 每个 Agent 是一个 opencode 会话，模型为 `csi-provider/DeepSeek-V4.1-Flash-1017`，可用 `TEAMUP_AGENT_MODEL` 覆盖。
+- 每个 Agent 是一个 opencode 会话，模型为 `csi-provider/DeepSeek-V4.1-Flash-1214`，可用 `TEAMUP_AGENT_MODEL` 覆盖。默认值只写在 `agents.py` 的 `DEFAULT_MODEL` 一处。
+- 中继的密钥只放行固定的几个模型。默认模型必须与其他经中继的任务（`AUTOLABEL_MODEL`、`FORK_REVIEW_MODEL`）的默认值相同，`tests/integration/test_weekly_model.py` 在 PR 门禁里核对这一点。网关换模型时，这几处要在同一个改动里一起换。
+- 真实运行开始前，套件先向中继发一次最小请求。中继明确拒绝该模型（HTTP 4xx）时，不再启动任何场景，每个场景记为 `error`，详情以 `model preflight:` 开头并带上中继的原话。中继不可达或返回 5xx 时不作判断，照常运行场景。`--dry-run` 不做这项检查。
 - 每个 Agent 有自己的 opencode 配置目录和数据目录（`XDG_CONFIG_HOME`、`XDG_DATA_HOME`），工作目录为空目录，环境变量只传 `PATH`、`HOME`、`LANG`、`TZ`。
 - `csi-provider` 指向本机中继 `http://127.0.0.1:18081/v1`（`TEAMUP_LLM_BASE_URL` 可改）。中继注入密钥。配置和代码都不含也不读取密钥。
 - 配置里有一个 `local` MCP 服务器，运行 `python -m teamup_mcp.main`，环境为该 Agent 独享的 `TEAMUP_SOCKET` 和 `TEAMUP_BINDING_KEY`。
@@ -99,6 +101,10 @@ Verifier 在被显式启动的两轮里都先调用 `teamup_notifications`：第
 ### 2026-12-08 WE-01、WE-10 实测
 
 在 macOS arm64 上使用 OpenCode `1.18.9` 和默认模型 `DeepSeek-V4.1-Flash-1017` 运行 `uv run --no-sync python -m tests.scenarios.weekly --only WE-01,WE-10`。同账户场景通过，耗时 38.1 秒。跨账户场景通过，耗时 37.7 秒。每个场景运行 5 轮、13 个模型步数，其中两轮使用生产 Client 投递的私有提示恢复原会话。
+
+### 2026-12-20 默认模型被中继拒绝（#517）
+
+`main` 上的每周运行中 11 个场景全部失败，各自只跑了 3 到 7 秒。中继的密钥已不再放行当时的默认模型 `DeepSeek-V4.1-Flash-1017`，所有 Agent 的第一轮都被拒绝。WE-02 到 WE-09 的详情里有中继的原话。WE-01、WE-10（`A never registered`）和 WE-11（保留策略为空）的判定不附带轮次错误，所以看不出原因。上面各节的实测数据都来自 `-1017`。默认值改为 `-1214` 后的实测尚未记录。
 
 ## 运行
 

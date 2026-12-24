@@ -8,9 +8,12 @@ import os
 import socket
 import sys
 import time
+import urllib.error
+import urllib.request
 from datetime import UTC, datetime
 from pathlib import Path
 
+from .agents import DEFAULT_BASE_URL, DEFAULT_MODEL
 from .run import Failure
 from .scenarios import SCENARIOS, Scenario
 
@@ -81,6 +84,38 @@ def metrics_for(scenario: Scenario, run) -> list[dict]:
     return out
 
 
+def relay_refusal(model: str, base_url: str) -> str | None:
+    """Why the relay rejects `model`, or None when it does not say so.
+
+    Only an explicit 4xx answer counts. An unreachable or failing relay is left to the
+    scenarios, so this check cannot turn a working week red.
+    """
+    body = {
+        "model": model,
+        "max_tokens": 1,
+        "messages": [{"role": "user", "content": "ping"}],
+    }
+    request = urllib.request.Request(
+        f"{base_url.rstrip('/')}/chat/completions",
+        json.dumps(body).encode(),
+        {"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=60):
+            return None
+    except urllib.error.HTTPError as error:
+        if not 400 <= error.code < 500:
+            return None
+        text = error.read(4096).decode(errors="replace")
+        try:
+            reason = json.loads(text)["error"]["message"]
+        except (ValueError, KeyError, TypeError):
+            reason = text
+        return f"HTTP {error.code}: {' '.join(str(reason).split())[:400]}"
+    except (OSError, ValueError):
+        return None
+
+
 async def run_one(scenario: Scenario, options: dict) -> dict:
     started = time.time()
     row = {"id": scenario.id, "title": scenario.title, "status": "pass", "detail": ""}
@@ -115,8 +150,8 @@ async def suite(args) -> bool:
         "dry_run": args.dry_run,
         "max_turns": args.max_turns,
         "max_seconds": 180 if args.dry_run else 0,
-        "model": os.environ.get("TEAMUP_AGENT_MODEL", "DeepSeek-V4.1-Flash-1017"),
-        "base_url": os.environ.get("TEAMUP_LLM_BASE_URL", "http://127.0.0.1:18081/v1"),
+        "model": os.environ.get("TEAMUP_AGENT_MODEL", DEFAULT_MODEL),
+        "base_url": os.environ.get("TEAMUP_LLM_BASE_URL", DEFAULT_BASE_URL),
         "turn_timeout": 240,
         "settle": 1 if args.dry_run else 8,
         "transcripts": str(results / "weekly/transcripts"),
@@ -155,6 +190,26 @@ async def suite(args) -> bool:
         partial.replace(args.out)
 
     write()
+    refusal = None
+    if not args.dry_run:
+        refusal = await asyncio.to_thread(
+            relay_refusal, options["model"], options["base_url"]
+        )
+    if refusal:
+        # No agent can take a turn, so every scenario would fail on its first judgment
+        # with a detail that hides the cause. Report the cause once per scenario instead.
+        detail = (
+            f"model preflight: the relay refused model {options['model']!r} ({refusal})"
+        )
+        print(f"::error::{detail}", flush=True)
+        for scenario in chosen:
+            row = {"id": scenario.id, "title": scenario.title, "duration_s": 0.0}
+            if scenario.skip:
+                rows.append(row | {"status": "skip", "detail": scenario.skip})
+            else:
+                rows.append(row | {"status": "error", "detail": detail})
+        write()
+        return False
     try:
         await scenarios(chosen, options, rows, metrics, started, write)
     finally:
