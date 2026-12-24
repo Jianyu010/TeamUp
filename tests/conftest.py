@@ -11,7 +11,10 @@ the directory explicitly, which turns collection on.
 """
 
 import os
+import sys
 from pathlib import Path
+
+import pytest
 
 _HERE = Path(__file__).resolve().parent
 _OWN_JOB = (_HERE / "install", _HERE / "system")
@@ -23,6 +26,21 @@ def pytest_configure(config):
     for name in AMBIENT_DENY:
         os.environ.pop(name, None)
     redirect_process_home()
+
+
+@pytest.fixture
+def socket_dir(tmp_path):
+    """A directory for this test's Unix sockets; see ``tests._env.short_socket_dir``.
+
+    On Windows it is ``tmp_path`` itself: no socket path limit applies there.
+    """
+    if sys.platform == "win32":
+        yield tmp_path
+        return
+    from tests._env import short_socket_dir
+
+    with short_socket_dir() as directory:
+        yield directory
 
 
 def pytest_sessionfinish(session, exitstatus):
