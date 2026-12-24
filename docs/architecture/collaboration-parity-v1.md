@@ -23,7 +23,7 @@ Moving the authority to another host requires quiescing writes, fencing and revo
 | Private rooms and DMs with secure authority path | required |
 | No secure authority path | private denied |
 
-Advertise `secure_private` explicitly. Private operations require authenticated confidential access to the authority, with individual credentials and membership checked on every operation. Trust the authority operator. With no secure path return `private_transport_unavailable` before any upstream request. Never accept message text alone as an authorized wake.
+Advertise `secure_private` explicitly. Private operations require authenticated confidential access to the authority, with individual credentials and membership checked on every operation. Trust the authority operator. With no secure path return `private_transport_unavailable` before any upstream request for the operation. A Console's own account-session check is not such a request: it may come first, it carries the account credential and nothing from the operation, and a confirmed revocation answers `session_revoked` instead. Never accept message text alone as an authorized wake.
 
 The optional boolean Client profile setting `secure_private` can only disable the private path. The default preserves Native's existing behavior, and a true value cannot create a private path that the connection does not provide. Advertise the effective capability. Check it at both the command and Console boundaries.
 
