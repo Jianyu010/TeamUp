@@ -10,6 +10,65 @@ const {isDeepStrictEqual} = require("node:util");
 const origin = "teamup://console";
 const limit = 65536;
 
+const destinationReasons = new Set(["setup_required", "client_unavailable", "unsupported", "invalid"]);
+
+function displayText(value) {
+  return typeof value === "string" && value.length > 0 && value.length <= 300 &&
+    !/[\p{Cc}\p{Cf}]/u.test(value);
+}
+
+// Shape check for the destination a Client reports (#573). It copies the
+// documented fields one by one and rejects anything else; it never repairs a
+// value and never reads a profile, so the Client stays the only place that
+// decides what a destination says.
+function destinationView(document) {
+  if (!document || typeof document !== "object" || Array.isArray(document)) return null;
+  const {transport, origin, host, port} = document;
+  if (transport === "ssh") {
+    return displayText(host) && !host.includes("@") && Number.isInteger(port) && port >= 1 && port <= 65535
+      ? {transport, host, port} : null;
+  }
+  if (transport !== "https" && transport !== "http") return null;
+  if (!displayText(origin)) return null;
+  let parsed;
+  try { parsed = new URL(origin); } catch { return null; }
+  if (parsed.protocol !== transport + ":" || parsed.username || parsed.password || origin.includes("@") ||
+      parsed.pathname !== "/" || parsed.search || parsed.hash || /[/?#]$/.test(origin)) return null;
+  return {transport, origin, ...(transport === "http" && document.private_socket === true ? {private_socket: true} : {})};
+}
+
+// Answer for the renderer's Live panel. `read` asks the Client attached to the
+// selected profile and resolves that Client's relayed Response, or {reason}
+// when there is no Client to ask. An older Client answers an unknown read
+// with 404, 409 or a body without the key.
+async function destinationAnswer(profileName, read) {
+  let reason = "client_unavailable";
+  try {
+    let answer = await read();
+    if (answer instanceof Response) answer = await destinationBody(answer);
+    if (destinationReasons.has(answer?.reason)) reason = answer.reason;
+    else if ([200, 404, 409].includes(answer?.status)) {
+      const body = answer.body;
+      if (answer.status === 200 && answer.unreadable) reason = "invalid";
+      else if (answer.status === 200 && body && typeof body === "object" && Object.hasOwn(body, "destination")) {
+        const destination = destinationView(body.destination);
+        if (destination) return {profile_name: profileName, destination};
+        reason = "invalid";
+      } else reason = "unsupported";
+    }
+  } catch { /* The local Client could not be started or reached. */ }
+  return {profile_name: profileName, destination: null, reason};
+}
+
+// Read one small JSON answer from a relayed Client response.
+async function destinationBody(response) {
+  try {
+    const text = await response.text();
+    if (text.length <= 4096) return {status: response.status, body: JSON.parse(text)};
+  } catch { /* Fall through: an oversized or undecodable answer is not shown. */ }
+  return {status: response.status, unreadable: true};
+}
+
 function runHelper(command, request, environment) {
   return new Promise((resolve, reject) => {
     const child = spawn(command[0], command.slice(1), {
@@ -190,7 +249,10 @@ async function createSettings({base, directory, namespace = "", storage, invoke,
     catch { return respond({error:"unavailable"},503); }
   }
 
-  return {get current() { return publicProfile(current); }, config: current.config, handle};
+  return {
+    get current() { return publicProfile(current); }, config: current.config, handle,
+    destination: read => destinationAnswer(current.name, read),
+  };
 }
 
-module.exports = {createSettings, runHelper};
+module.exports = {createSettings, runHelper, destinationView, destinationAnswer};

@@ -266,3 +266,214 @@ test("an older helper that still lists chat providers does not bring them back",
   const stored = JSON.parse(await readFile(catalogFile(directory), "utf8"));
   assert.equal(stored.profiles.length, 1);
 });
+
+// --- Active destination on the Live status (#573) ---
+
+const http = require("node:http");
+const {once} = require("node:events");
+const {destinationView} = require("../../../../client/shared/desktop/settings.cjs");
+const launchToken = "a".repeat(43);
+
+function destinationRequest(source = origin, suffix = "") {
+  return Object.assign(new Request(origin + "/api/destination" + suffix), {initiatorOrigin: source});
+}
+
+// A local Client stand-in on loopback TCP; `answer` decides each response.
+async function clientListener(t, answer) {
+  const seen = [];
+  const server = http.createServer((request, response) => {
+    seen.push({url: request.url, method: request.method, authorization: request.headers.authorization});
+    const [status, body] = answer();
+    response.writeHead(status, {"Content-Type": "application/json"});
+    response.end(typeof body === "string" ? body : JSON.stringify(body));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+  return {endpoint: {port: server.address().port, token: launchToken}, seen};
+}
+
+function bridges(settings, getEndpoint) {
+  return {
+    mac: mac.createConsoleHandler(assets, getEndpoint, undefined, undefined, undefined, undefined, undefined, settings),
+    wsl: win.createConsoleHandler(assets, getEndpoint, undefined, settings),
+  };
+}
+
+test("the allowlist copies only documented destination fields", () => {
+  assert.deepEqual(destinationView({transport: "https", origin: "https://team.example.com:8765",
+    ca_file: "/Users/me/ca.pem", private_socket: true, error: "later"}),
+  {transport: "https", origin: "https://team.example.com:8765"});
+  assert.deepEqual(destinationView({transport: "http", origin: "http://127.0.0.1:8765", private_socket: true,
+    server_socket: "/tmp/private.sock"}),
+  {transport: "http", origin: "http://127.0.0.1:8765", private_socket: true});
+  assert.deepEqual(destinationView({transport: "http", origin: "http://[::1]:8765", private_socket: "yes"}),
+    {transport: "http", origin: "http://[::1]:8765"});
+  assert.deepEqual(destinationView({transport: "ssh", host: "team-server", port: 8765,
+    identity_file: "/Users/me/.ssh/id_ed25519", ssh_port: 2222, user: "deploy"}),
+  {transport: "ssh", host: "team-server", port: 8765});
+});
+
+test("the allowlist rejects anything that is not a bare destination", () => {
+  for (const document of [
+    null, undefined, "https://team.example.com", [], {},
+    {transport: "slack", origin: "https://team.example.com"},
+    {transport: "https", origin: "https://alice:hunter2@team.example.com"},
+    {transport: "https", origin: "https://alice@team.example.com"},
+    {transport: "https", origin: "https://team.example.com/private/path"},
+    {transport: "https", origin: "https://team.example.com/"},
+    {transport: "https", origin: "https://team.example.com?token=hunter2"},
+    {transport: "https", origin: "https://team.example.com#hunter2"},
+    {transport: "https", origin: "http://127.0.0.1:8765"},
+    {transport: "http", origin: "https://team.example.com"},
+    {transport: "https", origin: "/Users/me/ca.pem"},
+    {transport: "https", origin: "https://team.example.com\u202e"},
+    {transport: "https", origin: "https://team.example.com\n"},
+    {transport: "https", origin: "https://" + "a".repeat(300)},
+    {transport: "https", origin: 7},
+    {transport: "https"},
+    {transport: "ssh", host: "deploy@team-server", port: 8765},
+    {transport: "ssh", host: "team-server", port: "8765"},
+    {transport: "ssh", host: "team-server", port: 0},
+    {transport: "ssh", host: "team-server", port: 65536},
+    {transport: "ssh", host: "team-server", port: 8765.5},
+    {transport: "ssh", host: "", port: 8765},
+    {transport: "ssh", host: "team\u0000server", port: 8765},
+    {transport: "ssh", origin: "https://team.example.com"},
+  ]) assert.equal(destinationView(document), null, JSON.stringify(document));
+});
+
+test("both desktop bridges answer the destination with the selected profile name", async t => {
+  const {settings} = await fixture(t);
+  let answer = () => [200, {destination: {transport: "https", origin: "https://team.example.com",
+    ca_file: "/Users/me/ca.pem"}, config: "/Users/me/.config/teamup/client.json"}];
+  const {endpoint, seen} = await clientListener(t, () => answer());
+  for (const [name, handle] of Object.entries(bridges(settings, () => endpoint))) {
+    seen.length = 0;
+    const response = await handle(destinationRequest());
+    assert.equal(response.status, 200, name);
+    assert.equal(response.headers.get("Cache-Control"), "no-store", name);
+    assert.deepEqual(await response.json(), {
+      profile_name: "Original TeamUp profile",
+      destination: {transport: "https", origin: "https://team.example.com"},
+    }, name);
+    assert.deepEqual(seen, [{url: "/api/destination", method: "GET", authorization: "Bearer " + launchToken}], name);
+  }
+  answer = () => [200, {destination: {transport: "ssh", host: "team-server", port: 8765}}];
+  for (const handle of Object.values(bridges(settings, () => endpoint))) {
+    assert.deepEqual((await (await handle(destinationRequest())).json()).destination,
+      {transport: "ssh", host: "team-server", port: 8765});
+  }
+});
+
+test("an older Client is reported as unsupported whatever it answers to the unknown read", async t => {
+  const {settings} = await fixture(t);
+  let answer;
+  const {endpoint} = await clientListener(t, () => answer);
+  for (const [name, handle] of Object.entries(bridges(settings, () => endpoint))) {
+    for (const old of [
+      [404, {state: "not_found"}],
+      [409, {state: "sign_in_required"}],
+      [200, {state: "not_found"}],
+      [200, {state: "unavailable"}],
+    ]) {
+      answer = old;
+      assert.deepEqual(await (await handle(destinationRequest())).json(),
+        {profile_name: "Original TeamUp profile", destination: null, reason: "unsupported"},
+        name + " " + JSON.stringify(old));
+    }
+  }
+});
+
+test("a destination the Client withholds or malforms is never shown", async t => {
+  const {settings} = await fixture(t);
+  let answer;
+  const {endpoint} = await clientListener(t, () => answer);
+  for (const handle of Object.values(bridges(settings, () => endpoint))) {
+    for (const body of [
+      {destination: null},
+      {destination: {transport: "https", origin: "https://alice:hunter2@team.example.com"}},
+      {destination: {transport: "ssh", host: "deploy@team-server", port: 8765}},
+      {destination: "https://team.example.com"},
+      "not json",
+      {destination: {transport: "https", origin: "https://team.example.com", padding: "x".repeat(5000)}},
+    ]) {
+      answer = [200, body];
+      const result = await (await handle(destinationRequest())).json();
+      assert.deepEqual(result, {profile_name: "Original TeamUp profile", destination: null, reason: "invalid"});
+      assert.doesNotMatch(JSON.stringify(result), /hunter2|deploy/);
+    }
+  }
+});
+
+test("without a reachable Client the bridge still names the profile and says why", async t => {
+  const {settings} = await fixture(t);
+  const closed = await clientListener(t, () => [200, {}]);
+  const failed = () => Promise.reject(new Error("launch failed"));
+  for (const [getEndpoint, reason] of [
+    [failed, "client_unavailable"],
+    [() => null, "client_unavailable"],
+    [() => ({port: 1, token: launchToken}), "client_unavailable"],
+    [() => closed.endpoint, "unsupported"],
+  ]) {
+    for (const handle of Object.values(bridges(settings, getEndpoint))) {
+      assert.deepEqual(await (await handle(destinationRequest())).json(),
+        {profile_name: "Original TeamUp profile", destination: null, reason});
+    }
+  }
+  // A stale launch credential is an unreachable Client, not an old one.
+  const refused = await clientListener(t, () => [401, {state: "unauthorized"}]);
+  for (const handle of Object.values(bridges(settings, () => refused.endpoint))) {
+    assert.equal((await (await handle(destinationRequest())).json()).reason, "client_unavailable");
+  }
+  // macOS first run: the profile does not exist yet.
+  const setup = bridges(settings, () => ({setupStatus: {state: "setup_required", intent: "disconnected"}})).mac;
+  assert.deepEqual(await (await setup(destinationRequest())).json(),
+    {profile_name: "Original TeamUp profile", destination: null, reason: "setup_required"});
+});
+
+test("the destination route accepts only an exact GET from the Console origin", async t => {
+  const {settings} = await fixture(t);
+  const {endpoint, seen} = await clientListener(t, () => [200, {destination: null}]);
+  for (const handle of Object.values(bridges(settings, () => endpoint))) {
+    assert.equal((await handle(destinationRequest("https://attacker.example"))).status, 403);
+    assert.equal((await handle(destinationRequest(null))).status, 403);
+    assert.equal((await handle(destinationRequest(origin, "?profile=other"))).status, 400);
+    assert.equal((await handle(Object.assign(new Request(origin + "/api/destination", {
+      method: "POST", headers: {"Content-Type": "application/json"}, body: "{}",
+    }), {initiatorOrigin: origin}))).status, 404);
+    assert.equal((await handle(destinationRequest(origin, "/extra"))).status, 404);
+  }
+  assert.deepEqual(seen, []);
+  // A host without the settings catalog has no profile name to give and keeps the route closed.
+  assert.equal((await mac.createConsoleHandler(assets, () => endpoint)(destinationRequest())).status, 404);
+  assert.equal((await win.createConsoleHandler(assets, () => endpoint)(destinationRequest())).status, 404);
+});
+
+test("after a profile switch the relaunched app names the selected profile and asks only its Client", async t => {
+  const {send, open} = await fixture(t);
+  assert.equal((await send({op: "save", name: "Work HTTPS", provider: "native-test",
+    fields: {url: "https://work.example"}})).state, "switching");
+  // The catalog now selects the new profile; a relaunch builds a fresh settings host.
+  const relaunched = await open();
+  assert.equal(relaunched.settings.current.name, "Work HTTPS");
+  const previous = await clientListener(t, () => [200, {destination: {transport: "http", origin: "http://127.0.0.1:8765"}}]);
+  const selected = await clientListener(t, () => [200, {destination: {transport: "https", origin: "https://work.example"}}]);
+  for (const handle of Object.values(bridges(relaunched.settings, () => selected.endpoint))) {
+    assert.deepEqual(await (await handle(destinationRequest())).json(),
+      {profile_name: "Work HTTPS", destination: {transport: "https", origin: "https://work.example"}});
+  }
+  assert.deepEqual(previous.seen, []);
+  // While the selected profile's Client is down, the previous destination is not shown in its place.
+  for (const handle of Object.values(bridges(relaunched.settings, () => null))) {
+    assert.deepEqual(await (await handle(destinationRequest())).json(),
+      {profile_name: "Work HTTPS", destination: null, reason: "client_unavailable"});
+  }
+});
+
+test("the native Windows shell publishes no destination route", async () => {
+  const native = require("../../../../client/windows/native-desktop/console-protocol.cjs");
+  const handle = native.createConsoleHandler(assets, () => assert.fail("no endpoint"), undefined,
+    () => assert.fail("not routed to the Workspace"), null);
+  assert.equal((await handle(destinationRequest())).status, 404);
+});
