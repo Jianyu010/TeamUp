@@ -207,8 +207,12 @@ def wal_header_problem(db_path: Path) -> str | None:
     delete to start a new database. ``REPLACED``: the main file was emptied,
     removed or exchanged during the inspection and the WAL is gone. ``BUSY``
     and ``UNREADABLE``: the inspection could not finish, so nothing is known.
-    The inspection writes neither file, but its probe is a SQLite connection:
-    if another process empties the main file under it, SQLite removes the WAL.
+    The probe is a SQLite connection. Without a live connection it writes
+    neither file; beside one its passive checkpoint may copy committed frames
+    into the main file and never truncates or deletes the WAL. If another
+    process empties the main file under the probe, SQLite removes the WAL.
+    ``REPLACED`` knows the main file by device and inode number, so a file
+    rewritten in place in that instant passes for a clean last close.
     """
     db_path = Path(db_path)
     try:

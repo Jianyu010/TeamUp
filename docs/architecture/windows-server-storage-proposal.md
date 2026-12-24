@@ -224,7 +224,15 @@ absent main that the open may not create, and the zero-length refusal stated
 above. The check's frame count comes from a SQLite connection, so if another
 process empties the main file during the check SQLite may remove the WAL; the
 open is then refused with `database_replaced_during_inspection` and nothing
-is initialized. Copying a file over a database path in place is unsupported
+is initialized, unless the main file is again the same nonempty file when the
+check looks: same device and inode number, or merely nonempty where the
+volume reports no file index. A main file truncated and rewritten in place
+within that instant, or recreated under a reused inode number, cannot be told
+from a live connection's clean close, which also rewrites the main file, and
+the open goes ahead without the WAL's contents. Beside a live connection the
+check's passive checkpoint may copy committed WAL frames into the main file;
+otherwise the check writes neither file, and it never truncates or deletes
+the WAL itself. Copying a file over a database path in place is unsupported
 ([Damaged WAL header](../modules/server-backup.md#damaged-wal-header-554)).
 That check finds header damage only: a visible schema is still no guarantee
 that every later frame was recovered. Byte comparisons are
