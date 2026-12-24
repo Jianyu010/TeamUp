@@ -52,7 +52,7 @@ Protected paths and required checks are listed in [`.github/ci/policy.json`](../
 
 `3 · Linux UT` runs the Python tests in `tests/server/`, `tests/client/shared/`, `tests/client/windows-wsl/` and `tests/scripts/` (`ci` and `ops`). The WSL launcher and bridge run inside WSL, which is Linux, so this is their lane. A second step of the same job runs `node --test` on the Node tests under `tests/client/windows-wsl/desktop/`, `tests/client/windows/desktop/`, `tests/dashboards/` and `tests/server/`. `3 · Linux ST` runs `tests/integration/` and `tests/plugin/mcp/`. CI deselects macOS-specific tests on Linux. Run the macOS console and shared UI Node tests locally with `npm --prefix client/macos/desktop test`, and the macOS launcher tests with `pytest tests/client/macos`.
 
-Every test file is in a job's path or listed in `manual_tests` in `policy.json` with the reason no job runs it. A check in `3 · Linux UT` and `3 · Windows UT` fails when a new test file is in neither. See [Test files no job runs](contract.md#test-files-no-job-runs).
+Every test file either runs in a job or is listed in `manual_tests` in `policy.json` with the reason no job runs it and the command that runs it by hand. The list holds the macOS checks, including five files inside job paths whose every test carries the `macos` marker. A check in `3 · Linux UT` and `3 · Windows UT` fails when a new test file is in neither. See [Test files no job runs](contract.md#test-files-no-job-runs).
 
 ## Merge rules
 
