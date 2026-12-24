@@ -5772,6 +5772,24 @@
             }
           },
           {
+            "in": "query",
+            "name": "inactive_for",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maximum": 31536000,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Inactive For"
+            }
+          },
+          {
             "in": "header",
             "name": "authorization",
             "required": false,
@@ -6030,6 +6048,23 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/_TaskFinish"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "content": {
@@ -7883,6 +7918,33 @@
         "title"
       ],
       "title": "_TaskCreate",
+      "type": "object"
+    },
+    "_TaskFinish": {
+      "additionalProperties": false,
+      "description": "How a task ended (room-tasks.md#finish-input). Every field is optional.",
+      "properties": {
+        "expected_version": {
+          "exclusiveMinimum": 0.0,
+          "title": "Expected Version",
+          "type": "integer"
+        },
+        "outcome": {
+          "enum": [
+            "completed",
+            "stale",
+            "superseded"
+          ],
+          "title": "Outcome",
+          "type": "string"
+        },
+        "outcome_reason": {
+          "maxLength": 500,
+          "title": "Outcome Reason",
+          "type": "string"
+        }
+      },
+      "title": "_TaskFinish",
       "type": "object"
     },
     "_TaskProgress": {
