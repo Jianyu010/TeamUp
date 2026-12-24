@@ -683,31 +683,48 @@ def outcome_support_hint(name, arguments, code):
     """Say what to do when a peer that predates task outcomes refuses their fields.
 
     An older Server is reported by the Client as unsupported_capability. An older
-    local Client rejects the fields it does not know as a bare invalid_request.
+    local Client rejects the fields it does not know as a bare invalid_request,
+    which a current peer also returns for arguments that are wrong, so that case
+    is worded as a possibility and only offered for a request that is complete.
     """
     if code not in {"unsupported_capability", "invalid_request"}:
         return ""
+    certain = code == "unsupported_capability"
+    cause = (
+        " The Server predates"
+        if certain
+        else " If the arguments are valid, the local Client predates"
+    )
     if name == "teamup_list_tasks" and "inactive_for" in arguments:
         return (
-            " If the arguments are valid, the Server or the local Client predates the "
-            "inactive_for filter: list open tasks without it and compare each task's "
-            "timestamps yourself."
+            f"{cause} the inactive_for filter: list open tasks without it and compare "
+            "each task's timestamps yourself."
         )
-    if name != "teamup_finish_task" or not {
-        "outcome", "outcome_reason", "expected_version"
-    } & set(arguments):
+    if name != "teamup_finish_task":
         return ""
-    if arguments.get("outcome") == "completed":
+    outcome = arguments.get("outcome")
+    if outcome in {"stale", "superseded"}:
+        if not certain and not {"outcome_reason", "expected_version"} <= set(arguments):
+            return f" Closing a task as {outcome} needs outcome_reason and expected_version."
         return (
-            " If the arguments are valid, the Server or the local Client predates task "
-            "outcomes: finish again without outcome, outcome_reason and "
+            f"{cause} task outcomes and cannot record this close. Do not finish the "
+            "task without an outcome instead: leave it open and say in the room why "
+            "it should be closed."
+        )
+    if outcome == "completed":
+        return (
+            f"{cause} task outcomes: finish again without outcome, outcome_reason and "
             "expected_version. The task is then finished with no recorded outcome."
         )
-    return (
-        " If the arguments are valid, the Server or the local Client predates task "
-        "outcomes and cannot record this close. Do not finish the task without an "
-        "outcome instead: leave it open and say in the room why it should be closed."
-    )
+    if outcome is None and "outcome_reason" in arguments:
+        return " outcome_reason needs an outcome."
+    if outcome is None and "expected_version" in arguments:
+        return (
+            f"{cause} expected_version on a finish and cannot check it. Read the task "
+            "again, and finish without expected_version only if it is still as you "
+            "expect."
+        )
+    return ""
 
 
 def create_mcp(

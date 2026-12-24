@@ -586,28 +586,45 @@ def test_mcp_says_what_to_do_when_a_peer_predates_outcomes(monkeypatch):
 
             old_server = ("unsupported_capability", "The Server does not record task outcomes")
             old_client = ("invalid_request", "Invalid parameters")
-            for error in (old_server, old_client):
-                done = await text("teamup_finish_task", error, **target, outcome="completed")
-                assert done.startswith(f"{error[0]}: {error[1]}")
+            finish, listing = "teamup_finish_task", "teamup_list_tasks"
+            for error, cause in (
+                (old_server, "The Server predates"),
+                (old_client, "If the arguments are valid, the local Client predates"),
+            ):
+                done = await text(finish, error, **target, outcome="completed")
+                assert done.startswith(f"{error[0]}: {error[1]} {cause} task outcomes")
                 assert "finish again without outcome" in done
                 assert "no recorded outcome" in done
                 # A close that was not a completion is never turned into a plain finish.
-                stale = await text("teamup_finish_task", error, **target, **close)
+                stale = await text(finish, error, **target, **close)
+                assert f"{cause} task outcomes and cannot record this close" in stale
                 assert "Do not finish the task without an outcome" in stale
                 assert "leave it open" in stale
                 assert "finish again" not in stale
-                quiet = await text(
-                    "teamup_list_tasks", error, room_id=ROOM, status="open", inactive_for=60
-                )
+                # A version guard alone is not a close: the advice is to look again.
+                guarded = await text(finish, error, **target, expected_version=2)
+                assert f"{cause} expected_version on a finish" in guarded
+                assert "Read the task again" in guarded
+                assert "close" not in guarded and "leave it open" not in guarded
+                quiet = await text(listing, error, room_id=ROOM, status="open", inactive_for=60)
+                assert f"{cause} the inactive_for filter" in quiet
                 assert "list open tasks without it" in quiet
-            # Refusals that have nothing to do with outcomes are reported as before.
-            assert await text("teamup_finish_task", old_client, **target) == (
-                "invalid_request: Invalid parameters"
+            # An incomplete close is a mistake in the request, not an old peer.
+            for missing in ("outcome_reason", "expected_version"):
+                partial = {key: value for key, value in close.items() if key != missing}
+                assert await text(finish, old_client, **target, **partial) == (
+                    "invalid_request: Invalid parameters Closing a task as stale needs "
+                    "outcome_reason and expected_version."
+                )
+            assert await text(finish, old_client, **target, outcome_reason="Why") == (
+                "invalid_request: Invalid parameters outcome_reason needs an outcome."
             )
-            assert await text(
-                "teamup_finish_task", ("not_found", "Missing"), **target, **close
-            ) == "not_found: Missing"
-            assert await text("teamup_list_tasks", old_client, room_id=ROOM) == (
+            # Refusals that have nothing to do with outcomes are reported as before.
+            assert await text(finish, old_client, **target) == "invalid_request: Invalid parameters"
+            assert await text(finish, ("not_found", "Missing"), **target, **close) == (
+                "not_found: Missing"
+            )
+            assert await text(listing, old_client, room_id=ROOM) == (
                 "invalid_request: Invalid parameters"
             )
 

@@ -312,7 +312,7 @@ class RoomCommands[ActiveBinding: Binding]:
         if not queue:
             return
         try:
-            generation, supported, _ = await self._capabilities(binding)
+            generation, supported, task_outcomes = await self._capabilities(binding)
         except ClientError:
             return
         if generation is None:
@@ -331,6 +331,13 @@ class RoomCommands[ActiveBinding: Binding]:
                     continue
                 kind = command.request["kind"]
                 if kind not in supported:
+                    continue
+                if (
+                    kind == "finish_task"
+                    and not task_outcomes
+                    and any(key in command.request["parameters"] for key in FINISH_FIELDS)
+                ):
+                    # The Server no longer records outcomes: hold the close, never send it.
                     continue
                 try:
                     membership = (
@@ -393,13 +400,15 @@ class RoomCommands[ActiveBinding: Binding]:
                 raise _blocked(command) from None
             raise
         if (
-            command is None
-            and kind == "finish_task"
+            kind == "finish_task"
             and not task_outcomes
             and any(key in fields for key in FINISH_FIELDS)
         ):
             # Never fall back to a plain finish: that would turn a close as stale
-            # into what reads as a completion.
+            # into what reads as a completion. A stored close stays held, unsent,
+            # the same way a command the Server stopped accepting does.
+            if command is not None:
+                raise _blocked(command)
             raise ClientError(
                 "unsupported_capability",
                 "The Server does not record task outcomes; upgrade the Server.",

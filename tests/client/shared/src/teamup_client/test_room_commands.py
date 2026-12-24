@@ -398,6 +398,36 @@ def test_finish_with_an_outcome_carries_its_fields_and_replays_one_operation(tmp
     asyncio.run(scenario())
 
 
+def test_a_stored_close_is_held_when_the_server_stops_recording_outcomes(tmp_path):
+    """A queued close is never replayed to a Server that no longer advertises outcomes."""
+
+    async def scenario():
+        server = Server()
+        server.commands.append("finish_task")
+        server.task_outcomes = True
+        server.fail_after_commit = True
+        target = {"room_id": ROOM, "task_id": TASK}
+        with open_room_store(tmp_path / "client.sock") as store:
+            client = server.client(store)
+            with pytest.raises(ClientError):
+                await client.execute(Binding(), "finish_task", {**target, **CLOSE})
+            assert len(server.attempts) == 1
+            # The Server is rolled back to one without outcomes.
+            server.task_outcomes = False
+            await client.retry_pending(Binding())
+            with pytest.raises(ClientError) as raised:
+                await client.execute(Binding(), "finish_task", {**target, **CLOSE})
+            assert raised.value.code == "command_outcome_unknown"
+            assert len(server.attempts) == 1
+            # Once the Server records outcomes again, the same operation settles.
+            server.task_outcomes = True
+            assert await client.execute(Binding(), "finish_task", {**target, **CLOSE}) == server.task
+        assert len(server.attempts) == 2
+        assert len({attempt["operation_id"] for attempt in server.attempts}) == 1
+
+    asyncio.run(scenario())
+
+
 def test_acknowledgment_keeps_the_board_version_the_member_read(tmp_path):
     async def scenario():
         server = Server()
