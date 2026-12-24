@@ -27,6 +27,11 @@ def assert_private(path: Path) -> None:
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
 
+# A folder made by a plain mkdir is refused on both: on POSIX for its mode, on Windows because
+# it only inherits its access list (teamup_server.private_paths: private_path_acl_unsafe).
+NOT_PRIVATE = "private_path_" if WINDOWS else "destination directory must be private"
+
+
 @pytest.fixture
 def snapshot(tmp_path):
     source = tmp_path / "stored snapshot.sqlite3"
@@ -143,7 +148,7 @@ def test_rejects_shared_destination_directory(tmp_path, snapshot):
     )
 
     assert result.returncode != 0
-    assert "destination directory must be private" in result.stderr.lower()
+    assert NOT_PRIVATE in result.stderr.lower()
     assert not list(shared.iterdir())
 
 

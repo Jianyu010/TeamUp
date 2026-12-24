@@ -27,6 +27,11 @@ def assert_private(path: Path) -> None:
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
 
+# A folder made by a plain mkdir is refused on both: on POSIX for its mode, on Windows because
+# it only inherits its access list (teamup_server.private_paths: private_path_acl_unsafe).
+NOT_PRIVATE = "private_path_" if WINDOWS else "destination directory must be private"
+
+
 def run_snapshot(source: Path, destination: Path) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, str(SCRIPT), str(source), str(destination)],
@@ -125,7 +130,7 @@ def test_rejects_shared_staging_directory(tmp_path):
     result = run_snapshot(source, public / "snapshot.sqlite3")
 
     assert result.returncode != 0
-    assert "destination directory must be private" in result.stderr.lower()
+    assert NOT_PRIVATE in result.stderr.lower()
     assert list(public.iterdir()) == []
 
 
