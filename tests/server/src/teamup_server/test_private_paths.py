@@ -14,7 +14,7 @@ from teamup_server.private_paths import (
     require_private,
 )
 
-from tests._env import PROCESS_START_TIMEOUT, minimal_env
+from tests._env import PROCESS_START_TIMEOUT, minimal_env, real_home_values
 
 
 def test_created_directory_is_private(tmp_path):
@@ -1563,6 +1563,11 @@ UNTRUSTED = {
     "another-user": "S-1-5-21-11-22-33-1002",
     "longer-than-administrators": "S-1-5-32-544-1",
     "longer-than-system": "S-1-5-18-0",
+    "backup-operators": "S-1-5-32-551",
+    # As long as TrustedInstaller's SID, and a different service.
+    "another-service": "S-1-5-80-1-2-3-4-5",
+    # The account's own number in a different domain.
+    "same-number-elsewhere": "S-1-5-21-99-22-33-1001",
 }
 INHERIT_ONLY = 0x8
 # How an entry can be passed on: not at all, to files, to folders, to both.
@@ -1605,9 +1610,9 @@ def test_generic_rights_add_up():
 def test_each_right_to_change_a_parent_is_refused_alone(right, flags):
     mask = CHANGE_RIGHTS[right]
     assert _parent_refused(_ace(0, flags, mask, USERS))
-    # An entry that only reaches folders created later is refused as well.
-    if flags:
-        assert _parent_refused(_ace(0, flags | INHERIT_ONLY, mask, USERS))
+    # An entry that only reaches folders created later is refused as well,
+    # even one that says it is passed on to nothing.
+    assert _parent_refused(_ace(0, flags | INHERIT_ONLY, mask, USERS))
     # Reading beside it changes nothing, and the same right is fine for the account.
     assert _parent_refused(_ace(0, flags, mask | READ, USERS))
     assert not _parent_refused(_ace(0, flags, mask, ACCOUNT))
@@ -1663,6 +1668,95 @@ def test_only_the_account_the_process_runs_as_is_trusted_by_name():
 
 def _sid(text):
     return private_paths._sid_bytes(text)
+
+
+OWNERS = ["system", "administrators", "trusted-installer"]
+
+
+def _owner_refused(owner, account=ACCOUNT):
+    try:
+        private_paths._require_parent_owner(owner, account)
+    except PrivatePathError as failure:
+        assert failure.category == "private_path_acl_unsafe"
+        assert (failure.account, failure.owner) == (owner, True)
+        return True
+    return False
+
+
+@pytest.mark.parametrize("name", OWNERS)
+def test_each_trusted_owner_of_a_parent_is_accepted(name):
+    assert not _owner_refused(_sid(TRUSTED[name]))
+    assert not _owner_refused(_sid(TRUSTED[name]), account=b"")
+
+
+@pytest.mark.parametrize("name", [*UNTRUSTED, "creator-owner", "owner-rights"])
+def test_each_owner_of_a_parent_that_is_not_trusted_is_refused(name):
+    # The two placeholders are trusted in an entry and are never a real owner.
+    assert _owner_refused(_sid({**TRUSTED, **UNTRUSTED}[name]))
+
+
+def test_only_the_account_the_process_runs_as_may_own_a_parent_by_name():
+    other = _sid("S-1-5-21-11-22-33-1002")
+    assert not _owner_refused(ACCOUNT)
+    assert _owner_refused(ACCOUNT, account=other)
+    assert not _owner_refused(other, account=other)
+    with pytest.raises(PrivatePathError) as failure:
+        private_paths._require_parent_owner(ACCOUNT)
+    assert failure.value.category == "private_path_acl_unsafe"
+
+
+def test_a_parent_without_entries_still_needs_a_trusted_owner():
+    # An empty DACL grants nothing; the owner can still rewrite it.
+    assert private_paths._acl_entries(_acl()) == []
+    assert not _parent_refused()
+    assert _owner_refused(USERS)
+
+
+@pytest.mark.parametrize("text", [*TRUSTED.values(), *UNTRUSTED.values()])
+def test_a_binary_sid_becomes_its_text_form_again(text):
+    assert private_paths._sid_text(_sid(text)) == text
+
+
+def test_a_refusal_names_its_cause_only_when_asked():
+    interactive = _sid("S-1-5-4")
+    with pytest.raises(PrivatePathError) as caught:
+        private_paths._require_parent_acl(
+            private_paths._acl_entries(_acl(
+                _ace(0, 0x3, FULL, ADMINISTRATORS), _ace(0, 0, 0x40000, interactive),
+            )),
+            ACCOUNT,
+        )
+    failure = caught.value
+    assert (failure.account, failure.owner, failure.folder) == (interactive, False, "")
+    # The message stays the category, and nothing is added without a folder.
+    assert str(failure) == failure.describe() == "private_path_acl_unsafe"
+    failure.folder = "C:\\Data"
+    assert str(failure) == "private_path_acl_unsafe"
+    described = failure.describe()
+    assert described.startswith(
+        "private_path_acl_unsafe: folder C:\\Data can be changed by S-1-5-4"
+    )
+    if sys.platform != "win32":
+        assert described.endswith("S-1-5-4")
+
+    with pytest.raises(PrivatePathError) as caught:
+        private_paths._require_parent_owner(USERS, ACCOUNT)
+    caught.value.folder = "C:\\Data"
+    assert caught.value.describe().startswith(
+        "private_path_acl_unsafe: folder C:\\Data is owned by S-1-5-32-545"
+    )
+
+    # A refusal with a folder and no account names the folder alone.
+    plain = PrivatePathError("private_path_reparse")
+    assert (plain.account, plain.owner, plain.describe()) == (b"", False, "private_path_reparse")
+    plain.folder = "C:\\Link"
+    assert plain.describe() == "private_path_reparse: folder C:\\Link"
+    # An entry of an unknown kind has no account to name.
+    with pytest.raises(PrivatePathError) as caught:
+        private_paths._require_parent_acl(
+            private_paths._acl_entries(_acl(struct.pack("<BBHI", 4, 0, 8, 0))), ACCOUNT
+        )
+    assert caught.value.account == b""
 
 
 def test_the_entries_windows_gives_its_own_folders():
@@ -1941,12 +2035,166 @@ def test_an_inherit_only_generic_grant_reaches_a_folder_created_later(
     assert _ancestry_refused(child / "private")
 
 
+def _real_profile():
+    """The profile and local data folders of whoever runs the tests.
+
+    The test process's own variables point at a temporary home, so these are
+    the values it had before that.
+    """
+    real = real_home_values()
+    return Path(real["USERPROFILE"]), Path(real["LOCALAPPDATA"])
+
+
+def _describe_security(folder):
+    """The owner of a real folder, and each entry that grants a change right."""
+    owner, entries = private_paths._parent_security(folder)
+    changers = sorted({
+        private_paths._sid_text(sid)
+        for kind, _, mask, sid in entries
+        if sid and private_paths._file_rights(mask) & private_paths._DANGEROUS_ACCESS
+    })
+    return f"owner {private_paths._sid_text(owner)}; change rights {' '.join(changers)}"
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows ACL")
-def test_a_folder_under_the_users_own_profile_has_safe_parents():
-    # %LOCALAPPDATA%, its parents up to C:\Users, and nothing is created.
-    local = Path(os.environ["LOCALAPPDATA"])
-    assert local.is_dir()
-    private_paths._windows_ancestry(local / "teamup-752-not-created")
+def test_a_folder_under_the_users_real_profile_has_safe_parents(tmp_path, record_property):
+    # Nothing is created or changed in the real profile; the folders are only read.
+    profile, local = _real_profile()
+    assert local.is_dir() and profile.is_dir()
+    assert profile in local.parents
+    assert profile.parent.name.lower() == "users" and profile.parent.parent == Path(profile.anchor)
+    # Not the temporary home that the test process itself was given.
+    assert Path(os.environ["LOCALAPPDATA"]) != local
+    assert tmp_path.anchor != "" and profile not in tmp_path.parents
+    target = local / "TeamUp"
+    chain = [parent for parent in target.parents if parent != parent.parent]
+    assert chain[0] == local and chain[-1] == profile.parent and profile in chain
+    for folder in chain:
+        record_property(str(folder), _describe_security(folder))
+    for folder in chain:
+        owner, entries = private_paths._parent_security(folder)
+        private_paths._require_parent_acl(entries, private_paths._current_sid())
+        private_paths._require_parent_owner(owner, private_paths._current_sid())
+    # The documented location itself: %LOCALAPPDATA%\TeamUp.
+    private_paths._windows_ancestry(target)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows ACL")
+def test_the_real_program_data_folder_is_refused(record_property):
+    # The location the guide used to give (#662). Nothing is created there.
+    program_data = Path(os.environ.get("ProgramData", "C:\\ProgramData"))
+    assert program_data.is_dir()
+    record_property(str(program_data), _describe_security(program_data))
+    with pytest.raises(PrivatePathError) as failure:
+        private_paths._windows_ancestry(program_data / "TeamUp")
+    assert failure.value.category == "private_path_acl_unsafe"
+    assert failure.value.folder == str(program_data)
+    assert failure.value.account == private_paths._sid_bytes("S-1-5-32-545")
+    assert not failure.value.owner
+    assert failure.value.describe().startswith(
+        f"private_path_acl_unsafe: folder {program_data} can be changed by S-1-5-32-545"
+    )
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows ACL")
+def test_the_folders_the_tests_use_have_trusted_owners(tmp_path, record_property):
+    made = tmp_path / "made-by-the-test"
+    made.mkdir()
+    trusted = {
+        private_paths._current_sid(),
+        *(private_paths._sid_bytes(TRUSTED[name]) for name in OWNERS),
+    }
+    folders = [made, *(parent for parent in made.parents if parent != parent.parent)]
+    for folder in folders:
+        record_property(str(folder), _describe_security(folder))
+    for folder in folders:
+        assert private_paths._parent_security(folder)[0] in trusted, str(folder)
+    private_paths._windows_ancestry(made / "private")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows ACL")
+def test_a_real_parent_owned_by_an_untrusted_account_is_refused(tmp_path):
+    parent, private, _ = _parent_with(tmp_path)
+
+    def set_owner(sid):
+        return subprocess.run(
+            ["icacls", str(parent), "/setowner", f"*{sid}"],
+            check=False, capture_output=True, env=minimal_env(), text=True,
+        )
+
+    changed = set_owner("S-1-5-32-545")
+    users = private_paths._sid_bytes("S-1-5-32-545")
+    if changed.returncode != 0 or private_paths._parent_security(parent)[0] != users:
+        # Giving a folder to another account needs a privilege this run lacks.
+        # The rule itself is covered on every platform by the owner tests above.
+        pytest.skip("cannot give a folder to another account without elevation")
+    try:
+        with pytest.raises(PrivatePathError) as failure:
+            private_paths._windows_ancestry(private)
+        assert failure.value.category == "private_path_acl_unsafe"
+        assert (failure.value.folder, failure.value.account, failure.value.owner) == (
+            str(parent), users, True,
+        )
+    finally:
+        restored = set_owner(private_paths._current_sid_string())
+    assert restored.returncode == 0, restored.stderr
+    private_paths._windows_ancestry(private)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows ACL")
+def test_a_real_parent_owned_by_someone_other_than_the_process_is_refused(
+    tmp_path, monkeypatch
+):
+    # No privilege is needed: the folder stays with the user who runs the
+    # tests, and the check is told the process runs as somebody else.
+    parent, private, safe = _parent_with(tmp_path)
+    user = private_paths._current_sid()
+    taken = subprocess.run(
+        ["icacls", str(parent), "/setowner", f"*{private_paths._current_sid_string()}"],
+        check=False, capture_output=True, env=minimal_env(), text=True,
+    )
+    assert taken.returncode == 0, taken.stderr
+    assert private_paths._parent_security(parent)[0] == user
+    # Only SYSTEM and Administrators have entries, so the entries pass for anyone.
+    _set_dacl(parent, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
+    try:
+        private_paths._windows_ancestry(private)
+        with monkeypatch.context() as patch:
+            patch.setattr(private_paths, "_current_sid", lambda: ACCOUNT)
+            with pytest.raises(PrivatePathError) as failure:
+                private_paths._windows_ancestry(private)
+        assert failure.value.category == "private_path_acl_unsafe"
+        assert (failure.value.folder, failure.value.account, failure.value.owner) == (
+            str(parent), user, True,
+        )
+        assert f"folder {parent} is owned by " in failure.value.describe()
+    finally:
+        _set_dacl(parent, safe)
+    private_paths._windows_ancestry(private)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows ACL")
+@pytest.mark.parametrize("command", ["provision", "verify"])
+def test_provision_and_verify_name_the_folder_and_account_that_refuse(tmp_path, command):
+    parent, private, safe = _parent_with(tmp_path)
+    target = private if command == "verify" else parent / "fresh"
+    _set_dacl(parent, f"{safe}(A;;0x40000;;;S-1-5-4)")
+    result = subprocess.run(
+        [sys.executable, "-m", "teamup_server.main", command, "--path", str(target)],
+        check=False, capture_output=True, env=minimal_env(), text=True,
+    )
+    assert result.returncode != 0
+    assert (
+        f"private_path_acl_unsafe: folder {parent} can be changed by S-1-5-4" in result.stderr
+    ), result.stderr
+    assert not (parent / "fresh").exists()
+    # A database-opening command gives the category alone.
+    with pytest.raises(PrivatePathError) as failure:
+        require_private(private)
+    assert str(failure.value) == "private_path_acl_unsafe"
+    assert failure.value.folder == str(parent)
+    name = private_paths._account_name(private_paths._sid_bytes("S-1-5-4"))
+    assert name and failure.value.describe().endswith(f"S-1-5-4 ({name})")
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows file attributes")

@@ -44,13 +44,34 @@ _SIDECAR_RETRY_PAUSE = 0.02
 
 
 class PrivatePathError(Exception):
-    """A stable private-path refusal. The message is a category, not a path."""
+    """A stable private-path refusal. The message is a category, not a path.
 
-    def __init__(self, category: str):
+    A refused Windows parent folder also records its cause: ``folder``, and for
+    an owner or an entry the binary SID in ``account``. Only ``describe`` puts
+    them into text, and only ``provision`` and ``verify`` print that.
+    """
+
+    def __init__(self, category: str, *, account: bytes = b"", owner: bool = False):
         if category not in CATEGORIES:
             category = "private_path_unsupported"
         self.category = category
+        self.folder = ""
+        self.account = account
+        self.owner = owner
         super().__init__(category)
+
+    def describe(self) -> str:
+        """The category, then the folder and account that caused it when known."""
+        if not self.folder:
+            return self.category
+        text = f"{self.category}: folder {self.folder}"
+        if self.account:
+            who = _sid_text(self.account)
+            name = _account_name(self.account)
+            if name:
+                who = f"{who} ({name})"
+            text += f" is owned by {who}" if self.owner else f" can be changed by {who}"
+        return text
 
 
 # The storage check runs several times for each write. It compares binary SIDs and
@@ -74,6 +95,19 @@ def _sid_bytes(text: str) -> bytes:
         + int(authority).to_bytes(6, "big")
         + struct.pack(f"<{len(rest)}I", *map(int, rest))
     )
+
+
+def _sid_text(sid: bytes) -> str:
+    """The text form of a binary SID that ``_read_sid`` accepted."""
+    parts = struct.unpack_from(f"<{sid[1]}I", sid, 8)
+    return "-".join(map(str, ("S", sid[0], int.from_bytes(sid[2:8], "big"), *parts)))
+
+
+def _account_name(sid: bytes) -> str:
+    """The name Windows has for ``sid``, or nothing. Never raises."""
+    if sys.platform == "win32":
+        return _windows_account_name(sid)
+    return ""
 
 
 def _read_sid(raw: bytes) -> bytes:
@@ -135,10 +169,12 @@ _GENERIC_FILE_RIGHTS = (
 # TrustedInstaller owns the operating system's folders. CREATOR OWNER names
 # whoever creates a child, which only a trusted account may do; OWNER RIGHTS
 # names the owner, who may rewrite the entries with or without it.
-_TRUSTED_SIDS = frozenset(map(_sid_bytes, (
+_TRUSTED_OWNERS = frozenset(map(_sid_bytes, (
     "S-1-5-18",
     "S-1-5-32-544",
     "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
+)))
+_TRUSTED_SIDS = _TRUSTED_OWNERS | frozenset(map(_sid_bytes, (
     "S-1-3-0",
     "S-1-3-4",
 )))
@@ -174,9 +210,19 @@ def _require_parent_acl(
                 and sid not in _TRUSTED_SIDS
                 and _file_rights(mask) & _DANGEROUS_ACCESS
             ):
-                raise PrivatePathError("private_path_acl_unsafe")
+                raise PrivatePathError("private_path_acl_unsafe", account=sid)
         elif kind not in _NOT_GRANTING_ACE_TYPES:
             raise PrivatePathError("private_path_acl_unsafe")
+
+
+def _require_parent_owner(owner: bytes, account: bytes = b"") -> None:
+    """Refuse a parent folder whose owner is not trusted.
+
+    An owner may rewrite the entries whatever they say. CREATOR OWNER and
+    OWNER RIGHTS stand for an owner in an entry and are never one themselves.
+    """
+    if owner != account and owner not in _TRUSTED_OWNERS:
+        raise PrivatePathError("private_path_acl_unsafe", account=owner, owner=True)
 
 
 def _posix_private(path: Path, *, directory: bool) -> None:
@@ -364,6 +410,28 @@ if sys.platform == "win32":
     _advapi32.ConvertSidToStringSidW.argtypes = [
         ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR)
     ]
+    _advapi32.LookupAccountSidW.argtypes = [
+        wintypes.LPCWSTR, ctypes.c_void_p, wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD), wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(ctypes.c_int),
+    ]
+    _advapi32.LookupAccountSidW.restype = wintypes.BOOL
+
+    def _windows_account_name(sid: bytes) -> str:
+        try:
+            name = ctypes.create_unicode_buffer(256)
+            domain = ctypes.create_unicode_buffer(256)
+            name_size, domain_size = wintypes.DWORD(256), wintypes.DWORD(256)
+            use = ctypes.c_int()
+            if not _advapi32.LookupAccountSidW(
+                None, ctypes.create_string_buffer(sid, len(sid)), name,
+                ctypes.byref(name_size), domain, ctypes.byref(domain_size),
+                ctypes.byref(use),
+            ):
+                return ""
+        except (OSError, ValueError, TypeError, ctypes.ArgumentError):
+            return ""
+        return f"{domain.value}\\{name.value}" if domain.value else name.value
 
     def _sid_string(sid: ctypes.c_void_p) -> str:
         string = wintypes.LPWSTR()
@@ -414,36 +482,49 @@ if sys.platform == "win32":
         size = int.from_bytes(ctypes.string_at(acl, 8)[2:4], "little")
         return _acl_entries(ctypes.string_at(acl, size))
 
+    def _parent_security(parent: Path) -> tuple[bytes, list[tuple[int, int, int, bytes]]]:
+        """The owner and the permission entries of a parent folder."""
+        attributes = _kernel32.GetFileAttributesW(str(parent))
+        if attributes == 0xFFFFFFFF:
+            raise PrivatePathError("private_path_acl_unavailable")
+        if attributes & _FILE_ATTRIBUTE_REPARSE_POINT:
+            raise PrivatePathError("private_path_reparse")
+        owner = ctypes.c_void_p()
+        dacl = ctypes.c_void_p()
+        descriptor = ctypes.c_void_p()
+        status = _advapi32.GetNamedSecurityInfoW(
+            str(parent), _SE_FILE_OBJECT,
+            _OWNER_SECURITY_INFORMATION | _DACL_SECURITY_INFORMATION,
+            ctypes.byref(owner), None, ctypes.byref(dacl), None,
+            ctypes.byref(descriptor),
+        )
+        if status != 0 or not owner or not dacl or not descriptor:
+            if descriptor:
+                _kernel32.LocalFree(descriptor)
+            raise PrivatePathError("private_path_acl_unavailable")
+        try:
+            present = wintypes.BOOL()
+            defaulted = wintypes.BOOL()
+            acl = ctypes.c_void_p()
+            if not _advapi32.GetSecurityDescriptorDacl(
+                descriptor, ctypes.byref(present), ctypes.byref(acl),
+                ctypes.byref(defaulted),
+            ) or not present.value or not acl:
+                raise PrivatePathError("private_path_acl_unsafe")
+            return _sid_at(owner), _acl_at(acl)
+        finally:
+            _kernel32.LocalFree(descriptor)
+
     def _windows_ancestry(path: Path) -> None:
         parent = Path(path).parent
         while parent != parent.parent:
-            attributes = _kernel32.GetFileAttributesW(str(parent))
-            if attributes == 0xFFFFFFFF:
-                raise PrivatePathError("private_path_acl_unavailable")
-            if attributes & _FILE_ATTRIBUTE_REPARSE_POINT:
-                raise PrivatePathError("private_path_reparse")
-            descriptor = ctypes.c_void_p()
-            dacl = ctypes.c_void_p()
-            status = _advapi32.GetNamedSecurityInfoW(
-                str(parent), _SE_FILE_OBJECT, _DACL_SECURITY_INFORMATION,
-                None, None, ctypes.byref(dacl), None, ctypes.byref(descriptor),
-            )
-            if status != 0 or not dacl or not descriptor:
-                if descriptor:
-                    _kernel32.LocalFree(descriptor)
-                raise PrivatePathError("private_path_acl_unavailable")
             try:
-                present = wintypes.BOOL()
-                defaulted = wintypes.BOOL()
-                acl = ctypes.c_void_p()
-                if not _advapi32.GetSecurityDescriptorDacl(
-                    descriptor, ctypes.byref(present), ctypes.byref(acl),
-                    ctypes.byref(defaulted),
-                ) or not present.value or not acl:
-                    raise PrivatePathError("private_path_acl_unsafe")
-                _require_parent_acl(_acl_at(acl), _current_sid())
-            finally:
-                _kernel32.LocalFree(descriptor)
+                owner, entries = _parent_security(parent)
+                _require_parent_acl(entries, _current_sid())
+                _require_parent_owner(owner, _current_sid())
+            except PrivatePathError as failure:
+                failure.folder = str(parent)
+                raise
             parent = parent.parent
 
     def _windows_handle_info(handle) -> _BY_HANDLE_FILE_INFORMATION:
