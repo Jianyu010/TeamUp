@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 import textwrap
@@ -127,8 +128,9 @@ def test_a_missing_or_unreadable_outcome_file_is_refused(tmp_path):
         "t.py::test[D:\\a\\_temp\\pytest-0\\x]",
         "t.py::test[/var/folders/ab/x]",
         "t.py::test[/tmp/tmpab12cd]",
+        "t.py::test[D:\\tu-ci-tests\\tmpab12cd\\x]",
     ],
-    ids=["appdata-temp", "pytest-of", "runner-temp", "var-folders", "mkdtemp"],
+    ids=["appdata-temp", "pytest-of", "runner-temp", "var-folders", "mkdtemp", "fast-drive"],
 )
 def test_a_node_id_with_a_runtime_temporary_path_is_flagged(node):
     assert pytest_outcomes.platform_specific([node, "t.py::fine[a/b]"]) == [node]
@@ -258,6 +260,31 @@ def test_the_windows_steps_use_the_shared_options_and_fit_the_job_limit():
     assert windows.count("    timeout-minutes: 30\n") == 8
     assert windows.count("        timeout-minutes: 20\n") == 8
     assert windows.count("        timeout-minutes: 5\n") == 8
+
+
+def test_the_fast_drive_holds_a_private_folder_for_later_steps(tmp_path, monkeypatch, capsys):
+    env = tmp_path / "env"
+    monkeypatch.setenv("GITHUB_ENV", str(env))
+    monkeypatch.setattr(windows_pytest, "FAST_DRIVE", tmp_path / "missing")
+    assert windows_pytest.main(["use-fast-drive"]) == 0
+    assert "::warning::" in capsys.readouterr().out
+    assert not env.exists()
+
+    monkeypatch.setattr(windows_pytest, "FAST_DRIVE", tmp_path)
+    assert windows_pytest.main(["use-fast-drive"]) == 0
+    folder = tmp_path / "tu-ci-tests"
+    assert folder.is_dir()
+    assert env.read_text(encoding="utf-8") == f"TEMP={folder}\nTMP={folder}\n"
+
+
+def test_every_windows_pytest_job_keeps_its_files_on_the_faster_drive():
+    workflow = (ROOT / ".github/workflows/pr.yml").read_text(encoding="utf-8")
+    jobs = re.split(r"\n  (?=[\w-]+:\n)", workflow)[1:]
+    tested = [job for job in jobs if job.startswith("windows-") and "python -m pytest" in job]
+    assert len(tested) == 8
+    for job in tested:
+        drive = job.index("python -m scripts.ci.windows_pytest use-fast-drive")
+        assert job.index("uv sync") < drive < job.index("python -m pytest"), job[:40]
 
 
 def test_coverage_lists_every_uncovered_node_on_its_own_line(tmp_path, capsys, monkeypatch):

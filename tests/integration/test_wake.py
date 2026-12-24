@@ -25,7 +25,7 @@ from test_loop import (
 )
 
 from tests._dsh_receiver import DshReceiver, DshSession
-from tests._env import assert_isolated_drivers, minimal_env
+from tests._env import allow, assert_isolated_drivers, minimal_env
 from tests._source import CLIENT_PYTHONPATH
 
 
@@ -137,7 +137,7 @@ class InstallDeveloper(Developer):
 
 async def until(predicate, timeout=8):
     with dump_if_slow("a wake wait"):
-        async with asyncio.timeout(timeout):
+        async with asyncio.timeout(allow(timeout)):
             while not (value := predicate()):
                 await asyncio.sleep(0.05)
     return value
@@ -157,6 +157,15 @@ def harness_states(developer):
     path = developer.socket_path.with_name(f"{developer.socket_path.name}.notices.sqlite3")
     with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as db:
         return dict(db.execute("SELECT message_id, harness_state FROM notices"))
+
+
+def desktop_states(developer):
+    """Each notice's event, message, desktop state and attempts, for a failure report."""
+    path = developer.socket_path.with_name(f"{developer.socket_path.name}.notices.sqlite3")
+    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as db:
+        return db.execute(
+            "SELECT event_id, message_id, state, attempts FROM notices ORDER BY event_id"
+        ).fetchall()
 
 
 async def register_sender(sender, room_name):
@@ -207,7 +216,11 @@ async def check_sibling_wakes(sender, room_id, developer, siblings):
             )
         )
 
-        await until(lambda: len(previews()) >= len(notices))
+        try:
+            await until(lambda: len(previews()) >= len(notices))
+        except TimeoutError as error:
+            error.add_note(f"recorded {len(previews())} of {len(notices)}: {desktop_states(developer)}")
+            raise
         assert sorted(previews()) == sorted(notices)
         for i, (session, agent, _) in enumerate(siblings):
             frames = session.received[offsets[i]:]

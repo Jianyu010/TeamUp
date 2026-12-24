@@ -29,17 +29,16 @@ from test_loop import (
 )
 from test_wake import InstallDeveloper, complete_denied, until
 
+from tests._recorder import APPEND
 from tests._source import MCP_PYTHONPATH
 
-FAKE_CODEX = """\
-import json, sys
+FAKE_CODEX = APPEND + """\
 from pathlib import Path
 here = Path(sys.argv[0]).parent
 if sys.argv[1:] == ["queue", "--help"]:
     print("Usage: codex queue [--resume] --thread ID --message TEXT")
     sys.exit(0)
-with open(here / "codex-calls.jsonl", "a") as log:
-    log.write(json.dumps(sys.argv[1:]) + "\\n")
+append(here / "codex-calls.jsonl", sys.argv[1:])
 exit_file = here / "codex-exit"
 sys.exit(int(exit_file.read_text()) if exit_file.exists() else 0)
 """

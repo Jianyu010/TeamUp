@@ -223,7 +223,10 @@ def _await_ready(client, process, timeout, dump_trigger=None):
         assert response.status_code == 401
         return
     if process.poll() is not None:
-        pytest.fail(f"Server exited on startup: {server_stderr(process)}")
+        pytest.fail(
+            f"Server exited on startup: {server_stderr(process)}\n"
+            f"Exit status: {process.returncode} ({process.returncode:#x})"
+        )
     pytest.fail(
         f"Server did not start within {timeout:g} seconds "
         f"(last probe error: {last_error or 'none'})\n"

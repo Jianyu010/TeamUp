@@ -39,7 +39,8 @@ def test_a_file_that_is_briefly_in_use_only_delays_the_removal(tmp_path, capsys)
         timer.start()
         remove_folder(root)
         timer.join()
-        assert time.monotonic() - started >= 0.5
+        # The Windows clock moves in steps of about 16 ms, so 0.5 s can measure a little less.
+        assert time.monotonic() - started >= 0.45
     assert not root.exists()
     assert capsys.readouterr().err == ""
 
