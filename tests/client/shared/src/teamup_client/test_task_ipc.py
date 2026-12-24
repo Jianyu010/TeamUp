@@ -558,6 +558,19 @@ def test_mcp_task_schemas_and_guidance():
         assert text in instructions
 
 
+def test_the_outcome_hint_survives_malformed_arguments():
+    """The hint runs while an error is being reported, so it must not raise one itself."""
+    from teamup_mcp.main import outcome_support_hint
+
+    finish, listing = "teamup_finish_task", "teamup_list_tasks"
+    for code in ("unsupported_capability", "invalid_request"):
+        for outcome in (["stale"], {"value": "stale"}, 7, True):
+            assert outcome_support_hint(finish, {"outcome": outcome}, code) == ""
+        for arguments in (None, [], "stale"):
+            assert outcome_support_hint(finish, arguments, code) == ""
+            assert outcome_support_hint(listing, arguments, code) == ""
+
+
 def test_mcp_says_what_to_do_when_a_peer_predates_outcomes(monkeypatch):
     """An older Server or local Client refuses the new fields; the agent is told the next step."""
     from mcp.shared.memory import create_connected_server_and_client_session

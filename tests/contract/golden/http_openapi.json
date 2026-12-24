@@ -7925,44 +7925,23 @@
       "description": "How a task ended (room-tasks.md#finish-input). Every field is optional.",
       "properties": {
         "expected_version": {
-          "anyOf": [
-            {
-              "exclusiveMinimum": 0.0,
-              "type": "integer"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "title": "Expected Version"
+          "exclusiveMinimum": 0.0,
+          "title": "Expected Version",
+          "type": "integer"
         },
         "outcome": {
-          "anyOf": [
-            {
-              "enum": [
-                "completed",
-                "stale",
-                "superseded"
-              ],
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
+          "enum": [
+            "completed",
+            "stale",
+            "superseded"
           ],
-          "title": "Outcome"
+          "title": "Outcome",
+          "type": "string"
         },
         "outcome_reason": {
-          "anyOf": [
-            {
-              "maxLength": 500,
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "title": "Outcome Reason"
+          "maxLength": 500,
+          "title": "Outcome Reason",
+          "type": "string"
         }
       },
       "title": "_TaskFinish",

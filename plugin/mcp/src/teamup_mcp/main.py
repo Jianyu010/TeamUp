@@ -689,6 +689,8 @@ def outcome_support_hint(name, arguments, code):
     """
     if code not in {"unsupported_capability", "invalid_request"}:
         return ""
+    if not isinstance(arguments, dict):
+        return ""
     certain = code == "unsupported_capability"
     cause = (
         " The Server predates"
@@ -705,7 +707,8 @@ def outcome_support_hint(name, arguments, code):
     if name != "teamup_finish_task":
         return ""
     outcome = arguments.get("outcome")
-    if outcome in {"stale", "superseded"}:
+    # A tuple, not a set: a malformed outcome such as a list cannot be hashed.
+    if outcome in ("stale", "superseded"):
         if not certain and not {"outcome_reason", "expected_version"} <= set(arguments):
             return f" Closing a task as {outcome} needs outcome_reason and expected_version."
         return (

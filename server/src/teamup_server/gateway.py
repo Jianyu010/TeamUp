@@ -541,8 +541,19 @@ class _CommandTaskProgress(_CommandTask, _TaskProgress):
     pass
 
 
+def _finish_fields_without_null(schema: dict) -> None:
+    # The fields may be left out but never sent as null, and the schema says so.
+    for name in ("outcome", "outcome_reason", "expected_version"):
+        field = schema["properties"][name]
+        kept = [choice for choice in field.pop("anyOf") if choice != {"type": "null"}]
+        field.pop("default", None)
+        field.update(kept[0] if len(kept) == 1 else {"anyOf": kept})
+
+
 class _TaskFinish(_Body):
     """How a task ended (room-tasks.md#finish-input). Every field is optional."""
+
+    model_config = ConfigDict(extra="forbid", json_schema_extra=_finish_fields_without_null)
 
     outcome: Literal["completed", "stale", "superseded"] | None = None
     outcome_reason: _TaskOutcomeReason | None = None
