@@ -343,6 +343,26 @@ def test_gate_failures_follow_required_checks_and_the_latest_review() -> None:
     }
 
 
+def test_a_cancelled_check_is_labelled_until_a_newer_run_replaces_it() -> None:
+    """GitHub reports a job that hit its time limit as cancelled, and the gate blocks on it."""
+    timed_out = {
+        "id": 1,
+        "name": "3 · Windows ST",
+        "status": "completed",
+        "conclusion": "cancelled",
+        "started_at": "2026-01-01T00:00:00Z",
+        "workflow": ".github/workflows/pr.yml pull_request",
+        "workflow_run_id": 1,
+    }
+    assert labels.gate_failures([timed_out], []) == {"gate/windows-st-failed"}
+    newer = timed_out | {"id": 2, "workflow_run_id": 2, "started_at": None}
+    for change in (
+        {"status": "queued", "conclusion": None},
+        {"status": "completed", "conclusion": "success"},
+    ):
+        assert labels.gate_failures([newer | change, timed_out], []) == set()
+
+
 def test_plan_pr_adds_and_clears_only_what_it_manages() -> None:
     add, remove = labels.plan_pr(
         ["gate/linux-ut-failed", "pr/hold", "type/docs"],
