@@ -455,6 +455,43 @@ def test_a_queued_close_ends_refused_when_the_server_stops_recording_outcomes(tm
     asyncio.run(scenario())
 
 
+def test_a_close_another_process_claimed_is_not_reported_as_refused(tmp_path):
+    """Two Client processes share the store; the one that loses the claim claims nothing."""
+
+    async def scenario():
+        server = Unreachable()
+        queue_unsent_close(server)
+        target = {"room_id": ROOM, "task_id": TASK}
+        socket_path = tmp_path / "client.sock"
+        with open_room_store(socket_path) as store, pytest.raises(ClientError):
+            await server.client(store).execute(Binding(), "finish_task", {**target, **CLOSE})
+        server.offline = False
+        server.task_outcomes = False
+        with open_room_store(socket_path) as store:
+            claim = store.mark_command_dispatch
+            claims = []
+
+            def lose_the_claim(command, **options):
+                # The other process claims the command between this one's read and its claim.
+                claims.append(claim(command, **options))
+                return False
+
+            store.mark_command_dispatch = lose_the_claim
+            client = server.client(store)
+            with pytest.raises(ClientError) as lost:
+                await client.execute(Binding(), "finish_task", {**target, **CLOSE})
+            # It may be on its way from the other process: unknown, not refused.
+            assert (lost.value.code, claims) == ("command_outcome_unknown", [True])
+            store.mark_command_dispatch = claim
+            # The command is still the other process's: not ended, and never sent from here.
+            with pytest.raises(ClientError) as held:
+                await client.execute(Binding(), "finish_task", {**target, **CLOSE})
+            assert held.value.code == "command_outcome_unknown"
+            assert not server.attempts
+
+    asyncio.run(scenario())
+
+
 def test_the_reconnect_retry_alone_ends_a_queued_close(tmp_path):
     async def scenario():
         server = Unreachable()

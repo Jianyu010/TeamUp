@@ -637,13 +637,16 @@ class RoomCommands[ActiveBinding: Binding]:
         A close that was never dispatched is recorded as refused, so the room's queue
         moves on and the same request can start afresh once the Server records
         outcomes. One that was dispatched may have committed: it is blocked, and its
-        caller is told the outcome is unknown.
+        caller is told the outcome is unknown. So is the caller that loses the claim
+        to another Client process, which may be sending the command: this process
+        then writes nothing and leaves the command to the one that holds it.
         """
         if command.attempts:
             self._store.block_command(command.operation_id)
             return _blocked(command)
-        if self._store.mark_command_dispatch(command):
-            self._store.reject_command(command.operation_id, "unsupported_capability")
+        if not self._store.mark_command_dispatch(command):
+            return ClientError("command_outcome_unknown", "The room command outcome is unknown")
+        self._store.reject_command(command.operation_id, "unsupported_capability")
         return _outcomes_unsupported()
 
     def _block_if_denied(self, command: StoredCommand, failure: ClientError) -> None:
