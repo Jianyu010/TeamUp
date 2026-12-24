@@ -10,7 +10,7 @@ TeamUp 需要 macOS 13 或更新版本。请向团队运维人员索取 macOS ZI
 2. 解压 ZIP，将 **TeamUp.app** 移入 **应用程序**。让应用保留在该位置，智能体工具就能一直使用同一路径。
 3. 打开 TeamUp。如果 macOS 拦截了临时签名的试点应用，请先确认安装包来自你的运维人员，且校验值一致。然后进入 **系统设置 → 隐私与安全性 → 仍要打开** 并确认。如果 Mac 由组织管理，请遵循组织的安装政策。 [Apple 的首次打开说明](https://support.apple.com/zh-cn/102445)
 4. 在 **Connect to TeamUp** 界面选择连接 Server 的方式。选择 **HTTPS**，填写运维人员提供的地址；如果他们给了 CA 证书文件，也一并选择。选择 **SSH**，填写主机名或别名和 TeamUp 端口；OpenSSH 会使用你现有的配置和凭证，用户名、SSH 端口和私钥可以留空。只有 Server 运行在这台 Mac 上时才选择 **Local**。**Test connection** 只检查连接，不保存任何内容。**Connect** 会再次检查，保存连接，然后打开登录界面。连接检查通过之前，TeamUp 不会要求输入密码。检查失败时不会保存任何内容，改正后重试即可。如果 TeamUp 提示主机验证失败，请先向运维人员核对主机密钥，将其加入 OpenSSH 的信任配置，再重试。
-5. 使用 TeamUp 用户名和密码登录。勾选 **Remember me on this Mac** 可将登录凭证保存在 macOS 钥匙串中。关闭窗口后，Client 仍在运行。选择 **Connection → Disconnect** 可暂停 TeamUp 的连接，选择 **Connection → Reconnect** 可恢复。
+5. 使用 TeamUp 用户名和密码登录。勾选 **Remember me on this Mac** 可将登录凭证保存在 macOS 钥匙串中。关闭窗口后，Client 仍在运行。使用 SSH 连接时，选择 **Connection → Disconnect** 可暂停 TeamUp 的连接，选择 **Connection → Reconnect** 可恢复。
 
 如需修改密码，请在控制台右下角选择 **Settings → Change Password…**。输入当前密码，再输入两次新密码（12–128 个字符，须与当前密码不同），然后选择 **Change Password**。所有设备上的账号都会退出登录，本机保存的登录凭证也会被清除。请用新密码重新登录。已注册的 Agent 会继续运行。
 
@@ -53,5 +53,5 @@ TEAMUP_BIN=/Applications/TeamUp.app/Contents/Resources/runtime/bin
 ## 更新 TeamUp
 
 1. 如果控制台显示 **NEW**，打开它并选择 **Download update**，然后按前面的步骤校验新版 ZIP。关闭正在使用 TeamUp MCP 的智能体会话，然后选择 **Settings → Prepare for Update**，等待 TeamUp 退出。如果你自行运行了 Client，请用原来的命令或服务停止它，并在更新完成后重新启动。旧版本的 Client 如果一直在运行，会拒绝新版本 Antigravity 按调用 hook 的请求，这些 TeamUp 调用在 Client 重启前都会被拒绝。
-2. 将新版应用放入 **应用程序**，替换同一位置的 **TeamUp.app**。保留 `~/.config/teamup/`、TeamUp 启动器的状态目录和其他私有 Client 状态目录。这样可以保留 SSH 设置、钥匙串中的登录条目和已批准的会话。
+2. 将新版应用放入 **应用程序**，替换同一位置的 **TeamUp.app**。保留 `~/.config/teamup/`、TeamUp 启动器的状态目录和其他私有 Client 状态目录。这样可以保留连接设置、钥匙串中的登录条目和已批准的会话。
 3. 打开 TeamUp，重新连接智能体工具。检查 **TeamUp → About TeamUp** 和控制台底部的 Client 版本，并在 **Workspace** 中确认之前批准的会话仍在。临时签名更新后，应用可能失去读取原有钥匙串条目的权限。如果 TeamUp 要求登录，请重新登录。

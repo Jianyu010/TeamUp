@@ -30,7 +30,7 @@ The desktop app ships the Client's console assets and serves them inside the san
 
 ### Managed SSH connection
 
-When the selected profile is absent, TeamUp shows the [first-run connection screen](#first-run-connection-571), which offers HTTPS, SSH and Local. For SSH, the TeamUp port defaults to 8765 and targets IPv4 loopback on the SSH host. Enter a host or OpenSSH alias and, if needed, a user, an SSH port and an identity file. OpenSSH reads the current user's SSH configuration and uses known host keys and available credentials in batch mode. An unknown or changed key, authentication failure, and an unreachable remote TeamUp listener produce distinct setup errors. An operator provisions the SSH access, verified host key, and TeamUp account.
+When the selected profile is absent, TeamUp shows the [first-run connection screen](#first-run-connection-571), which offers HTTPS, SSH and Local on macOS and Windows (WSL2). The rest of this section describes the SSH forward that TeamUp.app manages on macOS. For SSH, the TeamUp port defaults to 8765 and targets IPv4 loopback on the SSH host. Enter a host or OpenSSH alias and, if needed, a user, an SSH port and an identity file. OpenSSH reads the current user's SSH configuration and uses known host keys and available credentials in batch mode. An unknown or changed key, authentication failure, and an unreachable remote TeamUp listener produce distinct setup errors. An operator provisions the SSH access, verified host key, and TeamUp account.
 
 The Client profile owner creates a private profile after a successful verified probe over a disposable forward. The first-run screen publishes it through the settings bridge. The installed runtime's desktop-only `connection-setup` command, which older renderers reach through `POST /api/connection/setup`, does the same for a host and TeamUp port only: it validates the destination and atomically creates the selected file using exclusive publication. The operation may be repeated after failure, and concurrent setup cannot replace the first saved profile. Existing profiles use their configured transport. A managed profile has `managed_ssh: {"host":"<OpenSSH destination>","remote_port":8765}` and a dedicated `server_socket`. The transport and destination are part of the remembered login scope. Open a managed profile in TeamUp.app. The terminal login and direct Server operations in `teamup-client members` are available with user-managed profiles. Agent IPC continues to use the profile's existing Client socket.
 
@@ -558,11 +558,17 @@ selected path, reports it; the bridge passes on exactly that object. An existing
 profile never produces this state, whatever its transport and whether or not
 its Server answers.
 
-On Windows (WSL2) the route exists only for this answer. With a profile present
-it returns HTTP 404, as before, and the renderer treats the connection as
-unmanaged. While the state is `setup_required` no Client is running: forwarded
-Console routes answer HTTP 503 `unavailable`, and `GET /api/destination` answers
-`reason: "setup_required"`. The native Windows shell does not publish
+On Windows (WSL2) the route exists only for this answer. It accepts an exact
+GET from the Console origin, without a query string. Once the launcher has
+returned a Client endpoint it answers HTTP 404, as before, and the renderer
+treats the connection as unmanaged for the life of the page. If the launcher
+fails, it answers HTTP 503 `unavailable`, so the renderer asks again and a
+later launch can still show the screen. While the state is `setup_required` no
+Client is running: forwarded Console routes, `GET /api/workspace` included,
+answer HTTP 503 `unavailable` (not `client_startup_failed`, whose message would
+compete with the screen), and `GET /api/destination` answers
+`reason: "setup_required"`. The renderer waits 6.5 seconds for this route; a
+slower first launch shows the usual connecting state until the next poll. The native Windows shell does not publish
 `/api/connection` and never shows this screen.
 
 #### The screen
@@ -581,6 +587,10 @@ Local is the supported loopback HTTP profile. It grants no identity: the person
 still signs in with a provisioned account. Automatic local provisioning is a
 separate feature (#574).
 
+A choice appears only when its form is listed. When the list is empty, because
+the helper could not be run, the screen says to install or update the TeamUp
+Client runtime and offers **Try again**.
+
 The screen has no username or password field and sends nothing to
 `/api/login`. It does not render a form field of type `password`.
 **Test connection** sends settings `test`. **Connect** sends settings `save`.
@@ -591,19 +601,37 @@ destination) before anything is stored.
 
 When the original profile is selected, **Connect** sends
 `{"op":"save","id":"default","provider":…,"fields":…}`. The request carries no
-`name` and no credential.
+`name` and no credential. **Test connection** sends `test` without an `id`.
 
 1. The bridge validates the provider and field names exactly as for any `save`.
+   It answers `invalid_request` unless the entry this desktop process runs is
+   the original one, and always on a host that offers no connection types
+   (native Windows). This check comes before the shortcuts that an ordinary
+   `save` applies to the running entry.
 2. It invokes the helper's `setup` operation with the bridge's own base path.
    The renderer never supplies a path.
-3. The helper validates the draft, probes it, and then publishes the original
-   profile by exclusive creation. Its sockets live in a private
-   `.teamup-<digest>/` directory beside the profile, the layout that
-   `connection-setup` already uses. The directory is created with owner-only
-   access; a directory that exists and is not private is refused.
-4. On `{"state":"ready"}` the bridge selects the original entry (it writes the
-   catalog only if another entry was selected), sets its switching latch and
-   relaunches. It answers `{"state":"switching"}`.
+3. The helper expands `~`, refuses a path that is not absolute, and refuses
+   with `profile_exists` before probing if anything exists at the path. It
+   validates the draft and probes it. Then the Client configuration owner
+   (`teamup_client._config`) publishes the original profile by exclusive
+   creation, through one function for all three transports. The profile's
+   sockets are named in a private `.teamup-<digest>/` directory beside it, the
+   layout `connection-setup` already uses, with the digest taken from the
+   resolved parent directory and the file name. The helper does not create
+   that directory; the launcher and the Client create it, as they do today. If
+   it already exists it must be a private directory of the current user, and
+   it must not hold a Client socket that still accepts connections
+   (`client_running`): that Client belongs to a deleted profile at the same
+   path, and the desktop would attach to it and show its Server.
+4. On `{"state":"ready"}` the bridge sets its switching latch and relaunches.
+   It answers `{"state":"switching"}`. It never writes the catalog for this
+   operation: the original entry is already the one the process runs, also
+   when the catalog still names an unsupported record as selected.
+
+Other state that a deleted profile left in that directory (the offline cache
+and a saved connection intent) is inherited, as with `connection-setup`. The
+Keychain item is keyed by the profile path and is submitted only when the
+remembered scope matches the new destination.
 
 The relaunched desktop finds the profile, starts its Client and shows the
 existing sign-in screen. Nothing else changes for a shared Server: the person
@@ -613,16 +641,27 @@ Publishing at the original path, not as a named catalog entry, keeps
 `~/.config/teamup/client.json` where the agent setup guides, `init-install` and
 `teamup-client … --config` examples expect it.
 
+After first run the original entry has no provider and no fields in the
+catalog. Settings lists it as the existing configuration and does not edit it;
+the Live status shows its destination (#573).
+
 **Failures.** Any failed probe or validation returns a fixed code and can be
-retried. Nothing is published, the catalog file is not written, and every
-existing profile file stays byte-for-byte as it was.
+retried. Nothing is published, the catalog file is never written by this
+operation, and every existing profile file stays byte-for-byte as it was.
 
 | Code | Meaning |
 | --- | --- |
-| The provider and settings codes already listed for `test` and `save` | Unchanged |
-| `profile_exists` | The original profile appeared since the screen opened. The helper publishes by exclusive creation and never replaces it. Reopen TeamUp to use it. |
-| `update_required` | The installed Client runtime predates `setup`. The bridge reports this when the helper rejects the operation. Nothing is published. |
-| `switching` | Another save or select already committed and the desktop is relaunching. |
+| `invalid_request` | Malformed request, unknown provider or field, or `id: "default"` where it is not accepted |
+| `invalid_configuration` | The draft fails the provider's validation, or the profile path is unusable (relative, too long for a socket path, or its socket directory is not private) |
+| `invalid_provider` | The helper does not know the provider |
+| `file_unavailable` | A key or certificate file is missing, unreadable or not an absolute path |
+| `server_unavailable` | The destination did not answer as a TeamUp Server |
+| `host_verification_failed`, `authentication_failed`, `ssh_unavailable`, `socket_conflict`, `transport_unavailable` | The SSH probe failed |
+| `profile_exists` | Something exists at the original profile path. The helper maps the failed exclusive creation, and its earlier existence check, to this code and never replaces the file. Reopen TeamUp to use that profile. |
+| `client_running` | A Client of a deleted profile at the same path is still running. Stop it, then retry. |
+| `update_required` | The installed Client runtime predates `setup`. An older helper validates the draft and then answers `invalid_request` to the unknown operation, without probing or writing; the bridge maps exactly that answer to `update_required`. A helper that implements `setup` never answers `invalid_request`. |
+| `switching` | Another save or select already committed and the desktop is relaunching |
+| `unavailable` (HTTP 503) | The helper could not be run or did not finish. If it was stopped after publication, the profile exists: a retry answers `profile_exists`, and reopening TeamUp uses it. |
 
 Two saves at once are serialized by the bridge's queue. The first to succeed
 sets the latch; the other receives `switching` and publishes nothing.
@@ -637,7 +676,9 @@ selected. Unsupported records are not listed; they stay removable in Settings.
 
 When a named entry is selected, the form asks for a connection name and
 **Connect** sends an ordinary named `save` without an `id`, which adds a new
-entry. The entry whose file is missing stays in the catalog untouched.
+entry with the existing failure codes, `invalid_name` included. The entry whose
+file is missing stays in the catalog untouched and keeps its name; Settings
+cannot remove a native entry, so the new connection needs another name.
 
 #### Compatibility
 
@@ -656,10 +697,35 @@ entry. The entry whose file is missing stays in the catalog untouched.
   message with **Try again**, as today; Settings → Add connection still works.
 - Native Windows offers no connection types and is unchanged.
 
-**Privacy.** The screen shows only what the person typed. Status text comes from
-fixed codes; raw OpenSSH, TLS or file-system errors never reach the renderer.
-A chosen key or certificate path is visible only in its own input, as in
+**Privacy.** The screen shows what the person typed and the names of saved
+connections, never a saved connection's fields. Status text comes from fixed
+codes; raw OpenSSH, TLS or file-system errors never reach the renderer. A
+chosen key or certificate path is visible only in its own input, as in
 Settings.
+
+#### Verification
+
+- Bridge (`tests/client/shared/desktop/settings.test.cjs`): `save` with
+  `id: "default"` probes before publishing and sends no credential; a failed
+  draft leaves the catalog and profile bytes unchanged and a retry succeeds;
+  two saves at once commit once; a reopened bridge runs the original entry; a
+  catalog from an earlier build loads; a foreign origin, a query string, an
+  extra field, a named entry running, and a host with no connection types are
+  refused.
+- Helper and configuration owner (`test_settings.py`, `test_connection.py`):
+  `setup` publishes each transport with the private socket layout, never
+  replaces a file, refuses a relative path, a non-private directory and a
+  running Client, and an older helper answer becomes `update_required`.
+- Renderer (`console-settings.test.mjs`): the three choices and their fields,
+  no password field, the requests sent, failure text, saved connections, and
+  keyboard order.
+- Hosts: the macOS and Windows (WSL2) protocols answer the setup state, 404
+  and 503 as described; the WSL launcher reports an absent profile; the native
+  Windows shell still publishes no connection route and no setup screen.
+- The nightly packaged-app scenario (`test_ns31_packaged_client.py`) drives the
+  new screen in place of the SSH-only form.
+- The real unpackaged macOS app with a temporary profile: Local, HTTPS with a
+  private CA, a failing destination, and an existing profile.
 
 ### Host and adapter boundary
 
