@@ -282,6 +282,7 @@ class RoomSyncStack:
     def __init__(self, ws, relay, api, password, writer_password):
         self.ws, self.relay, self.api = ws, relay, api
         self.password = password
+        self.writer_password = writer_password
         self.bin_dir = relay.upstream.bin_dir
         # The writer creates every room, so a human account owns it: only such a
         # creator leads its room (leadership.md#trusted-account-pool-289).
