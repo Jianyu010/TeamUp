@@ -16,10 +16,10 @@ class BenchmarkProgress:
             flush=True,
         )
 
-    def failure_detail(self, error):
+    def failure_detail(self, error, *, include_message=True):
         elapsed = time.perf_counter() - self.started
         detail = (
             f"{self.label} at {self.current} ({elapsed:.1f}s elapsed): "
             f"{type(error).__name__}"
         )
-        return f"{detail}: {error}" if str(error) else detail
+        return f"{detail}: {error}" if include_message and str(error) else detail

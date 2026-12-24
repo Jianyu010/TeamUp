@@ -347,6 +347,19 @@ def test_linux_process_liveness_distinguishes_zombies(monkeypatch, state, alive)
     assert _linux_zombie(12) is not alive
 
 
+@pytest.mark.parametrize("suffix", ["", "\nfinal marker\n"])
+def test_long_final_log_record_keeps_its_utf8_suffix(tmp_path, capsys, suffix):
+    log = tmp_path / "child.log"
+    log.write_text("字" * 6000 + "終" + suffix, encoding="utf-8")
+    perf._failure_log("NP-01", "error", "stopped", log)
+    lines = capsys.readouterr().out.splitlines()
+    assert any(line.endswith("字終") for line in lines)
+    assert all(line.startswith("NP-01 | ") for line in lines)
+    assert len("\n".join(lines).encode("utf-8")) < 4100
+    if suffix:
+        assert lines[-1] == "NP-01 | final marker"
+
+
 def test_only_running_out_of_time_counts_as_too_slow():
     from tests.scenarios import _stack
     from tests.scenarios.perf.benchmarks import BenchmarkFailure, ran_out_of_time

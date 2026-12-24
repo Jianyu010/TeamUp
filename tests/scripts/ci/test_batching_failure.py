@@ -69,3 +69,36 @@ def test_http_failure_keeps_error_verdict_and_stage(monkeypatch, error):
     assert "phase 1/1 arrivals" in detail
     assert type(error).__name__ in detail
     assert "s elapsed" in detail
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        KeyError("synthetic payload"),
+        ValueError("synthetic payload"),
+        OSError("synthetic payload"),
+    ],
+)
+def test_unexpected_failure_notes_stage_without_copying_payload(monkeypatch, error):
+    async def sample(work, load, profile, mark):
+        mark("login")
+        raise error
+
+    monkeypatch.setattr(batching, "sample", sample)
+    with pytest.raises(type(error)) as caught:
+        asyncio.run(batching.batching(None, False, "weekly"))
+    assert caught.value is error
+    (note,) = error.__notes__
+    assert "NP-28 single-room at login" in note and type(error).__name__ in note
+    assert "synthetic payload" not in note
+
+
+def test_workspace_setup_failure_keeps_error_verdict(monkeypatch):
+    def unavailable(**kwargs):
+        raise OSError("synthetic path")
+
+    monkeypatch.setattr(batching._stack, "Workspace", unavailable)
+    with pytest.raises(OSError) as caught:
+        asyncio.run(batching.batching(None, False, "weekly"))
+    (note,) = caught.value.__notes__
+    assert "NP-28 single-room at Server setup" in note and "synthetic path" not in note

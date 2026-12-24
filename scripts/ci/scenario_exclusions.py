@@ -62,16 +62,24 @@ def _report(args: argparse.Namespace) -> int:
     }
     if not exclusions:
         return 0
+    invalid = False
     missing = set(exclusions)
     for name in ("scenarios.json", "perf.json"):
         path = Path(args.results) / name
         if not path.exists():
             continue
         try:
-            rows = json.loads(path.read_text(encoding="utf-8")).get("scenarios") or []
+            rows = json.loads(path.read_text(encoding="utf-8")).get("scenarios")
+            if not isinstance(rows, list) or not all(
+                isinstance(row, dict) and isinstance(row.get("id"), str)
+                and row["id"] and row.get("status") in ("pass", "fail", "error", "skip")
+                for row in rows
+            ):
+                raise ValueError("invalid scenario rows")
         except (OSError, ValueError, AttributeError):
-            print(f"::error::{path} was not produced or is unreadable")
-            return 1
+            print(f"::error::{path.name} is unreadable or has malformed scenario rows")
+            invalid = True
+            continue
         for row in rows:
             id_ = str(row.get("id"))
             missing.discard(id_)
@@ -81,8 +89,8 @@ def _report(args: argparse.Namespace) -> int:
                     f"windows_exclusions.{args.suite}"
                 )
     for id_ in sorted(missing):
-        print(f"::error::No informational Windows result for {id_} in {args.results}")
-    return int(bool(missing))
+        print(f"::error::No informational Windows result for {id_}")
+    return int(invalid or bool(missing))
 
 
 def main(argv: list[str] | None = None) -> int:
