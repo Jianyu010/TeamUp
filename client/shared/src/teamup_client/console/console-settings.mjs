@@ -11,6 +11,10 @@ const messages = {
   access_denied: "Access denied. Check the account, membership and history permissions.",
   secure_storage_unavailable: "Protected credential storage is unavailable.",
   invalid_request: "Check your input and try again.",
+  profile_exists: "A TeamUp profile already exists on this computer. Quit TeamUp and open it again to use it.",
+  client_running: "An earlier TeamUp Client is still running for this profile. Quit TeamUp, stop that Client, then try again.",
+  update_required: "Update the TeamUp Client runtime, then try again.",
+  switching: "TeamUp is already opening a connection.",
 };
 
 function element(tag, text, className) {
@@ -47,6 +51,196 @@ function report(error) {
   return messages[error.message] || "Could not complete the request. Check the Client runtime and connection.";
 }
 
+// One labelled input for a provider form field. `run` wraps the file picker
+// when the host offers one.
+function fieldInput(field, value, remembered, run) {
+  const label = element("label", field.label);
+  const box = element("input");
+  box.name = field.id;
+  box.type = field.type === "file" ? "text" : field.type || "text";
+  box.autocomplete = box.type === "password" ? "new-password" : "off";
+  box.required = !field.optional;
+  box.placeholder = field.placeholder || "";
+  box.value = value ?? field.value ?? "";
+  if (box.type === "number") { box.min = 1; box.max = 65535; }
+  if (field.type === "password" && remembered) {
+    box.required = false;
+    box.placeholder = "Saved · re-enter if changing details";
+  }
+  if (field.type === "file" && run) {
+    const group = element("div", undefined, "file-field");
+    const browse = button("Browse…", () => run(async () => {
+      const {path} = await request("browse");
+      if (path) box.value = path;
+    }, "", browse));
+    group.append(box, browse);
+    label.append(group);
+  } else label.append(box);
+  return label;
+}
+
+// First-run connection screen (#571). The order and the short names are the
+// screen's; fields, defaults and checks come from the provider forms.
+const setupChoices = [
+  ["https", "HTTPS", "An address from your team operator"],
+  ["ssh", "SSH", "Through a host you reach with SSH"],
+  ["http", "Local", "A TeamUp Server on this computer"],
+];
+
+// What "no TeamUp answer" most likely means for each choice.
+const unanswered = {
+  https: "TeamUp could not verify a TeamUp Server at this address. Check the address and, if your team uses its own certificate authority, the CA certificate.",
+  ssh: "SSH connected, but no TeamUp Server answered on that port. Check the TeamUp server port.",
+  http: "No TeamUp Server answered at this address. Check the address and that the Server is running.",
+};
+
+export function startSetup({onConnected}) {
+  const section = get("connection-setup"), form = get("connection-setup-form");
+  const controls = get("setup-controls"), types = get("setup-types"), inputs = get("setup-inputs");
+  const status = get("setup-status"), help = get("setup-help"), retry = get("setup-retry");
+  const saved = get("setup-saved"), savedList = get("setup-saved-list");
+  let data, boxes = [], chosen, busy = false, loaded = false;
+
+  function showStatus(text, error = false) {
+    status.textContent = text;
+    status.dataset.error = String(error);
+  }
+  async function run(operation, working = "", origin) {
+    if (busy) return;
+    busy = true;
+    // Disabling the controls drops keyboard focus; remember where it was.
+    const previous = document.activeElement;
+    controls.disabled = saved.disabled = true;
+    section.setAttribute("aria-busy", "true");
+    showStatus(working);
+    try { await operation(); }
+    catch (error) {
+      showStatus((error.message === "server_unavailable" && unanswered[chosen?.id]) || report(error), true);
+    } finally {
+      busy = false;
+      controls.disabled = saved.disabled = false;
+      section.removeAttribute("aria-busy");
+      if (!section.hidden) {
+        const target = previous && previous !== document.body && section.contains?.(previous) ? previous
+          : typeof origin === "function" ? origin() : origin;
+        target?.focus?.();
+      }
+    }
+  }
+  // A named entry is selected and its file is gone: add a named connection.
+  const named = () => data.active !== "default";
+
+  function choose(provider) {
+    chosen = provider;
+    help.textContent = provider.help;
+    boxes = [];
+    const labels = [];
+    if (named()) labels.push(fieldInput({id: "name", label: "Connection name", placeholder: "My team"}));
+    // The screen never asks for a secret: the connection is checked first.
+    for (const field of provider.fields.filter(field => field.type !== "password")) {
+      labels.push(fieldInput(
+        field.optional ? {...field, label: field.label + " (optional)"} : field, undefined, false,
+        data.actions.includes("browse") && run));
+    }
+    for (const label of labels) {
+      const box = label.querySelector("input");
+      if (box.name === "name") box.maxLength = 64;
+      boxes.push(box);
+    }
+    inputs.replaceChildren(...labels);
+    showStatus("");
+  }
+
+  function populate() {
+    const providers = setupChoices.flatMap(([id, label, hint]) => {
+      const provider = data.providers.find(entry => entry.id === id);
+      return provider ? [{provider, label, hint}] : [];
+    });
+    retry.hidden = providers.length > 0;
+    controls.hidden = !providers.length;
+    types.replaceChildren(element("legend", "Connection type"));
+    for (const [index, {provider, label, hint}] of providers.entries()) {
+      const option = element("label", undefined, "setup-type");
+      const radio = element("input");
+      radio.type = "radio";
+      radio.name = "setup-type";
+      radio.value = provider.id;
+      radio.checked = index === 0;
+      radio.addEventListener("change", () => choose(provider));
+      option.append(radio, element("span", label), element("small", hint));
+      types.append(option);
+    }
+    // Other saved connections can be opened as they are. Only their names
+    // are shown, never their fields.
+    const others = data.profiles.filter(profile => profile.id !== data.active &&
+      (profile.id !== "default" || named()) && (!profile.mode || profile.mode === "native"));
+    saved.hidden = !others.length;
+    savedList.replaceChildren(...others.map(profile => {
+      const row = element("li");
+      const open = button("Connect", () => run(async () => {
+        await request("select", {id: profile.id});
+        showStatus("Opening connection…");
+      }, "Opening connection…", open));
+      open.setAttribute("aria-label", "Connect to " + profile.name);
+      row.append(element("span", profile.name), open);
+      return row;
+    }));
+    if (!providers.length) {
+      showStatus("Install or update the TeamUp Client runtime to add a connection.", true);
+      return;
+    }
+    choose(providers[0].provider);
+  }
+
+  function load() {
+    loaded = true;
+    return run(async () => {
+      try {
+        data = await request("list");
+      } catch (error) {
+        loaded = false;
+        retry.hidden = false;
+        controls.hidden = true;
+        throw error;
+      }
+      populate();
+      // Focus starts at the first control, in reading order.
+    }, "Loading connection types…", () =>
+      (saved.hidden ? null : savedList.querySelector("button")) ?? types.querySelector("input") ?? retry);
+  }
+
+  function submit(op, origin) {
+    if (!data || !chosen || !form.reportValidity()) return;
+    const fields = Object.fromEntries(boxes.map(box => [box.name, box.value.trim()]));
+    const name = fields.name;
+    delete fields.name;
+    const target = op === "test" ? {} : named() ? {name} : {id: "default"};
+    void run(async () => {
+      const result = await request(op, {...target, provider: chosen.id, fields});
+      if (op === "test") return showStatus("Connection verified. Choose Connect to continue.");
+      showStatus("Connected. Opening sign-in…");
+      if (result.state === "ready") await onConnected();
+    }, op === "test" ? "Testing connection…" : "Checking connection…", origin);
+  }
+
+  form.onsubmit = event => { event.preventDefault(); submit("save", get("setup-connect")); };
+  get("setup-test").onclick = () => submit("test", get("setup-test"));
+  retry.onclick = () => { void load(); };
+
+  return {
+    show() {
+      const opening = section.hidden;
+      section.hidden = false;
+      if (opening && !loaded) void load();
+    },
+    hide() {
+      section.hidden = true;
+      loaded = false;
+      inputs.replaceChildren();
+    },
+  };
+}
+
 export function startSettings() {
   const trigger = get("open-settings"), panel = get("app-settings"), status = get("profile-status");
   const controls = get("profile-inputs"), actions = get("profile-actions"), form = get("profile-form");
@@ -72,28 +266,7 @@ export function startSettings() {
     }
   }
   function input(field, value, remembered = false) {
-    const label = element("label", field.label);
-    const box = element("input");
-    box.name = field.id;
-    box.type = field.type === "file" ? "text" : field.type || "text";
-    box.autocomplete = box.type === "password" ? "new-password" : "off";
-    box.required = !field.optional;
-    box.placeholder = field.placeholder || "";
-    box.value = value ?? field.value ?? "";
-    if (box.type === "number") { box.min = 1; box.max = 65535; }
-    if (field.type === "password" && remembered) {
-      box.required = false;
-      box.placeholder = "Saved · re-enter if changing details";
-    }
-    if (field.type === "file" && data.actions.includes("browse")) {
-      const group = element("div", undefined, "file-field");
-      group.append(box, button("Browse…", () => run(async () => {
-        const {path} = await request("browse");
-        if (path) box.value = path;
-      })));
-      label.append(group);
-    } else label.append(box);
-    return label;
+    return fieldInput(field, value, remembered, data.actions.includes("browse") && run);
   }
 
   function removeButton(profile) {
@@ -250,7 +423,6 @@ export function startSettings() {
   panel.oncancel = event => { if (busy) event.preventDefault(); };
   panel.onclose = () => controls.replaceChildren();
   trigger.hidden = get("versions").hidden = false;
-  get("setup-options").hidden = false;
   function openSettings(adding) {
     panel.showModal();
     void run(async () => {
@@ -258,6 +430,5 @@ export function startSettings() {
       populate(adding);
     }, "Loading connections…");
   }
-  get("setup-options").onclick = () => openSettings(true);
   trigger.onclick = () => openSettings(false);
 }
