@@ -130,7 +130,7 @@ function createConsoleHandler(directory, getEndpoint, resetEndpoint = () => {}, 
     if (settings && target.pathname === "/api/settings") return settings.handle(request);
     if (settings?.destination && request.method === "GET" && target.pathname === "/api/destination") {
       if (request.initiatorOrigin !== CONSOLE_ORIGIN) return failure(403, "forbidden");
-      if (target.search) return failure(400, "invalid_request");
+      if (request.url.includes("?")) return failure(400, "invalid_request");
       // Ask the Client attached to this profile each time: the endpoint can be
       // replaced while the app runs, so nothing is kept between requests.
       return Response.json(await settings.destination(async () => {

@@ -1299,7 +1299,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if target.path == "/api/destination":
             # Local configuration only: no sign-in, no upstream call, no connection gate.
-            if target.query:
+            # The path is exact: any query, even an empty one, is refused.
+            if "?" in self.path:
                 self._json(400, {"state": "invalid_request"})
                 return
             self._json(200, {"destination": self._session.destination})

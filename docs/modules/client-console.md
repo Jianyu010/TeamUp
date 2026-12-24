@@ -575,8 +575,10 @@ listener). Callers: the shared Console renderer in a browser, and the macOS and
 Windows (WSL) desktop bridges. Authorization: the existing Console launch
 credential, exactly as `GET /api/versions`. It needs no TeamUp sign-in, is not
 gated on `connection == "live"`, on connection intent or on Server
-reachability, and makes no upstream request. The path is exact; a query string
-returns HTTP 400 `invalid_request`. It is read-only and has no POST.
+reachability, and makes no upstream request. The path is exact; a query string,
+including an empty one (`/api/destination?`), returns HTTP 400
+`invalid_request` on the Client and on the bridges. It is read-only and has no
+POST.
 
 Under the [per-listener session check](#revoked-sessions-on-browser-and-windows-consoles) this route
 is not checked on any listener of any Console: like `GET /api/login` and
@@ -636,20 +638,39 @@ from the exact Console origin. The bridge always answers HTTP 200:
 ```
 
 - `profile_name` is the selected catalog entry's name (`Original TeamUp profile`
-  for the original configuration). It is a display label only: it never selects
-  a backend or authorizes an operation.
+  for the original configuration), from `settings.current.name`, the same
+  source Settings uses. It is a display label only: it never selects a backend
+  or authorizes an operation. The settings host, which owns the name, applies
+  the display-text rule above before publishing it here: Unicode control (Cc)
+  and format (Cf) characters, which include line breaks, bidirectional
+  overrides and zero-width characters, are removed and the result is trimmed.
+  It is `null` when nothing is left or the result is longer than 300
+  characters. The saved name and Settings are unchanged.
 - `destination` is the object the Client attached to **this** profile returned,
-  copied field by field through an allowlist (known `transport`, string and
-  integer types, the length rule above). The bridge does not read the profile
-  file, the catalog `fields` or the connection status to fill it in.
-- `profile_name` is `settings.current.name`, the same source Settings uses.
+  copied field by field through an allowlist that enforces the Client's own
+  grammar and fails closed. `host` must match the Client's SSH host pattern
+  without a user (`[a-zA-Z0-9_][a-zA-Z0-9_.-]*`, at most 255 characters).
+  `origin` must be exactly `scheme://host` or `scheme://host:port` with the
+  scheme equal to `transport` and a port from 1 to 65535; an ASCII origin must
+  already be in normalized form (lower-case host, no default port); and an
+  `http` origin must name this computer (`localhost`, `127.0.0.0/8` or
+  `[::1]`), so nothing else can be shown as **Local**. The bridge does not read
+  the profile file, the catalog `fields` or the connection status to fill it
+  in. Two known differences from the Client remain, both failing closed on the
+  bridge: a loopback address the Client accepts in another spelling (for
+  example `[0:0:0:0:0:0:0:1]`) is reported as `invalid`, and a host with
+  non-ASCII letters is passed through as the Client wrote it, without
+  normalization.
 - `reason` is present only when `destination` is null:
   `setup_required` (the profile does not exist yet), `client_unavailable` (the
-  local Client could not be started or reached), `unsupported` (an older
+  local Client could not be started or reached), `unauthorized` (a running
+  Client answered HTTP 401 or 403: it no longer accepts this window's launch
+  credential), `unsupported` (an older
   Client: HTTP 404, HTTP 409, or a 200 body without a `destination` key, which
   is what older listeners answer to an unknown read depending on sign-in
-  state), `invalid` (the key is present but null or fails the allowlist, or the
-  answer is oversized or cannot be decoded).
+  state), `invalid` (the key is present but null or fails the allowlist, the
+  answer is oversized or cannot be decoded, or the Client answered any other
+  status).
 - The allowlist lives once in `client/shared/desktop/settings.cjs`, which every
   host already ships. The route is handled specially, not through the
   pass-through read list, and nothing is cached across Client endpoints.
@@ -662,8 +683,9 @@ the window shows; no response can carry another profile's destination or state.
 
 The native Windows shell merges several Clients into one Workspace and has no
 single destination. It and the legacy Windows bridge do not publish this route. When the renderer itself
-receives HTTP 404 or 401 for this route, or cannot reach it, there is no panel
-and no extra focus stop, and the Live status is unchanged.
+receives HTTP 404 or 409 for this route, or a body without the `destination`
+key, there is no button, no panel and no extra focus stop, and the Live status
+is unchanged. Any other failure keeps the button; see below.
 
 ### Live control
 
@@ -675,17 +697,37 @@ show a small panel, a sibling outside the live region, with the profile name
 **SSH tunnel**, **Local**; **Local, through a private socket** when
 `private_socket` is set), the destination, and whatever text the status shows
 at that moment. The state line is read from the status itself, never from a
-stored copy, so the two cannot disagree. Escape hides the panel without moving
-focus; the panel stays while the pointer is over it; the button names the panel
-as its description.
+stored copy, so the two cannot disagree. The panel stays while the pointer is
+over it. Escape hides it whenever it is open, wherever focus is, without moving
+focus and without also closing a dialog or pane behind it. The panel follows
+one accessibility pattern, a tooltip: it has `role="tooltip"`, the button names
+it with `aria-describedby`, and the button carries no `aria-expanded`,
+`aria-controls` or `aria-haspopup`.
 
 The panel is available in every state in which the Live status is visible,
 including **Disconnected**, **Connecting** with the Server unreachable, and the
-sign-in screen. When the bridge reports no destination it shows the profile
-name and one plain sentence for the reason, and never a destination kept from
-an earlier answer. The renderer asks again each time the panel opens and each
+sign-in screen. The renderer asks again each time the panel opens and each
 time the Live status text changes, with a plain request that cannot change
 sign-in or connection state.
+
+When there is no destination the panel shows the profile name, the status and
+one plain sentence for the reason. A read that fails never hides the button or
+moves keyboard focus:
+
+- **The Client cannot be asked** (`client_unavailable` from the bridge, or the
+  renderer's own request got no answer): the panel keeps the destination the
+  same profile last reported in this window and says "The local TeamUp Client
+  is not running. This is the destination it last reported." With nothing
+  reported earlier it says the Client is not running, so its destination cannot
+  be shown.
+- **The launch credential was refused** (`unauthorized`, or HTTP 401 or 403 to
+  the renderer): the same, worded as "This window can no longer read from the
+  local TeamUp Client." It is never worded as a Client that is not running.
+- **`setup_required`, `unsupported`, `invalid`, or an answer for another
+  profile name**: no earlier destination is shown.
+
+The kept value lives only in the page's memory and is dropped when the page
+reloads or the app relaunches for another profile.
 
 ### Compatibility
 
@@ -709,5 +751,8 @@ appears. `test_console_destination.py` covers the launch credential, a query
 string, the signed-out and disconnected states, an unreachable Server, and a
 real Client whose profile file changes before sign-in. `settings.test.cjs`
 covers the allowlist, each `reason`, older Clients and a profile switch on both
-bridges. `console-destination.test.mjs` covers hover, focus, click, Escape, the
-state line and dropping the previous answer.
+bridges, plus the Client grammar the allowlist enforces and the profile name
+rule. `console-destination.test.mjs` covers hover, focus, click, Escape with
+focus inside and outside the group, the tooltip pattern, the state line, the
+kept destination after a failed read, the refused-credential wording and
+control or format characters.

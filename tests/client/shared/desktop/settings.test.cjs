@@ -271,7 +271,7 @@ test("an older helper that still lists chat providers does not bring them back",
 
 const http = require("node:http");
 const {once} = require("node:events");
-const {destinationView} = require("../../../../client/shared/desktop/settings.cjs");
+const {destinationView, destinationAnswer} = require("../../../../client/shared/desktop/settings.cjs");
 const launchToken = "a".repeat(43);
 
 function destinationRequest(source = origin, suffix = "") {
@@ -341,6 +341,72 @@ test("the allowlist rejects anything that is not a bare destination", () => {
     {transport: "ssh", host: "team\u0000server", port: 8765},
     {transport: "ssh", origin: "https://team.example.com"},
   ]) assert.equal(destinationView(document), null, JSON.stringify(document));
+});
+
+test("the allowlist enforces the Client's own grammar and fails closed", () => {
+  for (const document of [
+    // Not an SSH host or alias: a path, an option, spaces, a leading dash, too long.
+    {transport: "ssh", host: "/Users/me/.ssh/config", port: 1},
+    {transport: "ssh", host: "box -i /Users/x/.ssh/id", port: 1},
+    {transport: "ssh", host: "-oProxyCommand=x", port: 8765},
+    {transport: "ssh", host: "team server", port: 8765},
+    {transport: "ssh", host: "team:server", port: 8765},
+    {transport: "ssh", host: "a".repeat(256), port: 8765},
+    // Not a well-formed origin.
+    {transport: "https", origin: "https:host.example"},
+    {transport: "https", origin: "https:///host.example"},
+    {transport: "https", origin: "https:/host.example"},
+    {transport: "https", origin: "https://"},
+    {transport: "https", origin: "https://team.example.com:"},
+    {transport: "https", origin: "https://team.example.com:0"},
+    {transport: "https", origin: "https://team.example.com:65536"},
+    {transport: "https", origin: "https://team.example.com\\x"},
+    {transport: "https", origin: "https://team example.com"},
+    // Not the form the Client writes: a default port, capitals, another spelling of an address.
+    {transport: "https", origin: "https://team.example.com:443"},
+    {transport: "https", origin: "HTTPS://team.example.com"},
+    {transport: "https", origin: "https://Team.example.com"},
+    {transport: "http", origin: "http://127.0.0.1:80"},
+    {transport: "http", origin: "http://0x7f.0.0.1:8765"},
+    // Plain HTTP is only ever this computer, so nothing else is shown as Local.
+    {transport: "http", origin: "http://evil.example"},
+    {transport: "http", origin: "http://evil.example:8765", private_socket: true},
+    {transport: "http", origin: "http://192.168.1.10:8765"},
+    {transport: "http", origin: "http://127.0.0.1.evil.example"},
+    {transport: "http", origin: "http://localhost.evil.example"},
+    {transport: "http", origin: "http://[::2]:8765"},
+  ]) assert.equal(destinationView(document), null, JSON.stringify(document));
+  for (const document of [
+    {transport: "ssh", host: "team-server", port: 8765},
+    {transport: "ssh", host: "_gw.team.example.com", port: 1},
+    {transport: "https", origin: "https://team.example.com"},
+    {transport: "https", origin: "https://team.example.com:8765"},
+    {transport: "https", origin: "https://[2001:db8::1]:8765"},
+    {transport: "https", origin: "https://b\u00fccher.example"},
+    {transport: "http", origin: "http://localhost"},
+    {transport: "http", origin: "http://127.0.0.1:8765"},
+    {transport: "http", origin: "http://127.8.9.10:8765"},
+    {transport: "http", origin: "http://[::1]:8765"},
+  ]) assert.deepEqual(destinationView(document), document, JSON.stringify(document));
+});
+
+test("the profile name is shown without control or format characters", async () => {
+  const good = async () => ({status: 200, body: {destination: {transport: "https", origin: "https://team.example.com"}}});
+  for (const [saved, shown] of [
+    ["A\u202Egnp.exe\nServer: https://evil.example", "Agnp.exeServer: https://evil.example"],
+    ["Wo\u200Brk\u0000\t", "Work"],
+    ["\u2066Work\u2069", "Work"],
+    ["  Work  ", "Work"],
+    ["Team \u00e9quipe \u5de5\u4f5c", "Team \u00e9quipe \u5de5\u4f5c"],
+    ["\u200B\u202E\n", null],
+    ["", null],
+    ["x".repeat(301), null],
+    [7, null],
+  ]) {
+    assert.deepEqual(await destinationAnswer(saved, good),
+      {profile_name: shown, destination: {transport: "https", origin: "https://team.example.com"}}, JSON.stringify(saved));
+    assert.equal((await destinationAnswer(saved, async () => ({reason: "setup_required"}))).profile_name, shown);
+  }
 });
 
 test("both desktop bridges answer the destination with the selected profile name", async t => {
@@ -421,10 +487,16 @@ test("without a reachable Client the bridge still names the profile and says why
         {profile_name: "Original TeamUp profile", destination: null, reason});
     }
   }
-  // A stale launch credential is an unreachable Client, not an old one.
-  const refused = await clientListener(t, () => [401, {state: "unauthorized"}]);
-  for (const handle of Object.values(bridges(settings, () => refused.endpoint))) {
-    assert.equal((await (await handle(destinationRequest())).json()).reason, "client_unavailable");
+  // A Client that refuses this window's launch credential is running: it is
+  // neither "not running" nor too old. Any other failure status is unreadable.
+  let status = 401;
+  const refused = await clientListener(t, () => [status, {state: "unauthorized"}]);
+  for (const [code, reason] of [[401, "unauthorized"], [403, "unauthorized"], [500, "invalid"], [503, "invalid"]]) {
+    status = code;
+    for (const handle of Object.values(bridges(settings, () => refused.endpoint))) {
+      assert.deepEqual(await (await handle(destinationRequest())).json(),
+        {profile_name: "Original TeamUp profile", destination: null, reason}, String(code));
+    }
   }
   // macOS first run: the profile does not exist yet.
   const setup = bridges(settings, () => ({setupStatus: {state: "setup_required", intent: "disconnected"}})).mac;
@@ -439,6 +511,7 @@ test("the destination route accepts only an exact GET from the Console origin", 
     assert.equal((await handle(destinationRequest("https://attacker.example"))).status, 403);
     assert.equal((await handle(destinationRequest(null))).status, 403);
     assert.equal((await handle(destinationRequest(origin, "?profile=other"))).status, 400);
+    assert.equal((await handle(destinationRequest(origin, "?"))).status, 400, "an empty query is still a query");
     assert.equal((await handle(Object.assign(new Request(origin + "/api/destination", {
       method: "POST", headers: {"Content-Type": "application/json"}, body: "{}",
     }), {initiatorOrigin: origin}))).status, 404);

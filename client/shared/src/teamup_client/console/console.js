@@ -214,9 +214,10 @@ destinationPanel({
       cache: "no-store",
       signal: AbortSignal.timeout(8000),
     });
-    if (!response.ok) throw new Error("unavailable");
+    if (!response.ok) throw Object.assign(new Error("unavailable"), {status: response.status});
     return response.json();
   },
+  root: document,
   group: get("connection-group"),
   button: get("connection-details"),
   panel: get("connection-destination"),

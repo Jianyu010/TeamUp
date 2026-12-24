@@ -46,6 +46,8 @@ def test_the_browser_listener_reports_the_destination_to_the_launch_credential_o
                 assert answer.json() == {"destination": HTTPS}
                 # The path is exact and read-only.
                 assert (await http.get("/api/destination?profile=x", headers=headers)).status_code == 400
+                # An empty query is still a query.
+                assert (await http.get("/api/destination?", headers=headers)).status_code == 400
                 assert (await http.get("/api/destination/", headers=headers)).status_code != 200
                 written = await http.post(
                     "/api/destination", headers={**headers, "Origin": origin}, json={"destination": SSH},
@@ -136,6 +138,7 @@ def test_the_private_listener_reports_the_destination_signed_out_disconnected_an
                     assert (await private.get("/api/workspace")).status_code == 409
                     assert (await private.get("/api/destination")).json() == {"destination": SSH}
                     assert (await private.get("/api/destination?x=1")).status_code == 400
+                    assert (await private.get("/api/destination?")).status_code == 400
                     # Signed in, with a Server that does not answer.
                     signed_in = await private.post("/api/login", json={"username": "alice", "password": "secret"})
                     assert signed_in.json()["state"] == "ready"

@@ -7,12 +7,21 @@ const transports = {https: "HTTPS", ssh: "SSH tunnel", http: "Local"};
 const reasons = {
   setup_required: "No connection has been set up yet.",
   client_unavailable: "The local TeamUp Client is not running, so its destination cannot be shown.",
+  unauthorized: "This window can no longer read from the local TeamUp Client, so its destination cannot be shown.",
   unsupported: "This TeamUp Client is too old to report its destination.",
   invalid: "TeamUp could not read the destination.",
 };
+// When the Client stops answering, the destination it last reported stays.
+const kept = {
+  client_unavailable: "The local TeamUp Client is not running. This is the destination it last reported.",
+  unauthorized: "This window can no longer read from the local TeamUp Client. This is the destination it last reported.",
+};
 
+// Text that may be shown: bounded, and free of control and format characters
+// (line breaks, bidirectional overrides, zero-width characters).
 function text(value) {
-  return typeof value === "string" && value.length > 0 && value.length <= 300;
+  return typeof value === "string" && value.length > 0 && value.length <= 300 &&
+    !/[\p{Cc}\p{Cf}]/u.test(value);
 }
 
 function destinationRows(destination) {
@@ -30,20 +39,34 @@ function destinationRows(destination) {
 }
 
 // Rows for the panel. `answer` is the body of GET /api/destination and
-// `status` is the text the Live status shows right now.
-export function destinationView(answer, status) {
+// `status` is the text the Live status shows right now. `last` is an earlier
+// answer with a destination: it is shown, and said to be the last one
+// reported, only while the same profile's Client cannot be asked.
+export function destinationView(answer, status, last = null) {
   const rows = [];
   if (text(answer?.profile_name)) rows.push(["Profile", answer.profile_name]);
-  const described = destinationRows(answer?.destination);
+  let described = destinationRows(answer?.destination);
   let note = "";
+  if (!described) {
+    note = reasons[answer?.reason] ?? reasons.invalid;
+    const earlier = Object.hasOwn(kept, answer?.reason) && last &&
+      (last.profile_name ?? null) === (answer.profile_name ?? null) ? destinationRows(last.destination) : null;
+    if (earlier) {
+      described = earlier;
+      note = kept[answer.reason];
+    }
+  }
   if (described) rows.push(...described);
-  else note = reasons[answer?.reason] ?? reasons.invalid;
   if (text(status)) rows.push(["Status", status]);
   return {rows, note};
 }
 
-export function destinationPanel({read, group, button, panel, status, create, observe}) {
+// `read` resolves the body of GET /api/destination. It rejects with an error
+// whose `status` is the HTTP status when the host answered without one, and
+// with any other error when nothing answered.
+export function destinationPanel({read, group, button, panel, status, create, observe, root}) {
   let answer = null;
+  let last = null;
   let open = false;
   let pinned = false;
   let hovering = false;
@@ -52,7 +75,7 @@ export function destinationPanel({read, group, button, panel, status, create, ob
   let request = 0;
 
   function render() {
-    const {rows, note} = destinationView(answer, status.textContent.trim());
+    const {rows, note} = destinationView(answer, status.textContent.trim(), last);
     const list = create("dl");
     for (const [label, value] of rows) {
       const name = create("dt");
@@ -73,23 +96,36 @@ export function destinationPanel({read, group, button, panel, status, create, ob
   function show(visible) {
     open = visible && answer !== null;
     panel.hidden = !open;
-    button.setAttribute("aria-expanded", String(open));
+    if (open) button.setAttribute("data-open", "true");
+    else button.removeAttribute("data-open");
   }
 
   // Ask again whenever the panel opens or the status changes. Only the latest
-  // answer is used, and a host that does not publish the route gets no panel
-  // and no extra focus stop.
+  // answer is used. A host that does not publish the route gets no button and
+  // no extra focus stop. Once there is a button, a read that fails keeps it,
+  // with the last destination and a sentence saying why it may be out of date.
   async function refresh() {
     const current = ++request;
     let next = null;
     try {
       const response = await read();
       if (response && typeof response === "object" && Object.hasOwn(response, "destination")) next = response;
-    } catch { /* No answer: no panel. */ }
+    } catch (error) {
+      const code = error?.status;
+      if (code !== 404 && code !== 409) {
+        next = {
+          ...(answer && Object.hasOwn(answer, "profile_name") ? {profile_name: answer.profile_name} : {}),
+          destination: null,
+          reason: code === 401 || code === 403 ? "unauthorized" : "client_unavailable",
+        };
+      }
+    }
     if (current !== request) return;
     answer = next;
+    if (answer?.destination) last = answer;
     button.hidden = answer === null;
     if (answer === null) {
+      last = null;
       pinned = false;
       show(false);
       panel.replaceChildren();
@@ -128,14 +164,16 @@ export function destinationPanel({read, group, button, panel, status, create, ob
       reveal();
     }
   });
-  group.addEventListener("keydown", (event) => {
+  // Escape closes the panel wherever focus is, because hover alone can open it.
+  // It is heard first, so it does not also close a dialog or pane behind, and
+  // focus stays where it was.
+  root.addEventListener("keydown", (event) => {
     if (event.key !== "Escape" || !open) return;
-    // Hide without moving focus, and do not let Escape reach a dialog or pane behind.
     event.stopPropagation();
     dismissed = true;
     pinned = false;
     show(false);
-  });
+  }, true);
   observe(status, () => {
     if (answer !== null && open) render();
     void refresh();

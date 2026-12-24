@@ -10,7 +10,12 @@ const {isDeepStrictEqual} = require("node:util");
 const origin = "teamup://console";
 const limit = 65536;
 
-const destinationReasons = new Set(["setup_required", "client_unavailable", "unsupported", "invalid"]);
+const destinationReasons = new Set(["setup_required", "client_unavailable", "unauthorized", "unsupported", "invalid"]);
+// The Client's own grammar for an SSH host or alias once the user is removed
+// (teamup_client._connection.SSH_HOST), and for an origin it reports.
+const sshHost = /^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,254}$/;
+const originShape = /^(https?):\/\/(\[[0-9a-fA-F:.]+\]|[^\s/?#\\@:[\]]+)(?::([1-9][0-9]{0,4}))?$/;
+const loopbackHost = /^(localhost|127(?:\.(?:25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])){3}|\[::1\])$/;
 
 function displayText(value) {
   return typeof value === "string" && value.length > 0 && value.length <= 300 &&
@@ -25,23 +30,40 @@ function destinationView(document) {
   if (!document || typeof document !== "object" || Array.isArray(document)) return null;
   const {transport, origin, host, port} = document;
   if (transport === "ssh") {
-    return displayText(host) && !host.includes("@") && Number.isInteger(port) && port >= 1 && port <= 65535
+    return displayText(host) && sshHost.test(host) && Number.isInteger(port) && port >= 1 && port <= 65535
       ? {transport, host, port} : null;
   }
   if (transport !== "https" && transport !== "http") return null;
   if (!displayText(origin)) return null;
+  const shape = originShape.exec(origin);
+  if (!shape || shape[1] !== transport || Number(shape[3] ?? 1) > 65535) return null;
   let parsed;
   try { parsed = new URL(origin); } catch { return null; }
-  if (parsed.protocol !== transport + ":" || parsed.username || parsed.password || origin.includes("@") ||
-      parsed.pathname !== "/" || parsed.search || parsed.hash || /[/?#]$/.test(origin)) return null;
+  if (parsed.protocol !== transport + ":" || parsed.username || parsed.password ||
+      parsed.pathname !== "/" || parsed.search || parsed.hash) return null;
+  // An ASCII origin must already be in the form the Client writes. A host with
+  // other letters is shown as the Client wrote it.
+  if (/^[\x21-\x7e]+$/.test(origin) && parsed.origin !== origin) return null;
+  // The Client reports plain HTTP only for this computer.
+  if (transport === "http" && !loopbackHost.test(parsed.hostname)) return null;
   return {transport, origin, ...(transport === "http" && document.private_socket === true ? {private_socket: true} : {})};
+}
+
+// The profile name as the Live panel may show it: the saved name without
+// control and format characters (line breaks, bidirectional overrides,
+// zero-width characters), or null when nothing showable is left.
+function profileDisplayName(name) {
+  if (typeof name !== "string") return null;
+  const shown = name.replace(/[\p{Cc}\p{Cf}]/gu, "").trim();
+  return displayText(shown) ? shown : null;
 }
 
 // Answer for the renderer's Live panel. `read` asks the Client attached to the
 // selected profile and resolves that Client's relayed Response, or {reason}
 // when there is no Client to ask. An older Client answers an unknown read
 // with 404, 409 or a body without the key.
-async function destinationAnswer(profileName, read) {
+async function destinationAnswer(name, read) {
+  const profileName = profileDisplayName(name);
   let reason = "client_unavailable";
   try {
     let answer = await read();
@@ -55,7 +77,8 @@ async function destinationAnswer(profileName, read) {
         if (destination) return {profile_name: profileName, destination};
         reason = "invalid";
       } else reason = "unsupported";
-    }
+    } else if ([401, 403].includes(answer?.status)) reason = "unauthorized";
+    else if (Number.isInteger(answer?.status)) reason = "invalid";
   } catch { /* The local Client could not be started or reached. */ }
   return {profile_name: profileName, destination: null, reason};
 }
