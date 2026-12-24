@@ -300,6 +300,18 @@ LONG_MODEL = "Vendor-Family-V4/Long-Variant-Name-Flash-20261214"
         ("o3", f"Bearer {HASHED_KEY[:20]}O3{HASHED_KEY[20:]}", "<redacted>"),
         (LONG_MODEL, f"token {LONG_MODEL}{HASHED_KEY}", "token <redacted>"),
         (LONG_MODEL, f"token {HASHED_KEY}{LONG_MODEL.upper()}", "token <redacted>"),
+        # A path does not make a key public: `<key>/<id>` goes whole.
+        (LONG_MODEL, f"at {HASHED_KEY}/{LONG_MODEL} now", "at <redacted> now"),
+        (
+            LONG_MODEL,
+            f"at {PREFIX}Ab12q9Zk7Lm2/{LONG_MODEL.upper()}",
+            "at <redacted><redacted>",
+        ),
+        ("o3", f"at {HASHED_KEY}/o3 now", "at <redacted> now"),
+        # A bearer token goes whole, whatever delimiters it holds.
+        ("o3", f"Bearer o3;{HASHED_KEY[:12]} sent", "<redacted> sent"),
+        ("o3", f"Bearer {HASHED_KEY[:12]}.O3.{HASHED_KEY[:9]} sent", "<redacted> sent"),
+        ("o3", "Bearer O3 sent", "Bearer O3 sent"),
         # Standing alone, the id is public and stays, however the relay cased it.
         ("flash", "unknown model FLASH.", "unknown model FLASH."),
         ("o3", "model=o3 is not served", "model=o3 is not served"),
@@ -345,6 +357,11 @@ def test_generated_keys_never_show_through_around_a_model_id():
                 f"Bearer {head}{planted}{tail}",
                 f"{PREFIX}{head}{planted}",
                 f"{planted}{run(40)}",
+                f"{PREFIX}{head}/{planted}",
+                f"{run(34)}/{planted}",
+                f"{head}/{planted}",
+                f"Bearer {planted};{tail}",
+                f"Bearer {head}.{planted}.{tail}",
             )
         )
 
@@ -365,3 +382,31 @@ def test_generated_keys_never_show_through_around_a_model_id():
                     expected.append(plain(key))
             text = " cannot use ".join(parts)
             assert cli.redacted(text, keep=model) == " cannot use ".join(expected), text
+
+
+@pytest.mark.parametrize("status", [400, 404])
+@pytest.mark.parametrize(
+    "named",
+    [
+        "models/{id}",
+        "csi-provider/{id}",
+        "OpenAI/{ID}",
+        "csi-provider/{idl}",
+    ],
+)
+def test_a_path_prefixed_model_id_names_the_model(relay, status, named):
+    model = DEFAULT_MODEL
+    shown = named.format(id=model, ID=model.upper(), idl=model.lower())
+    relay["status"] = status
+    relay["message"] = f"The model `{shown}` does not exist"
+    assert cli.relay_refusal(model, relay["url"]) == (
+        f"HTTP {status}: The model `{shown}` does not exist"
+    )
+
+
+def test_a_path_prefixed_long_model_id_is_reported_though_not_spared(relay):
+    relay["status"] = 404
+    relay["message"] = f"The model `csi-provider/{LONG_MODEL}` does not exist"
+    assert cli.relay_refusal(LONG_MODEL, relay["url"]) == (
+        "HTTP 404: The model `<redacted>` does not exist"
+    )

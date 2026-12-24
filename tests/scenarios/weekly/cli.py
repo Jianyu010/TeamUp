@@ -102,14 +102,28 @@ DENIAL = re.compile(
 )
 
 
-def names(model: str) -> re.Pattern:
+GLUE = r"A-Za-z0-9_\-+/"  # characters that can join an id to a key
+BEARER = re.compile(r"\bBearer\s+(\S+)")
+
+
+def standalone(model: str) -> re.Pattern:
     """`model` in any letter case, where it stands as a token of its own.
 
-    Glued to key characters it may be part of a key, so it does not count: `=` is
-    left out of the left guard so that `model=<id>` still does.
+    Glued to key characters it may be part of a key. `=` is left out of the left
+    guard so that `model=<id>` still counts.
+    """
+    return re.compile(rf"(?<![{GLUE}])({re.escape(model)})(?![{GLUE}=])", re.IGNORECASE)
+
+
+def names(model: str) -> re.Pattern:
+    """Whether a text names `model`: standalone, or behind one name-like path segment
+    such as `csi-provider/<id>` or `models/<id>`.
+
+    This only decides that a 400 or 404 is about the model. It spares nothing from
+    redaction, so a wrong yes costs a refusal report whose text is still redacted.
     """
     return re.compile(
-        rf"(?<![A-Za-z0-9_\-+/])({re.escape(model)})(?![A-Za-z0-9_\-+/=])",
+        rf"(?<![{GLUE}])(?:[A-Za-z][A-Za-z0-9_.\-]{{0,31}}/)?{re.escape(model)}(?![{GLUE}=])",
         re.IGNORECASE,
     )
 
@@ -118,14 +132,20 @@ def redacted(text: str, *, keep: str) -> str:
     """`text` without key-shaped runs.
 
     Redaction comes first: a key is replaced whole even when it contains `keep`, the
-    model id. The id is public and survives only where it stands as its own token.
+    model id. The id is public and survives only where it stands as its own token; a
+    path-prefixed id is not spared, since the prefix could be part of a key.
     """
     if not keep:
         return KEY_SHAPED.sub("<redacted>", text)
+    exactly = re.compile(re.escape(keep), re.IGNORECASE)
+    # A bearer token goes whole, whatever delimiters it holds, unless it is the id.
+    text = BEARER.sub(
+        lambda found: found[0] if exactly.fullmatch(found[1]) else "<redacted>", text
+    )
     # With one capturing group, the odd pieces are the standalone occurrences.
     return "".join(
         piece if index % 2 else KEY_SHAPED.sub("<redacted>", piece)
-        for index, piece in enumerate(names(keep).split(text))
+        for index, piece in enumerate(standalone(keep).split(text))
     )
 
 
@@ -164,7 +184,6 @@ def relay_refusal(model: str, base_url: str) -> str | None:
         except (ValueError, KeyError, TypeError):
             reason = text
         reason = " ".join(str(reason).split())
-        # The same test of "names the model" that spares it from redaction below.
         named = names(model).search(reason) or DENIAL.search(reason)
         if error.code in (400, 404) and not named:
             return None
