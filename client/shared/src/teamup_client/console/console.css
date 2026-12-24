@@ -403,6 +403,12 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
 .task-card summary { cursor: pointer; font-weight: 580; outline-offset: 2px; }
 .task-card p { padding-top: 4px; }
 .task-card .stalled { color: #dbab86; }
+.task-card .task-outcome { color: var(--muted); }
+.task-card .task-outcome strong { color: #e9ece6; font-size: 11px; }
+.task-card .task-outcome:is([data-outcome="stale"], [data-outcome="superseded"]) strong { color: #dbab86; }
+.task-quiet { display: flex; align-items: baseline; gap: 4px; }
+.task-quiet[hidden] { display: none; }
+.task-quiet select { font-size: 12px; }
 .task-expanded { margin-top: 4px; }
 .task-expanded strong { font-size: 11px; color: #e9ece6; }
 .task-expanded label { color: var(--muted); display: grid; margin-top: 6px; }
