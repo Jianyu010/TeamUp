@@ -132,7 +132,7 @@ The Client owns tickets and keeps them in memory only.
 | Field | Meaning |
 | --- | --- |
 | `ticket` | Random opaque handle injected into the call. Never a UUID. |
-| `installation` | The per-session installation that mints and redeems it. |
+| `installation` | The per-session installation whose ticket grant minted it. Only that installation redeems it. |
 | `conversation` | The `conversationId` from the hook payload. `rootConversationId` is never used, so a subagent does not inherit another conversation's approval. |
 | `tool` | The TeamUp MCP tool name of the proposed call. |
 | `payload_digest` | SHA-256 over the canonical JSON of the original MCP tool arguments, computed before injection and re-verified by the MCP process after stripping the reserved key. |
@@ -147,9 +147,9 @@ The Client owns tickets and keeps them in memory only.
 
 ### Mint authorization and trust boundary
 
-- Mint is authorized only over the Client's owner-only Unix socket, using the owner credential derived from the private Client profile (an HMAC over `account_token` or `enrollment_key`). Agents hold only binding or installation secrets and cannot derive it.
-- The hook derives that credential from the private profile path it is given. The owner credential never appears in argv, environment, hooks.json, stdout or logs.
-- **Residual risk:** a model with arbitrary local shell or file access as the same user could read that profile and mint a ticket for any `conversationId` it chooses. Because `conversationId` is hook-supplied and not secret, a ticket does not prove the model did not pick the conversation. This mode removes ambient and misattributed identity and model-supplied identifiers in normal operation. It never authenticates the caller.
+- Mint is authorized only over the Client's owner-only Unix socket, by the [per-install ticket grant](mcp-client-v1.md#antigravity-per-call-identity-opt-in-prototype). The grant is derived from the private Client profile (an HMAC over `account_token` or `enrollment_key` and the installation ID). Agents hold only binding or installation secrets and cannot derive it.
+- The hook derives the grant of the one installation named by `--install` from the private profile path it is given, and sends nothing else to the Client. An installation absent from the profile is denied before any request. The grant issues tickets for that installation only. It cannot run an owner operation, approve or bind a session, change wake, redeem a ticket or act as an agent, and the owner credential cannot mint. Neither credential appears in argv, environment, hooks.json, stdout or logs.
+- **Residual risk:** a model with arbitrary local shell or file access as the same user could read that profile and mint a ticket for any `conversationId` it chooses, or derive the owner credential itself. The grant narrows what the hook presents and what the Client accepts from it; it does not confine a process that can read the profile. Because `conversationId` is hook-supplied and not secret, a ticket does not prove the model did not pick the conversation. This mode removes ambient and misattributed identity and model-supplied identifiers in normal operation. It never authenticates the caller.
 
 ### Ticket exposure
 
@@ -201,7 +201,7 @@ For 30 seconds retain at most 16 records per conversation and 128 per
 installation, counting consumed tombstones. Never evict an unexpired record.
 A live retry with identical installation, tool call ID, conversation, tool
 and digest returns the same unused ticket. A conflicting or consumed retry
-fails. Calls without an ID at owner IPC receive no deduplication. Expired IDs
+fails. Mint requests without an ID receive no deduplication. Expired IDs
 are forgotten. Capacity failure is `authorization_capacity_exceeded`.
 All ticket validation failures, including missing, invalid, consumed, expired,
 wrong installation, tool or payload, return `invalid_request` with
