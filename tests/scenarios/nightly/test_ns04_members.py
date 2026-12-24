@@ -1,7 +1,7 @@
 import asyncio
 
 import pytest
-from _stack import Server, deploy, new_secret, tool
+from _stack import Server, allow, deploy, new_secret, tool
 
 KEY = new_secret()
 
@@ -121,4 +121,4 @@ def test_register_and_find_mcp(ws):
                 b["member_id"],
             }
 
-    asyncio.run(asyncio.wait_for(run(), 60))
+    asyncio.run(asyncio.wait_for(run(), allow(60)))

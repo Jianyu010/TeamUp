@@ -1,11 +1,11 @@
 import asyncio
 
 import pytest
-from _stack import deploy, tool
+from _stack import allow, deploy, tool
 
 
 async def wait_for_dm_notices(agent, message_id):
-    async with asyncio.timeout(20):
+    async with asyncio.timeout(allow(20)):
         while True:
             notifications = (await tool(agent, "notifications"))["notifications"]
             notices = [notice for notice in notifications if notice.get("kind") == "dm"]
@@ -105,4 +105,4 @@ async def run(alice, bob, carol):
 @pytest.mark.scenario("NS-08", "Two-member direct message conversation")
 def test_two_member_conversation(ws):
     _, (alice, bob, carol) = deploy(ws, names=("alice", "bob", "carol"))
-    asyncio.run(asyncio.wait_for(run(alice, bob, carol), 90))
+    asyncio.run(asyncio.wait_for(run(alice, bob, carol), allow(90)))

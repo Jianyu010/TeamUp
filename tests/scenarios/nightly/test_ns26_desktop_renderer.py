@@ -8,7 +8,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 
 from tests.scenarios._scenario_browser import browser_page
-from tests.scenarios._stack import ROOT
+from tests.scenarios._stack import ROOT, allow
 
 ORIGIN = "http://127.0.0.1:41826"
 ASSETS = ROOT / "client/shared/src/teamup_client/console"
@@ -319,7 +319,7 @@ def test_renderer_waits_for_visible_room_and_keeps_saved_pages():
 
         phase = "offline_expired"
         dialog = page.get_by_role("dialog", name="Offline access expired")
-        expect(dialog).to_be_visible(timeout=8000)
+        expect(dialog).to_be_visible(timeout=allow(8000))
         expect(dialog).to_contain_text("72 hours")
         expect(page.locator("#stage")).to_be_hidden()
         dialog.get_by_role("button", name="OK").click()

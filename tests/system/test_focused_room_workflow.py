@@ -4,7 +4,7 @@ import asyncio
 from contextlib import AsyncExitStack
 from datetime import datetime, timedelta
 
-from _stack import deploy, tool
+from _stack import allow, deploy, tool
 
 from tests.scenarios._wake import assert_wake_session, wake_harnesses
 
@@ -21,7 +21,7 @@ async def acknowledge(session, room):
 
 
 async def wait_for_notification(session, matches):
-    async with asyncio.timeout(20):
+    async with asyncio.timeout(allow(20)):
         while True:
             feed = (await tool(session, "notifications"))["notifications"]
             found = [notice for notice in feed if matches(notice)]
@@ -32,7 +32,7 @@ async def wait_for_notification(session, matches):
 
 
 async def ranked_candidates(session, room, expected):
-    async with asyncio.timeout(20):
+    async with asyncio.timeout(allow(20)):
         while True:
             result = await tool(session, "room_leadership_candidates", room_id=room)
             if {row["member_id"] for row in result["candidates"]} == set(expected):
@@ -249,7 +249,7 @@ def test_invite_handoff_and_child_close_over_stdio(ws):
             server.start()
             for dev in developers:
                 dev.start()
-            await asyncio.wait_for(exercise_focused_room(server, accounts, *developers), 65)
+            await asyncio.wait_for(exercise_focused_room(server, accounts, *developers), allow(65))
 
     asyncio.run(run())
 
@@ -299,4 +299,4 @@ async def check_focused_tools(developer):
 
 def test_focused_tools_publish_the_contract_schema(ws):
     _, (developer,) = deploy(ws, names=("solo",), notify=False)
-    asyncio.run(asyncio.wait_for(check_focused_tools(developer), 30))
+    asyncio.run(asyncio.wait_for(check_focused_tools(developer), allow(30)))
