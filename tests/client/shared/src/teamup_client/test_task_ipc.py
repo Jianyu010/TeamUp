@@ -558,6 +558,29 @@ def test_mcp_task_schemas_and_guidance():
         assert text in instructions
 
 
+def test_an_unsettled_close_is_retried_before_the_agent_posts_in_the_room():
+    """room-tasks.md: the same close first, because it holds the room's queue."""
+    from teamup_mcp.main import outcome_support_hint
+
+    finish = "teamup_finish_task"
+    close = {"room_id": ROOM, "task_id": TASK, "outcome_reason": "Owner left", "expected_version": 2}
+    for code in ("command_not_sent", "command_pending", "command_outcome_unknown"):
+        for outcome in ("stale", "superseded"):
+            hint = outcome_support_hint(finish, {**close, "outcome": outcome}, code)
+            assert "Retry this close with exactly the same arguments before you post" in hint
+            assert "refused with command_pending" in hint
+            assert "read the task" in hint and "reworded outcome_reason" in hint
+            # It never suggests leaving the close and posting, or a plain finish.
+            assert "say in the room" not in hint and "without outcome" not in hint
+        # Not a close: nothing to say.
+        assert outcome_support_hint(finish, {**close, "outcome": "completed"}, code) == ""
+        assert outcome_support_hint(finish, {"room_id": ROOM, "task_id": TASK}, code) == ""
+        assert outcome_support_hint("teamup_send_message", {"outcome": "stale"}, code) == ""
+        assert outcome_support_hint(finish, {"outcome": ["stale"]}, code) == ""
+        assert outcome_support_hint(finish, None, code) == ""
+    assert outcome_support_hint(finish, {**close, "outcome": "stale"}, "conflict") == ""
+
+
 def test_the_outcome_hint_survives_malformed_arguments():
     """The hint runs while an error is being reported, so it must not raise one itself."""
     from teamup_mcp.main import outcome_support_hint
