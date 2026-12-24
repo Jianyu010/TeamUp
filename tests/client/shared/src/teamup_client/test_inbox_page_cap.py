@@ -1,20 +1,21 @@
 """One Native inbox drain is read in bounded slices (#578).
 
 See docs/modules/communication.md, "Native specialization". Every scenario is
-bounded by its own timeout or page fuse, so a drain that never yields fails
-the test instead of hanging the run.
+bounded by a timeout, a finite backlog or a page fuse, so a drain that never
+yields fails the test instead of hanging the run.
 """
 
 import asyncio
 import re
-from itertools import pairwise
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from teamup_client import _inbox
 from teamup_client._catch_up import Contact
 from teamup_client._inbox import InboxWatcher
-from teamup_client.communication import Change, Page
+from teamup_client._upstream import unavailable
+from teamup_client.communication import Change, Page, Signal
 from teamup_client.ipc import ClientError
 from teamup_client.providers.native import NativeInbox
 
@@ -26,8 +27,21 @@ ROOMS = (
 DM = "c3f6a0c1-7a55-4b3e-9a0c-2d5b1d0c9e33"
 AUTHOR = "2f47cb81-36dc-42eb-8736-8f51a303455a"
 PAGE = 100  # The Native reader's page size.
-CAP = 10  # Pages in one slice, as the contract states.
 NOW = 1_800_000_000.0
+
+# The contract is the one place that states the bound; the scenarios follow it.
+_CONTRACT = Path(__file__).parents[5] / "docs" / "modules" / "communication.md"
+_BOUND = re.search(
+    r"slices of at most (\d+) pages, which is ([\d,]+) events",
+    _CONTRACT.read_text(encoding="utf-8"),
+)
+assert _BOUND is not None, "the contract no longer states the slice bound"
+CAP = int(_BOUND[1])
+
+
+def _message(event_id, room, kind="message"):
+    message = {"message_id": event_id, "sender_member_id": AUTHOR, "text": "t", "room_id": room}
+    return {"event_id": event_id, "kind": kind, "message": message}
 
 
 def _event(event_id, index):
@@ -43,14 +57,18 @@ def _event(event_id, index):
 class Server:
     """An inbox that retains unacknowledged events, or one that never ends."""
 
-    def __init__(self, events=(), *, endless=False):
+    def __init__(self, events=(), *, endless=False, suspends=True):
         self.pending = {event["event_id"]: event for event in events}
         self.endless = endless
-        self.reads, self.acked = [], []
+        self.suspends = suspends
+        self.reads, self.acked, self.posts = [], [], 0
         self.on_read = lambda count: None
+        # Hooks that may raise: before an acknowledgment is applied, or after.
+        self.before_ack = self.after_ack = lambda count: None
 
     async def request(self, method, path, token, *, query=None, body=None):
-        await asyncio.sleep(0)  # A real request suspends, so a timeout can fire.
+        if self.suspends:
+            await asyncio.sleep(0)  # A real request suspends, so a timeout can fire.
         if method == "GET":
             assert path == "/inbox"
             after = query["after"]
@@ -58,44 +76,36 @@ class Server:
             self.on_read(len(self.reads))
             if self.endless:
                 return {"events": [_event(i, i) for i in range(after + 1, after + PAGE + 1)]}
-            rest = [event for event_id, event in self.pending.items() if event_id > after]
+            rest = [self.pending[event_id] for event_id in sorted(self.pending) if event_id > after]
             return {"events": rest[: query["limit"]]}
         if path == "/inbox/ack":
             event_ids = body["event_ids"]
         else:
             event_ids = [int(re.fullmatch(r"/inbox/(\d+)/ack", path)[1])]
+        self.posts += 1
+        self.before_ack(self.posts)
         for event_id in event_ids:
             if not self.endless:
                 del self.pending[event_id]  # An unknown or repeated ID fails here.
             self.acked.append(event_id)
+        self.after_ack(self.posts)
         return {"event_ids": event_ids}
-
-
-class Wake(asyncio.Event):
-    """Marks how many pages had been read each time a slice started."""
-
-    def __init__(self, server):
-        super().__init__()
-        self._server = server
-        self.marks = []
-
-    def clear(self):
-        self.marks.append(len(self._server.reads))
-        super().clear()
-
-    def slices(self):
-        marks = [*self.marks, len(self._server.reads)]
-        return [later - earlier for earlier, later in pairwise(marks)]
 
 
 class Harness:
     def __init__(self, server, monkeypatch, *, reminders=None):
         self.server = server
         self.stored, self.catch_ups, self.rooms = [], [], []
+        self.caught_up = asyncio.Event()
+
+        def record_catch_up(session, build):
+            self.catch_ups.append(len(server.acked))
+            self.caught_up.set()
+
         delivery = SimpleNamespace(
             enqueue_mention=lambda session, notice, preview: self.stored.append(notice["event_id"]),
             enqueue_dm=lambda session, notice: self.stored.append(notice["event_id"]),
-            record_catch_up=lambda session, build: self.catch_ups.append(len(server.acked)),
+            record_catch_up=record_catch_up,
         )
         notices = SimpleNamespace(save_contact=lambda scope, at: None)
         self.watcher = InboxWatcher(delivery, notices, None, None, lambda: NOW)
@@ -105,56 +115,56 @@ class Harness:
 
         monkeypatch.setattr(self.watcher, "watch_task_reminders", reminders or idle)
         monkeypatch.setattr(self.watcher, "_watch_room_notices", idle)
-        self.wake = Wake(server)
-        self.session = SimpleNamespace(scope="scope", inbox_changed=self.wake)
+        self.session = SimpleNamespace(scope="scope", inbox_changed=asyncio.Event())
         self.contact = Contact(last_contact=NOW - 3600)
-        self.close = asyncio.Event()
+        self._stream = asyncio.Queue()
 
-    async def _signals(self):
-        await self.close.wait()
-        return
-        yield
+    def hint(self):
+        """The Server's `inbox_changed` signal."""
+        self._stream.put_nowait(Signal.CHANGED)
+
+    def close(self):
+        self._stream.put_nowait(None)
+
+    async def _signals(self, stream):
+        while (signal := await stream.get()) is not None:
+            yield signal
 
     def watch(self, inbox=None):
+        """One connection: a fresh signal stream and the binding's lasting contact record."""
+        self._stream = asyncio.Queue()
         return self.watcher.drain_with_hints(
-            SimpleNamespace(member_token="member"), self.session, self._signals(),
+            SimpleNamespace(member_token="member"), self.session, self._signals(self._stream),
             self.server.request, self.contact, lambda room, **kwargs: self.rooms.append(room),
             inbox=inbox or NativeInbox(self.server.request, "member"),
         )
 
+    def counted(self):
+        return {
+            room: (entry.count, entry.first_message_id)
+            for room, entry in self.contact.pending.rooms.items()
+        }
 
-def test_the_slice_size_matches_the_contract():
-    assert _inbox.MAX_PAGES_PER_DRAIN == CAP
+
+def test_the_code_and_the_contract_state_the_same_bound():
+    assert _inbox.MAX_PAGES_PER_SLICE == CAP
+    assert int(_BOUND[2].replace(",", "")) == CAP * PAGE
 
 
-def test_a_server_that_never_stops_returning_full_pages_ends_the_slice(monkeypatch):
+@pytest.mark.parametrize(("closes_at", "returns_at"), [(5, CAP), (2 * CAP + 5, 3 * CAP)])
+def test_a_server_that_never_stops_is_read_in_slices_until_the_stream_closes(
+    monkeypatch, closes_at, returns_at
+):
     async def scenario():
         server = Server(endless=True)
         harness = Harness(server, monkeypatch)
-        rest = await asyncio.wait_for(
-            harness.watcher._drain(
-                NativeInbox(server.request, "member"), harness.session, None, lambda room: None
-            ),
-            2,
-        )
-        assert rest == CAP * PAGE
-        assert server.reads == [page * PAGE for page in range(CAP)]
-        assert server.acked == list(range(1, CAP * PAGE + 1))
-
-    asyncio.run(scenario())
-
-
-def test_an_endless_drain_rearms_itself_and_still_notices_the_closed_stream(monkeypatch):
-    async def scenario():
-        server = Server(endless=True)
-        harness = Harness(server, monkeypatch)
-        # No hint ever arrives: the later slices start on their own.
-        server.on_read = lambda count: count == 2 * CAP + 5 and harness.close.set()
+        # No hint ever arrives: every later slice starts on its own.
+        server.on_read = lambda count: count == closes_at and harness.close()
         await asyncio.wait_for(harness.watch(), 5)
-        assert harness.wake.slices() == [CAP, CAP, CAP]
+        # The closed stream is noticed at the end of the slice it closed in.
         # Each slice continues where the last one stopped: no replay, no gap.
-        assert server.reads == [page * PAGE for page in range(3 * CAP)]
-        assert server.acked == list(range(1, 3 * CAP * PAGE + 1))
+        assert server.reads == [page * PAGE for page in range(returns_at)]
+        assert server.acked == list(range(1, returns_at * PAGE + 1))
         # The backlog was never read to its end, so no catch-up was recorded.
         assert harness.catch_ups == []
         assert harness.contact.connected is False and harness.contact.pending is None
@@ -173,33 +183,43 @@ def test_an_endless_drain_rearms_itself_and_still_notices_the_closed_stream(monk
 def test_a_backlog_larger_than_one_slice_is_delivered_once_in_order(monkeypatch, total, slices):
     async def scenario():
         events = [_event(index * 3, index) for index in range(1, total + 1)]
-        server = Server(events)
+        # Requests that never suspend: another task runs only when the drain lets it.
+        server = Server(events, suspends=False)
         harness = Harness(server, monkeypatch)
-        finished = asyncio.Event()
-        harness.watcher.delivery.record_catch_up = lambda session, build: (
-            harness.catch_ups.append(len(server.acked)), finished.set()
-        )
+        seen = []
+
+        async def other_work():
+            while True:
+                if seen[-1:] != [len(server.reads)]:
+                    seen.append(len(server.reads))
+                await asyncio.sleep(0)
+
+        other = asyncio.create_task(other_work())
+        await asyncio.sleep(0)
         task = asyncio.create_task(harness.watch())
         try:
-            await asyncio.wait_for(finished.wait(), 10)
-            harness.close.set()
+            await asyncio.wait_for(harness.caught_up.wait(), 10)
+            other.cancel()
+            harness.close()
             await asyncio.wait_for(task, 5)
         finally:
             task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+            other.cancel()
+            await asyncio.gather(task, other, return_exceptions=True)
 
         ids = [event["event_id"] for event in events]
         assert server.acked == ids  # Complete, in order, exactly once.
         assert server.pending == {}
         directed = [event["event_id"] for event in events if event["kind"] != "message"]
         assert harness.stored == directed
-        # The closing stream starts one more drain, from zero, and finds nothing.
-        assert harness.wake.slices() == [*slices, 1]
+        # Another task got its turn after every slice and not before.
         pages = sum(slices)
+        assert seen == [0, *(sum(slices[:end]) for end in range(1, len(slices) + 1))]
+        # The closing stream starts one more drain, from zero, and finds nothing.
         assert server.reads == [0, *(page * PAGE * 3 for page in range(1, pages)), 0]
         # One catch-up, recorded only after the whole backlog was handled.
         assert harness.catch_ups == [total]
-        counted = sum(entry.count for entry in harness.contact.pending.rooms.values())
+        counted = sum(count for count, _ in harness.counted().values())
         assert counted == sum(event["kind"] != "dm" for event in events)
         assert set(harness.rooms) == set(ROOMS)
 
@@ -272,3 +292,116 @@ def test_a_failed_notice_watcher_reconnects_between_slices(monkeypatch):
         assert len(server.reads) == 2 * CAP
 
     asyncio.run(scenario())
+
+
+def test_a_hint_during_an_unfinished_drain_starts_a_new_drain_from_zero(monkeypatch):
+    """Acknowledging a board reveals events below the continuation and hints."""
+
+    async def scenario():
+        total = 2 * CAP * PAGE + 5 * PAGE
+        visible = [_message(1000 + index, ROOMS[0]) for index in range(1, total + 1)]
+        revealed = [_message(index, ROOMS[1], "mention") for index in (1, 2, 3)]
+        server = Server(visible)
+        harness = Harness(server, monkeypatch)
+
+        def on_read(count):
+            if count == 5:  # In the first slice, past the revealed IDs.
+                server.pending.update({event["event_id"]: event for event in revealed})
+                harness.hint()
+
+        server.on_read = on_read
+        task = asyncio.create_task(harness.watch())
+        try:
+            async with asyncio.timeout(5):
+                while server.pending:
+                    await asyncio.sleep(0)
+        except TimeoutError:
+            pytest.fail(f"events revealed during the drain were never read: {sorted(server.pending)}")
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        # The unfinished drain ran to its end first, then one drain from zero.
+        assert server.acked == [event["event_id"] for event in (*visible, *revealed)]
+        assert harness.stored == [1, 2, 3]
+        assert [index for index, after in enumerate(server.reads) if after == 0] == [0, 26]
+
+    asyncio.run(scenario())
+
+
+def _two_room_backlog():
+    # The first room appears only early in the backlog, the second throughout.
+    events = [
+        _message(index, ROOMS[0] if index <= 600 and index % 2 else ROOMS[1])
+        for index in range(1, 2 * CAP * PAGE + 5 * PAGE + 1)
+    ]
+    return events, {ROOMS[0]: (300, 1), ROOMS[1]: (len(events) - 300, 2)}
+
+
+def test_a_stream_that_closes_mid_backlog_keeps_its_count_for_the_next_connection(monkeypatch):
+    async def scenario():
+        events, expected = _two_room_backlog()
+        server = Server(events)
+        harness = Harness(server, monkeypatch)
+        server.on_read = lambda count: count == 5 and harness.close()
+        await asyncio.wait_for(harness.watch(), 5)
+        assert len(server.acked) == CAP * PAGE
+        assert harness.catch_ups == [] and harness.contact.pending is None
+
+        task = asyncio.create_task(harness.watch())
+        try:
+            await asyncio.wait_for(harness.caught_up.wait(), 5)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        # One prompt for the whole outage, with the rooms the first connection handled.
+        assert harness.catch_ups == [len(events)]
+        assert harness.counted() == expected
+        assert harness.contact.pending.offline_from == NOW - 3600
+        assert server.acked == [event["event_id"] for event in events]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("fault", ["read", "acknowledgment_refused", "acknowledgment_outcome_unknown"])
+def test_a_failure_mid_drain_keeps_its_count_for_the_next_connection(monkeypatch, fault):
+    def fail(count):
+        if count == 5:
+            raise unavailable()
+
+    async def scenario():
+        events, expected = _two_room_backlog()
+        server = Server(events)
+        harness = Harness(server, monkeypatch)
+        if fault == "read":
+            server.on_read = fail
+        elif fault == "acknowledgment_refused":
+            server.before_ack = fail
+        else:
+            server.after_ack = fail
+        with pytest.raises(ClientError):
+            await asyncio.wait_for(harness.watch(), 5)
+        assert 0 < len(server.acked) < len(events)
+        assert harness.catch_ups == [] and harness.contact.pending is None
+
+        server.on_read = server.before_ack = server.after_ack = lambda count: None
+        task = asyncio.create_task(harness.watch())
+        try:
+            await asyncio.wait_for(harness.caught_up.wait(), 5)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        assert harness.catch_ups == [len(events)]
+        # Every event is counted once, including those read again after the failure.
+        assert harness.counted() == expected
+        assert server.acked == [event["event_id"] for event in events]
+
+    asyncio.run(scenario())
+
+
+def test_a_finished_first_drain_clears_the_kept_count_even_without_a_prompt():
+    contact = Contact(last_contact=NOW - 5)
+    contact.backlog().add(Change(1, "message", ROOMS[0], 1, AUTHOR))
+    assert contact.backlog().rooms[ROOMS[0]].count == 1
+    # A short disconnect produces no prompt, and the count does not leak onward.
+    assert contact.resumed(NOW - 5, NOW, NOW, contact.backlog()) is False
+    assert contact.backlog().rooms == {}
