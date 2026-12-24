@@ -88,10 +88,10 @@ class _FakeCoordinator:
         return release
 
 
-def test_ipc_roundtrip_and_attach(tmp_path):
-    socket_path = tmp_path / "client.sock"
+def test_ipc_roundtrip_and_attach(socket_dir):
+    socket_path = socket_dir / "client.sock"
     if sys.platform != "win32":
-        tmp_path.chmod(0o700)
+        socket_dir.chmod(0o700)
     coordinator = _FakeCoordinator()
     binding_key = _secret()
     session = {"id": "00000000-0000-4000-8000-000000000001", "kind": "codex"}
@@ -122,10 +122,10 @@ def test_ipc_roundtrip_and_attach(tmp_path):
     assert coordinator.released == 1
 
 
-def test_windows_ipc_lock_and_token_validation(tmp_path):
-    socket_path = tmp_path / "client.sock"
+def test_windows_ipc_lock_and_token_validation(socket_dir):
+    socket_path = socket_dir / "client.sock"
     if sys.platform != "win32":
-        tmp_path.chmod(0o700)
+        socket_dir.chmod(0o700)
     coordinator = _FakeCoordinator()
 
     async def scenario():
@@ -189,15 +189,15 @@ def test_config_read_and_save_account_token(tmp_path):
     assert reloaded.enrollment_key is None
 
 
-def test_end_to_end_native_client_serve_and_console(tmp_path):
+def test_end_to_end_native_client_serve_and_console(socket_dir):
     """Boot real teamup-server + teamup-client serve --console and verify IPC."""
     enrollment_key = _secret()
     port = _free_port()
-    server_root = tmp_path
+    server_root = socket_dir
     if sys.platform == "win32":
         # The server creates a database only inside an owner-only directory,
         # and it wants the first-setup marker before it creates one.
-        server_root = create_private_directory(tmp_path / "server-data")
+        server_root = create_private_directory(socket_dir / "server-data")
         (server_root / FIRST_SETUP_MARKER).touch()
     app = create_app(str(server_root / "server.db"), {"alice": enrollment_key})
     server = uvicorn.Server(
@@ -211,7 +211,7 @@ def test_end_to_end_native_client_serve_and_console(tmp_path):
             assert time.monotonic() < deadline
             time.sleep(0.05)
 
-        socket_path = tmp_path / "client.sock"
+        socket_path = socket_dir / "client.sock"
         console_port = _free_port()
         sender_key, sender_token = _secret(), _secret()
         config_data = {
@@ -229,11 +229,11 @@ def test_end_to_end_native_client_serve_and_console(tmp_path):
                 },
             ],
         }
-        config_path = tmp_path / "client.json"
+        config_path = socket_dir / "client.json"
         config_path.write_text(json.dumps(config_data, indent=2) + "\n", encoding="utf-8")
         if sys.platform != "win32":
             config_path.chmod(0o600)
-            tmp_path.chmod(0o700)
+            socket_dir.chmod(0o700)
 
         daemon = subprocess.Popen(
             [

@@ -11,23 +11,20 @@ from contextlib import suppress
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from threading import Thread
 from time import monotonic, sleep
 from urllib.parse import urlsplit
 
 import pytest
 
-from tests._env import minimal_env
+from tests._env import minimal_env, short_socket_dir
 from tests._source import CLIENT_PYTHONPATH
 
 LAUNCHER = Path(__file__).resolve().parents[4] / "client/windows-wsl/desktop/launch.py"
 
 
 def test_desktop_launcher_reuses_client_through_private_socketpair():
-    # Keep the WSL Client's Unix socket path short.
-    with TemporaryDirectory(prefix="tu-win-") as temp:
-        root = Path(temp)
+    with short_socket_dir("tu-win-") as root:
         profile = root / "client.json"
         state = root / "state"
         client_socket = root / "client.sock"
@@ -154,10 +151,9 @@ class LoginServer(BaseHTTPRequestHandler):
 
 def test_launcher_reuses_pending_sign_in_and_activates_the_same_client(monkeypatch):
     with (
-        TemporaryDirectory(prefix="tu-win-login-") as temp,
+        short_socket_dir("tu-win-login-") as root,
         ThreadingHTTPServer(("127.0.0.1", 0), LoginServer) as server,
     ):
-        root = Path(temp)
         profile = root / "client.json"
         client_socket = root / "client.sock"
         state = root / "state"

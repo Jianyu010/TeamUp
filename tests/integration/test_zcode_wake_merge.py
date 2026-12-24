@@ -4,8 +4,6 @@ import hashlib
 import json
 import os
 import sys
-import tempfile
-from pathlib import Path
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
@@ -21,6 +19,7 @@ from test_loop import (
 )
 from test_wake import harness_states, register_sender, until
 
+from tests._env import short_socket_dir
 from tests._source import CLIENT_PYTHONPATH
 
 
@@ -103,5 +102,5 @@ def test_zcode_client_delivers_consecutive_mentions_by_platform():
         finally:
             listener.close()
             await listener.wait_closed()
-    with tempfile.TemporaryDirectory(prefix="tu-zcode-batch-") as directory:
-        asyncio.run(run(Path(directory)))
+    with short_socket_dir("tu-zcode-batch-") as directory:
+        asyncio.run(run(directory))

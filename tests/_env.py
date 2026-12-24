@@ -8,7 +8,9 @@ in ``docs/modules/harness-delivery.md`` under "Test isolation".
 
 import os
 import shutil
+import sys
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 # Ambient variables that carry a harness identity, a wake destination or a
@@ -107,6 +109,62 @@ def cleanup_homes():
     while _CREATED_HOMES:
         shutil.rmtree(_CREATED_HOMES.pop(), ignore_errors=True)
 
+
+
+# A Unix socket address holds 104 bytes on macOS and the BSDs and 108 on Linux,
+# including the terminating NUL. Fixtures keep to the smaller one everywhere, so
+# a path that would fail on a Mac also fails on a Linux runner.
+SOCKET_PATH_LIMIT = 104
+# The longest directory short_socket_dir() yields. The rest is for what a
+# fixture puts below it, such as ``state/<24 hex digits>/client.sock``.
+SOCKET_DIR_LIMIT = 48
+
+
+def assert_socket_path_fits(path):
+    """Fail unless a Unix socket can be bound at ``path``.
+
+    Windows has no such limit for a fixture: the Client endpoint there is a
+    file that names a loopback port.
+    """
+    if sys.platform == "win32":
+        return
+    size = len(os.fsencode(str(path)))
+    assert size < SOCKET_PATH_LIMIT, (
+        f"Unix socket path is {size} bytes, the limit is {SOCKET_PATH_LIMIT - 1}: {path}\n"
+        "Put fixture sockets in tests._env.short_socket_dir() or the socket_dir fixture, "
+        "not in tmp_path or a TMPDIR-derived directory."
+    )
+
+
+@contextmanager
+def short_socket_dir(prefix="tu-"):
+    """A private directory for one fixture's Unix sockets, removed on exit.
+
+    pytest's ``tmp_path`` and the default temporary directory follow ``TMPDIR``
+    and ``--basetemp``, which alone can use up the socket path limit. On Linux
+    and macOS this directory is created directly in ``/tmp`` instead, so its
+    length does not depend on either. It has mode 0700 and a random name, so it
+    is private and unique to the caller, and it is never inside the real home.
+    On Windows it is an ordinary temporary directory in the standard location.
+    """
+    if sys.platform == "win32":
+        with tempfile.TemporaryDirectory(prefix=prefix) as directory:
+            yield Path(directory)
+        return
+    base = "/tmp" if Path("/tmp").is_dir() else None
+    with tempfile.TemporaryDirectory(prefix=prefix, dir=base) as directory:
+        path = Path(directory)
+        size = len(os.fsencode(directory))
+        assert size <= SOCKET_DIR_LIMIT, (
+            f"socket directory is {size} bytes, more than {SOCKET_DIR_LIMIT}: {directory}"
+        )
+        resolved = path.resolve()
+        for home in real_home_values().values():
+            real = Path(home).resolve()
+            assert real == Path(real.anchor) or not resolved.is_relative_to(real), (
+                f"socket directory {directory} is inside the real home {home}"
+            )
+        yield path
 
 
 def minimal_env(extra=None, *, home=None, real_home=False):
