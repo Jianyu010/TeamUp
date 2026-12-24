@@ -138,6 +138,46 @@ When a restore publishes a new database file, TeamUp detects the file change at 
 
 Off-host storage, hourly scheduling, and alerting are tracked in [issue #88](https://github.com/Jianyu010/TeamUp/issues/88).
 
+## Damaged WAL header (#554)
+
+SQLite keeps recent commits in the `-wal` file beside the database until a checkpoint copies them into the main file. An idle Server can hold committed data there for a long time. If the first 32 bytes of that file (the WAL header) fail SQLite's own checks, SQLite reports no error: it treats the whole WAL as empty, serves the main file alone and deletes the WAL when the last connection closes. From that close on, the commits that were only in the WAL cannot be recovered.
+
+Collaboration, which owns the database, therefore inspects the WAL before every SQLite open, on every platform. This covers `teamup-server` and the `accounts`, `rotate-sync-generation` and `reconcile-restore` commands.
+
+**When the open is refused.** The command fails with the category `database_wal_header_damaged` when all of these hold:
+
+- the main database file is not empty and the WAL holds at least one whole frame;
+- the header fails a check that makes SQLite discard the WAL: the magic number, the page size, or the header checksum, which also covers the format version, the checkpoint sequence and both salts;
+- the frames that follow the header hold a commit that SQLite does not already serve. Frames count from the first one for as long as each carries the first frame's salts and continues its checksum, up to the last commit frame. Each page they commit is compared with the page SQLite serves.
+
+A refusal writes nothing to the main file or the WAL, prints no path and exits with code 2 from the command line. The inspection may create or rewrite the `-shm` file, which SQLite rebuilds from the other two.
+
+**When the open goes ahead.** A bad header alone is not damage. SQLite rewrites the header in place each time it restarts the WAL after a complete checkpoint, and a power loss during that write leaves a header that fails its checksum. By then every frame in the file is already in the main file, so discarding the WAL loses nothing, and a refusal would stop a healthy database. The open goes ahead when:
+
+- the WAL is absent, empty or shorter than one frame, or its header passes;
+- the header fails but every committed page behind it is already served, as after an interrupted restart;
+- another connection has the database open. SQLite then reads the WAL through that connection's shared index and not through the header, so the committed frames are already served. A WAL that changes during the inspection is treated the same way.
+
+**Limits.** The check finds header damage only.
+
+- Damage to a frame after a readable header looks to SQLite, and to this check, like the unfinished tail of an interrupted write. That frame and every later one are dropped without an error.
+- A WAL that is missing, or that was replaced by an older one with a readable header, cannot be detected.
+- The first frame's checksum depends on the header, so with a damaged header it cannot be verified and is taken as written. Damage that also reaches the first frame, or a later one, shortens the run of frames that is compared. The result is then a refusal or an open, and neither proves what the WAL held.
+- A header with a valid checksum and an unknown format version is left to SQLite, which refuses to open it with its own error.
+- Only Collaboration runs the check. `snapshot_sqlite.py`, the `sqlite3` shell and any other SQLite program still treat a WAL with a bad header as empty. A snapshot then leaves those commits out without an error, and a program that opens the database for writing deletes the WAL when it closes.
+- The damaged path reads the WAL and one image of the database into memory. The normal path reads 32 bytes.
+- A database is refused only as long as the files stay as they are. If the storage that damaged the header keeps changing them, the result can change too.
+
+**Recovery.** TeamUp never deletes or repairs the WAL and never chooses for you.
+
+1. Keep the Server stopped. Do not open the database with the `sqlite3` shell, a snapshot command or any other tool.
+2. Copy the main file and the `-wal` file together into a new private directory. Leave the `-shm` file behind. Keep the originals unchanged and work only on copies.
+3. Choose what to serve, and verify it as in [Verify a restore](#verify-a-restore) before any Client reconnects:
+   - **The latest verified snapshot.** Restore it as usual. Writes made after the snapshot are lost.
+   - **The checkpointed state.** In a second copy of the pair, move the `-wal` file out of the directory without deleting it. The main file then opens with everything up to the last checkpoint, and the commits that were only in the WAL are lost. Treat this as a restore to an earlier point: rotate the sync generation as that section describes, and [reconcile against the ledger](#reconcile-surviving-decisions-before-promotion-316) before promotion.
+   - **Header repair.** TeamUp ships no repair tool. The frames may still be intact, so keep the original pair for a specialist if the lost commits matter.
+4. Find out what damaged the file before the storage is trusted again.
+
 ## Scheduled off-host backups
 
 Choose an independent Linux receiver with durable storage. The receiver starts each SSH connection to an operator-configured source and saves the resulting snapshots in its own local backup directory. The operator enables scheduled transfers by installing and starting the receiver timer. Each deployment supplies its own hosts, database paths, and SSH credentials in local configuration files kept out of Git.
