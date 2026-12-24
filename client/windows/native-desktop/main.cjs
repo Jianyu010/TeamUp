@@ -19,21 +19,7 @@ const workspaces = new Workspaces(async () => {
   return profiles;
 }, (profile, request, target, expectedMember, attachment) => clients.call(profile, request, target, expectedMember, attachment));
 
-app.setName("TeamUp");
-// The --user-data-dir switch isolates a run from the user's own desktop state, so a
-// switch without a usable value is refused and never falls back to the real profile.
-const requested = app.commandLine.getSwitchValue("user-data-dir");
-if (app.commandLine.hasSwitch("user-data-dir") && !requested) {
-  dialog.showErrorBox("TeamUp", "--user-data-dir needs a value. Use --user-data-dir=PATH.");
-  app.exit(2);
-  throw new Error("--user-data-dir needs a value");
-}
-const userData = requested ? resolve(requested) : join(app.getPath("appData"), "TeamUpNativeDesktop");
-mkdirSync(userData, { recursive: true });
-app.setPath("userData", userData);
-protocol.registerSchemesAsPrivileged([{
-  scheme: "teamup", privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true },
-}]);
+let userData;
 let window;
 let opening;
 
@@ -73,18 +59,38 @@ function showConsole() {
   }
 }
 
-if (!app.requestSingleInstanceLock()) app.quit();
-else {
-  app.on("second-instance", showConsole);
-  app.on("window-all-closed", () => app.quit());
-  app.whenReady().then(() => {
-    app.setAppUserModelId("org.teamup.native.desktop");
-    Menu.setApplicationMenu(Menu.buildFromTemplate([
-      { label: "File", submenu: [{ role: "quit" }] },
-      { label: "Edit", submenu: [{ role: "copy" }, { role: "paste" }, { role: "selectAll" }] },
-      { label: "View", submenu: [{ role: "reload" }, { role: "resetZoom" }, { role: "zoomIn" }, { role: "zoomOut" }] },
-      { label: "Window", submenu: [{ role: "minimize" }, { role: "close" }] },
-    ]));
-    showConsole();
-  });
+// Start-up is one function so that a refused launch runs nothing after the refusal.
+function start() {
+  app.setName("TeamUp");
+  // The --user-data-dir switch isolates a run from the user's own desktop state, so a
+  // switch without a usable value is refused and never falls back to the real profile.
+  const requested = app.commandLine.getSwitchValue("user-data-dir");
+  if (app.commandLine.hasSwitch("user-data-dir") && (!requested || requested !== requested.trim())) {
+    dialog.showErrorBox("TeamUp", "--user-data-dir needs a value without surrounding spaces. Use --user-data-dir=PATH.");
+    app.exit(2);
+    return;
+  }
+  userData = requested ? resolve(requested) : join(app.getPath("appData"), "TeamUpNativeDesktop");
+  mkdirSync(userData, { recursive: true });
+  app.setPath("userData", userData);
+  protocol.registerSchemesAsPrivileged([{
+    scheme: "teamup", privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true },
+  }]);
+  if (!app.requestSingleInstanceLock()) app.quit();
+  else {
+    app.on("second-instance", showConsole);
+    app.on("window-all-closed", () => app.quit());
+    app.whenReady().then(() => {
+      app.setAppUserModelId("org.teamup.native.desktop");
+      Menu.setApplicationMenu(Menu.buildFromTemplate([
+        { label: "File", submenu: [{ role: "quit" }] },
+        { label: "Edit", submenu: [{ role: "copy" }, { role: "paste" }, { role: "selectAll" }] },
+        { label: "View", submenu: [{ role: "reload" }, { role: "resetZoom" }, { role: "zoomIn" }, { role: "zoomOut" }] },
+        { label: "Window", submenu: [{ role: "minimize" }, { role: "close" }] },
+      ]));
+      showConsole();
+    });
+  }
 }
+
+start();

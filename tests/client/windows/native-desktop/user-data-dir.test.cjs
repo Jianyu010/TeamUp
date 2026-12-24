@@ -9,9 +9,12 @@ const MAIN = require.resolve('../../../../client/windows/native-desktop/main.cjs
 
 // Runs main.cjs against a stand-in Electron up to the single-instance lock and
 // reports the user data directory in effect when the lock is taken. The command
-// line stand-in follows what Electron 45.5.0 reports: a switch is present in any
-// form, but only `--name=value` carries a value, and a blank value reads empty.
-function launch(t, args) {
+// line stand-in follows what Electron 45.5.0 was measured to report: a switch is
+// present in any form, only `--name=value` carries a value, and trailing (not
+// leading) whitespace is removed from it. `raw` reports the value untouched, in
+// case another platform does not trim. `exit` chooses whether app.exit returns
+// or ends the run on the spot; the shell must be safe either way.
+function launch(t, args, { raw = false, exit = 'returns' } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'teamup-user-data-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const appData = join(home, 'AppData');
@@ -20,24 +23,29 @@ function launch(t, args) {
   for (const arg of args(home)) {
     if (!arg.startsWith('--')) continue;
     const at = arg.indexOf('=');
-    switches.set(at < 0 ? arg.slice(2) : arg.slice(2, at), at < 0 ? '' : arg.slice(at + 1).trim());
+    const value = at < 0 ? '' : arg.slice(at + 1);
+    switches.set(at < 0 ? arg.slice(2) : arg.slice(2, at), raw ? value : value.trimEnd());
   }
-  const run = { home, standard: join(appData, 'TeamUpNativeDesktop'), errors: [] };
+  const run = { home, standard: join(appData, 'TeamUpNativeDesktop'), errors: [], steps: [] };
+  const ended = new Error('process ended inside app.exit');
+  // Every start-up step is recorded: a refused launch must take none of them,
+  // before or after the refusal.
+  const step = (name, action = () => {}) => (...rest) => { run.steps.push(name); return action(...rest); };
   const app = {
     isPackaged: false,
     commandLine: { hasSwitch: name => switches.has(name), getSwitchValue: name => switches.get(name) || '' },
     getPath: name => paths[name],
-    setPath: (name, value) => { paths[name] = value; },
+    setPath: step('setPath', (name, value) => { paths[name] = value; }),
     setName() {},
     // Electron keys the lock on userData, so the directory must be chosen first.
-    requestSingleInstanceLock() { run.lockedOn = paths.userData; return false; },
-    quit() {},
-    // Electron's app.exit ends the process; returning here proves that nothing
-    // after the refusal runs even if it did not.
-    exit(code) { run.exitCode = code; },
+    requestSingleInstanceLock: step('requestSingleInstanceLock', () => { run.lockedOn = paths.userData; return false; }),
+    on: step('on'),
+    whenReady: step('whenReady', () => new Promise(() => {})),
+    quit: step('quit'),
+    exit(code) { run.exitCode = code; if (exit === 'ends') throw ended; },
   };
   const electron = {
-    app, protocol: { registerSchemesAsPrivileged() {} },
+    app, protocol: { registerSchemesAsPrivileged: step('registerSchemesAsPrivileged') },
     dialog: { showErrorBox: (title, content) => run.errors.push(content) },
   };
   const load = Module._load;
@@ -48,7 +56,9 @@ function launch(t, args) {
     delete require.cache[MAIN];
     require(MAIN);
   } catch (error) {
-    if (run.exitCode === undefined) throw error;
+    // Only the stand-in's own end of process may stop main.cjs; anything else is
+    // an uncaught exception in the shell.
+    if (error !== ended) throw error;
   } finally {
     Module._load = load;
     delete require.cache[MAIN];
@@ -83,21 +93,38 @@ test('without --user-data-dir the native desktop keeps its own directory under a
 });
 
 const malformed = {
-  'no value': () => ['--user-data-dir'],
-  'an empty = value': () => ['--user-data-dir='],
-  'a blank = value': () => ['--user-data-dir=  '],
-  'a separate empty argument': () => ['--user-data-dir', ''],
-  'a space-separated path': home => ['--user-data-dir', join(home, 'isolated')],
+  'no value': { args: () => ['--user-data-dir'] },
+  'an empty = value': { args: () => ['--user-data-dir='] },
+  'a blank = value': { args: () => ['--user-data-dir=  '] },
+  'a blank = value reported untrimmed': { args: () => ['--user-data-dir=  '], raw: true },
+  'a separate empty argument': { args: () => ['--user-data-dir', ''] },
+  'a space-separated path': { args: home => ['--user-data-dir', join(home, 'isolated')] },
+  'a leading space in the value': { args: home => [`--user-data-dir= ${join(home, 'isolated')}`] },
+  'a trailing space reported untrimmed': { args: home => [`--user-data-dir=${join(home, 'isolated')} `], raw: true },
 };
-for (const [form, args] of Object.entries(malformed)) {
-  test(`--user-data-dir with ${form} is refused and never falls back to the real profile`, t => {
-    const run = launch(t, args);
-    assert.equal(run.exitCode, 2);
-    assert.equal(run.errors.length, 1);
-    assert.match(run.errors[0], /--user-data-dir=PATH/);
-    assert.equal(run.userData, undefined);
-    assert.equal(run.lockedOn, undefined);
-    assert.equal(existsSync(run.standard), false);
-    assert.deepEqual(readdirSync(run.home), []);
-  });
+for (const [form, { args, raw }] of Object.entries(malformed)) {
+  for (const exit of ['returns', 'ends']) {
+    test(`--user-data-dir with ${form} is refused and never falls back to the real profile (app.exit ${exit})`, t => {
+      const cwd = process.cwd();
+      const directory = mkdtempSync(join(tmpdir(), 'teamup-user-data-cwd-'));
+      t.after(() => { process.chdir(cwd); rmSync(directory, { recursive: true, force: true }); });
+      process.chdir(directory);
+      const run = launch(t, args, { raw, exit });
+      assert.equal(run.exitCode, 2);
+      assert.equal(run.errors.length, 1);
+      assert.match(run.errors[0], /--user-data-dir=PATH/);
+      assert.deepEqual(run.steps, []);
+      assert.equal(run.userData, undefined);
+      assert.equal(run.lockedOn, undefined);
+      assert.equal(existsSync(run.standard), false);
+      assert.deepEqual(readdirSync(run.home), []);
+      assert.deepEqual(readdirSync(directory), []);
+    });
+  }
 }
+
+test('a trailing space that Electron removes leaves a valid --user-data-dir', t => {
+  const run = launch(t, home => [`--user-data-dir=${join(home, 'isolated')} `]);
+  assert.equal(run.lockedOn, join(run.home, 'isolated'));
+  assert.equal(run.exitCode, undefined);
+});
