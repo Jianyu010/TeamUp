@@ -795,10 +795,12 @@ def test_two_threads_open_one_descriptor_for_one_main_file(tmp_path, monkeypatch
         sleep(0.2)
         return real_open(*arguments, **options)
 
+    read_by = []
+
     def read():
         both.wait()
         with _wal_header._main_file(database) as main:
-            assert main(0, 4) == b"main"
+            read_by.append(main(0, 4))  # a thread that fails adds nothing
 
     monkeypatch.setattr(_wal_header.os, "open", slow_open)
     threads = [Thread(target=read) for _ in range(2)]
@@ -807,6 +809,7 @@ def test_two_threads_open_one_descriptor_for_one_main_file(tmp_path, monkeypatch
     for thread in threads:
         thread.join()
 
+    assert read_by == [b"main", b"main"]
     assert opened == [database]
 
 
@@ -869,3 +872,68 @@ def test_a_second_descriptor_on_a_kept_file_is_never_closed(tmp_path, monkeypatc
     assert closed == []
     assert _wal_header._KEPT == kept
     assert len(_wal_header._SPARE) == len(spare) + 1
+
+
+def test_a_main_file_that_goes_before_sqlite_opens_it_leaves_an_orphaned_wal(tmp_path, monkeypatch):
+    """Without the refusal SQLite would create a new main file and delete the WAL."""
+    database = interrupted(tmp_path)
+    flip(wal_of(database), 24)
+    kept = wal_of(database).read_bytes()
+    read_header = _wal_header._read_header
+
+    def remove_then_read(path):
+        database.unlink(missing_ok=True)
+        return read_header(path)
+
+    monkeypatch.setattr(_wal_header, "_read_header", remove_then_read)
+
+    assert wal_header_problem(database) == ORPHANED
+    assert not database.exists() and wal_of(database).read_bytes() == kept
+
+
+def test_a_main_file_that_goes_before_the_comparison_leaves_an_orphaned_wal(tmp_path, monkeypatch):
+    database = interrupted(tmp_path)
+    flip(wal_of(database), 24)
+    kept = wal_of(database).read_bytes()
+
+    def remove_then_none(path):
+        path.unlink()
+        return 0
+
+    monkeypatch.setattr(_wal_header, "_served_frames", remove_then_none)
+
+    assert wal_header_problem(database) == ORPHANED
+    assert not database.exists() and wal_of(database).read_bytes() == kept
+
+
+def test_a_wal_that_goes_during_the_inspection_is_a_go_ahead(tmp_path, monkeypatch):
+    """A live connection removed it at its last close: there is nothing left to lose."""
+    database = interrupted(tmp_path)
+    flip(wal_of(database), 24)
+    before = database.read_bytes()
+
+    def remove_then_none(path):
+        wal_of(path).unlink()
+        return 0
+
+    monkeypatch.setattr(_wal_header, "_served_frames", remove_then_none)
+
+    assert wal_header_problem(database) is None
+    assert database.read_bytes() == before
+
+
+def test_files_that_keep_going_and_coming_back_are_busy_after_three_looks(tmp_path, monkeypatch):
+    database = interrupted(tmp_path)
+    flip(wal_of(database), 24)
+    before = contents(database)
+    looks = []
+
+    def gone(path):
+        looks.append(path)
+        raise FileNotFoundError(path)
+
+    monkeypatch.setattr(_wal_header, "_read_header", gone)
+
+    assert wal_header_problem(database) == "database_busy"
+    assert len(looks) == 3
+    assert contents(database) == before

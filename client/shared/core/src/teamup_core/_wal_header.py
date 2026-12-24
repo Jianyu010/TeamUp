@@ -38,6 +38,7 @@ _MAGIC = (0x377F0682, 0x377F0683)  # the low bit selects big-endian checksum wor
 # How long to wait for another process's checkpoint, or for Windows to finish
 # deleting a WAL: about five seconds, as SQLite waits for a lock by default.
 _TRIES = 100
+_LOOKS = 3
 _PAUSE = 0.05
 
 # POSIX drops every lock a process holds on a file when it closes any
@@ -203,24 +204,44 @@ def wal_header_problem(db_path: Path) -> str | None:
     """
     db_path = Path(db_path)
     wal_path = Path(str(db_path) + "-wal")
+    for _ in range(_LOOKS):
+        try:
+            return _inspect(db_path, wal_path)
+        except FileNotFoundError:
+            # A live connection removed its WAL, or the main file went away.
+            if not _size(wal_path):
+                return None
+            if not _size(db_path):
+                return ORPHANED
+        except sqlite3.Error as error:
+            if _size(wal_path) and not _size(db_path):
+                return ORPHANED
+            busy = (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+            return BUSY if getattr(error, "sqlite_errorcode", 0) & 0xFF in busy else UNREADABLE
+        except OSError:
+            return UNREADABLE
+    return BUSY  # both files are there again each time: someone is at work on them
+
+
+def _size(path: Path) -> int:
+    """The file's size, 0 when there is no such file."""
     try:
-        if not (db_path.exists() and db_path.stat().st_size):
-            return ORPHANED if wal_path.stat().st_size else None
-        header = _read_header(wal_path)
-        if len(header) < _HEADER or _header_readable(header):
-            return None
-        frames = _served_frames(db_path)
-        if frames is None:
-            return BUSY
-        if frames or not _hides_commits(db_path, wal_path):
-            return None
-        # A writer that was rewriting the header has finished by now.
-        header = _read_header(wal_path)
+        return path.stat().st_size
     except FileNotFoundError:
-        return None  # nothing to open, or a live connection removed its WAL
-    except sqlite3.Error as error:
-        busy = (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
-        return BUSY if getattr(error, "sqlite_errorcode", 0) & 0xFF in busy else UNREADABLE
-    except OSError:
-        return UNREADABLE
+        return 0
+
+
+def _inspect(db_path: Path, wal_path: Path) -> str | None:
+    if not _size(db_path):
+        return ORPHANED if _size(wal_path) else None
+    header = _read_header(wal_path)
+    if len(header) < _HEADER or _header_readable(header):
+        return None
+    frames = _served_frames(db_path)
+    if frames is None:
+        return BUSY
+    if frames or not _hides_commits(db_path, wal_path):
+        return None
+    # A writer that was rewriting the header has finished by now.
+    header = _read_header(wal_path)
     return DAMAGED if len(header) == _HEADER and not _header_readable(header) else None
