@@ -99,6 +99,16 @@ def test_desktop_launcher_reuses_client_through_private_socketpair():
                     "retired_sessions": [],
                     "directory_available": False,
                     "expected_actor_supported": True,
+                    "capabilities": [
+                        "archive",
+                        "board",
+                        "focused_rooms",
+                        "retention",
+                        "retirement",
+                        "room_settings",
+                        "server_version",
+                        "tasks",
+                    ],
                 }
             finally:
                 connection.close()
