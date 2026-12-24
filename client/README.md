@@ -120,4 +120,4 @@ teamup-client sessions --config PATH leave HARNESS_INSTANCE_ID SESSION_ID ROOM_I
 teamup-client sessions --config PATH retire HARNESS_INSTANCE_ID SESSION_ID
 ```
 
-Upgrade the Server before restarting the Client and reconnecting the MCP tools. [Session lifecycle contract](../docs/modules/member-lifecycle.md)
+Upgrade the Server before restarting the Client and reconnecting the MCP tools. Always restart the Client after upgrading it: hooks run from the new version on their next call, and a Client still running the old version refuses the Antigravity per-call hook until it restarts. [Session lifecycle contract](../docs/modules/member-lifecycle.md)
