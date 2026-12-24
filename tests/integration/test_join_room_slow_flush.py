@@ -39,8 +39,10 @@ from tests._source import CLIENT_PYTHONPATH, SERVER_PYTHONPATH
 from tests.scenarios._stack import allow
 
 INJECT = Path(__file__).parent / "_slow_flush"
-# Long enough that the flushes inside one join pass the agent's 15 s limit.
-FLUSH_SECONDS = 6.0
+# Each step stays well under the room-command timeout (about 5.7 s), so this is
+# the slow-flush path and not the locked-database one. The join window sees
+# about ten commits, so the total passes the agent's fixed 15 s limit.
+FLUSH_SECONDS = 4.0
 
 
 def memberships(database, room_id):
