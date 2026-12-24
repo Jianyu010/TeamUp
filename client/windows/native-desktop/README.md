@@ -45,7 +45,10 @@ error naming `--user-data-dir=PATH` and exits with status 2 without creating or
 using the default directory; it never falls back to it and never trims a path.
 A path that cannot be created or selected as a directory (an existing file, a
 missing drive, a parent you cannot write) is refused the same way, with the
-system error code in the message.
+system error code in the message (or the first line of the error when it has
+no code). The shell itself creates nothing on a refused launch, but Electron
+reads the switch first and may already have created the literal path it was
+given (observed on macOS; not verified on Windows).
 
 The root profile selects the Server transport. If there is no root profile, the
 first valid profile in sorted order selects it. That selection stays pinned for
