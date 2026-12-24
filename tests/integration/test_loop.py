@@ -17,6 +17,7 @@ from tests._env import (
     PROCESS_START_TIMEOUT,
     allow,
     assert_isolated_drivers,
+    assert_socket_path_fits,
     isolated_client_config,
     minimal_env,
 )
@@ -260,6 +261,8 @@ class Developer:
         directory.mkdir(mode=0o700)
         self.config_path = directory / "client.json"
         self.socket_path = directory / "client.sock"
+        # A longer path stops the daemon at bind with an error that names no path.
+        assert_socket_path_fits(self.socket_path)
         self.log = directory / "client.log"
         self.desktop = directory / "desktop.jsonl"
         self.enrollment_key = secrets.token_urlsafe(32)
