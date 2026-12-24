@@ -96,6 +96,13 @@ KEY_SHAPED = re.compile(
 )
 
 
+def redacted(text: str, *, keep: str) -> str:
+    """`text` without key-shaped runs. `keep`, the model id, is public and survives."""
+    if not keep:
+        return KEY_SHAPED.sub("<redacted>", text)
+    return keep.join(KEY_SHAPED.sub("<redacted>", part) for part in text.split(keep))
+
+
 def relay_refusal(model: str, base_url: str) -> str | None:
     """Why the relay denies access to `model`, or None when it does not say so.
 
@@ -130,10 +137,10 @@ def relay_refusal(model: str, base_url: str) -> str | None:
             reason = json.loads(text)["error"]["message"]
         except (ValueError, KeyError, TypeError):
             reason = text
-        reason = KEY_SHAPED.sub("<redacted>", " ".join(str(reason).split()))[:400]
+        reason = " ".join(str(reason).split())
         if error.code in (400, 404) and model not in reason:
             return None
-        return f"HTTP {error.code}: {reason}"
+        return f"HTTP {error.code}: {redacted(reason, keep=model)[:400]}"
     except (OSError, ValueError, http.client.HTTPException):
         return None
 

@@ -138,6 +138,14 @@ def test_only_this_rooms_first_arrival_of_an_expected_joiner_is_set_aside():
     assert directed([{"kind": "member_left", "room_id": ROOM, "member_id": "d"}]) != []
 
 
+def test_an_arrival_that_carries_message_content_is_still_directed():
+    for extra in ({"message_id": 4}, {"text": "hello"}, {"sender_member_id": "d"}):
+        loaded = arrival("d") | extra
+        assert directed([loaded]) == [loaded], extra
+    partial = {"kind": "member_joined", "room_id": ROOM, "member_id": "d"}
+    assert directed([partial]) == [partial]
+
+
 def test_non_object_json_frames_are_recorded_as_other():
     for raw in (b'["event"]', b"null", b"42", b'"keepalive"'):
         frame = _decode_frame(raw)

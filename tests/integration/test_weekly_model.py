@@ -221,3 +221,23 @@ def test_dry_run_does_not_probe_the_relay(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "scenarios", no_scenarios)
     monkeypatch.setenv("TEAMUP_RESULTS_DIR", str(tmp_path))
     assert cli.main(["--dry-run", "--out", str(tmp_path / "summary.json")]) == 0
+
+
+def test_a_long_model_id_is_neither_redacted_nor_mistaken_for_silence(relay):
+    model = "Vendor-Family-V4/Long-Variant-Name-Flash-20261214"
+    assert len(model) >= 40
+    assert cli.KEY_SHAPED.search(model)
+    secret = "88dc28d0f030c55ed4ab77ed8faf098196cb1c05df778539800c9f1243fe6b4b"
+    relay["status"] = 404
+    relay["message"] = f"key {secret} cannot use model={model}; unknown model {model}"
+    assert cli.relay_refusal(model, relay["url"]) == (
+        f"HTTP 404: key <redacted> cannot use model={model}; unknown model {model}"
+    )
+
+
+def test_a_model_named_only_past_the_cut_is_still_a_refusal(relay):
+    relay["status"] = 400
+    relay["message"] = "x " * 300 + "unknown model retired"
+    reason = cli.relay_refusal("retired", relay["url"])
+    assert reason is not None
+    assert len(reason) == len("HTTP 400: ") + 400

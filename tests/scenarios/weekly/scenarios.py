@@ -67,21 +67,26 @@ def _notice_strings(value) -> list[str]:
     return found
 
 
+ARRIVAL_FIELDS = {"event_id", "kind", "room_id", "member_id", "role_description"}
+
+
 def directed_notices(notices: list[dict], *, room_id: str, joiners: set[str]) -> list[dict]:
     """The notices left once the room's own arrival notices are set aside.
 
     `teamup_notifications` may carry one `member_joined` notice for each member who
     joined the room after the reader (docs/modules/mcp-client-v1.md, Arrival notices).
-    It holds no message. Only the first arrival of an expected joiner in this room is
-    set aside: a repeat, another room's arrival or an unknown joiner stays in the
-    result, where the caller's count catches it.
+    It holds exactly the contract's five fields and no message. Only the first such
+    arrival of an expected joiner in this room is set aside: a repeat, another room's
+    arrival, an unknown joiner or an arrival that carries anything else (a message ID,
+    text) stays in the result, where the caller's count catches it.
     """
     seen: set[str] = set()
     rest = []
     for notice in notices:
         joiner = notice.get("member_id")
         if (
-            notice.get("kind") == "member_joined"
+            notice.keys() == ARRIVAL_FIELDS
+            and notice.get("kind") == "member_joined"
             and notice.get("room_id") == room_id
             and joiner in joiners
             and joiner not in seen
