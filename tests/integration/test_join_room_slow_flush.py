@@ -36,6 +36,7 @@ from test_loop import (
 
 from tests._env import isolated_home
 from tests._source import CLIENT_PYTHONPATH, SERVER_PYTHONPATH
+from tests.scenarios._stack import allow
 
 INJECT = Path(__file__).parent / "_slow_flush"
 # Long enough that the flushes inside one join pass the agent's 15 s limit.
@@ -96,7 +97,7 @@ async def run(root, port, control):
             assert waited >= 15.0, f"the call ended after {waited:.2f}s, before the limit"
 
             # 2. the join still takes effect: the Client finishes the request.
-            deadline = time.monotonic() + 20.0
+            deadline = time.monotonic() + allow(20.0)
             while memberships(database, room) == 1 and time.monotonic() < deadline:
                 await asyncio.sleep(0.2)
             assert memberships(database, room) == 2, "the join never took effect"

@@ -33,6 +33,7 @@ from test_loop import (
 )
 
 from tests._env import isolated_home
+from tests.scenarios._stack import allow
 
 
 def memberships(database, room_id):
@@ -70,7 +71,7 @@ async def run(root, port):
 
             # The Client had the whole blocked window and a little more: the join
             # must not have taken effect behind the caller's back.
-            await asyncio.sleep(2.0)
+            await asyncio.sleep(allow(2.0))
             assert memberships(database, room) == 1, "the join applied after the failure"
 
             await tool(member, "join_room", room_id=room)
