@@ -16,6 +16,8 @@ const destinationReasons = new Set(["setup_required", "client_unavailable", "una
 const sshHost = /^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,254}$/;
 const originShape = /^(https?):\/\/(\[[0-9a-fA-F:.]+\]|[^\s/?#\\@:[\]]+)(?::([1-9][0-9]{0,4}))?$/;
 const loopbackHost = /^(localhost|127(?:\.(?:25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])){3}|\[::1\])$/;
+// Why a direct HTTPS or loopback HTTP origin could not be used (#572).
+const directFailures = new Set(["connection_failed", "certificate_untrusted", "server_unavailable"]);
 
 function displayText(value) {
   return typeof value === "string" && value.length > 0 && value.length <= 300 &&
@@ -74,7 +76,11 @@ async function destinationAnswer(name, read) {
       if (answer.status === 200 && answer.unreadable) reason = "invalid";
       else if (answer.status === 200 && body && typeof body === "object" && Object.hasOwn(body, "destination")) {
         const destination = destinationView(body.destination);
-        if (destination) return {profile_name: profileName, destination};
+        if (destination) {
+          const direct = destination.transport !== "ssh" && !destination.private_socket;
+          return {profile_name: profileName, destination,
+            ...(direct && directFailures.has(body.failure) ? {failure: body.failure} : {})};
+        }
         reason = "invalid";
       } else reason = "unsupported";
     } else if ([401, 403].includes(answer?.status)) reason = "unauthorized";
@@ -184,6 +190,24 @@ async function createSettings({base, directory, namespace = "", storage, invoke,
       const supported = (providers ?? []).filter(p => p.mode === "native");
       return {providers: supported, profiles: [original, ...catalog.profiles].map(publicProfile),
         active: current.id, actions: Object.keys(actions), noConnectionTypes};
+    }
+    if (op === "alternatives") {
+      // Saved connections other than the running one, for the SSH offer
+      // (#572). The Client's own summary says what each profile file is; the
+      // answer carries a name and a transport, never fields or a path.
+      const others = noConnectionTypes ? [] :
+        [original, ...catalog.profiles].filter(p => p !== current && !unsupported(p) && typeof p.config === "string");
+      if (!others.length) return {alternatives: []};
+      let destinations;
+      try {
+        ({destinations} = await invoke({op: "summary", configs: others.map(p => p.config)}));
+      } catch { /* A helper that cannot run offers nothing. */ }
+      if (!Array.isArray(destinations) || destinations.length !== others.length) return {alternatives: []};
+      return {alternatives: others.flatMap(({id, name}, index) => {
+        const transport = destinationView(destinations[index])?.transport;
+        const shown = profileDisplayName(name);
+        return transport && shown ? [{id, name: shown, transport}] : [];
+      })};
     }
     if (Object.hasOwn(actions, op)) return (await actions[op]()) ?? {state: "done"};
     let selected = find(id);
