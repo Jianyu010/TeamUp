@@ -119,6 +119,16 @@ original path components before resolving, rejects reparse points and unsafe
 ancestors, verifies owner, rights, inheritance, single link and file identity,
 and covers zero-connection gaps.
 
+An ancestor folder is refused as `private_path_acl_unsafe` when an allow entry
+of any type (plain, object, conditional or conditional object) gives Everyone,
+Authenticated Users or Users a right to change it. A condition is not
+evaluated, so a conditional grant counts as a grant. Deny, audit and alarm
+entries are ignored and never offset a grant. An entry of any other type is
+refused, because it cannot be shown to grant nothing. An ancestor that is
+missing, or whose attributes or DACL cannot be read, is refused as
+`private_path_acl_unavailable`, and one that is a reparse point as
+`private_path_reparse`.
+
 Checks run before every SQLite open, before the first statement, before a write
 begins and immediately before COMMIT inside the rollback scope. A failure rolls
 back; no check after COMMIT may turn a committed write into an error. Sidecars
