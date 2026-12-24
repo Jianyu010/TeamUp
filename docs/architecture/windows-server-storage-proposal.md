@@ -221,7 +221,10 @@ missing or empty main file beside a nonempty WAL is refused with
 `database_uninitialized_with_wal`, with or without the guard. Under the
 guard two refusals still come first: `private_path_database_missing` for an
 absent main that the open may not create, and the zero-length refusal stated
-above
+above. The check's frame count comes from a SQLite connection, so if another
+process empties the main file during the check SQLite may remove the WAL; the
+open is then refused with `database_replaced_during_inspection` and nothing
+is initialized. Copying a file over a database path in place is unsupported
 ([Damaged WAL header](../modules/server-backup.md#damaged-wal-header-554)).
 That check finds header damage only: a visible schema is still no guarantee
 that every later frame was recovered. Byte comparisons are
