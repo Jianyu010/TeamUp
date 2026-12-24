@@ -60,15 +60,23 @@ OPERATIONS = {
         {"submit_room_command": "kind"},
     ),
 }
-# Every (code, operation, actor) a negative node must observe, all of them.
+# Every rejection a negative node must observe, all of them, each as
+# (code, operation, actor) or (code, operation, actor, (parameter, value)).
 # The actor is "client<n>" for the n-th distinct Client installation the node
-# launched, counted by its --config path so a restart keeps its number. It is
-# SERVER where the node calls the Server directly: the rejection is then bound
-# to the operation and the code, not to a caller.
+# launched, counted by its --config path so a restart keeps its number. The
+# number follows the order in which the fixture starts its Clients, not the
+# order of its names: `peers_for` starts alice, carol, bob. The actor is SERVER
+# for a rejection leaving the Server's own command entry, which identifies no
+# caller. The optional pair names one request parameter and its value, for a
+# node that also makes the same call where a rejection is only incidental.
 SERVER = "server"
 DENIALS = {
     "identity_and_replay": {("member_identity_changed", "send_message", "client1")},
-    "board_cas": {("forbidden", "publish_board", "client1")},
+    # The publish racing the handoff may also be forbidden. Only the publish
+    # after the handoff must be, so the stale leader's own request is named.
+    "board_cas": {
+        ("forbidden", "publish_board", "client1", ("rules", "Stale leader")),
+    },
     # Only the changed-intent retry separates this node from the positive one,
     # whose join and finish race may legally end in the same join conflict.
     "task_serialization": {
@@ -84,7 +92,12 @@ DENIALS = {
         ("not_found", "read_messages", "client2"),
         ("not_found", "read_messages", "client3"),
     },
-    "private_denied": {("private_transport_unavailable", "send_dm", "client1")},
+    # Both nodes refuse the private send. Only the negative one does so while
+    # the same Client finds the Server unreachable.
+    "private_denied": {
+        ("private_transport_unavailable", "send_dm", "client1"),
+        ("unavailable", "binding_status", "client1"),
+    },
     "migration": {("server_generation_changed", "create_task", SERVER)},
     "crash_recovery": {("command_outcome_unknown", "create_task", "client1")},
 }
@@ -105,7 +118,8 @@ def _real_instance(value, module, name, path):
 
 
 def _label(denial):
-    return "@".join(denial)
+    # Name the bound parameter, never its value.
+    return "@".join((*denial[:3], *(part[0] for part in denial[3:])))
 
 
 @contextmanager
@@ -151,14 +165,22 @@ def _trace(folder, actor=None):
                 and getattr(getattr(type(receiver), code.co_name), "__code__", None)
                 is code
             ):
-                denial = (
+                found = (
                     getattr(exc, "code", None),
                     frame.f_locals.get(names[code.co_name]),
-                    SERVER if origin == "server" else actor,
+                    actor,
                 )
+                # The Server entry counts only inside a Server process.
+                if (actor == SERVER) != (origin == "server"):
+                    continue
+                params = frame.f_locals.get("params")
                 # Only predefined labels leave the process.
-                if all(isinstance(part, str) for part in denial) and denial in denials:
-                    mark(_label(denial))
+                for denial in denials:
+                    if denial[:3] == found and all(
+                        isinstance(params, dict) and params.get(key) == value
+                        for key, value in denial[3:]
+                    ):
+                        mark(_label(denial))
 
     methods = set().union(*(route[3] for route in ROUTES.values()))
     operations = set().union(*(spec[3] for spec in OPERATIONS.values()))
@@ -207,13 +229,20 @@ def observe(provider, case, function):
                 actor = SERVER
                 if args[2] == "teamup_client.main":
                     options = [str(arg) for arg in args[3:]]
-                    at = options.index("--config") + 1 if "--config" in options else 0
                     # A launch that names no installation acts for none.
                     actor = "client0"
-                    if 0 < at < len(options):
-                        if options[at] not in clients:
-                            clients.append(options[at])
-                        actor = f"client{clients.index(options[at]) + 1}"
+                    for at, option in enumerate(options):
+                        if option == "--config":
+                            named = options[at + 1 : at + 2]
+                        elif option.startswith("--config="):
+                            named = [option.partition("=")[2]]
+                        else:
+                            continue
+                        if named and named[0]:
+                            if named[0] not in clients:
+                                clients.append(named[0])
+                            actor = f"client{clients.index(named[0]) + 1}"
+                        break
                 args = [args[0], "-c", bootstrap, directory, actor, *args[2:]]
             original(self, args, *rest, **kw)
 

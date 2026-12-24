@@ -34,38 +34,40 @@ def test_lookalike_class_cannot_submit_core_evidence(tmp_path):
     assert not list(tmp_path.iterdir())
 
 
-def test_rejection_counts_only_from_its_operation_and_actor(tmp_path, monkeypatch):
-    refusal = ("unauthorized", "console_open", "client7")
-    monkeypatch.setitem(DENIALS, "probe", {refusal})
+def test_rejection_counts_only_from_its_operation_actor_and_request(
+    tmp_path, monkeypatch
+):
+    plain = ("invalid_request", "console_open", "client7")
+    named = (*plain, ("profile", 5))
+    misplaced = (*plain[:2], "server")
+    monkeypatch.setitem(DENIALS, "probe", {plain, named, misplaced})
     coordinator = object.__new__(sys.modules["teamup_client._coordinator"].Coordinator)
-    coordinator.bindings = SimpleNamespace(owner_key=None)
 
-    def refused(method):
-        with pytest.raises(ClientError) as caught:
-            asyncio.run(coordinator.execute("key", method, {}))
-        return caught.value
-
-    elsewhere, other_actor, other_operation, bound = (
-        tmp_path / name for name in ("elsewhere", "actor", "operation", "bound")
-    )
-    for folder in (elsewhere, other_actor, other_operation, bound):
+    def observed(actor, method, params=None, owner=True):
+        folder = tmp_path / str(len(list(tmp_path.iterdir())))
         folder.mkdir()
+        coordinator.bindings = SimpleNamespace(owner_key="key" if owner else None)
+        with _trace(folder, actor), pytest.raises(ClientError) as caught:
+            if method is None:
+                raise ClientError(plain[0], "Raised by the test, not by an operation")
+            asyncio.run(coordinator.execute("key", method, params or {}))
+        return caught.value.code, {p.name for p in folder.iterdir()} - {"coordinator"}
+
+    bound = "invalid_request@console_open@client7"
     # The same production error outside the operation frame is not a witness.
-    with _trace(elsewhere, "client7"), pytest.raises(ClientError):
-        raise ClientError("unauthorized", "Raised by the test, not by an operation")
-    with _trace(other_actor, "client1"):
-        assert refused("console_open").code == "unauthorized"
-    with _trace(other_operation, "client7"):
-        coordinator.bindings.owner_key = "key"
-        assert refused("unknown").code != "unauthorized"
-        coordinator.bindings.owner_key = None
-    with _trace(bound, "client7"):
-        assert refused("console_open").code == "unauthorized"
-    observed = [
-        {p.name for p in folder.iterdir()} - {"coordinator"}
-        for folder in (elsewhere, other_actor, other_operation, bound)
-    ]
-    assert observed == [set(), set(), set(), {"unauthorized@console_open@client7"}]
+    assert observed("client7", None) == (plain[0], set())
+    assert observed("client1", "console_open") == (plain[0], set())
+    # The same code and actor from another operation earn nothing.
+    assert observed("client7", "unknown") == (plain[0], set())
+    assert observed("client7", "console_open", owner=False) == ("unauthorized", set())
+    # A Client rejection inside a Server process is not the Server's entry.
+    assert observed("server", "console_open") == (plain[0], set())
+    assert observed("client7", "console_open") == (plain[0], {bound})
+    assert observed("client7", "console_open", {"profile": 7}) == (plain[0], {bound})
+    assert observed("client7", "console_open", {"profile": 5}) == (
+        plain[0],
+        {bound, bound + "@profile"},
+    )
 
 
 @pytest.mark.parametrize("node", ["test_v1", "test_negative"])
@@ -121,3 +123,19 @@ def test_missing_route_and_unrelated_rejection_are_insufficient():
         "test_negative",
         labels | {"member_identity_changed@send_message@client1"},
     )
+
+    # Both private_denied nodes refuse the send. Only the offline one also
+    # finds the Server down, and board_cas needs the stale leader's own request.
+    refused = "private_transport_unavailable@send_dm@client1"
+    with pytest.raises(AssertionError, match="No production rejection"):
+        _validate("native", "private_denied", "test_negative", labels | {refused})
+    _validate(
+        "native",
+        "private_denied",
+        "test_negative",
+        labels | {refused, "unavailable@binding_status@client1"},
+    )
+    racing = "forbidden@publish_board@client1"
+    with pytest.raises(AssertionError, match="No production rejection"):
+        _validate("native", "board_cas", "test_negative", labels | {racing})
+    _validate("native", "board_cas", "test_negative", labels | {racing + "@rules"})

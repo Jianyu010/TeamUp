@@ -20,7 +20,12 @@ async def interrupt(app, agent, request, before):
             terminate(app.server.proc)
         finally:
             pause.release.set()
-        assert (await sending).isError
+        lost = await sending
+        # The dead Client can only report itself unreachable, at either kill
+        # point. That never proves the command was unsent (mcp-client-v1.md).
+        assert lost.isError and lost.content[0].text.startswith(
+            "unavailable: TeamUp Client is unavailable"
+        ), lost.content
     app.server.restart()
     assert len(app.relay.calls(COMMANDS, "POST")) == count + int(not before)
     return count
