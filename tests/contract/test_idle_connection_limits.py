@@ -5,12 +5,10 @@ Contract: docs/modules/client-server-v1.md, "Idle connections".
 
 import asyncio
 import sys
-import tempfile
 import time
 from base64 import urlsafe_b64encode
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from hashlib import sha256
-from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
@@ -22,7 +20,7 @@ from teamup_client.ipc import ClientError
 from teamup_server import main as server_main
 from teamup_server.http_limits import IDLE_CONNECTION_SECONDS
 
-from tests._env import PROCESS_START_TIMEOUT
+from tests._env import PROCESS_START_TIMEOUT, short_socket_dir
 from tests._private import private_data_dir
 
 # The contract's numbers. Servers released before the rule close an idle connection
@@ -50,9 +48,8 @@ def client_config(port=1, server_socket=None):
 
 @pytest.fixture
 def socket_path():
-    # Unix socket paths are short, and pytest's own directories are too deep for them.
-    with tempfile.TemporaryDirectory(prefix="tu-idle-") as folder:
-        yield Path(folder) / "s"
+    with short_socket_dir("tu-idle-") as folder:
+        yield folder / "s"
 
 
 def idle_expiry(client):
