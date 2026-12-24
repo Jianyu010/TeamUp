@@ -15,7 +15,7 @@ import urllib.request
 from datetime import UTC, datetime
 from pathlib import Path
 
-from .agents import DEFAULT_BASE_URL, DEFAULT_MODEL
+from .agents import DEFAULT_BASE_URL, DEFAULT_MODEL, PROVIDER
 from .run import Failure
 from .scenarios import SCENARIOS, Scenario
 
@@ -87,32 +87,38 @@ def metrics_for(scenario: Scenario, run) -> list[dict]:
 
 
 # The refusal text is published in the result rows and the weekly-failure issue. A
-# relay may echo a credential in it: a prefixed key, a bearer token, or any unbroken
-# run of 32 or more key characters. Model names are far shorter than that.
+# relay may echo a credential in it: a prefixed key, a bearer token in any letter
+# case, or any unbroken run of 32 or more key characters. A dot is a key character:
+# keys and tokens are often dotted, and a run cut at its dots would show the rest.
+KEY = r"A-Za-z0-9_\-+/=."
 KEY_SHAPED = re.compile(
-    r"\b(?:sk|pk|rk|ghp|gho|ghs)[-_][A-Za-z0-9_\-]{6,}"
-    r"|\bBearer\s+\S+"
-    r"|[A-Za-z0-9_\-+/=]{32,}"
+    rf"\b(?:sk|pk|rk|ghp|gho|ghs)[-_][{KEY}]{{6,}}"
+    r"|\b(?i:Bearer)\s+\S+"
+    rf"|[{KEY}]{{32,}}"
 )
-
+BEARER = re.compile(r"\b(?i:Bearer)\s+(\S+)")
 
 # The relay's words on 2026-12-20, which do not have to repeat the model's name.
 DENIAL = re.compile(
     r"not allowed to access model|can only access models", re.IGNORECASE
 )
 
-
-GLUE = r"A-Za-z0-9_\-+/"  # characters that can join an id to a key
-BEARER = re.compile(r"\bBearer\s+(\S+)")
+# What can join an id to a key. `=` is left out on the left so that `model=<id>`
+# counts, and a dot joins only when a key character follows or precedes it, so that
+# a sentence may end after the id.
+GLUE = r"A-Za-z0-9_\-+/"
+LEFT = rf"(?<![{GLUE}])(?<![{GLUE}]\.)"
+RIGHT = rf"(?![{GLUE}=]|\.[{GLUE}=])"
 
 
 def standalone(model: str) -> re.Pattern:
-    """`model` in any letter case, where it stands as a token of its own.
-
-    Glued to key characters it may be part of a key. `=` is left out of the left
-    guard so that `model=<id>` still counts.
-    """
-    return re.compile(rf"(?<![{GLUE}])({re.escape(model)})(?![{GLUE}=])", re.IGNORECASE)
+    """`model` in any letter case where it stands as a token of its own, alone or
+    as opencode writes it, `csi-provider/<id>`. Glued to anything else that could be
+    a key, it may be part of one."""
+    return re.compile(
+        rf"{LEFT}((?:{re.escape(PROVIDER)}/)?{re.escape(model)}){RIGHT}",
+        re.IGNORECASE,
+    )
 
 
 def names(model: str) -> re.Pattern:
@@ -123,7 +129,7 @@ def names(model: str) -> re.Pattern:
     redaction, so a wrong yes costs a refusal report whose text is still redacted.
     """
     return re.compile(
-        rf"(?<![{GLUE}])(?:[A-Za-z][A-Za-z0-9_.\-]{{0,31}}/)?{re.escape(model)}(?![{GLUE}=])",
+        rf"{LEFT}(?:[A-Za-z][A-Za-z0-9_.\-]{{0,31}}/)?{re.escape(model)}{RIGHT}",
         re.IGNORECASE,
     )
 
@@ -132,12 +138,13 @@ def redacted(text: str, *, keep: str) -> str:
     """`text` without key-shaped runs.
 
     Redaction comes first: a key is replaced whole even when it contains `keep`, the
-    model id. The id is public and survives only where it stands as its own token; a
-    path-prefixed id is not spared, since the prefix could be part of a key.
+    model id. The id is public and survives only where it stands as its own token.
+    Behind any path prefix but the provider's own it is not spared, since the prefix
+    could be part of a key.
     """
     if not keep:
         return KEY_SHAPED.sub("<redacted>", text)
-    exactly = re.compile(re.escape(keep), re.IGNORECASE)
+    exactly = standalone(keep)
     # A bearer token goes whole, whatever delimiters it holds, unless it is the id.
     text = BEARER.sub(
         lambda found: found[0] if exactly.fullmatch(found[1]) else "<redacted>", text
@@ -145,7 +152,7 @@ def redacted(text: str, *, keep: str) -> str:
     # With one capturing group, the odd pieces are the standalone occurrences.
     return "".join(
         piece if index % 2 else KEY_SHAPED.sub("<redacted>", piece)
-        for index, piece in enumerate(standalone(keep).split(text))
+        for index, piece in enumerate(exactly.split(text))
     )
 
 

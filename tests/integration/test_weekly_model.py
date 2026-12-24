@@ -211,7 +211,13 @@ def test_key_shaped_text_from_the_relay_is_not_published(relay, secret):
 
 def test_model_names_survive_redaction():
     for name in (DEFAULT_MODEL, f"csi-provider/{DEFAULT_MODEL}", "pool_0030"):
-        assert cli.KEY_SHAPED.sub("<redacted>", name) == name
+        assert cli.redacted(f"no model `{name}`.", keep=DEFAULT_MODEL) == (
+            f"no model `{name}`."
+        )
+    # The provider's own prefix is public; any other prefix could be part of a key.
+    spared = f"csi-provider/{LONG_MODEL}"
+    assert cli.redacted(f"no {spared}.", keep=LONG_MODEL) == f"no {spared}."
+    assert cli.redacted(f"no models/{LONG_MODEL}.", keep=LONG_MODEL) == "no <redacted>"
 
 
 def test_dry_run_does_not_probe_the_relay(tmp_path, monkeypatch):
@@ -294,7 +300,31 @@ LONG_MODEL = "Vendor-Family-V4/Long-Variant-Name-Flash-20261214"
         (
             DEFAULT_MODEL,
             f"key {PREFIX}abc123{DEFAULT_MODEL.lower()}XyZ987 refused",
-            "key <redacted>.1-flash-1214XyZ987 refused",
+            "key <redacted> refused",
+        ),
+        # A dot does not end a key, with or without a known prefix.
+        (
+            DEFAULT_MODEL,
+            f"key Ab12q9Zk.{DEFAULT_MODEL}.Lm2Pn4XyZ987 refused",
+            "key <redacted> refused",
+        ),
+        (
+            "o3",
+            f"key {HASHED_KEY[:14]}.{HASHED_KEY[14:30]}.o3.{HASHED_KEY[:9]}",
+            "key <redacted>",
+        ),
+        ("o3", f"key {PREFIX}Ab12.q9Zk.7Lm2 refused", "key <redacted> refused"),
+        ("o3", f"key {HASHED_KEY[:34]}.o3 refused", "key <redacted> refused"),
+        ("o3", f"key o3.{HASHED_KEY[:30]} refused", "key <redacted> refused"),
+        # A bearer token is one in any letter case.
+        ("o3", f"bearer {HASHED_KEY[:6]}.{HASHED_KEY[6:12]} sent", "<redacted> sent"),
+        ("o3", f"BEARER {HASHED_KEY[:6]}.o3 sent", "<redacted> sent"),
+        ("o3", f"bearer o3;{HASHED_KEY[:12]} sent", "<redacted> sent"),
+        ("o3", "bearer O3 sent", "bearer O3 sent"),
+        (
+            "o3",
+            "a sentence may end after o3. Another follows o3.",
+            "a sentence may end after o3. Another follows o3.",
         ),
         ("o3", f"Bearer abc{'o3'}def refused", "<redacted> refused"),
         ("o3", f"Bearer {HASHED_KEY[:20]}O3{HASHED_KEY[20:]}", "<redacted>"),
@@ -305,7 +335,7 @@ LONG_MODEL = "Vendor-Family-V4/Long-Variant-Name-Flash-20261214"
         (
             LONG_MODEL,
             f"at {PREFIX}Ab12q9Zk7Lm2/{LONG_MODEL.upper()}",
-            "at <redacted><redacted>",
+            "at <redacted>",
         ),
         ("o3", f"at {HASHED_KEY}/o3 now", "at <redacted> now"),
         # A bearer token goes whole, whatever delimiters it holds.
@@ -362,6 +392,11 @@ def test_generated_keys_never_show_through_around_a_model_id():
                 f"{head}/{planted}",
                 f"Bearer {planted};{tail}",
                 f"Bearer {head}.{planted}.{tail}",
+                f"bearer {planted}.{tail}",
+                f"{head}.{planted}.{tail}{run(24)}",
+                f"{planted}.{run(34)}",
+                f"{run(34)}.{planted}",
+                f"{PREFIX}{head}.{planted}",
             )
         )
 
@@ -404,9 +439,13 @@ def test_a_path_prefixed_model_id_names_the_model(relay, status, named):
     )
 
 
-def test_a_path_prefixed_long_model_id_is_reported_though_not_spared(relay):
+def test_a_long_model_id_is_spared_only_behind_the_providers_own_prefix(relay):
     relay["status"] = 404
     relay["message"] = f"The model `csi-provider/{LONG_MODEL}` does not exist"
+    assert cli.relay_refusal(LONG_MODEL, relay["url"]) == (
+        f"HTTP 404: The model `csi-provider/{LONG_MODEL}` does not exist"
+    )
+    relay["message"] = f"The model `models/{LONG_MODEL}` does not exist"
     assert cli.relay_refusal(LONG_MODEL, relay["url"]) == (
         "HTTP 404: The model `<redacted>` does not exist"
     )
