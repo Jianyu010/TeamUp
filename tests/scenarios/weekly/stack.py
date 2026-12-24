@@ -222,6 +222,7 @@ class Developer:
         self.member_token = secrets.token_urlsafe(32)
         self.account_token = None
         self.install_id = "weekly"
+        self.installed = False  # True once the profile holds an installation secret
         self.endpoint = WakeEndpoint(directory)
         self.attachment: asyncio.Task | None = None
         self.attached = asyncio.Event()
@@ -276,6 +277,7 @@ class Developer:
 
     def sign_in_installation(self, account_token: str) -> None:
         self.account_token = account_token
+        self.installed = True
         self.install_id = f"weekly-{self.name}"
         config = json.loads(self.config_path.read_text())
         del config["enrollment_key"]
@@ -440,16 +442,25 @@ class Developer:
         return [json.loads(line) for line in lines if line.endswith("]")]
 
     def mcp_args(self) -> list[str]:
+        """Launch arguments a real install of this kind uses (docs/modules/mcp-client-v1.md).
+
+        A static binding is a scripted peer. An installation secret serves every session
+        of one Claude Code install, so its MCP must declare that harness and carry the
+        session ID; the Client refuses a call from an install without one.
+        """
         command = ["-m", "teamup_mcp.main"]
-        if not self.endpoint.dsh:
-            command.extend(["--identity-source", "standalone"])
-        return command
+        if self.endpoint.dsh:
+            return command
+        source = "claude-code" if self.installed else "standalone"
+        return [*command, "--identity-source", source]
 
     def mcp_environment(self) -> dict[str, str]:
         if self.endpoint.dsh:
             identity = {"TEAMUP_DSH_SESSION": self.endpoint.session_id}
+        elif self.installed:
+            identity = {"CLAUDE_CODE_SESSION_ID": self.endpoint.session_id}
         else:
-            identity = {"CLAUDE_CODE_SESSION_ID": self.endpoint.session_id} if self.account_token else {}
+            identity = {}
         return {
             "PYTHONPATH": MCP_PYTHONPATH,
             "TEAMUP_SOCKET": str(self.socket_path),

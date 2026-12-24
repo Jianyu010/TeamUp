@@ -6,6 +6,7 @@ import http.client
 import json
 import math
 import os
+import re
 import socket
 import sys
 import time
@@ -85,6 +86,16 @@ def metrics_for(scenario: Scenario, run) -> list[dict]:
     return out
 
 
+# The refusal text is published in the result rows and the weekly-failure issue. A
+# relay may echo a credential in it: a prefixed key, a bearer token, or any unbroken
+# run of 32 or more key characters. Model names are far shorter than that.
+KEY_SHAPED = re.compile(
+    r"\b(?:sk|pk|rk|ghp|gho|ghs)[-_][A-Za-z0-9_\-]{6,}"
+    r"|\bBearer\s+\S+"
+    r"|[A-Za-z0-9_\-+/=]{32,}"
+)
+
+
 def relay_refusal(model: str, base_url: str) -> str | None:
     """Why the relay denies access to `model`, or None when it does not say so.
 
@@ -102,8 +113,10 @@ def relay_refusal(model: str, base_url: str) -> str | None:
         json.dumps(body).encode(),
         {"Content-Type": "application/json"},
     )
+    # The agents reach the relay directly, so an ambient proxy must not answer for it.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with urllib.request.urlopen(request, timeout=60):
+        with opener.open(request, timeout=60):
             return None
     except urllib.error.HTTPError as error:
         with error:
@@ -117,7 +130,7 @@ def relay_refusal(model: str, base_url: str) -> str | None:
             reason = json.loads(text)["error"]["message"]
         except (ValueError, KeyError, TypeError):
             reason = text
-        reason = " ".join(str(reason).split())[:400]
+        reason = KEY_SHAPED.sub("<redacted>", " ".join(str(reason).split()))[:400]
         if error.code in (400, 404) and model not in reason:
             return None
         return f"HTTP {error.code}: {reason}"

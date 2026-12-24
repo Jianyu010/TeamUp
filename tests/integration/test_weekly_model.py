@@ -17,16 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 REFUSAL = "key not allowed to access model. This key can only access models=['other']"
 
 
-@pytest.fixture
-def relay():
-    """A loopback stand-in for the relay that admits exactly one model."""
-    state = {
-        "allowed": "allowed-model",
-        "status": 401,
-        "message": REFUSAL,
-        "requests": [],
-    }
-
+def handler(state):
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -47,14 +38,37 @@ def relay():
         def log_message(self, *args):
             pass
 
-    server = HTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    state["url"] = f"http://127.0.0.1:{server.server_port}/v1"
+    return Handler
+
+
+@pytest.fixture
+def relay():
+    """A loopback stand-in for the relay that admits exactly one model.
+
+    `relay["serve"](state)` starts another such server and returns its origin.
+    """
+    servers = []
+
+    def serve(state):
+        server = HTTPServer(("127.0.0.1", 0), handler(state))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        servers.append((server, thread))
+        return f"http://127.0.0.1:{server.server_port}"
+
+    state = {
+        "allowed": "allowed-model",
+        "status": 401,
+        "message": REFUSAL,
+        "requests": [],
+        "serve": serve,
+    }
+    state["url"] = serve(state) + "/v1"
     yield state
-    server.shutdown()
-    server.server_close()
-    thread.join()
+    for server, thread in servers:
+        server.shutdown()
+        server.server_close()
+        thread.join()
 
 
 def test_weekly_default_is_the_model_the_other_relay_jobs_default_to():
@@ -73,14 +87,16 @@ def test_weekly_default_is_the_model_the_other_relay_jobs_default_to():
         assert set(found) == {DEFAULT_MODEL}, source
 
 
-def test_weekly_sources_state_the_default_once():
+def test_weekly_sources_name_a_model_only_in_agents():
+    # Searching for the family, not the current value, also catches an old literal.
+    family = DEFAULT_MODEL.split("-")[0]
     package = ROOT / "tests/scenarios/weekly"
-    stated = [
-        path.name
+    counts = {
+        path.name: text.count(family)
         for path in sorted(package.glob("*.py"))
-        if DEFAULT_MODEL in path.read_text(encoding="utf-8")
-    ]
-    assert stated == ["agents.py"]
+        if family in (text := path.read_text(encoding="utf-8"))
+    }
+    assert counts == {"agents.py": 1}
 
 
 def test_probe_reports_only_a_denial_of_the_model(relay):
@@ -154,3 +170,50 @@ def test_refused_model_does_not_fail_a_selection_that_is_all_skipped(
 
     (row,) = json.loads(out.read_text())["scenarios"]
     assert (row["status"], row["detail"]) == ("skip", "not run on this host")
+
+
+def test_probe_does_not_ask_an_ambient_proxy(relay, monkeypatch):
+    proxy = {"allowed": None, "status": 403, "message": "proxy denied", "requests": []}
+    proxy_url = relay["serve"](proxy)
+    for name in ("http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"):
+        monkeypatch.setenv(name, proxy_url)
+    for name in ("no_proxy", "NO_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+
+    assert cli.relay_refusal("allowed-model", relay["url"]) is None
+    assert cli.relay_refusal("retired", relay["url"]) == f"HTTP 401: {REFUSAL}"
+    assert proxy["requests"] == []
+    assert len(relay["requests"]) == 2
+
+
+@pytest.mark.parametrize(
+    "secret",
+    [
+        "sk-Zx9Qw3Lm7Tp2",
+        "Bearer abc.def.ghi",
+        "88dc28d0f030c55ed4ab77ed8faf098196cb1c05df778539800c9f1243fe6b4b",
+    ],
+)
+def test_key_shaped_text_from_the_relay_is_not_published(relay, secret):
+    relay["status"] = 401
+    relay["message"] = f"key {secret} not allowed to access model retired"
+    reason = cli.relay_refusal("retired", relay["url"])
+    assert reason == "HTTP 401: key <redacted> not allowed to access model retired"
+
+
+def test_model_names_survive_redaction():
+    for name in (DEFAULT_MODEL, f"csi-provider/{DEFAULT_MODEL}", "pool_0030"):
+        assert cli.KEY_SHAPED.sub("<redacted>", name) == name
+
+
+def test_dry_run_does_not_probe_the_relay(tmp_path, monkeypatch):
+    async def no_scenarios(*args):
+        return None
+
+    def probe(*args):
+        raise AssertionError("a dry run made a model request")
+
+    monkeypatch.setattr(cli, "relay_refusal", probe)
+    monkeypatch.setattr(cli, "scenarios", no_scenarios)
+    monkeypatch.setenv("TEAMUP_RESULTS_DIR", str(tmp_path))
+    assert cli.main(["--dry-run", "--out", str(tmp_path / "summary.json")]) == 0
