@@ -368,6 +368,13 @@ test("the allowlist enforces the Client's own grammar and fails closed", () => {
     {transport: "https", origin: "https://Team.example.com"},
     {transport: "http", origin: "http://127.0.0.1:80"},
     {transport: "http", origin: "http://0x7f.0.0.1:8765"},
+    {transport: "http", origin: "http://127.1"},
+    {transport: "http", origin: "http://localhost:80"},
+    {transport: "http", origin: "http://[::ffff:127.0.0.1]:8765"},
+    {transport: "http", origin: "http://[0:0:0:0:0:0:0:1]:8765"},
+    {transport: "https", origin: "https://[0:0:0:0:0:0:0:1]"},
+    {transport: "https", origin: "https://[2001:DB8::1]"},
+    {transport: "https", origin: "https://a%40b"},
     // Plain HTTP is only ever this computer, so nothing else is shown as Local.
     {transport: "http", origin: "http://evil.example"},
     {transport: "http", origin: "http://evil.example:8765", private_socket: true},

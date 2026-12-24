@@ -179,8 +179,8 @@ def _listen():
     return server, seen
 
 
-def test_a_running_client_shows_the_destination_its_sign_in_used():
-    """The real Client: sign-in follows the profile as it is, and the panel follows sign-in."""
+def test_a_signed_out_client_shows_where_the_next_password_goes():
+    """The real Client: signed out, the panel follows the profile exactly as sign-in will."""
     shown, shown_seen = _listen()
     other, other_seen = _listen()
     # A short directory keeps the Client's Unix socket path within the address limit.
@@ -220,23 +220,35 @@ def test_a_running_client_shows_the_destination_its_sign_in_used():
                 assert console.get("/api/destination").json() == first
                 credentials = {"username": "alice", "password": "a password for one server"}
 
-                # A sign-in reaches the Server the panel shows.
-                answered = console.post("/api/login", json=credentials)
-                assert answered.json()["state"] == "wrong_credentials"
-                assert ("POST", "/v1/auth/login") in shown_seen
-                assert other_seen == []
-                assert console.get("/api/destination").json() == first
-
-                # The profile file now names another Server. Sign-in reads the profile
-                # as it is now, so from that attempt on the panel names the Server
-                # the password was sent to, not the one loaded at startup.
+                # The profile file now names another Server and the Client is not
+                # restarted. Before any attempt the panel already names it.
                 write(other.server_port)
-                before = len(shown_seen)
+                assert console.get("/api/destination").json() == second
+                assert shown_seen == other_seen == []
+
+                # The sign-in reaches exactly the Server the panel named.
                 answered = console.post("/api/login", json=credentials)
                 assert answered.json()["state"] == "wrong_credentials"
                 assert ("POST", "/v1/auth/login") in other_seen
-                assert shown_seen[before:] == []
+                assert shown_seen == []
                 assert console.get("/api/destination").json() == second
+
+                # Edited back while still signed out: the panel follows, and so does sign-in.
+                write(shown.server_port)
+                assert console.get("/api/destination").json() == first
+                before = len(other_seen)
+                answered = console.post("/api/login", json=credentials)
+                assert answered.json()["state"] == "wrong_credentials"
+                assert ("POST", "/v1/auth/login") in shown_seen
+                assert other_seen[before:] == []
+
+                # A profile that cannot be read shows no destination, never a stale one.
+                profile.write_text("{not json", encoding="utf-8")
+                assert console.get("/api/destination").json() == {"destination": None}
+                profile.write_text(json.dumps({"server_url": "ftp://x", "socket_path": "x", "bindings": []}), encoding="utf-8")
+                assert console.get("/api/destination").json() == {"destination": None}
+                write(shown.server_port)
+                assert console.get("/api/destination").json() == first
         finally:
             process.terminate()
             try:
@@ -283,5 +295,46 @@ def test_a_checked_console_answers_the_destination_without_a_session_check_even_
                 reader.answer = OSError("the Server is unreachable")
                 assert (await http.get("/api/destination")).json() == {"destination": SSH}
                 assert reader.checks == checks
+
+    asyncio.run(scenario())
+
+
+def test_a_console_that_holds_a_workspace_keeps_that_workspaces_destination():
+    """An edited profile or a failed attempt never relabels a Workspace still shown (#573)."""
+
+    class Reader:
+        async def verify_console_account(self, *, include_session_status=False):
+            pass
+
+    async def scenario():
+        edited = [SSH]
+        workspace = [HTTPS]
+        reader = Reader()
+
+        async def sign_in(username, password, remember_scope):
+            # A failed attempt against the edited profile: the owner publishes
+            # a new Workspace destination only when a sign-in succeeds.
+            raise ClientError("wrong_credentials", "Wrong username or password")
+
+        session = ConsoleSession(
+            reader, sign_in, None, destination=lambda: workspace[0], current_destination=lambda: edited[0],
+        )
+        async with serve_console(reader, session=session) as url:
+            origin, token = url.split("/#")
+            headers = {"Authorization": "Bearer " + token, "Origin": origin}
+            async with httpx.AsyncClient(base_url=origin, headers=headers, trust_env=False) as http:
+                # Holding a Workspace: its destination, whatever the profile says now.
+                assert (await http.get("/api/destination")).json() == {"destination": HTTPS}
+                session._needs_reauthentication = True
+                assert (await http.get("/api/login")).json()["state"] == "sign_in_required"
+                await http.post("/api/login", json={"username": "alice", "password": "wrong"})
+                assert (await http.get("/api/destination")).json() == {"destination": HTTPS}
+                # Signed out, with no Workspace left: the profile as it is now.
+                session.reader = None
+                assert (await http.get("/api/destination")).json() == {"destination": SSH}
+                edited[0] = None
+                assert (await http.get("/api/destination")).json() == {"destination": None}
+                edited[0] = HTTPS
+                assert (await http.get("/api/destination")).json() == {"destination": HTTPS}
 
     asyncio.run(scenario())

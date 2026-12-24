@@ -109,7 +109,7 @@ class ConsoleSession:
         self, reader, sign_in, remember_scope, offline_cache=None, *,
         verify_saved_account=None, managed_connection=None, finish_update=None,
         sign_outs=None, clock=None, no_grant_max_view_age=NO_GRANT_MAX_VIEW_AGE_SECONDS,
-        account_checked=False, destination=None,
+        account_checked=False, destination=None, current_destination=None,
     ):
         self.reader = reader
         self.remember_scope = remember_scope
@@ -162,9 +162,13 @@ class ConsoleSession:
             denied=self._preview_denied,
         ) if self.cache is not None else None
         self.finish_update = finish_update
-        # The display-safe destination, from ClientConfig.destination: a value, or
-        # a function when the owner of the profile can replace it (#573).
+        # The display-safe destination, from ClientConfig.destination (#573).
+        # `destination` belongs to the Workspace this Console holds: a value, or a
+        # function when the profile's owner replaces it at a successful sign-in.
+        # `current_destination` reads the profile as it is now, which is what the
+        # next sign-in will use.
         self._destination = destination
+        self._current_destination = current_destination
 
     async def prepare_update(self):
         if self.managed_connection is not None:
@@ -205,6 +209,16 @@ class ConsoleSession:
 
     @property
     def destination(self):
+        """Where this Console points: its Workspace's Server, else the next sign-in's.
+
+        While the Console holds a Workspace, live or kept for re-authentication,
+        that Workspace's destination is reported, whatever the profile file says
+        and whatever a failed sign-in attempt tried. Signed out, with no
+        Workspace, the profile is read again on every call, so the sign-in form
+        names the Server the next password goes to.
+        """
+        if self.reader is None and self._current_destination is not None:
+            return self._current_destination()
         value = self._destination
         return value() if callable(value) else value
 
@@ -2269,7 +2283,7 @@ else:
 
 
 @asynccontextmanager
-async def desktop_console(profile, destination=None):
+async def desktop_console(profile, destination=None, current_destination=None):
     """Manage the single desktop listener for the lifetime of this Client.
 
     ``destination`` is the profile's display-safe destination. It is bound here,
@@ -2297,7 +2311,7 @@ async def desktop_console(profile, destination=None):
                             offline_cache=offline_cache, verify_saved_account=verify_saved_account,
                             managed_connection=managed_connection, finish_update=finish_update,
                             sign_outs=sign_outs, session=session, account_checked=account_checked,
-                            destination=destination,
+                            destination=destination, current_destination=current_destination,
                         ))
                     except OSError:
                         raise ClientError("unavailable", "Could not open the desktop Console") from None
@@ -2315,6 +2329,7 @@ async def serve_console(
     reader: ConsoleReader | None, *, sign_in=None, desktop=False, remember_scope=None,
     offline_cache=None, verify_saved_account=None, port: int = 0, managed_connection=None,
     finish_update=None, sign_outs=None, session=None, account_checked=False, destination=None,
+    current_destination=None,
 ):
     """Serve a Console. A shared session gives its listeners one human sign-in."""
     loop = asyncio.get_running_loop()
@@ -2324,6 +2339,7 @@ async def serve_console(
             reader, sign_in, remember_scope, offline_cache, verify_saved_account=verify_saved_account,
             managed_connection=managed_connection, finish_update=finish_update, sign_outs=sign_outs,
             account_checked=account_checked, destination=destination,
+            current_destination=current_destination,
         )
     handler = partial(
         Handler, loop=loop, session=session, secret=f"Bearer {token}".encode()

@@ -6,14 +6,14 @@
 const transports = {https: "HTTPS", ssh: "SSH tunnel", http: "Local"};
 const reasons = {
   setup_required: "No connection has been set up yet.",
-  client_unavailable: "The local TeamUp Client is not running, so its destination cannot be shown.",
+  client_unavailable: "The local TeamUp Client cannot be reached, so its destination cannot be shown.",
   unauthorized: "This window can no longer read from the local TeamUp Client, so its destination cannot be shown.",
   unsupported: "This TeamUp Client is too old to report its destination.",
   invalid: "TeamUp could not read the destination.",
 };
 // When the Client stops answering, the destination it last reported stays.
 const kept = {
-  client_unavailable: "The local TeamUp Client is not running. This is the destination it last reported.",
+  client_unavailable: "The local TeamUp Client cannot be reached. This is the destination it last reported.",
   unauthorized: "This window can no longer read from the local TeamUp Client. This is the destination it last reported.",
 };
 
@@ -122,7 +122,11 @@ export function destinationPanel({read, group, button, panel, status, create, ob
     }
     if (current !== request) return;
     answer = next;
+    // "Last reported" means the newest answer that said anything: once a newer
+    // answer was unreadable or for another profile, an older value is dropped.
     if (answer?.destination) last = answer;
+    else if (!answer || !Object.hasOwn(kept, answer.reason) ||
+        (last && (last.profile_name ?? null) !== (answer.profile_name ?? null))) last = null;
     button.hidden = answer === null;
     if (answer === null) {
       last = null;

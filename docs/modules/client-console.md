@@ -612,19 +612,35 @@ control (Cc) or format (Cf) characters. The response always has the
 `destination` key; it is `null` when a value fails these rules. Receivers show
 values as text only.
 
-The destination describes the profile this Client process uses, and it is
-bound where the profile is bound (`desktop_console` and the Console session),
-so every console opened for the profile reports the same one. It does not say
-whether the Server is reachable. At startup it is the destination of the loaded
-profile. Sign-in is unchanged: on each attempt the Client reads the current
+The destination is bound where the profile is bound (`desktop_console` and
+the Console session), so every console opened for the profile reports the same
+one. It does not say whether the Server is reachable. Which profile reading it
+describes depends on whether the Console holds a Workspace:
+
+- **Signed out, with no Workspace.** Every read reads the private profile
+  again, through the same Client-owned function sign-in uses
+  (`read_locked_profile`, then `ClientConfig.destination`), so the sign-in form
+  names the Server the next password goes to, including after the profile file
+  was edited without a restart. A profile that cannot be read or parsed answers
+  `{"destination": null}`, never an earlier value.
+- **Holding a Workspace**, live or kept for re-authentication: the destination
+  of the profile that Workspace uses. It is the loaded profile's at startup and
+  is replaced only when a sign-in succeeds, by the profile that sign-in saved.
+  An edited profile file, or a sign-in attempt that fails, never relabels a
+  Workspace that is still shown.
+
+Sign-in itself is unchanged: on each attempt the Client reads the current
 private profile and sends the credentials to its configured Server, and it
 keeps its existing refusals (`profile_unavailable` for a managed profile or a
-caller's `remember_scope` whose transport changed). From the moment a sign-in
-attempt reads the profile, this route reports that profile's destination, so
-after any sign-in attempt the panel names the Server the password was sent to.
-One limit remains: if the profile file is edited while the Client runs, the
-panel keeps showing the loaded destination until the next sign-in attempt or
-restart.
+caller's `remember_scope` whose transport changed).
+
+Two narrow limits remain. The profile file can change between the panel's last
+read and the sign-in request that follows it; the panel asks again when it
+opens and when the status changes, and the next read after the attempt names
+the profile that attempt read. And while a Workspace is kept for
+re-authentication the panel names that Workspace's Server, not the profile file;
+a renewed sign-in there goes through the existing `remember_scope` refusal when
+the transport changed.
 
 Receivers ignore unknown fields inside `destination` and treat an unknown
 `transport` as "no destination". Later changes may add optional fields
@@ -660,11 +676,13 @@ from the exact Console origin. The bridge always answers HTTP 200:
   `http` origin must name this computer (`localhost`, `127.0.0.0/8` or
   `[::1]`), so nothing else can be shown as **Local**. The bridge does not read
   the profile file, the catalog `fields` or the connection status to fill it
-  in. Two known differences from the Client remain, both failing closed on the
-  bridge: a loopback address the Client accepts in another spelling (for
-  example `[0:0:0:0:0:0:0:1]`) is reported as `invalid`, and a host with
-  non-ASCII letters is passed through as the Client wrote it, without
-  normalization.
+  in. The bridge is stricter than the Client for these forms, which it reports
+  as `invalid`: an IPv6 address that is not in its shortest lower-case form
+  (`[0:0:0:0:0:0:0:1]`, `[2001:DB8::1]`, `[::ffff:127.0.0.1]`); an IPv4 address
+  written in another base or with fewer parts (`0x7f.0.0.1`, `127.1`); a
+  default port written out (`https://host:443`, `http://localhost:80`); and a
+  host with a percent-encoded character or a space (`a%40b`, `a b`). One form is looser: a host with non-ASCII letters is
+  passed through as the Client wrote it, without normalization.
 - `reason` is present only when `destination` is null:
   `setup_required` (the profile does not exist yet), `client_unavailable` (the
   local Client could not be started or reached), `unauthorized` (a running
@@ -721,14 +739,16 @@ moves keyboard focus:
 - **The Client cannot be asked** (`client_unavailable` from the bridge, or the
   renderer's own request got no answer): the panel keeps the destination the
   same profile last reported in this window and says "The local TeamUp Client
-  is not running. This is the destination it last reported." With nothing
-  reported earlier it says the Client is not running, so its destination cannot
-  be shown.
+  cannot be reached. This is the destination it last reported." With nothing
+  reported earlier it says the Client cannot be reached, so its destination
+  cannot be shown.
 - **The launch credential was refused** (`unauthorized`, or HTTP 401 or 403 to
   the renderer): the same, worded as "This window can no longer read from the
-  local TeamUp Client." It is never worded as a Client that is not running.
+  local TeamUp Client." It is never worded as a Client that cannot be reached.
 - **`setup_required`, `unsupported`, `invalid`, or an answer for another
-  profile name**: no earlier destination is shown.
+  profile name**: no earlier destination is shown, and the earlier value is
+  dropped. "Last reported" always means the newest answer: after an unreadable
+  answer, a Client that then stops answering shows no destination.
 
 The kept value lives only in the page's memory and is dropped when the page
 reloads or the app relaunches for another profile.
@@ -753,7 +773,9 @@ reloads or the app relaunches for another profile.
 and local socket profiles and asserts that no path, SSH user, token or userinfo
 appears. `test_console_destination.py` covers the launch credential, a query
 string, the signed-out and disconnected states, an unreachable Server, a
-revoked session, and a real Client whose profile file changes before sign-in. `settings.test.cjs`
+revoked session, a real Client whose profile file is edited, edited back and
+made unreadable while signed out, and a Console that keeps its Workspace's
+destination through an edited profile and a failed attempt. `settings.test.cjs`
 covers the allowlist, each `reason`, older Clients and a profile switch on both
 bridges, plus the Client grammar the allowlist enforces and the profile name
 rule. `console-destination.test.mjs` covers hover, focus, click, Escape with

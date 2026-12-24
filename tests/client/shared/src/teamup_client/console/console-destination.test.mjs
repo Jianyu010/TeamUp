@@ -217,14 +217,14 @@ test("it asks again when it opens and when the status changes, and drops the pre
   await settle();
   assert.equal(reads.length, 3);
   assert.deepEqual(shown(panel).at(-1),
-    "The local TeamUp Client is not running. This is the destination it last reported.");
+    "The local TeamUp Client cannot be reached. This is the destination it last reported.");
   // Another profile's answer replaces everything the earlier one showed.
   answer({profile_name: "Pilot", destination: null, reason: "client_unavailable"});
   setStatus("Connecting");
   await settle();
   assert.equal(reads.length, 4);
   assert.deepEqual(shown(panel), ["Profile: Pilot", "Status: Connecting",
-    "The local TeamUp Client is not running, so its destination cannot be shown."]);
+    "The local TeamUp Client cannot be reached, so its destination cannot be shown."]);
   assert.doesNotMatch(shown(panel).join("\n"), /team\.example\.com/);
 });
 
@@ -267,7 +267,7 @@ test("a read that fails keeps the button, focus and the last destination, and sa
   assert.equal(panel.hidden, false);
   assert.deepEqual(shown(panel), ["Profile: Work", "Connection: HTTPS", "Server: https://team.example.com:8765",
     "Status: Client unavailable",
-    "The local TeamUp Client is not running. This is the destination it last reported."]);
+    "The local TeamUp Client cannot be reached. This is the destination it last reported."]);
   // When the Client answers again the sentence goes.
   answer(https);
   setStatus("Live");
@@ -305,7 +305,7 @@ test("a first read that fails still gives a panel with the reason and the status
   assert.equal(button.hidden, false);
   button.fire("focus");
   assert.deepEqual(shown(panel), ["Status: Live",
-    "The local TeamUp Client is not running, so its destination cannot be shown."]);
+    "The local TeamUp Client cannot be reached, so its destination cannot be shown."]);
 });
 
 test("the last destination is kept only for the same profile and only while the Client cannot be asked", () => {
@@ -338,6 +338,34 @@ test("a bridge answer without a destination keeps the last one the same profile 
   setStatus("Setup required");
   await settle();
   assert.deepEqual(shown(panel), ["Profile: Work", "Status: Setup required", "No connection has been set up yet."]);
+});
+
+test("an older destination is not called the last reported once a newer answer was unreadable", async () => {
+  for (const newer of [
+    {profile_name: "Work", destination: null, reason: "invalid"},
+    {profile_name: "Work", destination: null, reason: "unsupported"},
+    {profile_name: "Work", destination: null, reason: "setup_required"},
+    {profile_name: "Work", destination: {transport: "carrier-pigeon"}},
+    {profile_name: "Pilot", destination: null, reason: "client_unavailable"},
+  ]) {
+    const {button, panel, settle, answer, setStatus} = fixture();
+    await settle();
+    button.fire("focus");
+    answer(newer);
+    setStatus("Connecting");
+    await settle();
+    assert.doesNotMatch(shown(panel).join("\n"), /team\.example\.com/, JSON.stringify(newer));
+    // The Client then stops answering, by the bridge's word and by a failed request.
+    for (const down of [{profile_name: "Work", destination: null, reason: "client_unavailable"},
+      () => Promise.reject(new TypeError("Failed to fetch")), failed(401)]) {
+      answer(down);
+      setStatus(shown(panel).length + " changes");
+      await settle();
+      const lines = shown(panel).join("\n");
+      assert.doesNotMatch(lines, /team\.example\.com|last reported/, JSON.stringify(newer));
+      assert.match(lines, /so its destination cannot be shown\.$/);
+    }
+  }
 });
 
 test("control and format characters are never shown, in the name or the destination", () => {
