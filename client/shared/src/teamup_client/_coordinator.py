@@ -463,7 +463,7 @@ class Coordinator:
         if method in {"leave_session_room", "retire_session"}:
             return await self._session_action(identity, params.get("room_id"))
         if method == "decide_session":
-            return self.bindings.decide_session(identity, params["state"])
+            return await self.bindings.decide_session(identity, params["state"])
         if session is None:
             raise ClientError("not_found", "Unknown or unapproved session")
         if method == "release_session":
@@ -693,6 +693,9 @@ class Coordinator:
         self.bindings.set_watching(True)
         for session in self._sessions.values():
             self.start_session(session)
+        releases = asyncio.create_task(self.bindings.release_rejected_sessions())
+        self._workers.add(releases)
+        releases.add_done_callback(self._workers.discard)
         try:
             yield
         finally:

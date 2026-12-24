@@ -245,12 +245,21 @@ class NoticeStore:
                     state TEXT NOT NULL
                         CHECK (state IN ('pending', 'approved', 'rejected')),
                     harness TEXT,
+                    server_release TEXT,
                     PRIMARY KEY (harness_instance_id, session_key)
                 ) WITHOUT ROWID
             """)
             columns = {row[1] for row in db.execute("PRAGMA table_info(sessions)")}
             if "harness" not in columns:
                 db.execute("ALTER TABLE sessions ADD COLUMN harness TEXT")
+            if "server_release" not in columns:
+                # A rejection owes the Server a release of the session's member
+                # binding (mcp-client-v1.md#session-attachment). Sessions an older
+                # Client rejected never had theirs released, so they owe it too.
+                db.execute("ALTER TABLE sessions ADD COLUMN server_release TEXT")
+                db.execute(
+                    "UPDATE sessions SET server_release = 'pending' WHERE state = 'rejected'"
+                )
             db.execute("""
                 CREATE TABLE IF NOT EXISTS wake_permissions (
                     harness_instance_id TEXT NOT NULL,
@@ -1514,11 +1523,57 @@ class NoticeStore:
     def decide_session(self, harness_instance_id, session_key, state):
         with self._db:
             result = self._db.execute(
-                "UPDATE sessions SET state = ? "
+                "UPDATE sessions SET state = ?, server_release = ? "
                 "WHERE harness_instance_id = ? AND session_key = ?",
-                (state, harness_instance_id, session_key),
+                (
+                    state,
+                    "pending" if state == "rejected" else None,
+                    harness_instance_id,
+                    session_key,
+                ),
             )
         return result.rowcount == 1
+
+    def sessions_owing_release(self):
+        """Rejected sessions whose member binding the Server may still hold."""
+        cursor = self._db.execute(
+            "SELECT harness_instance_id, session_key, member_token, state, harness "
+            "FROM sessions WHERE state = 'rejected' AND server_release = 'pending' "
+            "ORDER BY harness_instance_id, session_key"
+        )
+        fields = ("harness_instance_id", "session_key", "member_token", "state", "harness")
+        return [dict(zip(fields, row, strict=True)) for row in cursor]
+
+    def settle_session_release(self, server_url, identity, token, released=None):
+        """Clear the owed release if this rejection is still the current decision.
+
+        ``released`` is ``(member_id, scope, binding_epoch)`` from the Server's
+        receipt. It is stored as the session's unbound binding in the same
+        transaction, so a later approval cannot resume the released member.
+        """
+        with self._db:
+            settled = self._db.execute(
+                "UPDATE sessions SET server_release = NULL WHERE harness_instance_id = ? "
+                "AND session_key = ? AND state = 'rejected' AND server_release = 'pending'",
+                identity,
+            ).rowcount == 1
+            if settled and released is not None:
+                member_id, scope, binding_epoch = released
+                self._db.execute(
+                    """
+                    INSERT OR REPLACE INTO session_member_bindings (
+                        server_url, harness_instance_id, session_key, member_id,
+                        member_token, scope, binding_epoch, wake_connected, state, displaced_by
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'unbound', NULL)
+                    """,
+                    (server_url, *identity, member_id, token, scope, int(binding_epoch)),
+                )
+                self._db.execute(
+                    "DELETE FROM pending_member_binds WHERE server_url = ? AND "
+                    "harness_instance_id = ? AND session_key = ?",
+                    (server_url, *identity),
+                )
+        return settled
 
     def sessions(self):
         cursor = self._db.execute(
