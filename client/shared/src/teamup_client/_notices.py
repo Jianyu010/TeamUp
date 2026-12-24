@@ -1554,10 +1554,24 @@ class NoticeStore:
         )
         rows = [dict(zip(fields, row, strict=True)) for row in cursor]
         for row in rows:
-            _, _, sent = row["sent"].partition("sent:")
-            member_id, _, epoch = sent.partition(":")
-            row["sent"] = (member_id, int(epoch)) if sent else None
+            kind, member_id, epoch = (row["sent"].split(":") + ["", ""])[:3]
+            # A value that is not a readable request record is a plain owed release.
+            row["sent"] = (
+                (member_id, int(epoch))
+                if kind == "sent" and member_id and epoch.isascii() and epoch.isdigit()
+                and row["sent"].count(":") == 2
+                else None
+            )
         return rows
+
+    def drop_release(self, identity):
+        """An approved session without a request record owes the Server nothing."""
+        with self._db:
+            self._db.execute(
+                "UPDATE sessions SET server_release = NULL WHERE harness_instance_id = ? "
+                "AND session_key = ? AND state != 'rejected'",
+                identity,
+            )
 
     def mark_release_sent(self, identity, member_id, binding_epoch):
         """Record, before it is sent, the release request the Client is about to make."""

@@ -630,6 +630,11 @@ class BindingManager:
             session.binding_epoch = int(profile["binding_epoch"])
         if isinstance(profile.get("wake_connected"), bool):
             session.wake_connected = profile["wake_connected"]
+        # The Server holds one member per session, so this confirmation ends an
+        # unanswered release request for any other member or an earlier epoch.
+        self._supersede_release_record(
+            session.identity, member_id, profile.get("binding_epoch")
+        )
         session.unbound = False
         session.displaced_info = None
         if session.inconsistent:
@@ -1546,6 +1551,7 @@ class BindingManager:
                 self.wake_readiness(session) if state == "bound" else None
             ),
             "displaced_by": session.displaced_info,
+            "server_release": "pending" if self.pending_release(session.identity) else None,
             "account_members": account_members,
             "account_members_status": account_members_status,
         }
@@ -2049,11 +2055,17 @@ class BindingManager:
             # session, so it restores the session as the Server left it.
             async with self._release_lock(identity):
                 owed = self._owed_release(identity)
-                if owed is not None and owed["sent"] is not None:
+                profile = self._record_profile(identity)
+                saved = self._notices.session_member_binding(profile, identity)
+                recorded = (
+                    self._recorded_binding(saved, owed["sent"])
+                    if owed is not None and owed["sent"] is not None
+                    else None
+                )
+                if recorded == "same":
                     # A release request of unknown outcome may still land. It is
                     # carried through, so the session is restored unbound now.
-                    profile = self._record_profile(identity)
-                    saved = self._notices.session_member_binding(profile, identity)
+                    assert owed is not None
                     member_id, epoch = owed["sent"]
                     self._notices.save_session_member_binding(
                         profile,
@@ -2066,6 +2078,9 @@ class BindingManager:
                         state="unbound",
                     )
                 result = self._decide_session(identity, state)
+                if recorded == "superseded":
+                    # The session has bound again since: that request is void.
+                    self._notices.release_answered(identity)
                 self._refused_since.pop(identity, None)
                 session = self.sessions.get(identity)
                 if session is not None and session.unbound:
@@ -2096,6 +2111,51 @@ class BindingManager:
             saved is not None
             and saved["state"] != "bound"
             and self._notices.pending_bind(profile, identity) is None
+        )
+
+    @staticmethod
+    def _recorded_binding(saved: dict | None, sent: tuple[str, int]) -> str:
+        """How the session's recorded binding relates to an unanswered release request.
+
+        The request names one member at one epoch and concerns nothing else
+        (mcp-client-v1.md#session-attachment). ``same``: the session's binding is
+        still the one it names. ``superseded``: the session is bound to another
+        member or at a later epoch, which the Server allows only once the named
+        binding is gone, so the request is void. ``detached``: the session is
+        recorded as holding no confirmed binding.
+        """
+        member_id, epoch = sent
+        if saved is None:
+            return "same"
+        if saved["state"] != "bound" or saved["member_id"] is None:
+            return "detached"
+        if saved["member_id"] != member_id.lower() or saved["binding_epoch"] > epoch:
+            return "superseded"
+        return "same"
+
+    def _supersede_release_record(
+        self, identity: tuple[str, str], member_id: str, epoch: object
+    ) -> None:
+        """Void an unanswered release request once the Server confirms a newer binding."""
+        owed = self._owed_release(identity)
+        if owed is None or owed["sent"] is None:
+            return
+        named, named_epoch = owed["sent"]
+        if named.lower() != member_id or (is_integer(epoch, 1) and epoch > named_epoch):
+            self._notices.release_answered(identity)
+
+    def pending_release(self, identity: tuple[str, str]) -> bool:
+        return self._owed_release(identity) is not None
+
+    def explain_conflict(self, session: Session, error: ClientError) -> ClientError:
+        """Say why the Server refuses a connect or enrollment while a release is owed."""
+        if error.code != "conflict" or not self.pending_release(session.identity):
+            return error
+        return ClientError(
+            "conflict",
+            "A release of this session's previous member binding is still pending on "
+            "the TeamUp Server and is retried automatically. Try again shortly; "
+            "teamup_binding_status shows server_release while it is pending",
         )
 
     def _release_scope(self, owed: dict, saved: dict | None, member_id: str) -> str:
@@ -2199,52 +2259,75 @@ class BindingManager:
         owed = self._owed_release(identity)
         if owed is None:
             return "none"  # Approved again, or already settled.
+        released = False
+        if owed["sent"] is not None:
+            answered = await self._repeat_release(identity, owed)
+            if answered is None:
+                return "pending"
+            released = answered
+            owed = self._owed_release(identity)
+        if owed is not None and owed["state"] != "rejected":
+            # An approved session without a request record owes nothing.
+            self._notices.drop_release(identity)
+            owed = None
+        if owed is None:
+            return "released" if released else "none"
+        answer = await self._release_current(identity, owed)
+        return "released" if released and answer == "none" else answer
+
+    async def _repeat_release(self, identity: tuple[str, str], owed: dict) -> bool | None:
+        """Bring an unanswered release request to an answer.
+
+        The record concerns that one request, for one member at one epoch, and
+        never the session's current binding. Returns None while the request may
+        still land, else whether the repeat itself released the binding.
+        """
+        profile = self._record_profile(identity)
+        saved = self._notices.session_member_binding(profile, identity)
+        member_id, epoch = owed["sent"]
+        recorded = self._recorded_binding(saved, owed["sent"])
+        if recorded == "superseded":
+            self._notices.release_answered(identity)
+            return False
+        if self.account_token is None:
+            return None
+        # Repeating it for the same member and epoch gives both requests the same
+        # fate, and can never release a binding this session made afterwards.
+        answer = await self._request_release(identity, member_id, epoch)
+        if answer == "unknown":
+            return None
+        if answer == "kept":
+            # Refused for now (a cooldown, an account token), so the earlier
+            # request could still succeed when it lands: it stays recorded.
+            self._notices.mark_release_sent(identity, member_id, epoch)
+            return None
+        self._notices.release_answered(identity)
+        if answer != "foreign" and recorded == "same" and owed["state"] == "rejected":
+            # The binding that request named is gone, and it is the one this
+            # session is recorded with: a later approval restores it unbound.
+            new_epoch = answer["binding_epoch"] if isinstance(answer, dict) else epoch
+            scope = self._release_scope(owed, saved, member_id)
+            self._notices.save_session_member_binding(
+                profile,
+                identity,
+                member_id=member_id,
+                member_token=saved["member_token"] if saved else owed["member_token"],
+                scope=scope,
+                binding_epoch=new_epoch,
+                wake_connected=False,
+                state="unbound",
+            )
+            if isinstance(answer, dict):
+                self._emit(
+                    BindingTransition("released", member_id.lower(), scope, new_epoch, identity)
+                )
+        return isinstance(answer, dict)
+
+    async def _release_current(self, identity: tuple[str, str], owed: dict) -> str:
+        """Release what the Server says the rejected session's credentials hold now."""
         profile = self._record_profile(identity)
         saved = self._notices.session_member_binding(profile, identity)
         token = saved["member_token"] if saved is not None else owed["member_token"]
-        if owed["sent"] is not None:
-            # An earlier release request got no answer and may still land. Repeating
-            # it for the same member and epoch gives both the same fate, and can
-            # never release a binding this session made afterwards.
-            if self.account_token is None:
-                return "pending"
-            member_id, epoch = owed["sent"]
-            answer = await self._request_release(identity, member_id, epoch)
-            if answer == "unknown":
-                return "pending"
-            if isinstance(answer, dict):
-                if owed["state"] != "rejected":
-                    self._notices.release_answered(identity)
-                    return "released"
-                return self._settle_released(
-                    owed, saved, token, member_id, answer["binding_epoch"]
-                )
-            if answer == "kept":
-                # Refused for now (a cooldown, an account token), so the earlier
-                # request could still succeed when it lands: it stays recorded.
-                self._notices.mark_release_sent(identity, member_id, epoch)
-                return "pending"
-            if owed["state"] != "rejected":
-                return "none"  # The approved session keeps whatever it holds now.
-            if answer in {"gone", "changed"}:
-                # The binding that request named is no more, so this session holds
-                # nothing through it. A later approval must restore it unbound.
-                self._notices.save_session_member_binding(
-                    profile,
-                    identity,
-                    member_id=member_id,
-                    member_token=token,
-                    scope=self._release_scope(owed, saved, member_id),
-                    binding_epoch=epoch,
-                    wake_connected=False,
-                    state="unbound",
-                )
-                saved = self._notices.session_member_binding(profile, identity)
-            owed = self._owed_release(identity)
-            if owed is None:
-                return "none"
-        if owed["state"] != "rejected":
-            return "none"
         intent = self._notices.pending_bind(profile, identity)
         if self._holds_no_binding(identity):
             self._notices.settle_session_release(profile, identity, token)
