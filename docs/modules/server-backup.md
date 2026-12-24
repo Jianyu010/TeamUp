@@ -14,8 +14,18 @@ This section states only how backup, restore and migration fit that policy.
   The signed-in user owns a fresh private directory. Use the proposal's
   `provision` and `verify` operations as the setup path; they ship in the same
   release as the Windows startup refusal, never after it. Run them unelevated:
-  `teamup-server provision --path C:\ProgramData\TeamUp` once on a fresh
-  directory, then `teamup-server verify --path C:\ProgramData\TeamUp`.
+  `teamup-server provision --path "%LOCALAPPDATA%\TeamUp"` once on a fresh
+  directory, then `teamup-server verify --path "%LOCALAPPDATA%\TeamUp"`
+  (in PowerShell write `"$env:LOCALAPPDATA\TeamUp"`).
+  `C:\ProgramData\TeamUp` is refused, because Windows lets every user add
+  files to `C:\ProgramData`
+  ([#662](https://github.com/Jianyu010/TeamUp/issues/662)).
+  Another location works when every parent folder, up to but not including
+  the drive root, is owned by your own account, `SYSTEM`, `Administrators` or
+  `TrustedInstaller`, and gives no other account a right to change it.
+  A parent that names Domain Admins or another account directly is refused.
+  Inspect one with `icacls <parent>`. When `provision` or `verify` refuses a
+  parent, the message names the folder and the account.
   Standalone Windows operators install the `teamup_server` package alongside
   the ops scripts; the POSIX receiver does not need it.
   Do not run elevated: new files can then be owned by `Administrators` and
@@ -39,7 +49,7 @@ This section states only how backup, restore and migration fit that policy.
 - **Existing deployment.** This is a migration, not first setup. The order is:
   stop the old Server and all writers; run the standalone checker against the
   stopped main database; on success install the new release without starting
-  it; run `teamup-server provision --path C:\ProgramData\TeamUp
+  it; run `teamup-server provision --path "%LOCALAPPDATA%\TeamUp"
   --for-migration`; recheck each source and copy only the database files;
   verify the copies; start the new Server. A synthetic notice readability
   check belongs in acceptance, not in production data. Copy only

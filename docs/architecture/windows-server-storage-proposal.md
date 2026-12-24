@@ -119,9 +119,9 @@ original path components before resolving, rejects reparse points and unsafe
 ancestors, verifies owner, rights, inheritance, single link and file identity,
 and covers zero-connection gaps.
 
-An ancestor folder is refused as `private_path_acl_unsafe` when an allow entry
-of any type (plain, object, conditional or conditional object) gives an account
-that is not trusted a right to change it
+An ancestor folder is refused as `private_path_acl_unsafe` when its owner is
+not trusted, or when an allow entry of any type (plain, object, conditional or
+conditional object) gives an account that is not trusted a right to change it
 ([#752](https://github.com/Jianyu010/TeamUp/issues/752)). The rule is a list of
 trusted accounts, not a list of broad groups, so a group nobody thought of is
 refused too. A condition is not evaluated, so a conditional grant counts as a
@@ -137,7 +137,15 @@ nothing.
   (`S-1-3-0`) and `OWNER RIGHTS` (`S-1-3-4`). `CREATOR OWNER` names whoever
   creates a child, and only a trusted account may create one. `OWNER RIGHTS`
   names the folder's owner, who may rewrite the entries with or without it.
-  The owner of an ancestor is not checked.
+- **Owner.** The owner of each ancestor must be the account the process runs
+  as, `SYSTEM`, `Administrators` or `TrustedInstaller`. An owner may rewrite
+  the entries whatever they say, so any other owner is refused, with the same
+  category. The two placeholders are never a real owner and are refused as
+  one. An ancestor whose owner cannot be read is refused as
+  `private_path_acl_unavailable`.
+- **No entries.** An ancestor whose DACL is present and empty grants nothing
+  to anyone and passes the entry rule. Its owner can still rewrite it, which
+  is why the owner rule applies to it like any other.
 - **Everyone else is refused**, whether a group or a single account. That
   includes Everyone, Authenticated Users, Users, Guests, Domain Users,
   INTERACTIVE, NETWORK, BATCH, SERVICE, ANONYMOUS LOGON, LOCAL SERVICE,
@@ -157,7 +165,11 @@ nothing.
   path at one moment only. Windows keeps generic rights unmapped on these
   entries, so this is where a stored generic right is expected.
 
-The root of the drive is never inspected. An ancestor with no DACL is refused:
+The root of the drive is never inspected, neither its owner nor its entries.
+This is a known limit: a private root directly under a drive root gets no
+ancestor check at all, and a drive root that lets other accounts delete or
+rename its children is not detected for any path on that drive. An ancestor
+with no DACL is refused:
 as `private_path_acl_unavailable` when Windows returns no DACL at all, and as
 `private_path_acl_unsafe` when the descriptor says none is present. An
 ancestor that is missing, or whose attributes or DACL cannot be read, is
@@ -169,7 +181,21 @@ Server runs as that user: Windows gives their ancestors entries for that user,
 `SYSTEM` and `Administrators`, and read-only entries for Users and Everyone on
 `C:\Users`. `C:\ProgramData` does not pass, because Windows lets Users add
 files and folders there
-([#662](https://github.com/Jianyu010/TeamUp/issues/662)).
+([#662](https://github.com/Jianyu010/TeamUp/issues/662)), so the documented
+solo location is `%LOCALAPPDATA%\TeamUp`.
+
+**What a refusal says.** Every refusal has a stable category, and that is all
+a database-opening command, an API response, a maintenance notice or a log
+line carries. `provision` and `verify` add the cause to the category on their
+own standard error when an ancestor is refused: the ancestor folder, and for
+an owner or an entry the account's SID, with its name when Windows resolves
+it locally. For example
+`private_path_acl_unsafe: folder C:\Data can be changed by S-1-5-4 (NT AUTHORITY\INTERACTIVE)`.
+These two commands are run by the operator, at a terminal, on a path the
+operator typed; the folder is a parent of that path and the SID is already
+readable with `icacls`, so nothing is disclosed that the operator cannot see.
+The cause is never stored and never sent to a client. A caller that matches a
+refusal must compare the category, not the whole line.
 
 Checks run before every SQLite open, before the first statement, before a write
 begins and immediately before COMMIT inside the rollback scope. A failure rolls
