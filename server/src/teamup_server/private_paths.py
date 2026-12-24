@@ -120,21 +120,60 @@ def _acl_entries(raw: bytes) -> list[tuple[int, int, int, bytes]]:
     return entries
 
 
+# Rights that let their holder replace a folder or what it holds: add a file,
+# add a subfolder, delete a child, delete, change the entries, take ownership.
 _DANGEROUS_ACCESS = 0x2 | 0x4 | 0x40 | 0x10000 | 0x40000 | 0x80000
-# Everyone, Authenticated Users and Users.
-_UNTRUSTED_SIDS = frozenset(map(_sid_bytes, ("S-1-1-0", "S-1-5-11", "S-1-5-32-545")))
+# What Windows turns each generic right into when it checks access to a file
+# or folder: read, write, execute, all.
+_GENERIC_FILE_RIGHTS = (
+    (0x80000000, 0x120089),
+    (0x40000000, 0x120116),
+    (0x20000000, 0x1200A0),
+    (0x10000000, 0x1F01FF),
+)
+# SYSTEM and Administrators can take any folder whatever its entries say, and
+# TrustedInstaller owns the operating system's folders. CREATOR OWNER names
+# whoever creates a child, which only a trusted account may do; OWNER RIGHTS
+# names the owner, who may rewrite the entries with or without it.
+_TRUSTED_SIDS = frozenset(map(_sid_bytes, (
+    "S-1-5-18",
+    "S-1-5-32-544",
+    "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
+    "S-1-3-0",
+    "S-1-3-4",
+)))
 
 
-def _require_parent_acl(entries: list[tuple[int, int, int, bytes]]) -> None:
-    """Refuse a parent folder whose entries may let a broad group change it.
+def _file_rights(mask: int) -> int:
+    """``mask`` with the file rights that its generic rights stand for.
 
-    Each entry is judged alone. A condition is not evaluated, so a conditional
-    grant counts as a grant, and a deny entry never excuses one. An entry of a
-    type this module does not know is refused, because it may grant access.
+    An entry written without mapping, and an inherit-only entry, keep generic
+    rights as stored (#752).
+    """
+    for generic, rights in _GENERIC_FILE_RIGHTS:
+        if mask & generic:
+            mask |= rights
+    return mask
+
+
+def _require_parent_acl(
+    entries: list[tuple[int, int, int, bytes]], account: bytes = b""
+) -> None:
+    """Refuse a parent folder that an account outside the trusted ones may change.
+
+    ``account`` is the SID the process runs as. Each entry is judged alone. A
+    condition is not evaluated, so a conditional grant counts as a grant, and a
+    deny entry never excuses one. An inherit-only entry counts too: it applies
+    to folders created here later. An entry of a type this module does not know
+    is refused, because it may grant access.
     """
     for kind, _, mask, sid in entries:
         if kind in _ALLOW_ACE_TYPES:
-            if sid in _UNTRUSTED_SIDS and mask & _DANGEROUS_ACCESS:
+            if (
+                sid != account
+                and sid not in _TRUSTED_SIDS
+                and _file_rights(mask) & _DANGEROUS_ACCESS
+            ):
                 raise PrivatePathError("private_path_acl_unsafe")
         elif kind not in _NOT_GRANTING_ACE_TYPES:
             raise PrivatePathError("private_path_acl_unsafe")
@@ -402,7 +441,7 @@ if sys.platform == "win32":
                     ctypes.byref(defaulted),
                 ) or not present.value or not acl:
                     raise PrivatePathError("private_path_acl_unsafe")
-                _require_parent_acl(_acl_at(acl))
+                _require_parent_acl(_acl_at(acl), _current_sid())
             finally:
                 _kernel32.LocalFree(descriptor)
             parent = parent.parent

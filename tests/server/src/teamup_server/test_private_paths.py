@@ -1498,6 +1498,213 @@ def test_a_parent_with_no_entry_for_a_broad_group_is_accepted():
     )))
 
 
+# The rule for a parent folder (#752). ACCOUNT stands for the user the process
+# runs as; no real account has this SID.
+ACCOUNT = private_paths._sid_bytes("S-1-5-21-11-22-33-1001")
+GENERIC_READ, GENERIC_WRITE, GENERIC_EXECUTE, GENERIC_ALL = (
+    0x80000000, 0x40000000, 0x20000000, 0x10000000,
+)
+# Add a file, add a subfolder, delete a child, delete, change the entries, take
+# ownership, and the two generic rights that include some of them.
+CHANGE_RIGHTS = {
+    "add-file": 0x2, "add-subfolder": 0x4, "delete-child": 0x40, "delete": 0x10000,
+    "write-dac": 0x40000, "write-owner": 0x80000,
+    "generic-all": GENERIC_ALL, "generic-write": GENERIC_WRITE,
+}
+# Every other right a folder entry can carry.
+OTHER_RIGHTS = {
+    "list": 0x1, "read-ea": 0x8, "write-ea": 0x10, "traverse": 0x20,
+    "read-attributes": 0x80, "write-attributes": 0x100, "read-control": 0x20000,
+    "synchronize": 0x100000, "generic-read": GENERIC_READ,
+    "generic-execute": GENERIC_EXECUTE,
+}
+TRUSTED = {
+    "system": "S-1-5-18",
+    "administrators": "S-1-5-32-544",
+    "trusted-installer": "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
+    "creator-owner": "S-1-3-0",
+    "owner-rights": "S-1-3-4",
+}
+# Each is a group or account other than the trusted ones. The names and
+# meanings are those of Microsoft's list of well-known SIDs.
+UNTRUSTED = {
+    "everyone": "S-1-1-0",  # all users
+    "authenticated-users": "S-1-5-11",  # every account that signed in
+    "users": "S-1-5-32-545",  # holds Authenticated Users by default
+    "guests": "S-1-5-32-546",  # occasional users without their own account
+    "power-users": "S-1-5-32-547",
+    "remote-desktop-users": "S-1-5-32-555",
+    "dialup": "S-1-5-1",  # everyone signed in over a dial-up connection
+    "network": "S-1-5-2",  # everyone signed in over the network
+    "batch": "S-1-5-3",  # every scheduled job
+    "interactive": "S-1-5-4",  # everyone signed in at the machine or by remote desktop
+    "service": "S-1-5-6",  # everything signed in as a service
+    "anonymous": "S-1-5-7",  # connections without a name and password
+    "self": "S-1-5-10",
+    "restricted": "S-1-5-12",
+    "terminal-server-user": "S-1-5-13",
+    "remote-interactive": "S-1-5-14",
+    "this-organization": "S-1-5-15",  # every domain account
+    "local-account": "S-1-5-113",  # every local account
+    "local-service": "S-1-5-19",  # shared by many services
+    "network-service": "S-1-5-20",  # shared by many services
+    "all-services": "S-1-5-80-0",
+    "local": "S-1-2-0",  # everyone at a local terminal
+    "console-logon": "S-1-2-1",
+    "nobody": "S-1-0-0",
+    "creator-group": "S-1-3-1",
+    "all-application-packages": "S-1-15-2-1",  # every packaged app
+    "all-restricted-application-packages": "S-1-15-2-2",
+    "domain-guest": "S-1-5-21-11-22-33-501",
+    "domain-admins-named-directly": "S-1-5-21-11-22-33-512",
+    "domain-users": "S-1-5-21-11-22-33-513",  # every user of a domain
+    "domain-guests": "S-1-5-21-11-22-33-514",
+    "domain-computers": "S-1-5-21-11-22-33-515",
+    "another-user": "S-1-5-21-11-22-33-1002",
+    "longer-than-administrators": "S-1-5-32-544-1",
+    "longer-than-system": "S-1-5-18-0",
+}
+INHERIT_ONLY = 0x8
+# How an entry can be passed on: not at all, to files, to folders, to both.
+INHERITANCE = [0x0, 0x1, 0x2, 0x3]
+
+
+def _parent_refused(*aces, account=ACCOUNT):
+    """Whether a parent folder with these entries is refused, and only as unsafe."""
+    try:
+        private_paths._require_parent_acl(private_paths._acl_entries(_acl(*aces)), account)
+    except PrivatePathError as failure:
+        assert failure.category == "private_path_acl_unsafe"
+        return True
+    return False
+
+
+@pytest.mark.parametrize(("mask", "rights"), [
+    (GENERIC_READ, 0x120089),
+    (GENERIC_WRITE, 0x120116),
+    (GENERIC_EXECUTE, 0x1200A0),
+    (GENERIC_ALL, 0x1F01FF),
+], ids=["read", "write", "execute", "all"])
+def test_a_generic_right_stands_for_its_file_rights(mask, rights):
+    assert private_paths._file_rights(mask) == mask | rights
+    # Rights that are already there stay, and nothing is added without a generic right.
+    assert private_paths._file_rights(mask | 0x40000) == mask | rights | 0x40000
+    assert private_paths._file_rights(rights) == rights
+    assert private_paths._file_rights(0) == 0
+
+
+def test_generic_rights_add_up():
+    assert private_paths._file_rights(GENERIC_READ | GENERIC_EXECUTE) == (
+        GENERIC_READ | GENERIC_EXECUTE | READ
+    )
+    assert private_paths._file_rights(GENERIC_READ | GENERIC_WRITE) & 0xFFFFFF == 0x12019F
+
+
+@pytest.mark.parametrize("right", CHANGE_RIGHTS)
+@pytest.mark.parametrize("flags", INHERITANCE)
+def test_each_right_to_change_a_parent_is_refused_alone(right, flags):
+    mask = CHANGE_RIGHTS[right]
+    assert _parent_refused(_ace(0, flags, mask, USERS))
+    # An entry that only reaches folders created later is refused as well.
+    if flags:
+        assert _parent_refused(_ace(0, flags | INHERIT_ONLY, mask, USERS))
+    # Reading beside it changes nothing, and the same right is fine for the account.
+    assert _parent_refused(_ace(0, flags, mask | READ, USERS))
+    assert not _parent_refused(_ace(0, flags, mask, ACCOUNT))
+
+
+@pytest.mark.parametrize("right", OTHER_RIGHTS)
+def test_a_right_that_changes_nothing_is_accepted_alone(right):
+    for flags in (0x0, 0x3, 0x3 | INHERIT_ONLY):
+        assert not _parent_refused(_ace(0, flags, OTHER_RIGHTS[right], USERS))
+
+
+def test_every_right_that_changes_nothing_is_accepted_together():
+    harmless = 0
+    for mask in OTHER_RIGHTS.values():
+        harmless |= mask
+    assert harmless & 0x1F01FF == 0x1F01FF & ~private_paths._DANGEROUS_ACCESS
+    assert not _parent_refused(_ace(0, 0x3, harmless, USERS))
+    assert private_paths._DANGEROUS_ACCESS == 0x2 | 0x4 | 0x40 | 0x10000 | 0x40000 | 0x80000
+
+
+@pytest.mark.parametrize("name", UNTRUSTED)
+@pytest.mark.parametrize("mask", [FULL, 0x40000, GENERIC_ALL], ids=["full", "write-dac", "generic-all"])
+def test_each_account_that_is_not_trusted_is_refused_alone(name, mask):
+    sid = private_paths._sid_bytes(UNTRUSTED[name])
+    trusted = [_ace(0, 0x3, FULL, private_paths._sid_bytes(text)) for text in TRUSTED.values()]
+    assert _parent_refused(_ace(0, 0, mask, sid))
+    assert _parent_refused(*trusted, _ace(0, 0x3 | INHERIT_ONLY, mask, sid))
+    assert _parent_refused(_ace(0, 0, mask, sid), *trusted)
+    # The same account may read the folder.
+    assert not _parent_refused(*trusted, _ace(0, 0x3, READ, sid))
+
+
+@pytest.mark.parametrize("name", TRUSTED)
+def test_each_trusted_account_may_change_a_parent(name):
+    sid = private_paths._sid_bytes(TRUSTED[name])
+    for mask in (FULL, GENERIC_ALL, GENERIC_WRITE):
+        for flags in (0x0, 0x3, 0x3 | INHERIT_ONLY):
+            assert not _parent_refused(_ace(0, flags, mask, sid))
+
+
+def test_only_the_account_the_process_runs_as_is_trusted_by_name():
+    other = private_paths._sid_bytes("S-1-5-21-11-22-33-1002")
+    assert not _parent_refused(_ace(0, 0x3, FULL, ACCOUNT))
+    assert _parent_refused(_ace(0, 0x3, FULL, ACCOUNT), account=other)
+    assert not _parent_refused(_ace(0, 0x3, FULL, other), account=other)
+    # Without an account, no user is trusted.
+    with pytest.raises(PrivatePathError) as failure:
+        private_paths._require_parent_acl(
+            private_paths._acl_entries(_acl(_ace(0, 0x3, FULL, ACCOUNT)))
+        )
+    assert failure.value.category == "private_path_acl_unsafe"
+
+
+def _sid(text):
+    return private_paths._sid_bytes(text)
+
+
+def test_the_entries_windows_gives_its_own_folders():
+    system, everyone = _sid("S-1-5-18"), _sid("S-1-1-0")
+    creator = _sid("S-1-3-0")
+    read_below = GENERIC_READ | GENERIC_EXECUTE
+    # C:\Users: anyone may read it and what is created in it.
+    assert not _parent_refused(
+        _ace(0, 0x3, FULL, system), _ace(0, 0x3, FULL, ADMINISTRATORS),
+        _ace(0, 0, READ, USERS), _ace(0, 0x3 | INHERIT_ONLY, read_below, USERS),
+        _ace(0, 0, READ, everyone), _ace(0, 0x3 | INHERIT_ONLY, read_below, everyone),
+    )
+    # A user's own profile folder.
+    profile = (
+        _ace(0, 0x3, FULL, system), _ace(0, 0x3, FULL, ADMINISTRATORS),
+        _ace(0, 0x3, FULL, ACCOUNT),
+    )
+    assert not _parent_refused(*profile)
+    # The same folder is refused to a process that runs as somebody else.
+    assert _parent_refused(*profile, account=_sid("S-1-5-21-11-22-33-1002"))
+    # A folder made by Python with mode 0o700, as pytest makes its own.
+    assert not _parent_refused(
+        _ace(0, 0x3, FULL, system), _ace(0, 0x3, FULL, ADMINISTRATORS),
+        _ace(0, 0x3, FULL, _sid("S-1-3-4")),
+    )
+    # C:\ProgramData lets Users add files and folders, so it stays refused (#662).
+    program_data = (
+        _ace(0, 0x3, FULL, system), _ace(0, 0x3, FULL, ADMINISTRATORS),
+        _ace(0, 0x3 | INHERIT_ONLY, GENERIC_ALL, creator),
+        _ace(0, 0x3, READ, USERS), _ace(0, 0x2, 0x2 | 0x4 | 0x10 | 0x100, USERS),
+    )
+    assert _parent_refused(*program_data)
+    assert not _parent_refused(*program_data[:4])
+    # A new folder in the root of a drive inherits change rights for
+    # Authenticated Users.
+    assert _parent_refused(
+        _ace(0, 0x13, FULL, ADMINISTRATORS), _ace(0, 0x13, FULL, system),
+        _ace(0, 0x10, 0x1301BF, _sid("S-1-5-11")),
+        _ace(0, 0x1B, 0xE0010000, _sid("S-1-5-11")),
+    )
+
+
 def _set_dacl(path, sddl):
     """Replace a folder's permission entries; icacls cannot write a conditional one."""
     import ctypes
@@ -1538,8 +1745,8 @@ def _set_dacl(path, sddl):
         kernel32.LocalFree(descriptor)
 
 
-def _dacl_kinds(path):
-    """The kind of each permission entry now on ``path``."""
+def _dacl_entries(path):
+    """Each permission entry now on ``path``, as the storage check reads it."""
     import ctypes
 
     descriptor, dacl = ctypes.c_void_p(), ctypes.c_void_p()
@@ -1549,9 +1756,14 @@ def _dacl_kinds(path):
     )
     assert status == 0 and dacl and descriptor, f"winerror={status}"
     try:
-        return [entry[0] for entry in private_paths._acl_at(dacl)]
+        return private_paths._acl_at(dacl)
     finally:
         private_paths._kernel32.LocalFree(descriptor)
+
+
+def _dacl_kinds(path):
+    """The kind of each permission entry now on ``path``."""
+    return [entry[0] for entry in _dacl_entries(path)]
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows ACL")
@@ -1611,6 +1823,130 @@ def test_a_parent_that_a_broad_group_can_change_is_refused(tmp_path, group):
     with pytest.raises(PrivatePathError) as failure:
         private_paths._windows_ancestry(private)
     assert failure.value.category == "private_path_acl_unsafe"
+
+
+def _parent_with(tmp_path):
+    """A private folder in a parent whose entries the test sets, and the safe entries."""
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    private = create_private_directory(parent / "private")
+    private_paths._windows_ancestry(private)
+    # The current user, SYSTEM and Administrators keep full control throughout.
+    safe = f"D:P(A;OICI;FA;;;{private_paths._current_sid_string()})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+    return parent, private, safe
+
+
+def _ancestry_refused(private):
+    try:
+        private_paths._windows_ancestry(private)
+    except PrivatePathError as failure:
+        assert failure.category == "private_path_acl_unsafe"
+        return True
+    return False
+
+
+def _stored(path, sid):
+    """The flags and mask of each entry that ``path`` now has for ``sid``."""
+    wanted = private_paths._sid_bytes(sid)
+    return [(flags, mask) for _, flags, mask, account in _dacl_entries(path) if account == wanted]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows ACL")
+@pytest.mark.parametrize("name", UNTRUSTED)
+def test_a_real_parent_that_an_untrusted_account_can_change_is_refused(tmp_path, name):
+    parent, private, safe = _parent_with(tmp_path)
+    sid = UNTRUSTED[name]
+    _set_dacl(parent, f"{safe}(A;OICI;FR;;;{sid})")
+    assert _stored(parent, sid), "the entry was not stored"
+    assert not _ancestry_refused(private)
+    _set_dacl(parent, f"{safe}(A;OICI;FA;;;{sid})")
+    granted = [mask for _, mask in _stored(parent, sid)]
+    assert granted and all(
+        private_paths._file_rights(mask) & 0xFFFFFF == FULL for mask in granted
+    )
+    assert _ancestry_refused(private)
+    _set_dacl(parent, safe)
+    assert not _ancestry_refused(private)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows ACL")
+@pytest.mark.parametrize("name", TRUSTED)
+def test_a_real_parent_that_a_trusted_account_can_change_is_accepted(tmp_path, name):
+    parent, private, safe = _parent_with(tmp_path)
+    _set_dacl(parent, f"{safe}(A;OICI;FA;;;{TRUSTED[name]})")
+    assert _stored(parent, TRUSTED[name]), "the entry was not stored"
+    assert not _ancestry_refused(private)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows ACL")
+@pytest.mark.parametrize("right", [
+    name for name in CHANGE_RIGHTS if not name.startswith("generic")
+])
+def test_a_real_parent_is_refused_for_each_right_to_change_it(tmp_path, right):
+    parent, private, safe = _parent_with(tmp_path)
+    mask = CHANGE_RIGHTS[right]
+    _set_dacl(parent, f"{safe}(A;;{mask:#x};;;BU)")
+    assert _stored(parent, "S-1-5-32-545") == [(0, mask)]
+    assert _ancestry_refused(private)
+    # Every other right together changes nothing.
+    harmless = FULL & ~private_paths._DANGEROUS_ACCESS
+    _set_dacl(parent, f"{safe}(A;;{harmless:#x};;;BU)")
+    assert _stored(parent, "S-1-5-32-545") == [(0, harmless)]
+    assert not _ancestry_refused(private)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows ACL")
+@pytest.mark.parametrize(("rights", "mask", "refused"), [
+    ("GA", GENERIC_ALL, True),
+    ("GW", GENERIC_WRITE, True),
+    ("GRGX", GENERIC_READ | GENERIC_EXECUTE, False),
+], ids=["all", "write", "read-execute"])
+@pytest.mark.parametrize("inheritance", ["", "OICI", "OICIIO", "CIIO", "OIIO"])
+def test_a_real_parent_with_a_generic_grant_is_judged_by_its_file_rights(
+    tmp_path, record_property, rights, mask, refused, inheritance
+):
+    # Windows may store a generic right as given or as the file rights it
+    # stands for (#752). Either way the check must reach the same answer.
+    parent, private, safe = _parent_with(tmp_path)
+    _set_dacl(parent, f"{safe}(A;{inheritance};{rights};;;BU)")
+    stored = _stored(parent, "S-1-5-32-545")
+    record_property("stored", " ".join(f"{flags:#x}:{entry:#x}" for flags, entry in stored))
+    assert stored, "the entry was not stored"
+    specific = 0xFFFFFF
+    for _, entry in stored:
+        # Whatever was stored means what this module takes the generic right to mean.
+        assert private_paths._file_rights(entry) & specific == (
+            private_paths._file_rights(mask) & specific
+        ), f"stored {entry:#x}"
+    assert _ancestry_refused(private) is refused
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows ACL")
+def test_an_inherit_only_generic_grant_reaches_a_folder_created_later(
+    tmp_path, record_property
+):
+    parent, private, safe = _parent_with(tmp_path)
+    _set_dacl(parent, f"{safe}(A;OICIIO;GA;;;BU)")
+    kept = _stored(parent, "S-1-5-32-545")
+    record_property("parent", " ".join(f"{flags:#x}:{mask:#x}" for flags, mask in kept))
+    assert _ancestry_refused(private)
+    child = parent / "later"
+    child.mkdir()
+    inherited = _stored(child, "S-1-5-32-545")
+    record_property("child", " ".join(f"{flags:#x}:{mask:#x}" for flags, mask in inherited))
+    # On the new folder the grant is in force, with every file right, so
+    # anything kept inside that folder is refused as well.
+    in_force = [mask for flags, mask in inherited if not flags & INHERIT_ONLY]
+    assert in_force and all(mask & 0xFFFFFF == FULL for mask in in_force)
+    assert _ancestry_refused(child / "private")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows ACL")
+def test_a_folder_under_the_users_own_profile_has_safe_parents():
+    # %LOCALAPPDATA%, its parents up to C:\Users, and nothing is created.
+    local = Path(os.environ["LOCALAPPDATA"])
+    assert local.is_dir()
+    private_paths._windows_ancestry(local / "teamup-752-not-created")
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows file attributes")
