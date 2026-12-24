@@ -4,38 +4,36 @@ Contract: docs/modules/client-server-v1.md, "Idle connections".
 """
 
 import asyncio
-import json
-import socket
-import subprocess
 import sys
 import tempfile
 from base64 import urlsafe_b64encode
-from contextlib import AsyncExitStack, contextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from hashlib import sha256
 from pathlib import Path
-from time import monotonic, sleep
 from types import SimpleNamespace
 
 import httpx
 import pytest
+import uvicorn
 from httpcore._async import http11
 from teamup_client import _upstream
 from teamup_client.ipc import ClientError
 from teamup_server import main as server_main
 from teamup_server.http_limits import IDLE_CONNECTION_SECONDS
 
-from tests._env import PROCESS_START_TIMEOUT, minimal_env
+from tests._env import PROCESS_START_TIMEOUT
 from tests._private import private_data_dir
-from tests._source import SERVER_PYTHONPATH
 
-# The contract's numbers. Servers released before the rule closed idle connections
-# after 5 s too, so no Client may assume a longer limit than this.
-LOWEST_SERVER_IDLE_SECONDS = 5
+# The contract's numbers. Servers released before the rule close an idle connection
+# after 5 s and Clients released before it reuse one for 5 s. Both stay in service.
+OLDER_SERVER_IDLE_SECONDS = 5
+OLDER_CLIENT_REUSE_SECONDS = 5
 MARGIN_SECONDS = 3
 
-TRANSPORTS = ["tcp", pytest.param("uds", marks=pytest.mark.skipif(
+UDS_ONLY = pytest.mark.skipif(
     sys.platform == "win32", reason="The Client forwards over a Unix socket only off Windows"
-))]
+)
+TRANSPORTS = ["tcp", pytest.param("uds", marks=UDS_ONLY)]
 
 
 def credential(label):
@@ -118,69 +116,68 @@ def test_the_client_stops_reusing_a_connection_well_before_the_server_closes_it(
 ):
     server = server_idle_limit(tmp_path, monkeypatch)
     assert server == IDLE_CONNECTION_SECONDS
-    assert server >= LOWEST_SERVER_IDLE_SECONDS, "Deployed Clients rely on at least 5 s"
+    assert server >= OLDER_SERVER_IDLE_SECONDS, "No Server closes sooner than the older ones"
+    assert server - OLDER_CLIENT_REUSE_SECONDS >= MARGIN_SECONDS, "Older Clients lose their margin"
     expiries = client_idle_expiries(transport, socket_path)
     assert len(expiries) == _upstream.REQUEST_POOL_COUNT
     for expiry in expiries:
         assert expiry is not None, "The Client would reuse an idle connection forever"
-        assert 0 < expiry <= min(server, LOWEST_SERVER_IDLE_SECONDS) - MARGIN_SECONDS
+        assert 0 < expiry <= min(server, OLDER_SERVER_IDLE_SECONDS) - MARGIN_SECONDS
 
 
-# --- The failure itself, against a real Server process ---------------------------------
+# --- The failure itself ----------------------------------------------------------------
+
+# The real Server application under Uvicorn, with the idle limit shortened so that the
+# test waits for one real idle close without waiting 5 or 15 seconds for it.
+SHORTENED_SERVER_IDLE_SECONDS = 0.5
 
 
-@contextmanager
-def live_server(db_path):
-    with socket.socket() as candidate:
-        candidate.bind(("127.0.0.1", 0))
-        port = candidate.getsockname()[1]
-    env = minimal_env({
-        "PYTHONPATH": SERVER_PYTHONPATH,
-        "TEAMUP_ENROLLMENT_KEYS": json.dumps({"alice": credential("enroll-alice")}),
-    })
-    command = [sys.executable, "-m", "teamup_server.main", "--db", str(db_path), "--port", str(port)]
-    stderr_path = db_path.with_name(db_path.name + ".stderr")
-    with (
-        open(stderr_path, "w") as stderr,
-        subprocess.Popen(command, env=env, stdout=subprocess.DEVNULL, stderr=stderr) as process,
-        httpx.Client(base_url=f"http://127.0.0.1:{port}/v1", trust_env=False) as client,
-    ):
-        try:
-            deadline = monotonic() + PROCESS_START_TIMEOUT
-            while True:
-                try:
-                    client.get("/version")
-                    break
-                except httpx.TransportError:
-                    if monotonic() > deadline or process.poll() is not None:
-                        pytest.fail("Server did not start: " + stderr_path.read_text())
-                    sleep(0.02)
-            yield client, port
-        finally:
-            process.terminate()
-            try:
-                process.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                process.kill()
+@asynccontextmanager
+async def serving(db_path):
+    """Yield the port of a Server in this event loop, which picks its own port."""
+    app = server_main.create_app(db_path, {"alice": credential("enroll-alice")})
+    server = uvicorn.Server(uvicorn.Config(
+        app, host="127.0.0.1", port=0, log_level="error",
+        timeout_keep_alive=SHORTENED_SERVER_IDLE_SECONDS, timeout_graceful_shutdown=5,
+    ))
+    running = asyncio.create_task(server.serve())
+    try:
+        async with asyncio.timeout(PROCESS_START_TIMEOUT):
+            while not server.started:
+                assert not running.done(), "Server did not start"
+                await asyncio.sleep(0.01)
+        yield server.servers[0].sockets[0].getsockname()[1]
+    finally:
+        server.should_exit = True
+        await running
 
 
-def room_for(client, token):
+async def room_for(port, token):
     """A room the member can send to, set up directly on the Server."""
     auth = {"Authorization": f"Bearer {token}"}
-    enrolled = client.post(
-        "/members",
-        headers={"Authorization": f"Bearer {credential('enroll-alice')}"},
-        json={
-            "harness_instance_id": "idle", "session_key": "sender", "name": "sender",
-            "description": "Sends the messages in the idle connection scenario.",
-            "member_token": token,
-        },
-    )
-    assert enrolled.status_code == 200, enrolled.text
-    room = f"/rooms/{client.post('/rooms', headers=auth, json={'name': 'Idle'}).json()['room_id']}"
-    assert client.get(f"{room}/board", headers=auth).status_code == 200
-    assert client.post(f"{room}/board/ack", headers=auth, json={"version": 1}).status_code == 200
+    async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}/v1", trust_env=False) as client:
+        enrolled = await client.post(
+            "/members",
+            headers={"Authorization": f"Bearer {credential('enroll-alice')}"},
+            json={
+                "harness_instance_id": "idle", "session_key": "sender", "name": "sender",
+                "description": "Sends the messages in the idle connection scenario.",
+                "member_token": token,
+            },
+        )
+        assert enrolled.status_code == 200, enrolled.text
+        created = await client.post("/rooms", headers=auth, json={"name": "Idle"})
+        room = f"/rooms/{created.json()['room_id']}"
+        assert (await client.get(f"{room}/board", headers=auth)).status_code == 200
+        acknowledged = await client.post(f"{room}/board/ack", headers=auth, json={"version": 1})
+        assert acknowledged.status_code == 200
     return room
+
+
+async def saved_texts(port, room, token):
+    async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}/v1", trust_env=False) as client:
+        history = await client.get(f"{room}/messages", headers={"Authorization": f"Bearer {token}"})
+    return [message["text"] for message in history.json()["messages"]]
 
 
 class Relay:
@@ -226,17 +223,22 @@ class Relay:
             writer.close()
 
 
-async def send_after_the_server_closed(room, token, port, transport, socket_path, clock):
+async def send_after_the_server_closed(db_path, transport, socket_path, clock):
     """Send one message, let the Server close the idle connection, then send another.
 
-    Only the wait for the Server's own close is real. The Client's clock is ``clock``, so
-    the test decides how long the Client believes the connection was idle: just under the
-    Server's limit, as when the Client read the first response late. Returns what the
-    second send reported, how many connections the Client opened, and how many requests
-    it wrote to a connection the Server had closed.
+    The wait for the Server's own idle close is real. The Client's clock is ``clock``, so
+    the test decides how long the Client believes the connection was idle: just under
+    5 s, the limit of the Servers that close soonest, as when the Client read the first
+    response late. Returns what the second send reported, how many connections the Client
+    opened, how many requests it wrote to a connection the Server had closed, and the
+    texts the Server saved.
     """
-    relay = Relay(port)
+    token = credential("sender")
+    loop = asyncio.get_running_loop()
     async with AsyncExitStack() as stack:
+        port = await stack.enter_async_context(serving(db_path))
+        room = await room_for(port, token)
+        relay = Relay(port)
         if transport == "uds":
             listener = await asyncio.start_unix_server(relay.serve, path=socket_path)
             socket_path.chmod(0o600)
@@ -251,25 +253,38 @@ async def send_after_the_server_closed(room, token, port, transport, socket_path
             body = {"client_message_id": key, "text": key}
             return await upstream.request("POST", f"{room}/messages", token, body=body)
 
+        began = loop.time()
         assert (await send("first"))["message_id"]
         assert clock.readings, "HTTPX did not read the patched clock"
-        async with asyncio.timeout(IDLE_CONNECTION_SECONDS + 30):
+        async with asyncio.timeout(SHORTENED_SERVER_IDLE_SECONDS + 30):
             await relay.server_closed.wait()
-        clock.now += IDLE_CONNECTION_SECONDS - 0.1
+        # The Server closed on its idle limit, not sooner and not for another reason.
+        assert loop.time() - began >= SHORTENED_SERVER_IDLE_SECONDS
+        assert (relay.opened, relay.lost_requests) == (1, 0)
+        clock.now += OLDER_SERVER_IDLE_SECONDS - 0.1
         try:
             outcome = "sent" if (await send("second"))["message_id"] else "empty"
         except ClientError as error:
             outcome = error.code
-        return outcome, relay.opened, relay.lost_requests
+        return outcome, relay.opened, relay.lost_requests, await saved_texts(port, room, token)
 
 
-@pytest.mark.parametrize("transport", TRANSPORTS)
 @pytest.mark.parametrize(
-    ("client_limit", "expected"),
+    ("transport", "client_limit", "expected"),
     [
-        # Before the rule, the Client reused connections for as long as the Server kept them.
-        pytest.param(IDLE_CONNECTION_SECONDS, ("outcome_unknown", 1, 1), id="equal-limits"),
-        pytest.param(None, ("sent", 2, 0), id="contract-limits"),
+        # Before the rule, the Client reused connections for as long as the Server kept
+        # them. The pool settings are shared, so one transport shows it.
+        pytest.param(
+            "tcp", OLDER_CLIENT_REUSE_SECONDS, ("outcome_unknown", 1, 1, ["first"]),
+            id="equal-limits-tcp",
+        ),
+        *(
+            pytest.param(
+                transport, None, ("sent", 2, 0, ["first", "second"]),
+                id=f"contract-limits-{transport}", marks=marks,
+            )
+            for transport, marks in (("tcp", ()), ("uds", UDS_ONLY))
+        ),
     ],
 )
 def test_a_send_never_goes_out_on_a_connection_the_server_closed(
@@ -284,15 +299,6 @@ def test_a_send_never_goes_out_on_a_connection_the_server_closed(
     monkeypatch.setattr(http11, "time", SimpleNamespace(monotonic=read_clock))
     if client_limit is not None:
         monkeypatch.setattr(_upstream, "IDLE_REUSE_SECONDS", client_limit)
-    token = credential("sender")
-    with live_server(private_data_dir(tmp_path) / "idle.sqlite3") as (direct, port):
-        room = room_for(direct, token)
-        result = asyncio.run(
-            send_after_the_server_closed(room, token, port, transport, socket_path, clock)
-        )
-        history = direct.get(
-            f"{room}/messages", headers={"Authorization": f"Bearer {token}"}
-        )
-        saved = [message["text"] for message in history.json()["messages"]]
+    database = private_data_dir(tmp_path) / "idle.sqlite3"
+    result = asyncio.run(send_after_the_server_closed(database, transport, socket_path, clock))
     assert result == expected
-    assert saved == (["first", "second"] if expected[0] == "sent" else ["first"])

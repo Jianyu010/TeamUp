@@ -236,10 +236,11 @@ POOL_CONNECTIONS = 32
 # How long a request waits without being offered a connection. It is not a total: httpcore
 # starts the wait again when another request takes the connection first.
 POOL_WAIT_SECONDS = 4
-# How long after a response the Client may reuse its connection. The Server closes an idle
-# connection after 5 s, and a request that meets that close fails without saying whether a
-# write was applied. Client-Server v1 ("Idle connections") keeps this 3 s below the Server's
-# limit. HTTPX's default is the same 5 s as the Server's.
+# How long after a response the Client may reuse its connection. A Server closes an idle
+# connection after 5 s or more, and a request that meets that close fails without saying
+# whether a write was applied. Client-Server v1 ("Idle connections") keeps this 3 s below
+# the lowest Server limit, which is 5 s for as long as older Servers are in service.
+# HTTPX's default is that same 5 s.
 IDLE_REUSE_SECONDS = 2.0
 SERVER_READ_SECONDS = 30 if sys.platform == "win32" else 10
 

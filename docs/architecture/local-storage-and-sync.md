@@ -51,6 +51,10 @@ Identity checks and session renewals wait like other requests. A member check th
 
 The pool keeps as many idle connections as it may open, so a burst reuses connections instead of opening and closing one for each request. On Windows a closed connection holds its local port for about two minutes, and a Client that opens a connection per request can use up every port under load. Event streams have their own pool, which has no such limit.
 
+The Client stops reusing a connection 2 seconds after its last response, so that it never sends on a connection the Server is closing ([idle connections](../modules/client-server-v1.md#idle-connections-724)). It closes such a connection when it next uses the same pool. Requests on one pool that come more than 2 seconds apart therefore open a new connection each time. This is new for the Console's refresh of the open room, which reads the room's chat and members from the Server every 4 seconds and used to reuse its connections. The slower cadences opened new connections before as well: Console presence every 8 seconds, the sync generation check every 12, heartbeats and room notice polls every 15, other rooms' previews every 30 and session renewal every 60. Requests that share a pool keep its connections in use for each other, so a busy Client reconnects less than these cadences suggest.
+
+On Windows, each connection the Client closes holds its port for about two minutes. A refresh every 4 seconds closes the few connections its previous round used, which leaves on the order of a hundred ports held. The upper bound is much higher. A pool closes at most 32 connections every 2 seconds, which across 8 pools is about 15,000 in two minutes, close to the roughly 16,000 ports Windows offers by default. Reaching it takes bursts that fill every pool, repeated a little over 2 seconds apart. None of this has been measured.
+
 ### Client room database
 
 Use a separate private, per-profile file alongside the existing Client state database. The table names below describe ownership and keys. SQL and connection details belong to the Room Store.
