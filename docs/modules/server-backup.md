@@ -142,30 +142,37 @@ Off-host storage, hourly scheduling, and alerting are tracked in [issue #88](htt
 
 SQLite keeps recent commits in the `-wal` file beside the database until a checkpoint copies them into the main file. An idle Server can hold committed data there for a long time. If the first 32 bytes of that file (the WAL header) fail SQLite's own checks, SQLite reports no error: it treats the whole WAL as empty, serves the main file alone and deletes the WAL when the last connection closes. From that close on, the commits that were only in the WAL cannot be recovered.
 
-Collaboration, which owns the database, therefore inspects the WAL before every SQLite open, on every platform. This covers `teamup-server` and the `accounts`, `rotate-sync-generation` and `reconcile-restore` commands.
+Collaboration, which owns the database, therefore inspects the WAL once each time it is constructed, before its first SQLite open, on every platform. This covers `teamup-server` and the `accounts`, `rotate-sync-generation` and `reconcile-restore` commands.
 
 **When the open is refused.** The command fails with the category `database_wal_header_damaged` when all of these hold:
 
 - the main database file is not empty and the WAL holds at least one whole frame;
 - the header fails a check that makes SQLite discard the WAL: the magic number, the page size, or the header checksum, which also covers the format version, the checkpoint sequence and both salts;
-- the frames that follow the header hold a commit that SQLite does not already serve. Frames count from the first one for as long as each carries the first frame's salts and continues its checksum, up to the last commit frame. Each page they commit is compared with the page SQLite serves.
+- no other connection serves frames from the WAL;
+- the frames that follow the header hold a commit that the main file lacks. Frames count from the first one for as long as each carries the first frame's salts and continues its checksum, up to the last commit frame. Each page they commit, up to the committed database size, is compared with the same page of the main file.
 
 A refusal writes nothing to the main file or the WAL, prints no path and exits with code 2 from the command line. The inspection may create or rewrite the `-shm` file, which SQLite rebuilds from the other two.
+
+**When the inspection cannot finish.** If the header fails its checks and SQLite or the operating system then fails during the inspection, nothing is known, so the open is refused in the same way. The category is `database_busy` when SQLite reports the database busy or locked, and `database_unreadable` for any other failure, such as a main file that is not a database, a WAL that cannot be read, or a directory that cannot take the `-shm` file. Under the Windows storage guard these keep their existing names, `private_path_database_busy` and `private_path_database_unreadable`. A WAL file that exists but cannot be opened is `database_unreadable` too.
 
 **When the open goes ahead.** A bad header alone is not damage. SQLite rewrites the header in place each time it restarts the WAL after a complete checkpoint, and a power loss during that write leaves a header that fails its checksum. By then every frame in the file is already in the main file, so discarding the WAL loses nothing, and a refusal would stop a healthy database. The open goes ahead when:
 
 - the WAL is absent, empty or shorter than one frame, or its header passes;
-- the header fails but every committed page behind it is already served, as after an interrupted restart;
-- another connection has the database open. SQLite then reads the WAL through that connection's shared index and not through the header, so the committed frames are already served. A WAL that changes during the inspection is treated the same way.
+- the header fails but every committed page behind it is already in the main file, as after an interrupted restart;
+- another connection serves frames from the WAL. SQLite then reads the WAL through that connection's shared index and not through the header. To find out, the inspection opens the database and runs one passive checkpoint, which reports how many frames SQLite serves. Without a live connection SQLite counts none and the checkpoint moves nothing. Beside a live connection it is an ordinary checkpoint. The inspecting connection never checkpoints or deletes the WAL when it closes;
+- the header is readable again when the comparison ends, because a writer was rewriting it.
 
 **Limits.** The check finds header damage only.
 
 - Damage to a frame after a readable header looks to SQLite, and to this check, like the unfinished tail of an interrupted write. That frame and every later one are dropped without an error.
 - A WAL that is missing, or that was replaced by an older one with a readable header, cannot be detected.
 - The first frame's checksum depends on the header, so with a damaged header it cannot be verified and is taken as written. Damage that also reaches the first frame, or a later one, shortens the run of frames that is compared. The result is then a refusal or an open, and neither proves what the WAL held.
+- A header that passes its checks but does not belong to the frames behind it, because their salts differ, makes SQLite discard those frames too. That is also the normal state after a WAL restart, so the open goes ahead. A header rebuilt or replaced in this way is not detected.
+- An empty main file beside a WAL is outside this check. The Windows storage guard refuses it; elsewhere SQLite deletes that WAL when it opens the file.
+- A WAL cut down to fewer than 32 bytes has lost its frames. Nothing is left to compare, so it opens like an empty one.
 - A header with a valid checksum and an unknown format version is left to SQLite, which refuses to open it with its own error.
 - Only Collaboration runs the check. `snapshot_sqlite.py`, the `sqlite3` shell and any other SQLite program still treat a WAL with a bad header as empty. A snapshot then leaves those commits out without an error, and a program that opens the database for writing deletes the WAL when it closes.
-- The damaged path reads the WAL and one image of the database into memory. The normal path reads 32 bytes.
+- The normal path reads 32 bytes. With an unreadable header, the inspection reads both files one page at a time and keeps one small entry per WAL frame, so its memory does not grow with the database. It checksums every frame, which takes time in proportion to the size of the WAL. On POSIX it keeps one descriptor on the main file open until the process exits, because closing it would drop the locks of every SQLite connection in the process.
 - A database is refused only as long as the files stay as they are. If the storage that damaged the header keeps changing them, the result can change too.
 
 **Recovery.** TeamUp never deletes or repairs the WAL and never chooses for you.
@@ -174,7 +181,7 @@ A refusal writes nothing to the main file or the WAL, prints no path and exits w
 2. Copy the main file and the `-wal` file together into a new private directory. Leave the `-shm` file behind. Keep the originals unchanged and work only on copies.
 3. Choose what to serve, and verify it as in [Verify a restore](#verify-a-restore) before any Client reconnects:
    - **The latest verified snapshot.** Restore it as usual. Writes made after the snapshot are lost.
-   - **The checkpointed state.** In a second copy of the pair, move the `-wal` file out of the directory without deleting it. The main file then opens with everything up to the last checkpoint, and the commits that were only in the WAL are lost. Treat this as a restore to an earlier point: rotate the sync generation as that section describes, and [reconcile against the ledger](#reconcile-surviving-decisions-before-promotion-316) before promotion.
+   - **The main file alone.** In a second copy of the pair, move the `-wal` file out of the directory without deleting it. The main file then opens without the commits that were only in the WAL. It may also be inconsistent: a checkpoint that was interrupted leaves a mix of old and new pages that only the WAL could complete. `PRAGMA integrity_check` and `PRAGMA foreign_key_check` must pass on this copy. If either fails, do not serve it; fall back to the snapshot. If both pass, treat this as a restore to an earlier point: rotate the sync generation as that section describes, and [reconcile against the ledger](#reconcile-surviving-decisions-before-promotion-316) before promotion.
    - **Header repair.** TeamUp ships no repair tool. The frames may still be intact, so keep the original pair for a specialist if the lost commits matter.
 4. Find out what damaged the file before the storage is trusted again.
 

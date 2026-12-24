@@ -211,7 +211,8 @@ database whose schema is not a recognized TeamUp schema is
 nonempty WAL yields `database_uninitialized_with_wal`, and both files stay
 together. Before that inspection, and before any other SQLite open, a WAL
 whose damaged header would hide committed data is refused with
-`database_wal_header_damaged`, and both files stay as they are
+`database_wal_header_damaged`, and both files stay as they are. If that
+check cannot finish it uses the busy and unreadable categories above
 ([Damaged WAL header](../modules/server-backup.md#damaged-wal-header-554)).
 That check finds header damage only: a visible schema is still no guarantee
 that every later frame was recovered. Byte comparisons are
