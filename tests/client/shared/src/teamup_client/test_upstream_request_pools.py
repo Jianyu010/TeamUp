@@ -99,7 +99,7 @@ def test_a_burst_on_one_pool_reuses_its_connections():
                     *(upstream.request("GET", "/rooms", "token") for _ in range(burst))
                 )
                 assert results == [{"ok": True}] * burst
-        # Twice the limit: a pause of over 5 s expires idle connections once.
+        # Twice the limit: a pause of over 2 s expires idle connections once.
         assert local.opened <= 2 * LIMIT, f"{local.opened} connections for {4 * burst} requests"
 
     asyncio.run(scenario())

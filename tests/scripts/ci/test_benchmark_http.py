@@ -6,13 +6,13 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
-import uvicorn
 from httpcore._async import http11
+from teamup_server.http_limits import IDLE_CONNECTION_SECONDS
 
 from tests.scenarios.perf import _http
 
 PERF = Path(_http.__file__).parent
-IDLE = uvicorn.Config(None).timeout_keep_alive
+IDLE = IDLE_CONNECTION_SECONDS
 
 
 def test_every_benchmark_client_uses_the_shared_limits():
@@ -93,3 +93,10 @@ def test_equal_idle_limits_reuse_a_connection_the_server_may_be_closing(monkeypa
 def test_the_shared_limits_open_a_new_connection_instead(monkeypatch):
     almost, expiry = IDLE - 0.1, _http.limits().keepalive_expiry
     assert asyncio.run(_request_after(almost, expiry, monkeypatch)) == (200, 2)
+
+
+def test_the_shared_limits_stay_well_below_the_servers_idle_limit():
+    # The same 3 s the Client keeps (Client-Server v1, "Idle connections").
+    # Measured against this Server's limit, not the 5 s of older Servers, because the
+    # benchmarks only ever run against the current Server.
+    assert 0 < _http.limits().keepalive_expiry <= IDLE - 3
