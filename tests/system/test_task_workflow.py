@@ -154,17 +154,22 @@ async def quiet_pages(b, c, room, post):
         await tool(b, "finish_task", room_id=room, task_id=task["task_id"])
     made = [await post(f"page-{number}") for number in range(4)]
     quiet = [made[0][0]["task_number"], made[2][0]["task_number"]]
-    seconds = 4
+    active = (made[1], made[3])
+    for _, ids in active:
+        await tool(c, "join_task", **ids)
+    seconds = 6
     await asyncio.sleep(seconds + 0.5)
 
     async def page(round_number, **cursor):
-        # The second and fourth task stay active: progress lands just before each read.
-        for task, ids in (made[1], made[3]):
-            await tool(c, "join_task", **ids)
-            await tool(
+        # The second and fourth task stay active: both report progress together, and the
+        # read is the next call, so it has the whole threshold to arrive.
+        await asyncio.gather(*(
+            tool(
                 c, "report_progress", **ids, note="Still working",
                 client_progress_id=f"page-{round_number}-{task['task_number']}",
             )
+            for task, ids in active
+        ))
         return await tool(
             b, "list_tasks", room_id=room, status="open", inactive_for=seconds, limit=1, **cursor
         )
