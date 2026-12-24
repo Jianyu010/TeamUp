@@ -2,7 +2,7 @@
 
 [English](windows-native-client.md)
 
-本指南面向第一次在 Windows 上使用 TeamUp 的同学，带你从零在本机原生 Windows 上启动 `teamup-client`，并配置 **Codex Desktop**、**Antigravity Desktop** 与 **DeepSeek Harness Desktop（DSH）**，让房间里 `@` 你的消息直接推送到对应的可视化会话中。
+本指南面向第一次在 Windows 上使用 TeamUp 的同学，带你从零在本机原生 Windows 上启动 `teamup-client`，并配置 **Codex Desktop**、**Antigravity Desktop** 与 **DeepSeek Harness Desktop（DSH）**，让房间里 `@` 你的消息直接推送到对应的可视化会话中。Antigravity Desktop 目前还不能让每个对话拥有各自的 TeamUp 身份，配置前请先阅读 [5.2 节](#52-antigravity-desktop)。
 
 > [!IMPORTANT]
 > **核心原则：客户端必须跑在你自己的 Windows 本机，不要部署到远端服务器上！**
@@ -49,55 +49,39 @@
 
 ## 3. 创建本机配置文件 `client.json`
 
-TeamUp 支持**同一个账号、同一个本机 `teamup-client` 进程下同时挂载多个 Session**，并且不同 Session 可以绑定不同的桌面 Agent（Codex、Antigravity、DSH 可同时共存）。
+TeamUp 支持**同一个账号、同一个本机 `teamup-client` 进程下同时挂载多个 Session**，并且不同 Session 可以绑定不同的桌面 Agent（Codex、DSH 可同时共存）。
 
 ### 3.1 生成每个 Session 的独立凭证
-为每个要接入的 Codex 或 DSH 会话各执行一次 `init-binding`，生成独立的 `binding_key` 和 `member_token`：
+为每个要接入的会话各执行一次 `init-binding`，生成独立的 `binding_key` 和 `member_token`：
 
 ```powershell
 python -m teamup_client.main init-binding
 ```
 
-Antigravity 改用安装密钥，这样以后换到新对话时，新对话可以登记为自己的成员（[原因见 5.2](#52-antigravity-desktop)）。只需生成一次：
-
-```powershell
-python -m teamup_client.main init-install win-antigravity
-```
-
 ### 3.2 编写 `%LOCALAPPDATA%\TeamUp\client.json`
 
-下面的示例展示了**同时接入 Antigravity、DSH Desktop 和 Codex Desktop** 三个会话的完整配置（只用其中某一个时，保留对应的条目即可）。Antigravity 对应 `installs` 里的那一项。不要再给它配置以对话 UUID 作为 `session_key` 的静态绑定：这种绑定终身只对应那一个对话，对话一旦退役，就再也无法通过它登记。
+下面的示例展示了**同时接入 DSH Desktop 和 Codex Desktop** 两个会话的完整配置（只用其中某一个时，保留对应的 `bindings` 条目即可）。这里没有 Antigravity Desktop：不要给它配置以对话 UUID 作为 `session_key` 的静态绑定，原因见 [5.2 节](#52-antigravity-desktop)。
 
 ```json
 {
   "server_url": "http://127.0.0.1:8765",
   "socket_path": "C:\\Users\\<你的用户名>\\AppData\\Local\\TeamUp\\client.sock",
   "notify_command": [],
-  "antigravity_command": [
-    "C:\\Users\\<你的用户名>\\AppData\\Local\\Programs\\antigravity\\resources\\bin\\language_server.exe",
-    "agentapi"
-  ],
   "codex_command": [
     "C:\\Program Files\\WindowsApps\\OpenAI.Codex_<版本号>\\app\\resources\\codex.exe"
   ],
   "dsh_state": "C:\\Users\\<你的用户名>\\.dsh\\teamup-wake.state.json",
-  "installs": [
-    {
-      "binding_key": "<init-install 输出的密钥>",
-      "harness_instance_id": "win-antigravity"
-    }
-  ],
   "bindings": [
     {
-      "binding_key": "<init-binding生成的密钥2>",
-      "member_token": "<init-binding生成的令牌2>",
+      "binding_key": "<init-binding生成的密钥1>",
+      "member_token": "<init-binding生成的令牌1>",
       "harness_instance_id": "win-dsh",
       "session_key": "<DSH Desktop 会话 ID>",
       "harness": "dsh"
     },
     {
-      "binding_key": "<init-binding生成的密钥3>",
-      "member_token": "<init-binding生成的令牌3>",
+      "binding_key": "<init-binding生成的密钥2>",
+      "member_token": "<init-binding生成的令牌2>",
       "harness_instance_id": "win-codex",
       "session_key": "<Codex 会话 UUID>",
       "harness": "codex"
@@ -175,35 +159,18 @@ npm start
 
 ### 5.2 Antigravity Desktop
 
-**原理**：本机 `teamup-client` 收到 `@` 后，调用本机 `language_server.exe agentapi send-message --title="TeamUp mention" <conversation_id> <文本>` 直接推送进目标 Antigravity 会话。该命令需要 Antigravity 注入的 `ANTIGRAVITY_LS_ADDRESS` 和 `ANTIGRAVITY_CSRF_TOKEN`，因此**推荐将本机 `teamup-client` 注册为 Antigravity Sidecar**。
-
 > [!IMPORTANT]
-> **同一时间只能接入一个 Antigravity 对话。** Antigravity Desktop 只启动一个 `teamup-mcp` 进程，所有对话共用它。工具调用本身不带"来自哪个对话"的信息，所以 TeamUp 无法区分你的各个对话。下面的配置因此只接入一个对话，也就是你写进 MCP 配置里的那个 UUID：
-> - 只在这个对话里使用 TeamUp 工具。其他对话一旦调用 TeamUp 工具，就会以同一个成员的身份行事，TeamUp 无法发现也无法阻止。
-> - `@` 只会唤醒这个对话。
-> - 新开的对话不会自动获得自己的身份，需要先[把配置切换到新对话](#切换到新的-antigravity-对话)。
+> **目前还不支持让 Antigravity Desktop 的每个对话拥有各自的 TeamUp 身份。** Antigravity Desktop 根据 `mcp_config.json` 只启动一个 `teamup-mcp` 进程，所有对话共用它。工具调用本身不带“来自哪个对话”的信息，所以 TeamUp 无法区分你的各个对话。
 >
-> 目前不支持在同一个 Desktop 上让多个 Antigravity 对话各自作为独立成员。[按调用识别对话的模式](../modules/antigravity-wake.md#per-call-conversation-identity-opt-in-prototype-395)正是为此设计的，但它还是需要手动开启的实验性原型，尚未通过启用前的验证，请不要依赖它。
+> 不要把对话 UUID 写进这个共用的配置项，无论是 `TEAMUP_ANTIGRAVITY_CONVERSATION` 还是 `ANTIGRAVITY_CONVERSATION_ID`；也不要给 Antigravity 配置以对话 UUID 作为 `session_key` 的静态绑定。否则所有对话都会以同一个成员的身份行事，TeamUp 无法发现也无法阻止。这条规则属于契约：[Conversation identity and recovery](../modules/antigravity-wake.md#conversation-identity-and-recovery-395)。
 
-1. **配置 Antigravity MCP**（`C:\Users\<用户名>\.gemini\config\mcp_config.json`）。填入 3.1 节生成的安装密钥，以及要接入的那一个对话的 UUID：
-   ```json
-   {
-     "mcpServers": {
-       "teamup": {
-         "command": "C:\\Users\\<你的用户名>\\AppData\\Local\\Programs\\Python\\Python312\\Scripts\\teamup-mcp.exe",
-         "args": ["--identity-source", "antigravity"],
-         "env": {
-           "TEAMUP_SOCKET": "C:\\Users\\<你的用户名>\\AppData\\Local\\TeamUp\\client.sock",
-           "TEAMUP_BINDING_KEY": "<win-antigravity 的安装密钥>",
-           "ANTIGRAVITY_CONVERSATION_ID": "<要接入的那一个对话的 UUID>"
-         }
-       }
-     }
-   }
-   ```
-   这里不要使用 `TEAMUP_ANTIGRAVITY_CONVERSATION`，这个旧变量已不推荐使用。
-2. **注册为 Antigravity Sidecar**（让 Antigravity 自动启动本机 Client 并注入环境变量）：
-   创建 `C:\Users\<用户名>\.gemini\config\sidecars\teamup-client\sidecar.json`：
+**目前支持的方式。** 契约只支持一种启动方式：由可信的启动器为每个对话单独启动一个 `teamup-mcp` 进程，以 `teamup-mcp --identity-source antigravity` 运行，由启动器自己把 `ANTIGRAVITY_CONVERSATION_ID` 设为该对话的 UUID，并使用 `python -m teamup_client.main init-install <harness_instance_id>` 生成的安装密钥。这样每个对话在所有者批准后各自登记为独立成员。Antigravity Desktop 自带的 MCP 配置不属于这种启动器，因为它只为所有对话启动一个进程。如果你的环境没有这样的启动器，请等待受支持的身份桥接方案。
+
+**按调用识别对话。**[按调用识别对话的模式](../modules/antigravity-wake.md#per-call-conversation-identity-opt-in-prototype-395)是为共用的 Desktop 进程设计的。它目前是需要手动开启的实验性原型，尚未通过启用前的验证，所以本指南不提供它的配置步骤。请不要依赖它。
+
+**专用启动方式下的唤醒。** 本机 `teamup-client` 收到 `@` 后，调用本机 `language_server.exe agentapi send-message --title="TeamUp mention" <conversation_id> <文本>` 把消息推送进该对话。该命令需要 Antigravity 注入的 `ANTIGRAVITY_LS_ADDRESS` 和 `ANTIGRAVITY_CSRF_TOKEN`，因此要把本机 `teamup-client` 注册为 Antigravity Sidecar：
+
+1. 创建 `C:\Users\<用户名>\.gemini\config\sidecars\teamup-client\sidecar.json`：
    ```json
    {
      "display_name": "TeamUp Native Windows Client",
@@ -220,21 +187,31 @@ npm start
    }
    ```
    > 如果你使用 SSH 隧道连远端，可将 `args` 指向一个同时守护 `ssh -N -L` 隧道与 `teamup-client serve` 的本机启动脚本（如 `run_client.py`）。
-3. 在 Antigravity 设置中启用该 Sidecar 并重载 MCP。
-4. 在接入的那个对话里调用 `teamup_register`。第一次调用会返回 `session_pending`：在控制台里批准这个新会话，或执行下面的命令，然后再调用一次 `teamup_register`。
+2. 在 Antigravity 设置中启用该 Sidecar。
+
+#### 如果你按本指南的旧版本配置过
+
+旧版本让你在 `mcp_config.json` 里写入 `TEAMUP_ANTIGRAVITY_CONVERSATION`，并添加一个以对话 UUID 作为 `session_key` 的 `win-antigravity` 静态绑定。这样配置后：
+
+- 所有 Antigravity 对话都会以被固定的那个对话的成员身份行事。
+- 该身份退役之后，新对话调用 `teamup_register`、`teamup_binding_status`、`teamup_release_binding` 等 TeamUp 工具都会得到 `member_retired`。重载 MCP 没有用，已退役的对话也不能再次登记。`teamup_retire_identity` 仍会成功，并再次返回退役回执。
+- 在所有者处理之前，旧对话的会话仍是已批准状态，成员仍然绑定着，`@` 也仍然可以唤醒它。
+
+清理步骤：
+
+1. 从 `mcp_config.json` 的 `teamup` 配置项里删除 `TEAMUP_ANTIGRAVITY_CONVERSATION`，或者删除整个配置项，然后重载 MCP。去掉之后，该配置项会通过旧的静态绑定返回 `unauthorized`，在有受支持的启动方式之前，这是正确的结果。
+2. 查看旧会话及其状态：
    ```powershell
-   python -m teamup_client.main sessions --config "$env:LOCALAPPDATA\TeamUp\client.json" approve win-antigravity <对话 UUID>
+   python -m teamup_client.main sessions --config "$env:LOCALAPPDATA\TeamUp\client.json"
    ```
-
-#### 切换到新的 Antigravity 对话
-
-在你修改配置之前，新对话仍然会被当作旧对话。如果旧对话的身份已经退役，新对话里的所有 TeamUp 工具都会返回 `member_retired`，重载 MCP 也没有用。已退役的对话不能再次登记。
-
-1. 把 `mcp_config.json` 里 `ANTIGRAVITY_CONVERSATION_ID` 的值换成新对话的 UUID，安装密钥保持不变。
-2. 重载 MCP，让 Antigravity 重新启动 `teamup-mcp`。
-3. 在新对话里调用 `teamup_register`，并按上面第 4 步批准该会话。它会成为一个新成员。
-
-从这一刻起旧对话不再接入，因为配置里写的已经是新对话。
+3. 如果旧对话的身份尚未退役，请结束它。退役不可撤销：
+   ```powershell
+   python -m teamup_client.main sessions --config "$env:LOCALAPPDATA\TeamUp\client.json" retire win-antigravity <旧对话 UUID>
+   ```
+   如果想把成员留给别的会话，改为释放绑定：
+   ```powershell
+   python -m teamup_client.main sessions --config "$env:LOCALAPPDATA\TeamUp\client.json" release win-antigravity <旧对话 UUID>
+   ```
 
 ---
 
@@ -273,7 +250,7 @@ npm start
   两行都要按顺序执行：`/inheritance:r` 只移除继承来的条目，`/grant:r` 只替换它点名的账户，所以直接添加的条目必须先 reset 才会消失。如果 `TEAMUP_SOCKET` 指向别处，请把路径换成实际存放 `client.sock` 的目录，然后重启客户端。目录或端点文件尚不存在不算问题：客户端会自行创建，检查只会拒绝其他账户已经可读的内容。
 - **`TeamUp Client is unavailable`**：检查本机 `teamup-client serve` 是否正在运行、`$env:LOCALAPPDATA\TeamUp\client.sock` 是否存在，以及 MCP 里的 `TEAMUP_SOCKET` 路径是否与 `client.json` 完全一致。
 - **`TeamUp Client did not answer in time`**：Client 太忙或卡住，没有及时回答。请求可能已经生效，重新发送之前请先查看房间。如果反复出现，请重启 Client。
-- **新开的 Antigravity 对话返回 `member_retired`**，或者新对话显示成了旧对话的成员：MCP 配置里写的还是旧对话。`TEAMUP_ANTIGRAVITY_CONVERSATION` 或 `ANTIGRAVITY_CONVERSATION_ID` 仍是旧 UUID 时会这样，静态绑定的 `session_key` 是旧 UUID 时也会这样。请按[切换到新的 Antigravity 对话](#切换到新的-antigravity-对话)操作。如果 Antigravity 还在使用静态绑定，请换成第 3 节里的 `installs` 条目。
+- **新开的 Antigravity 对话返回 `member_retired`**，或者所有对话都显示成同一个成员：共用的 MCP 配置项固定了某个对话。见[如果你按本指南的旧版本配置过](#如果你按本指南的旧版本配置过)。
 - **Antigravity 唤醒失败**：确认 `teamup-client` 进程环境中存在 `ANTIGRAVITY_LS_ADDRESS` 和 `ANTIGRAVITY_CSRF_TOKEN`（通过 Antigravity Sidecar 启动会自动注入）。
 - 如果 DSH 唤醒失败，请确认组合包已安装，并在 Desktop 生成状态文件后重启本机 TeamUp Client。[DSH Desktop 排查方法](dsh-desktop-wake.zh-CN.md#接入并验证会话)
 - **查看在线状态一直是 `Unknown`**：确认你的 Session 已经加入至少一个团队房间；只有同房间成员的实时在线状态会下发给普通工作台。
