@@ -200,7 +200,7 @@ On 2026-12-15, local runs on macOS arm64 with Python 3.13.13 passed for seeds 20
 
 ### Deployment scenarios
 
-Automated CI runs on Linux and excludes tests specific to macOS, including checks of the macOS Client executed on Linux. Contributors can still run these tests locally. Shared Client behavior, release-feed contracts, and Linux Server tests remain in CI. Tests specific to macOS in a mixed pytest suite carry the `macos` marker. The Linux CI jobs deselect them. Shared Client offline recovery (NS-21 and NP-18) runs on Linux through the shared desktop listener.
+Automated CI runs on Linux and excludes tests specific to macOS, including checks of the macOS Client executed on Linux. Contributors can still run these tests locally. Shared Client behavior, release-feed contracts, and Linux Server tests remain in CI. Tests specific to macOS in a mixed pytest suite carry the `macos` marker. The Linux CI jobs deselect them. The directories this leaves outside every job are listed in `manual_tests` ([Test files no job runs](#test-files-no-job-runs)). Shared Client offline recovery (NS-21 and NP-18) runs on Linux through the shared desktop listener.
 
 Nightly always requires the base scenarios and performance results. With deployment testing enabled, it also requires a successful Linux Server deployment job and its schema 1 artifact `nightly_linux_updates/scenarios.json` for the tested commit, including scenario `NS-32`. The report rejects missing, invalid, duplicate or skipped required evidence. It records macOS deployment as skipped by policy. Historical macOS verdicts remain readable in existing summaries.
 
@@ -336,6 +336,17 @@ The `3 · Windows …` pull request jobs (see [README.md](README.md)) must cover
 - **Runs that never finished.** `3 · Windows Coverage` runs only when every upstream job completed. If any was cancelled or skipped, for example on a draft, it ends `skipped`, which the gate treats as no verdict. It fails when an expected outcome file is missing or unreadable, or when any `error` entry remains. For every required check, a cancelled run is ignored only when a newer run of the same workflow and trigger on that commit replaced it. Otherwise it blocks, because GitHub reports a job that hit its `timeout-minutes` as `cancelled`. Cancelling a hand-started run therefore blocks that commit until another hand-started run passes or a new commit is pushed.
 - **Reruns.** Outcome artifacts are named per job, without the run attempt, and uploaded with `overwrite: true`. When one job is rerun, coverage therefore reads the newest result of every job.
 - **Release matrix.** `tests/contract/backend_parity/run_matrix.py --release` is not pytest and is outside coverage. It must pass in full on Windows, with no exclusions. The result of `3 · Windows Contract` enforces this.
+
+### Test files no job runs
+
+Every test file under `tests/` is in the path of a workflow job, or is listed with the reason no job runs it. `python3 -m scripts.ci.unrun_tests` checks this from the workflow files, and `tests/scripts/ci/test_unrun_tests.py` runs the check in `3 · Linux UT` and `3 · Windows UT`. A pull request that adds a test file outside every job therefore fails until the file's directory joins a job or the file is listed.
+
+- **Python.** A file named `test_*.py` or `*_test.py` must be at or below a path that a workflow step passes to `pytest`. A path the same step ignores with `--ignore` or `--ignore-glob` does not count. Neither does the step that only runs the listed Windows exclusions. `tests/install`, `tests/system` and `tests/scenarios` count only when the step names that directory or one below it, because their `conftest.py` files leave them out otherwise.
+- **Node.** A file named `*.test.cjs`, `*.test.mjs` or `*.test.js` must be at or below a path named in a step that runs `node --test`.
+- **Run by hand.** `manual_tests` in `.github/ci/policy.json` maps a path under `tests/` to the reason no job runs the test files below it. An entry without a reason, an entry that matches no test file, and an entry with a file that a job does run are errors, so the list cannot outlive its reason. It holds `tests/client/macos`, the macOS Client checks that the rule under [Deployment scenarios](#deployment-scenarios) keeps off the Linux and Windows runners, and `tests/scenarios/nightly_macos`, which needs a packaged app on a disposable macOS account.
+- **Limits.** The check reads paths. It does not see a test that a job deselects by marker, an environment gate, or a skip inside a test. Whether Windows covers each pytest node that Linux ran is the separate rule under [Pull request Windows coverage](#pull-request-windows-coverage).
+
+A Python test file that a Linux layer 3 job newly runs falls under that Windows rule at once: each of its tests needs a Windows result or an exact `windows_exclusions.pytest` entry in the same change. A file whose module cannot be imported on Windows, for example one that imports `fcntl`, stays out of the Windows job's path, because a collection error fails the job even when every one of its tests is listed.
 
 ## The `ci-data` branch
 
