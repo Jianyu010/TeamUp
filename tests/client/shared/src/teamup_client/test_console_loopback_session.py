@@ -371,6 +371,7 @@ PRIVATE_WRITES = [
     ("/api/room-share-tokens/redeem", SHARE, {"share_token": f"tu1.{ROOM}." + "a" * 43}),
     ("/api/room-invitations", IN_ROOM, {"member_id": OTHER, "client_request_id": "invite"}),
     ("/api/room-invitations/revoke", IN_ROOM, {"invitation_id": OTHER}),
+    ("/api/room-invitations/accept", IN_ROOM, {"invitation_id": OTHER}),
     ("/api/child-rooms", IN_ROOM,
      {"name": "Private", "client_request_id": "nested", "visibility": "private"}),
     ("/api/room-trusted-pool/confirm", {"room": ROOM}, {"proposal_id": OTHER, "policy_revision": 1}),
@@ -817,3 +818,140 @@ def test_an_offline_cache_still_answers_for_an_ordinary_write(tmp_path):
                 assert (profile.checks, profile.sent) == (1, [])
 
     asyncio.run(scenario())
+
+
+ACCEPT = "/api/room-invitations/accept"
+TOKEN = "legacy-invitation-token"
+NAMED = [{"invitation_id": OTHER}, {"invitation_token": TOKEN},
+         {"invitation_id": OTHER, "invitation_token": TOKEN}]
+NAMED_IDS = ["id", "token", "id and token"]
+
+
+class Accepting(Reader):
+    """A reader that records each invitation the Console asks it to accept."""
+
+    def __init__(self):
+        super().__init__()
+        self.accepted = []
+
+    def private_operations_disabled(self, *, explicit=False):
+        return False
+
+    async def accept_room_invitation(self, identity, room_id, body):
+        self.accepted.append((identity, room_id, body))
+        return {"state": "ready", "room_id": room_id}
+
+
+def accepting(scenario):
+    """Each listener of a Console attached to a headless Client, with its own reader."""
+    async def main():
+        for index in range(2):
+            reader = Accepting()
+            async with headless_listeners(reader) as clients:
+                await asyncio.wait_for(scenario(clients[index], reader), 15)
+
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize("named", NAMED, ids=NAMED_IDS)
+def test_accepting_a_named_invitation_reaches_the_reader(named):
+    """The page names the invitation by ID; an older invitation may carry a token (#751)."""
+    async def scenario(client, reader):
+        response = await client.post(ACCEPT, params=IN_ROOM, json=named)
+        assert (response.status_code, response.json()) == (200, {"state": "ready", "room_id": ROOM})
+        assert reader.accepted == [(AGENT, ROOM, named)]
+
+    accepting(scenario)
+
+
+def test_accepting_without_naming_an_invitation_still_reaches_the_reader():
+    async def scenario(client, reader):
+        assert (await client.post(ACCEPT, params=IN_ROOM)).status_code == 200
+        assert (await client.post(ACCEPT, params=IN_ROOM, json={})).status_code == 200
+        assert reader.accepted == [(AGENT, ROOM, {}), (AGENT, ROOM, {})]
+        # Named and unnamed requests are told apart by the body alone.
+        assert (await client.post(ACCEPT, params=IN_ROOM, json=NAMED[0])).status_code == 200
+        assert reader.accepted[2:] == [(AGENT, ROOM, NAMED[0])]
+
+    accepting(scenario)
+
+
+@pytest.mark.parametrize("request_", [
+    {"json": {"invitation_id": "not-a-uuid"}},
+    {"json": {"invitation_id": None}},
+    {"json": {"invitation_token": ""}},
+    {"json": {"invitation_token": "t" * 257}},
+    {"json": {"invitation_token": 7}},
+    {"json": {"invitation_id": OTHER, "room_id": ROOM}},
+    {"json": [OTHER]},
+    {"content": b"{", "headers": {"Content-Type": "application/json"}},
+    {"content": b'{"invitation_id": "%s"}' % OTHER.encode(), "headers": {"Content-Type": "text/plain"}},
+    {"json": {"invitation_id": OTHER}, "params": {**IN_ROOM, "member": MEMBER}},
+    {"json": {"invitation_id": OTHER}, "params": {"session": AGENT}},
+], ids=[
+    "id not a uuid", "null id", "empty token", "long token", "token not a string",
+    "unknown field", "not an object", "not json", "not declared as json",
+    "unknown query", "no room",
+])
+def test_a_malformed_accept_is_refused_and_a_well_formed_one_is_not(request_):
+    async def scenario(client, reader):
+        response = await client.post(ACCEPT, **{"params": IN_ROOM, **request_})
+        assert (response.status_code, response.json()) == (400, {"state": "invalid_request"})
+        assert (reader.accepted, reader.checks) == ([], 0)
+        # The refusal is about that request's shape, not the route.
+        assert (await client.post(ACCEPT, params=IN_ROOM, json=NAMED[0])).status_code == 200
+        assert reader.accepted == [(AGENT, ROOM, NAMED[0])]
+
+    accepting(scenario)
+
+
+@CHECKED
+@pytest.mark.parametrize("named", NAMED, ids=NAMED_IDS)
+def test_a_named_accept_follows_the_answer_order_of_a_checked_write(kind, named):
+    """Rule 2 covers an accept that names its invitation, by ID or by token (#751)."""
+    async def away(client, profile):
+        profile.answer = OSError("the Server is unreachable")
+        response = await client.post(ACCEPT, params=IN_ROOM, json=named)
+        assert (response.status_code, response.json()) == (
+            503, {"state": "private_transport_unavailable"},
+        )
+        # An accept that names nothing is an ordinary write: it waits for the Server.
+        response = await client.post(ACCEPT, params=IN_ROOM)
+        assert (response.status_code, response.json()) == (503, {"state": "unavailable"})
+        assert (profile.checks, profile.sent) == (2, [])
+
+    async def held(client, profile):
+        profile.answer = OSError("the Server is unreachable")
+        response = await client.post(ACCEPT, params=IN_ROOM, json=named)
+        assert (response.status_code, response.json()) == (503, {"state": "unavailable"})
+        assert (profile.checks, profile.sent) == (1, [])
+
+    async def revoked_first(client, profile):
+        profile.answer = revoked()
+        signed_out = SIGNED_OUT if kind == "signed-in" else {**SIGNED_OUT, "restore": "client_login"}
+        response = await client.post(ACCEPT, params=IN_ROOM, json=named)
+        assert (response.status_code, response.json()) == (409, signed_out)
+        assert (profile.checks, profile.sent) == (1, [])
+
+    checked_console(kind, away)
+    checked_console(kind, held, secure_private=True)
+    checked_console(kind, revoked_first)
+
+
+@CHECKED
+@pytest.mark.parametrize("named", NAMED, ids=NAMED_IDS)
+def test_a_named_accept_runs_once_the_check_is_answered(kind, named):
+    async def refused(client, profile):
+        response = await client.post(ACCEPT, params=IN_ROOM, json=named)
+        assert (response.status_code, response.json()) == (
+            503, {"state": "private_transport_unavailable"},
+        )
+        assert (profile.checks, profile.sent) == (1, [])
+
+    async def sent(client, profile):
+        response = await client.post(ACCEPT, params=IN_ROOM, json=named)
+        assert (response.status_code, response.json()) == (200, {"state": "ready"})
+        assert (profile.checks, profile.sent) == (1, [("command", "join_room")])
+
+    checked_console(kind, refused)
+    checked_console(kind, sent, secure_private=True)
