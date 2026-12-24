@@ -122,6 +122,7 @@ A shared MCP process still cannot identify the calling conversation on its own. 
 - The mode requires native hooks with `overwrite`. It refuses to start when `ANTIGRAVITY_CONVERSATION_ID` or `TEAMUP_ANTIGRAVITY_CONVERSATION` is set, refuses static bindings, and has no portable-hook fallback. Identity is never read from the environment, a pin, the last active chat, model text or a previous call.
 - The TeamUp hook command runs on `PreToolUse` with matcher `call_mcp_tool|mcp_.*`. For a TeamUp MCP call it mints one ticket and prints `{"overwrite": {...}}`; for any other tool it prints `{}`. It always exits 0, never registers a session and never calls the Client for identity.
 - The hook denies with `{"decision": "deny", "reason": "..."}` when it cannot mint. Because hooks fail open, the explicit mode independently refuses any call without a valid ticket.
+- Restart the Client after upgrading TeamUp or changing the profile's installations or owner secret. A running Client from before the upgrade refuses the new hook's request, and the hook then adds a restart hint to its denial reason. See [compatibility](mcp-client-v1.md#antigravity-per-call-identity-opt-in-prototype).
 - Injection: an eager call receives a top-level `teamup_authorization` key holding the ticket. A lazy call receives a replacement of the whole `Arguments` object, the original arguments plus the key, because `overwrite` merges only at the top level.
 - The ordinary MCP catalog and its goldens stay unchanged. Only the explicit per-call profile accepts the reserved argument.
 

@@ -441,14 +441,28 @@ owner capability.
 | `antigravity_mint_ticket` repeated with a live `tool_call_id` whose conversation, tool or digest differs, or whose ticket is consumed | `invalid_request`, `Invalid Antigravity authorization` |
 | `antigravity_mint_ticket` beyond 16 live records for the conversation or 128 for the installation | `authorization_capacity_exceeded` |
 | `antigravity_redeem_ticket` with a missing, unknown, consumed or expired ticket, a ticket issued for another installation, another tool or payload, a session reference, or a key that is not an installation `binding_key` (the grant and the owner credential included) | `invalid_request`, `Invalid Antigravity authorization` |
-| Any agent method, or a well-formed `attach`, with a ticket grant | `unauthorized`, `This credential only issues Antigravity call tickets.` No session is resolved and no launcher warning starts. |
+| Any agent method with a ticket grant | `unauthorized`, `This credential only issues Antigravity call tickets.` No session is resolved and no launcher warning starts. |
+| `attach` with a ticket grant | On POSIX, a well-formed attachment gets the same `unauthorized` answer and no lease. Attachment parameters are checked before the credential, so a malformed one gets `invalid_request`, `Invalid session attachment`. Native Windows has no attachment sockets, so every `attach` gets that `invalid_request` answer there, whatever the credential. |
 | Any owner method with a ticket grant (`sessions`, `decide_session`, `set_wake`, `set_dm_wake`, `leave_session_room`, `retire_session`, `release_session`, `bind_session`) | The same `unauthorized` answer |
 | `console_open` with a ticket grant | `unauthorized`, `Console attachment requires the Client owner` |
 
 Compatibility: before #428 the hook presented the owner credential and named
 the installation in `harness_instance_id`. Both forms are now refused with the
 answer above, so a hook and a Client from different versions deny the call
-instead of issuing a ticket. They ship in the same package.
+instead of issuing a ticket. They ship in the same package, but the hook is a
+new process on every call and the Client is a long-lived daemon: **restart the
+Client after upgrading.** Until then every TeamUp call in the per-call profile
+is denied. The Client also computes the grants once at start, so restart it
+after adding an installation or changing the profile's `account_token` or
+`enrollment_key`.
+
+When the Client answers the hook's own mint request with `invalid_request`, the
+hook denies the call with the reason `TeamUp could not authorize this call. If
+TeamUp was updated or its profile changed, restart the TeamUp Client.` Every
+other failure keeps the reason `TeamUp could not authorize this call.` The hook
+cannot tell an older Client from a changed profile or a conflicting retry, so
+the hint is conditional; it names no key, installation, conversation or path,
+and the call is denied either way.
 
 ### Arrival notices (#279)
 
