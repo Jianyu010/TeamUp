@@ -9,6 +9,7 @@ import httpx
 
 from tests.scenarios import _results, _stack
 from tests.scenarios._scenario_browser import account_cli, client_console, console_login
+from tests.scenarios.perf import _http
 from tests.scenarios.perf.benchmarks import metric, ms
 
 CLIENT_CHAT_PAGE_SIZE = 30
@@ -53,7 +54,7 @@ async def _seed_rooms(client, creator, expected, total):
             assert room not in expected and body["name"] == name, "invalid room receipt"
             expected[room] = name
 
-    async with asyncio.timeout(180), asyncio.TaskGroup() as group:
+    async with asyncio.timeout(_stack.allow(180)), asyncio.TaskGroup() as group:
         for _ in range(ROOM_SETUP_WORKERS):
             group.create_task(worker())
     assert len(expected) == total
@@ -100,7 +101,10 @@ async def client_console_refresh(ws, quick, profile):
     server.start()
     room_name = "Client Console active room"
     async with httpx.AsyncClient(
-        base_url=server.url, timeout=10, trust_env=False
+        base_url=server.url,
+        timeout=_stack.allow(10),
+        limits=_http.limits(),
+        trust_env=False,
     ) as writer:
         with client_console(ws, server, username) as (developer, launch, _):
             with closing(_stack.Api(server.url, trust_env=False)) as api:
@@ -126,7 +130,8 @@ async def client_console_refresh(ws, quick, profile):
             async with httpx.AsyncClient(
                 base_url=launch.base_url,
                 headers=launch.headers,
-                timeout=10,
+                timeout=_stack.allow(10),
+                limits=_http.limits(),
                 trust_env=False,
             ) as console:
                 return await _client_refreshes(
@@ -183,7 +188,7 @@ async def _client_refreshes(
             samples[label].append(elapsed)
             return body
 
-        async with asyncio.timeout(120):
+        async with asyncio.timeout(_stack.allow(120)):
             for repetition in range(refreshes):
                 started = time.perf_counter()
                 workspace = await get(
@@ -373,18 +378,18 @@ async def admin_console_polling(ws, quick, profile):
             )["access_token"]
             for username, password in accounts
         ]
-    limits = httpx.Limits(
+    limits = _http.limits(
         max_connections=max(ROOM_SETUP_WORKERS, operators * 3 + concurrency)
     )
     metrics, cursor = [], 0
     async with httpx.AsyncClient(
-        base_url=server.url, timeout=10, limits=limits, trust_env=False
+        base_url=server.url, timeout=_stack.allow(10), limits=limits, trust_env=False
     ) as client:
         await _seed_rooms(client, writer, rooms, room_count)
         expected_rooms = sorted(rooms.items())
         for room, active in zip(chat_rooms, ([], tokens), strict=True):
             samples = defaultdict(list)
-            async with asyncio.timeout(120):
+            async with asyncio.timeout(_stack.allow(120)):
                 for wave in range(waves):
                     started = time.perf_counter()
                     async with asyncio.TaskGroup() as group:

@@ -2191,10 +2191,20 @@ async def _running_listener(server):
             await asyncio.to_thread(thread.join)
 
 
+# Connections waiting to be accepted. A page load opens more than ten at once, and Windows
+# refuses those that don't fit in socketserver's default of 5.
+LISTEN_QUEUE = 128
+
+
+class _BrowserListener(ThreadingHTTPServer):
+    request_queue_size = LISTEN_QUEUE
+
+
 if ThreadingUnixStreamServer is not None:
 
     class _DesktopListener(ThreadingUnixStreamServer):
         daemon_threads = True
+        request_queue_size = LISTEN_QUEUE
 else:
     _DesktopListener = None  # type: ignore[assignment,misc]
 
@@ -2255,7 +2265,7 @@ async def serve_console(
         Handler, loop=loop, session=session, secret=f"Bearer {token}".encode()
     )
     async with AsyncExitStack() as listeners:
-        server = ThreadingHTTPServer(("127.0.0.1", port), handler)
+        server = _BrowserListener(("127.0.0.1", port), handler)
         await listeners.enter_async_context(_running_listener(server))
         host = f"127.0.0.1:{server.server_port}"
         endpoint = f"http://{host}/#{token}"

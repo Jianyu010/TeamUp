@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 from subprocess import run
 
 from tests.scenarios._scenario_browser import account_cli, client_console, console_login
-from tests.scenarios._stack import Api, Server, clean_env, command, new_secret
+from tests.scenarios._stack import Api, Server, allow, clean_env, command, new_secret
 
 ROUTE = "/api/maintenance-notice"
 IMPACT = "Sending messages and updating tasks may be interrupted."
@@ -20,7 +20,7 @@ def maintenance_cli(server, *arguments, exit_code=0):
         capture_output=True,
         text=True,
         env=clean_env() | env,
-        timeout=10,
+        timeout=allow(10),
     )
     assert result.returncode == exit_code, result.stderr
     return json.loads(result.stdout)["notice"] if exit_code == 0 else result.stderr

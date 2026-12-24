@@ -16,7 +16,7 @@ from tests.scenarios._room_sync import (
     sync_page,
     transcript,
 )
-from tests.scenarios._stack import Api, wait_for
+from tests.scenarios._stack import Api, allow, wait_for
 
 
 @pytest.mark.scenario("NS-20A", "Room sync snapshots preserve a racing legacy commit")
@@ -37,10 +37,10 @@ def test_baseline_and_racing_legacy_write(stack):
         stack.relay.pause_exchange(f"/v1/rooms/{room}/sync") as pause,
     ):
         pending = worker.submit(sync_page, relayed, reader, room, membership)
-        assert pause.reached.wait(5), "Server did not produce the baseline"
+        assert pause.reached.wait(allow(5)), "Server did not produce the baseline"
         racing = api.send(writer, room, "After the read snapshot")
         pause.release.set()
-        baseline = pending.result(timeout=5)
+        baseline = pending.result(timeout=allow(5))
 
     scope = {
         "member_id": reader.member_id,
@@ -331,7 +331,7 @@ def test_archive_closes_live_projection(stack):
             stack.relay.pause_exchange(f"{path}/sync") as pause,
         ):
             pending = worker.submit(console_room, console, session, room)
-            assert pause.reached.wait(5), (
+            assert pause.reached.wait(allow(5)), (
                 "Server did not produce the delayed archive-race delta"
             )
             close_room = console.post(
@@ -343,7 +343,7 @@ def test_archive_closes_live_projection(stack):
                 close_room.status_code == 200 and close_room.json()["state"] == "ready"
             )
             pause.release.set()
-            delayed = pending.result(timeout=5)
+            delayed = pending.result(timeout=allow(5))
             assert delayed["state"] != "ready" and not delayed.get("messages")
         assert (
             sync_page(
@@ -396,7 +396,7 @@ def test_delayed_page_cannot_restore_a_left_room(stack):
             stack.relay.pause_exchange(path) as pause,
         ):
             pending = worker.submit(console_room, console, session, room)
-            assert pause.reached.wait(5), "Server did not produce the delayed delta"
+            assert pause.reached.wait(allow(5)), "Server did not produce the delayed delta"
             assert stack.relay.calls(path)[-1].status == 200
             leave = console.post(
                 "/api/sessions/leave",
@@ -405,6 +405,6 @@ def test_delayed_page_cannot_restore_a_left_room(stack):
             )
             assert leave.status_code == 200 and leave.json()["state"] == "ready"
             pause.release.set()
-            delayed = pending.result(timeout=5)
+            delayed = pending.result(timeout=allow(5))
         assert delayed["state"] != "ready" and not delayed.get("messages")
         assert console_room(console, session, room) == {"state": "not_found"}

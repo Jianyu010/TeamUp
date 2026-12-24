@@ -1,11 +1,13 @@
 """NS-08B/C deliver a private DM through a real Client and the Claude adapter."""
 
 import asyncio
+from contextlib import AsyncExitStack
 
 import pytest
 from _stack import (
     Developer,
     Server,
+    allow,
     clean_env,
     command,
     new_secret,
@@ -13,9 +15,11 @@ from _stack import (
     run_with_tty,
     tool,
     wait_for,
+    wake_prompts,
 )
 
 from tests.scenarios._scenario_browser import account_cli
+from tests.scenarios._wake import wake_harnesses
 
 
 def login(developer, username, password):
@@ -52,18 +56,9 @@ def allow_dm_sender(developer, binding_index, sender_id):
         env=clean_env() | env,
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=allow(30),
     )
     assert result.returncode == 0, result.stderr
-
-
-def harness_prompts(harness):
-    return [
-        frame["message"]["content"]
-        for frames in harness.received
-        for frame in frames
-        if frame["type"] == "user"
-    ]
 
 
 async def send_dm(agent, member_id, client_message_id, text):
@@ -80,8 +75,6 @@ async def verify_dm_delivery(
     sender_dev, recipient_dev, recipient_index, sender_harness, recipient_harness
 ):
     async with (
-        sender_harness.running(),
-        recipient_harness.running(),
         sender_dev.agent() as sender,
         sender_dev.agent(1) as unlisted,
         recipient_dev.agent(recipient_index) as recipient,
@@ -111,7 +104,7 @@ async def verify_dm_delivery(
         _, initial = await send_dm(sender, recipient_id, "before", before)
         await asyncio.to_thread(recipient_dev.wait_for_notice, initial["message_id"])
         async def unexpected_delivery():
-            while not (recipient_dev.desktop_notices() or harness_prompts(recipient_harness)):
+            while not (recipient_dev.desktop_notices() or wake_prompts(recipient_harness)):
                 await asyncio.sleep(0.02)
 
         # Receipt is persisted before the desktop subprocess or harness write.
@@ -131,7 +124,7 @@ async def verify_dm_delivery(
 
         [prompt] = await asyncio.to_thread(
             wait_for,
-            lambda: harness_prompts(recipient_harness),
+            lambda: wake_prompts(recipient_harness),
             recipient_dev.proc,
             15,
             "private prompt at the recipient's Claude session socket",
@@ -148,7 +141,7 @@ async def verify_dm_delivery(
         _, follow_up = await send_dm(sender, recipient_id, "follow-up", after)
         await asyncio.to_thread(
             wait_for,
-            lambda: any(f"msg-{follow_up['message_id']}" in text for text in harness_prompts(recipient_harness)),
+            lambda: any(f"msg-{follow_up['message_id']}" in text for text in wake_prompts(recipient_harness)),
             recipient_dev.proc,
             15,
             "follow-up prompt after the idempotent resend",
@@ -160,13 +153,13 @@ async def verify_dm_delivery(
             15,
             "redacted DM desktop alerts",
         )
-        prompts = harness_prompts(recipient_harness)
+        prompts = wake_prompts(recipient_harness)
         assert len(prompts) == 2
         assert prompts.count(prompt) == 1
         assert all(
             body not in text for text in prompts for body in (before, blocked_text, allowed_text, after)
         )
-        assert harness_prompts(sender_harness) == []
+        assert wake_prompts(sender_harness) == []
         if sender_dev is not recipient_dev:
             assert sender_dev.desktop_notices() == []
         desktop_alerts = [args for _, *args in recipient_dev.desktop_notices()]
@@ -227,22 +220,32 @@ def test_dm_alert_and_wake(ws, same_account):
         ws, "alice", server, credentials=False, bindings=3 if same_account else 2
     )
     login(alice, "alice", sender_password)
-    sender_harness = alice.reachable(0)
     if same_account:
         recipient, recipient_index = alice, 2
     else:
         recipient, recipient_index = Developer(ws, "bob", server, credentials=False), 0
         login(recipient, "bob", recipient_password)
-    recipient_harness = recipient.reachable(recipient_index)
-    alice.start()
-    if recipient is not alice:
-        recipient.start()
 
-    asyncio.run(
-        asyncio.wait_for(
-            verify_dm_delivery(
+    async def run():
+        # The harnesses run before the Clients start: on Windows the Client builds
+        # its DSH driver from the receiver's state file when it starts.
+        async with AsyncExitStack() as stack:
+            if same_account:
+                sender_harness, recipient_harness = await stack.enter_async_context(
+                    wake_harnesses(alice, 0, recipient_index)
+                )
+            else:
+                [sender_harness] = await stack.enter_async_context(
+                    wake_harnesses(alice, 0)
+                )
+                [recipient_harness] = await stack.enter_async_context(
+                    wake_harnesses(recipient, recipient_index)
+                )
+            await asyncio.to_thread(alice.start)
+            if recipient is not alice:
+                await asyncio.to_thread(recipient.start)
+            await verify_dm_delivery(
                 alice, recipient, recipient_index, sender_harness, recipient_harness
-            ),
-            90,
-        )
-    )
+            )
+
+    asyncio.run(asyncio.wait_for(run(), allow(90)))

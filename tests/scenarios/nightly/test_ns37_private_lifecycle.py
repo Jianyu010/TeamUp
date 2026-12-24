@@ -23,7 +23,7 @@ import pytest
 from tests.scenarios._focused_rooms import FocusedApi, FocusedServer, RoomClock, until
 from tests.scenarios._leadership import READY, accounts_cli, operator
 from tests.scenarios._legacy_invitations import seed_legacy_invitation
-from tests.scenarios._stack import Developer, new_secret, tool
+from tests.scenarios._stack import Developer, allow, new_secret, tool
 from tests.scenarios._wake import wake_harnesses
 
 NO_DRIVER = {"state": "no_driver", "rooms": None}
@@ -411,7 +411,7 @@ def test_private_room_lifecycle_end_to_end(ws) -> None:
                 assert pub_arch is not None
                 assert pub_arch["archive_reason"] == "inactive"
 
-    asyncio.run(asyncio.wait_for(scenario(), 120))
+    asyncio.run(asyncio.wait_for(scenario(), allow(120)))
 
 
 @pytest.mark.scenario(
@@ -518,4 +518,4 @@ def test_public_churn_and_quiet_inactivity_control(ws) -> None:
             assert quiet_arch is not None, f"Quiet public control room did not archive: {archived}"
             assert quiet_arch["archive_reason"] == "inactive"
 
-    asyncio.run(asyncio.wait_for(scenario(), 120))
+    asyncio.run(asyncio.wait_for(scenario(), allow(120)))

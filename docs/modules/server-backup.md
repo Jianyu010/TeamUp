@@ -2,11 +2,11 @@
 
 [简体中文](server-backup.zh-CN.md)
 
-> POSIX hosts only until #492: the ops tooling (backup, restore, server update) checks ownership with POSIX-only `os.geteuid()`, so it does not run on Windows.
+> Snapshot and restore run on POSIX and Windows hosts. The off-host receiver, scheduled off-host backups and the server update service are POSIX-only.
 
 ## Windows host (#492)
 
-Status: contract proposed; no code until agreement. The authoritative privacy
+Snapshot and restore are implemented. Scope lists the POSIX-only operations. The authoritative privacy
 policy is [Windows Server storage privacy](../architecture/windows-server-storage-proposal.md).
 This section states only how backup, restore and migration fit that policy.
 

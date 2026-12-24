@@ -8,6 +8,7 @@
 | --- | --- | --- |
 | NS-01 | 每个包装入空 venv，控制台脚本可运行 | 三个包能从本地路径独立安装，入口命令存在并响应，运行时用的是 venv 里的包而非 checkout |
 | NS-02 | 已安装的 Server 与两个 Client 启动、接线并报告健康 | quickstart 的目录与权限（0700/0600），socket 出现，`teamup-client sessions` 报告绑定已批准，Client 经 IPC 登记成功 |
+| NS-02.01 | Windows Client 拒绝其他用户可读的配置目录 | 仅在 Windows 运行。授予 Everyone 读权限后，Client 应拒绝启动（已知缺陷 #672，`xfail(strict=True)`）。其他平台由 NS-02 与 NS-11 检查权限位 |
 | NS-03 | 存活检查：未认证被拒、认证后可访问、重启后身份保持 | 统一的 401 错误形状，`/v1/members/me`，SSE 就绪帧，同一数据库重启后成员、历史和幂等回执不变 |
 | NS-04 | HTTP 登记幂等与按角色查找 | 重复绑定复用身份，冲突与非法输入的错误码，角色子串查找大小写不敏感 |
 | NS-05 | 建房、加入与非成员拒绝 | 非成员读写返回 `not_found`，重复加入无副作用，非法 @ 目标返回 `invalid_mention` |

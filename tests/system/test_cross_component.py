@@ -7,7 +7,7 @@ public entry points.
 
 import asyncio
 
-from _stack import deploy, tool, wait_for
+from _stack import allow, deploy, tool, wait_for
 
 
 async def walk(server, alice, bob):
@@ -76,4 +76,4 @@ async def walk(server, alice, bob):
 
 def test_register_room_message_notice_ack(ws):
     server, (alice, bob) = deploy(ws)
-    asyncio.run(asyncio.wait_for(walk(server, alice, bob), 50))
+    asyncio.run(asyncio.wait_for(walk(server, alice, bob), allow(50)))

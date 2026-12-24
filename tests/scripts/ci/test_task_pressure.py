@@ -34,7 +34,7 @@ def test_tracer_retires_idle_connections_before_server_expiry():
         async with await asyncio.start_server(serve, "127.0.0.1", 0) as listener:
             port = listener.sockets[0].getsockname()[1]
             server = SimpleNamespace(url=f"http://127.0.0.1:{port}", verify=True)
-            async with http_client(server, tracer=True) as client:
+            async with http_client(server) as client:
                 await client.get("/first")
                 await asyncio.sleep(2.2)
                 await client.get("/next")

@@ -10,16 +10,13 @@ import pytest
 from tests.scenarios._binding_handoff import Installation
 from tests.scenarios._focused_rooms import FocusedApi, FocusedServer, RoomClock
 from tests.scenarios._scenario_browser import account_cli
-from tests.scenarios._stack import FakeHarness, new_secret, wait_for
+from tests.scenarios._shared_files import write_text
+from tests.scenarios._stack import allow, new_secret, wait_for, wake_prompts
+from tests.scenarios._wake import receiving_harness
 
 
 def mention_prompts(harness):
-    return [
-        frame["message"]["content"]
-        for frames in harness.received
-        for frame in frames
-        if frame["type"] == "user" and "TeamUp mention" in frame["message"]["content"]
-    ]
+    return wake_prompts(harness, "TeamUp mention")
 
 
 @pytest.mark.parametrize(
@@ -51,7 +48,7 @@ def test_five_pings_follow_the_member_after_remote_takeover(ws, mode):
     account_cli(address, "create", "releaseowner", password=password)
 
     async def run():
-        async with server, FakeHarness("new-claude").running() as harness:
+        async with server:
             api = FocusedApi(server.client)
             owner_tokens = []
             for _ in range(2):
@@ -65,41 +62,44 @@ def test_five_pings_follow_the_member_after_remote_takeover(ws, mode):
                 ws, "old-codex", address, owner_tokens[0], codex_mode=mode
             )
             new = Installation(ws, "new-claude", address, owner_tokens[1])
-            thread = str(uuid4())
-            sender = await api.enroll(owner_tokens[0], "Requester")
-            room = (
-                await api.call(
-                    "POST", "/v1/rooms", sender.token, json={"name": "Release"}
-                )
-            )["room_id"]
-            await api.acknowledge(f"/v1/rooms/{room}", sender.token)
-            try:
-                await asyncio.to_thread(old.start)
-                await asyncio.to_thread(new.start)
-                async with (
-                    old.session(thread=thread) as codex,
-                    new.session(claude=harness) as claude,
-                ):
-                    await handoff(
-                        mode,
-                        clock,
-                        old,
-                        new,
-                        thread,
-                        harness,
-                        codex,
-                        claude,
-                        api,
-                        owner_tokens[1],
-                        sender,
-                        room,
+            # The receiving harness runs before the Clients start: on Windows the
+            # Client builds its DSH driver from the receiver's state file.
+            async with receiving_harness(new, "new-claude") as harness:
+                thread = str(uuid4())
+                sender = await api.enroll(owner_tokens[0], "Requester")
+                room = (
+                    await api.call(
+                        "POST", "/v1/rooms", sender.token, json={"name": "Release"}
                     )
-            finally:
-                # SSE watchers must disconnect before shutting down the HTTP server.
-                await asyncio.to_thread(old.stop)
-                await asyncio.to_thread(new.stop)
+                )["room_id"]
+                await api.acknowledge(f"/v1/rooms/{room}", sender.token)
+                try:
+                    await asyncio.to_thread(old.start)
+                    await asyncio.to_thread(new.start)
+                    async with (
+                        old.session(thread=thread) as codex,
+                        new.session(claude=harness) as claude,
+                    ):
+                        await handoff(
+                            mode,
+                            clock,
+                            old,
+                            new,
+                            thread,
+                            harness,
+                            codex,
+                            claude,
+                            api,
+                            owner_tokens[1],
+                            sender,
+                            room,
+                        )
+                finally:
+                    # SSE watchers must disconnect before shutting down the HTTP server.
+                    await asyncio.to_thread(old.stop)
+                    await asyncio.to_thread(new.stop)
 
-    asyncio.run(asyncio.wait_for(run(), 100))
+    asyncio.run(asyncio.wait_for(run(), allow(100)))
 
 
 async def handoff(
@@ -131,7 +131,7 @@ async def handoff(
         return [row for row in old.codex_log() if row["operation"] == "wake"]
 
     def set_turn_state(wake, status):
-        (old.directory / f"turn-{wake['submission_id']}").write_text(status)
+        write_text(old.directory / f"turn-{wake['submission_id']}", status)
 
     first = await ping(1)
     await asyncio.to_thread(wait_for, wakes, old.proc, 15, "first Codex submission")

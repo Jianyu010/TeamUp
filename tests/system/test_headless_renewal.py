@@ -23,6 +23,7 @@ from teamup_core import Collaboration
 from teamup_server.main import create_app
 
 from tests.integration.test_loop import provision_private_root
+from tests.scenarios._stack import allow
 
 
 @pytest.fixture
@@ -117,7 +118,7 @@ def test_renewable_cli_headless_restart_and_revocation(profile, monkeypatch, cap
             async def running(relative_path):
                 daemon = asyncio.create_task(cli._serve(relative_path))
                 try:
-                    assert await asyncio.wait_for(sleeps.get(), 5) == 60
+                    assert await asyncio.wait_for(sleeps.get(), allow(5)) == 60
                     yield
                 finally:
                     daemon.cancel()
@@ -127,7 +128,7 @@ def test_renewable_cli_headless_restart_and_revocation(profile, monkeypatch, cap
             async with running(Path(profile.name)):
                 now += 7 * 3600
                 tick.set()
-                assert await asyncio.wait_for(sleeps.get(), 5) == 60
+                assert await asyncio.wait_for(sleeps.get(), allow(5)) == 60
                 now += 2 * 3600
                 async with connect(config) as upstream:
                     await upstream.request("GET", "/account/members", token, member_auth=False)
@@ -139,7 +140,7 @@ def test_renewable_cli_headless_restart_and_revocation(profile, monkeypatch, cap
                     await upstream.request("GET", "/account/members", token, member_auth=False)
                 core.change_password(token, password, "Changed test password")
                 tick.set()
-                async with asyncio.timeout(5):
+                async with asyncio.timeout(allow(5)):
                     while renewals[-1] != 401:
                         await asyncio.sleep(0.01)
                 assert sleeps.empty()
@@ -333,7 +334,7 @@ def test_cancellation_during_retry_exits_cleanly(monkeypatch, caplog):
         renewal = AsyncMock()
         renewal.check.side_effect = OSError("network")
         async with _headless_renewal.renewing(renewal):
-            await asyncio.wait_for(waiting.wait(), 2)
+            await asyncio.wait_for(waiting.wait(), allow(2))
         assert cancelled.is_set()
         renewal.check.assert_awaited_once()
 

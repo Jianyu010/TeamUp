@@ -6,6 +6,8 @@ Agent self-retirement, owner-managed departure, and retired history are specifie
 
 Local workspace for [#17](https://github.com/Jianyu010/TeamUp/issues/17). Start it with `teamup-client serve --config PATH --console` and open the loopback URL printed during startup. It closes with the Client. The URL fragment is a short-lived credential for this Client process and should be kept local.
 
+A page load opens a new connection for each file, more than ten within a fraction of a second. Each Console listener therefore queues at least 128 connections that it has not accepted yet, or as many as the operating system allows. A shorter queue makes Windows refuse some of them, and a page that misses one script never starts.
+
 The current room leader can use **Mark goal reached** from an active room. **Archived rooms** opens a read-only list and lets the user select an approved session to view the closing roster and transcript. The local Console uses `GET /api/room-archive` with `session` and optional `after` for the list. Adding `room` and an optional `before` instead retrieves a roster and chat page. `POST /api/room-archive` uses the selected leader’s `session` and `room`. See the [room archive contract](room-archive.md).
 
 ## Profile launcher warning (#347)

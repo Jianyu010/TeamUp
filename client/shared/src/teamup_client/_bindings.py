@@ -39,7 +39,7 @@ from ._reachability import (
     wake_readiness,
     with_polling,
 )
-from ._upstream import console_account_owner, unavailable
+from ._upstream import NoTurn, console_account_owner, unavailable
 from .ipc import ClientError
 from .wake_driver import HARNESS_KINDS, owned_socket
 
@@ -782,6 +782,8 @@ class BindingManager:
             )
         except ClientError as exc:
             self.require_approved(session)
+            if isinstance(exc, NoTurn):
+                raise  # The check never left the Client, so the binding stands.
             if exc.code in {"not_registered", "unauthorized"}:
                 resolved = await self._sync_displacement(session, sync_retirement)
                 if resolved is not None:

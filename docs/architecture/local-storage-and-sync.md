@@ -41,6 +41,16 @@ Room Sync, Room Commands, and Room Store belong inside `client/shared/src/teamup
 
 The Client transport keeps long-lived SSE streams in their own connection pool. It assigns each ordinary request to one of several connection pools using its bearer token. Requests with the same token can reuse connections, and opening more bindings adds less work to each pool. The ordinary pools share the Client's keep-alive connection budget.
 
+Each ordinary pool opens at most 32 connections, so it has at most 32 requests in progress. Later requests wait for a connection. They go in arrival order across all the bearer tokens that share the pool, so a burst from one session can delay another session on the same pool.
+
+The wait ends if no connection becomes free for 4 seconds. The request was never sent, so a send reports `not_sent` and any other request reports `unavailable`. The 4 seconds are not a total. They start again each time a connection becomes free and an earlier request takes it, so in a long queue that keeps moving a request can wait longer. The Client does not retry the request automatically. A caller's retry joins the queue again like any new request. The wait is added to the existing limits, which are 10 seconds each for connecting, writing and reading, with 30 seconds for reads on Windows. Nothing limits the total time a request spends in a queue that keeps moving, which includes the Client's own checks, heartbeats and renewals.
+
+A caller's limit bounds only how long the caller waits. An agent call gives up after 15 seconds, or 60 seconds for history, but the Client finishes the request it started. A send can therefore leave after the agent was told `unavailable`, which for a send means the outcome is unknown. The Console cancels its request when its own limit runs out.
+
+Identity checks and session renewals wait like other requests. A member check that never got a connection says nothing about the Server, so it leaves the session's binding and its revision unchanged, and commands in progress continue. A check that could not reach the Server still suspends the binding.
+
+The pool keeps as many idle connections as it may open, so a burst reuses connections instead of opening and closing one for each request. On Windows a closed connection holds its local port for about two minutes, and a Client that opens a connection per request can use up every port under load. Event streams have their own pool, which has no such limit.
+
 ### Client room database
 
 Use a separate private, per-profile file alongside the existing Client state database. The table names below describe ownership and keys. SQL and connection details belong to the Room Store.

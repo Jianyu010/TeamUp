@@ -1,8 +1,8 @@
 """NP-27. Concurrent room mentions and handoffs between two independently stored Clients."""
 
 import asyncio
-import json
 import re
+import sys
 import time
 from collections import Counter
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -11,75 +11,53 @@ from datetime import timedelta
 from teamup_client.ipc import ClientError, attach, call
 
 from tests.scenarios import _results, _stack
+from tests.scenarios._binding_handoff import Installation
 from tests.scenarios._focused_rooms import FocusedApi, FocusedServer, RoomClock, until
 from tests.scenarios._leadership import accounts_cli
+from tests.scenarios._wake import wake_harnesses
 from tests.scenarios.perf.benchmarks import metric, ms
 
 BENCHMARK = "NP-27"
 EVENT_LINE = re.compile(r"^Event: (\d+), message msg-(\d+)$", re.MULTILINE)
 
 
-class Machine:
+class Machine(Installation):
     """A real Client process with an approved installation and a reachable session."""
 
     def __init__(self, ws, server, name, account):
-        self.ws = ws
-        self.name = name
-        self.directory = ws.path(name)
-        self.directory.mkdir(mode=0o700)
-        self.socket = self.directory / "client.sock"
-        self.config = self.directory / "client.json"
+        # Installation needs the connection settings of the live FocusedServer.
+        endpoint = _stack.Server(ws, {}, db=server.db, port=server.port)
+        super().__init__(ws, name, endpoint, account)
         self.account = account
-        self.install = _stack.new_secret()
-        self.harness = _stack.FakeHarness(name)
-        self.session = {"id": self.harness.session_id, "kind": "claude-code"}
-        self.config.touch(mode=0o600)
-        self.config.write_text(
-            json.dumps(
-                {
-                    "server_url": str(server.client.base_url).rstrip("/"),
-                    "socket_path": str(self.socket),
-                    "account_token": account,
-                    "bindings": [],
-                    "installs": [
-                        {
-                            "harness_instance_id": name,
-                            "binding_key": self.install,
-                            "auto_approve": True,
-                        }
-                    ],
-                    "notify_command": [],
-                }
-            )
-        )
 
     @asynccontextmanager
     async def running(self):
-        argv, env = _stack.command("client")
-        process = self.ws.spawn(
-            self.name, [*argv, "serve", "--config", str(self.config)], env
-        )
-        try:
-            await asyncio.to_thread(
-                _stack.wait_for, self.socket.is_socket, process, 20, self.name
-            )
-            async with (
-                self.harness.running(),
-                attach(
-                    self.socket,
-                    self.install,
-                    self.session,
-                    str(self.harness.socket_path),
-                    self.harness.token,
-                ),
-            ):
-                yield self
-        finally:
-            await asyncio.to_thread(process.stop)
+        async with wake_harnesses(self) as (harness,):
+            self.harness = harness
+            self.identity = {
+                "id": harness.session_id,
+                "kind": "dsh" if sys.platform == "win32" else "claude-code",
+            }
+            await asyncio.to_thread(self.start)
+            try:
+                if sys.platform == "win32":
+                    # DSH delivers to the session through its authenticated receiver.
+                    yield self
+                else:
+                    async with attach(
+                        self.socket_path,
+                        self.install_key,
+                        self.identity,
+                        str(harness.socket_path),
+                        harness.token,
+                    ):
+                        yield self
+            finally:
+                await asyncio.to_thread(self.stop)
 
     async def invoke(self, operation, **params):
         return await call(
-            self.socket, self.install, operation, params, session=self.session
+            self.socket_path, self.install_key, operation, params, session=self.identity
         )
 
     async def allow_rooms(self, rooms):
@@ -90,32 +68,37 @@ class Machine:
                 *argv,
                 "wake",
                 "--config",
-                str(self.config),
+                str(self.config_path),
                 self.name,
-                self.session["id"],
+                self.identity["id"],
                 *(f"--room={room}" for room in rooms),
             ],
             capture_output=True,
             text=True,
             env=_stack.clean_env() | env,
-            timeout=30,
+            timeout=_stack.allow(30),
         )
         assert result.returncode == 0, result.stderr[-400:]
 
+    def prompts(self):
+        if sys.platform == "win32":
+            yield from self.harness.received
+        else:
+            for group in self.harness.received:
+                for frame in group:
+                    if frame.get("type") == "user":
+                        yield frame.get("message", {}).get("content", "")
+
     def frames(self, message_ids):
         found = {}
-        for group in self.harness.received:
-            for frame in group:
-                text = frame.get("message", {}).get("content", "")
-                if frame.get("type") != "user" or not text.startswith(
-                    "[TeamUp mention"
-                ):
-                    continue
-                match = EVENT_LINE.search(text)
-                assert match, "a mention wake had no event and message IDs"
-                event_id, message_id = map(int, match.groups())
-                if message_id in message_ids:
-                    found[message_id] = event_id
+        for text in self.prompts():
+            if not text.startswith("[TeamUp mention"):
+                continue
+            match = EVENT_LINE.search(text)
+            assert match, "a mention wake had no event and message IDs"
+            event_id, message_id = map(int, match.groups())
+            if message_id in message_ids:
+                found[message_id] = event_id
         return found
 
     async def receive(self, expected, timeout):
@@ -330,7 +313,7 @@ async def binding_swap(ws, quick, profile):
     clock = RoomClock()
     sender_key = _stack.new_secret()
     async with (
-        asyncio.timeout(90 if quick else 420),
+        asyncio.timeout(_stack.allow(90 if quick else 420)),
         FocusedServer(
             ws, {"senders": sender_key}, clock, connections=concurrency + 12
         ) as server,

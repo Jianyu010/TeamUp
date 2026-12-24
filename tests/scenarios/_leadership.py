@@ -19,6 +19,7 @@ from tests.scenarios._focused_rooms import FocusedApi, room_path
 from tests.scenarios._stack import (
     Member,
     accounts_cli,
+    allow,
     new_secret,
 )
 
@@ -196,7 +197,7 @@ class Crew:
             return len(listed["rooms"]), dict(cursors)
 
         last, stable = await snapshot(), 0
-        async with asyncio.timeout(timeout):
+        async with asyncio.timeout(allow(timeout)):
             while stable < quiet:
                 await asyncio.sleep(interval)
                 current = await snapshot()
