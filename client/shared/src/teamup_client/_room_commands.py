@@ -204,6 +204,13 @@ def _blocked(command: StoredCommand) -> ClientError:
     )
 
 
+def _outcomes_unsupported() -> ClientError:
+    return ClientError(
+        "unsupported_capability",
+        "The Server does not record task outcomes; upgrade the Server.",
+    )
+
+
 def _result_unavailable() -> ClientError:
     return ClientError(
         "command_result_unavailable",
@@ -337,7 +344,8 @@ class RoomCommands[ActiveBinding: Binding]:
                     and not task_outcomes
                     and any(key in command.request["parameters"] for key in FINISH_FIELDS)
                 ):
-                    # The Server no longer records outcomes: hold the close, never send it.
+                    # The Server no longer records outcomes: end the close, never send it.
+                    self._refuse_stored_close(command)
                     continue
                 try:
                     membership = (
@@ -405,14 +413,10 @@ class RoomCommands[ActiveBinding: Binding]:
             and any(key in fields for key in FINISH_FIELDS)
         ):
             # Never fall back to a plain finish: that would turn a close as stale
-            # into what reads as a completion. A stored close stays held, unsent,
-            # the same way a command the Server stopped accepting does.
+            # into what reads as a completion.
             if command is not None:
-                raise _blocked(command)
-            raise ClientError(
-                "unsupported_capability",
-                "The Server does not record task outcomes; upgrade the Server.",
-            )
+                raise self._refuse_stored_close(command)
+            raise _outcomes_unsupported()
         if kind not in commands or generation is None:
             if command is not None:
                 raise _blocked(command)
@@ -626,6 +630,21 @@ class RoomCommands[ActiveBinding: Binding]:
         raise ClientError("command_pending", "The room has an unresolved command")
 
     _capture = staticmethod(capture_context)
+
+    def _refuse_stored_close(self, command: StoredCommand) -> ClientError:
+        """End a stored finish that the Server can no longer record, without sending it.
+
+        A close that was never dispatched is recorded as refused, so the room's queue
+        moves on and the same request can start afresh once the Server records
+        outcomes. One that was dispatched may have committed: it is blocked, and its
+        caller is told the outcome is unknown.
+        """
+        if command.attempts:
+            self._store.block_command(command.operation_id)
+            return _blocked(command)
+        if self._store.mark_command_dispatch(command):
+            self._store.reject_command(command.operation_id, "unsupported_capability")
+        return _outcomes_unsupported()
 
     def _block_if_denied(self, command: StoredCommand, failure: ClientError) -> None:
         if failure.code != "unavailable":

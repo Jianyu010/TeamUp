@@ -589,7 +589,10 @@ def test_mcp_says_what_to_do_when_a_peer_predates_outcomes(monkeypatch):
             finish, listing = "teamup_finish_task", "teamup_list_tasks"
             for error, cause in (
                 (old_server, "The Server predates"),
-                (old_client, "If the arguments are valid, the local Client predates"),
+                (
+                    old_client,
+                    "Check the arguments first. If they are valid, the local Client predates",
+                ),
             ):
                 done = await text(finish, error, **target, outcome="completed")
                 assert done.startswith(f"{error[0]}: {error[1]} {cause} task outcomes")
@@ -605,6 +608,7 @@ def test_mcp_says_what_to_do_when_a_peer_predates_outcomes(monkeypatch):
                 guarded = await text(finish, error, **target, expected_version=2)
                 assert f"{cause} expected_version on a finish" in guarded
                 assert "Read the task again" in guarded
+                assert "finish again without expected_version" in guarded
                 assert "close" not in guarded and "leave it open" not in guarded
                 quiet = await text(listing, error, room_id=ROOM, status="open", inactive_for=60)
                 assert f"{cause} the inactive_for filter" in quiet
@@ -615,6 +619,10 @@ def test_mcp_says_what_to_do_when_a_peer_predates_outcomes(monkeypatch):
                 assert await text(finish, old_client, **target, **partial) == (
                     "invalid_request: Invalid parameters Closing a task as stale needs "
                     "outcome_reason and expected_version."
+                )
+            for arguments in ({"inactive_for": 60}, {"inactive_for": 60, "status": "finished"}):
+                assert await text(listing, old_client, room_id=ROOM, **arguments) == (
+                    "invalid_request: Invalid parameters inactive_for needs status open."
                 )
             assert await text(finish, old_client, **target, outcome_reason="Why") == (
                 "invalid_request: Invalid parameters outcome_reason needs an outcome."

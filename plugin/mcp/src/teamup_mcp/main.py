@@ -693,9 +693,11 @@ def outcome_support_hint(name, arguments, code):
     cause = (
         " The Server predates"
         if certain
-        else " If the arguments are valid, the local Client predates"
+        else " Check the arguments first. If they are valid, the local Client predates"
     )
     if name == "teamup_list_tasks" and "inactive_for" in arguments:
+        if not certain and arguments.get("status") != "open":
+            return " inactive_for needs status open."
         return (
             f"{cause} the inactive_for filter: list open tasks without it and compare "
             "each task's timestamps yourself."
@@ -721,8 +723,8 @@ def outcome_support_hint(name, arguments, code):
     if outcome is None and "expected_version" in arguments:
         return (
             f"{cause} expected_version on a finish and cannot check it. Read the task "
-            "again, and finish without expected_version only if it is still as you "
-            "expect."
+            "again and, if it is still as you expect, finish again without "
+            "expected_version."
         )
     return ""
 
