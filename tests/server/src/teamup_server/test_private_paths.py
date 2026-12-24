@@ -1,4 +1,5 @@
 import os
+import re
 import shutil
 import sqlite3
 import struct
@@ -1740,10 +1741,17 @@ def test_the_guide_gives_the_server_a_folder_of_its_own(guide):
     # No other folder is given to either command.
     assert text.count("provision --path") == 2 and text.count("verify --path") == 2
     assert "verify --path <root>" in text
+    # The PowerShell spelling names the same folder, and is given once.
+    assert text.count("$env:LOCALAPPDATA") == 1
+    assert f'`"$env:LOCALAPPDATA\\{SERVER_FOLDER}"`' in text
     # The native Windows Client keeps its profiles in a different folder.
     client = (REPOSITORY / "client/windows/native-desktop/main.cjs").read_text(encoding="utf-8")
     assert 'join(localData, "TeamUp")' in client
-    assert SERVER_FOLDER != "TeamUp"
+    # So does the WSL launcher.
+    launcher = (REPOSITORY / "client/windows/desktop/Open-TeamUp.ps1").read_text(encoding="utf-8")
+    folders = re.findall(r"Join-Path \$env:LOCALAPPDATA '([^']+)'", launcher)
+    assert folders == ["TeamUpWindows"]
+    assert SERVER_FOLDER not in {"TeamUp", *folders}
     proposal = (
         REPOSITORY / "docs/architecture/windows-server-storage-proposal.md"
     ).read_text(encoding="utf-8")
@@ -2277,7 +2285,8 @@ def test_the_documented_commands_work_at_the_documented_location():
         assert require_private(target) == target
     finally:
         shutil.rmtree(target, ignore_errors=True)
-    assert not target.exists()
+        # A folder left in the real profile must not pass unnoticed.
+        assert not target.exists(), f"left behind in the real profile: {target}"
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows file attributes")
