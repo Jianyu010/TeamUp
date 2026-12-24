@@ -169,21 +169,29 @@ export function taskPanel(context) {
   let exactCountInFlight = false;
   let quietFor = 0;
   let painted = [];
-  const quietBar = element("label", "Quiet for ", "task-quiet");
-  const quietSelect = element("select");
-  quietSelect.id = "task-quiet-for";
-  quietSelect.title = "Show only open tasks with no progress for at least this long";
-  for (const [label, seconds] of quietChoices) {
-    const option = element("option", label);
-    option.value = String(seconds);
-    quietSelect.append(option);
+  let quietBar = null;
+
+  // The filter sits beside the Finished button and is built with the first task list.
+  function showQuietFilter(visible) {
+    if (!quietBar) {
+      quietBar = element("label", "Quiet for ", "task-quiet");
+      const choice = element("select");
+      choice.id = "task-quiet-for";
+      choice.title = "Show only open tasks with no progress for at least this long";
+      for (const [label, seconds] of quietChoices) {
+        const option = element("option", label);
+        option.value = String(seconds);
+        choice.append(option);
+      }
+      choice.addEventListener("change", () => {
+        quietFor = Number(choice.value) || 0;
+        if (!finished) paint(painted, true);
+      });
+      quietBar.append(choice);
+      archive.before(quietBar);
+    }
+    quietBar.hidden = !visible;
   }
-  quietSelect.addEventListener("change", () => {
-    quietFor = Number(quietSelect.value) || 0;
-    if (!finished) paint(painted, true);
-  });
-  quietBar.append(quietSelect);
-  archive.before(quietBar);
 
   function clearFinishedState() {
     finishedItems = [];
@@ -682,7 +690,7 @@ export function taskPanel(context) {
     const groups = finished ? [["Finished", items]]
       : openTaskLanes(quietTasks(items, quietFor, Date.now()), actor);
     const totals = new Map(filtering ? openTaskLanes(items, actor).map(([name, all]) => [name, all.length]) : []);
-    quietBar.hidden = finished;
+    showQuietFilter(!finished);
     tabs.hidden = finished;
     tabs.replaceChildren(...laneNames.map((name) => {
       const tab = button(name, () => {

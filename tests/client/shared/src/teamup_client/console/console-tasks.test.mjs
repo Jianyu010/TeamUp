@@ -1037,14 +1037,14 @@ test("Quiet for narrows the open lanes on screen and never asks the Server to ch
   await outcomePanel(async ({panel, elements, requests}) => {
     const lanes = elements.get("task-lanes");
     const archive = elements.get("finished-tasks");
+    await panel.refresh({force: true});
     const bar = archive.precedingSiblings[0];
     const select = bar.children.find((child) => typeof child === "object");
+    assert.equal(archive.precedingSiblings.length, 1);
     assert.equal(bar.tagName, "LABEL");
     assert.equal(bar.textContent.startsWith("Quiet for"), true);
     assert.deepEqual(select.children.map((option) => [option.textContent, option.value]),
       [["Any time", "0"], ["1 day", "86400"], ["3 days", "259200"], ["7 days", "604800"]]);
-
-    await panel.refresh({force: true});
     assert.deepEqual(headings(lanes), ["Available (2)", "Taken (1)", "Ongoing (1)"]);
 
     const before = requests.length;
