@@ -28,6 +28,7 @@ from typing import BinaryIO
 
 DAMAGED = "database_wal_header_damaged"
 ORPHANED = "database_uninitialized_with_wal"
+REPLACED = "database_replaced_during_inspection"
 BUSY = "database_busy"
 UNREADABLE = "database_unreadable"
 
@@ -102,6 +103,9 @@ def _served_frames(db_path: Path) -> int | None:
     with closing(sqlite3.connect(uri, uri=True, isolation_level=None)) as probe:
         probe.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
         for _ in range(_TRIES):
+            if not _size(db_path):
+                # SQLite deletes the WAL of an empty main file: do not be the one to ask.
+                raise FileNotFoundError(db_path)
             try:
                 busy, frames, _moved = probe.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
             except sqlite3.DatabaseError as error:
@@ -177,6 +181,8 @@ def _committed_pages(wal: BinaryIO, page: int, order: str) -> tuple[int, dict[in
 def _hides_commits(db_path: Path, wal_path: Path) -> bool:
     """Whether a committed page in the WAL differs from the main file."""
     with _main_file(db_path) as main, open(wal_path, "rb") as wal:
+        if not main(0, 1):
+            raise FileNotFoundError(db_path)  # emptied since the look: look again
         page = int.from_bytes(main(16, 2), "big")
         page = 65536 if page == 1 else page
         if not 512 <= page <= 65536 or page & (page - 1):
@@ -198,42 +204,64 @@ def wal_header_problem(db_path: Path) -> str | None:
 
     ``DAMAGED``: SQLite would discard commits held in the WAL. ``ORPHANED``: the
     main file is absent or empty beside a WAL that is not, which SQLite would
-    delete to start a new database. ``BUSY`` and ``UNREADABLE``: the header is
-    unreadable and the inspection could not finish, so nothing is known.
-    Neither file is written in any of these.
+    delete to start a new database. ``REPLACED``: the main file was emptied,
+    removed or exchanged during the inspection and the WAL is gone. ``BUSY``
+    and ``UNREADABLE``: the inspection could not finish, so nothing is known.
+    The inspection writes neither file, but its probe is a SQLite connection:
+    if another process empties the main file under it, SQLite removes the WAL.
     """
     db_path = Path(db_path)
-    wal_path = Path(str(db_path) + "-wal")
-    for _ in range(_LOOKS):
+    try:
+        return _decide(db_path, Path(str(db_path) + "-wal"))
+    except OSError:
+        return UNREADABLE
+
+
+def _decide(db_path: Path, wal_path: Path) -> str | None:
+    seen = None  # the main file that stood beside a WAL with bytes in it at the last look
+    for look in range(_LOOKS + 1):
+        main = _identity(db_path)
+        if not _size(wal_path):
+            # Nothing to lose, or a live connection removed its WAL at its last
+            # close. Not so if the main file changed: then the WAL was lost.
+            return None if seen is None or main == seen else REPLACED
+        if main is None:
+            return ORPHANED
+        if look == _LOOKS:
+            break
+        seen = main
         try:
-            return _inspect(db_path, wal_path)
+            problem = _inspect(db_path, wal_path)
         except FileNotFoundError:
-            # A live connection removed its WAL, or the main file went away.
-            if not _size(wal_path):
-                return None
-            if not _size(db_path):
-                return ORPHANED
+            continue  # a file went away: look again
         except sqlite3.Error as error:
-            if _size(wal_path) and not _size(db_path):
-                return ORPHANED
+            if _identity(db_path) != seen or not _size(wal_path):
+                continue
             busy = (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
             return BUSY if getattr(error, "sqlite_errorcode", 0) & 0xFF in busy else UNREADABLE
-        except OSError:
-            return UNREADABLE
-    return BUSY  # both files are there again each time: someone is at work on them
+        if problem is not None or _identity(db_path) == seen:
+            return problem
+    return BUSY  # the files changed at every look: someone is at work on them
 
 
 def _size(path: Path) -> int:
     """The file's size, 0 when there is no such file."""
     try:
-        return path.stat().st_size
+        return os.stat(path).st_size
     except FileNotFoundError:
         return 0
 
 
+def _identity(path: Path) -> tuple[int, int] | None:
+    """Which file ``path`` names, ``None`` when it names none or an empty one."""
+    try:
+        status = os.stat(path)
+    except FileNotFoundError:
+        return None
+    return (status.st_dev, status.st_ino) if status.st_size else None
+
+
 def _inspect(db_path: Path, wal_path: Path) -> str | None:
-    if not _size(db_path):
-        return ORPHANED if _size(wal_path) else None
     header = _read_header(wal_path)
     if len(header) < _HEADER or _header_readable(header):
         return None

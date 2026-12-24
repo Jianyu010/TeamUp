@@ -3,6 +3,7 @@
 The contract is "Damaged WAL header" in docs/modules/server-backup.md.
 """
 
+import errno
 import os
 import shutil
 import sqlite3
@@ -937,3 +938,173 @@ def test_files_that_keep_going_and_coming_back_are_busy_after_three_looks(tmp_pa
     assert wal_header_problem(database) == "database_busy"
     assert len(looks) == 3
     assert contents(database) == before
+
+
+REPLACED = "database_replaced_during_inspection"
+
+
+def truncate(database):
+    os.truncate(database, 0)
+
+
+def recreate_empty(database):
+    database.unlink()
+    database.write_bytes(b"")
+
+
+@pytest.mark.parametrize("empty", [truncate, recreate_empty], ids=["same file", "another file"])
+def test_a_main_file_emptied_before_the_probe_is_not_shown_to_sqlite(tmp_path, monkeypatch, empty):
+    """SQLite deletes the WAL of an empty main file, so the probe must not ask about one."""
+    database = interrupted(tmp_path)
+    flip(wal_of(database), 24)
+    kept = wal_of(database).read_bytes()
+    probe = _wal_header._served_frames
+
+    def emptied_first(path):
+        empty(path)
+        return probe(path)
+
+    monkeypatch.setattr(_wal_header, "_served_frames", emptied_first)
+
+    assert wal_header_problem(database) == ORPHANED
+    assert wal_of(database).read_bytes() == kept
+    assert database.read_bytes() == b""
+
+
+@pytest.mark.parametrize("empty", [truncate, recreate_empty], ids=["same file", "another file"])
+def test_a_main_file_emptied_before_the_comparison_leaves_an_orphaned_wal(
+    tmp_path, monkeypatch, empty
+):
+    database = interrupted(tmp_path)
+    flip(wal_of(database), 24)
+    kept = wal_of(database).read_bytes()
+
+    def emptied_then_none(path):
+        empty(path)
+        return 0
+
+    monkeypatch.setattr(_wal_header, "_served_frames", emptied_then_none)
+
+    assert wal_header_problem(database) == ORPHANED
+    assert wal_of(database).read_bytes() == kept
+
+
+def test_a_wal_that_sqlite_removed_from_an_emptied_main_file_is_never_a_go_ahead(
+    tmp_path, monkeypatch
+):
+    """The main file is emptied after the last look at it: SQLite removes the WAL itself."""
+    database = interrupted(tmp_path)
+    flip(wal_of(database), 24)
+    size = _wal_header._size
+
+    def emptied_after(path):
+        found = size(path)
+        if path == database:
+            os.truncate(database, 0)
+        return found
+
+    monkeypatch.setattr(_wal_header, "_size", emptied_after)
+
+    with pytest.raises(CollaborationError) as refused:
+        Collaboration(database, {})
+    assert refused.value.code == REPLACED
+    assert not wal_of(database).exists()
+    assert database.read_bytes() == b""
+
+
+def other_file(database):
+    replacement = database.with_name("replacement")
+    replacement.write_bytes(database.read_bytes())
+    replacement.replace(database)
+
+
+@pytest.mark.parametrize("change", [truncate, recreate_empty, Path.unlink, other_file])
+def test_a_wal_that_goes_while_the_main_file_changes_is_refused(tmp_path, monkeypatch, change):
+    """Only beside the same main file does a vanished WAL mean a clean last close."""
+    database = interrupted(tmp_path)
+    flip(wal_of(database), 24)
+
+    def changed(path):
+        change(path)
+        wal_of(path).unlink()
+        return 0
+
+    monkeypatch.setattr(_wal_header, "_served_frames", changed)
+
+    assert wal_header_problem(database) == REPLACED
+
+
+def test_a_go_ahead_is_for_the_main_file_that_was_looked_at(tmp_path, monkeypatch):
+    database = interrupted(tmp_path)
+    flip(wal_of(database), 24)
+    probes = []
+
+    def exchanged_and_live(path):
+        probes.append(path)
+        other_file(path)
+        return 1
+
+    monkeypatch.setattr(_wal_header, "_served_frames", exchanged_and_live)
+
+    assert wal_header_problem(database) == "database_busy"
+    assert len(probes) == 3
+
+
+def vanishing_wal(monkeypatch, database):
+    def gone(path):
+        wal_of(path).unlink()
+        return 0
+
+    monkeypatch.setattr(_wal_header, "_served_frames", gone)
+
+
+def failing_probe(monkeypatch, database):
+    def fail(path):
+        raise sqlite3.OperationalError("unable to open database file")
+
+    monkeypatch.setattr(_wal_header, "_served_frames", fail)
+
+
+def plain(monkeypatch, database):
+    """A damaged pair that nothing else touches."""
+
+
+COURSES = [(plain, REFUSAL), (vanishing_wal, None), (failing_probe, "database_unreadable")]
+
+
+@pytest.mark.parametrize(("course", "expected"), COURSES)
+@pytest.mark.parametrize("error", [errno.EIO, errno.EACCES], ids=["EIO", "PermissionError"])
+def test_a_file_that_cannot_be_examined_is_a_category_at_every_look(
+    tmp_path, monkeypatch, course, expected, error
+):
+    """Whichever look at the two files fails, the answer is a category and not a traceback."""
+    pair = interrupted(tmp_path)
+    flip(wal_of(pair), 24)
+    real_stat = os.stat
+    looks = 0
+    for failing in range(1, 20):
+        directory = tmp_path / str(failing)
+        directory.mkdir()
+        database = directory / pair.name
+        shutil.copy(pair, database)
+        shutil.copy(wal_of(pair), wal_of(database))
+        ours = (str(database), str(wal_of(database)))
+        seen = []
+
+        def stat(path, *arguments, seen=seen, ours=ours, failing=failing, **options):
+            if isinstance(path, (str, Path)) and str(path) in ours:
+                seen.append(path)
+                if len(seen) == failing:
+                    raise OSError(error, os.strerror(error))
+            return real_stat(path, *arguments, **options)
+
+        with monkeypatch.context() as patch:
+            course(patch, database)
+            patch.setattr(_wal_header.os, "stat", stat)
+            problem = wal_header_problem(database)
+        if len(seen) < failing:
+            assert problem == expected
+            break
+        looks += 1
+        assert problem == "database_unreadable"
+    assert looks >= 3
