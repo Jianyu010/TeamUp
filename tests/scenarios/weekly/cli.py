@@ -108,14 +108,14 @@ def relay_refusal(model: str, base_url: str) -> str | None:
         "max_tokens": 1,
         "messages": [{"role": "user", "content": "ping"}],
     }
-    request = urllib.request.Request(
-        f"{base_url.rstrip('/')}/chat/completions",
-        json.dumps(body).encode(),
-        {"Content-Type": "application/json"},
-    )
     # The agents reach the relay directly, so an ambient proxy must not answer for it.
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
+        request = urllib.request.Request(
+            f"{base_url.rstrip('/')}/chat/completions",
+            json.dumps(body).encode(),
+            {"Content-Type": "application/json"},
+        )
         with opener.open(request, timeout=60):
             return None
     except urllib.error.HTTPError as error:
@@ -213,7 +213,7 @@ async def suite(args) -> bool:
 
     write()
     refusal = None
-    if not args.dry_run:
+    if not args.dry_run and not all(scenario.skip for scenario in chosen):
         refusal = await asyncio.to_thread(
             relay_refusal, options["model"], options["base_url"]
         )

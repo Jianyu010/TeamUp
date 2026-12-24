@@ -111,6 +111,8 @@ def test_probe_reports_only_a_denial_of_the_model(relay):
         relay["status"] = status
         assert cli.relay_refusal("retired", relay["url"]) is None, status
     assert cli.relay_refusal("retired", "http://127.0.0.1:1/v1") is None
+    for malformed in ("", "/v1", "127.0.0.1:18081/v1"):
+        assert cli.relay_refusal("retired", malformed) is None, malformed
 
 
 def test_probe_reports_an_unknown_model_named_by_the_relay(relay):
@@ -157,7 +159,7 @@ def test_refused_model_is_reported_once_per_scenario(
 
 
 def test_refused_model_does_not_fail_a_selection_that_is_all_skipped(
-    relay, tmp_path, monkeypatch
+    relay, tmp_path, monkeypatch, capsys
 ):
     skipped = dataclasses.replace(cli.SCENARIOS[0], skip="not run on this host")
     monkeypatch.setattr(cli, "SCENARIOS", [skipped])
@@ -170,6 +172,8 @@ def test_refused_model_does_not_fail_a_selection_that_is_all_skipped(
 
     (row,) = json.loads(out.read_text())["scenarios"]
     assert (row["status"], row["detail"]) == ("skip", "not run on this host")
+    assert relay["requests"] == []
+    assert "::error::" not in capsys.readouterr().out
 
 
 def test_probe_does_not_ask_an_ambient_proxy(relay, monkeypatch):
