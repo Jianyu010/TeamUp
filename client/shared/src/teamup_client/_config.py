@@ -6,6 +6,7 @@ import json
 import os
 import ssl
 import sys
+import unicodedata
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -80,6 +81,45 @@ class ClientConfig:
             if self.managed_ssh.ssh_port or self.managed_ssh.identity_file:
                 transport += f"\0{self.managed_ssh.ssh_port}\0{self.managed_ssh.identity_file}"
         return hashlib.sha256(transport.encode()).hexdigest()
+
+    @property
+    def destination(self) -> dict | None:
+        """Display-safe transport and destination of this profile (#573).
+
+        The one place that turns a profile into text a person may be shown.
+        It reports the origin, or the SSH host and TeamUp port, and never a
+        path, an SSH user, a credential or URL userinfo. None means that no
+        value is fit to show.
+        """
+        if self.managed_ssh is not None:
+            host = self.managed_ssh.host.rpartition("@")[2]
+            port = self.managed_ssh.remote_port
+            if not _display_text(host) or type(port) is not int or not 1 <= port <= 65535:
+                return None
+            return {"transport": "ssh", "host": host, "port": port}
+        try:
+            origin = server_origin(self.server_url)
+        except ConfigError:
+            return None
+        if not _display_text(origin):
+            return None
+        if origin.startswith("https://"):
+            return {"transport": "https", "origin": origin}
+        result: dict = {"transport": "http", "origin": origin}
+        if self.server_socket is not None:
+            result["private_socket"] = True
+        return result
+
+
+DESTINATION_TEXT_LIMIT = 300
+
+
+def _display_text(value):
+    return (
+        isinstance(value, str)
+        and 0 < len(value) <= DESTINATION_TEXT_LIMIT
+        and not any(unicodedata.category(char) in {"Cc", "Cf"} for char in value)
+    )
 
 
 def server_origin(value):
