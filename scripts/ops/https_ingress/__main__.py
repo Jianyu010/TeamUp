@@ -189,68 +189,75 @@ def run_check(config, now=time.time) -> dict:
         }
 
     with state.locked(config):
-        moment = now()
-        prior = state.load(config) or {}
-        baseline = prior.get("baseline_at")
-        leaf, leaf_since = prior.get("leaf_sha256"), prior.get("leaf_since")
-        verified_at, verified_peer = prior.get("verified_at"), prior.get("verified_peer")
-        if stages["listener"]["result"] == "ok":
-            if baseline is None:
-                baseline = moment
-            if served != leaf:
-                leaf, leaf_since = served, moment
-        locality = state.Locality(config)
-        # A stored verification holds only while its peer still counts as outside
-        # under the rules of this check.
-        if verified_at is not None and (
-            config.loopback_only
-            or not locality.known
-            or locality.is_local(verified_peer)
-            or verified_at > moment + state.CLOCK_SLACK
-        ):
-            verified_at = verified_peer = None
-        external, local = [], 0
-        if baseline is not None:
-            external, local = state.read_evidence(config, baseline, moment, locality)
-        if external and locality.known and not config.loopback_only:
-            latest = max(external)
-            if verified_at is None or latest[0] > verified_at:
-                verified_at, verified_peer = latest
-        if verified_at is not None:
-            stage = {
-                "result": "verified",
-                "reason": None,
-                "local_sign_ins": local,
-                "verified_at": _iso(verified_at),
-                "certificate_current": leaf_since is not None and verified_at >= leaf_since,
-            }
-        elif config.loopback_only:
-            stage = _pending("loopback_bind", local)
-        elif not locality.known:
-            stage = _pending("locality_unknown", local)
-        else:
-            stage = _pending("local_only" if local else "no_sign_in", local)
-        stages["external"] = stage
-        report = _header(config) | {
-            "checked_at": _iso(moment),
-            "stages": stages,
-            "ready": _ready(stages),
-        }
-        state.store(
-            config,
-            {
-                "schema_version": state.SCHEMA_VERSION,
-                "fingerprint": state.fingerprint(config),
-                "baseline_at": baseline,
-                "leaf_sha256": leaf,
-                "leaf_since": leaf_since,
-                "verified_at": verified_at,
-                "verified_peer": verified_peer,
-                "checked_at": moment,
-                "report": report,
-            },
-        )
+        report, data = assess(config, state.load(config) or {}, stages, served, now())
+        state.store(config, data)
     return report
+
+
+def assess(config, prior: dict, stages: dict, served, moment: float) -> tuple[dict, dict]:
+    """Judge the outside sign-in from the stored state and the evidence log.
+
+    Returns the report and the state to store. It reads the log and tests addresses
+    but takes no lock and writes nothing: :func:`run_check` owns both.
+    """
+    from . import state
+
+    baseline = prior.get("baseline_at")
+    leaf, leaf_since = prior.get("leaf_sha256"), prior.get("leaf_since")
+    verified_at, verified_peer = prior.get("verified_at"), prior.get("verified_peer")
+    if stages["listener"]["result"] == "ok":
+        if baseline is None:
+            baseline = moment
+        if served != leaf:
+            leaf, leaf_since = served, moment
+    locality = state.Locality(config)
+    # A stored verification holds only while its peer still counts as outside
+    # under the rules of this check.
+    if verified_at is not None and (
+        config.loopback_only
+        or not locality.known
+        or locality.is_local(verified_peer)
+        or verified_at > moment + state.CLOCK_SLACK
+    ):
+        verified_at = verified_peer = None
+    external, local = [], 0
+    if baseline is not None:
+        external, local = state.read_evidence(config, baseline, moment, locality)
+    if external and locality.known and not config.loopback_only:
+        latest = max(external)
+        if verified_at is None or latest[0] > verified_at:
+            verified_at, verified_peer = latest
+    if verified_at is not None:
+        stage = {
+            "result": "verified",
+            "reason": None,
+            "local_sign_ins": local,
+            "verified_at": _iso(verified_at),
+            "certificate_current": leaf_since is not None and verified_at >= leaf_since,
+        }
+    elif config.loopback_only:
+        stage = _pending("loopback_bind", local)
+    elif not locality.known:
+        stage = _pending("locality_unknown", local)
+    else:
+        stage = _pending("local_only" if local else "no_sign_in", local)
+    stages = stages | {"external": stage}
+    report = _header(config) | {
+        "checked_at": _iso(moment),
+        "stages": stages,
+        "ready": _ready(stages),
+    }
+    return report, {
+        "schema_version": state.SCHEMA_VERSION,
+        "fingerprint": state.fingerprint(config),
+        "baseline_at": baseline,
+        "leaf_sha256": leaf,
+        "leaf_since": leaf_since,
+        "verified_at": verified_at,
+        "verified_peer": verified_peer,
+        "checked_at": moment,
+        "report": report,
+    }
 
 
 def run_status(config):
@@ -376,7 +383,7 @@ def _exit_code(report: dict, require_external: bool) -> int:
     return 0
 
 
-def main(argv=None) -> int:
+def parse(argv=None):
     parser = argparse.ArgumentParser(
         prog="python -m scripts.ops.https_ingress",
         description="Print the TeamUp HTTPS address to share and check that it works.",
@@ -399,11 +406,19 @@ def main(argv=None) -> int:
             action="store_true",
             help="Exit 3 while no sign-in from outside this host has been seen.",
         )
-    args = parser.parse_args(argv)
+    return parser.parse_args(argv)
+
+
+def main(argv=None) -> int:
+    args = parse(argv)
     if sys.platform == "win32":
         print("This command supports Linux and macOS hosts only.", file=sys.stderr)
         return 2
+    return execute(args)
 
+
+def execute(args) -> int:
+    """Run a parsed command. :func:`main` decides first whether this host is supported."""
     from . import config as configuration
 
     try:

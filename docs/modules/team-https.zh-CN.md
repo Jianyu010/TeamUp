@@ -116,7 +116,7 @@ python3 -m scripts.ci.version --local --sha "$revision" > "$stage/TEAMUP-VERSION
 
 ## 已验证与未验证
 
-自动化验收在回环环境用临时私有 CA 与 `localhost` 证书运行真实 Caddy（经 `TEAMUP_CADDY_BIN` 或 `PATH` 提供 caddy 后执行 `uv run --no-sync pytest tests/integration/test_https_proxy.py`），覆盖：经代理的账号登录与 Agent 登记；独立实时 SSE 证据——一条独立鉴权的代理 SSE 流先等到真实的 `: ready` 帧，另一句柄发出 @mention 后，同一条流在限时内读到完整的 `inbox_changed` 帧；运行中成员的桌面通知与离线成员重连补收（与 SSE 证据分开断言）；错误 CA 信任失败、错误口令失败，以及控制台和 API 以外的路径返回 404。同一套件还用真实 `caddy adapt` 验证 `TEAMUP_HTTPS_BIND` 的三种取值：未设置时仅回环监听、显式空串时配置被拒绝、显式地址原样保留；并验证每个必需环境变量未设置或为空串时配置一律被拒绝（实测 Caddy v2.11.9）。CI 中没有任务提供 Caddy 二进制文件，所以需要 Caddy 的测试只在装有 Caddy 的机器上运行；就绪检查的测试都不在 Windows 上运行。
+自动化验收在回环环境用临时私有 CA 与 `localhost` 证书运行真实 Caddy（经 `TEAMUP_CADDY_BIN` 或 `PATH` 提供 caddy 后执行 `uv run --no-sync pytest tests/integration/test_https_proxy.py`），覆盖：经代理的账号登录与 Agent 登记；独立实时 SSE 证据——一条独立鉴权的代理 SSE 流先等到真实的 `: ready` 帧，另一句柄发出 @mention 后，同一条流在限时内读到完整的 `inbox_changed` 帧；运行中成员的桌面通知与离线成员重连补收（与 SSE 证据分开断言）；错误 CA 信任失败、错误口令失败，以及控制台和 API 以外的路径返回 404。同一套件还用真实 `caddy adapt` 验证 `TEAMUP_HTTPS_BIND` 的三种取值：未设置时仅回环监听、显式空串时配置被拒绝、显式地址原样保留；并验证每个必需环境变量未设置或为空串时配置一律被拒绝（实测 Caddy v2.11.9）。CI 中没有任务提供 Caddy 二进制文件，所以需要 Caddy 的测试只在装有 Caddy 的机器上运行。就绪检查命令在 Windows 上拒绝运行；CI 会在 Windows 上检查这一拒绝行为，并在 Windows 上运行命令各项规则的测试，但需要状态目录或 POSIX 文件权限位的测试除外。
 
 `tests/integration/test_https_ingress.py` 不需要 Caddy，在回环监听器上运行就绪检查命令，覆盖：后端健康而入口无响应、端口被其他程序占用、证书过期、主机名不符、不受信任和已被替换、私钥不可用、代理的上游不可达或指向错误，以及外部登录状态。`tests/integration/test_https_ingress_caddy.py` 需要 Caddy 二进制文件：它针对真实的 Caddyfile 运行命令，用真实的 Client 经过 Caddy 登录，检查登录日志行的确切内容，并检查已有部署的变量仍然生成不含日志的配置。
 

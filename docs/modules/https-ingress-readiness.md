@@ -155,7 +155,7 @@ The origin is `https://<host>` when the public port is 443 and `https://<host>:<
 
 ```json
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "checked_at": "2026-12-25T10:00:00Z",
   "origin": "https://teamup.corp.example",
   "public_port": 443,
@@ -209,4 +209,4 @@ A state file that is unreadable, has another `schema_version` or a different fin
 
 ## Verification limits
 
-Automated tests run on loopback. They prove each failure code against real listeners, that a real Client sign-in made on the Server host through the real proxy leaves a real log line that is classified as local and keeps `external` pending, and that a line with a non-local peer address after the baseline moves it to `verified`. On one machine the non-local line is written by the test, because every real connection on loopback has a local peer. The own-address rule is tested by making one address bindable inside the test. The tests that need Caddy run only where a Caddy binary is supplied: no CI job supplies one, so they have run on a developer machine only, and nothing in this contract runs on Windows. A test that needs no Caddy substitutes today's variable set into `deploy/Caddyfile` as text and asserts that no log is configured. A sign-in from a second device over a real network is not covered by automation and stays unverified until an operator observes it.
+Automated tests run on loopback. They prove each failure code against real listeners, that a real Client sign-in made on the Server host through the real proxy leaves a real log line that is classified as local and keeps `external` pending, and that a line with a non-local peer address after the baseline moves it to `verified`. On one machine the non-local line is written by the test, because every real connection on loopback has a local peer. The own-address rule is tested by making one address bindable inside the test. The tests that need Caddy run only where a Caddy binary is supplied: no CI job supplies one, so they have run on a developer machine only. On Windows the command refuses to run, and CI checks that refusal on a real Windows host, in-process and as a separate process. The tests of the rules below the refusal (configuration, certificate and listener probes against loopback listeners, locality, evidence lines, the judgement of the outside sign-in, the shape of a stored report, rendering, and exit codes) run on Windows as well as Linux. The tests that run the command with a state directory, and the test of key file modes, run on POSIX only: they need the advisory lock and POSIX owner and mode bits. A test that needs no Caddy substitutes today's variable set into `deploy/Caddyfile` as text and asserts that no log is configured. A sign-in from a second device over a real network is not covered by automation and stays unverified until an operator observes it.

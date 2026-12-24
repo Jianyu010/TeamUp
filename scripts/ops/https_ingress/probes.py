@@ -108,7 +108,8 @@ def check_certificate(config: Config) -> dict:
         server.load_cert_chain(str(config.cert), str(config.key), password=_no_passphrase)
     except (OSError, ValueError, ssl.SSLError):
         return failed("key_unusable", path=str(config.key))
-    if key_mode & 0o004:
+    # Mode bits say who can read a file only on POSIX hosts, the hosts the command supports.
+    if os.name == "posix" and key_mode & 0o004:
         return failed("key_world_readable", path=str(config.key))
     try:
         client = client_context(config)
