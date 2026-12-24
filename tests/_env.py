@@ -58,6 +58,15 @@ BASE_KEYS = (
 # not for a single request or for an assertion about a running process.
 PROCESS_START_TIMEOUT = 30.0
 
+# Windows runners are slower than Linux ones, so every time limit is this much longer there.
+WINDOWS_TIME = 2
+
+
+def allow(seconds):
+    """A time limit for this platform: ``seconds`` on Linux and macOS, longer on Windows."""
+    return seconds * WINDOWS_TIME if os.name == "nt" else seconds
+
+
 # The home directory and the profile directories that follow it on Windows.
 HOME_KEYS = ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA")
 

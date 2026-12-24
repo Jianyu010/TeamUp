@@ -51,15 +51,12 @@ SEARCH = {
     "history_truncated": True,
 }
 CLI = (sys.executable, "-m", "teamup_client.main")
-RECORDER = (
-    "import json, sys, time\n"
-    "with open(sys.argv[1], 'a', encoding='utf-8') as log:\n"
-    "    log.write(json.dumps([time.time(), *sys.argv[2:]]) + '\\n')\n"
-    "sys.exit(int(sys.argv[2] == 'fail mentioned you'))\n"
-)
 
 from tests._env import PROCESS_START_TIMEOUT, minimal_env
+from tests._recorder import RECORDER as NOTICE_RECORDER
 from tests._source import CLIENT_PYTHONPATH
+
+RECORDER = NOTICE_RECORDER + "sys.exit(int(sys.argv[2] == 'fail mentioned you'))\n"
 
 
 def recorder(path):
