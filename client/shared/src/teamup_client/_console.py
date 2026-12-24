@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 else:
     ThreadingUnixStreamServer = getattr(socketserver, "ThreadingUnixStreamServer", None)
 
-from ._config import ConfigError
+from ._config import ConfigError, ProfileDestinationChanged
 from ._console_cache import OFFLINE_VIEWS, ChatScope
 from ._console_data import (
     MAX_BEFORE,
@@ -169,6 +169,11 @@ class ConsoleSession:
         # next sign-in will use.
         self._destination = destination
         self._current_destination = current_destination
+        # A Workspace saved for offline use is shown again after a restart, before
+        # any reader exists. Listener threads read this flag, never the cache.
+        self._offline_workspace = bool(
+            offline_cache is not None and not self._sign_out_reason and offline_cache.holds(remember_scope)
+        )
 
     async def prepare_update(self):
         if self.managed_connection is not None:
@@ -211,14 +216,21 @@ class ConsoleSession:
     def destination(self):
         """Where this Console points: its Workspace's Server, else the next sign-in's.
 
-        While the Console holds a Workspace, live or kept for re-authentication,
-        that Workspace's destination is reported, whatever the profile file says
-        and whatever a failed sign-in attempt tried. Signed out, with no
-        Workspace, the profile is read again on every call, so the sign-in form
-        names the Server the next password goes to.
+        While the Console holds or shows a Workspace (a live one, one kept for
+        re-authentication, or a saved one opened offline), that Workspace's
+        destination is reported, whatever the profile file says, and sign-in is
+        refused when the profile names another one. With no Workspace, the
+        profile is read again on every call, so the sign-in form names the
+        Server the next password goes to.
         """
-        if self.reader is None and self._current_destination is not None:
+        if not self._holds_workspace() and self._current_destination is not None:
             return self._current_destination()
+        return self._workspace_destination()
+
+    def _holds_workspace(self):
+        return self.reader is not None or self._offline_workspace
+
+    def _workspace_destination(self):
         value = self._destination
         return value() if callable(value) else value
 
@@ -267,6 +279,7 @@ class ConsoleSession:
         # Listener threads read the reason once the reader is gone.
         self._sign_out_reason = reason
         self.reader = None
+        self._offline_workspace = False
         self.connection = "connecting"
         self._needs_reauthentication = False
         self._view_revision += 1
@@ -315,7 +328,14 @@ class ConsoleSession:
                         await asyncio.shield(self._probe_saved_account())
                         if self._sign_out_reason:
                             return self._signed_out()
-                    authenticated = await self._sign_in(username, password, remember_scope)
+                    # A sign-in for a Workspace this Console holds must go to that
+                    # Workspace's Server. The profile's owner compares when it reads
+                    # the profile, so nothing is sent to another one (#573).
+                    pinned = (
+                        {"workspace_destination": (self._workspace_destination(),)}
+                        if self._current_destination is not None and self._holds_workspace() else {}
+                    )
+                    authenticated = await self._sign_in(username, password, remember_scope, **pinned)
                     if self.cache is None:
                         reader, authenticated_scope = authenticated
                     else:
@@ -329,9 +349,13 @@ class ConsoleSession:
                 if error.code == "rate_limited":
                     return {"state": "rate_limited"}
                 return {"state": "unavailable"}
+            except ProfileDestinationChanged:
+                # Nothing was sent and nothing is forgotten: the Workspace stays, and
+                # the same sign-in works once the profile names its Server again.
+                return {"state": "profile_unavailable"}
             except ConfigError:
-                if self.cache and grant is not None:
-                    self.cache.forget(grant)
+                if self.cache and grant is not None and self.cache.forget(grant):
+                    self._offline_workspace = False
                 return {"state": "profile_unavailable"}
             except (LocalError, OSError, sqlite3.Error):
                 return {"state": "unavailable"}
@@ -1116,7 +1140,8 @@ class ConsoleSession:
 
     async def forget_offline(self, grant):
         async with self._lock:
-            self.cache.forget(grant)
+            if self.cache.forget(grant):
+                self._offline_workspace = False
         return {"state": "ready"}
 
     async def close(self):

@@ -13,6 +13,7 @@ from time import monotonic, sleep
 
 import httpx
 from teamup_client import _console
+from teamup_client._config import ProfileDestinationChanged
 from teamup_client._console import ConsoleSession, serve_console
 from teamup_client._console_cache import open_console_cache
 from teamup_client._console_data import ConsoleReader
@@ -336,5 +337,53 @@ def test_a_console_that_holds_a_workspace_keeps_that_workspaces_destination():
                 assert (await http.get("/api/destination")).json() == {"destination": None}
                 edited[0] = HTTPS
                 assert (await http.get("/api/destination")).json() == {"destination": HTTPS}
+
+    asyncio.run(scenario())
+
+
+def test_a_sign_in_for_a_held_workspace_is_pinned_to_its_destination(tmp_path):
+    """The session tells the profile's owner which Server a held Workspace belongs to (#573)."""
+
+    class Reader:
+        async def verify_console_account(self, *, include_session_status=False):
+            pass
+
+    async def scenario():
+        calls = []
+        refuse = True
+
+        async def sign_in(username, password, remember_scope, **pinned):
+            calls.append(pinned)
+            if refuse and pinned:
+                raise ProfileDestinationChanged("the profile names another Server")
+            raise ClientError("unauthorized", "Wrong username or password")
+
+        with open_console_cache(tmp_path / "client.sock") as cache:
+            grant = cache.issue("scope", "owner")
+            # A saved Workspace is shown before any reader exists.
+            session = ConsoleSession(
+                None, sign_in, "scope", cache, destination=HTTPS, current_destination=lambda: SSH,
+            )
+            async with serve_console(None, session=session) as url:
+                origin, token = url.split("/#")
+                headers = {"Authorization": "Bearer " + token, "Origin": origin}
+                async with httpx.AsyncClient(base_url=origin, headers=headers, trust_env=False) as http:
+                    typed = {"username": "alice", "password": "secret"}
+                    assert (await http.get("/api/destination")).json() == {"destination": HTTPS}
+                    refused = await http.post("/api/login", json=typed)
+                    assert (refused.status_code, refused.json()) == (409, {"state": "profile_unavailable"})
+                    assert calls == [{"workspace_destination": (HTTPS,)}]
+                    # The refusal forgets nothing: the saved Workspace is still held.
+                    assert cache.admission(grant, "scope") is not None
+                    assert (await http.get("/api/destination")).json() == {"destination": HTTPS}
+                    # Any other failed attempt leaves it held too.
+                    refuse = False
+                    assert (await http.post("/api/login", json=typed)).json()["state"] == "wrong_credentials"
+                    assert (await http.get("/api/destination")).json() == {"destination": HTTPS}
+                    # Once the saved Workspace is forgotten there is nothing to pin.
+                    await session.forget_offline(grant)
+                    assert (await http.get("/api/destination")).json() == {"destination": SSH}
+                    assert (await http.post("/api/login", json=typed)).json()["state"] == "wrong_credentials"
+                    assert calls[-1] == {}
 
     asyncio.run(scenario())

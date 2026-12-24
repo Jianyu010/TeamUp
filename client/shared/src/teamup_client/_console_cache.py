@@ -128,6 +128,10 @@ class ConsoleCache:
             (_digest(grant), scope),
         ).fetchone()
 
+    def holds(self, scope):
+        """Whether an offline Workspace for this scope is kept, whoever presents its grant."""
+        return self._db.execute("SELECT 1 FROM admission WHERE scope = ?", (scope,)).fetchone() is not None
+
     def expired(self, grant, scope):
         row = self._matching_grant(grant, scope)
         return row is not None and self._clock() >= row[1] + GRANT_SECONDS

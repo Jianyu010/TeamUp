@@ -26,6 +26,10 @@ class ConfigError(Exception):
     """Invalid TeamUp Client configuration."""
 
 
+class ProfileDestinationChanged(ConfigError):
+    """The profile now names another Server than the Workspace this Client holds (#573)."""
+
+
 @dataclass(frozen=True)
 class Binding:
     binding_key: str = field(repr=False)

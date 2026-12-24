@@ -34,6 +34,7 @@ from . import _headless_renewal
 from ._bindings import BindingManager
 from ._config import (
     ConfigError,
+    ProfileDestinationChanged,
     append_install,
     canonical_profile_path,
     create_managed_profile,
@@ -269,11 +270,11 @@ async def _serve(path, *, console=False, desktop=False, ssh_provider=None, allow
                 locked_config(path, remove_stale_socket=True)
             )
             config = _migrate_dsh_pin(path, config, data, contents)
-            # What `GET /api/destination` reports (#573). While the Console holds a
-            # Workspace: the destination of the profile that Workspace uses, replaced
-            # only by a sign-in that succeeds. Signed out: the profile as it is now,
-            # read the way sign-in reads it, or nothing when it cannot be read.
-            workspace_destination = [config.destination]
+            # What `GET /api/destination` reports (#573). While the Console holds or
+            # shows a Workspace: the destination of the profile that Workspace uses,
+            # replaced only by a sign-in that succeeds. With none: the profile as it
+            # is now, read the way sign-in reads it, or nothing when it cannot be read.
+            served_destination = [config.destination]
 
             def current_destination():
                 try:
@@ -282,7 +283,7 @@ async def _serve(path, *, console=False, desktop=False, ssh_provider=None, allow
                     return None
 
             async with AsyncExitStack() as runtime, desktop_console(
-                str(path), lambda: workspace_destination[0], current_destination,
+                str(path), lambda: served_destination[0], current_destination,
             ) as open_desktop:
                 connection = None
                 if config.managed_ssh is not None:
@@ -313,12 +314,17 @@ async def _serve(path, *, console=False, desktop=False, ssh_provider=None, allow
                             upstream.request, config.account_token, include_session_status=True,
                         )
 
-                async def sign_in(username, password, remember_scope):
+                async def sign_in(username, password, remember_scope, workspace_destination=None):
                     profile = read_locked_profile(path, config.socket_path)
                     if remember_scope is not None and profile[0].remember_scope != remember_scope:
                         raise ConfigError("Server transport changed before sign-in")
                     if connection is not None and profile[0].remember_scope != config.remember_scope:
                         raise ConfigError("Server transport changed before sign-in")
+                    # The Console holds a Workspace: its sign-in goes to that Workspace's
+                    # Server or nowhere. The file was edited under a running Client;
+                    # a restart loads the edited profile (#573).
+                    if workspace_destination is not None and profile[0].destination != workspace_destination[0]:
+                        raise ProfileDestinationChanged("Server destination changed under a held Workspace")
                     async with connect(profile[0], transport_ready=transport_ready) as upstream:
                         if offline_cache is not None:
                             async with AsyncExitStack() as replacement:
@@ -347,7 +353,7 @@ async def _serve(path, *, console=False, desktop=False, ssh_provider=None, allow
                                     path, profile, authenticate, username, password, prepare=prepare,
                                 )
                                 activation.push_async_exit(replacement.pop_all())
-                                workspace_destination[0] = updated.destination
+                                served_destination[0] = updated.destination
                                 return reader, updated.remember_scope, updated.account_token, owner
                         updated = await sign_in_profile(path, profile, upstream.login, username, password)
                     await activation.aclose()
@@ -359,7 +365,7 @@ async def _serve(path, *, console=False, desktop=False, ssh_provider=None, allow
                         activation, updated, attach, signed_in_console=True,
                         transport_ready=transport_ready, profile_path=path,
                     )
-                    workspace_destination[0] = updated.destination
+                    served_destination[0] = updated.destination
                     return reader, updated.remember_scope
 
                 reader = None if needs_login else await _activate_client(
@@ -385,7 +391,7 @@ async def _serve(path, *, console=False, desktop=False, ssh_provider=None, allow
                     return
                 session = ConsoleSession(
                     reader, sign_in if needs_login else None, config.remember_scope, sign_outs=sign_outs,
-                    destination=lambda: workspace_destination[0], current_destination=current_destination,
+                    destination=lambda: served_destination[0], current_destination=current_destination,
                 )
                 viewer = (
                     serve_console(
