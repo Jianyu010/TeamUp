@@ -480,7 +480,6 @@ def test_caddy_required_environment_fails_closed(tmp_path):
 
     for name in (
         "TEAMUP_HTTPS_HOST",
-        "TEAMUP_HTTPS_PORT",
         "TEAMUP_TLS_CERT",
         "TEAMUP_TLS_KEY",
         "TEAMUP_UPSTREAM_PORT",

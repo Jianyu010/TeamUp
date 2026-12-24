@@ -36,18 +36,49 @@ def failed(code, **extra):
 SKIPPED = {"result": "skipped", "code": None}
 
 
-def _verify_failure(exc: ssl.SSLCertVerificationError) -> dict:
-    return failed(_VERIFY_CODES.get(exc.verify_code, "certificate_invalid"))
+def _verify_failure(exc: ssl.SSLCertVerificationError, config: Config, lenient_passes) -> dict:
+    """``lenient_passes`` repeats the handshake trusting TEAMUP_TLS_CA as a partial chain."""
+    code = _VERIFY_CODES.get(exc.verify_code, "certificate_invalid")
+    if code == "certificate_untrusted" and config.ca is not None and lenient_passes():
+        # The chain ends at TEAMUP_TLS_CA, but that certificate is not a root. Python
+        # 3.13 Clients accept that and Python 3.12 Clients refuse it.
+        return failed("ca_not_root", path=str(config.ca))
+    return failed(code)
 
 
-def client_context(config: Config) -> ssl.SSLContext:
-    """Verify the way this host's Python does, with the strict checks of Python 3.13 on."""
+def _memory_handshake(server: ssl.SSLContext, client: ssl.SSLContext, host: str):
+    to_server, to_client = ssl.MemoryBIO(), ssl.MemoryBIO()
+    server_side = server.wrap_bio(to_server, to_client, server_side=True)
+    client_side = client.wrap_bio(to_client, to_server, server_hostname=host)
+    for _ in range(20):
+        done = 0
+        for side in (client_side, server_side):
+            try:
+                side.do_handshake()
+                done += 1
+            except ssl.SSLWantReadError:
+                pass
+        if done == 2:
+            return client_side
+    raise ssl.SSLError("handshake did not finish")
+
+
+def client_context(config: Config, partial_chain: bool = False) -> ssl.SSLContext:
+    """Verify as the strictest supported Client does.
+
+    Python 3.13 Clients check X.509 strictly; Python 3.12 Clients do not accept an
+    intermediate certificate as the trust anchor. Both rules apply here.
+    """
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     if config.ca is not None:
         context.load_verify_locations(cafile=str(config.ca))
     else:
         context.load_default_certs()
-    context.verify_flags |= ssl.VERIFY_X509_STRICT | ssl.VERIFY_X509_PARTIAL_CHAIN
+    context.verify_flags |= ssl.VERIFY_X509_STRICT
+    if partial_chain:
+        context.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
+    else:
+        context.verify_flags &= ~ssl.VERIFY_X509_PARTIAL_CHAIN
     return context
 
 
@@ -83,24 +114,18 @@ def check_certificate(config: Config) -> dict:
         client = client_context(config)
     except (OSError, ssl.SSLError):
         return failed("certificate_unreadable", path=str(config.ca))
-    to_server, to_client = ssl.MemoryBIO(), ssl.MemoryBIO()
-    server_side = server.wrap_bio(to_server, to_client, server_side=True)
-    client_side = client.wrap_bio(to_client, to_server, server_hostname=config.host)
+
+    def lenient_passes():
+        try:
+            _memory_handshake(server, client_context(config, partial_chain=True), config.host)
+        except (OSError, ssl.SSLError):
+            return False
+        return True
+
     try:
-        for _ in range(20):
-            done = 0
-            for side in (client_side, server_side):
-                try:
-                    side.do_handshake()
-                    done += 1
-                except ssl.SSLWantReadError:
-                    pass
-            if done == 2:
-                break
-        else:
-            return failed("certificate_invalid")
+        client_side = _memory_handshake(server, client, config.host)
     except ssl.SSLCertVerificationError as exc:
-        return _verify_failure(exc)
+        return _verify_failure(exc, config, lenient_passes)
     except ssl.SSLError:
         return failed("certificate_invalid")
     not_after = ssl.cert_time_to_seconds(client_side.getpeercert()["notAfter"])
@@ -169,14 +194,27 @@ def check_listener(config: Config):
         return failed("listener_certificate_differs"), None, served_sha256
     try:
         context = client_context(config)
-        raw = _connect(config)
     except (OSError, ssl.SSLError):
+        return failed("certificate_unreadable", path=str(config.ca)), None, served_sha256
+    try:
+        raw = _connect(config)
+    except OSError:
         return failed("listener_unreachable"), None, served_sha256
     try:
         verified = context.wrap_socket(raw, server_hostname=config.host)
     except ssl.SSLCertVerificationError as exc:
         raw.close()
-        return _verify_failure(exc), None, served_sha256
+
+        def lenient_passes():
+            try:
+                lenient = client_context(config, partial_chain=True)
+                with _connect(config) as again:
+                    lenient.wrap_socket(again, server_hostname=config.host).close()
+            except (OSError, ssl.SSLError):
+                return False
+            return True
+
+        return _verify_failure(exc, config, lenient_passes), None, served_sha256
     except (OSError, ssl.SSLError):
         raw.close()
         return failed("certificate_invalid"), None, served_sha256

@@ -2,6 +2,7 @@
 
     python -m scripts.ops.https_ingress check  --env-file /absolute/https.env
     python -m scripts.ops.https_ingress status --env-file /absolute/https.env
+    python -m scripts.ops.https_ingress reset  --env-file /absolute/https.env
 
 Contract: docs/modules/https-ingress-readiness.md.
 """
@@ -40,6 +41,11 @@ ADVICE = {
         "The certificate does not chain to the trust you declared ({trust}). Check "
         "TEAMUP_HTTPS_TRUST, TEAMUP_TLS_CA and the chain in TEAMUP_TLS_CERT."
     ),
+    "ca_not_root": (
+        "TEAMUP_TLS_CA is an intermediate certificate, not a root. Clients on Python "
+        "3.12 refuse it. Give teammates the root CA certificate and point "
+        "TEAMUP_TLS_CA at it: {path}"
+    ),
     "certificate_invalid": (
         "The certificate fails strict verification. Check its extensions and the chain."
     ),
@@ -73,6 +79,10 @@ ADVICE = {
 }
 
 PENDING = {
+    "state_dir_unset": (
+        "TEAMUP_HTTPS_STATE_DIR is not set, so Caddy keeps no sign-in record and "
+        "outside access cannot be verified. Set it in the env file and restart Caddy."
+    ),
     "loopback_bind": (
         "Caddy listens on a loopback address, so only this host can connect. Set "
         "TEAMUP_HTTPS_BIND to the private or VPN address before sharing."
@@ -135,8 +145,19 @@ def _ready(stages) -> dict:
     }
 
 
-def run_check(config, now=time.time) -> dict:
-    from . import probes, state
+def _pending(reason: str, local: int = 0) -> dict:
+    return {
+        "result": "pending",
+        "reason": reason,
+        "local_sign_ins": local,
+        "verified_at": None,
+        "certificate_current": None,
+    }
+
+
+def _probe(config) -> tuple[dict, str | None]:
+    """The five local stages and the SHA-256 of the certificate the listener serves."""
+    from . import probes
 
     stages = {"config": probes.ok()}
     certificate = probes.check_certificate(config)
@@ -152,22 +173,49 @@ def run_check(config, now=time.time) -> dict:
                 stages["route"] = probes.check_route(config, tls, stages["backend"])
         finally:
             tls.close()
+    return stages, served
+
+
+def run_check(config, now=time.time) -> dict:
+    from . import state
+
+    stages, served = _probe(config)
+    if config.state_dir is None:
+        stages["external"] = _pending("state_dir_unset")
+        return _header(config) | {
+            "checked_at": _iso(now()),
+            "stages": stages,
+            "ready": _ready(stages),
+        }
 
     with state.locked(config):
         moment = now()
         prior = state.load(config) or {}
         baseline = prior.get("baseline_at")
         leaf, leaf_since = prior.get("leaf_sha256"), prior.get("leaf_since")
-        verified_at = prior.get("verified_at")
+        verified_at, verified_peer = prior.get("verified_at"), prior.get("verified_peer")
         if stages["listener"]["result"] == "ok":
             if baseline is None:
                 baseline = moment
             if served != leaf:
                 leaf, leaf_since = served, moment
-        known = state.locality_known(config)
-        external, local = ([], 0) if baseline is None else state.read_evidence(config, baseline)
-        if known and external:
-            verified_at = max([*external, *([] if verified_at is None else [verified_at])])
+        locality = state.Locality(config)
+        # A stored verification holds only while its peer still counts as outside
+        # under the rules of this check.
+        if verified_at is not None and (
+            config.loopback_only
+            or not locality.known
+            or locality.is_local(verified_peer)
+            or verified_at > moment + state.CLOCK_SLACK
+        ):
+            verified_at = verified_peer = None
+        external, local = [], 0
+        if baseline is not None:
+            external, local = state.read_evidence(config, baseline, moment, locality)
+        if external and locality.known and not config.loopback_only:
+            latest = max(external)
+            if verified_at is None or latest[0] > verified_at:
+                verified_at, verified_peer = latest
         if verified_at is not None:
             stage = {
                 "result": "verified",
@@ -176,20 +224,12 @@ def run_check(config, now=time.time) -> dict:
                 "verified_at": _iso(verified_at),
                 "certificate_current": leaf_since is not None and verified_at >= leaf_since,
             }
+        elif config.loopback_only:
+            stage = _pending("loopback_bind", local)
+        elif not locality.known:
+            stage = _pending("locality_unknown", local)
         else:
-            if config.loopback_only:
-                reason = "loopback_bind"
-            elif not known:
-                reason = "locality_unknown"
-            else:
-                reason = "local_only" if local else "no_sign_in"
-            stage = {
-                "result": "pending",
-                "reason": reason,
-                "local_sign_ins": local,
-                "verified_at": None,
-                "certificate_current": None,
-            }
+            stage = _pending("local_only" if local else "no_sign_in", local)
         stages["external"] = stage
         report = _header(config) | {
             "checked_at": _iso(moment),
@@ -205,6 +245,7 @@ def run_check(config, now=time.time) -> dict:
                 "leaf_sha256": leaf,
                 "leaf_since": leaf_since,
                 "verified_at": verified_at,
+                "verified_peer": verified_peer,
                 "checked_at": moment,
                 "report": report,
             },
@@ -216,19 +257,13 @@ def run_status(config):
     """(report, stored check time or None)."""
     from . import state
 
-    prior = state.load(config)
+    prior = None if config.state_dir is None else state.load(config)
     if prior is not None:
-        return prior["report"], prior.get("checked_at")
+        return prior["report"], prior["checked_at"]
     stages = {"config": {"result": "ok", "code": None}}
     for name in LOCAL_STAGES[1:]:
         stages[name] = {"result": "skipped", "code": None}
-    stages["external"] = {
-        "result": "pending",
-        "reason": "no_sign_in",
-        "local_sign_ins": 0,
-        "verified_at": None,
-        "certificate_current": None,
-    }
+    stages["external"] = _pending("state_dir_unset" if config.state_dir is None else "no_sign_in")
     return _header(config) | {
         "checked_at": None,
         "stages": stages,
@@ -241,14 +276,16 @@ def render(report: dict, config, stored_at=None, now=time.time) -> str:
     listen = report["listen"]
     trust = report["trust"]
     lines = []
-    if report["checked_at"] is None:
+    if report["checked_at"] is None and config.state_dir is None:
+        lines.append("TeamUp HTTPS ingress: no stored result.")
+        lines.append("TEAMUP_HTTPS_STATE_DIR is not set, so check results are not kept.")
+    elif report["checked_at"] is None:
         lines.append("TeamUp HTTPS ingress: no check has run for this configuration.")
         lines.append("Run the check command first.")
     elif stored_at is not None:
-        lines.append(
-            f"TeamUp HTTPS ingress: last check at {report['checked_at']} "
-            f"({_age(now() - stored_at)})"
-        )
+        age = _age(now() - stored_at)
+        lines.append(f"TeamUp HTTPS ingress: STORED RESULT from {age} ({report['checked_at']})")
+        lines.append("Nothing was probed now. Run check for the current state.")
     else:
         lines.append(f"TeamUp HTTPS ingress: checked at {report['checked_at']}")
     lines.append("")
@@ -276,7 +313,8 @@ def render(report: dict, config, stored_at=None, now=time.time) -> str:
         stage = stages[name]
         if stage["result"] == "failed":
             lines.append(f"  {name:<12} FAILED  {stage['code']}")
-            advice = ADVICE[stage["code"]].format(**values, path=stage.get("path", ""))
+            template = ADVICE.get(stage["code"], "See the contract for this code.")
+            advice = template.format(**values, path=stage.get("path", ""))
             lines.append(f"  {'':<12} {advice}")
             continue
         note = ""
@@ -302,8 +340,9 @@ def render(report: dict, config, stored_at=None, now=time.time) -> str:
             f"Outside sign-in:    VERIFIED{suffix}. Last seen at {external['verified_at']} "
             "from an address that is not this host's."
         )
-    elif report["checked_at"] is not None:
-        text = PENDING[external["reason"]].format(count=external["local_sign_ins"])
+    elif report["checked_at"] is not None or config.state_dir is None:
+        template = PENDING.get(external.get("reason"), PENDING["no_sign_in"])
+        text = template.format(count=external.get("local_sign_ins", 0))
         lines.append(f"Outside sign-in:    PENDING. {text}")
     if report["checked_at"] is not None:
         failures = [name for name in LOCAL_STAGES if stages[name]["result"] == "failed"]
@@ -336,6 +375,7 @@ def main(argv=None) -> int:
     for name, text in (
         ("check", "Probe the backend, the certificate, the listener and the route now."),
         ("status", "Print the result of the last check without connecting to anything."),
+        ("reset", "Forget the stored result and any outside sign-in seen so far."),
     ):
         command = commands.add_parser(name, help=text, description=text)
         command.add_argument(
@@ -373,17 +413,27 @@ def main(argv=None) -> int:
     from . import state
 
     stored_at = None
-    if args.command == "check":
-        try:
-            report = run_check(config)
-        except state.StateBusy:
+    try:
+        if args.command == "reset":
+            if config.state_dir is None:
+                print("TEAMUP_HTTPS_STATE_DIR is not set, so nothing is stored.")
+                return 0
+            with state.locked(config):
+                removed = state.reset(config)
             print(
-                "state_busy: another check holds the state directory. Try again.",
-                file=sys.stderr,
+                "The stored result was removed. The next check starts again and only "
+                "sign-ins after it count."
+                if removed
+                else "Nothing was stored."
             )
-            return 1
-    else:
-        report, stored_at = run_status(config)
+            return 0
+        if args.command == "check":
+            report = run_check(config)
+        else:
+            report, stored_at = run_status(config)
+    except state.StateBusy:
+        print("state_busy: another check holds the state directory. Try again.", file=sys.stderr)
+        return 1
     if args.json:
         print(json.dumps(report, indent=2))
     else:

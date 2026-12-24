@@ -46,7 +46,7 @@ class Config:
     upstream_port: int
     trust: str
     ca: Path | None
-    state_dir: Path
+    state_dir: Path | None
     local_peers: tuple
 
     @property
@@ -140,7 +140,9 @@ def _bind(values) -> str:
     return str(address)
 
 
-def _state_dir(values) -> Path:
+def _state_dir(values) -> Path | None:
+    if "TEAMUP_HTTPS_STATE_DIR" not in values:
+        return None
     path = _path(values, "TEAMUP_HTTPS_STATE_DIR")
     try:
         info = os.lstat(path)

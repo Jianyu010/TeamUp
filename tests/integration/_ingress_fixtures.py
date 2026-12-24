@@ -35,23 +35,31 @@ def _usage(**enabled):
     return x509.KeyUsage(**{name: enabled.get(name, False) for name in names})
 
 
-def authority(common_name="TeamUp ingress test CA"):
+def authority(common_name="TeamUp ingress test CA", issuer=None, path_length=0):
+    """A root CA, or with ``issuer`` (a key and certificate pair) an intermediate CA."""
     key = ec.generate_private_key(ec.SECP256R1())
     now = datetime.datetime.now(datetime.UTC)
-    certificate = (
+    signer, issuer_name = (key, _name(common_name)) if issuer is None else (
+        issuer[0], issuer[1].subject,
+    )
+    builder = (
         x509.CertificateBuilder()
         .subject_name(_name(common_name))
-        .issuer_name(_name(common_name))
+        .issuer_name(issuer_name)
         .public_key(key.public_key())
         .serial_number(x509.random_serial_number())
         .not_valid_before(now - datetime.timedelta(days=1))
         .not_valid_after(now + datetime.timedelta(days=30))
-        .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+        .add_extension(x509.BasicConstraints(ca=True, path_length=path_length), critical=True)
         .add_extension(_usage(key_cert_sign=True, crl_sign=True), critical=True)
         .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
-        .sign(key, hashes.SHA256())
     )
-    return key, certificate
+    if issuer is not None:
+        builder = builder.add_extension(
+            x509.AuthorityKeyIdentifier.from_issuer_public_key(signer.public_key()),
+            critical=False,
+        )
+    return key, builder.sign(signer, hashes.SHA256())
 
 
 def leaf(ca, names=(HOST,), starts=-1, ends=30, authority_key_identifier=True):

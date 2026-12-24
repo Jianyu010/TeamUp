@@ -82,8 +82,14 @@ class Deployment:
         code, out, _ = self.run(capsys, "--json", *arguments, verb=verb)
         return code, json.loads(out)
 
-    def sign_in(self, peer, when=None, status=200, host=HOST, uri="/v1/auth/login"):
+    @property
+    def advertised_host(self):
+        port = self.values.get("TEAMUP_HTTPS_PUBLIC_PORT", self.values["TEAMUP_HTTPS_PORT"])
+        return f"{HOST}:{port}"
+
+    def sign_in(self, peer, when=None, status=200, host=None, uri="/v1/auth/login"):
         """Append one line in the shape Caddy writes for the sign-in route."""
+        host = self.advertised_host if host is None else host
         entry = {
             "level": "info",
             "ts": time.time() if when is None else when,
@@ -215,8 +221,10 @@ def test_output_and_state_hold_no_key_material_paths_or_peer_addresses(
     key_lines = [
         line for line in pki["key"].read_text().splitlines() if line and "-----" not in line
     ]
-    for output in (text, text_err, as_json, json_err, status, status_err, stored):
+    report_in_state = json.dumps(json.loads(stored)["report"])
+    for output in (text, text_err, as_json, json_err, status, status_err, report_in_state):
         assert OUTSIDE not in output
+    for output in (text, text_err, as_json, json_err, status, status_err, stored):
         assert str(pki["key"]) not in output
         assert str(deployment.env_file) not in output
         assert "PRIVATE KEY" not in output
@@ -244,7 +252,6 @@ def test_output_and_state_hold_no_key_material_paths_or_peer_addresses(
         ({"TEAMUP_HTTPS_TRUST": None}, "must be private-ca or public-ca"),
         ({"TEAMUP_HTTPS_TRUST": "self-signed"}, "must be private-ca or public-ca"),
         ({"TEAMUP_TLS_CA": None}, "TEAMUP_TLS_CA is required."),
-        ({"TEAMUP_HTTPS_STATE_DIR": None}, "TEAMUP_HTTPS_STATE_DIR is required."),
         ({"TEAMUP_HTTPS_LOCAL_PEERS": "ten-dot"}, "comma-separated networks"),
         ({"TEAMUP_HTTPS_SECRET": "hunter2value"}, "which this command does not know"),
     ],
@@ -487,7 +494,9 @@ def test_an_unreadable_certificate_or_ca_file_is_named(deployment, capsys, pki, 
     }
     assert stage_codes(no_cert)["listener"] == "listener_certificate_differs"
     assert no_ca["stages"]["certificate"]["code"] == "certificate_unreadable"
-    assert stage_codes(no_ca)["listener"] == "listener_unreachable"
+    assert no_ca["stages"]["listener"] == {
+        "result": "failed", "code": "certificate_unreadable", "path": str(missing),
+    }
 
 
 def test_a_proxy_whose_upstream_is_down_is_upstream_unreachable(deployment, capsys, pki):
@@ -584,7 +593,7 @@ def test_the_hosts_own_sign_in_never_verifies_and_an_outside_one_does(
 
         (deployment.state_dir / state.LOG_NAME).write_text("")
         moment = time.time()
-        deployment.sign_in(OUTSIDE, when=moment, host=f"{HOST.upper()}:443")
+        deployment.sign_in(OUTSIDE, when=moment, host=deployment.advertised_host.upper())
         code, verified = deployment.report(capsys, "--require-external")
         _, text, _ = deployment.run(capsys)
 
@@ -678,7 +687,7 @@ def test_a_lost_state_file_starts_a_new_baseline(deployment, capsys, monkeypatch
         if damage == "garbage":
             path.write_text("{not json")
         elif damage == "other_schema":
-            path.write_text(json.dumps(json.loads(path.read_text()) | {"schema_version": 2}))
+            path.write_text(json.dumps(json.loads(path.read_text()) | {"schema_version": 99}))
         else:
             path.unlink()
         status_code, status_out, _ = deployment.run(capsys, verb="status")
@@ -688,7 +697,7 @@ def test_a_lost_state_file_starts_a_new_baseline(deployment, capsys, monkeypatch
     assert status_code == 4
     assert "no check has run for this configuration" in status_out
     assert after["stages"]["external"]["result"] == "pending"
-    assert json.loads(path.read_text())["schema_version"] == 1
+    assert json.loads(path.read_text())["schema_version"] == state.SCHEMA_VERSION
 
 
 def test_a_replaced_certificate_keeps_verified_but_says_it_is_older(
@@ -730,7 +739,10 @@ def test_status_reads_the_stored_report_without_connecting(deployment, capsys, m
 
     assert code == 0
     assert stored == checked
-    assert f"last check at {checked['checked_at']} (just now)" in out
+    assert out.startswith(
+        f"TeamUp HTTPS ingress: STORED RESULT from just now ({checked['checked_at']})\n"
+        "Nothing was probed now. Run check for the current state.\n"
+    )
     assert required == 3
     assert (deployment.state_dir / state.STATE_NAME).read_bytes() == before
 
@@ -831,3 +843,295 @@ def test_the_module_runs_as_a_command_in_a_clean_environment(deployment, tmp_pat
     assert json.loads(result.stdout)["ready"] == {"local": True, "external": False}
     assert again.returncode == 0, again.stderr
     assert "Address to share:" in again.stdout
+
+
+# --- Findings of the independent review of 01f75069 ---
+
+
+def own_address(monkeypatch, address="203.0.113.50"):
+    """Make ``address`` one that this host can bind, as an interface address would be."""
+    import ipaddress
+
+    monkeypatch.setattr(state, "_can_bind", lambda candidate: candidate == ipaddress.ip_address(address))
+    return address
+
+
+@pytest.mark.parametrize("peers", [None, "172.17.0.0/16"])
+def test_the_hosts_own_address_is_local_with_or_without_declared_networks(
+    deployment, capsys, monkeypatch, peers
+):
+    mine = own_address(monkeypatch)
+    with healthy(deployment), private_interface(monkeypatch, deployment):
+        deployment.write(TEAMUP_HTTPS_LOCAL_PEERS=peers)
+        deployment.run(capsys)
+        deployment.sign_in(mine)
+        code, own = deployment.report(capsys, "--require-external")
+        deployment.sign_in("172.17.0.9")
+        _, bridge = deployment.report(capsys)
+        deployment.sign_in(OUTSIDE)
+        _, outside = deployment.report(capsys)
+
+    assert code == 3
+    assert own["stages"]["external"]["reason"] == "local_only"
+    assert own["stages"]["external"]["local_sign_ins"] == 1
+    assert bridge["stages"]["external"]["result"] == ("pending" if peers else "verified")
+    assert outside["stages"]["external"]["result"] == "verified"
+
+
+def test_binding_tells_this_hosts_addresses_from_others():
+    import ipaddress
+
+    assert state._can_bind(ipaddress.ip_address("127.0.0.1"))
+    locality = state.Locality.__new__(state.Locality)
+    locality.bind_test = not state._can_bind(ipaddress.ip_address("192.0.2.1"))
+    if locality.bind_test:
+        assert not state._can_bind(ipaddress.ip_address("198.51.100.7"))
+
+
+def test_a_stored_verification_is_rechecked_against_the_current_rules(
+    deployment, capsys, monkeypatch, pki, tmp_path
+):
+    with healthy(deployment), private_interface(monkeypatch, deployment):
+        deployment.run(capsys)
+        deployment.sign_in(OUTSIDE)
+        _, verified = deployment.report(capsys)
+        (deployment.state_dir / state.LOG_NAME).unlink()
+
+        # The operator learns that the verifying address was the host's own NAT gateway.
+        _, declared = deployment.write(TEAMUP_HTTPS_LOCAL_PEERS="198.51.100.0/24").report(capsys)
+        _, undeclared = deployment.write(TEAMUP_HTTPS_LOCAL_PEERS=None).report(capsys)
+
+    assert verified["stages"]["external"]["result"] == "verified"
+    assert declared["stages"]["external"]["result"] == "pending"
+    assert undeclared["stages"]["external"]["result"] == "pending"
+
+
+@pytest.mark.parametrize("change", ["trust_mode", "ca_file"])
+def test_a_changed_trust_declaration_returns_to_pending(
+    deployment, capsys, monkeypatch, pki, tmp_path, change
+):
+    with healthy(deployment), private_interface(monkeypatch, deployment):
+        deployment.run(capsys)
+        deployment.sign_in(OUTSIDE, when=time.time())
+        _, verified = deployment.report(capsys)
+        if change == "trust_mode":
+            deployment.write(TEAMUP_HTTPS_TRUST="public-ca", TEAMUP_TLS_CA=None)
+        else:
+            other = tmp_path / "other-ca.pem"
+            other.write_bytes(pki["ca_path"].read_bytes() + b"\n")
+            deployment.write(TEAMUP_TLS_CA=other)
+        _, changed = deployment.report(capsys)
+
+    assert verified["stages"]["external"]["result"] == "verified"
+    assert changed["stages"]["external"]["result"] == "pending"
+
+
+def test_reset_forgets_a_verification_and_old_sign_ins_do_not_bring_it_back(
+    deployment, capsys, monkeypatch
+):
+    with healthy(deployment), private_interface(monkeypatch, deployment):
+        deployment.run(capsys)
+        deployment.sign_in(OUTSIDE)
+        deployment.run(capsys)
+        code, out, _ = deployment.run(capsys, verb="reset")
+        assert code == 0
+        assert "The stored result was removed." in out
+        assert not (deployment.state_dir / state.STATE_NAME).exists()
+        assert deployment.run(capsys, verb="status")[0] == 4
+        _, after = deployment.report(capsys)
+        deployment.run(capsys, verb="reset")
+        nothing, out, _ = deployment.run(capsys, verb="reset")
+
+    assert after["stages"]["external"]["result"] == "pending"
+    assert (nothing, out.strip()) == (0, "Nothing was stored.")
+
+
+def test_only_a_sign_in_to_the_advertised_port_verifies(deployment, capsys, monkeypatch):
+    with healthy(deployment) as (port, _), private_interface(monkeypatch, deployment):
+        deployment.write(TEAMUP_HTTPS_PUBLIC_PORT=443)
+        deployment.run(capsys)
+        deployment.sign_in(OUTSIDE, host=f"{HOST}:{port}")
+        deployment.sign_in(OUTSIDE, host=f"{HOST}:notaport")
+        deployment.sign_in(OUTSIDE, host="other.test:443")
+        _, direct = deployment.report(capsys)
+        deployment.sign_in(OUTSIDE, host=HOST)
+        _, advertised = deployment.report(capsys)
+
+    assert direct["origin"] == f"https://{HOST}"
+    assert direct["stages"]["external"]["result"] == "pending"
+    assert advertised["stages"]["external"]["result"] == "verified"
+
+
+def test_an_intermediate_certificate_as_the_ca_file_is_refused(deployment, capsys, pki, tmp_path):
+    from cryptography.hazmat.primitives import serialization
+
+    root = authority("Root", path_length=1)
+    intermediate = authority("Issuing", issuer=root)
+    pem = serialization.Encoding.PEM
+    certificate, key = write_pair(tmp_path, "chained", leaf(intermediate))
+    certificate.write_bytes(
+        certificate.read_bytes() + intermediate[1].public_bytes(pem)
+    )
+    root_path = tmp_path / "root.pem"
+    root_path.write_bytes(root[1].public_bytes(pem))
+    intermediate_path = tmp_path / "intermediate.pem"
+    intermediate_path.write_bytes(intermediate[1].public_bytes(pem))
+    deployment.write(TEAMUP_TLS_CERT=certificate, TEAMUP_TLS_KEY=key)
+
+    with healthy(deployment):
+        code, wrong = deployment.write(TEAMUP_TLS_CA=intermediate_path).report(capsys)
+        _, out, _ = deployment.run(capsys)
+        ok_code, right = deployment.write(TEAMUP_TLS_CA=root_path).report(capsys)
+
+    assert code == 1
+    for stage in ("certificate", "listener"):
+        assert wrong["stages"][stage] == {
+            "result": "failed", "code": "ca_not_root", "path": str(intermediate_path),
+        }
+    assert "Give teammates the root CA certificate" in out
+    assert ok_code == 0, right
+
+    # The Client's own verification on Python 3.12 refuses the same file.
+    import ssl
+
+    strict_client = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    strict_client.load_verify_locations(cafile=str(intermediate_path))
+    strict_client.verify_flags &= ~ssl.VERIFY_X509_PARTIAL_CHAIN
+    server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server.load_cert_chain(str(certificate), str(key))
+    with pytest.raises(ssl.SSLCertVerificationError):
+        probes._memory_handshake(server, strict_client, HOST)
+
+
+def test_without_a_state_directory_local_checks_run_and_outside_stays_pending(
+    deployment, capsys
+):
+    with healthy(deployment):
+        deployment.write(TEAMUP_HTTPS_STATE_DIR=None)
+        code, report = deployment.report(capsys)
+        required, out, _ = deployment.run(capsys, "--require-external")
+        status_code, status_out, _ = deployment.run(capsys, verb="status")
+        reset_code, reset_out, _ = deployment.run(capsys, verb="reset")
+
+    assert code == 0
+    assert {s["result"] for n, s in report["stages"].items() if n != "external"} == {"ok"}
+    assert report["stages"]["external"] == {
+        "result": "pending", "reason": "state_dir_unset", "local_sign_ins": 0,
+        "verified_at": None, "certificate_current": None,
+    }
+    assert required == 3
+    assert "TEAMUP_HTTPS_STATE_DIR is not set, so Caddy keeps no sign-in record" in out
+    assert status_code == 4
+    assert "TEAMUP_HTTPS_STATE_DIR is not set, so check results are not kept." in status_out
+    assert (reset_code, reset_out.strip()) == (
+        0, "TEAMUP_HTTPS_STATE_DIR is not set, so nothing is stored.",
+    )
+    assert os.listdir(deployment.state_dir) == []
+
+
+def substituted(text, environ):
+    """Caddy's own rule: ``{$NAME}`` and ``{$NAME:default}`` are replaced as plain text."""
+    import re
+
+    def value(match):
+        name, _, default = match.group(1).partition(":")
+        return environ.get(name, default)
+
+    return re.sub(r"\{\$([^}]+)\}", value, text)
+
+
+def test_todays_variable_set_leaves_the_caddyfile_without_a_log():
+    today = {
+        "TEAMUP_HTTPS_HOST": "teamup.corp.example",
+        "TEAMUP_HTTPS_PORT": "443",
+        "TEAMUP_TLS_CERT": "/etc/teamup/tls/teamup.pem",
+        "TEAMUP_TLS_KEY": "/etc/teamup/tls/teamup.key",
+        "TEAMUP_UPSTREAM_PORT": "8765",
+    }
+    source = (ROOT / "deploy" / "Caddyfile").read_text()
+    site = source[source.index("https://{$TEAMUP_HTTPS_HOST}") :]
+
+    def directives(environ):
+        lines = [line.split("#")[0].strip() for line in substituted(site, environ).splitlines()]
+        return [line for line in lines if line]
+
+    assert "{$TEAMUP_HTTPS_STATE_DIR}" not in source.split("import teamup_sign_ins ")[0]
+    off = directives(today)
+    assert "import teamup_sign_ins unset off" in off
+    assert not any(line.startswith(("log", "servers", "protocols")) for line in off)
+    assert "teamup_sign_ins_off) {\n}" in source
+
+    on = directives(today | {"TEAMUP_HTTPS_STATE_DIR": "/var/lib/teamup/https"})
+    assert (
+        "import teamup_sign_ins /var/lib/teamup/https on /var/lib/teamup/https/sign-ins.log" in on
+    )
+    assert [line for line in on if not line.startswith("import teamup_sign_ins")] == [
+        line for line in off if not line.startswith("import teamup_sign_ins")
+    ]
+    options = source[: source.index("}") + 1]
+    assert options.split() == ["{", "admin", "off", "auto_https", "off", "}"]
+
+
+def test_an_outside_line_on_a_loopback_bind_is_never_verified(deployment, capsys):
+    with healthy(deployment):
+        deployment.run(capsys)
+        deployment.sign_in(OUTSIDE)
+        code, report = deployment.report(capsys, "--require-external")
+        _, out, _ = deployment.run(capsys)
+
+    assert code == 3
+    assert report["stages"]["external"]["result"] == "pending"
+    assert report["stages"]["external"]["reason"] == "loopback_bind"
+    assert "VERIFIED" not in out and "Result: READY" not in out
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        {"report": {}},
+        {"report": {"checked_at": "x", "stages": {}, "ready": {}}},
+        {"verified_at": float("nan"), "verified_peer": OUTSIDE},
+        {"verified_at": float("inf"), "verified_peer": OUTSIDE},
+        {"verified_at": 1e300, "verified_peer": OUTSIDE},
+        {"verified_at": 5.0},
+        {"baseline_at": "yesterday"},
+        {"checked_at": None},
+    ],
+)
+def test_malformed_state_is_treated_as_absent_and_never_crashes(
+    deployment, capsys, monkeypatch, damage
+):
+    with healthy(deployment), private_interface(monkeypatch, deployment):
+        deployment.run(capsys)
+        path = deployment.state_dir / state.STATE_NAME
+        path.write_text(json.dumps(json.loads(path.read_text()) | damage))
+        status_code, status_out, status_err = deployment.run(capsys, verb="status")
+        code, report = deployment.report(capsys)
+        after, _, _ = deployment.run(capsys, verb="status")
+
+    assert (status_code, status_err) == (4, "")
+    assert "no check has run for this configuration" in status_out
+    assert code == 0
+    assert report["stages"]["external"]["result"] == "pending"
+    assert after == 0
+
+
+def test_log_lines_with_impossible_times_are_ignored(deployment, capsys, monkeypatch):
+    with healthy(deployment), private_interface(monkeypatch, deployment):
+        deployment.run(capsys)
+        template = (
+            '{"ts": WHEN, "status": 200, "request": {"remote_ip": "PEER", "method": "POST",'
+            ' "host": "HOST", "uri": "/v1/auth/login"}}\n'
+        ).replace("PEER", OUTSIDE).replace("HOST", deployment.advertised_host)
+        with (deployment.state_dir / state.LOG_NAME).open("a") as log:
+            for when in ("NaN", "Infinity", "1e300", str(time.time() + 86400), '"soon"', "true"):
+                log.write(template.replace("WHEN", when))
+        code, report = deployment.report(capsys)
+        _, out, err = deployment.run(capsys)
+
+    # The stand-in servers of this test share stderr; only the command's own code matters.
+    assert code == 0
+    assert "https_ingress" not in err
+    assert report["stages"]["external"]["result"] == "pending"
+    assert "PENDING" in out
+

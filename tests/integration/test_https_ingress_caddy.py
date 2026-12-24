@@ -12,6 +12,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -159,17 +160,46 @@ def test_the_port_defaults_to_443_and_an_empty_port_is_rejected(site):
     assert empty.stderr
 
 
-def test_the_state_directory_is_required_and_http3_and_trusted_proxies_are_off(site):
-    for value in (None, ""):
-        rejected = adapted(site, TEAMUP_HTTPS_STATE_DIR=value)
-        assert rejected.returncode != 0, rejected.stdout
-        assert rejected.stderr
-
-    config = json.loads(adapted(site).stdout)
+def test_todays_variable_set_still_adapts_and_serves_what_it_served_before(site):
+    """An upgraded deployment that sets nothing new gets no log and no protocol change."""
+    today = adapt_caddyfile(
+        {
+            "TEAMUP_HTTPS_HOST": "localhost",
+            "TEAMUP_HTTPS_PORT": "8443",
+            "TEAMUP_TLS_CERT": str(site.cert),
+            "TEAMUP_TLS_KEY": str(site.key),
+            "TEAMUP_UPSTREAM_PORT": "8765",
+        }
+    )
+    assert today.returncode == 0, today.stderr
+    config = json.loads(today.stdout)
+    assert set(config) == {"admin", "apps"}
     (server,) = config["apps"]["http"]["servers"].values()
-    assert server["protocols"] == ["h1", "h2"]
-    assert "trusted_proxies" not in server
-    assert "client_ip_headers" not in server
+    assert set(server) == {"listen", "routes", "automatic_https", "tls_connection_policies"}
+    assert server["listen"] == ["127.0.0.1:8443"]
+
+    opted_in = json.loads(adapted(site, TEAMUP_HTTPS_PORT="8443").stdout)
+    (logged,) = opted_in["apps"]["http"]["servers"].values()
+    assert opted_in["logging"]["logs"]["log0"]["writer"] == {
+        "output": "file",
+        "filename": f"{site.state_dir}/sign-ins.log",
+        "mode": "0600",
+        "roll_size_mb": 1,
+        "roll_keep": 2,
+        "roll_gzip": False,
+    }
+    for name in ("protocols", "trusted_proxies", "client_ip_headers"):
+        assert name not in logged
+    assert logged["listen"] == server["listen"]
+    assert logged["tls_connection_policies"] == server["tls_connection_policies"]
+    # The opt-in adds only the log and its skip rule in front of the same routes.
+    assert json.dumps(server["routes"][0]["handle"][0]["routes"][-2:]) in json.dumps(
+        logged["routes"][0]["handle"][0]["routes"][-2:]
+    )
+
+    empty = adapted(site, TEAMUP_HTTPS_STATE_DIR="")
+    assert empty.returncode != 0, empty.stdout
+    assert empty.stderr
 
 
 def test_a_real_client_sign_in_through_caddy_is_seen_as_local_and_stays_pending(site, capsys):
@@ -221,7 +251,8 @@ def test_a_real_client_sign_in_through_caddy_is_seen_as_local_and_stays_pending(
                 assert oct(log.stat().st_mode & 0o777) == "0o600"
 
                 config = configuration.load(site.env_file, {})
-                assert state.read_evidence(config, 0) == ([], 1)
+                found = state.read_evidence(config, 0, time.time(), state.Locality(config))
+                assert found == ([], 1)
                 code, after = site.check(capsys, "--require-external")
 
     assert code == 3
