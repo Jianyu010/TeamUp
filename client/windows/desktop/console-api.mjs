@@ -34,6 +34,18 @@ const focusedTools={
     Number.isInteger(body.seconds)&&body.seconds>=1&&body.seconds<=3600
     &&typeof body.expected_expires_at==='string'&&timestamp.test(body.expected_expires_at)},
 };
+const finishStates=new Set(['unsupported_capability','command_not_sent','command_outcome_unknown',
+  'command_pending','command_blocked','command_result_unavailable']);
+const outcomes=['completed','stale','superseded'];
+function validFinish(body) {
+  if(body===null||typeof body!=='object'||Array.isArray(body))return false;
+  const {outcome,outcome_reason:reason,expected_version:version,...rest}=body;
+  if(Object.keys(rest).length)return false;
+  if('outcome' in body&&!outcomes.includes(outcome))return false;
+  if('outcome_reason' in body&&(!text(reason,500)||!('outcome' in body)))return false;
+  if('expected_version' in body&&!(Number.isSafeInteger(version)&&version>=1))return false;
+  return !['stale','superseded'].includes(outcome)||('outcome_reason' in body&&'expected_version' in body);
+}
 const attempt=async run=>{
   try {
     return {state:ready,...await run()};
@@ -84,7 +96,7 @@ export function makeConsoleApi(mcp, { memberId }) {
   }
   const call=async(name,args)=>(await mcp([[name,args]]))[0];
   const progressIds=new Map();
-  return async (method,url,readBody) => {
+  return async (method,url,readBody,hasBody=false) => {
     const path=url.pathname;
     const params=url.searchParams;
     // This MCP-only bridge has no private share operation. Do not query the catalog or read a secret.
@@ -179,6 +191,19 @@ export function makeConsoleApi(mcp, { memberId }) {
         key=JSON.stringify([roomId,taskId,note]);
         if(!progressIds.has(key))progressIds.set(key,randomUUID());
         Object.assign(args,{note,client_progress_id:progressIds.get(key)});
+      }
+      if(kind==='finish'&&hasBody) {
+        // How the task ended (client-console.md#finishing-with-an-outcome). A body that is
+        // present but wrong is refused; it is never sent as a plain finish.
+        const fields=await readBody();
+        if(!validFinish(fields))return {state:'invalid_request'};
+        Object.assign(args,fields);
+        try {
+          return {state:ready,task:await call('teamup_finish_task',args)};
+        } catch(error) {
+          if(failureStates.has(error.code)||finishStates.has(error.code))return {state:error.code};
+          throw error;
+        }
       }
       const result=await call({join:'teamup_join_task',progress:'teamup_report_progress',finish:'teamup_finish_task'}[kind],args);
       if(key)progressIds.delete(key);

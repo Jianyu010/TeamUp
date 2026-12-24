@@ -26,7 +26,7 @@ if (typeof command !== 'string' || !isAbsolute(command) || !Array.isArray(args) 
 }
 const stateFile = join(profileDirectory, 'delivery.json');
 const token = randomBytes(32).toString('hex');
-const failureCode = /^(unauthorized|wrong_credentials|rate_limited|profile_unavailable|not_registered|forbidden|not_found|board_ack_required|conflict|member_retired|membership_changed|room_archived|room_has_live_children|invalid_peer|invalid_request|unavailable)(?::|\s)/;
+const failureCode = /^(unauthorized|wrong_credentials|rate_limited|profile_unavailable|not_registered|forbidden|not_found|board_ack_required|conflict|member_retired|membership_changed|room_archived|room_has_live_children|invalid_peer|invalid_request|unavailable|unsupported_capability|command_not_sent|command_outcome_unknown|command_pending|command_blocked|command_result_unavailable)(?::|\s)/;
 const writeStatus = {ready:200,unauthorized:401,wrong_credentials:401,not_registered:401,rate_limited:429,
   profile_unavailable:409,forbidden:403,not_found:404,board_ack_required:409,conflict:409,member_retired:409,
   membership_changed:409,room_archived:409,room_has_live_children:409,invalid_request:422,invalid_peer:422};
@@ -263,7 +263,7 @@ const app=createServer(async (req,res) => {
     if (!authorized(req) || (req.method==='POST' && req.headers.origin!==`http://${req.headers.host}`)) return json(res,403,{error:'请通过本机快捷方式打开'});
     if(url.pathname.startsWith('/api/')) {
       try {
-        const result=await consoleApi(req.method,url,()=>body(req,128*1024));
+        const result=await consoleApi(req.method,url,()=>body(req,128*1024),Number(req.headers['content-length'])>0);
         return json(res,req.method==='POST'?(writeStatus[result.state]??503):200,result);
       }
       catch { return json(res,503,{state:'unavailable'}); }

@@ -492,6 +492,45 @@ def test_a_close_another_process_claimed_is_not_reported_as_refused(tmp_path):
     asyncio.run(scenario())
 
 
+def test_the_callers_own_retry_alone_ends_a_queued_close(tmp_path):
+    """No reconnect retry runs: the caller's repeat of the request ends the stored close."""
+
+    async def scenario():
+        server = Unreachable()
+        queue_unsent_close(server)
+        target = {"room_id": ROOM, "task_id": TASK}
+        socket_path = tmp_path / "client.sock"
+        with open_room_store(socket_path) as store, pytest.raises(ClientError):
+            await server.client(store).execute(Binding(), "finish_task", {**target, **CLOSE})
+        server.offline = False
+        server.task_outcomes = False
+        with open_room_store(socket_path) as store:
+            with pytest.raises(ClientError) as refused:
+                await server.client(store).execute(Binding(), "finish_task", {**target, **CLOSE})
+            assert refused.value.code == "unsupported_capability"
+            assert not server.attempts
+        # After a restart the close no longer holds the room's queue, and it is not
+        # waiting to be replayed: another command goes straight out.
+        with open_room_store(socket_path) as store:
+            client = server.client(store)
+            assert await client.execute(Binding(), "finish_task", target) == server.task
+            assert len(server.attempts) == 1 and "outcome" not in server.attempts[0]["parameters"]
+            with pytest.raises(ClientError) as again:
+                await client.execute(Binding(), "finish_task", {**target, **CLOSE})
+            assert again.value.code == "unsupported_capability"
+        # Once the Server records outcomes the same request is a new command.
+        server.task_outcomes = True
+        with open_room_store(socket_path) as store:
+            await server.client(store).retry_pending(Binding())
+            assert len(server.attempts) == 1
+            assert await server.client(store).execute(
+                Binding(), "finish_task", {**target, **CLOSE}
+            ) == server.task
+        assert server.attempts[1]["parameters"]["outcome"] == CLOSE["outcome"]
+
+    asyncio.run(scenario())
+
+
 def test_the_reconnect_retry_alone_ends_a_queued_close(tmp_path):
     async def scenario():
         server = Unreachable()
@@ -541,6 +580,63 @@ def test_a_sent_close_of_unknown_outcome_is_blocked_not_resent(tmp_path):
                 await server.client(store).execute(Binding(), "finish_task", {**target, **CLOSE})
             assert unknown.value.code == "command_outcome_unknown"
         assert [("outcome" in attempt["parameters"]) for attempt in server.attempts] == [True, False]
+
+    asyncio.run(scenario())
+
+
+def test_after_an_unknown_outcome_the_same_close_is_retried_before_anything_else(tmp_path):
+    """room-tasks.md: retry the same close first; a blocked one needs a changed request."""
+
+    async def scenario():
+        server = Server()
+        server.commands += ["finish_task", "ack_board"]
+        server.task_outcomes = True
+        server.fail_after_commit = True
+        target = {"room_id": ROOM, "task_id": TASK}
+        socket_path = tmp_path / "client.sock"
+        with open_room_store(socket_path) as store:
+            client = server.client(store)
+            with pytest.raises(ClientError) as lost:
+                await client.execute(Binding(), "finish_task", {**target, **CLOSE})
+            assert lost.value.code == "command_outcome_unknown"
+            # The unsettled close holds the room's queue: anything else is refused first.
+            for other in (
+                ("ack_board", {"room_id": ROOM, "version": 3}),
+                ("finish_task", {**target, **CLOSE, "outcome_reason": "Reworded"}),
+            ):
+                with pytest.raises(ClientError) as held:
+                    await client.execute(Binding(), *other)
+                assert held.value.code == "command_pending"
+            assert len(server.attempts) == 1
+            # The same close again settles it, and then the queue moves.
+            assert await client.execute(Binding(), "finish_task", {**target, **CLOSE}) == server.task
+            assert await client.execute(
+                Binding(), "ack_board", {"room_id": ROOM, "version": 3}
+            ) == {"version": 3}
+
+        # A close that ends blocked answers unknown for that exact request for good.
+        blocked = Server()
+        blocked.commands.append("finish_task")
+        blocked.task_outcomes = True
+        blocked.fail_after_commit = True
+        socket_path = tmp_path / "blocked.sock"
+        with open_room_store(socket_path) as store, pytest.raises(ClientError):
+            await blocked.client(store).execute(Binding(), "finish_task", {**target, **CLOSE})
+        blocked.task_outcomes = False
+        with open_room_store(socket_path) as store, pytest.raises(ClientError):
+            await blocked.client(store).execute(Binding(), "finish_task", {**target, **CLOSE})
+        blocked.task_outcomes = True
+        with open_room_store(socket_path) as store:
+            client = blocked.client(store)
+            for _ in range(2):
+                with pytest.raises(ClientError) as unknown:
+                    await client.execute(Binding(), "finish_task", {**target, **CLOSE})
+                assert unknown.value.code == "command_outcome_unknown"
+            assert len(blocked.attempts) == 1
+            # A changed request is a new command and goes out.
+            changed = {**target, **CLOSE, "outcome_reason": "Still nobody on this"}
+            assert await client.execute(Binding(), "finish_task", changed) == blocked.task
+            assert blocked.attempts[1]["parameters"]["outcome_reason"] == "Still nobody on this"
 
     asyncio.run(scenario())
 
