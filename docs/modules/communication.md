@@ -73,7 +73,7 @@ This run does not establish native Windows behavior.
 
 The Client returns a boolean `secure_private` in `binding_status` for MCP callers. Native connections provide a private authority path through the trusted local host or HTTPS and report true. This describes transport support only. Each operation still requires current authorization. Treat omission by older Clients as unknown. Never downgrade a private operation to ordinary room text.
 
-When a profile disables private operations (see [Profile restriction](#profile-restriction-for-private-operations)), validated requests for DMs, invitations, invitation-based joins, private retention policy or explicitly private room creation (including linked rooms) fail with `private_transport_unavailable` before any upstream request. Invalid local credentials or malformed requests retain their existing errors. See [Collaboration requirements v1](../architecture/collaboration-parity-v1.md).
+When a profile disables private operations (see [Profile restriction](#profile-restriction-for-private-operations)), validated requests for DMs, invitations, invitation-based joins, private retention policy or explicitly private room creation (including linked rooms) fail with `private_transport_unavailable` before any upstream request for the operation. A Console that checks its account session makes that check first, and a confirmed revocation answers `session_revoked` instead; the check carries the account credential and nothing from the refused request (see the [answer order](client-console.md#answer-order-for-a-checked-write)). Invalid local credentials or malformed requests retain their existing errors. See [Collaboration requirements v1](../architecture/collaboration-parity-v1.md).
 
 ## Room arrivals
 

@@ -7,6 +7,8 @@ import httpx
 import pytest
 from teamup_client._console import ACCOUNT_READ_SECONDS, ConsoleSession, serve_console
 from teamup_client._console_cache import open_sign_outs
+from teamup_client._console_data import ConsoleReader
+from teamup_client._console_data import ConsoleSession as AgentSession
 from teamup_client.ipc import ClientError
 
 SIGNED_OUT = {"state": "sign_in_required", "reason": "session_revoked"}
@@ -352,3 +354,156 @@ def test_the_private_macos_listener_keeps_its_own_rules():
                 assert reader.checks == 0
 
     asyncio.run(scenario())
+
+
+ROOM = "247629c4-8e54-4d0e-8b25-7a8c43bf85b2"
+MEMBER = "93e57f02-b2d7-4145-a968-9f0b60319c71"
+OTHER = "1fb1fae4-88ac-4bb8-aec1-be36cb403825"
+AGENT = "9" * 64
+IN_ROOM = {"session": AGENT, "room": ROOM}
+SHARE = {**IN_ROOM, "expected_member": MEMBER}
+# Every write that a profile with private operations disabled refuses itself.
+PRIVATE_WRITES = [
+    ("/api/room-share-tokens", SHARE, {"client_request_id": OTHER}),
+    ("/api/room-share-tokens/revoke", SHARE, {"share_id": OTHER}),
+    ("/api/room-share-tokens/redeem", SHARE, {"share_token": f"tu1.{ROOM}." + "a" * 43}),
+    ("/api/room-invitations", IN_ROOM, {"member_id": OTHER, "client_request_id": "invite"}),
+    ("/api/room-invitations/revoke", IN_ROOM, {"invitation_id": OTHER}),
+    ("/api/child-rooms", IN_ROOM,
+     {"name": "Private", "client_request_id": "nested", "visibility": "private"}),
+    ("/api/room-trusted-pool/confirm", {"room": ROOM}, {"proposal_id": OTHER, "policy_revision": 1}),
+    ("/api/room-trusted-pool/reject", {"room": ROOM}, {"proposal_id": OTHER}),
+    ("/api/room-trusted-pool/update", {"room": ROOM}, {"policy_revision": 1}),
+    ("/api/room-visibility", {"room": ROOM}, {"policy_revision": 1, "visibility": "private"}),
+    ("/api/room-recover-leadership", {"room": ROOM}, {"member_id": OTHER}),
+    ("/api/room-revive", {"room": ROOM}, {"member_id": OTHER}),
+    ("/api/private-retention-approvals", {}, {"member_id": OTHER, "policy_digest": "digest"}),
+]
+PUBLIC_WRITE = ("/api/child-rooms", IN_ROOM, {"name": "Public", "client_request_id": "nested"})
+PRIVATE_IDS = [path.removeprefix("/api/") for path, _, _ in PRIVATE_WRITES]
+
+
+class Profile:
+    """The Client behind a real Console reader, recording everything meant for the Server."""
+
+    def __init__(self, *, secure_private):
+        self.secure_private = secure_private
+        self.answer = None
+        self.checks = 0
+        self.sent = []
+
+    async def verify_console_account(self, *, include_session_status=False):
+        assert include_session_status
+        self.checks += 1
+        if self.answer is not None:
+            raise self.answer
+
+    async def room_command(self, identity, method, params):
+        self.sent.append(("command", method))
+        return {}
+
+    async def console_account_post(self, path, body):
+        self.sent.append(("account", path))
+        return {}
+
+    async def request(self, method, path, token, *, query=None, body=None):
+        self.sent.append((method, path))
+        return {}
+
+    def reader(self):
+        agent = AgentSession(AGENT, "codex", "api", "member-token", 1, MEMBER)
+        return ConsoleReader(lambda: (agent,), self.request, self, secure_private=lambda _: True)
+
+
+def checked_console(kind, scenario, *, secure_private=False):
+    """Run against a checked Console: signed in on loopback, or attached to a headless Client."""
+    async def main():
+        profile = Profile(secure_private=secure_private)
+        reader = profile.reader()
+
+        async def sign_in(_username, _password, _scope):
+            return reader, None
+
+        console = (
+            serve_console(None, sign_in=sign_in) if kind == "signed-in"
+            else serve_console(reader, account_checked=True)
+        )
+        async with console as url:
+            base, token = url.split("/#")
+            async with httpx.AsyncClient(
+                base_url=base, trust_env=False, timeout=10,
+                headers={"Authorization": f"Bearer {token}", "Origin": base},
+            ) as client:
+                if kind == "signed-in":
+                    assert (await login(client)).json() == {"state": "ready"}
+                await asyncio.wait_for(scenario(client, profile), 15)
+
+    asyncio.run(main())
+
+
+CHECKED = pytest.mark.parametrize("kind", ["signed-in", "headless"])
+
+
+@CHECKED
+@pytest.mark.parametrize("path, params, body", PRIVATE_WRITES, ids=PRIVATE_IDS)
+def test_a_private_disabled_profile_refuses_private_writes_itself_while_the_server_is_away(
+    kind, path, params, body,
+):
+    """The profile's own refusal doesn't wait for a Server that can't answer (#675)."""
+    async def scenario(client, profile):
+        profile.answer = OSError("the Server is unreachable")
+        response = await client.post(path, params=params, json=body)
+        assert (response.status_code, response.json()) == (
+            503, {"state": "private_transport_unavailable"},
+        )
+        # The account-session check is the only thing the Console asked the Server.
+        assert (profile.checks, profile.sent) == (1, [])
+        assert (await client.get("/api/login")).json() == {"state": "ready"}
+
+    checked_console(kind, scenario)
+
+
+@CHECKED
+@pytest.mark.parametrize("path, params, body", PRIVATE_WRITES, ids=PRIVATE_IDS)
+def test_a_revocation_comes_before_the_profiles_own_refusal(kind, path, params, body):
+    async def scenario(client, profile):
+        profile.answer = revoked()
+        signed_out = SIGNED_OUT if kind == "signed-in" else {**SIGNED_OUT, "restore": "client_login"}
+        response = await client.post(path, params=params, json=body)
+        assert (response.status_code, response.json()) == (409, signed_out)
+        # Known to be revoked: an outage afterwards changes nothing.
+        profile.answer = OSError("the Server is unreachable")
+        response = await client.post(path, params=params, json=body)
+        assert (response.status_code, response.json()) == (409, signed_out)
+        assert (profile.checks, profile.sent) == (1, [])
+
+    checked_console(kind, scenario)
+
+
+@CHECKED
+def test_a_private_disabled_profile_still_holds_other_writes_while_the_server_is_away(kind):
+    async def scenario(client, profile):
+        profile.answer = OSError("the Server is unreachable")
+        path, params, body = PUBLIC_WRITE
+        response = await client.post(path, params=params, json=body)
+        assert (response.status_code, response.json()) == (503, {"state": "unavailable"})
+        response = await client.post(WAKE, json={"enabled": True})
+        assert (response.status_code, response.json()) == (503, {"state": "unavailable"})
+        assert (profile.checks, profile.sent) == (2, [])
+
+    checked_console(kind, scenario)
+
+
+@CHECKED
+@pytest.mark.parametrize("path, params, body", PRIVATE_WRITES, ids=PRIVATE_IDS)
+def test_a_profile_with_private_operations_holds_them_while_the_server_is_away(
+    kind, path, params, body,
+):
+    """Only a profile that refuses the write itself may answer without the Server."""
+    async def scenario(client, profile):
+        profile.answer = OSError("the Server is unreachable")
+        response = await client.post(path, params=params, json=body)
+        assert (response.status_code, response.json()) == (503, {"state": "unavailable"})
+        assert (profile.checks, profile.sent) == (1, [])
+
+    checked_console(kind, scenario, secure_private=True)

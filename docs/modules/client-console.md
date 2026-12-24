@@ -193,16 +193,31 @@ An account-based loopback Console, used by browsers and the Windows shell, check
 
 - **`session_revoked`** ends the human sign-in. `GET /api/login` answers 200 with `{"state":"sign_in_required","reason":"session_revoked"}`. It never answers 409, because the Windows launcher accepts only 200 and 404 from this route. Workspace, data and action routes answer 409 with the same body, and the renderer clears protected views. An answer already in progress is discarded, and a held write is neither applied nor sent. Nothing can change until someone signs in again. The computer's owner can still use the Client CLI or stop the Client.
 - **`session_expired`, or `unauthorized` from an older Server,** doesn't sign the Console out through this check. [#665](https://github.com/Jianyu010/TeamUp/issues/665) tracks what expiry should do.
-- **No answer from the Server** signs nobody out, and reads behave as before. Actions and turning wake on are refused as `unavailable`. Turning wake off is still accepted, unless the session is already known to be revoked.
+- **No answer from the Server** signs nobody out, and reads behave as before. Actions and turning wake on are refused as `unavailable`. Turning wake off is still accepted, unless the session is already known to be revoked. A private write that the profile refuses itself keeps its own answer, in the [order below](#answer-order-for-a-checked-write).
 - **Agents** are unaffected. Approved agent sessions, their credentials and wake keep running until the Server ends them, for example when an account is disabled.
 - **Signing in again** restores the Console without restarting the Client. The revoked state survives a Client restart, for the same profile only.
 
 Enrollment-key workspaces have no account session and don't change. The private macOS listener keeps its [own rules](#offline-workspace-on-macos). A Console attached to a headless Client follows the rules below ([#675](https://github.com/Jianyu010/TeamUp/issues/675)).
 
+#### Answer order for a checked write
+
+A checked Console is any Console that makes the account-session check: a signed-in browser or Windows Console, or one attached to a headless Client whose profile holds a saved account token. It answers a well-formed write by the first rule that applies:
+
+1. **`session_revoked`** when the check that started after the write arrived confirms a revocation, or the session is already known to be revoked. This comes first for every write, including the ones in rule 2.
+2. **`private_transport_unavailable`** when the profile [disables private operations](communication.md#profile-restriction-for-private-operations) and the write is one that such a profile always refuses itself. The answer doesn't depend on the Server, so it is the same when the check gets no answer. The writes are:
+   - creating, revoking and redeeming a room share (`POST /api/room-share-tokens`, `/revoke`, `/redeem`);
+   - sending and revoking an invitation (`POST /api/room-invitations`, `POST /api/room-invitations/revoke`), and accepting one that the request names by ID or token (`POST /api/room-invitations/accept`);
+   - creating a linked room with `visibility: private` (`POST /api/child-rooms`);
+   - the human-account routes `POST /api/room-trusted-pool/confirm`, `/reject` and `/update`, `POST /api/room-visibility`, `POST /api/room-recover-leadership`, `POST /api/room-revive` and `POST /api/private-retention-approvals`.
+3. **`unavailable`** when the check gets no answer, for every other write except turning wake off.
+4. Otherwise the write runs and gives its usual answer.
+
+For a write refused by rule 2 the Client sends the Server no request for the operation. A checked Console still makes the account-session check first, for this write as for any other, and a `login --renewable` Client may renew its account token when the check succeeds. Those requests carry the account credential and nothing from the write: no room, session, member, invitation or token. A Console that isn't checked sends nothing. Console DM routes are reads, so the read rules above apply to them, not this order.
+
 **Consoles attached to a headless Client** (started with `teamup-client login`, then `serve` without `--console`, and attached through `console-endpoint`):
 
 - Whenever the Client's profile holds a saved account token, the Console gains the same session-status check and the same response bodies as above, through the existing read and write checks (`reader.verify_console_account`): every read waits for a shared check no older than 5 seconds, and a write gets its own check that starts after the write arrives. Being checked is separate from being able to sign in: this Console has no sign-in callback, so its wake behavior stays explicit-only. `session_revoked` ends the Console exactly as it ends a signed-in one: `GET /api/login` answers 200 with the signed-out body, data and action routes answer 409 with the same body, an answer already in progress is discarded, and a held write is neither applied nor sent.
-- `session_expired`, an older Server's `unauthorized`, and no answer from the Server follow the existing rules above: nobody is signed out without a confirmed revocation, and writes are refused as `unavailable` while the Server can't be reached — which is new for this Console. A Client started with `login --renewable` needs no change: renewal keeps the same account token, so the session check already covers it, and the renewal loop stays as it is. Reads behave as before: the Client's own state, such as settings, connection and wake status, is still answered. Room data and maintenance notices answer `unavailable`, even if a local store has a copy; this Console has no preview route. `/api/retired` keeps its existing behavior: it reads only this computer's records of retired members, which is the Client's own state rather than room data.
+- `session_expired`, an older Server's `unauthorized`, and no answer from the Server follow the existing rules above: nobody is signed out without a confirmed revocation, and writes are refused as `unavailable` while the Server can't be reached — which is new for this Console. The [answer order](#answer-order-for-a-checked-write) applies here too: a private write that the profile refuses itself still answers `private_transport_unavailable`. A Client started with `login --renewable` needs no change: renewal keeps the same account token, so the session check already covers it, and the renewal loop stays as it is. Reads behave as before: the Client's own state, such as settings, connection and wake status, is still answered. Room data and maintenance notices answer `unavailable`, even if a local store has a copy; this Console has no preview route. `/api/retired` keeps its existing behavior: it reads only this computer's records of retired members, which is the Client's own state rather than room data.
 - The computer's owner restores the Console by running `teamup-client login` again **and restarting `teamup-client serve`**: the running process keeps the token it loaded at startup. Until then every route keeps answering `session_revoked`. Nothing saves the revoked state: after a restart the first read asks the Server before it answers, so a revoked token stays refused and a fresh login is never blocked by a stale record.
 - The signed-out page shows those two steps instead of a sign-in form, because `POST /api/login` on this Console answers `unavailable`. The existing `state` and `reason` values are unchanged, so the Windows launcher keeps reading this route. On this Console only, the signed-out body also carries `"restore": "client_login"`, and the page shows the two steps when it is present. Every other signed-out body is unchanged.
 - A profile with only an enrollment key and no account token is exempt from **this** account-session check: there is no account session to revoke. The exemption covers only the account-session revocation above. Member identity changes and released bindings still refuse the data routes, which use member tokens, exactly as before.
@@ -514,8 +529,12 @@ display name of their source profile, so the join confirmation can distinguish
 profiles. This display field never selects a backend or authorizes an operation.
 
 A profile with private operations disabled returns `private_transport_unavailable`
-for each well-formed share request before session lookup. This applies even
-when Native hides the session inventory.
+for each well-formed share request before it looks up the local session, and it
+sends the Server no share request. This applies even when Native hides the
+session inventory, and when the Server can't be reached. On a checked Console the
+account-session check still comes first, and a confirmed revocation answers
+`session_revoked` instead: see the
+[answer order](#answer-order-for-a-checked-write).
 
 Share requests require both an explicit true profile-level private-path flag and
 a positive check for the selected session. Missing or indeterminate flags deny

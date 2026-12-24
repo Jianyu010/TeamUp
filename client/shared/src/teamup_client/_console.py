@@ -1109,6 +1109,7 @@ class Handler(BaseHTTPRequestHandler):
         self._reader = session.reader
         self._secret = secret
         self._disables_wake = False
+        self._refused_locally = False
         self._body_consumed = False
         self._body_bytes_read = 0
         self._rejected_body_incomplete = False
@@ -1217,6 +1218,10 @@ class Handler(BaseHTTPRequestHandler):
     def _guarded(self):
         """Whether this request needs the browser and Windows account session check."""
         return self._loopback_host is None and self._session.account_checked
+
+    def _private(self, *, explicit=False):
+        """Note a private write: a profile that disables them answers it without the Server."""
+        self._refused_locally = self._reader.private_operations_disabled(explicit=explicit)
 
     def _signed_out(self):
         if self._guarded():
@@ -1396,7 +1401,8 @@ class Handler(BaseHTTPRequestHandler):
                     )
                 if operation is not None and self._guarded():
                     operation = self._session.loopback_write(
-                        self._reader, operation, without_server=self._disables_wake,
+                        self._reader, operation,
+                        without_server=self._disables_wake or self._refused_locally,
                     )
         except (KeyError, TypeError, ValueError, RecursionError, OSError):
             self._json(400, {"state": "invalid_request"})
@@ -1508,6 +1514,7 @@ class Handler(BaseHTTPRequestHandler):
                 or ("username" in body and not is_string(body["username"], 64))
             ):
                 raise ValueError
+            self._private(explicit=True)
             return self._reader.room_shares(
                 params["session"], params["expected_member"], params["room"], body,
             )
@@ -1517,6 +1524,8 @@ class Handler(BaseHTTPRequestHandler):
             self._focused_room_scope(params)
             body = self._action_body(required=True)
             self._validate_focused_room_write(path, body)
+            if path == "/api/room-invitations" or body.get("visibility") == "private":
+                self._private()
             return self._reader.focused_room_write(
                 params["session"], params["room"], FOCUSED_ROOM_WRITES[path], body
             )
@@ -1527,6 +1536,7 @@ class Handler(BaseHTTPRequestHandler):
             body = self._action_body(required=True)
             if set(body) != {"invitation_id"} or not is_uuid(body["invitation_id"]):
                 raise ValueError
+            self._private()
             return self._reader.revoke_room_invitation(
                 params["session"], params["room"], body["invitation_id"]
             )
@@ -1542,6 +1552,8 @@ class Handler(BaseHTTPRequestHandler):
                 or ("invitation_token" in body and not is_string(body["invitation_token"], 256))
             ):
                 raise ValueError
+            if body:
+                self._private()
             return self._reader.accept_room_invitation(
                 params["session"], params["room"], body
             )
@@ -1566,6 +1578,7 @@ class Handler(BaseHTTPRequestHandler):
                 "add_owner_ids": body.get("add_owner_ids", []),
                 "remove_owner_ids": body.get("remove_owner_ids", []),
             }
+            self._private()
             return self._reader.confirm_trusted_pool(params["room"], body["proposal_id"], payload)
 
         if path == "/api/room-trusted-pool/reject":
@@ -1575,6 +1588,7 @@ class Handler(BaseHTTPRequestHandler):
             body = self._action_body(required=True)
             if set(body) != {"proposal_id"} or not is_uuid(body["proposal_id"]):
                 raise ValueError
+            self._private()
             return self._reader.reject_trusted_pool_proposal(params["room"], body["proposal_id"])
 
         if path == "/api/room-trusted-pool/update":
@@ -1595,6 +1609,7 @@ class Handler(BaseHTTPRequestHandler):
                 "add_owner_ids": body.get("add_owner_ids", []),
                 "remove_owner_ids": body.get("remove_owner_ids", []),
             }
+            self._private()
             return self._reader.update_trusted_pool(params["room"], payload)
 
         if path == "/api/room-visibility":
@@ -1631,6 +1646,7 @@ class Handler(BaseHTTPRequestHandler):
                 )
             ):
                 raise ValueError
+            self._private()
             return self._reader.update_room_visibility(params["room"], body)
 
         if path == "/api/room-recover-leadership":
@@ -1645,6 +1661,7 @@ class Handler(BaseHTTPRequestHandler):
                 or ("leadership_epoch" in body and body["leadership_epoch"] is not None and not is_integer(body["leadership_epoch"], 1))
             ):
                 raise ValueError
+            self._private()
             return self._reader.recover_room_leadership(params["room"], body)
 
         if path == "/api/room-revive":
@@ -1659,6 +1676,7 @@ class Handler(BaseHTTPRequestHandler):
                 or ("client_request_id" in body and not is_string(body["client_request_id"], 128))
             ):
                 raise ValueError
+            self._private()
             return self._reader.revive_private_room(params["room"], body)
 
         if path == "/api/private-retention-approvals":
@@ -1672,6 +1690,7 @@ class Handler(BaseHTTPRequestHandler):
                 or not is_string(body["policy_digest"], 128)
             ):
                 raise ValueError
+            self._private()
             return self._reader.approve_private_retention(body)
 
         parts = path.split("/")
