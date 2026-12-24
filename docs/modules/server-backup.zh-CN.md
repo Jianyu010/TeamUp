@@ -27,9 +27,12 @@
   `private_path_acl_unsafe` 这样的类别，运行 `teamup-server verify --path <root>` 查看原因。
   管理员在未提升权限时创建的目录归该管理员的个人账户所有，因此即使之后收紧了权限条目，
   以另一个账户运行的 Server 仍会在那里被拒绝。迁移后仍归旧账户所有的用户配置目录也是如此。
-  用 `icacls <parent> /setowner <account>` 把目录交给受信任的所有者。Windows 上的独立运维人员
+  用 `icacls <parent> /setowner <account>` 把目录交给受信任的所有者。
+  把目录交给自己以外的账户需要提升权限的命令行；只为这一条命令提升权限，执行后关闭该窗口。
+  Windows 上的独立运维人员
   需同时安装 `teamup_server` 包；POSIX receiver 不需要。
-  不要以提升权限运行：新文件可能归 `Administrators` 所有而被拒绝。服务账户配置在具备
+  不要以提升权限运行 `provision`、`verify` 或 Server：它们创建的目录和文件可能归 `Administrators`
+  而不是你的账户所有，仅所有者可访问的检查会拒绝它们。服务账户配置在具备
   “提升权限 + 第二账户”实测证据前暂缓，本文不将其列为受支持路径。
 - **仅所有者可访问。** 只允许所有者 SID 访问；拒绝 `SYSTEM`、`Administrators`、
   `Users` 及其他任何 trustee，包括继承和仅继承的授权。DACL 缺失、为 null 或不可读、

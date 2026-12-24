@@ -38,10 +38,13 @@ This section states only how backup, restore and migration fit that policy.
   account is refused there even after the entries are restricted. The same
   happens to a profile still owned by an old account after a migration. Give
   the folder to a trusted owner with `icacls <parent> /setowner <account>`.
+  Giving a folder to an account other than your own needs an elevated prompt.
+  Elevate for that one command only, then close the prompt.
   Standalone Windows operators install the `teamup_server` package alongside
   the ops scripts; the POSIX receiver does not need it.
-  Do not run elevated: new files can then be owned by `Administrators` and
-  refused. Service-account provisioning is deferred until an elevated
+  Do not run `provision`, `verify` or the Server elevated: the folders and
+  files they create can then be owned by `Administrators` instead of your
+  account, and the owner-only check refuses them. Service-account provisioning is deferred until an elevated
   second-account test exists and is not documented as supported here.
 - **Owner-only access.** Only the owner SID may have access. `SYSTEM`,
   `Administrators`, `Users` and every other trustee are rejected, including
