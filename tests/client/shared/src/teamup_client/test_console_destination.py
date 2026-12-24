@@ -4,6 +4,7 @@ import asyncio
 import json
 import subprocess
 import sys
+from contextlib import AsyncExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -11,7 +12,7 @@ from threading import Thread
 from time import monotonic, sleep
 
 import httpx
-import pytest
+from teamup_client import _console
 from teamup_client._console import ConsoleSession, serve_console
 from teamup_client._console_cache import open_console_cache
 from teamup_client._console_data import ConsoleReader
@@ -87,7 +88,6 @@ def test_a_console_without_a_destination_answers_null_with_the_key_present():
     asyncio.run(scenario())
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="desktop private listener uses Unix sockets")
 def test_the_private_listener_reports_the_destination_signed_out_disconnected_and_offline(tmp_path):
     class Disconnected:
         """A managed connection the person has disconnected."""
@@ -108,16 +108,29 @@ def test_the_private_listener_reports_the_destination_signed_out_disconnected_an
             return reader, "scope", "cred", "owner"
 
         with open_console_cache(tmp_path / "client.sock") as cache:
-            async with serve_console(
-                None, sign_in=sign_in, desktop=True, remember_scope="scope", offline_cache=cache,
-                managed_connection=Disconnected(), destination=SSH,
-            ) as endpoint:
-                url, login_socket = endpoint.splitlines()
-                origin, token = url.split("/#")
+            session = ConsoleSession(
+                None, sign_in, "scope", cache, managed_connection=Disconnected(), destination=SSH,
+            )
+            async with serve_console(None, session=session) as url, AsyncExitStack() as stack:
+                token = url.split("/#")[1]
+                loop = asyncio.get_running_loop()
+                host = None
+
+                # The desktop's private listener is this handler given `loopback_host`,
+                # on a Unix socket where there is one. Served over TCP here, its
+                # request handling runs on Windows too.
+                def private_handler(*args, **kwargs):
+                    return _console.Handler(
+                        *args, loop=loop, session=session, secret=f"Bearer {token}".encode(),
+                        loopback_host=host, **kwargs,
+                    )
+
+                server = _console._BrowserListener(("127.0.0.1", 0), private_handler)
+                host = f"127.0.0.1:{server.server_port}"
+                await stack.enter_async_context(_console._running_listener(server))
+                origin = f"http://{host}"
                 headers = {"Authorization": "Bearer " + token, "Origin": origin}
-                async with httpx.AsyncClient(
-                    transport=httpx.AsyncHTTPTransport(uds=login_socket), base_url=origin, headers=headers,
-                ) as private:
+                async with httpx.AsyncClient(base_url=origin, headers=headers, trust_env=False) as private:
                     assert (await private.get("/api/connection")).json()["state"] == "disconnected"
                     # Signed out and disconnected.
                     assert (await private.get("/api/workspace")).status_code == 409
@@ -163,12 +176,12 @@ def _listen():
     return server, seen
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="uses a short Unix socket directory under /tmp")
 def test_a_running_client_shows_its_profile_and_never_sends_a_password_elsewhere():
     """The real Client: the panel's destination and the sign-in destination cannot differ."""
     shown, shown_seen = _listen()
     other, other_seen = _listen()
-    with TemporaryDirectory(prefix="tu-dest-", dir="/tmp") as temp:
+    # A short directory keeps the Client's Unix socket path within the address limit.
+    with TemporaryDirectory(prefix="tu-dest-", dir=None if sys.platform == "win32" else "/tmp") as temp:
         root = Path(temp).resolve()
         profile = root / "client.json"
 
@@ -177,7 +190,8 @@ def test_a_running_client_shows_its_profile_and_never_sends_a_password_elsewhere
                 "server_url": f"http://127.0.0.1:{port}", "socket_path": str(root / "client.sock"),
                 "bindings": [],
             })), encoding="utf-8")
-            profile.chmod(0o600)
+            if sys.platform != "win32":
+                profile.chmod(0o600)
 
         write(shown.server_port)
         process = subprocess.Popen(
