@@ -715,7 +715,7 @@ class Coordinator:
                     delay = 0.25
             except ClientError as exc:
                 rejected = exc.code in MEMBER_REJECTIONS
-                if exc.code == "not_registered" and session.member_id is not None:
+                if exc.code in ("not_registered", "unauthorized") and session.member_id is not None:
                     # The Server refused this member, so its reads end now instead of retrying.
                     self.bindings.suspend_binding(
                         session, inconsistent=session.inconsistent, retryable=False

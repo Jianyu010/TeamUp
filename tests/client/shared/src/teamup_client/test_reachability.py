@@ -322,7 +322,7 @@ def test_other_heartbeat_errors_keep_sending_the_report(tmp_path, monkeypatch, c
 
 
 @pytest.mark.parametrize("source", ["heartbeat", "inbox"])
-@pytest.mark.parametrize("code", ["not_registered", "unavailable"])
+@pytest.mark.parametrize("code", ["not_registered", "unauthorized", "unavailable"])
 def test_a_refused_member_is_not_reported_as_a_temporary_outage(
     tmp_path, monkeypatch, source, code
 ):
@@ -354,7 +354,7 @@ def test_a_refused_member_is_not_reported_as_a_temporary_outage(
             try:
                 await asyncio.wait_for(failed.wait(), 5)
                 await asyncio.sleep(0)
-                refused = code == "not_registered"
+                refused = code != "unavailable"
                 assert session.identity_ready.is_set() is not refused
                 assert console.console_inactive_read_errors() == ({"not_found"} if refused else set())
                 assert not console.console_read_interrupted(session_id, revision)
