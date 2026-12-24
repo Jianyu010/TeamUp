@@ -5,7 +5,10 @@ import {
   hasUnexplainedFinishedChange,
   openTaskLanes,
   roomCommandError,
+  quietTasks,
   shouldReloadFinished,
+  taskLastActivity,
+  taskOutcome,
   taskPanel,
 } from "../../../../../../client/shared/src/teamup_client/console/console-tasks.js";
 
@@ -199,6 +202,11 @@ test("shouldReloadFinished detects late-finished older tasks and fully-loaded co
 
 test("refreshFinished reloads so a late-finished older task inside the loaded range appears without re-entry", async () => {
   class FakeElement {
+    // The panel places its quiet filter beside the Finished button.
+    before(...nodes) {
+      this.precedingSiblings = [...(this.precedingSiblings ?? []), ...nodes];
+    }
+
     constructor(tag) {
       this.tagName = tag.toUpperCase();
       this.children = [];
@@ -455,6 +463,11 @@ test("refreshFinished reloads so a late-finished older task inside the loaded ra
 
 test("refreshFinished marks deep list (>100) stale instead of silently dropping unexplained count changes (F17)", async () => {
   class FakeElement {
+    // The panel places its quiet filter beside the Finished button.
+    before(...nodes) {
+      this.precedingSiblings = [...(this.precedingSiblings ?? []), ...nodes];
+    }
+
     constructor(tag) {
       this.tagName = tag.toUpperCase();
       this.children = [];
@@ -629,6 +642,11 @@ test("refreshFinished marks deep list (>100) stale instead of silently dropping 
 
 test("Finished replaces an N+ lower bound with the exact union count from /api/task-count", async () => {
   class FakeElement {
+    // The panel places its quiet filter beside the Finished button.
+    before(...nodes) {
+      this.precedingSiblings = [...(this.precedingSiblings ?? []), ...nodes];
+    }
+
     constructor(tag) {
       this.tagName = tag.toUpperCase();
       this.children = [];
@@ -808,4 +826,276 @@ test("Finished replaces an N+ lower bound with the exact union count from /api/t
   } finally {
     globalThis.document = prevDocument;
   }
+});
+
+// --- Task outcomes and quiet open tasks (room-tasks.md#task-outcomes) ---
+
+test("a finished task names how it ended only when the Server recorded an outcome", () => {
+  assert.deepEqual(taskOutcome({outcome: "completed", outcome_reason: null}),
+    {label: "Completed", reason: null});
+  assert.deepEqual(taskOutcome({outcome: "stale", outcome_reason: "No reply since March"}),
+    {label: "Closed as stale", reason: "No reply since March"});
+  assert.deepEqual(taskOutcome({outcome: "superseded", outcome_reason: "Replaced by #9"}),
+    {label: "Superseded", reason: "Replaced by #9"});
+  // Finished before outcomes existed, or by an older Client: never called completed.
+  assert.equal(taskOutcome({outcome: null, outcome_reason: null}), null);
+  assert.equal(taskOutcome({}), null);
+  // An outcome this Console does not know is not guessed at.
+  assert.equal(taskOutcome({outcome: "constructor"}), null);
+  assert.equal(taskOutcome({outcome: "abandoned", outcome_reason: "x"}), null);
+});
+
+test("last activity falls back to the timestamps an older Server sends", () => {
+  assert.equal(taskLastActivity({last_activity_at: "A", last_progress_at: "B", started_at: "C", created_at: "D"}), "A");
+  assert.equal(taskLastActivity({last_progress_at: "B", started_at: "C", created_at: "D"}), "B");
+  assert.equal(taskLastActivity({last_progress_at: null, started_at: "C", created_at: "D"}), "C");
+  assert.equal(taskLastActivity({last_progress_at: null, started_at: null, created_at: "D"}), "D");
+  assert.equal(taskLastActivity({}), null);
+});
+
+test("the quiet filter keeps open tasks with no activity for at least the chosen time", () => {
+  const now = Date.parse("2026-12-10T00:00:00Z");
+  const items = [
+    {task_id: "exact", last_activity_at: "2026-12-09T00:00:00Z"},
+    {task_id: "fresh", last_activity_at: "2026-12-09T00:00:01Z"},
+    {task_id: "old", created_at: "2026-11-01T00:00:00Z"},
+    {task_id: "progressed", created_at: "2026-11-01T00:00:00Z", last_progress_at: "2026-12-09T12:00:00Z"},
+    {task_id: "unknown"},
+  ];
+  assert.equal(quietTasks(items, 0, now), items);
+  assert.deepEqual(quietTasks(items, 86_400, now).map(({task_id}) => task_id), ["exact", "old"]);
+  assert.deepEqual(quietTasks(items, 604_800, now).map(({task_id}) => task_id), ["old"]);
+});
+
+class OutcomeElement {
+  constructor(tag) {
+    this.tagName = tag.toUpperCase();
+    this.children = [];
+    this.parentElement = null;
+    this.dataset = {};
+    this.className = "";
+    this.attributes = new Map();
+    this.listeners = new Map();
+    this.hidden = false;
+    this.isConnected = true;
+    this.value = "";
+    this.own = "";
+  }
+
+  set textContent(value) {
+    this.children = [];
+    this.own = String(value);
+  }
+
+  // Like the DOM: an element's text is its own plus its descendants'.
+  get textContent() {
+    return this.own + this.children
+      .map((child) => (typeof child === "string" ? child : child.textContent)).join("");
+  }
+
+  get childElementCount() {
+    return this.children.filter((child) => typeof child === "object").length;
+  }
+
+  append(...nodes) {
+    for (const node of nodes) {
+      if (typeof node === "object" && node !== null) node.parentElement = this;
+      this.children.push(node);
+    }
+  }
+
+  before(...nodes) {
+    this.precedingSiblings = [...(this.precedingSiblings ?? []), ...nodes];
+  }
+
+  replaceChildren(...nodes) {
+    this.children = [];
+    this.own = "";
+    this.append(...nodes);
+  }
+
+  remove() {
+    if (this.parentElement) {
+      this.parentElement.children = this.parentElement.children.filter((child) => child !== this);
+    }
+  }
+
+  setAttribute(name, value) { this.attributes.set(name, String(value)); }
+  removeAttribute(name) { this.attributes.delete(name); }
+
+  addEventListener(type, fn) {
+    this.listeners.set(type, [...(this.listeners.get(type) ?? []), fn]);
+  }
+
+  async dispatch(type) {
+    for (const fn of this.listeners.get(type) ?? []) await fn({currentTarget: this});
+  }
+
+  all(match) {
+    const hits = [];
+    const visit = (node) => {
+      for (const child of node.children) {
+        if (typeof child !== "object" || child === null) continue;
+        if (match(child)) hits.push(child);
+        visit(child);
+      }
+    };
+    visit(this);
+    return hits;
+  }
+
+  querySelector(selector) {
+    if (selector === '.task-lane[data-lane="Finished"] .task-list') {
+      return this.all((node) => node.dataset.lane === "Finished")[0]?.querySelectorAll(".task-list")[0] ?? null;
+    }
+    return this.querySelectorAll(selector)[0] ?? null;
+  }
+
+  querySelectorAll(selector) {
+    if (selector === "h3") return this.all((node) => node.tagName === "H3");
+    if (selector === "[data-task-key]") return this.all((node) => "taskKey" in node.dataset);
+    if (selector === "[data-task-member]") return this.all((node) => "taskMember" in node.dataset);
+    return this.all((node) => node.className.split(" ").includes(selector.slice(1)));
+  }
+}
+
+async function outcomePanel(run) {
+  const elements = new Map([
+    ["task-lanes", new OutcomeElement("div")],
+    ["task-status", new OutcomeElement("p")],
+    ["finished-tasks", new OutcomeElement("button")],
+    ["task-lane-nav", new OutcomeElement("nav")],
+  ]);
+  const previous = globalThis.document;
+  globalThis.document = {
+    getElementById: (id) => elements.get(id),
+    createElement: (tag) => new OutcomeElement(tag),
+    activeElement: null,
+  };
+  const day = 86_400_000;
+  const ago = (days) => new Date(Date.now() - days * day).toISOString();
+  const base = {
+    room_id: "room-1", description: null, version: 1, creator_member_id: "m1",
+    addressed_member_ids: [], participant_member_ids: [], visible_to: ["s1"],
+    assignment: null, stalled_since: null, started_at: null, last_progress_at: null,
+    finished_at: null, outcome: null, outcome_reason: null, finished_by_member_id: null,
+  };
+  const open = [
+    {...base, task_id: "new", task_number: "1", title: "Fresh idea", status: "open",
+      created_at: ago(0.5), last_activity_at: ago(0.5)},
+    {...base, task_id: "week", task_number: "2", title: "Forgotten survey", status: "open",
+      created_at: ago(9), last_activity_at: ago(9)},
+    {...base, task_id: "worked", task_number: "3", title: "Slow migration", status: "open",
+      participant_member_ids: ["m1"], created_at: ago(20), started_at: ago(19),
+      last_progress_at: ago(4), last_activity_at: ago(4)},
+  ];
+  const finished = [
+    {...base, task_id: "f-stale", task_number: "4", title: "Old survey", status: "finished",
+      version: 2, created_at: ago(40), finished_at: ago(1), outcome: "stale",
+      outcome_reason: "Nobody picked this up in a month", finished_by_member_id: "m2"},
+    {...base, task_id: "f-done", task_number: "5", title: "Ship the fix", status: "finished",
+      version: 2, created_at: ago(5), finished_at: ago(2), outcome: "completed",
+      finished_by_member_id: "m1"},
+    {...base, task_id: "f-legacy", task_number: "6", title: "Before outcomes", status: "finished",
+      version: 2, created_at: ago(90), finished_at: ago(80)},
+  ];
+  const requests = [];
+  const panel = taskPanel({
+    active: () => true,
+    room: () => "room-1",
+    actor: () => ({id: "s1", member_id: "m1", label: "Alpha"}),
+    sessions: () => [{id: "s1", member_id: "m1", label: "Alpha"}],
+    readOnly: () => false,
+    request: async (path, params) => {
+      requests.push([path, params]);
+      if (path === "/api/tasks") {
+        return {state: "ready", tasks: params.status === "open" ? open : finished,
+          next_after: null, open_count: open.length, finished_count: finished.length};
+      }
+      if (path === "/api/task-events") {
+        return {state: "ready", next_after: null, events: [
+          {actor_member_id: "m1", kind: "created", created_at: ago(40), note: null},
+          {actor_member_id: "m2", kind: "finished", created_at: ago(1), note: null,
+            outcome: "stale", outcome_reason: "Nobody picked this up in a month"},
+        ]};
+      }
+      return {state: "ready", count: finished.length, exact: true};
+    },
+  });
+  panel.updateMemberNames(new Map([["m1", "Alpha"], ["m2", "Room Lead"]]));
+  try {
+    await run({panel, elements, requests});
+  } finally {
+    globalThis.document = previous;
+  }
+}
+
+const headings = (lanes) => lanes.querySelectorAll("h3").map((node) => node.textContent);
+const cardTitles = (lanes) => lanes.querySelectorAll(".task-card").map((node) => node.children[0].textContent);
+
+test("Quiet for narrows the open lanes on screen and never asks the Server to change a task", async () => {
+  await outcomePanel(async ({panel, elements, requests}) => {
+    const lanes = elements.get("task-lanes");
+    const archive = elements.get("finished-tasks");
+    await panel.refresh({force: true});
+    const bar = archive.precedingSiblings[0];
+    const select = bar.children.find((child) => typeof child === "object");
+    assert.equal(archive.precedingSiblings.length, 1);
+    assert.equal(bar.tagName, "LABEL");
+    assert.equal(bar.textContent.startsWith("Quiet for"), true);
+    assert.deepEqual(select.children.map((option) => [option.textContent, option.value]),
+      [["Any time", "0"], ["1 day", "86400"], ["3 days", "259200"], ["7 days", "604800"]]);
+    assert.deepEqual(headings(lanes), ["Available (2)", "Taken (1)", "Ongoing (1)"]);
+
+    const before = requests.length;
+    select.value = "259200";
+    await select.dispatch("change");
+    assert.deepEqual(headings(lanes), ["Available (1 of 2)", "Taken (1 of 1)", "Ongoing (1 of 1)"]);
+    assert.deepEqual(cardTitles(lanes), ["Forgotten survey", "Slow migration", "Slow migration"]);
+
+    select.value = "604800";
+    await select.dispatch("change");
+    assert.deepEqual(headings(lanes), ["Available (1 of 2)", "Taken (0 of 1)", "Ongoing (0 of 1)"]);
+    assert.equal(lanes.querySelectorAll(".muted").some((node) => node.textContent === "No quiet tasks"), true);
+    // Filtering is a view: no request, and so no write, follows from choosing a threshold.
+    assert.equal(requests.length, before);
+
+    select.value = "0";
+    await select.dispatch("change");
+    assert.deepEqual(headings(lanes), ["Available (2)", "Taken (1)", "Ongoing (1)"]);
+  });
+});
+
+test("Finished cards say how each task ended, who closed it, and stay plain without an outcome", async () => {
+  await outcomePanel(async ({panel, elements}) => {
+    const lanes = elements.get("task-lanes");
+    const archive = elements.get("finished-tasks");
+    await panel.refresh({force: true});
+    await archive.dispatch("click");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(archive.precedingSiblings[0].hidden, true);
+
+    const cards = lanes.querySelectorAll(".task-card");
+    const text = Object.fromEntries(cards.map((card) => [card.children[0].textContent, card]));
+    const outcomeOf = (card) => card.querySelectorAll(".task-outcome").map((node) => node.textContent);
+    const lines = (card) => card.querySelectorAll(".muted").map((node) => node.textContent);
+
+    assert.deepEqual(outcomeOf(text["Old survey"]), ["Closed as stale · Nobody picked this up in a month"]);
+    assert.equal(text["Old survey"].querySelectorAll(".task-outcome")[0].dataset.outcome, "stale");
+    assert.equal(lines(text["Old survey"]).some((line) => /^Finished · .* · by Room Lead$/.test(line)), true);
+
+    assert.deepEqual(outcomeOf(text["Ship the fix"]), ["Completed"]);
+    assert.equal(lines(text["Ship the fix"]).some((line) => /^Finished · .* · by Alpha$/.test(line)), true);
+
+    // No recorded outcome: the card says Finished and nothing about completion.
+    assert.deepEqual(outcomeOf(text["Before outcomes"]), []);
+    assert.equal(lines(text["Before outcomes"]).some((line) => /^Finished · /.test(line)), true);
+    assert.equal(/complete/i.test(text["Before outcomes"].textContent), false);
+
+    const history = text["Old survey"].all((node) => node.tagName === "BUTTON" && node.textContent === "History")[0];
+    await history.dispatch("click");
+    const events = text["Old survey"].querySelectorAll(".task-events")[0].children.map((node) => node.textContent);
+    assert.equal(events.length, 2);
+    assert.match(events[1], /^Room Lead · finished · .* · Closed as stale · Nobody picked this up in a month$/);
+  });
 });

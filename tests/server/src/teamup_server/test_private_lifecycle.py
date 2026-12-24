@@ -243,6 +243,20 @@ def test_revival_creates_one_successor_copies_tasks_and_invites_eligible_roster(
         headers=_auth(alice_tok),
         json={"client_task_id": str(uuid4()), "title": "Restricted task", "addressed_member_ids": [bob_id]},
     )
+    # One task was closed as stale, and one finished the old way, before the room closed.
+    for title, body in (
+        ("Paused task", {"outcome": "stale", "outcome_reason": "Waiting on budget", "expected_version": 1}),
+        ("Plain task", None),
+    ):
+        made = client.post(
+            f"/v1/rooms/{room_id}/tasks",
+            headers=_auth(alice_tok),
+            json={"client_task_id": str(uuid4()), "title": title},
+        ).json()
+        finished = client.post(
+            f"/v1/rooms/{room_id}/tasks/{made['task_id']}/finish", headers=_auth(alice_tok), json=body
+        )
+        assert finished.status_code == 200, finished.text
 
     # Let Alice go offline and expire the 24h grace window.
     clock.advance(minutes=2)
@@ -304,7 +318,15 @@ def test_revival_creates_one_successor_copies_tasks_and_invites_eligible_roster(
     assert board["rules"] == "Vault rules"
     client.post(f"/v1/rooms/{successor_id}/board/ack", headers=_auth(alice_tok), json={"version": 1})
     tasks = client.get(f"/v1/rooms/{successor_id}/tasks", headers=_auth(alice_tok)).json()["tasks"]
-    assert {t["title"] for t in tasks} == {"General task", "Restricted task"}
+    assert {t["title"] for t in tasks} == {"General task", "Restricted task", "Paused task", "Plain task"}
+    # The copy keeps how each task ended. It has no history, so nobody is named as finisher.
+    paused = next(t for t in tasks if t["title"] == "Paused task")
+    assert (paused["status"], paused["outcome"], paused["outcome_reason"]) == (
+        "finished", "stale", "Waiting on budget",
+    )
+    assert paused["finished_by_member_id"] is None
+    plain = next(t for t in tasks if t["title"] == "Plain task")
+    assert (plain["status"], plain["outcome"], plain["outcome_reason"]) == ("finished", None, None)
     restricted = next(t for t in tasks if t["title"] == "Restricted task")
     assert restricted["addressed_member_ids"] == [bob_id]
 
