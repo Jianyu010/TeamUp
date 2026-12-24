@@ -22,6 +22,7 @@ from teamup_server.collaboration import Collaboration
 from tests._env import PROCESS_START_TIMEOUT
 
 PAGE_SIZE = 30
+SIGNED_OUT = {"state": "sign_in_required", "reason": "session_revoked"}
 
 
 @pytest.fixture
@@ -289,12 +290,22 @@ def test_bystander_reads_the_canonical_room_transcript_across_pages(transcript):
         )
         == 401
     )
-    revoked = console_page(console, session, room, after=cursor)
-    assert revoked["state"] in {"unauthorized", "not_registered", "not_found"}
-    assert not revoked.get("messages")
-    assert not any(
+    # One read, no waiting: a refusal is never reported as an outage (#743). The
+    # Console may already have ended its own sign-in, which it answers with 409.
+    response = console.get(
+        "/api/room", params={"session": session, "room": room, "after": cursor}
+    )
+    revoked = response.json()
+    if response.status_code == 409:
+        assert revoked == SIGNED_OUT
+    else:
+        assert response.status_code == 200
+        assert revoked["state"] in {"unauthorized", "not_registered", "not_found"}
+        assert not revoked.get("messages")
+    workspace = console.get("/api/workspace").json()
+    assert workspace == SIGNED_OUT or not any(
         row["id"] == session and row["state"] == "ready"
-        for row in console.get("/api/workspace").json()["sessions"]
+        for row in workspace["sessions"]
     )
 
 

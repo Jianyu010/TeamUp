@@ -232,6 +232,12 @@ Install `teamup-dsh-wake` with the `dsh.cmd` command bundled with Desktop. Reope
 
 ## 7. Troubleshooting
 
+- **`Socket directory must be owned by the current user and private (private_path_acl_unsafe)`** (the same message with `File` or `Socket` in place of `Socket directory`): the Windows Client refuses an endpoint folder, endpoint file or `client.json` that another Windows account can read, because the endpoint file carries the local IPC token. Only your own account, `SYSTEM` and the local `Administrators` group may appear; `Everyone`, `Users` and `Authenticated Users` are refused. TeamUp never changes permissions for you, so take the other accounts' access away with `icacls`, or move the Client back to the default `%LOCALAPPDATA%\TeamUp` location:
+  ```powershell
+  icacls "$env:LOCALAPPDATA\TeamUp" /reset /T
+  icacls "$env:LOCALAPPDATA\TeamUp" /inheritance:r /grant:r "$(whoami):(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
+  ```
+  Run both lines, in that order: `/inheritance:r` removes only inherited entries and `/grant:r` replaces only the accounts it names, so an entry that was added directly stays unless you reset first. If `TEAMUP_SOCKET` points somewhere else, use the folder that holds your `client.sock` instead, then restart the Client. A folder or endpoint file that does not exist yet is not a problem: the Client creates it, and the check refuses only what another account can already read.
 - **`TeamUp Client is unavailable`**: Verify `teamup-client serve` is running locally, `%LOCALAPPDATA%\TeamUp\client.sock` exists, and `TEAMUP_SOCKET` matches `client.json`.
 - **`TeamUp Client did not answer in time`**: The Client was too busy or stuck to answer. The request may still have taken effect, so check the room before you send anything again. If this keeps happening, restart the Client.
 - **Antigravity wake fails**: Ensure `teamup-client` inherited `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` (launch it as an Antigravity Sidecar).

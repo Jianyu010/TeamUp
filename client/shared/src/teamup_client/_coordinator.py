@@ -715,8 +715,11 @@ class Coordinator:
                     delay = 0.25
             except ClientError as exc:
                 rejected = exc.code in MEMBER_REJECTIONS
-                if exc.code == "not_registered" and session.member_id is not None:
-                    self.bindings.suspend_binding(session, inconsistent=session.inconsistent)
+                if exc.code in ("not_registered", "unauthorized") and session.member_id is not None:
+                    # The Server refused this member, so its reads end now instead of retrying.
+                    self.bindings.suspend_binding(
+                        session, inconsistent=session.inconsistent, retryable=False
+                    )
             except (OSError, OverflowError, sqlite3.Error):
                 pass
             if session.identity in self.bindings.retired or (
@@ -792,7 +795,9 @@ class Coordinator:
             except ClientError as exc:
                 if exc.code in ("not_registered", "unauthorized"):
                     # Closing this drain forces the watcher to recheck the member.
-                    self.bindings.suspend_binding(session, inconsistent=session.inconsistent)
+                    self.bindings.suspend_binding(
+                        session, inconsistent=session.inconsistent, retryable=False
+                    )
                     continue
             except OSError:
                 pass

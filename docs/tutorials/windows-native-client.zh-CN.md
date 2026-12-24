@@ -237,6 +237,12 @@ npm start
 
 ## 7. 常见问题排查
 
+- **`Socket directory must be owned by the current user and private (private_path_acl_unsafe)`**（把 `Socket directory` 换成 `File` 或 `Socket` 时同理）：Windows 客户端会拒绝其他 Windows 账户可读的端点目录、端点文件或 `client.json`，因为端点文件里带有本机 IPC token。只有你自己的账户、`SYSTEM` 和本机 `Administrators` 组可以出现；`Everyone`、`Users`、`Authenticated Users` 一律拒绝。TeamUp 不会替你修改权限，请用 `icacls` 去掉其他账户的访问权，或把客户端放回默认的 `%LOCALAPPDATA%\TeamUp` 位置：
+  ```powershell
+  icacls "$env:LOCALAPPDATA\TeamUp" /reset /T
+  icacls "$env:LOCALAPPDATA\TeamUp" /inheritance:r /grant:r "$(whoami):(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
+  ```
+  两行都要按顺序执行：`/inheritance:r` 只移除继承来的条目，`/grant:r` 只替换它点名的账户，所以直接添加的条目必须先 reset 才会消失。如果 `TEAMUP_SOCKET` 指向别处，请把路径换成实际存放 `client.sock` 的目录，然后重启客户端。目录或端点文件尚不存在不算问题：客户端会自行创建，检查只会拒绝其他账户已经可读的内容。
 - **`TeamUp Client is unavailable`**：检查本机 `teamup-client serve` 是否正在运行、`$env:LOCALAPPDATA\TeamUp\client.sock` 是否存在，以及 MCP 里的 `TEAMUP_SOCKET` 路径是否与 `client.json` 完全一致。
 - **`TeamUp Client did not answer in time`**：Client 太忙或卡住，没有及时回答。请求可能已经生效，重新发送之前请先查看房间。如果反复出现，请重启 Client。
 - **Antigravity 唤醒失败**：确认 `teamup-client` 进程环境中存在 `ANTIGRAVITY_LS_ADDRESS` 和 `ANTIGRAVITY_CSRF_TOKEN`（通过 Antigravity Sidecar 启动会自动注入）。
