@@ -118,6 +118,8 @@ The leader's close adds no reach over unaddressed tasks either, because any memb
 
 Finishing a task, with any outcome, counts as activity by the member who did it, as it did before outcomes existed: it refreshes that member's liveness in the room and can appear as that member's recent work in [leadership candidates](focused-rooms.md), whose `event` stays `finished`.
 
+A close sends no notice or mention to the creator or the participants. They learn of it through the reads they already make: the next room sync carries the finished task with its `outcome`, `outcome_reason` and `finished_by_member_id`, the task moves from their open list to their finished list, its history ends with the closer's `finished` event, and a later progress report returns 409 `conflict`.
+
 ### Retries and concurrent writes
 
 Task writes are serialized in Collaboration's write transaction. Authorization takes precedence over conflict.

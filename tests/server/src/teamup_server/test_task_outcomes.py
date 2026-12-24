@@ -154,6 +154,49 @@ def test_the_leader_closes_a_visible_task_without_completing_it(tasks):
     tasks.refused("conflict", lambda: tasks.progress("worker", task))
 
 
+def test_a_leaders_close_reaches_the_creator_and_participants_without_a_notice(tasks):
+    """No notice is sent, so the close must arrive through the reads members already make."""
+    tasks.member("creator")
+    tasks.member("helper")
+    tasks.member("bystander")
+    task = tasks.task("creator")
+    tasks.join("helper", task)
+    cursors = {}
+    for name in ("creator", "helper", "bystander"):
+        first = tasks.db.sync_room(
+            tasks.tokens[name], tasks.room, tasks.id(tasks.tokens[name]), tasks.membership(name), None
+        )
+        cursors[name] = first["next_cursor"]
+        assert [c["record"]["status"] for c in first["changes"] if c["collection"] == "tasks"] == ["open"]
+
+    closed = tasks.close("original", task, reason="Paused until the audit ends")
+    leader = tasks.id(tasks.leader)
+
+    for name in ("creator", "helper", "bystander"):
+        token = tasks.tokens[name]
+        # The next incremental room sync carries the finished task with how it ended and who closed it.
+        page = tasks.db.sync_room(token, tasks.room, tasks.id(token), tasks.membership(name), cursors[name])
+        (change,) = [c for c in page["changes"] if c["collection"] == "tasks"]
+        assert change["entity_id"] == task["task_id"]
+        assert change["record"] == closed
+        assert (
+            change["record"]["status"], change["record"]["outcome"],
+            change["record"]["outcome_reason"], change["record"]["finished_by_member_id"],
+        ) == ("finished", "stale", "Paused until the audit ends", leader)
+        assert (page["task_counts"]["open"], page["task_counts"]["finished"]) == (0, 1)
+        # The task left their open list and is in their finished list, unchanged otherwise.
+        assert tasks.listed(name, status="open")["tasks"] == []
+        assert tasks.listed(name, status="finished")["tasks"] == [closed]
+        assert tasks.get(name, task) == closed
+        # Its history names the leader, the outcome and the reason.
+        last = tasks.events(name, task)[-1]
+        assert (last["kind"], last["actor_member_id"], last["outcome"], last["outcome_reason"]) == (
+            "finished", leader, "stale", "Paused until the audit ends",
+        )
+    # A participant who tries to keep working learns at once that the task is closed.
+    tasks.refused("conflict", lambda: tasks.progress("helper", task, key="late"))
+
+
 def test_leadership_gives_no_access_to_an_addressed_task(tasks):
     tasks.member("worker")
     tasks.member("assignee")
