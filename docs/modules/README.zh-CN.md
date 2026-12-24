@@ -11,7 +11,7 @@
 | [Server 更新进程](server-update-worker.md) | 受信发布包、本地部署任务接口、预部署验证和回滚 |
 | [macOS Client 安装包](macos-client-package.md) | Client 安装包、运行时入口和保留现有配置的更新流程 |
 | [可选 HTTPS 直连](team-https.zh-CN.md) | Caddy 终止 TLS、稳定 DNS、证书配对与源码分发的可选部署路径 |
-| [HTTPS 入口就绪检查](https-ingress-readiness.md) | 提议中的契约：单一入口配置、运维就绪检查命令与外部登录证据（仅英文） |
+| [HTTPS 入口就绪检查](https-ingress-readiness.md) | 契约：单一入口配置、运维就绪检查命令与外部登录证据（仅英文） |
 | [v1 试跑](quickstart.zh-CN.md) | Server、Client、MCP 安装和两会话验收 |
 | [客户端通信接口](communication.md) | 绑定身份后的发送、收件箱读取、变更信号和确认语义 |
 | [Client–Server v1](client-server-v1.md) | HTTPS、SSE、认证、房间成员与策略、成员心跳、定向通知及错误语义 |

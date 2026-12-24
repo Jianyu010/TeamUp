@@ -2,7 +2,7 @@
 
 This contract belongs to the [optional direct HTTPS deployment](team-https.md) and answers [issue #570](https://github.com/Jianyu010/TeamUp/issues/570). It follows the reverse proxy from [#7](https://github.com/Jianyu010/TeamUp/issues/7) and the loopback health probe of the [Server update worker](server-update-worker.md) from [#221](https://github.com/Jianyu010/TeamUp/issues/221).
 
-Status: proposed. Nothing here is implemented until the provider and the affected callers approve it.
+Status: implemented by `scripts/ops/https_ingress/` and `deploy/Caddyfile`. A sign-in from a second device over a real network has not been observed yet.
 
 ## Use case
 
