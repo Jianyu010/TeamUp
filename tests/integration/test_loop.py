@@ -26,16 +26,10 @@ from tests._private import (
     private_data_dir,
     provision_private_root,  # noqa: F401 - re-export for release and system fixtures
 )
+from tests._recorder import RECORDER
 from tests._source import CLIENT_PYTHONPATH, ROOT, SERVER_PYTHONPATH
 
 WINDOWS_ENDPOINT = sys.platform == "win32"
-
-# Stands in for osascript: records each desktop notice instead of showing it.
-RECORDER = (
-    "import json, sys, time\n"
-    "with open(sys.argv[1], 'a', encoding='utf-8') as log:\n"
-    "    log.write(json.dumps([time.time(), *sys.argv[2:]]) + '\\n')\n"
-)
 
 _STALL_WATCH = Path(__file__).resolve().parent / "_stall_watch"
 

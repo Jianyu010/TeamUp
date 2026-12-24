@@ -47,6 +47,19 @@ def dm_message_ids(db_path):
     ]
 
 
+def _next_moment():
+    """A time clearly later than everything stored so far.
+
+    With Python 3.12 the Windows clock moves in steps of about 16 ms, so a message
+    and a cutoff taken straight after it can fall in one step. The Server rounds its
+    time and ``datetime.now`` cuts it off, so the message can then look 1 us newer.
+    """
+    clear = datetime.now(UTC) + timedelta(milliseconds=2)
+    while (now := datetime.now(UTC)) < clear:
+        sleep(0.001)
+    return now
+
+
 def test_dm_expiry_prunes_in_one_transaction_and_spares_rooms(tmp_path):
     db_path = tmp_path / "team.sqlite3"
     with api(db_path) as client:
@@ -60,8 +73,8 @@ def test_dm_expiry_prunes_in_one_transaction_and_spares_rooms(tmp_path):
 
         dm_id = open_dm(client, "sender", target).json()["dm_id"]
         first = dm_send(client, "sender", dm_id, "one", "first private").json()
-        boundary = datetime.now(UTC)
-        sleep(0.01)
+        boundary = _next_moment()
+        _next_moment()  # The next message is clearly later than the cutoff.
         second = dm_send(client, "target", dm_id, "two", "second private").json()
 
         assert dm_read(client, "sender", dm_id).json() == {"messages": [first, second]}
@@ -146,8 +159,8 @@ def test_dm_expiry_metadata_is_durable_across_restart_and_complete_prune(tmp_pat
         dm_id = open_dm(client, "sender", target).json()["dm_id"]
         dm_send(client, "sender", dm_id, "one", "first private")
         second = dm_send(client, "target", dm_id, "two", "second private").json()
-        boundary = datetime.now(UTC)
-        sleep(0.01)
+        boundary = _next_moment()
+        _next_moment()  # The next message is clearly later than the cutoff.
         other_dm = open_dm(client, "sender", reader).json()["dm_id"]
         fresh = dm_send(client, "sender", other_dm, "fresh", "kept private").json()
 
@@ -198,7 +211,7 @@ def test_dm_expiry_metadata_is_visible_to_participants_only(tmp_path):
         error(unknown, 404, "not_found")
         error(dm_read(client, "reader", dm_id), 404, "not_found")
 
-        assert prune(db_path, datetime.now(UTC)) == (1, False)
+        assert prune(db_path, _next_moment()) == (1, False)
 
         error(client.get(f"/v1/dms/{dm_id}/messages"), 401, "unauthorized")
         blocked = dm_read(client, "reader", dm_id)
@@ -271,7 +284,7 @@ def test_dm_expiry_spares_unknown_timestamps_and_compares_true_instants(tmp_path
             (dm_id,),
         ) == [(live["message_id"] + 2,)]
 
-        assert prune(db_path, datetime.now(UTC)) == (1, False)
+        assert prune(db_path, _next_moment()) == (1, False)
         assert dm_message_ids(db_path) == [
             live["message_id"] + 3,
             live["message_id"] + 4,
@@ -306,7 +319,7 @@ def test_dm_expiry_rejects_a_cutoff_outside_representable_utc(tmp_path):
 
     # The rejected cutoffs deleted nothing; a normal cutoff still prunes.
     assert dm_message_ids(db_path) == [due["message_id"]]
-    assert prune(db_path, datetime.now(UTC)) == (1, False)
+    assert prune(db_path, _next_moment()) == (1, False)
 
 
 def test_dm_expiry_prunes_bounded_batches_and_never_reuses_ids(tmp_path):
@@ -356,7 +369,7 @@ def test_dm_expiry_prunes_bounded_batches_and_never_reuses_ids(tmp_path):
             )
 
         collab = Collaboration(db_path, KEYS)
-        assert collab.expire_due_dms(datetime.now(UTC)) == (500, True)
+        assert collab.expire_due_dms(_next_moment()) == (500, True)
         assert dm_message_ids(db_path) == [
             first["message_id"] + 500,
             first["message_id"] + 501,
@@ -373,8 +386,8 @@ def test_dm_expiry_prunes_bounded_batches_and_never_reuses_ids(tmp_path):
             )
         ] == [first["message_id"] + 500, first["message_id"] + 501]
 
-        assert collab.expire_due_dms(datetime.now(UTC)) == (2, False)
-        assert collab.expire_due_dms(datetime.now(UTC)) == (0, False)
+        assert collab.expire_due_dms(_next_moment()) == (2, False)
+        assert collab.expire_due_dms(_next_moment()) == (0, False)
 
         fresh = dm_send(client, "sender", dm_id, "fresh", "fresh private").json()
         assert fresh["message_id"] == first["message_id"] + 502

@@ -83,6 +83,7 @@ WINPROC_IMPORTS = {"ctypes", "ctypes.wintypes"}
 HARNESS_MODULES = (
     "tests._source",
     "tests._env",
+    "tests._recorder",
     "tests.integration.test_loop",
     "tests.integration.test_wake",
     "tests.scenarios._stack",
