@@ -75,7 +75,7 @@ function start() {
     app.setPath("userData", userData);
   } catch (error) {
     if (!requested) throw error;
-    return refuse(`--user-data-dir=PATH needs a directory that can be created and used. ${userData} failed (${error.code || "error"}).`);
+    return refuse(`--user-data-dir=PATH needs a directory that can be created and used. ${userData} failed (${error.code || String(error.message).split("\n")[0]}).`);
   }
   protocol.registerSchemesAsPrivileged([{
     scheme: "teamup", privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true },

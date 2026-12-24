@@ -12,9 +12,10 @@ const MAIN = require.resolve('../../../../client/windows/native-desktop/main.cjs
 // line stand-in follows what Electron 45.5.0 was measured to report: a switch is
 // present in any form, only `--name=value` carries a value, and trailing (not
 // leading) whitespace is removed from it. `raw` reports the value untouched, in
-// case another platform does not trim. `fs` replaces node:fs for main.cjs. `exit` chooses whether app.exit returns
+// case another platform does not trim. `fs` replaces node:fs for main.cjs
+// and `setPath` replaces Electron's app.setPath. `exit` chooses whether app.exit returns
 // or ends the run on the spot; the shell must be safe either way.
-function launch(t, args, { raw = false, exit = 'returns', fs } = {}) {
+function launch(t, args, { raw = false, exit = 'returns', fs, setPath } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'teamup-user-data-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const appData = join(home, 'AppData');
@@ -35,7 +36,7 @@ function launch(t, args, { raw = false, exit = 'returns', fs } = {}) {
     isPackaged: false,
     commandLine: { hasSwitch: name => switches.has(name), getSwitchValue: name => switches.get(name) || '' },
     getPath: name => paths[name],
-    setPath: step('setPath', (name, value) => { paths[name] = value; }),
+    setPath: step('setPath', setPath || ((name, value) => { paths[name] = value; })),
     setName() {},
     // Electron keys the lock on userData, so the directory must be chosen first.
     requestSingleInstanceLock: step('requestSingleInstanceLock', () => { run.lockedOn = paths.userData; return false; }),
@@ -131,13 +132,22 @@ test('a trailing space that Electron removes leaves a valid --user-data-dir', t 
   assert.equal(run.exitCode, undefined);
 });
 
-function refusedPath(run, code) {
+test('a --user-data-dir path with spaces inside it is used as given', t => {
+  const run = launch(t, home => [`--user-data-dir=${join(home, 'a b', 'c')}`]);
+  assert.equal(run.lockedOn, join(run.home, 'a b', 'c'));
+  assert.equal(existsSync(run.lockedOn), true);
+  assert.equal(run.exitCode, undefined);
+  assert.deepEqual(run.errors, []);
+});
+
+function refusedPath(run, path, reason, steps = []) {
   assert.equal(run.exitCode, 2);
   assert.equal(run.errors.length, 1);
   assert.match(run.errors[0], /--user-data-dir=PATH/);
-  assert.ok(run.errors[0].includes(`(${code})`), run.errors[0]);
+  assert.ok(run.errors[0].includes(`(${reason})`), run.errors[0]);
+  assert.ok(run.errors[0].includes(path), run.errors[0]);
   assert.doesNotMatch(run.errors[0], /\n|\bat /);
-  assert.deepEqual(run.steps, []);
+  assert.deepEqual(run.steps, steps);
   assert.equal(run.userData, undefined);
   assert.equal(run.lockedOn, undefined);
   assert.equal(existsSync(run.standard), false);
@@ -149,7 +159,7 @@ for (const exit of ['returns', 'ends']) {
       writeFileSync(join(home, 'taken'), 'file');
       return [`--user-data-dir=${join(home, 'taken')}`];
     }, { exit });
-    refusedPath(run, 'EEXIST');
+    refusedPath(run, join(run.home, 'taken'), 'EEXIST');
     assert.deepEqual(readdirSync(run.home), ['taken']);
   });
 
@@ -157,8 +167,15 @@ for (const exit of ['returns', 'ends']) {
     const denied = Object.assign(new Error('EACCES: permission denied, mkdir'), { code: 'EACCES' });
     const run = launch(t, home => [`--user-data-dir=${join(home, 'locked', 'isolated')}`],
       { exit, fs: real => ({ ...real, mkdirSync() { throw denied; } }) });
-    refusedPath(run, 'EACCES');
+    refusedPath(run, join(run.home, 'locked', 'isolated'), 'EACCES');
     assert.deepEqual(readdirSync(run.home), []);
+  });
+
+  // Electron's setPath errors carry no code, so the first line of the message is shown.
+  test(`--user-data-dir that Electron cannot select is refused (app.exit ${exit})`, t => {
+    const run = launch(t, home => [`--user-data-dir=${join(home, 'isolated')}`],
+      { exit, setPath() { throw new Error('Failed to set path\n    at more detail'); } });
+    refusedPath(run, join(run.home, 'isolated'), 'Failed to set path', ['setPath']);
   });
 
   // Windows does not deny directory creation through chmod, and root ignores it.
@@ -170,7 +187,7 @@ for (const exit of ['returns', 'ends']) {
       return [`--user-data-dir=${join(home, 'locked', 'isolated')}`];
     }, { exit });
     chmodSync(join(run.home, 'locked'), 0o700);
-    refusedPath(run, 'EACCES');
+    refusedPath(run, join(run.home, 'locked', 'isolated'), 'EACCES');
     assert.deepEqual(readdirSync(join(run.home, 'locked')), []);
   });
 }
