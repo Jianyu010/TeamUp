@@ -36,6 +36,7 @@ from tests._env import (
 from tests._env import (
     identity_source as identity_source_for,
 )
+from tests._recorder import RECORDER
 from tests._source import CLIENT_SOURCES, MCP_SOURCES, ROOT, SERVER_SOURCES
 
 CLIENT_PACKAGE = "client/shared"
@@ -46,12 +47,6 @@ SOURCES = {
     "mcp": ("teamup_mcp.main", MCP_SOURCES),
 }
 SCRIPTS = {"server": "teamup-server", "client": "teamup-client", "mcp": "teamup-mcp"}
-# Stands in for osascript: records each desktop notice instead of showing it.
-RECORDER = (
-    "import json, sys, time\n"
-    "with open(sys.argv[1], 'a', encoding='utf-8') as log:\n"
-    "    log.write(json.dumps([time.time(), *sys.argv[2:]]) + '\\n')\n"
-)
 
 
 # Generic helpers -------------------------------------------------------------

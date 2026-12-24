@@ -11,6 +11,8 @@ from tests.server.src.teamup_server._live_server import (
 
 
 class _Process:
+    returncode = 1
+
     def __init__(self, returncode=None, stderr_log="missing.log"):
         self._returncode = returncode
         self.stderr_log = stderr_log

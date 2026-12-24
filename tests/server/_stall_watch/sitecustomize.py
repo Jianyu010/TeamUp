@@ -106,6 +106,8 @@ def poll(trigger):
 def watch():
     if os.environ.get(FLAG) != "1":
         return
+    # A crash inside a library, such as a Windows access violation, also leaves stacks.
+    faulthandler.enable()
     trigger = os.environ.get(TRIGGER_ENV)
     if not trigger:
         return
