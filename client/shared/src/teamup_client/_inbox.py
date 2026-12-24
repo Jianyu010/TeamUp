@@ -6,7 +6,7 @@ import sqlite3
 from contextlib import suppress
 from typing import Protocol
 
-from ._catch_up import Backlog, catch_up_notice
+from ._catch_up import catch_up_notice
 from ._desktop import PREVIEW_LIMIT, clean
 from ._room_control_notices import drain_room_notices
 from ._task_notices import drain_task_reminders
@@ -16,6 +16,9 @@ from .ipc import ClientError
 
 TASK_REMINDER_POLL_INTERVAL = 1
 ROOM_NOTICE_POLL_INTERVAL = 15
+# One drain is read in slices of this many pages. See the Native specialization
+# in docs/modules/communication.md.
+MAX_PAGES_PER_SLICE = 10
 
 
 class DeliveryInbox(ChangeReader[int, int], Acknowledgments[int], Protocol):
@@ -39,7 +42,7 @@ class InboxWatcher:
         heard = backlog = None
         if contact is not None:
             # Every signal, keepalives included, proves the Server is reachable.
-            since, opened, backlog = contact.last_contact, self._clock(), Backlog()
+            since, opened, backlog = contact.last_contact, self._clock(), contact.backlog()
 
             def heard():
                 if contact.heard(self._clock()):
@@ -55,25 +58,39 @@ class InboxWatcher:
             self._watch_room_notices(binding, session, room_wake, request, room_changed)
         )
         failure = None
+        # Where an unfinished drain continues. None starts a drain at the beginning.
+        rest = None
 
         def watcher_finished(task):
             nonlocal failure
-            if not task.cancelled() and (error := task.exception()) is not None:
+            if failure is not None or not task.done() or task.cancelled():
+                return
+            if (error := task.exception()) is not None:
                 failure = error
                 logging.getLogger(__name__).warning(
                     "Reconnecting the inbox after a notice watcher failed (%s)", type(error).__name__,
                 )
                 wake.set()
 
-        for watcher in (reminders, room_notices):
+        watchers = (reminders, room_notices)
+        for watcher in watchers:
             watcher.add_done_callback(watcher_finished)
         try:
             while True:
-                wake.clear()
+                if rest is None:
+                    # A hint that arrives while a drain continues stays set: it
+                    # may announce events below the continuation, which only a
+                    # drain from the beginning reads.
+                    wake.clear()
+                # A watcher that failed in the turn before a slice has not run
+                # its callback yet, so ask the tasks themselves.
+                for watcher in watchers:
+                    watcher_finished(watcher)
                 if failure is not None:
                     raise unavailable() from failure
-                await self._drain(inbox, session, backlog, room_changed)
-                if backlog is not None:
+                rest = await self._drain(inbox, session, backlog, room_changed, rest)
+                # Catch-up describes the whole backlog, so it waits for the last page.
+                if rest is None and backlog is not None:
                     assert contact is not None
                     if contact.resumed(since, opened, self._clock(), backlog):
                         self.delivery.record_catch_up(session, catch_up_notice)
@@ -82,6 +99,15 @@ class InboxWatcher:
                 if reader.done():
                     await reader
                     return
+                if rest is not None:
+                    # More is waiting: continue without a hint, after giving
+                    # cancellation and other tasks a turn.
+                    await asyncio.sleep(0)
+                    # The stream may have closed in that turn: start no slice.
+                    if reader.done():
+                        await reader
+                        return
+                    continue
                 await wake.wait()
         finally:
             reader.cancel()
@@ -150,9 +176,19 @@ class InboxWatcher:
             for wake in wakes:
                 wake.set()
 
-    async def _drain(self, inbox: DeliveryInbox, session, backlog, room_changed):
-        checkpoint = None
-        while True:
+    async def _drain(self, inbox: DeliveryInbox, session, backlog, room_changed, checkpoint=None):
+        """Handle one slice of a drain: at most MAX_PAGES_PER_SLICE pages.
+
+        A drain starts with no checkpoint. Returns the continuation for the
+        next slice, or None when this slice read the drain's last page. Every
+        event up to a returned continuation is handled and acknowledged.
+        """
+        async def acknowledge(event_ids):
+            await inbox.acknowledge(event_ids)
+            if backlog is not None:
+                backlog.settle(event_ids)
+
+        for _ in range(MAX_PAGES_PER_SLICE):
             page = await inbox.read_changes(checkpoint)
             ordinary = []
             hinted_rooms = set()
@@ -166,7 +202,7 @@ class InboxWatcher:
                     ordinary.append(event.event_id)
                     continue
                 if ordinary:
-                    await inbox.acknowledge(ordinary)
+                    await acknowledge(ordinary)
                     ordinary = []
                 if event.kind == "member_joined":
                     self._notices.record_arrival(
@@ -190,14 +226,15 @@ class InboxWatcher:
                     else:
                         notice["room_id"] = event.conversation
                         self.delivery.enqueue_mention(session, notice, clean(event.text, PREVIEW_LIMIT))
-                await inbox.acknowledge([event.event_id])
+                await acknowledge([event.event_id])
             if ordinary:
-                await inbox.acknowledge(ordinary)
+                await acknowledge(ordinary)
             for room_id in hinted_rooms:
                 room_changed(room_id)
             checkpoint = page.continuation
             if checkpoint is None:
-                return
+                return None
+        return checkpoint
 
     def record_departure(self, scope, event_id, room_id):
         if not self._notices.record_departure(scope, event_id, room_id):
