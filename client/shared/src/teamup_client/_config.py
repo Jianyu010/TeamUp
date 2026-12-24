@@ -30,6 +30,18 @@ class ProfileDestinationChanged(ConfigError):
     """The profile now names another Server than the Workspace this Client holds (#573)."""
 
 
+def require_workspace_destination(config, held):
+    """Refuse a sign-in profile that names another Server than a held Workspace.
+
+    ``held`` is None when the Console holds no Workspace, else a one-item tuple
+    with that Workspace's destination. The comparison is of what
+    ``ClientConfig.destination`` reports, so a change the panel cannot show (an
+    SSH user or key, a CA file) is not a change of destination.
+    """
+    if held is not None and config.destination != held[0]:
+        raise ProfileDestinationChanged("Server destination changed under a held Workspace")
+
+
 @dataclass(frozen=True)
 class Binding:
     binding_key: str = field(repr=False)

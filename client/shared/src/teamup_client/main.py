@@ -34,7 +34,6 @@ from . import _headless_renewal
 from ._bindings import BindingManager
 from ._config import (
     ConfigError,
-    ProfileDestinationChanged,
     append_install,
     canonical_profile_path,
     create_managed_profile,
@@ -43,6 +42,7 @@ from ._config import (
     owner_key,
     read_config,
     read_locked_profile,
+    require_workspace_destination,
     write_dsh_pin,
 )
 from ._connection import Connection, SSHProvider, SSHSettings, TransportError
@@ -323,8 +323,7 @@ async def _serve(path, *, console=False, desktop=False, ssh_provider=None, allow
                     # The Console holds a Workspace: its sign-in goes to that Workspace's
                     # Server or nowhere. The file was edited under a running Client;
                     # a restart loads the edited profile (#573).
-                    if workspace_destination is not None and profile[0].destination != workspace_destination[0]:
-                        raise ProfileDestinationChanged("Server destination changed under a held Workspace")
+                    require_workspace_destination(profile[0], workspace_destination)
                     async with connect(profile[0], transport_ready=transport_ready) as upstream:
                         if offline_cache is not None:
                             async with AsyncExitStack() as replacement:

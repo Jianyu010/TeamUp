@@ -793,10 +793,16 @@ revoked session, a real Client whose profile file is edited, edited back and
 made unreadable while signed out, a Console that keeps its Workspace's
 destination through an edited profile and a failed attempt, and the pinned
 sign-in for a held Workspace. `tests/system/test_console_destination_sign_in.py`
-drives a real macOS Workspace Client: a typed sign-in for a Workspace kept for
-re-authentication after a profile edit (refused, nothing sent, then accepted
-once the file is restored), a saved Workspace opened offline after a restart,
-and the unchanged orders with no Workspace. `settings.test.cjs`
+drives a real Client started as the Windows hosts start it (`serve --console`),
+over its loopback listener on every platform: a live Workspace keeps its
+Server through a profile edit and a sign-in then sends nothing, a restart
+loads the edited profile, and with no Workspace the panel and sign-in follow
+the profile. The comparison itself (`require_workspace_destination`) is tested
+in `test_destination.py`. A Workspace kept for re-authentication and a saved
+Workspace opened offline exist only on the macOS Workspace Client
+(`--desktop-console`, private socket and offline cache); a real-Client test of
+those two states cannot run on Windows and is not part of the automatic suite.
+`settings.test.cjs`
 covers the allowlist, each `reason`, older Clients and a profile switch on both
 bridges, plus the Client grammar the allowlist enforces and the profile name
 rule. `console-destination.test.mjs` covers hover, focus, click, Escape with

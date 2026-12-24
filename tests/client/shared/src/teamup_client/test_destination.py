@@ -5,7 +5,13 @@ import ssl
 from pathlib import Path
 
 import pytest
-from teamup_client._config import ClientConfig, read_config
+from teamup_client._config import (
+    ClientConfig,
+    ConfigError,
+    ProfileDestinationChanged,
+    read_config,
+    require_workspace_destination,
+)
 from teamup_client._connection import SSHSettings
 
 from tests._env import isolated_client_config
@@ -152,3 +158,43 @@ def test_only_documented_fields_are_reported(tmp_path):
     ):
         assert destination is not None
         assert set(destination) <= {"transport", "origin", "host", "port", "private_socket"}
+
+
+def test_a_sign_in_profile_must_name_the_server_of_a_held_workspace():
+    """The owner's comparison for a sign-in while a Workspace is held (#573)."""
+    https = _config(server_url="https://team.example.com:8765")
+    held = (https.destination,)
+    # No Workspace held: any profile may be used, as before.
+    require_workspace_destination(_config(server_url="https://other.example.com"), None)
+    # The same destination, however the profile spells it.
+    require_workspace_destination(_config(server_url="https://team.example.com:8765/"), held)
+    for other in [
+        _config(server_url="https://other.example.com:8765"),
+        _config(server_url="https://team.example.com:9000"),
+        _config(server_url="https://team.example.com"),
+        _config(server_url="http://127.0.0.1:8765"),
+        _config(server_socket=Path("/private/profile/server.sock"), managed_ssh=SSHSettings("team-server", 8765)),
+        # A profile whose destination cannot be shown is never taken for the held one.
+        _config(server_url="https://team.example.com:8765/path"),
+    ]:
+        with pytest.raises(ProfileDestinationChanged):
+            require_workspace_destination(other, held)
+    assert issubclass(ProfileDestinationChanged, ConfigError)
+
+    # SSH: the host and TeamUp port are the destination. A user, an SSH port or a
+    # key the panel never shows is not a change of destination.
+    socket = Path("/private/profile/server.sock")
+    ssh = _config(server_socket=socket, managed_ssh=SSHSettings("deploy@team-server", 8765))
+    held = (ssh.destination,)
+    for same in [
+        SSHSettings("team-server", 8765), SSHSettings("other-user@team-server", 8765),
+        SSHSettings("team-server", 8765, 2222, "/private/keys/id_demo"),
+    ]:
+        require_workspace_destination(_config(server_socket=socket, managed_ssh=same), held)
+    for other in [SSHSettings("other-server", 8765), SSHSettings("team-server", 9000)]:
+        with pytest.raises(ProfileDestinationChanged):
+            require_workspace_destination(_config(server_socket=socket, managed_ssh=other), held)
+    # A Workspace whose own destination could not be shown matches only the same case.
+    require_workspace_destination(_config(server_url="https://team.example.com/path"), (None,))
+    with pytest.raises(ProfileDestinationChanged):
+        require_workspace_destination(https, (None,))
