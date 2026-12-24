@@ -557,3 +557,119 @@ test("the native Windows shell publishes no destination route", async () => {
     () => assert.fail("not routed to the Workspace"), null);
   assert.equal((await handle(destinationRequest())).status, 404);
 });
+
+// First run (#571): a save addressed to the original entry publishes the
+// original profile through the helper's `setup` operation.
+function firstRun(t, overrides = {}) {
+  const state = {published: false, reopened: 0, setups: []};
+  const providers = [{id: "https", mode: "native", fields: [{id: "url"}, {id: "ca_file", type: "file", optional: true}]}];
+  return fixture(t, {
+    invoke: async input => {
+      if (input.op === "describe") return {providers};
+      if (input.op !== "setup") return input.values.url === "offline" ? {error: "server_unavailable"} : {state: "ready"};
+      state.setups.push(input);
+      if (state.published) return {error: "profile_exists"};
+      if (input.values.url === "offline") return {error: "server_unavailable"};
+      await new Promise(resolve => setImmediate(resolve));
+      state.published = true;
+      return {state: "ready"};
+    },
+    reopen: () => { state.reopened++; },
+    ...overrides,
+  }).then(fx => ({...fx, state}));
+}
+const draft = {op: "save", id: "default", provider: "https", fields: {url: "https://team.example", ca_file: ""}};
+
+test("a first-run save checks the draft, publishes the original profile and reopens in place", async t => {
+  const {send, state, calls, directory, open} = await firstRun(t);
+  assert.deepEqual(await send({...draft, config: "/untrusted/client.json"}), {state: "ready"});
+  // The helper is handed the bridge's own base path and no credential.
+  assert.deepEqual(state.setups, [{op: "setup", provider: "https", values: draft.fields, config: base}]);
+  assert.equal(state.reopened, 1);
+  assert.ok(!calls.includes("restart"));
+  // The catalog is not written: the original entry already runs.
+  assert.deepEqual(await readdir(directory), []);
+  // After a restart the desktop still runs the original entry.
+  const next = await open();
+  assert.equal(next.settings.config, base);
+  assert.equal(next.list.active, "default");
+  assert.deepEqual(next.list.profiles.map(p => p.id), ["default"]);
+});
+
+test("a failed first-run check changes nothing and can be retried", async t => {
+  const {state, calls, directory, options, open} = await firstRun(t);
+  // An earlier build left a catalog whose selected record is unsupported.
+  await writeCatalog(directory, options.storage);
+  const {send, list} = await open();
+  assert.equal(list.active, "default");
+  const before = await readFile(catalogFile(directory));
+  const unchanged = async () => {
+    assert.ok(before.equals(await readFile(catalogFile(directory))));
+    assert.equal((await readdir(directory)).length, 1);
+  };
+  assert.deepEqual(await send({...draft, fields: {url: "offline"}}), {error: "server_unavailable"});
+  assert.deepEqual(await send({op: "test", provider: "https", fields: {url: "offline"}}), {error: "server_unavailable"});
+  await unchanged();
+  assert.equal(state.reopened, 0);
+  assert.ok(!calls.includes("restart"));
+  // The retry with a reachable destination succeeds, still without a catalog write.
+  assert.deepEqual(await send(draft), {state: "ready"});
+  assert.equal(state.reopened, 1);
+  await unchanged();
+});
+
+test("two first-run saves at once publish one profile", async t => {
+  const {send, state, directory} = await firstRun(t);
+  const results = await Promise.all([send(draft), send({...draft, fields: {url: "https://other.example", ca_file: ""}})]);
+  assert.deepEqual(results, [{state: "ready"}, {error: "profile_exists"}]);
+  assert.equal(state.reopened, 1);
+  assert.deepEqual(await readdir(directory), []);
+});
+
+test("a host that cannot reopen in place relaunches once after a first-run save", async t => {
+  const {send, calls} = await firstRun(t, {reopen: undefined});
+  const results = await Promise.all([send(draft), send(draft)]);
+  assert.deepEqual(results, [{state: "switching"}, {error: "switching"}]);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls.filter(call => call === "restart").length, 1);
+});
+
+test("a first-run save is refused from elsewhere, with extra input, and outside first run", async t => {
+  const {settings, send, state, directory} = await firstRun(t);
+  assert.equal((await settings.handle(request(draft, "https://outside.invalid"))).status, 403);
+  assert.equal((await settings.handle(request(draft, origin, "?id=default"))).status, 403);
+  for (const extra of [
+    {fields: {...draft.fields, socket_path: "/tmp/x"}},
+    {fields: {...draft.fields, credential: "secret"}},
+    {name: "Mine"},
+    {provider: "chat-test"},
+    {op: "test"},
+  ]) assert.deepEqual(await send({...draft, ...extra}), {error: "invalid_request"}, JSON.stringify(extra));
+  assert.deepEqual(state.setups, []);
+
+  // A named entry is running: the original profile is not published behind it.
+  assert.equal((await send({op: "save", name: "Work", provider: "https", fields: draft.fields})).state, "switching");
+  const named = await (await firstRun(t, {directory})).open();
+  assert.notEqual(named.list.active, "default");
+  const before = await readFile(catalogFile(directory));
+  assert.deepEqual(await named.send(draft), {error: "invalid_request"});
+  assert.ok(before.equals(await readFile(catalogFile(directory))));
+
+  // A host that offers no connection types never publishes a profile.
+  const native = await firstRun(t, {noConnectionTypes: true});
+  assert.deepEqual(await native.send(draft), {error: "invalid_request"});
+  assert.deepEqual(native.state.setups, []);
+});
+
+test("a Client runtime without the setup operation asks for an update and publishes nothing", async t => {
+  const providers = [{id: "https", mode: "native", fields: [{id: "url"}, {id: "ca_file", optional: true}]}];
+  let reopened = 0;
+  const {send, directory} = await fixture(t, {
+    // An older helper validates the draft and then rejects the unknown operation.
+    invoke: async input => input.op === "describe" ? {providers} : {error: "invalid_request"},
+    reopen: () => { reopened++; },
+  });
+  assert.deepEqual(await send(draft), {error: "update_required"});
+  assert.equal(reopened, 0);
+  assert.deepEqual(await readdir(directory), []);
+});
