@@ -855,7 +855,7 @@ def test_a_headless_console_reports_unavailable_while_the_server_is_unreachable(
 
 
 UNIX_SOCKET = pytest.mark.skipif(
-    sys.platform == "win32", reason="the private listener uses a Unix socket",
+    sys.platform == "win32", reason="the private Unix-socket listener is not served on Windows",
 )
 
 

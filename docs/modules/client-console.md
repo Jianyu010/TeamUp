@@ -212,7 +212,7 @@ Enrollment-key workspaces have no account session and don't change. The private 
 
 #### Answer order for a checked write
 
-These rules apply to every checked listener in the table above. Once a revocation is known, every write except `POST /api/login` answers `session_revoked` before its query or body is validated. Until then two answers come before the check and don't start one, as on any Console: a malformed request keeps its 400, and a request whose `X-TeamUp-Expected-Member` no longer matches the local session keeps `member_identity_changed`. Every other write is answered by the first rule that applies:
+These rules apply to every checked listener in the table above. Once a revocation is known, every write answers `session_revoked` before its query or body is validated. The exceptions are `POST /api/login` and a route that the listener doesn't serve, which keeps its 404. Until then two answers come before the check and don't start one, as on any Console: a malformed request keeps its 400, and a request whose `X-TeamUp-Expected-Member` no longer matches the local session keeps `member_identity_changed`. Every other write is answered by the first rule that applies:
 
 1. **`session_revoked`** when the check that started after the write arrived confirms a revocation. This comes before rule 2 for the writes listed there.
 2. **`private_transport_unavailable`** when the profile [disables private operations](communication.md#profile-restriction-for-private-operations) and the write is one that such a profile always refuses itself. The answer doesn't depend on the Server, so it is the same when the check gets no answer. The writes are:
