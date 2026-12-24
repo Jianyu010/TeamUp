@@ -119,15 +119,109 @@ original path components before resolving, rejects reparse points and unsafe
 ancestors, verifies owner, rights, inheritance, single link and file identity,
 and covers zero-connection gaps.
 
-An ancestor folder is refused as `private_path_acl_unsafe` when an allow entry
-of any type (plain, object, conditional or conditional object) gives Everyone,
-Authenticated Users or Users a right to change it. A condition is not
-evaluated, so a conditional grant counts as a grant. Deny, audit and alarm
-entries are ignored and never offset a grant. An entry of any other type is
-refused, because it cannot be shown to grant nothing. An ancestor that is
-missing, or whose attributes or DACL cannot be read, is refused as
-`private_path_acl_unavailable`, and one that is a reparse point as
+An ancestor folder is refused as `private_path_acl_unsafe` when its owner is
+not trusted, or when an allow entry of any type (plain, object, conditional or
+conditional object) gives an account that is not trusted a right to change it
+([#752](https://github.com/Jianyu010/TeamUp/issues/752)). The rule is a list of
+trusted accounts, not a list of broad groups, so a group nobody thought of is
+refused too. A condition is not evaluated, so a conditional grant counts as a
+grant. Deny, audit and alarm entries are ignored and never offset a grant. An
+entry of any other type is refused, because it cannot be shown to grant
+nothing.
+
+- **Trusted accounts.** The account the process runs as; `SYSTEM` (`S-1-5-18`)
+  and `Administrators` (`S-1-5-32-544`), which can take any folder whatever its
+  entries say; `TrustedInstaller`
+  (`S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464`), which
+  owns the operating system's folders; and the placeholders `CREATOR OWNER`
+  (`S-1-3-0`) and `OWNER RIGHTS` (`S-1-3-4`). `CREATOR OWNER` names whoever
+  creates a child, and only a trusted account may create one. `OWNER RIGHTS`
+  names the folder's owner, who may rewrite the entries with or without it.
+- **Owner.** The owner of each ancestor must be the account the process runs
+  as, `SYSTEM`, `Administrators` or `TrustedInstaller`. An owner may rewrite
+  the entries whatever they say, so any other owner is refused, with the same
+  category. The two placeholders are never a real owner and are refused as
+  one. An ancestor whose owner cannot be read is refused as
+  `private_path_acl_unavailable`.
+- **No entries.** An ancestor whose DACL is present and empty grants nothing
+  to anyone and passes the entry rule. Its owner can still rewrite it, which
+  is why the owner rule applies to it like any other.
+- **Everyone else is refused**, whether a group or a single account. That
+  includes Everyone, Authenticated Users, Users, Guests, Domain Users,
+  INTERACTIVE, NETWORK, BATCH, SERVICE, ANONYMOUS LOGON, LOCAL SERVICE,
+  NETWORK SERVICE, ALL APPLICATION PACKAGES, another user's account, and an
+  administrative group that is named directly instead of through
+  `Administrators`, such as Domain Admins.
+- **Rights to change a folder.** Add a file (`0x2`), add a subfolder (`0x4`),
+  delete a child (`0x40`), delete (`0x10000`), change the entries (`0x40000`)
+  and take ownership (`0x80000`). A generic right counts as the file rights
+  Windows maps it to when it checks access: `GENERIC_ALL` (`0x10000000`) as all
+  of them and `GENERIC_WRITE` (`0x40000000`) as add a file and add a subfolder.
+  `GENERIC_READ` and `GENERIC_EXECUTE` map to no right in this list. Reading
+  and traversing are allowed to anyone, as on `C:\Users`. The two remaining
+  bits an entry can carry, `ACCESS_SYSTEM_SECURITY` (`0x01000000`) and
+  `MAXIMUM_ALLOWED` (`0x02000000`), are not change rights: the first concerns
+  the audit list and needs a privilege, and the second is only meaningful in a
+  request.
+- **Inherit-only entries count like any other.** Such an entry does not apply
+  to the folder that carries it. It applies to folders created in it later and
+  to existing ones when inheritance is applied again, and the check sees the
+  path at one moment only. Windows keeps generic rights unmapped on these
+  entries, so this is where a stored generic right is expected.
+
+**Ancestors come before the root.** The ancestors are checked first, and the
+private root or file itself only when they all pass. So
+`private_path_owner_mismatch` means that the ancestors are trusted and the
+root or file belongs to an account other than the one the process runs as,
+for example a root created from an elevated prompt and owned by
+`Administrators`. A root that belongs to another user inside a folder that
+user owns or can change is reported as `private_path_acl_unsafe` for that
+folder: to this process the folder is not trusted, whoever owns the root.
+Before the owner and trusted-account rules such a tree passed the ancestor
+check and was reported as `private_path_owner_mismatch`; both categories
+refuse it, and `verify` names the folder and the account.
+
+The root of the drive is never inspected, neither its owner nor its entries.
+This is a known limit: a private root directly under a drive root gets no
+ancestor check at all, and a drive root that lets other accounts delete or
+rename its children is not detected for any path on that drive. An ancestor
+with no DACL is refused:
+as `private_path_acl_unavailable` when Windows returns no DACL at all, and as
+`private_path_acl_unsafe` when the descriptor says none is present. An
+ancestor that is missing, or whose attributes or DACL cannot be read, is
+refused as `private_path_acl_unavailable`, and one that is a reparse point as
 `private_path_reparse`.
+
+Folders under a user's own profile, such as `%LOCALAPPDATA%`, pass when the
+Server runs as that user: Windows gives their ancestors entries for that user,
+`SYSTEM` and `Administrators`, and read-only entries for Users and Everyone on
+`C:\Users`. `C:\ProgramData` does not pass, because Windows lets Users add
+files and folders there
+([#662](https://github.com/Jianyu010/TeamUp/issues/662)), so the documented
+solo location is `%LOCALAPPDATA%\TeamUp-Server`. It is not
+`%LOCALAPPDATA%\TeamUp`: that folder is the native Windows Client's default
+profile folder, which holds `client.json` and the Client's socket and grants
+`SYSTEM` and `Administrators` access, so it can be neither provisioned as a
+fresh root nor kept owner-only.
+
+**What a refusal says.** Every refusal has a stable category, and that is all
+a database-opening command, an API response, a maintenance notice or a log
+line carries. `provision` and `verify` add the cause to the category on their
+own standard error when an ancestor is refused: the ancestor folder, and for
+an owner or an entry the account's SID, with its name when
+`LookupAccountSidW` returns one. That call may ask a domain controller about a
+domain account, so it is made only while one of these two commands builds its
+error line, never while the Server checks storage. For example
+`private_path_acl_unsafe: folder C:\Data can be changed by S-1-5-4 (NT AUTHORITY\INTERACTIVE)`.
+These two commands are run by the operator, at a terminal, on a path the
+operator typed; the folder is a parent of that path, an entry's SID is already
+readable with `icacls <parent>` and the owner with `(Get-Acl <parent>).Owner`,
+so nothing is disclosed that the operator cannot see. When the Server refuses
+to start with the bare category, `teamup-server verify --path <root>` prints
+the cause. An untrusted owner is put right with
+`icacls <parent> /setowner <account>`.
+The cause is never stored and never sent to a client. A caller that matches a
+refusal must compare the category, not the whole line.
 
 Checks run before every SQLite open, before the first statement, before a write
 begins and immediately before COMMIT inside the rollback scope. A failure rolls

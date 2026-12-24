@@ -329,7 +329,7 @@ def main() -> None:
             else:
                 verify_private_tree(args.path)
         except PrivatePathError as exc:
-            parser.error(exc.category)
+            parser.error(exc.describe())
         print("ok")
         return
 
