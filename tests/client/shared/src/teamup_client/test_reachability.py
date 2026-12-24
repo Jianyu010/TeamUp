@@ -321,6 +321,51 @@ def test_other_heartbeat_errors_keep_sending_the_report(tmp_path, monkeypatch, c
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("source", ["heartbeat", "inbox"])
+@pytest.mark.parametrize("code", ["not_registered", "unavailable"])
+def test_a_refused_member_is_not_reported_as_a_temporary_outage(
+    tmp_path, monkeypatch, source, code
+):
+    """A refusal ends the Console's reads at once; an outage leaves them retryable (#743)."""
+
+    async def scenario():
+        failed = asyncio.Event()
+
+        def refuse(*_args):
+            failed.set()
+            raise ClientError(code, "Failed")
+
+        async def heartbeat(*_args):
+            refuse()
+
+        with open_store(tmp_path / "teamup.sock") as notices:
+            console, session = await coordinator(notices, signed_in_console=True)
+            session_id, revision = console._console_id(IDENTITY), session.revision
+            invalidated = []
+            console.watch_console_room_hints(
+                lambda identity, room, dropped: invalidated.append((identity, room, dropped))
+            )
+            if source == "heartbeat":
+                monkeypatch.setattr(console, "_heartbeat", heartbeat)
+                worker = asyncio.create_task(console._publish_presence(BINDING, session))
+            else:
+                monkeypatch.setattr(console, "_watcher", refuse)
+                worker = asyncio.create_task(console._watch(session.binding, session))
+            try:
+                await asyncio.wait_for(failed.wait(), 5)
+                await asyncio.sleep(0)
+                refused = code == "not_registered"
+                assert session.identity_ready.is_set() is not refused
+                assert console.console_inactive_read_errors() == ({"not_found"} if refused else set())
+                assert not console.console_read_interrupted(session_id, revision)
+                assert invalidated == ([(session_id, None, True)] if refused else [])
+            finally:
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
 def test_failed_room_notice_wakes_mark_the_session_failing(tmp_path):
     async def scenario():
         attempts = []

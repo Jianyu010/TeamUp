@@ -480,6 +480,8 @@ The host invokes `python -I -m teamup_client.settings` from its configured runti
 
 The desktop always opens Workspace. A room page accepts at most one of `before` or `after`, a bounded decimal cursor and a limit from 1 to 100. Invalid paging returns HTTP 400. The workspace includes `capabilities` listing the supported operations, and the renderer makes controls for an unlisted operation unavailable. An older Client that omits `capabilities` keeps the full native behavior.
 
+When the Server refuses a session's member token, for example after its account is disabled, `GET /api/room` returns no messages for that session and answers `unauthorized`, `not_registered` or `not_found`. If the Console has already ended its own sign-in, it answers 409 `sign_in_required` instead. The Client treats the refusal as final as soon as any of its requests receives it, including a heartbeat or an inbox read. `unavailable` is for reads that could not be confirmed, for example because the Server did not answer.
+
 ### Private room share tokens
 
 The shared Invite pane offers separate direct DM and share actions. Never send
