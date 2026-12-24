@@ -612,15 +612,19 @@ control (Cc) or format (Cf) characters. The response always has the
 `destination` key; it is `null` when a value fails these rules. Receivers show
 values as text only.
 
-The destination describes the configuration this Client process loaded, and it
-is bound where the profile is bound (`desktop_console` and the Console
-session), so every console opened for the profile reports the same one. It does
-not say whether the Server is reachable. To keep it true, sign-in refuses with the existing
-`profile_unavailable` when the profile file re-read at sign-in has a different
-destination from the one this Client published (today that check covers only
-managed profiles and callers that send `remember_scope`). The password is
-therefore never sent to a destination other than the one shown; restarting the
-Client adopts the edited profile.
+The destination describes the profile this Client process uses, and it is
+bound where the profile is bound (`desktop_console` and the Console session),
+so every console opened for the profile reports the same one. It does not say
+whether the Server is reachable. At startup it is the destination of the loaded
+profile. Sign-in is unchanged: on each attempt the Client reads the current
+private profile and sends the credentials to its configured Server, and it
+keeps its existing refusals (`profile_unavailable` for a managed profile or a
+caller's `remember_scope` whose transport changed). From the moment a sign-in
+attempt reads the profile, this route reports that profile's destination, so
+after any sign-in attempt the panel names the Server the password was sent to.
+One limit remains: if the profile file is edited while the Client runs, the
+panel keeps showing the loaded destination until the next sign-in attempt or
+restart.
 
 Receivers ignore unknown fields inside `destination` and treat an unknown
 `transport` as "no destination". Later changes may add optional fields
@@ -748,8 +752,8 @@ reloads or the app relaunches for another profile.
 `test_destination.py` covers the destination of HTTPS, managed SSH, local TCP
 and local socket profiles and asserts that no path, SSH user, token or userinfo
 appears. `test_console_destination.py` covers the launch credential, a query
-string, the signed-out and disconnected states, an unreachable Server, and a
-real Client whose profile file changes before sign-in. `settings.test.cjs`
+string, the signed-out and disconnected states, an unreachable Server, a
+revoked session, and a real Client whose profile file changes before sign-in. `settings.test.cjs`
 covers the allowlist, each `reason`, older Clients and a profile switch on both
 bridges, plus the Client grammar the allowlist enforces and the profile name
 rule. `console-destination.test.mjs` covers hover, focus, click, Escape with

@@ -179,8 +179,8 @@ def _listen():
     return server, seen
 
 
-def test_a_running_client_shows_its_profile_and_never_sends_a_password_elsewhere():
-    """The real Client: the panel's destination and the sign-in destination cannot differ."""
+def test_a_running_client_shows_the_destination_its_sign_in_used():
+    """The real Client: sign-in follows the profile as it is, and the panel follows sign-in."""
     shown, shown_seen = _listen()
     other, other_seen = _listen()
     # A short directory keeps the Client's Unix socket path within the address limit.
@@ -210,30 +210,33 @@ def test_a_running_client_shows_its_profile_and_never_sends_a_password_elsewhere
                 url = process.stdout.readline().strip()
             assert url.startswith("http://"), "the Client did not print its Console URL"
             origin, token = url.split("/#")
-            expected = {"destination": {"transport": "http", "origin": f"http://127.0.0.1:{shown.server_port}"}}
+            first = {"destination": {"transport": "http", "origin": f"http://127.0.0.1:{shown.server_port}"}}
+            second = {"destination": {"transport": "http", "origin": f"http://127.0.0.1:{other.server_port}"}}
             with httpx.Client(
                 base_url=origin, headers={"Authorization": "Bearer " + token, "Origin": origin},
                 trust_env=False, timeout=30,
             ) as console:
                 assert console.get("/api/login").json()["state"] == "sign_in_required"
-                assert console.get("/api/destination").json() == expected
-                credentials = {"username": "alice", "password": "a password for the shown server"}
+                assert console.get("/api/destination").json() == first
+                credentials = {"username": "alice", "password": "a password for one server"}
 
-                # The profile file now names another Server. The running Client still
-                # shows the one it loaded, so sign-in must refuse instead of following.
-                write(other.server_port)
-                refused = console.post("/api/login", json=credentials)
-                assert (refused.status_code, refused.json()) == (409, {"state": "profile_unavailable"})
-                assert console.get("/api/destination").json() == expected
+                # A sign-in reaches the Server the panel shows.
+                answered = console.post("/api/login", json=credentials)
+                assert answered.json()["state"] == "wrong_credentials"
+                assert ("POST", "/v1/auth/login") in shown_seen
                 assert other_seen == []
+                assert console.get("/api/destination").json() == first
 
-                # With the file back, the same sign-in reaches the shown Server.
-                write(shown.server_port)
+                # The profile file now names another Server. Sign-in reads the profile
+                # as it is now, so from that attempt on the panel names the Server
+                # the password was sent to, not the one loaded at startup.
+                write(other.server_port)
                 before = len(shown_seen)
                 answered = console.post("/api/login", json=credentials)
                 assert answered.json()["state"] == "wrong_credentials"
-                assert ("POST", "/v1/auth/login") in shown_seen[before:]
-                assert other_seen == []
+                assert ("POST", "/v1/auth/login") in other_seen
+                assert shown_seen[before:] == []
+                assert console.get("/api/destination").json() == second
         finally:
             process.terminate()
             try:

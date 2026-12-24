@@ -162,8 +162,9 @@ class ConsoleSession:
             denied=self._preview_denied,
         ) if self.cache is not None else None
         self.finish_update = finish_update
-        # The profile's display-safe destination, from ClientConfig.destination.
-        self.destination = destination
+        # The display-safe destination, from ClientConfig.destination: a value, or
+        # a function when the owner of the profile can replace it (#573).
+        self._destination = destination
 
     async def prepare_update(self):
         if self.managed_connection is not None:
@@ -201,6 +202,11 @@ class ConsoleSession:
         if self._sign_out_reason:
             result["reason"] = self._sign_out_reason
         return result
+
+    @property
+    def destination(self):
+        value = self._destination
+        return value() if callable(value) else value
 
     def checks_listener(self, *, private):
         """Whether requests on one of this Console's listeners wait for the session check.

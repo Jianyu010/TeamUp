@@ -269,8 +269,11 @@ async def _serve(path, *, console=False, desktop=False, ssh_provider=None, allow
                 locked_config(path, remove_stale_socket=True)
             )
             config = _migrate_dsh_pin(path, config, data, contents)
+            # What `GET /api/destination` reports: the loaded profile's destination,
+            # replaced at sign-in by the profile that sign-in reads.
+            shown_destination = [config.destination]
             async with AsyncExitStack() as runtime, desktop_console(
-                str(path), config.destination,
+                str(path), lambda: shown_destination[0],
             ) as open_desktop:
                 connection = None
                 if config.managed_ssh is not None:
@@ -307,9 +310,9 @@ async def _serve(path, *, console=False, desktop=False, ssh_provider=None, allow
                         raise ConfigError("Server transport changed before sign-in")
                     if connection is not None and profile[0].remember_scope != config.remember_scope:
                         raise ConfigError("Server transport changed before sign-in")
-                    # The password goes only to the destination this Client shows (#573).
-                    if profile[0].destination != config.destination:
-                        raise ConfigError("Server destination changed before sign-in")
+                    # Sign-in uses the profile as it is now. From here on the Console
+                    # shows that profile's destination, which is where the password goes (#573).
+                    shown_destination[0] = profile[0].destination
                     async with connect(profile[0], transport_ready=transport_ready) as upstream:
                         if offline_cache is not None:
                             async with AsyncExitStack() as replacement:
@@ -374,7 +377,7 @@ async def _serve(path, *, console=False, desktop=False, ssh_provider=None, allow
                     return
                 session = ConsoleSession(
                     reader, sign_in if needs_login else None, config.remember_scope, sign_outs=sign_outs,
-                    destination=config.destination,
+                    destination=lambda: shown_destination[0],
                 )
                 viewer = (
                     serve_console(
