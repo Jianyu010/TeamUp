@@ -442,3 +442,30 @@ def test_required_renewal_preserves_server_errors(status, code):
             assert "sensitive" not in result.value.message
 
     asyncio.run(run())
+
+
+
+def test_a_renewal_answer_gates_repeated_checks_for_sixty_seconds(monkeypatch):
+    """A successful check throttles the next one for 60 seconds (#675)."""
+    clock = [1_800_000_000.0]
+    monkeypatch.setattr("teamup_client._upstream.monotonic", lambda: clock[0])
+    calls = []
+
+    def respond(request):
+        calls.append(request.url.path)
+        return httpx.Response(200, json={"expires_at": int(clock[0]) + 8 * 3600})
+
+    async def run():
+        async with httpx.AsyncClient(
+            base_url="https://teamup.test", transport=httpx.MockTransport(respond)
+        ) as http:
+            renewal = WorkspaceRenewal(Upstream([http], http), "token", "secret")
+            await renewal.check()
+            # A second check inside the window asks the Server nothing.
+            await renewal.check()
+            assert calls == ["/v1/auth/session/renew"]
+            clock[0] += 60.1
+            await renewal.check()
+            assert calls == ["/v1/auth/session/renew"] * 2
+
+    asyncio.run(run())
