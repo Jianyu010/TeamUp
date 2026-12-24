@@ -2983,6 +2983,39 @@ def test_room_share_requires_explicit_profile_permission(profile):
     }
 
 
+@pytest.mark.parametrize(("profile", "disabled", "share_disabled"), [
+    (None, False, True),
+    (SimpleNamespace(), False, True),
+    (SimpleNamespace(secure_private=True), False, False),
+    (SimpleNamespace(secure_private=False), True, True),
+    (SimpleNamespace(secure_private=1), True, True),
+])
+def test_one_answer_says_whether_the_profile_disables_private_operations(
+    profile, disabled, share_disabled,
+):
+    reader = ConsoleReader(tuple, None, profile)
+    assert reader.private_operations_disabled() is disabled
+    assert reader.private_operations_disabled(explicit=True) is share_disabled
+
+
+@pytest.mark.parametrize("write", [
+    lambda reader: reader.confirm_trusted_pool(ROOM, REMOTE, {"policy_revision": 1}),
+    lambda reader: reader.reject_trusted_pool_proposal(ROOM, REMOTE),
+    lambda reader: reader.update_trusted_pool(ROOM, {"policy_revision": 1}),
+    lambda reader: reader.update_room_visibility(ROOM, {"policy_revision": 1, "visibility": "public"}),
+    lambda reader: reader.recover_room_leadership(ROOM, {"member_id": BACKEND}),
+    lambda reader: reader.revive_private_room(ROOM, {"member_id": BACKEND}),
+    lambda reader: reader.approve_private_retention({"member_id": BACKEND, "policy_digest": "d"}),
+])
+def test_a_private_disabled_profile_refuses_account_writes_before_the_client_sends_them(write):
+    def unexpected(*args, **kwargs):
+        pytest.fail("a private-disabled profile reached a session or the Server")
+
+    profile = SimpleNamespace(secure_private=False, console_account_post=unexpected)
+    reader = ConsoleReader(unexpected, unexpected, profile)
+    assert asyncio.run(write(reader)) == {"state": "private_transport_unavailable"}
+
+
 def test_room_reads_discard_a_late_response_after_a_session_switch():
     """An account switch must not let the former account's room reach the Console."""
 
