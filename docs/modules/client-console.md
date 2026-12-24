@@ -623,18 +623,23 @@ When the original profile is selected, **Connect** sends
    it must not hold a Client socket that still accepts connections
    (`client_running`): that Client belongs to a deleted profile at the same
    path, and the desktop would attach to it and show its Server.
-4. On `{"state":"ready"}` the bridge sets its switching latch and relaunches.
-   It answers `{"state":"switching"}`. It never writes the catalog for this
-   operation: the original entry is already the one the process runs, also
-   when the catalog still names an unsupported record as selected.
+4. On `{"state":"ready"}` the bridge asks its host to reopen the Client
+   endpoint and answers `{"state":"ready"}`. The process already runs the
+   original entry at this path, so no relaunch is needed: the macOS and
+   Windows (WSL2) hosts drop the cached setup answer, and the next request
+   runs the launcher again. A host that supplies no reopen hook gets the
+   switching latch and a relaunch, and the answer is `{"state":"switching"}`.
+   The bridge never writes the catalog for this operation: the original entry
+   is already the one the process runs, also when the catalog still names an
+   unsupported record as selected.
 
 Other state that a deleted profile left in that directory (the offline cache
 and a saved connection intent) is inherited, as with `connection-setup`. The
 Keychain item is keyed by the profile path and is submitted only when the
 remembered scope matches the new destination.
 
-The relaunched desktop finds the profile, starts its Client and shows the
-existing sign-in screen. Nothing else changes for a shared Server: the person
+The renderer then refreshes. The launcher finds the profile and starts its
+Client, and the window shows the existing sign-in screen. Nothing else changes for a shared Server: the person
 signs in with the account their administrator provisioned.
 
 Publishing at the original path, not as a named catalog entry, keeps
@@ -660,11 +665,12 @@ operation, and every existing profile file stays byte-for-byte as it was.
 | `profile_exists` | Something exists at the original profile path. The helper maps the failed exclusive creation, and its earlier existence check, to this code and never replaces the file. Reopen TeamUp to use that profile. |
 | `client_running` | A Client of a deleted profile at the same path is still running. Stop it, then retry. |
 | `update_required` | The installed Client runtime predates `setup`. An older helper validates the draft and then answers `invalid_request` to the unknown operation, without probing or writing; the bridge maps exactly that answer to `update_required`. A helper that implements `setup` never answers `invalid_request`. |
-| `switching` | Another save or select already committed and the desktop is relaunching |
+| `switching` | A save or select already committed and the desktop is relaunching |
 | `unavailable` (HTTP 503) | The helper could not be run or did not finish. If it was stopped after publication, the profile exists: a retry answers `profile_exists`, and reopening TeamUp uses it. |
 
 Two saves at once are serialized by the bridge's queue. The first to succeed
-sets the latch; the other receives `switching` and publishes nothing.
+publishes the profile; the other is refused by the helper with `profile_exists`
+and publishes nothing.
 
 #### A deleted profile beside saved connections
 
@@ -687,7 +693,9 @@ cannot remove a native entry, so the new connection needs another name.
   loads as before.
 - A profile that exists never reaches this screen.
 - `POST /api/connection/setup` and the `connection-setup` command remain, so a
-  renderer that predates this screen keeps working with a newer host.
+  renderer that predates this screen keeps working with a newer host. No
+  shipped renderer calls them any more; they can be removed once no supported
+  package predates this screen.
 - The renderer ships inside each desktop package, so a newer renderer always
   runs with a host that accepts `id: "default"`. A host that predates it
   answers `invalid_request` and publishes nothing.
@@ -712,13 +720,14 @@ Settings.
   catalog from an earlier build loads; a foreign origin, a query string, an
   extra field, a named entry running, and a host with no connection types are
   refused.
-- Helper and configuration owner (`test_settings.py`, `test_connection.py`):
-  `setup` publishes each transport with the private socket layout, never
-  replaces a file, refuses a relative path, a non-private directory and a
-  running Client, and an older helper answer becomes `update_required`.
-- Renderer (`console-settings.test.mjs`): the three choices and their fields,
-  no password field, the requests sent, failure text, saved connections, and
-  keyboard order.
+- Helper and configuration owner (`test_settings.py`): `setup` publishes each
+  transport with the private socket layout, never replaces a file, and refuses
+  a relative path, a non-private directory and a running Client. Over real
+  OpenSSH (`tests/system/test_managed_ssh_connection.py`): an unverified host
+  publishes nothing, and the launcher opens sign-in on the published profile.
+- Renderer (`console-setup.test.mjs`): the three choices and their fields, no
+  password field, the requests sent, failure text, saved connections, where
+  keyboard focus goes, and that only the setup state shows the screen.
 - Hosts: the macOS and Windows (WSL2) protocols answer the setup state, 404
   and 503 as described; the WSL launcher reports an absent profile; the native
   Windows shell still publishes no connection route and no setup screen.
