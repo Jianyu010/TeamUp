@@ -289,8 +289,15 @@ def test_bystander_reads_the_canonical_room_transcript_across_pages(transcript):
         )
         == 401
     )
-    revoked = console_page(console, session, room, after=cursor)
-    assert revoked["state"] in {"unauthorized", "not_registered", "not_found"}
+    # The Client may still be re-verifying the refused token, and answers
+    # `unavailable` with no room data until it settles (#743). Every answer on
+    # the way has to carry no messages, so that check runs on each poll.
+    def refused():
+        page = console_page(console, session, room, after=cursor)
+        assert not page.get("messages"), "a revoked read must never return messages"
+        return page if page["state"] in {"unauthorized", "not_registered", "not_found"} else None
+
+    revoked = wait_for(refused, timeout=15, what="the Console to refuse the revoked session")
     assert not revoked.get("messages")
     assert not any(
         row["id"] == session and row["state"] == "ready"
