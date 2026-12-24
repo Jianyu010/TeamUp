@@ -497,6 +497,9 @@ class BindingManager:
 
     def ticket_installation(self, key: str) -> str | None:
         """The installation a ticket grant may issue Antigravity tickets for."""
+        # Each comparison takes the same time whatever the key. Returning at the
+        # match shows only which installation an already valid grant belongs to;
+        # a key that matches nothing is compared against every grant.
         for grant, installation in self._ticket_grants.items():
             if secrets.compare_digest(key.encode(), grant.encode()):
                 return installation

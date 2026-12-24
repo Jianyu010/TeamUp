@@ -2,7 +2,11 @@
 
 import asyncio
 import json
+import socket
+import sys
+import tempfile
 from io import BytesIO
+from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -18,6 +22,11 @@ TOOL = "teamup_list_rooms"
 DIGEST = argument_digest({})
 MEMBER = "109e4cdd-e64e-44a5-a64b-6e0c1ff6d7b2"
 DENIED = {"decision": "deny", "reason": "TeamUp could not authorize this call."}
+RESTART = {
+    "decision": "deny",
+    "reason": "TeamUp could not authorize this call. If TeamUp was updated or its "
+    "profile changed, restart the TeamUp Client.",
+}
 SESSION = {"harness_instance_id": "ag-a", "session_key": "0c4f0f0e-6d0b-4f0c-9d2b-3f1f5f3f9a10"}
 OWNER_REQUESTS = [
     ("sessions", {}),
@@ -259,12 +268,108 @@ def test_hook_credential_follows_the_profile(monkeypatch, tmp_path):
     with open_store(tmp_path / "client.sock") as notices:
         coordinator = main.build_coordinator(config, None, notices, None, None, {})
         other_owner = profile(account_token="another-account")
-        assert run_hook(monkeypatch, tmp_path, other_owner, coordinator)[0] == DENIED
+        assert run_hook(monkeypatch, tmp_path, other_owner, coordinator)[0] == RESTART
         reduced = main.build_coordinator(
             profile(installs=config.installs[1:]), None, notices, None, None, {}
         )
         output, requests = run_hook(monkeypatch, tmp_path, config, reduced)
-        assert output == DENIED and len(requests) == 1
+        assert output == RESTART and len(requests) == 1
         assert run_hook(monkeypatch, tmp_path, profile(account_token=None), coordinator) == (
             DENIED, [],
         )
+
+
+def hook_answer(monkeypatch, workspace, reply):
+    """Run the hook against a Client whose whole answer is `reply`."""
+    seen = []
+
+    async def call(socket_path, credential, method, params, session=None):
+        seen.append(credential)
+        return await reply(credential, method, params)
+
+    monkeypatch.setattr(hook, "read_config", lambda _: profile())
+    monkeypatch.setattr(hook, "call", call)
+    data = json.dumps(event(workspace, str(uuid4()))).encode()
+    output = asyncio.run(
+        hook.authorize_antigravity(None, "ag-a", "agtest", workspace, BytesIO(data))
+    )
+    return output, seen
+
+
+def test_hook_asks_for_a_restart_when_an_older_client_is_still_running(monkeypatch, tmp_path):
+    """After an upgrade the new hook reaches the Client that started before it (#428)."""
+    owner = owner_key(profile())
+
+    async def client_before_428(credential, method, params):
+        # The mint check of the previous release: the owner credential or nothing.
+        assert method == "antigravity_mint_ticket"
+        if credential != owner:
+            raise ClientError("invalid_request", "Invalid Antigravity authorization")
+        return {"ticket": "issued-by-the-old-client"}
+
+    output, [credential] = hook_answer(monkeypatch, tmp_path, client_before_428)
+    assert output == RESTART
+    text = json.dumps(output)
+    for private in (credential, owner, "account", "key-a", "ag-a", str(tmp_path)):
+        assert private not in text
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        ClientError("unavailable", "TeamUp Client is unavailable"),
+        ClientError("unauthorized", "Unexpected socket peer"),
+        ClientError("authorization_capacity_exceeded", "Too many authorizations"),
+        TimeoutError(),
+        ConnectionRefusedError(),
+    ],
+)
+def test_hook_keeps_the_plain_denial_for_other_failures(monkeypatch, tmp_path, failure):
+    async def reply(credential, method, params):
+        raise failure
+
+    assert hook_answer(monkeypatch, tmp_path, reply)[0] == DENIED
+
+
+def test_hook_denies_a_malformed_client_answer(monkeypatch, tmp_path):
+    async def reply(credential, method, params):
+        return {"conversation": params["conversation"]}
+
+    assert hook_answer(monkeypatch, tmp_path, reply)[0] == DENIED
+
+
+def test_hook_credential_cannot_attach(client, monkeypatch, tmp_path):
+    config, coordinator = client
+    credential = hook_credential(monkeypatch, tmp_path, config, coordinator)
+    session = {"kind": "claude-code", "id": "session"}
+    short = None if sys.platform == "win32" or not Path("/tmp").exists() else "/tmp"
+    with tempfile.TemporaryDirectory(dir=short) as directory:
+        address = str(Path(directory) / "wake.sock")
+        if sys.platform == "win32":
+            # Native Windows has no attachment sockets: refused before any credential.
+            expected = ("invalid_request", "Invalid session attachment")
+            keys = (credential, "key-a", owner_key(config))
+            listener = None
+        else:
+            expected = ("unauthorized", "This credential only issues Antigravity call tickets.")
+            keys = (credential,)
+            listener = socket.socket(socket.AF_UNIX)
+            listener.bind(address)
+        try:
+            for key in keys:
+                with pytest.raises(ClientError) as failure:
+                    coordinator.attach(key, session, {"address": address, "token": "token"})
+                assert (failure.value.code, failure.value.message) == expected
+            # Parameters are checked before the credential on every platform.
+            with pytest.raises(ClientError) as failure:
+                coordinator.attach(credential, session, {"address": address})
+            assert failure.value.code == "invalid_request"
+            if listener is not None:
+                # The same request under the installation key is accepted.
+                coordinator.attach("key-a", session, {"address": address, "token": "token"})()
+        finally:
+            if listener is not None:
+                listener.close()
+    assert not coordinator.bindings.leases
+    report = asyncio.run(coordinator.execute(owner_key(config), "sessions", {}))
+    assert "launcher_warning" not in report
