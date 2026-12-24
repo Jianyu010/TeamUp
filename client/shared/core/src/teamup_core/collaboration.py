@@ -53,7 +53,8 @@ from ._room_changes import (
 from ._room_changes import (
     server_generation as _server_generation,
 )
-from ._wal_header import wal_header_hides_commits
+from ._wal_header import DAMAGED as _WAL_DAMAGED
+from ._wal_header import wal_header_problem
 from .liveness import Liveness, LivenessError, LivenessHost, LivenessPolicy
 from .ops_metrics import ObservationSource, SourceSnapshot
 from .reconciliation_ledger import (
@@ -2422,8 +2423,10 @@ class Collaboration:
             raise CollaborationError("private_path_database_uninitialized")
         # Before any SQLite open, on every platform (server-backup.md, "Damaged WAL header").
         self._verify_storage()
-        if wal_header_hides_commits(self._db_path):
-            raise CollaborationError("database_wal_header_damaged")
+        problem = wal_header_problem(self._db_path)
+        if problem is not None:
+            guarded = self._storage is not None and problem != _WAL_DAMAGED
+            raise CollaborationError(f"private_path_{problem}" if guarded else problem)
         if (
             self._storage is not None
             and self._db_path.exists()

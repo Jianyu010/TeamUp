@@ -2,24 +2,41 @@
 
 SQLite treats a WAL whose 32-byte header fails its own checks as empty, serves
 the main file alone and deletes the WAL at the last close. Commits that were
-only in the WAL are then gone. ``wal_header_hides_commits`` looks before any
-writable open and reports that case, so the caller can refuse and leave both
-files as they are.
+only in the WAL are then gone. ``wal_header_problem`` looks before the caller
+opens the database and names that case, so the caller can refuse and leave
+both files as they are.
 
 A bad header alone is not damage: a power loss while SQLite rewrites the header
 at a WAL restart leaves one too, and then every frame in the file is already in
 the main file. So a bad header is reported only when the frames behind it hold
-a commit that SQLite does not already serve.
+a commit that the main file lacks, and no live connection serves the WAL
+through its shared index.
+
+Memory is bounded by one page from each file plus one small entry per WAL
+frame, whatever the size of the database.
 """
 
+import os
 import sqlite3
 import struct
-from contextlib import closing
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager
 from pathlib import Path
+from typing import BinaryIO
+
+DAMAGED = "database_wal_header_damaged"
+BUSY = "database_busy"
+UNREADABLE = "database_unreadable"
 
 _HEADER = 32
 _FRAME_HEADER = 24
 _MAGIC = (0x377F0682, 0x377F0683)  # the low bit selects big-endian checksum words
+
+# POSIX drops every lock a process holds on a file when it closes any
+# descriptor for that file, including the locks of SQLite connections in this
+# process. A descriptor opened on a main file is therefore kept for the life of
+# the process: one per database file that ever had an unreadable WAL header.
+_KEPT: dict[tuple[int, int], int] = {}
 
 
 def _checksum(order: str, data: bytes, seed: tuple[int, int]) -> tuple[int, int]:
@@ -41,7 +58,48 @@ def _header_readable(header: bytes) -> bool:
     return _checksum(">" if magic & 1 else "<", header[:24], (0, 0)) == (sum0, sum1)
 
 
-def _committed_pages(wal: bytes, page: int, order: str) -> tuple[int, dict[int, int], int]:
+def _read_header(wal_path: Path) -> bytes:
+    with open(wal_path, "rb") as wal:
+        return wal.read(_HEADER)
+
+
+def _served_frames(db_path: Path) -> int:
+    """How many WAL frames SQLite serves: 0 for none, -1 outside WAL mode.
+
+    Without a live connection SQLite rebuilds its index from the unreadable
+    header and counts no frames. A count above zero comes from the shared index
+    of a live connection, which serves those frames whatever the header says. A
+    passive checkpoint reports the count. It moves nothing when the count is
+    zero, and the connection does not checkpoint or delete the WAL on close.
+    """
+    uri = f"{db_path.absolute().as_uri()}?mode=rw"
+    with closing(sqlite3.connect(uri, uri=True, isolation_level=None)) as probe:
+        probe.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
+        busy, frames, _moved = probe.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+    return 1 if busy else frames
+
+
+@contextmanager
+def _main_file(db_path: Path) -> Iterator[Callable[[int, int], bytes]]:
+    """A function that reads ``size`` bytes at ``offset`` of the main file."""
+    if os.name == "nt":
+        with open(db_path, "rb", buffering=0) as handle:
+
+            def read(offset: int, size: int) -> bytes:
+                handle.seek(offset)
+                return handle.read(size)
+
+            yield read
+        return
+    status = os.stat(db_path)
+    key = (status.st_dev, status.st_ino)
+    if key not in _KEPT:
+        _KEPT[key] = os.open(db_path, os.O_RDONLY | os.O_CLOEXEC)
+    descriptor = _KEPT[key]
+    yield lambda offset, size: os.pread(descriptor, size, offset)
+
+
+def _committed_pages(wal: BinaryIO, page: int, order: str) -> tuple[int, dict[int, int], int]:
     """Frames chained from the first one: (chain length, page -> offset, page count).
 
     The first frame's checksum is seeded by the header, so it cannot be
@@ -50,22 +108,21 @@ def _committed_pages(wal: bytes, page: int, order: str) -> tuple[int, dict[int, 
     frames up to the last commit frame count.
     """
     size = _FRAME_HEADER + page
-    salts = wal[_HEADER + 8 : _HEADER + 16]
+    salts = b""
     seed = (0, 0)
     committed: dict[int, int] = {}
     pending: dict[int, int] = {}
     pages = 0
     length = 0
-    for offset in range(_HEADER, len(wal) - size + 1, size):
-        number, commit, sum0, sum1 = struct.unpack(
-            ">II8xII", wal[offset : offset + _FRAME_HEADER]
-        )
-        if not number or wal[offset + 8 : offset + 16] != salts:
+    offset = _HEADER
+    wal.seek(offset)
+    while len(frame := wal.read(size)) == size:
+        number, commit, sum0, sum1 = struct.unpack(">II8xII", frame[:_FRAME_HEADER])
+        if not number or (length and frame[8:16] != salts):
             break
-        if length:
-            data = wal[offset : offset + 8] + wal[offset + _FRAME_HEADER : offset + size]
-            if _checksum(order, data, seed) != (sum0, sum1):
-                break
+        if length and _checksum(order, frame[:8] + frame[_FRAME_HEADER:], seed) != (sum0, sum1):
+            break
+        salts = frame[8:16]
         seed = (sum0, sum1)
         length += 1
         pending[number] = offset + _FRAME_HEADER
@@ -73,56 +130,53 @@ def _committed_pages(wal: bytes, page: int, order: str) -> tuple[int, dict[int, 
             committed.update(pending)
             pending.clear()
             pages = commit
+        offset += size
     return length, committed, pages
 
 
-def _served_image(db_path: Path) -> bytes:
-    """The database as SQLite serves it now, read without changing either file.
+def _hides_commits(db_path: Path, wal_path: Path) -> bool:
+    """Whether a committed page in the WAL differs from the main file."""
+    with _main_file(db_path) as main, open(wal_path, "rb") as wal:
+        page = int.from_bytes(main(16, 2), "big")
+        page = 65536 if page == 1 else page
+        if not 512 <= page <= 65536 or page & (page - 1):
+            raise OSError("the main file has no SQLite page size")
+        _, committed, pages = max(
+            (_committed_pages(wal, page, order) for order in "<>"), key=lambda found: found[0]
+        )
+        for number, offset in committed.items():
+            if number > pages:
+                continue  # beyond the committed size: a checkpoint never copies it
+            wal.seek(offset)
+            if wal.read(page) != main((number - 1) * page, page):
+                return True
+    return False
 
-    Reading the main file directly would drop this process's POSIX locks on it
-    when the descriptor closed, so SQLite reads it. A read-only connection
-    that does not checkpoint on close leaves the main file and the WAL alone.
+
+def wal_header_problem(db_path: Path) -> str | None:
+    """Why ``db_path`` must not be opened as it is, or ``None`` to go ahead.
+
+    ``DAMAGED``: SQLite would discard commits held in the WAL. ``BUSY`` and
+    ``UNREADABLE``: the header is unreadable and the inspection could not
+    finish, so nothing is known. Neither file is written in any of these.
     """
-    with closing(sqlite3.connect(f"{db_path.absolute().as_uri()}?mode=ro", uri=True)) as view:
-        view.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
-        return view.serialize()
-
-
-def _read(path: Path, limit: int = -1) -> bytes:
-    try:
-        with open(path, "rb") as handle:
-            return handle.read(limit)
-    except OSError:
-        # Absent, or unreadable: SQLite then fails loudly itself, it discards nothing.
-        return b""
-
-
-def wal_header_hides_commits(db_path: Path) -> bool:
-    """Whether opening ``db_path`` would make SQLite discard commits held in its WAL."""
     db_path = Path(db_path)
     wal_path = Path(str(db_path) + "-wal")
     try:
         if not db_path.stat().st_size:
-            return False
+            return None
+        header = _read_header(wal_path)
+        if len(header) < _HEADER or _header_readable(header):
+            return None
+        if _served_frames(db_path) or not _hides_commits(db_path, wal_path):
+            return None
+        # A writer that was rewriting the header has finished by now.
+        header = _read_header(wal_path)
+    except FileNotFoundError:
+        return None  # nothing to open, or a live connection removed its WAL
+    except sqlite3.Error as error:
+        busy = (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+        return BUSY if getattr(error, "sqlite_errorcode", 0) & 0xFF in busy else UNREADABLE
     except OSError:
-        return False
-    header = _read(wal_path, _HEADER)
-    if len(header) < _HEADER or _header_readable(header):
-        return False
-    wal = _read(wal_path)
-    image = _served_image(db_path)
-    page = int.from_bytes(image[16:18], "big")
-    page = 65536 if page == 1 else page
-    if not 512 <= page <= 65536 or page & (page - 1):
-        return True
-    _, committed, pages = max(
-        (_committed_pages(wal, page, order) for order in "<>"), key=lambda found: found[0]
-    )
-    hidden = any(
-        image[(number - 1) * page : number * page] != wal[offset : offset + page]
-        for number, offset in committed.items()
-        if number <= pages
-    )
-    # A WAL that changed while we looked belongs to a live connection, whose
-    # wal-index SQLite uses instead of this header.
-    return hidden and _read(wal_path) == wal
+        return UNREADABLE
+    return DAMAGED if len(header) == _HEADER and not _header_readable(header) else None
