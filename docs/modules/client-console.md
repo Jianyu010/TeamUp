@@ -800,8 +800,13 @@ loads the edited profile, and with no Workspace the panel and sign-in follow
 the profile. The comparison itself (`require_workspace_destination`) is tested
 in `test_destination.py`. A Workspace kept for re-authentication and a saved
 Workspace opened offline exist only on the macOS Workspace Client
-(`--desktop-console`, private socket and offline cache); a real-Client test of
-those two states cannot run on Windows and is not part of the automatic suite.
+(`--desktop-console`, private socket and offline cache).
+`tests/system/test_macos_workspace_destination.py` drives that Client for real
+in both states: the typed sign-in after a profile edit is refused with nothing
+sent and accepted once the file is restored, and a saved Workspace opened
+offline keeps its Server. Those two tests carry the `macos` marker, so
+automated CI deselects them and they are run locally on a Mac
+([CI contract](../ci/contract.md#deployment-scenarios)).
 `settings.test.cjs`
 covers the allowlist, each `reason`, older Clients and a profile switch on both
 bridges, plus the Client grammar the allowlist enforces and the profile name
