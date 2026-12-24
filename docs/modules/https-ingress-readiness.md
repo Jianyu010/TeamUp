@@ -41,8 +41,8 @@ One env file holds every ingress value. Caddy receives it through `caddy run --e
 | `TEAMUP_TLS_CERT`, `TEAMUP_TLS_KEY` | Caddy, command | yes | Absolute paths to the certificate chain and its unencrypted private key. |
 | `TEAMUP_UPSTREAM_PORT` | Caddy, command | yes | Loopback port of TeamUp Server. |
 | `TEAMUP_HTTPS_TRUST` | command | yes | `private-ca` or `public-ca`. The operator's declaration of how teammates' devices trust the certificate. |
-| `TEAMUP_TLS_CA` | command | with `private-ca` | Absolute path to the CA certificate file that teammates receive as `ca_file`. Forbidden with `public-ca`. |
-| `TEAMUP_HTTPS_STATE_DIR` | Caddy, command | yes | Absolute path to an existing directory for the sign-in evidence log and the state file. |
+| `TEAMUP_TLS_CA` | command | with `private-ca` | Absolute path to the root CA certificate file that teammates receive as `ca_file`. An intermediate certificate is refused (`ca_not_root`). Forbidden with `public-ca`. |
+| `TEAMUP_HTTPS_STATE_DIR` | Caddy, command | no | Absolute path to an existing directory for the sign-in evidence log and the state file. Without it Caddy writes no log, the command stores nothing, and `external` stays `pending` with reason `state_dir_unset`. |
 | `TEAMUP_HTTPS_LOCAL_PEERS` | command | no | Comma-separated CIDR ranges whose sign-ins never count as external: a NAT gateway, a container bridge, a WSL or VM network on this host. |
 
 Rules:
@@ -53,7 +53,7 @@ Rules:
 - `TEAMUP_HTTPS_BIND` is exactly one IPv4 or IPv6 literal. The unspecified addresses, host names, several addresses, and network prefixes such as `unix/` are rejected.
 - Ports are decimal integers from 1 to 65535.
 - With `--env-file`, a name from the table that is also set to a different value in the command's own process environment is an error: the process manager would give Caddy that other value. Without `--env-file` the command reads the names from its process environment.
-- The state directory must be a real directory (not a symbolic link), owned by the account running the command, and writable by nobody else. Otherwise the configuration is invalid (`state_dir_unsafe`).
+- The state directory, when set, must be a real directory (not a symbolic link), owned by the account running the command, and writable by nobody else. Otherwise the configuration is invalid (`state_dir_unsafe`).
 - The Server's loopback port also appears in the Server's own start arguments and, where the update worker is installed, in its `health_url`. This contract does not merge those; `backend` fails loudly when they disagree with `TEAMUP_UPSTREAM_PORT`.
 
 ### Change to the existing Caddy contract
@@ -61,8 +61,9 @@ Rules:
 The change that implements this contract updates `deploy/Caddyfile`, both editions of the deployment guide, and the fail-closed cases in `tests/integration/test_https_proxy.py` together.
 
 - `TEAMUP_HTTPS_PORT` was required. It is now optional and defaults to 443. A present but empty value is still rejected. A Caddy that may not open a privileged port fails to start, as it does today when 443 is set explicitly.
-- `TEAMUP_HTTPS_STATE_DIR` is new and required by `deploy/Caddyfile`. An existing environment that lacks it is rejected by `caddy adapt`, the same fail-closed behaviour as any other missing required variable. The upgrade note says to add it before replacing the Caddyfile.
-- The site serves HTTP/1.1 and HTTP/2 over TCP only. HTTP/3 is turned off, so the proxy binds no UDP port and every request has a TCP peer.
+- `TEAMUP_HTTPS_STATE_DIR` is new and optional. With the variable set that deployments use today (`TEAMUP_HTTPS_HOST`, `TEAMUP_HTTPS_PORT`, `TEAMUP_TLS_CERT`, `TEAMUP_TLS_KEY`, `TEAMUP_UPSTREAM_PORT`, and optionally `TEAMUP_HTTPS_BIND`), the new Caddyfile adapts to the same configuration as the previous one: no log, no new option, the same listener and routes. The sign-in log is configured only when the operator sets the variable. A present but empty value is rejected.
+- The protocols the site serves do not change. An earlier draft of this contract turned HTTP/3 off; that is withdrawn, because an upgrade must not change what an existing proxy serves. A sign-in over HTTP/3 is logged with the peer address of its QUIC connection and is judged by the same rules.
+- Caddy versions. The Caddyfile without `TEAMUP_HTTPS_STATE_DIR` uses snippet argument ranges, which Caddy has in v2.7.6 and later. With the variable set it also uses `log_skip` (v2.8.0; named `skip_log` before) and the `mode` option of the file log writer (v2.9.0), so the sign-in log needs Caddy v2.9.0 or later; an older Caddy rejects the configuration at `caddy adapt`. The tests run against v2.11.9 only.
 - Routes, headers, the bind rule, `admin off`, and `auto_https off` do not change.
 
 ## Sign-in evidence
@@ -72,9 +73,9 @@ Only the proxy sees the address a connection really came from, so the proxy is t
 - `deploy/Caddyfile` writes one JSON line per request to `POST /v1/auth/login` into `sign-ins.log` in the state directory and logs no other route. The line carries the time, the TCP peer address, the request host, the method, the URI with any query string removed, and the response status. The Caddyfile deletes request headers, response headers, TLS session details, and the user identifier from the line. Bodies are never logged. Caddy offers only a delete list, so a test asserts the exact set of keys in a real line for the Caddy version the suite runs against, and the guide names that version.
 - The log rolls at 1 MiB and Caddy keeps two rolled files, uncompressed. The command reads only the current file. The log holds teammates' addresses and sign-in times and stays in the operator-only state directory.
 - The peer address is the TCP peer (`remote_ip`). The contract never uses a forwarded-for header or Caddy's `client_ip`, and the Caddyfile configures no trusted proxies, so a request cannot claim another address.
-- A line is external evidence when all of these hold: status 200; method `POST`; URI exactly `/v1/auth/login`; request host equal to `TEAMUP_HTTPS_HOST` (case-insensitive, port ignored); a time later than the baseline below; and a peer address that is not local.
-- An address is local when, after an IPv4-mapped IPv6 address is unmapped, it is loopback, link-local, unspecified, inside `TEAMUP_HTTPS_LOCAL_PEERS`, or an address this host can bind a socket to at the time of the check. A line that does not parse, including a half-written last line, is ignored.
-- If the host can bind an address it does not own (the command tries a documentation address), locality cannot be judged. `external` stays `pending` with reason `locality_unknown` until the operator lists the host's networks in `TEAMUP_HTTPS_LOCAL_PEERS`, which the command then uses in place of the bind test.
+- A line is external evidence when all of these hold: status 200; method `POST`; URI exactly `/v1/auth/login`; a request host that names the advertised origin, that is `TEAMUP_HTTPS_HOST` (case-insensitive) with the public port, where a host without a port means 443; a finite time later than the baseline below and not more than five minutes after the check; and a peer address that is not local.
+- An address is local when, after an IPv4-mapped IPv6 address is unmapped, it is loopback, link-local, unspecified, the bind address, inside `TEAMUP_HTTPS_LOCAL_PEERS`, or an address this host can bind a socket to at the time of the check. Declaring `TEAMUP_HTTPS_LOCAL_PEERS` adds to the bind test and never replaces it. A sign-in sent straight to a listening port that differs from the public port does not name the advertised origin and never counts. A line that does not parse, including a half-written last line, is ignored.
+- If the host can bind an address it does not own (the command tries a documentation address), locality cannot be judged. `external` stays `pending` with reason `locality_unknown` until the operator lists the host's networks in `TEAMUP_HTTPS_LOCAL_PEERS`. On such a host the bind test says nothing, so only the declared networks and the fixed rules decide.
 - Baseline: the first `check` that sees the current configuration fingerprint with `listener` ok stores that time. Only later lines count. When the fingerprint changes or the state file is lost, the baseline becomes the time of the next such check, so an old line can never verify a new configuration.
 
 `verified` means: after the baseline, a client at a source address that is not local to this host completed TLS with this listener, sent the advertised name in its request, reached TeamUp Server through the proxy, and passed account login.
@@ -92,11 +93,14 @@ Further limits, stated in the guide:
 ```sh
 python -m scripts.ops.https_ingress check  --env-file /absolute/https.env [--json] [--require-external]
 python -m scripts.ops.https_ingress status --env-file /absolute/https.env [--json] [--require-external]
+python -m scripts.ops.https_ingress reset  --env-file /absolute/https.env
 ```
 
 The command uses the Python standard library only and Python 3.11 or later. It does not import the update worker's internals.
 
-`check` probes now, updates the state file, and prints the report. `status` makes no network connection, does not read the evidence log, and does not write: it validates the configuration and prints the report stored by the last `check` with its age, or says that no check has run for this configuration.
+`check` probes now, updates the state file, and prints the report. `status` makes no network connection, does not read the evidence log, and does not write: it validates the configuration and prints the report stored by the last `check`, or says that no check has run for this configuration. Its first line says that this is a stored result and how old it is, and that nothing was probed now. The report is shown whatever its age.
+
+`reset` removes the state file under the lock and prints what it did. It is the supported way to clear a `verified` that the operator knows to be wrong, for example after learning that the address that signed in belongs to this host. The next `check` starts a new baseline, so sign-ins already in the log do not count again. Without a state directory `check` runs every local stage and stores nothing, `status` exits 4, and `reset` has nothing to remove.
 
 ### Checks
 
@@ -107,13 +111,13 @@ Each stage is reported separately.
 | `config` | always | Parses and validates the env file and the state directory. | `config_invalid`, `state_dir_unsafe` |
 | `certificate` | `config` ok | Checks the files on disk with a handshake in memory between a server loaded with `TEAMUP_TLS_CERT` and `TEAMUP_TLS_KEY` and a client that verifies as described below. | `certificate_unreadable`, `key_unusable`, `key_world_readable`, plus the certificate codes of `listener` |
 | `backend` | `config` ok | `GET http://127.0.0.1:<TEAMUP_UPSTREAM_PORT>/v1/version` directly, without proxy settings or redirects. | `backend_unreachable`, `backend_not_teamup` |
-| `listener` | `config` ok | Connects to the bind address and listening port and completes TLS with server name `TEAMUP_HTTPS_HOST`. | `listener_unreachable`, `port_conflict`, `listener_certificate_differs`, `certificate_expired`, `certificate_not_yet_valid`, `certificate_name_mismatch`, `certificate_untrusted`, `certificate_invalid` |
+| `listener` | `config` ok | Connects to the bind address and listening port and completes TLS with server name `TEAMUP_HTTPS_HOST`. | `listener_unreachable`, `port_conflict`, `listener_certificate_differs`, `certificate_expired`, `certificate_not_yet_valid`, `certificate_name_mismatch`, `certificate_untrusted`, `ca_not_root`, `certificate_invalid`, `certificate_unreadable` (the CA file) |
 | `route` | `backend` and `listener` ok | `GET /v1/version` through the proxy with `Host: TEAMUP_HTTPS_HOST` and compares the answer with the backend's. | `upstream_unreachable`, `wrong_upstream` |
 | `external` | `config` ok | Reads the sign-in evidence. | never fails: `pending` or `verified` |
 
 A stage whose condition is not met reports `skipped`.
 
-Verification. The client side trusts only `TEAMUP_TLS_CA` for `private-ca` and this host's system trust store for `public-ca`, checks the host name, and turns on strict X.509 checking and partial-chain trust on every Python version, which is what the Client's Python does from 3.13 on. This is how this host's Python and OpenSSL verify. A teammate's device may differ, most of all for `public-ca`, where the trust stores are different machines' stores. The report prints the Python and OpenSSL versions used.
+Verification. The client side trusts only `TEAMUP_TLS_CA` for `private-ca` and this host's system trust store for `public-ca`, checks the host name, and applies the stricter rule of each supported Client Python on every Python version: strict X.509 checking, which the Client's Python applies from 3.13 on, and no partial-chain trust, which is the rule of Python 3.12. The chain must therefore end at a self-signed root in the trust file. When verification fails only because `TEAMUP_TLS_CA` holds an intermediate certificate, the code is `ca_not_root` and the report tells the operator to give teammates the root: a 3.13 Client would accept the intermediate and a 3.12 Client would refuse it. This is how this host's Python and OpenSSL verify. A teammate's device may differ, most of all for `public-ca`, where the trust stores are different machines' stores. The report prints the Python and OpenSSL versions used.
 
 - `key_unusable`: the key file is missing, cannot be parsed, is encrypted, or does not belong to the certificate. The command never prompts for a passphrase. `key_world_readable`: the key file is readable by accounts outside its owner and group.
 - `listener` first completes a handshake without verification to read the served leaf certificate, then one with verification. Order of verdicts: nothing accepts the connection within 5 seconds: `listener_unreachable`. Something accepts but does not complete TLS (not TLS, a TLS alert, or silence): `port_conflict`. The served leaf differs from the first certificate in `TEAMUP_TLS_CERT`: `listener_certificate_differs`, which is the normal state after replacing the files until Caddy restarts. Otherwise the verification result decides. `certificate_expired` covers any expired certificate in the chain.
@@ -125,11 +129,19 @@ Verification. The client side trusts only `TEAMUP_TLS_CA` for `private-ca` and t
 
 ### External state
 
-- `pending`: no external evidence since the baseline. The report gives the reason (`no_sign_in`, `local_only`, `locality_unknown`, or `loopback_bind`) and, for `local_only`, how many successful sign-ins in the current log came from this host, so the operator sees that their own test did not count.
+- `pending`: no external evidence since the baseline. The report gives the reason (`no_sign_in`, `local_only`, `locality_unknown`, `loopback_bind`, or `state_dir_unset`) and, for `local_only`, how many successful sign-ins in the current log came from this host, so the operator sees that their own test did not count.
 - `verified`: external evidence exists. The report gives the time of the latest one and its age, and never prints the peer address. It never expires by age.
-- When Caddy binds a loopback address the report says that only this host can connect and `external` cannot become `verified`.
+- When Caddy binds a loopback address the report says that only this host can connect, and `external` is `pending` with `loopback_bind` whatever the log holds.
 
-`check` merges new evidence into the state file, so `verified` survives log rolling. The state is bound to a fingerprint of the advertised origin, the bind address, the listening port, and the upstream port. A change to any of them returns it to `pending`. The certificate is tracked separately: after the served leaf changes, the state stays `verified` but is reported as `verified before the current certificate` until a new sign-in arrives.
+`check` merges new evidence into the state file, so `verified` survives log rolling. The state file keeps the time and the peer address of the latest external sign-in. The address is never printed.
+
+A stored `verified` is re-evaluated by every `check`:
+
+- The state is bound to a fingerprint of the advertised origin, the bind address, the listening port, the upstream port, the trust mode, and the SHA-256 of the CA file. A change to any of them returns it to `pending`.
+- The stored peer address is tested again against the current locality rules. If it is local now, for example because the operator added its range to `TEAMUP_HTTPS_LOCAL_PEERS` or the host gained that address, the state returns to `pending`. Removing the range later does not bring `verified` back.
+- `reset` clears it on request.
+
+The certificate is tracked separately: after the served leaf changes, the state stays `verified` but is reported as `verified before the current certificate` until a new sign-in arrives. The command learns of a new certificate only when a `check` sees it, so a sign-in that arrives after Caddy reloads but before the next `check` is still reported as older than the certificate. Run `check` right after reloading Caddy.
 
 ### Output
 
@@ -141,7 +153,7 @@ The origin is `https://<host>` when the public port is 443 and `https://<host>:<
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "checked_at": "2026-12-25T10:00:00Z",
   "origin": "https://teamup.corp.example",
   "public_port": 443,
@@ -180,19 +192,19 @@ The output never contains a private key or any byte of the key file, a password,
 
 ### State file
 
-`ingress-state.json` in the state directory, mode 0600, holding `schema_version`, the fingerprint, the baseline time, the time the current leaf certificate was first seen, the last report, and the latest external evidence time. `check` takes an exclusive advisory lock on a lock file in the state directory, which the operating system releases when the process exits, and waits at most 10 seconds for it (exit 1 with `state_busy`). Under the lock it reads the state, merges, writes and syncs a temporary file, and renames it over the old one. A leftover temporary file from a crash is removed by the next `check`. Two checks at once produce two complete reports in some order, and evidence found by either is kept.
+`ingress-state.json` in the state directory, mode 0600, holding `schema_version`, the fingerprint, the baseline time, the time the current leaf certificate was first seen, the last report, and the time and peer address of the latest external evidence. It is the only place outside the sign-in log where a peer address is kept. `check` takes an exclusive advisory lock on a lock file in the state directory, which the operating system releases when the process exits, and waits at most 10 seconds for it (exit 1 with `state_busy`). Under the lock it reads the state, merges, writes and syncs a temporary file, and renames it over the old one. A leftover temporary file from a crash is removed by the next `check`. Two checks at once produce two complete reports in some order, and evidence found by either is kept.
 
-A state file that is unreadable or has an unknown `schema_version` or a different fingerprint counts as no prior state. `status` then exits 4, and the next `check` replaces the file and starts a new baseline. Losing the state file therefore loses `verified` until a new sign-in arrives.
+A state file that is unreadable, has another `schema_version` or a different fingerprint, or holds a value of the wrong shape (a report without its stages, a time that is not a finite number, a verification without its peer) counts as no prior state; the command never fails on its content. A state file written by the first version of this contract (`schema_version` 1) is treated the same way. `status` then exits 4, and the next `check` replaces the file and starts a new baseline. Losing the state file therefore loses `verified` until a new sign-in arrives.
 
 ## Compatibility
 
 - Older Client with a newer deployment, newer Client with an older deployment: unaffected. The Client's requests, `server_url`, and `ca_file` are unchanged, and the proxy forwards the same routes.
 - Older Server behind the new Caddyfile: unaffected. The checks use `/v1/version`, which every released Server serves.
-- New Caddyfile with an old env file: rejected at `caddy adapt` until `TEAMUP_HTTPS_STATE_DIR` is added. `TEAMUP_HTTPS_PORT` may stay or be removed.
+- New Caddyfile with an old env file: starts and serves as before, with no sign-in log. `TEAMUP_HTTPS_PORT` may stay or be removed. The command additionally needs `TEAMUP_HTTPS_TRUST` (and `TEAMUP_TLS_CA` for `private-ca`); Caddy ignores both.
 - Old Caddyfile with a new env file: Caddy ignores the new names and writes no evidence log, so `external` stays `pending`. `check` cannot tell which Caddyfile is running. The guide tells operators to deploy both together.
 - Stored data: no database change. The state file is new.
 - The deployment keeps its scope: trusted members on a private network or VPN. This contract does not make the Server or the proxy suitable for the public internet.
 
 ## Verification limits
 
-Automated tests run on loopback. They prove each failure code against real listeners, that a real Client sign-in made on the Server host through the real proxy leaves a real log line that is classified as local and keeps `external` pending, and that a line with a non-local peer address after the baseline moves it to `verified`. On one machine the non-local line is written by the test, because every real connection on loopback has a local peer. The tests that need Caddy run only where a Caddy binary is supplied. A sign-in from a second device over a real network is not covered by automation and stays unverified until an operator observes it.
+Automated tests run on loopback. They prove each failure code against real listeners, that a real Client sign-in made on the Server host through the real proxy leaves a real log line that is classified as local and keeps `external` pending, and that a line with a non-local peer address after the baseline moves it to `verified`. On one machine the non-local line is written by the test, because every real connection on loopback has a local peer. The own-address rule is tested by making one address bindable inside the test. The tests that need Caddy run only where a Caddy binary is supplied: no CI job supplies one, so they have run on a developer machine only, and nothing in this contract runs on Windows. A test that needs no Caddy substitutes today's variable set into `deploy/Caddyfile` as text and asserts that no log is configured. A sign-in from a second device over a real network is not covered by automation and stays unverified until an operator observes it.

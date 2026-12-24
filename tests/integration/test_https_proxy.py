@@ -238,8 +238,6 @@ async def https_exchange(root):
         untrusted = ssl.create_default_context(cafile=str(untrusted_path))
 
         database = private_data_dir(root) / "server.db"
-        state_dir = root / "https-state"
-        state_dir.mkdir(mode=0o700)
         usernames = ["https-alice", "https-bob"]
 
         app_port_reservation.close()
@@ -259,7 +257,6 @@ async def https_exchange(root):
                     "TEAMUP_TLS_CERT": str(certificate_path),
                     "TEAMUP_TLS_KEY": str(key_path),
                     "TEAMUP_UPSTREAM_PORT": str(app_port),
-                    "TEAMUP_HTTPS_STATE_DIR": str(state_dir),
                     "XDG_DATA_HOME": str(root / "caddy-home"),
                     "XDG_CONFIG_HOME": str(root / "caddy-home"),
                 },
@@ -452,7 +449,6 @@ def test_caddy_bind_fails_closed(tmp_path):
         "TEAMUP_TLS_CERT": str(tmp_path / "localhost.pem"),
         "TEAMUP_TLS_KEY": str(tmp_path / "localhost.key"),
         "TEAMUP_UPSTREAM_PORT": "8765",
-        "TEAMUP_HTTPS_STATE_DIR": str(tmp_path),
     }
 
     missing = adapt_caddyfile(base)
@@ -480,12 +476,11 @@ def test_caddy_required_environment_fails_closed(tmp_path):
         "TEAMUP_TLS_CERT": str(tmp_path / "localhost.pem"),
         "TEAMUP_TLS_KEY": str(tmp_path / "localhost.key"),
         "TEAMUP_UPSTREAM_PORT": "8765",
-        "TEAMUP_HTTPS_STATE_DIR": str(tmp_path),
     }
 
     for name in (
         "TEAMUP_HTTPS_HOST",
-        "TEAMUP_HTTPS_STATE_DIR",
+        "TEAMUP_HTTPS_PORT",
         "TEAMUP_TLS_CERT",
         "TEAMUP_TLS_KEY",
         "TEAMUP_UPSTREAM_PORT",
