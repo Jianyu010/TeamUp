@@ -274,6 +274,8 @@ if sys.platform == "win32":
     _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     _kernel32.LocalFree.argtypes = [wintypes.HANDLE]
     _kernel32.GetFileAttributesW.argtypes = [wintypes.LPWSTR]
+    # Without this the failure value 0xFFFFFFFF comes back as a signed -1 (#739).
+    _kernel32.GetFileAttributesW.restype = wintypes.DWORD
     _kernel32.CreateDirectoryW.argtypes = [wintypes.LPWSTR, ctypes.c_void_p]
     _kernel32.CreateFileW.argtypes = [
         wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,

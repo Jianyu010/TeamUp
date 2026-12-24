@@ -1405,6 +1405,14 @@ def test_a_parent_that_a_broad_group_can_change_is_refused(tmp_path, group):
     assert failure.value.category == "private_path_acl_unsafe"
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows file attributes")
+def test_a_missing_parent_is_unreadable_not_a_link(tmp_path):
+    # A parent that is not there has no attributes to read (#739).
+    with pytest.raises(PrivatePathError) as failure:
+        require_private(tmp_path / "missing" / "private")
+    assert failure.value.category == "private_path_acl_unavailable"
+
+
 def _sidecar_checks(tmp_path):
     """Each check that runs before a process opens a database another may be using."""
     from teamup_server.main import _require_windows_database
