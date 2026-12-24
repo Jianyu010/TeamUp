@@ -37,6 +37,8 @@ RETRY_KEYS = {
     "record_task_progress": "client_progress_id",
 }
 TASKS = {"create_task", "join_task", "record_task_progress", "finish_task"}
+# Finish parameters added by task outcomes (room-tasks.md#finish-input).
+FINISH_FIELDS = ("outcome", "outcome_reason", "expected_version")
 RECEIPT_FIELDS = {
     **{
         kind: {
@@ -173,6 +175,12 @@ def _intent_parameters(kind: str, supplied: dict) -> dict:
             fields["assignment"] = {
                 key: value for key, value in assignment.items() if value is not None
             }
+    elif kind == "finish_task":
+        # An unset field is omitted, never null: a plain finish keeps the intent and
+        # the wire form it had before outcomes existed.
+        for key in FINISH_FIELDS:
+            if fields.get(key) is None:
+                fields.pop(key, None)
     elif kind == "create_room":
         fields.setdefault("history_policy", "since_joining")
     elif kind == "handoff_leadership":
@@ -304,7 +312,7 @@ class RoomCommands[ActiveBinding: Binding]:
         if not queue:
             return
         try:
-            generation, supported = await self._capabilities(binding)
+            generation, supported, _ = await self._capabilities(binding)
         except ClientError:
             return
         if generation is None:
@@ -378,12 +386,24 @@ class RoomCommands[ActiveBinding: Binding]:
                 raise _blocked(command)
         pending = self._store.pending_command(scope)
         try:
-            generation, commands = await self._capabilities(binding)
+            generation, commands, task_outcomes = await self._capabilities(binding)
         except ClientError as exc:
             if command is not None:
                 self._block_if_denied(command, exc)
                 raise _blocked(command) from None
             raise
+        if (
+            command is None
+            and kind == "finish_task"
+            and not task_outcomes
+            and any(key in fields for key in FINISH_FIELDS)
+        ):
+            # Never fall back to a plain finish: that would turn a close as stale
+            # into what reads as a completion.
+            raise ClientError(
+                "unsupported_capability",
+                "The Server does not record task outcomes; upgrade the Server.",
+            )
         if kind not in commands or generation is None:
             if command is not None:
                 raise _blocked(command)
@@ -489,14 +509,14 @@ class RoomCommands[ActiveBinding: Binding]:
         self._check_binding(binding)
         return result
 
-    async def _capabilities(self, binding: ActiveBinding) -> tuple[str | None, list]:
+    async def _capabilities(self, binding: ActiveBinding) -> tuple[str | None, list, bool]:
         try:
             result = await self._read(binding, "/sync/capabilities")
         except ClientError as exc:
             if exc.code != "not_found":
                 raise
             self._check_binding(binding)
-            return None, []
+            return None, [], False
         generation = result.get("server_generation")
         commands = result.get("commands", [])
         if (
@@ -507,7 +527,7 @@ class RoomCommands[ActiveBinding: Binding]:
             or not all(is_string(kind, 64) for kind in commands)
         ):
             raise unavailable()
-        return generation, commands
+        return generation, commands, result.get("task_outcomes") is True
 
     async def _membership(
         self, binding: ActiveBinding, room_id: str, generation: str

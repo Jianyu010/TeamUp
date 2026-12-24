@@ -814,7 +814,7 @@ def test_finish_accepts_an_outcome_and_still_accepts_the_empty_finish(tmp_path):
             return created, f"{room_path}/tasks/{created['task_id']}"
 
         # The request every earlier Client sends: no body, no claim about the outcome.
-        old, old_path = task("old-client")
+        _, old_path = task("old-client")
         plain = post(client, "target", f"{old_path}/finish")
         assert plain.status_code == 200, plain.text
         assert (plain.json()["status"], plain.json()["outcome"]) == ("finished", None)

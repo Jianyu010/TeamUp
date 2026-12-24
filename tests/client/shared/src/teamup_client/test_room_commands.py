@@ -31,6 +31,7 @@ class Server:
         self.version = 5
         self.membership_revision = 1
         self.commands = ["send_message", "create_task", "acknowledge_board"]
+        self.task_outcomes = False
         self.attempts = []
         self.receipts = {}
         self.messages = []
@@ -53,6 +54,7 @@ class Server:
                 "version": 1,
                 "server_generation": self.generation,
                 "commands": self.commands,
+                **({"task_outcomes": True} if self.task_outcomes else {}),
             }
         if (method, path) == ("GET", f"/rooms/{ROOM}/membership-state"):
             assert query == {"expected_member_id": MEMBER}
@@ -120,7 +122,7 @@ class Server:
                 receipt["membership_id"] = self.membership
                 receipt["member_id"] = MEMBER
                 receipt["version"] = self.version
-            elif kind in {"create_task", "record_task_progress"}:
+            elif kind in {"create_task", "record_task_progress", "finish_task"}:
                 receipt["task_id"] = TASK
             elif kind == "join_room":
                 assert (
@@ -323,6 +325,75 @@ def test_task_hydrates_the_current_authorized_result(tmp_path):
             assert result == server.task
         assert server.attempts[0]["kind"] == "create_task"
         assert server.hydrations == [(f"/rooms/{ROOM}/tasks/{TASK}", None)]
+
+    asyncio.run(scenario())
+
+
+CLOSE = {"outcome": "stale", "outcome_reason": "Owner left", "expected_version": 4}
+
+
+def test_finish_with_an_outcome_is_never_sent_to_a_server_without_outcomes(tmp_path):
+    async def scenario():
+        server = Server()
+        server.commands.append("finish_task")
+        target = {"room_id": ROOM, "task_id": TASK}
+        with open_room_store(tmp_path / "client.sock") as store:
+            client = server.client(store)
+            for fields in (CLOSE, {"outcome": "completed"}, {"expected_version": 4}):
+                with pytest.raises(ClientError) as raised:
+                    await client.execute(Binding(), "finish_task", {**target, **fields})
+                assert raised.value.code == "unsupported_capability"
+            # Nothing was sent or queued: the close did not become a plain finish.
+            assert not server.attempts
+            # A Server too old for the durable command gets the same answer, with no
+            # fallback to the direct route.
+            server.commands = None
+            with pytest.raises(ClientError) as raised:
+                await client.execute(Binding(), "finish_task", {**target, **CLOSE})
+            assert raised.value.code == "unsupported_capability"
+            assert await client.execute(Binding(), "finish_task", target) is None
+            assert not server.attempts
+            # The plain finish still goes out exactly as it did before outcomes existed.
+            server.commands = ["finish_task"]
+            assert await client.execute(Binding(), "finish_task", target) == server.task
+        assert server.attempts[0]["parameters"] == {
+            "membership_id": "1" * 32,
+            "expected_board_version": 5,
+            "task_id": TASK,
+        }
+
+    asyncio.run(scenario())
+
+
+def test_finish_with_an_outcome_carries_its_fields_and_replays_one_operation(tmp_path):
+    async def scenario():
+        server = Server()
+        server.commands.append("finish_task")
+        server.task_outcomes = True
+        server.fail_after_commit = True
+        target = {"room_id": ROOM, "task_id": TASK}
+        with open_room_store(tmp_path / "client.sock") as store:
+            client = server.client(store)
+            with pytest.raises(ClientError):
+                await client.execute(Binding(), "finish_task", {**target, **CLOSE})
+            # While that close is unresolved, a close with another version is a different
+            # command and waits; the same request settles it with the same operation.
+            with pytest.raises(ClientError) as raised:
+                await client.execute(
+                    Binding(), "finish_task", {**target, **CLOSE, "expected_version": 5}
+                )
+            assert raised.value.code == "command_pending"
+            assert await client.execute(Binding(), "finish_task", {**target, **CLOSE}) == server.task
+        assert [attempt["parameters"] for attempt in server.attempts] == [
+            {"membership_id": "1" * 32, "expected_board_version": 5, "task_id": TASK, **CLOSE}
+        ] * 2
+        assert len({attempt["operation_id"] for attempt in server.attempts}) == 1
+        # Unset fields are omitted, never sent as null.
+        from teamup_client._room_commands import _intent_parameters
+
+        assert _intent_parameters(
+            "finish_task", {**target, "outcome": None, "outcome_reason": None}
+        ) == {"task_id": TASK}
 
     asyncio.run(scenario())
 

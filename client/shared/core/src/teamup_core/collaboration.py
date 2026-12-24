@@ -269,7 +269,7 @@ _TASK = """
 """
 # How a finished task ended (room-tasks.md#task-outcomes). A finished task with no
 # row has no recorded outcome; nothing ever writes one after the finish.
-TASK_OUTCOMES = ("completed", "stale", "superseded")
+_TASK_OUTCOMES = ("completed", "stale", "superseded")
 _TASK_CLOSE_OUTCOMES = ("stale", "superseded")
 _TASK_OUTCOME_REASON_LIMIT = 500
 _TASK_INACTIVE_FOR_LIMIT = 31_536_000
@@ -11906,7 +11906,7 @@ class Collaboration:
         expected_version: int | None = None,
     ) -> dict:
         """Finish a task, optionally recording how it ended (room-tasks.md#task-outcomes)."""
-        if outcome is not None and outcome not in TASK_OUTCOMES:
+        if outcome is not None and outcome not in _TASK_OUTCOMES:
             raise CollaborationError("invalid_request")
         if outcome_reason is not None and (
             outcome is None
@@ -11941,13 +11941,17 @@ class Collaboration:
                 ).fetchone()
                 is not None
             )
-            if task["creator_member_id"] != member_id and not participant:
-                # Acting privileged authority may close a visible task, never attest
-                # that someone else's work was completed.
-                if outcome not in _TASK_CLOSE_OUTCOMES or not _has_room_leadership(
-                    connection, room_id, member_id
-                ):
-                    raise CollaborationError("not_found")
+            # Besides the creator and participants, acting privileged authority may
+            # close a visible task, never attest that someone else's work was completed.
+            if (
+                task["creator_member_id"] != member_id
+                and not participant
+                and not (
+                    outcome in _TASK_CLOSE_OUTCOMES
+                    and _has_room_leadership(connection, room_id, member_id)
+                )
+            ):
+                raise CollaborationError("not_found")
             if task["status"] == "finished":
                 if outcome is not None and (
                     task["outcome"] != outcome or task["outcome_reason"] != outcome_reason

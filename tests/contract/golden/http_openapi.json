@@ -5772,6 +5772,24 @@
             }
           },
           {
+            "in": "query",
+            "name": "inactive_for",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maximum": 31536000,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Inactive For"
+            }
+          },
+          {
             "in": "header",
             "name": "authorization",
             "required": false,
@@ -6030,6 +6048,23 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/_TaskFinish"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "content": {
@@ -7883,6 +7918,54 @@
         "title"
       ],
       "title": "_TaskCreate",
+      "type": "object"
+    },
+    "_TaskFinish": {
+      "additionalProperties": false,
+      "description": "How a task ended (room-tasks.md#finish-input). Every field is optional.",
+      "properties": {
+        "expected_version": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0.0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Expected Version"
+        },
+        "outcome": {
+          "anyOf": [
+            {
+              "enum": [
+                "completed",
+                "stale",
+                "superseded"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Outcome"
+        },
+        "outcome_reason": {
+          "anyOf": [
+            {
+              "maxLength": 500,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Outcome Reason"
+        }
+      },
+      "title": "_TaskFinish",
       "type": "object"
     },
     "_TaskProgress": {

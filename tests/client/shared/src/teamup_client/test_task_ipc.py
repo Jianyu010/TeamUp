@@ -208,6 +208,41 @@ def test_task_routes_payloads_bindings_and_results():
             None,
         )
 
+        close = {"outcome": "stale", "outcome_reason": "Owner left", "expected_version": 3}
+        await client.execute("key-a", "finish_task", {"room_id": ROOM, "task_id": TASK, **close})
+        assert upstream.calls[-1] == (
+            "POST",
+            f"/rooms/{ROOM}/tasks/{TASK}/finish",
+            "token-a",
+            None,
+            close,
+        )
+        await client.execute(
+            "key-a", "finish_task", {"room_id": ROOM, "task_id": TASK, "outcome": "completed"}
+        )
+        assert upstream.calls[-1][4] == {"outcome": "completed"}
+
+        # A Server with the filter echoes it; the page is passed through unchanged.
+        quiet = {"tasks": [task], "next_after": None, "inactive_for": 86400}
+        upstream.results[("GET", f"/rooms/{ROOM}/tasks")] = quiet
+        query = {"status": "open", "inactive_for": 86400}
+        assert await client.execute("key-a", "list_tasks", {"room_id": ROOM, **query}) == quiet
+        assert upstream.calls[-1] == ("GET", f"/rooms/{ROOM}/tasks", "token-a", query, None)
+        # An older Server ignores the parameter and returns every open task. That page
+        # must not be presented as the quiet ones.
+        for unfiltered in (
+            {"tasks": [task], "next_after": None},
+            {"tasks": [task], "next_after": None, "inactive_for": 60},
+        ):
+            upstream.results[("GET", f"/rooms/{ROOM}/tasks")] = unfiltered
+            with pytest.raises(ClientError) as raised:
+                await client.execute("key-a", "list_tasks", {"room_id": ROOM, **query})
+            assert raised.value.code == "unsupported_capability"
+        assert (
+            await client.execute("key-a", "list_tasks", {"room_id": ROOM, "status": "open"})
+            == unfiltered
+        )
+
         upstream.results[("GET", f"/rooms/{ROOM}/tasks/{TASK}/events")] = history
         assert (
             await client.execute(
@@ -336,6 +371,20 @@ def test_task_parameters_are_rejected_locally():
             ("get_task", {"room_id": ROOM, "task_id": "task"}),
             ("join_task", {**common, "unexpected": True}),
             ("finish_task", {"room_id": ROOM}),
+            ("finish_task", {**common, "outcome": "abandoned"}),
+            ("finish_task", {**common, "outcome": None}),
+            ("finish_task", {**common, "outcome_reason": "No outcome named"}),
+            ("finish_task", {**common, "outcome": "completed", "outcome_reason": " "}),
+            ("finish_task", {**common, "outcome": "completed", "outcome_reason": "x" * 501}),
+            ("finish_task", {**common, "outcome": "stale", "outcome_reason": "No version"}),
+            ("finish_task", {**common, "outcome": "superseded", "expected_version": 2}),
+            ("finish_task", {**common, "outcome": "completed", "expected_version": 0}),
+            ("finish_task", {**common, "reason": "Old name"}),
+            ("list_tasks", {"room_id": ROOM, "inactive_for": 60}),
+            ("list_tasks", {"room_id": ROOM, "status": "finished", "inactive_for": 60}),
+            ("list_tasks", {"room_id": ROOM, "status": "open", "inactive_for": 0}),
+            ("list_tasks", {"room_id": ROOM, "status": "open", "inactive_for": 31_536_001}),
+            ("list_tasks", {"room_id": ROOM, "status": "open", "inactive_for": "day"}),
             (
                 "report_progress",
                 {
@@ -474,9 +523,20 @@ def test_mcp_task_schemas_and_guidance():
         "default": 50,
     }
 
-    for name in ("teamup_get_task", "teamup_join_task", "teamup_finish_task"):
+    for name in ("teamup_get_task", "teamup_join_task"):
         assert tools[name]["required"] == ["room_id", "task_id"]
         assert set(tools[name]["properties"]) == {"room_id", "task_id"}
+
+    # An outcome is optional, so a caller written before outcomes existed still works.
+    finish = tools["teamup_finish_task"]
+    assert finish["required"] == ["room_id", "task_id"]
+    assert set(finish["properties"]) == {
+        "room_id", "task_id", "outcome", "outcome_reason", "expected_version",
+    }
+    assert finish["properties"]["outcome"]["enum"] == ["completed", "stale", "superseded"]
+    assert finish["properties"]["outcome_reason"]["maxLength"] == 500
+    assert finish["additionalProperties"] is False
+    assert listed["properties"]["inactive_for"]["maximum"] == 31_536_000
 
     progress = tools["teamup_report_progress"]
     assert progress["required"] == [

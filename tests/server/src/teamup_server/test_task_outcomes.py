@@ -4,10 +4,13 @@ import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import timedelta
+from functools import partial
 from threading import Barrier
 
 import pytest
-from teamup_core.collaboration import CollaborationError
+from teamup_core.collaboration import Collaboration, CollaborationError
+from teamup_server.gateway import _RoomCommand
+from test_contract import KEYS
 from test_room_deputies import Roles
 from test_room_leadership import race
 
@@ -278,10 +281,10 @@ def test_concurrent_progress_and_close_commit_in_one_order(tasks):
         together = Barrier(2)
         with ThreadPoolExecutor(max_workers=2) as pool:
             progressed = pool.submit(
-                race, together, lambda: tasks.progress("worker", task, f"p-{round_number}")
+                race, together, partial(tasks.progress, "worker", task, f"p-{round_number}")
             )
             closed = pool.submit(
-                race, together, lambda: tasks.close("original", task, version=version)
+                race, together, partial(tasks.close, "original", task, version=version)
             )
             progressed, closed = progressed.result(), closed.result()
         final = tasks.get("worker", task)
@@ -305,11 +308,11 @@ def test_two_closers_record_exactly_one_outcome(tasks):
         with ThreadPoolExecutor(max_workers=2) as pool:
             first = pool.submit(
                 race, together,
-                lambda: tasks.close("original", task, "stale", "Stopped", version=task["version"]),
+                partial(tasks.close, "original", task, "stale", "Stopped", task["version"]),
             )
             second = pool.submit(
                 race, together,
-                lambda: tasks.close("worker", task, "superseded", "See task 2", version=task["version"]),
+                partial(tasks.close, "worker", task, "superseded", "See task 2", task["version"]),
             )
             results = [first.result(), second.result()]
         assert sorted(isinstance(result, dict) for result in results) == [False, True]
@@ -450,10 +453,6 @@ def test_inactive_for_compares_instants_at_the_threshold(tasks):
 
 def test_no_task_is_finished_by_time_alone(tmp_path):
     team = Tasks(tmp_path / "policy.sqlite3")
-    team.db = None
-    from teamup_core.collaboration import Collaboration
-    from test_contract import KEYS
-
     team.db = Collaboration(
         team.path, KEYS, clock=lambda: team.now, task_stall_after=60, task_reminder_interval=60
     )
@@ -559,8 +558,6 @@ def test_a_stored_receipt_never_reveals_an_addressed_task(tasks):
 
 
 def test_omitted_finish_fields_stay_out_of_the_command_fingerprint():
-    from teamup_server.gateway import _RoomCommand
-
     base = {
         "operation_id": "5a0f0e9e-6f0b-4b8e-9d0b-0d1c7c6f0a15",
         "expected_member_id": "5a0f0e9e-6f0b-4b8e-9d0b-0d1c7c6f0a16",

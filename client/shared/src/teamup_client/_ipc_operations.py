@@ -25,6 +25,10 @@ DM = {"dm_id": is_uuid}
 HISTORY_POLICIES = ("retained", "since_joining")
 HANDOFF_MODES = ("choose", "auto", "defer")
 TASK_STATUSES = ("open", "finished")
+TASK_OUTCOMES = ("completed", "stale", "superseded")
+# Fields added by task outcomes (room-tasks.md#task-outcomes). A Server without the
+# `task_outcomes` capability rejects them, or ignores the filter.
+TASK_FINISH_FIELDS = ("outcome", "outcome_reason", "expected_version")
 def _profile_text(value, limit):
     return is_string(value, limit) and value == value.strip() and value.isprintable()
 
@@ -43,6 +47,18 @@ def _history_policy(value):
 
 def _task_status(value):
     return value in TASK_STATUSES
+
+
+def _task_outcome(value):
+    return value in TASK_OUTCOMES
+
+
+def _outcome_reason(value):
+    return is_string(value, 500) and bool(value.strip())
+
+
+def _inactive_for(value):
+    return is_integer(value, 1, 31_536_000)
 
 
 def _mention(value):
@@ -251,7 +267,7 @@ OPERATIONS = {
         "GET",
         "/rooms/{room_id}/tasks",
         ROOM,
-        {**PAGE, "status": _task_status},
+        {**PAGE, "status": _task_status, "inactive_for": _inactive_for},
     ),
     "get_task": Operation("GET", "/rooms/{room_id}/tasks/{task_id}", TASK),
     "join_task": Operation("POST", "/rooms/{room_id}/tasks/{task_id}/join", TASK),
@@ -260,7 +276,16 @@ OPERATIONS = {
         "/rooms/{room_id}/tasks/{task_id}/progress",
         {**TASK, "client_progress_id": MESSAGE_KEY, "note": BOARD_TEXT},
     ),
-    "finish_task": Operation("POST", "/rooms/{room_id}/tasks/{task_id}/finish", TASK),
+    "finish_task": Operation(
+        "POST",
+        "/rooms/{room_id}/tasks/{task_id}/finish",
+        TASK,
+        {
+            "outcome": _task_outcome,
+            "outcome_reason": _outcome_reason,
+            "expected_version": POSITIVE,
+        },
+    ),
     "task_history": Operation(
         "GET", "/rooms/{room_id}/tasks/{task_id}/events", TASK, PAGE
     ),
@@ -337,6 +362,15 @@ def valid_params(operation, params):
     if params.get("all_senders") is True and params.get("senders"):
         return False
     if params.get("mention_member_id") is not None and "mention_member_ids" in params:
+        return False
+    if "outcome_reason" in params and "outcome" not in params:
+        return False
+    # Closing work without completing it always says why and names the state read.
+    if params.get("outcome") in ("stale", "superseded") and not (
+        {"outcome_reason", "expected_version"} <= params.keys()
+    ):
+        return False
+    if "inactive_for" in params and params.get("status") != "open":
         return False
     return (
         operation.required.keys() <= params.keys()

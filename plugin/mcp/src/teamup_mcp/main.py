@@ -37,6 +37,37 @@ HISTORY = PAGE | {"before": {"type": "integer", "minimum": 1}}
 RETRY = {"type": "string", "minLength": 1, "maxLength": 128}
 DESCRIPTION = {"type": ["string", "null"], "minLength": 1, "maxLength": 8_000}
 TASK_STATUS = {"type": "string", "enum": ["open", "finished"]}
+TASK_OUTCOME = {
+    "type": "string",
+    "enum": ["completed", "stale", "superseded"],
+    "description": (
+        "How the task ended: completed (the work was done), stale (the work stopped "
+        "and nobody is continuing it) or superseded (other work replaced it)."
+    ),
+}
+OUTCOME_REASON = {
+    "type": "string",
+    "minLength": 1,
+    "maxLength": 500,
+    "description": "Why, in a sentence. Required with stale and superseded.",
+}
+EXPECTED_TASK_VERSION = {
+    "type": "integer",
+    "minimum": 1,
+    "description": (
+        "The task version you last read. Required with stale and superseded; the "
+        "close is refused with conflict if the task changed since."
+    ),
+}
+INACTIVE_FOR = {
+    "type": "integer",
+    "minimum": 1,
+    "maximum": 31_536_000,
+    "description": (
+        "Only open tasks with no progress for at least this many seconds, for "
+        "example 86400 for one day. Needs status open."
+    ),
+}
 ADDRESSED = {
     "type": "array",
     "items": {"type": "string", "format": "uuid"},
@@ -409,9 +440,12 @@ TOOLS = [
     tool(
         "list_tasks",
         "List authorized room tasks after a task number, optionally filtered by "
-        "status. Read and acknowledge a stale board first.",
+        "status. Read and acknowledge a stale board first. To find open tasks that "
+        "have gone quiet, pass status open and inactive_for; each task's "
+        "last_activity_at says when it last moved. Finished tasks show outcome, "
+        "outcome_reason and finished_by_member_id.",
         ROOM,
-        PAGE | {"status": TASK_STATUS},
+        PAGE | {"status": TASK_STATUS, "inactive_for": INACTIVE_FOR},
     ),
     tool("get_task", "Read one authorized room task.", TASK),
     tool(
@@ -427,13 +461,24 @@ TOOLS = [
     ),
     tool(
         "finish_task",
-        "Finish a task you created or participate in. Finishing is terminal.",
+        "Finish a task you created or participate in, and say how it ended with "
+        "outcome. Finishing is terminal. Use stale or superseded, with "
+        "outcome_reason and expected_version, to close work that was not completed. "
+        "An acting trusted leader or deputy may close any task it can read as stale "
+        "or superseded, but not as completed. Nothing is ever closed automatically: "
+        "decide first, and ask in the room if the state is unclear. Without outcome "
+        "the task is finished with no recorded outcome.",
         TASK,
+        {
+            "outcome": TASK_OUTCOME,
+            "outcome_reason": OUTCOME_REASON,
+            "expected_version": EXPECTED_TASK_VERSION,
+        },
     ),
     tool(
         "task_history",
         "Read a task's created, joined, progress and finished events after an "
-        "event number.",
+        "event number. The finished event carries outcome and outcome_reason.",
         TASK,
         PAGE,
     ),
@@ -714,7 +759,9 @@ def create_mcp(
             "Reply privately to the creator if you need clarification. "
             "Use teamup_join_task to take eligible open work, report progress with "
             "teamup_report_progress using a fresh client_progress_id reused on "
-            "retry, and finish with teamup_finish_task. Read the current room board "
+            "retry, and finish with teamup_finish_task, naming the outcome: completed, "
+            "or stale or superseded with a reason for work that was not completed. "
+            "Read the current room board "
             "and task history with teamup_list_tasks, teamup_get_task and "
             "teamup_task_history; keep ordinary chat and mentions unchanged. "
             "Open a pair DM with the teammate's member ID; teamup_open_dm returns "

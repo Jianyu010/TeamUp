@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from secrets import token_urlsafe
@@ -171,8 +172,6 @@ def test_the_archive_records_how_each_task_ended(tmp_path: Path) -> None:
     svc.finish_task(tok, room_id, plain["task_id"])
     svc.create_task(tok, room_id, "open", "Still open", None, None)
     svc.archive_room(tok, room_id)
-
-    import json
 
     tasks = json.loads((archive_dir / f"{room_id}.json").read_text(encoding="utf-8"))["tasks"]
     assert [(t["title"], t["status"], t["outcome"], t["outcome_reason"]) for t in tasks] == [
