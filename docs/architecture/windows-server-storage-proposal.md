@@ -158,7 +158,11 @@ nothing.
   Windows maps it to when it checks access: `GENERIC_ALL` (`0x10000000`) as all
   of them and `GENERIC_WRITE` (`0x40000000`) as add a file and add a subfolder.
   `GENERIC_READ` and `GENERIC_EXECUTE` map to no right in this list. Reading
-  and traversing are allowed to anyone, as on `C:\Users`.
+  and traversing are allowed to anyone, as on `C:\Users`. The two remaining
+  bits an entry can carry, `ACCESS_SYSTEM_SECURITY` (`0x01000000`) and
+  `MAXIMUM_ALLOWED` (`0x02000000`), are not change rights: the first concerns
+  the audit list and needs a privilege, and the second is only meaningful in a
+  request.
 - **Inherit-only entries count like any other.** Such an entry does not apply
   to the folder that carries it. It applies to folders created in it later and
   to existing ones when inheritance is applied again, and the check sees the
@@ -182,18 +186,28 @@ Server runs as that user: Windows gives their ancestors entries for that user,
 `C:\Users`. `C:\ProgramData` does not pass, because Windows lets Users add
 files and folders there
 ([#662](https://github.com/Jianyu010/TeamUp/issues/662)), so the documented
-solo location is `%LOCALAPPDATA%\TeamUp`.
+solo location is `%LOCALAPPDATA%\TeamUp-Server`. It is not
+`%LOCALAPPDATA%\TeamUp`: that folder is the native Windows Client's default
+profile folder, which holds `client.json` and the Client's socket and grants
+`SYSTEM` and `Administrators` access, so it can be neither provisioned as a
+fresh root nor kept owner-only.
 
 **What a refusal says.** Every refusal has a stable category, and that is all
 a database-opening command, an API response, a maintenance notice or a log
 line carries. `provision` and `verify` add the cause to the category on their
 own standard error when an ancestor is refused: the ancestor folder, and for
-an owner or an entry the account's SID, with its name when Windows resolves
-it locally. For example
+an owner or an entry the account's SID, with its name when
+`LookupAccountSidW` returns one. That call may ask a domain controller about a
+domain account, so it is made only while one of these two commands builds its
+error line, never while the Server checks storage. For example
 `private_path_acl_unsafe: folder C:\Data can be changed by S-1-5-4 (NT AUTHORITY\INTERACTIVE)`.
 These two commands are run by the operator, at a terminal, on a path the
-operator typed; the folder is a parent of that path and the SID is already
-readable with `icacls`, so nothing is disclosed that the operator cannot see.
+operator typed; the folder is a parent of that path, an entry's SID is already
+readable with `icacls <parent>` and the owner with `(Get-Acl <parent>).Owner`,
+so nothing is disclosed that the operator cannot see. When the Server refuses
+to start with the bare category, `teamup-server verify --path <root>` prints
+the cause. An untrusted owner is put right with
+`icacls <parent> /setowner <account>`.
 The cause is never stored and never sent to a client. A caller that matches a
 refusal must compare the category, not the whole line.
 

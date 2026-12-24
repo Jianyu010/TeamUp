@@ -14,9 +14,12 @@ This section states only how backup, restore and migration fit that policy.
   The signed-in user owns a fresh private directory. Use the proposal's
   `provision` and `verify` operations as the setup path; they ship in the same
   release as the Windows startup refusal, never after it. Run them unelevated:
-  `teamup-server provision --path "%LOCALAPPDATA%\TeamUp"` once on a fresh
-  directory, then `teamup-server verify --path "%LOCALAPPDATA%\TeamUp"`
-  (in PowerShell write `"$env:LOCALAPPDATA\TeamUp"`).
+  `teamup-server provision --path "%LOCALAPPDATA%\TeamUp-Server"` once on a
+  fresh directory, then
+  `teamup-server verify --path "%LOCALAPPDATA%\TeamUp-Server"`
+  (in PowerShell write `"$env:LOCALAPPDATA\TeamUp-Server"`).
+  Do not use `%LOCALAPPDATA%\TeamUp`: that is the native Windows Client's own
+  folder, and the Server's folder must hold nothing else.
   `C:\ProgramData\TeamUp` is refused, because Windows lets every user add
   files to `C:\ProgramData`
   ([#662](https://github.com/Jianyu010/TeamUp/issues/662)).
@@ -24,8 +27,17 @@ This section states only how backup, restore and migration fit that policy.
   the drive root, is owned by your own account, `SYSTEM`, `Administrators` or
   `TrustedInstaller`, and gives no other account a right to change it.
   A parent that names Domain Admins or another account directly is refused.
-  Inspect one with `icacls <parent>`. When `provision` or `verify` refuses a
-  parent, the message names the folder and the account.
+  Inspect the entries with `icacls <parent>` and the owner with
+  `(Get-Acl <parent>).Owner` in PowerShell; `icacls` does not show the owner.
+  When `provision` or `verify` refuses a parent, the message names the folder
+  and the account. When the Server refuses to start and prints only a category
+  such as `private_path_acl_unsafe`, run `teamup-server verify --path <root>`
+  to see the cause.
+  A folder that an administrator created without elevation is owned by that
+  administrator's personal account, so a Server that runs as a different
+  account is refused there even after the entries are restricted. The same
+  happens to a profile still owned by an old account after a migration. Give
+  the folder to a trusted owner with `icacls <parent> /setowner <account>`.
   Standalone Windows operators install the `teamup_server` package alongside
   the ops scripts; the POSIX receiver does not need it.
   Do not run elevated: new files can then be owned by `Administrators` and
@@ -49,7 +61,7 @@ This section states only how backup, restore and migration fit that policy.
 - **Existing deployment.** This is a migration, not first setup. The order is:
   stop the old Server and all writers; run the standalone checker against the
   stopped main database; on success install the new release without starting
-  it; run `teamup-server provision --path "%LOCALAPPDATA%\TeamUp"
+  it; run `teamup-server provision --path "%LOCALAPPDATA%\TeamUp-Server"
   --for-migration`; recheck each source and copy only the database files;
   verify the copies; start the new Server. A synthetic notice readability
   check belongs in acceptance, not in production data. Copy only
