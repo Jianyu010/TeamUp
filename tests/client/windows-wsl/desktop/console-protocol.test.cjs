@@ -295,3 +295,64 @@ test("room share operations preserve session and actor, with secrets only in the
   assert.equal((await handle(consoleRequest(path + "/redeem" + query))).status, 404);
   assert.equal(received.length, 0);
 });
+
+// First run (#571): the WSL bridge reports an absent profile so the shared
+// renderer can show the connection screen.
+test("the launcher's setup answer is accepted only in its exact shape", () => {
+  const { parseLaunch } = require("../../../../client/windows-wsl/desktop/console-protocol.cjs");
+  assert.deepEqual(parseLaunch('{"state": "setup_required", "intent": "disconnected"}\n'),
+    {setupStatus: {state: "setup_required", intent: "disconnected"}});
+  assert.deepEqual(parseLaunch(`http://127.0.0.1:1234/#${token}\n`), {port: 1234, token});
+  for (const value of ['{"state":"ready","intent":"connected"}', '{"state":"setup_required"}',
+    '{"state":"setup_required","intent":"disconnected","port":1}', "{broken", "[]"]) {
+    assert.throws(() => parseLaunch(value), /setup result|valid Client console address/);
+  }
+});
+
+test("an absent profile is reported as setup, and nothing is forwarded while it lasts", async () => {
+  const settings = {
+    handle: () => assert.fail("not a settings request"),
+    destination: async read => ({profile_name: "Original TeamUp profile", destination: null, ...(await read())}),
+  };
+  const setup = {setupStatus: {state: "setup_required", intent: "disconnected"}};
+  let endpoint = setup;
+  let failing = false;
+  const handle = createConsoleHandler(assets, async () => {
+    if (failing) throw new Error("launcher failed");
+    return endpoint;
+  }, undefined, settings);
+  const connection = (path = "/api/connection", initiator) => handle(consoleRequest(path, undefined, initiator));
+
+  let response = await connection();
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), {state: "setup_required", intent: "disconnected"});
+  assert.equal(response.headers.get("Cache-Control"), "no-store");
+  assert.equal((await connection("/api/connection", "https://elsewhere.test")).status, 403);
+  // No Client is running: the Workspace read does not raise the startup banner.
+  response = await handle(consoleRequest("/api/workspace"));
+  assert.equal(response.status, 503);
+  assert.deepEqual(await response.json(), {state: "unavailable"});
+  assert.equal((await handle(consoleRequest("/api/login", {method: "POST"}))).status, 503);
+  assert.equal((await (await handle(consoleRequest("/api/destination"))).json()).reason, "setup_required");
+  // Only the exact read exists: no write, no setup operation, no query string.
+  assert.equal((await handle(consoleRequest("/api/connection", {method: "POST"}))).status, 404);
+  assert.equal((await handle(consoleRequest("/api/connection/setup", {method: "POST"}))).status, 404);
+  assert.equal((await connection("/api/connection?profile=other")).status, 404);
+
+  // A failed launch can be asked again; it is not mistaken for "unmanaged".
+  failing = true;
+  assert.equal((await connection()).status, 503);
+  failing = false;
+  endpoint = null;
+  assert.equal((await connection()).status, 503);
+  // With a Client endpoint the route stays unpublished, as before.
+  endpoint = {port: 1, token};
+  response = await connection();
+  assert.equal(response.status, 404);
+  assert.deepEqual(await response.json(), {state: "not_found"});
+});
+
+test("without the settings host the connection route does not exist", async () => {
+  const handle = createConsoleHandler(assets, () => assert.fail("no launch"));
+  assert.equal((await handle(consoleRequest("/api/connection"))).status, 404);
+});

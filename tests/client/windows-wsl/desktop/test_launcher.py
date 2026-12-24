@@ -290,3 +290,48 @@ def test_launcher_returns_to_a_client_whose_repeated_sign_in_lost_its_socket(tmp
     assert ensure_console(profile, missing, state) == url
     with pytest.raises(launcher["LaunchError"], match="runtime is missing"):
         ensure_console(profile, missing, state)
+
+
+def run_launcher(profile, state):
+    # Node uses a socketpair for execFile stdout on Unix.
+    reader, writer = socket.socketpair()
+    try:
+        result = subprocess.run(
+            [sys.executable, "-I", str(LAUNCHER), "--client", str(profile.parent / "no-client"),
+             "--config", str(profile), "--state-dir", str(state)],
+            stdin=subprocess.DEVNULL, stdout=writer, stderr=subprocess.PIPE, text=True, timeout=30,
+            env=minimal_env(),
+        )
+        writer.close()
+        return result, reader.recv(4096).decode()
+    finally:
+        reader.close()
+        with suppress(OSError):
+            writer.close()
+
+
+def test_an_absent_profile_is_reported_as_setup_and_nothing_is_created(tmp_path):
+    # First run (#571): the desktop offers to create the profile.
+    profile = tmp_path / "config" / "client.json"
+    state = tmp_path / "state"
+    result, output = run_launcher(profile, state)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(output) == {"state": "setup_required", "intent": "disconnected"}
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_an_existing_profile_is_never_reported_as_setup(tmp_path):
+    profile = tmp_path / "client.json"
+    state = tmp_path / "state"
+    for content in ("not json", json.dumps({"server_url": "http://127.0.0.1:1"})):
+        profile.write_text(content)
+        profile.chmod(0o600)
+        result, output = run_launcher(profile, state)
+        assert result.returncode == 1
+        assert output == ""
+        assert "unavailable or invalid" in result.stderr
+    # A dangling link is something at the path too.
+    link = tmp_path / "link.json"
+    link.symlink_to(tmp_path / "missing.json")
+    result, output = run_launcher(link, state)
+    assert (result.returncode, output) == (1, "")
