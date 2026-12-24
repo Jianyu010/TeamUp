@@ -63,14 +63,17 @@ class InboxWatcher:
 
         def watcher_finished(task):
             nonlocal failure
-            if not task.cancelled() and (error := task.exception()) is not None:
+            if failure is not None or not task.done() or task.cancelled():
+                return
+            if (error := task.exception()) is not None:
                 failure = error
                 logging.getLogger(__name__).warning(
                     "Reconnecting the inbox after a notice watcher failed (%s)", type(error).__name__,
                 )
                 wake.set()
 
-        for watcher in (reminders, room_notices):
+        watchers = (reminders, room_notices)
+        for watcher in watchers:
             watcher.add_done_callback(watcher_finished)
         try:
             while True:
@@ -79,6 +82,10 @@ class InboxWatcher:
                     # may announce events below the continuation, which only a
                     # drain from the beginning reads.
                     wake.clear()
+                # A watcher that failed in the turn before a slice has not run
+                # its callback yet, so ask the tasks themselves.
+                for watcher in watchers:
+                    watcher_finished(watcher)
                 if failure is not None:
                     raise unavailable() from failure
                 rest = await self._drain(inbox, session, backlog, room_changed, rest)
@@ -96,6 +103,10 @@ class InboxWatcher:
                     # More is waiting: continue without a hint, after giving
                     # cancellation and other tasks a turn.
                     await asyncio.sleep(0)
+                    # The stream may have closed in that turn: start no slice.
+                    if reader.done():
+                        await reader
+                        return
                     continue
                 await wake.wait()
         finally:

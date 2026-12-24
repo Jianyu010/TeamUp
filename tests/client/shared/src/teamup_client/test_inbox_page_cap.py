@@ -294,6 +294,63 @@ def test_a_failed_notice_watcher_reconnects_between_slices(monkeypatch):
     asyncio.run(scenario())
 
 
+class _Buffered:
+    """Pages that are already buffered: no read or acknowledgment suspends."""
+
+    def __init__(self, at_end_of_first_slice):
+        self.pages = 0
+        self._at_end_of_first_slice = at_end_of_first_slice
+
+    async def read_changes(self, checkpoint):
+        self.pages += 1
+        assert self.pages <= 20 * CAP, "the drain never returned to the supervisor"
+        if self.pages == CAP:
+            self._at_end_of_first_slice()
+        start = checkpoint or 0
+        changes = tuple(
+            Change(event_id, "message", ROOMS[0], event_id, AUTHOR)
+            for event_id in (start + 1, start + 2)
+        )
+        return Page(changes, start + 2)
+
+    async def acknowledge(self, event_ids):
+        pass
+
+
+def test_a_stream_close_seen_in_the_turn_between_slices_starts_no_further_slice(monkeypatch):
+    """The reader task only sees the close when the consumer yields after the slice."""
+
+    async def scenario():
+        harness = Harness(Server(), monkeypatch)
+        # Queued on the last page of the first slice: the slice never suspends,
+        # so the reader has not run when the slice ends and finishes in the turn.
+        inbox = _Buffered(lambda: harness.close())
+        await asyncio.wait_for(harness.watch(inbox), 5)
+        assert inbox.pages == CAP
+        assert harness.catch_ups == []
+
+    asyncio.run(scenario())
+
+
+def test_a_watcher_failure_in_the_turn_between_slices_starts_no_further_slice(monkeypatch):
+    async def scenario():
+        failing = asyncio.Event()
+
+        async def reminders(*args):
+            await failing.wait()
+            raise RuntimeError("unexpected reminder failure")
+
+        harness = Harness(Server(), monkeypatch, reminders=reminders)
+        inbox = _Buffered(failing.set)
+        with pytest.raises(ClientError) as fault:
+            await asyncio.wait_for(harness.watch(inbox), 5)
+        assert fault.value.code == "unavailable"
+        assert isinstance(fault.value.__cause__, RuntimeError)
+        assert inbox.pages == CAP
+
+    asyncio.run(scenario())
+
+
 def test_a_hint_during_an_unfinished_drain_starts_a_new_drain_from_zero(monkeypatch):
     """Acknowledging a board reveals events below the continuation and hints."""
 
