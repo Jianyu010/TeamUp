@@ -184,6 +184,13 @@ Sessions using the same Server transport share a window and keep their own ident
    ```
    > If you connect via an SSH tunnel, point `args` at a small local wrapper script that keeps both the `ssh -N -L` tunnel and `teamup-client serve` running.
 2. Enable the Sidecar in Antigravity settings.
+3. You normally do not need `antigravity_command` in `client.json`. When it is absent, the Client looks for the command in this order: the executable named by `ANTIGRAVITY_AGENTAPI_EXE`, then `%LOCALAPPDATA%\Programs\antigravity\resources\bin\language_server.exe` (run with `agentapi`), then `agentapi` on `PATH`. Set it only when Antigravity is installed somewhere else:
+   ```json
+   "antigravity_command": [
+     "D:\\Tools\\antigravity\\resources\\bin\\language_server.exe",
+     "agentapi"
+   ]
+   ```
 
 #### If you followed the earlier version of this guide
 
@@ -202,19 +209,19 @@ To clean up, follow these steps in order. Step 1 must come first: while the pin 
    ```powershell
    python -m teamup_client.main sessions --config "$env:LOCALAPPDATA\TeamUp\client.json"
    ```
-3. If the old conversation's identity is not retired yet, end it. Retiring is permanent:
+3. If the old conversation's identity is not retired yet, end it. Use the `harness_instance_id` that step 2 lists for that session: the old static setup used `win-antigravity`, and an installation can have any name. Retiring is permanent:
    ```powershell
-   python -m teamup_client.main sessions --config "$env:LOCALAPPDATA\TeamUp\client.json" retire win-antigravity <old conversation UUID>
+   python -m teamup_client.main sessions --config "$env:LOCALAPPDATA\TeamUp\client.json" retire <harness_instance_id> <old conversation UUID>
    ```
    To keep the member instead, release the binding:
    ```powershell
-   python -m teamup_client.main sessions --config "$env:LOCALAPPDATA\TeamUp\client.json" release win-antigravity <old conversation UUID>
+   python -m teamup_client.main sessions --config "$env:LOCALAPPDATA\TeamUp\client.json" release <harness_instance_id> <old conversation UUID>
    ```
    After `release` the member stays active and teammates still see it, but no session receives its mentions. Give it to another approved session with:
    ```powershell
    python -m teamup_client.main sessions --config "$env:LOCALAPPDATA\TeamUp\client.json" bind <harness_instance_id> <session_key> <member_id>
    ```
-4. Remove the leftovers from `client.json`: the `win-antigravity` entry in `bindings` and `antigravity_command`. Then restart the Client. The Client also runs with them left in, but it keeps listing that session as retired or unbound.
+4. Remove the leftover binding from `client.json`: the `win-antigravity` entry in `bindings`. Then restart the Client. The Client also runs with it left in, but it keeps listing that session as retired or unbound. `antigravity_command` is neither a pin nor a binding and can stay. Remove it only if you set it yourself and are giving up Antigravity wake altogether.
 
 ---
 

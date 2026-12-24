@@ -188,6 +188,13 @@ npm start
    ```
    > 如果你使用 SSH 隧道连远端，可将 `args` 指向一个同时守护 `ssh -N -L` 隧道与 `teamup-client serve` 的本机启动脚本（如 `run_client.py`）。
 2. 在 Antigravity 设置中启用该 Sidecar。
+3. 通常不需要在 `client.json` 里写 `antigravity_command`。没有这一项时，Client 会按以下顺序查找命令：`ANTIGRAVITY_AGENTAPI_EXE` 指定的可执行文件，然后是 `%LOCALAPPDATA%\Programs\antigravity\resources\bin\language_server.exe`（以 `agentapi` 参数运行），最后是 `PATH` 上的 `agentapi`。只有 Antigravity 安装在别处时才需要设置：
+   ```json
+   "antigravity_command": [
+     "D:\\Tools\\antigravity\\resources\\bin\\language_server.exe",
+     "agentapi"
+   ]
+   ```
 
 #### 如果你按本指南的旧版本配置过
 
@@ -206,19 +213,19 @@ npm start
    ```powershell
    python -m teamup_client.main sessions --config "$env:LOCALAPPDATA\TeamUp\client.json"
    ```
-3. 如果旧对话的身份尚未退役，请结束它。退役不可撤销：
+3. 如果旧对话的身份尚未退役，请结束它。`harness_instance_id` 请使用第 2 步列出的该会话的值：旧的静态配置用的是 `win-antigravity`，而安装可以取任意名字。退役不可撤销：
    ```powershell
-   python -m teamup_client.main sessions --config "$env:LOCALAPPDATA\TeamUp\client.json" retire win-antigravity <旧对话 UUID>
+   python -m teamup_client.main sessions --config "$env:LOCALAPPDATA\TeamUp\client.json" retire <harness_instance_id> <旧对话 UUID>
    ```
    如果想保留这个成员，改为释放绑定：
    ```powershell
-   python -m teamup_client.main sessions --config "$env:LOCALAPPDATA\TeamUp\client.json" release win-antigravity <旧对话 UUID>
+   python -m teamup_client.main sessions --config "$env:LOCALAPPDATA\TeamUp\client.json" release <harness_instance_id> <旧对话 UUID>
    ```
    执行 `release` 之后，成员仍然有效，队友也仍然能看到它，但没有任何会话会收到发给它的 `@`。用下面的命令把它交给另一个已批准的会话：
    ```powershell
    python -m teamup_client.main sessions --config "$env:LOCALAPPDATA\TeamUp\client.json" bind <harness_instance_id> <session_key> <member_id>
    ```
-4. 清掉 `client.json` 里的残留：`bindings` 中的 `win-antigravity` 条目和 `antigravity_command`，然后重启 Client。留着它们 Client 也能运行，但会一直把这个会话列为已退役或未绑定。
+4. 清掉 `client.json` 里残留的绑定：`bindings` 中的 `win-antigravity` 条目，然后重启 Client。留着它 Client 也能运行，但会一直把这个会话列为已退役或未绑定。`antigravity_command` 既不是固定的对话也不是绑定，可以保留；只有当它是你自己设置的、并且你决定完全放弃 Antigravity 唤醒时才需要删除。
 
 ---
 
