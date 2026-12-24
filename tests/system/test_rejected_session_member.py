@@ -37,6 +37,13 @@ async def session_row(client, thread):
     return next(row for row in rows if row["session_key"] == thread)
 
 
+async def released(client, thread):
+    """Wait until the Client no longer owes the Server this session's release."""
+    async with asyncio.timeout(allow(30)):
+        while "server_release" in await session_row(client, thread):
+            await asyncio.sleep(0.05)
+
+
 async def enter_room(call, room, *, join):
     if join:
         await call("join_room", room_id=room)
@@ -83,13 +90,15 @@ def test_rejecting_a_session_releases_its_member_and_survives_restarts(ws):
             ):
                 await rejected(operation, error="unauthorized", **params)
 
-            # The Server no longer counts the session as the member's holder.
+            # The worker makes the release; the Server then no longer counts the
+            # session as the member's holder.
+            await released(client, target)
             after = await server_view(witness, member_id)
             assert not after["bound"] and not after["wake_connected"]
             assert after["bound_session_key"] is None
             assert after["binding_epoch"] == before["binding_epoch"] + 1
-            assert decision == {"state": "rejected", "server_release": "released"}
-            assert "server_release" not in await session_row(client, target)
+            # The owner's answer came before the Server was asked.
+            assert decision == {"state": "rejected", "server_release": "pending"}
             # The member itself stays in its rooms, as the release contract says.
             roster = (await witness("list_room_members", room_id=room))["members"]
             assert member_id in {member["member_id"] for member in roster}
@@ -117,7 +126,7 @@ def test_rejecting_a_session_releases_its_member_and_survives_restarts(ws):
             # Approving again restores the local approval only: the member was released.
             assert json.loads(
                 await client.owner("sessions", "approve", client.name, target)
-            ) == {"state": "approved"}
+            ) == {"state": "approved", "binding": "unbound"}
             await rejected("list_rooms", error="binding_unbound")
             assert (await rejected("binding_status"))["bound_member"] is None
             view = await server_view(witness, seen["member_id"])
@@ -214,9 +223,10 @@ def test_rejecting_while_the_session_is_sending_leaves_no_bound_member(ws):
                         await client.owner("sessions", "reject", client.name, thread)
                     )
                     outcomes = await asyncio.gather(*sends)
+                    await released(client, thread)
                     view = await server_view(witness, member_id)
                     assert not view["bound"] and not view["wake_connected"]
-                    assert decision == {"state": "rejected", "server_release": "released"}
+                    assert decision == {"state": "rejected", "server_release": "pending"}
                     posted = {
                         message["text"]
                         for message in (
