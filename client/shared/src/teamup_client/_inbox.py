@@ -16,6 +16,9 @@ from .ipc import ClientError
 
 TASK_REMINDER_POLL_INTERVAL = 1
 ROOM_NOTICE_POLL_INTERVAL = 15
+# One drain is read in slices of this many pages. See the Native specialization
+# in docs/modules/communication.md.
+MAX_PAGES_PER_DRAIN = 10
 
 
 class DeliveryInbox(ChangeReader[int, int], Acknowledgments[int], Protocol):
@@ -55,6 +58,8 @@ class InboxWatcher:
             self._watch_room_notices(binding, session, room_wake, request, room_changed)
         )
         failure = None
+        # Where an unfinished drain continues. None starts a drain at the beginning.
+        rest = None
 
         def watcher_finished(task):
             nonlocal failure
@@ -72,8 +77,9 @@ class InboxWatcher:
                 wake.clear()
                 if failure is not None:
                     raise unavailable() from failure
-                await self._drain(inbox, session, backlog, room_changed)
-                if backlog is not None:
+                rest = await self._drain(inbox, session, backlog, room_changed, rest)
+                # Catch-up describes the whole backlog, so it waits for the last page.
+                if rest is None and backlog is not None:
                     assert contact is not None
                     if contact.resumed(since, opened, self._clock(), backlog):
                         self.delivery.record_catch_up(session, catch_up_notice)
@@ -82,6 +88,11 @@ class InboxWatcher:
                 if reader.done():
                     await reader
                     return
+                if rest is not None:
+                    # More is waiting: continue without a hint, after giving
+                    # cancellation and other tasks a turn.
+                    await asyncio.sleep(0)
+                    continue
                 await wake.wait()
         finally:
             reader.cancel()
@@ -150,9 +161,13 @@ class InboxWatcher:
             for wake in wakes:
                 wake.set()
 
-    async def _drain(self, inbox: DeliveryInbox, session, backlog, room_changed):
-        checkpoint = None
-        while True:
+    async def _drain(self, inbox: DeliveryInbox, session, backlog, room_changed, checkpoint=None):
+        """Handle at most MAX_PAGES_PER_DRAIN pages after `checkpoint`.
+
+        Returns the continuation when more pages may remain, or None at the end
+        of the backlog. Every event before a returned continuation is handled.
+        """
+        for _ in range(MAX_PAGES_PER_DRAIN):
             page = await inbox.read_changes(checkpoint)
             ordinary = []
             hinted_rooms = set()
@@ -197,7 +212,8 @@ class InboxWatcher:
                 room_changed(room_id)
             checkpoint = page.continuation
             if checkpoint is None:
-                return
+                return None
+        return checkpoint
 
     def record_departure(self, scope, event_id, room_id):
         if not self._notices.record_departure(scope, event_id, room_id):
