@@ -558,9 +558,13 @@ def antigravity_pin(environ=os.environ) -> str | None:
 
 PIN_TOOLS = frozenset({"teamup_register", "teamup_binding_status", "teamup_release_binding"})
 SUPPORTED_LAUNCH = (
-    "Supported launch: remove the pin and start one teamup-mcp process per conversation "
-    "with --identity-source antigravity, ANTIGRAVITY_CONVERSATION_ID set to that "
-    "conversation's UUID, and a per-session installation key."
+    "A shared Desktop MCP entry cannot give each chat its own identity. Remove the pin. "
+    "The supported route is a dedicated launch per conversation where the host offers one: "
+    "a launcher that starts one teamup-mcp process per conversation with "
+    "--identity-source antigravity, sets ANTIGRAVITY_CONVERSATION_ID to that conversation's "
+    "UUID and uses a per-session installation key. Otherwise a per-conversation identity is "
+    'not supported yet. See "Conversation identity and recovery" in '
+    "docs/modules/antigravity-wake.md."
 )
 
 
@@ -569,8 +573,8 @@ def pin_retired(pin: str) -> str:
         f" The MCP entry that started this process pins Antigravity conversation {pin} "
         "with TEAMUP_ANTIGRAVITY_CONVERSATION, and that conversation is retired. The pin "
         "is the cause: every chat that uses this entry reaches TeamUp as the pinned "
-        "conversation, so a new chat cannot get its own identity here and reloading MCP "
-        f"changes nothing. A retired conversation cannot be reused. {SUPPORTED_LAUNCH}"
+        "conversation, and reloading MCP changes nothing. A retired conversation cannot "
+        f"be reused. {SUPPORTED_LAUNCH}"
     )
 
 

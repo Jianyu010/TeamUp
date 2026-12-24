@@ -101,84 +101,177 @@ def test_pin_is_only_the_sole_autodetection_source():
     assert antigravity_pin({}) is None
 
 
-def test_pinned_autodetection_names_the_pin_and_presents_only_it(monkeypatch):
+SUPPORTED = (
+    "A shared Desktop MCP entry cannot give each chat its own identity. Remove the pin. "
+    "The supported route is a dedicated launch per conversation where the host offers one: "
+    "a launcher that starts one teamup-mcp process per conversation with "
+    "--identity-source antigravity, sets ANTIGRAVITY_CONVERSATION_ID to that conversation's "
+    "UUID and uses a per-session installation key. Otherwise a per-conversation identity is "
+    'not supported yet. See "Conversation identity and recovery" in '
+    "docs/modules/antigravity-wake.md."
+)
+EXPLICIT_RETIRED = (
+    "member_retired: This TeamUp identity has been retired A retired conversation cannot "
+    "be reused. For a new Antigravity chat, remove any global conversation pin and "
+    "reconnect with its own dedicated launch and the existing installation key."
+)
+PIN_TOOLS = ("teamup_register", "teamup_binding_status", "teamup_release_binding")
+RESULT = {
+    "state": "bound",
+    "session": {"session_key": "recorded", "harness": "antigravity"},
+    "bound_member": {"member_id": "m", "rooms": [1, 2]},
+    "pending_invitations": 0,
+}
+
+
+def pin_retired(pin):
+    return (
+        "member_retired: This TeamUp identity has been retired The MCP entry that started "
+        f"this process pins Antigravity conversation {pin} with "
+        "TEAMUP_ANTIGRAVITY_CONVERSATION, and that conversation is retired. The pin is the "
+        "cause: every chat that uses this entry reaches TeamUp as the pinned conversation, "
+        f"and reloading MCP changes nothing. A retired conversation cannot be reused. {SUPPORTED}"
+    )
+
+
+def pin_notice(pin):
+    return (
+        f"TeamUp: this MCP entry pins Antigravity conversation {pin} with "
+        "TEAMUP_ANTIGRAVITY_CONVERSATION. Every chat that uses this entry is answered as "
+        "that conversation, whichever chat made the call. If this is a different chat, "
+        f"the pin is the cause. The pin is deprecated. {SUPPORTED}"
+    )
+
+
+class FakeClient:
+    """Records the session of every IPC request and answers from a script."""
+
+    def __init__(self):
+        self.presented = []
+        self.failure = None
+
+    async def __call__(self, socket, key, method, params, session=None):
+        self.presented.append(session)
+        if method == "mention_status":
+            return {}
+        if self.failure is not None:
+            raise self.failure
+        return RESULT
+
+
+def exercise_mcp(monkeypatch, scenario, **options):
     import asyncio
 
     from mcp.shared.memory import create_connected_server_and_client_session
     from teamup_mcp import main
 
-    pin, other = str(uuid4()), str(uuid4())
-    supported = (
-        "Supported launch: remove the pin and start one teamup-mcp process per conversation "
-        "with --identity-source antigravity, ANTIGRAVITY_CONVERSATION_ID set to that "
-        "conversation's UUID, and a per-session installation key."
-    )
-    retired = (
-        "member_retired: This TeamUp identity has been retired The MCP entry that started "
-        f"this process pins Antigravity conversation {pin} with "
-        "TEAMUP_ANTIGRAVITY_CONVERSATION, and that conversation is retired. The pin is the "
-        "cause: every chat that uses this entry reaches TeamUp as the pinned conversation, "
-        "so a new chat cannot get its own identity here and reloading MCP changes nothing. "
-        f"A retired conversation cannot be reused. {supported}"
-    )
-    notice = (
-        f"TeamUp: this MCP entry pins Antigravity conversation {pin} with "
-        "TEAMUP_ANTIGRAVITY_CONVERSATION. Every chat that uses this entry is answered as "
-        "that conversation, whichever chat made the call. If this is a different chat, "
-        f"the pin is the cause. The pin is deprecated. {supported}"
-    )
-    tools = ("teamup_register", "teamup_binding_status", "teamup_release_binding")
-    presented = []
-    failure = None
-
-    async def ipc(socket, key, method, params, session=None):
-        presented.append(session)
-        if method == "mention_status":
-            return {}
-        if failure is not None:
-            raise failure
-        # A Client that knows a more recent conversation. The plugin must ignore it.
-        return {"session": {"session_key": other}, "recent_conversation": other}
-
+    ipc = FakeClient()
     monkeypatch.setattr(main, "call", ipc)
-    monkeypatch.delenv("ANTIGRAVITY_CONVERSATION_ID", raising=False)
-    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+    for name in ("ANTIGRAVITY_CONVERSATION_ID", "CLAUDE_CODE_SESSION_ID", "TEAMUP_KIMI_CONVERSATION"):
+        monkeypatch.delenv(name, raising=False)
+
+    async def run():
+        server = main.create_mcp("test.sock", "install", **options)
+        async with create_connected_server_and_client_session(server) as client:
+            await scenario(client, ipc)
+
+    asyncio.run(run())
+
+
+def test_pinned_autodetection_names_the_pin_and_presents_only_it(monkeypatch):
+    pin = str(uuid4())
     monkeypatch.setenv("TEAMUP_ANTIGRAVITY_CONVERSATION", pin)
 
-    async def exercise():
-        nonlocal failure
-        server = main.create_mcp("test.sock", "install")
-        async with create_connected_server_and_client_session(server) as client:
-            for name in tools:
-                result = await client.call_tool(name, {})
-                assert not result.isError
-                assert [item.text for item in result.content][1:] == [notice]
-                assert result.structuredContent["recent_conversation"] == other
-            plain = await client.call_tool("teamup_list_rooms", {})
-            assert len(plain.content) == 1
+    async def scenario(client, ipc):
+        for name in PIN_TOOLS:
+            result = await client.call_tool(name, {})
+            assert not result.isError
+            assert [item.text for item in result.content][1:] == [pin_notice(pin)]
+        plain = await client.call_tool("teamup_list_rooms", {})
+        assert len(plain.content) == 1
 
-            failure = ClientError("member_retired", "This TeamUp identity has been retired")
-            for name in (*tools, "teamup_list_rooms"):
+        ipc.failure = ClientError("member_retired", "This TeamUp identity has been retired")
+        for name in (*PIN_TOOLS, "teamup_list_rooms"):
+            result = await client.call_tool(name, {})
+            assert result.isError and result.content[0].text == pin_retired(pin)
+        ipc.failure = ClientError("session_pending", "Ask the owner")
+        result = await client.call_tool("teamup_register", {})
+        assert [item.text for item in result.content] == ["session_pending: Ask the owner"]
+        # Every request carried the pinned conversation and no other.
+        assert ipc.presented and all(
+            item == {"kind": "antigravity", "id": pin} for item in ipc.presented
+        )
+
+    exercise_mcp(monkeypatch, scenario)
+
+
+def test_pin_notice_leaves_the_result_unchanged(monkeypatch):
+    """The same Client answer, with the pin and with a launcher-supplied conversation."""
+    pin = str(uuid4())
+    seen = {}
+
+    async def scenario(client, ipc):
+        for label in ("pinned", "native"):
+            if label == "native":
+                monkeypatch.delenv("TEAMUP_ANTIGRAVITY_CONVERSATION")
+                monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", pin)
+            for name in PIN_TOOLS:
                 result = await client.call_tool(name, {})
-                assert result.isError and result.content[0].text == retired
-            failure = ClientError("session_pending", "Ask the owner")
-            result = await client.call_tool("teamup_register", {})
-            assert result.content[0].text == "session_pending: Ask the owner"
-            # Every request carried the pinned conversation and no other.
-            assert presented and all(
-                item == {"kind": "antigravity", "id": pin} for item in presented
+                seen[label, name] = (
+                    result.isError, result.structuredContent, result.content[0].text,
+                    len(result.content),
+                )
+        for name in PIN_TOOLS:
+            assert seen["pinned", name][:3] == seen["native", name][:3] == (
+                False, RESULT, seen["native", name][2]
             )
+            assert (seen["pinned", name][3], seen["native", name][3]) == (2, 1)
+        assert all(item == {"kind": "antigravity", "id": pin} for item in ipc.presented)
 
-            # A launcher-supplied conversation is not a pin: the answer is unchanged.
-            presented.clear()
-            monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", pin)
-            failure = ClientError("member_retired", "This TeamUp identity has been retired")
-            result = await client.call_tool("teamup_binding_status", {})
-            assert "pins" not in result.content[0].text
-            assert "dedicated launch" in result.content[0].text
-            failure = None
-            result = await client.call_tool("teamup_binding_status", {})
-            assert len(result.content) == 1
-            assert all(item["id"] == pin for item in presented)
+    monkeypatch.setenv("TEAMUP_ANTIGRAVITY_CONVERSATION", pin)
+    exercise_mcp(monkeypatch, scenario)
 
-    asyncio.run(exercise())
+
+@pytest.mark.parametrize("identity_source", [None, "antigravity"])
+def test_launcher_supplied_conversation_is_not_a_pin(monkeypatch, identity_source):
+    """The pin variable equal to the launcher's conversation carries no pin text."""
+    conversation = str(uuid4())
+    monkeypatch.setenv("TEAMUP_ANTIGRAVITY_CONVERSATION", conversation)
+
+    async def scenario(client, ipc):
+        monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", conversation)
+        for name in PIN_TOOLS:
+            result = await client.call_tool(name, {})
+            assert not result.isError and len(result.content) == 1
+            assert result.structuredContent == RESULT
+        ipc.failure = ClientError("member_retired", "This TeamUp identity has been retired")
+        for name in PIN_TOOLS:
+            result = await client.call_tool(name, {})
+            assert [item.text for item in result.content] == [EXPLICIT_RETIRED]
+        assert all(item == {"kind": "antigravity", "id": conversation} for item in ipc.presented)
+
+    exercise_mcp(monkeypatch, scenario, identity_source=identity_source)
+
+
+@pytest.mark.parametrize(
+    "option, kind", [("claude", "claude-code"), ("kimi", "kimi")]
+)
+def test_another_harness_session_with_the_pin_variable_set_has_no_pin_text(
+    monkeypatch, option, kind
+):
+    session = {"kind": kind, "id": "other-" + str(uuid4())}
+    monkeypatch.setenv("TEAMUP_ANTIGRAVITY_CONVERSATION", str(uuid4()))
+
+    async def scenario(client, ipc):
+        for name in PIN_TOOLS:
+            result = await client.call_tool(name, {})
+            assert not result.isError and len(result.content) == 1
+        ipc.failure = ClientError("member_retired", "This TeamUp identity has been retired")
+        for name in PIN_TOOLS:
+            result = await client.call_tool(name, {})
+            assert [item.text for item in result.content] == [
+                "member_retired: This TeamUp identity has been retired"
+            ]
+        assert all(item == session for item in ipc.presented)
+
+    exercise_mcp(monkeypatch, scenario, **{option: session})

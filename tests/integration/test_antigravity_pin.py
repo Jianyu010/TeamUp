@@ -27,14 +27,28 @@ from tests._source import CLIENT_PYTHONPATH
 
 PIN = "TEAMUP_ANTIGRAVITY_CONVERSATION"
 SUPPORTED = (
-    "Supported launch: remove the pin and start one teamup-mcp process per conversation "
-    "with --identity-source antigravity, ANTIGRAVITY_CONVERSATION_ID set to that "
-    "conversation's UUID, and a per-session installation key."
+    "A shared Desktop MCP entry cannot give each chat its own identity. Remove the pin. "
+    "The supported route is a dedicated launch per conversation where the host offers one: "
+    "a launcher that starts one teamup-mcp process per conversation with "
+    "--identity-source antigravity, sets ANTIGRAVITY_CONVERSATION_ID to that conversation's "
+    "UUID and uses a per-session installation key. Otherwise a per-conversation identity is "
+    'not supported yet. See "Conversation identity and recovery" in '
+    "docs/modules/antigravity-wake.md."
 )
-CALLS = (
-    ("register", {"name": "Reviewer", "description": "Reviews changes"}),
-    ("binding_status", {}),
-    ("release_binding", {}),
+EXPLICIT_RETIRED = (
+    "member_retired: This TeamUp identity has been retired A retired conversation cannot "
+    "be reused. For a new Antigravity chat, remove any global conversation pin and "
+    "reconnect with its own dedicated launch and the existing installation key."
+)
+MISMATCH = (
+    "unauthorized: This static binding belongs to a different harness session. "
+    "Configure a per-session install with teamup-client init-install. "
+    "If this process was launched from inside a Claude Code session, "
+    "relaunch teamup-mcp with --identity-source standalone."
+)
+MISSING = (
+    "unauthorized: Antigravity requires a conversation UUID on every request. "
+    "Reconnect using --identity-source antigravity."
 )
 
 
@@ -43,9 +57,8 @@ def retired(pin):
         "member_retired: This TeamUp identity has been retired The MCP entry that started "
         f"this process pins Antigravity conversation {pin} with {PIN}, and that "
         "conversation is retired. The pin is the cause: every chat that uses this entry "
-        "reaches TeamUp as the pinned conversation, so a new chat cannot get its own "
-        "identity here and reloading MCP changes nothing. A retired conversation cannot "
-        f"be reused. {SUPPORTED}"
+        "reaches TeamUp as the pinned conversation, and reloading MCP changes nothing. "
+        f"A retired conversation cannot be reused. {SUPPORTED}"
     )
 
 
@@ -58,23 +71,40 @@ def notice(pin):
     )
 
 
+CALLS = (
+    ("register", {"name": "Reviewer", "description": "Reviews changes"}),
+    ("binding_status", {}),
+    ("release_binding", {}),
+)
+
+
 async def session_start(dev, root, conversation):
-    """The scripted host reports a new chat through the native hook."""
-    child = await asyncio.create_subprocess_exec(
-        sys.executable, "-m", "teamup_client.main", "antigravity-hook",
-        "--config", str(dev.config_path), "--install", "ag-local",
-        "--workspace", str(root),
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        env=minimal_env({"PYTHONPATH": CLIENT_PYTHONPATH}),
-    )
-    _, err = await child.communicate(json.dumps({
-        "hookEventName": "SessionStart",
-        "conversationId": conversation,
-        "workspacePaths": [str(root)],
-    }).encode())
-    assert child.returncode == 0, err
+    """The scripted host reports a new chat through the native hook.
+
+    The hook gives up silently when the Client is slow, so repeat it until the
+    Client lists the conversation, for a bounded time.
+    """
+    deadline = asyncio.get_running_loop().time() + 60
+    while True:
+        child = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "teamup_client.main", "antigravity-hook",
+            "--config", str(dev.config_path), "--install", "ag-local",
+            "--workspace", str(root),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=minimal_env({"PYTHONPATH": CLIENT_PYTHONPATH}),
+        )
+        _, err = await child.communicate(json.dumps({
+            "hookEventName": "SessionStart",
+            "conversationId": conversation,
+            "workspacePaths": [str(root)],
+        }).encode())
+        assert child.returncode == 0, err
+        if conversation in dev.sessions():
+            return
+        assert asyncio.get_running_loop().time() < deadline, "The hook recorded no session"
+        await asyncio.sleep(0.5)
 
 
 async def answers(peer):
@@ -180,6 +210,15 @@ def test_shared_pinned_entry_names_the_pin_when_retired():
                 async with dev.agent(shared_env, identity_source=None) as reloaded:
                     assert await answers(reloaded) == refused(first)
 
+                # An explicit launch of the retired conversation keeps its own answer.
+                async with dev.agent(
+                    {"TEAMUP_BINDING_KEY": dev.install_key, "ANTIGRAVITY_CONVERSATION_ID": first},
+                    identity_source="antigravity",
+                ) as explicit:
+                    assert await answers(explicit) == {
+                        name: (True, EXPLICIT_RETIRED) for name, _ in CALLS
+                    }
+
                 # Control: a dedicated launch enrolls the fresh conversation.
                 async with dev.agent(
                     {"TEAMUP_BINDING_KEY": dev.install_key, "ANTIGRAVITY_CONVERSATION_ID": second},
@@ -222,8 +261,11 @@ def test_shared_pinned_entry_names_the_pin_when_retired():
                         return await per_call.call_tool(name, args | patch["overwrite"])
 
                     stale = await call(first, "teamup_register", CALLS[0][1])
-                    assert stale.isError and stale.content[0].text.startswith("member_retired")
-                    assert "pins" not in stale.content[0].text
+                    assert stale.isError and stale.content[0].text == (
+                        "member_retired: This TeamUp identity has been retired A retired "
+                        "conversation cannot be reused. Start a fresh Antigravity conversation "
+                        "on the same shared launcher."
+                    )
                     new = await call(third, "teamup_register", CALLS[0][1])
                     assert not new.isError
                     assert new.structuredContent["member_id"] not in {
@@ -260,14 +302,8 @@ def test_pinned_static_binding_names_the_pin():
                     assert await answers(shared) == refused(first)
                 # Editing the pin, or removing it, never enrolls through a static binding.
                 async with dev.agent({PIN: second}, identity_source=None) as repinned:
-                    for failed, text in (await answers(repinned)).values():
-                        assert failed and text.startswith(
-                            "unauthorized: This static binding belongs to a different harness session."
-                        )
+                    assert await answers(repinned) == {name: (True, MISMATCH) for name, _ in CALLS}
                 async with dev.agent({}, identity_source=None) as unpinned:
-                    for failed, text in (await answers(unpinned)).values():
-                        assert failed and text.startswith(
-                            "unauthorized: Antigravity requires a conversation UUID on every request."
-                        )
+                    assert await answers(unpinned) == {name: (True, MISSING) for name, _ in CALLS}
 
     run(exercise)
