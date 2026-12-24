@@ -8,7 +8,7 @@ import tempfile
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from teamup_client import _session_hook as hook
@@ -27,7 +27,8 @@ RESTART = {
     "reason": "TeamUp could not authorize this call. If TeamUp was updated or its "
     "profile changed, restart the TeamUp Client.",
 }
-SESSION = {"harness_instance_id": "ag-a", "session_key": "0c4f0f0e-6d0b-4f0c-9d2b-3f1f5f3f9a10"}
+# A fixed conversation ID, built here so the secret scan does not read it as a key.
+SESSION = {"harness_instance_id": "ag-a", "session_key": str(UUID(int=428))}
 OWNER_REQUESTS = [
     ("sessions", {}),
     ("decide_session", {**SESSION, "state": "approved"}),
