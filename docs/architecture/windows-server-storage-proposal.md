@@ -169,6 +169,18 @@ nothing.
   path at one moment only. Windows keeps generic rights unmapped on these
   entries, so this is where a stored generic right is expected.
 
+**Ancestors come before the root.** The ancestors are checked first, and the
+private root or file itself only when they all pass. So
+`private_path_owner_mismatch` means that the ancestors are trusted and the
+root or file belongs to an account other than the one the process runs as,
+for example a root created from an elevated prompt and owned by
+`Administrators`. A root that belongs to another user inside a folder that
+user owns or can change is reported as `private_path_acl_unsafe` for that
+folder: to this process the folder is not trusted, whoever owns the root.
+Before the owner and trusted-account rules such a tree passed the ancestor
+check and was reported as `private_path_owner_mismatch`; both categories
+refuse it, and `verify` names the folder and the account.
+
 The root of the drive is never inspected, neither its owner nor its entries.
 This is a known limit: a private root directly under a drive root gets no
 ancestor check at all, and a drive root that lets other accounts delete or
