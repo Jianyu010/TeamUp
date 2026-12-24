@@ -40,7 +40,6 @@ _MAGIC = (0x377F0682, 0x377F0683)  # the low bit selects big-endian checksum wor
 # deleting a WAL: about five seconds, as SQLite waits for a lock by default.
 _TRIES = 100
 _LOOKS = 3
-_UNSEEN = object()
 _PAUSE = 0.05
 
 # POSIX drops every lock a process holds on a file when it closes any
@@ -223,21 +222,23 @@ def wal_header_problem(db_path: Path) -> str | None:
 
 
 def _decide(db_path: Path, wal_path: Path) -> str | None:
-    # The main file as it was at the last look: the one that stood beside a WAL
-    # with bytes in it, or the one that changed while the WAL was looked at.
-    seen: object = _UNSEEN
+    # A main file with something to lose: the one that stood beside a WAL with
+    # bytes in it at the last look, or the first one that changed during a look.
+    # An absent or empty main file is never remembered: it had nothing to lose,
+    # and a database that is being created changes from one into a real file.
+    seen = None
     for look in range(_LOOKS + 1):
         before = _identity(db_path)
         wal = _size(wal_path)
         main = _identity(db_path)
         if main != before:
             # The two files were not seen together: remember and look again.
-            seen = before if seen is _UNSEEN else seen
+            seen = seen or before
             continue
         if not wal:
             # Nothing to lose, or a live connection removed its WAL at its last
             # close. Not so if the main file changed: then the WAL was lost.
-            return None if seen is _UNSEEN or main == seen else REPLACED
+            return None if seen is None or main == seen else REPLACED
         if main is None:
             return ORPHANED
         if look == _LOOKS:

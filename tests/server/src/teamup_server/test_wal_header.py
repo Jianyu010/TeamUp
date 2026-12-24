@@ -1170,3 +1170,56 @@ def test_a_main_file_that_changes_during_the_first_look_is_refused(tmp_path, mon
     monkeypatch.setattr(_wal_header.os, "stat", stat)
 
     assert wal_header_problem(database) == REPLACED
+
+
+@pytest.mark.parametrize("start", [None, b""], ids=["absent", "empty"])
+def test_a_database_being_created_during_the_look_is_not_a_lost_wal(tmp_path, monkeypatch, start):
+    """Another process writes the first page between the two looks at the main file."""
+    complete = tmp_path / "complete"
+    Collaboration(complete, {}).close()
+    database = tmp_path / "teamup.sqlite3"
+    if start is not None:
+        database.write_bytes(start)
+    real_stat = os.stat
+    stats = []
+
+    def stat(path, *arguments, **options):
+        try:
+            return real_stat(path, *arguments, **options)
+        finally:
+            if isinstance(path, (str, Path)) and str(path) == str(database):
+                stats.append(path)
+                if len(stats) == 1:
+                    shutil.copy(complete, database)
+
+    monkeypatch.setattr(_wal_header.os, "stat", stat)
+
+    assert wal_header_problem(database) is None
+    assert len(stats) > 1
+
+
+def test_a_main_file_exchanged_and_put_back_is_the_file_first_seen(tmp_path, monkeypatch):
+    """What is remembered is the first main file seen, not the last one that changed."""
+    database = tmp_path / "teamup.sqlite3"
+    Collaboration(database, {}).close()
+    aside = tmp_path / "aside"
+    other = tmp_path / "other"
+    other.write_bytes(database.read_bytes())
+    real_stat = os.stat
+    stats = []
+
+    def stat(path, *arguments, **options):
+        found = real_stat(path, *arguments, **options)
+        if isinstance(path, (str, Path)) and str(path) == str(database):
+            stats.append(path)
+            if len(stats) == 1:
+                database.replace(aside)
+                other.replace(database)
+            if len(stats) == 3:
+                aside.replace(database)
+        return found
+
+    monkeypatch.setattr(_wal_header.os, "stat", stat)
+
+    assert wal_header_problem(database) is None
+    assert len(stats) >= 6
