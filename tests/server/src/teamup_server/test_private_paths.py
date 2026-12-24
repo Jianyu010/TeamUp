@@ -1,10 +1,12 @@
 import os
+import shutil
 import sqlite3
 import struct
 import subprocess
 import sys
 from contextlib import closing
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 from teamup_server import private_paths
@@ -1705,11 +1707,47 @@ def test_only_the_account_the_process_runs_as_may_own_a_parent_by_name():
     assert failure.value.category == "private_path_acl_unsafe"
 
 
-def test_a_parent_without_entries_still_needs_a_trusted_owner():
+@pytest.mark.parametrize("name", [*UNTRUSTED, "creator-owner", "owner-rights"])
+def test_a_parent_without_entries_still_needs_a_trusted_owner(name):
     # An empty DACL grants nothing; the owner can still rewrite it.
     assert private_paths._acl_entries(_acl()) == []
     assert not _parent_refused()
-    assert _owner_refused(USERS)
+    assert not _parent_refused(account=b"")
+    assert _owner_refused(_sid({**TRUSTED, **UNTRUSTED}[name]))
+    assert not _owner_refused(ACCOUNT)
+
+
+@pytest.mark.parametrize("mask", [0x01000000, 0x02000000, 0x03000000, 0x0C000000],
+                         ids=["system-security", "maximum-allowed", "both", "reserved"])
+def test_the_bits_that_are_neither_file_nor_generic_rights_change_nothing(mask):
+    assert private_paths._file_rights(mask) == mask
+    for flags in (0x0, 0x3, 0x3 | INHERIT_ONLY):
+        assert not _parent_refused(_ace(0, flags, mask, USERS))
+        # They hide nothing either.
+        assert _parent_refused(_ace(0, flags, mask | 0x40000, USERS))
+
+
+SERVER_FOLDER = "TeamUp-Server"
+REPOSITORY = Path(__file__).resolve().parents[4]
+
+
+@pytest.mark.parametrize("guide", ["server-backup.md", "server-backup.zh-CN.md"])
+def test_the_guide_gives_the_server_a_folder_of_its_own(guide):
+    text = (REPOSITORY / "docs" / "modules" / guide).read_text(encoding="utf-8")
+    documented = f'--path "%LOCALAPPDATA%\\{SERVER_FOLDER}"'
+    assert text.count(f"provision {documented}") == 2  # first setup and migration
+    assert text.count(f"verify {documented}") == 1
+    # No other folder is given to either command.
+    assert text.count("provision --path") == 2 and text.count("verify --path") == 2
+    assert "verify --path <root>" in text
+    # The native Windows Client keeps its profiles in a different folder.
+    client = (REPOSITORY / "client/windows/native-desktop/main.cjs").read_text(encoding="utf-8")
+    assert 'join(localData, "TeamUp")' in client
+    assert SERVER_FOLDER != "TeamUp"
+    proposal = (
+        REPOSITORY / "docs/architecture/windows-server-storage-proposal.md"
+    ).read_text(encoding="utf-8")
+    assert f"`%LOCALAPPDATA%\\{SERVER_FOLDER}`" in proposal
 
 
 @pytest.mark.parametrize("text", [*TRUSTED.values(), *UNTRUSTED.values()])
@@ -2057,7 +2095,7 @@ def _describe_security(folder):
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows ACL")
-def test_a_folder_under_the_users_real_profile_has_safe_parents(tmp_path, record_property):
+def test_a_folder_under_the_users_real_profile_has_safe_parents(record_property):
     # Nothing is created or changed in the real profile; the folders are only read.
     profile, local = _real_profile()
     assert local.is_dir() and profile.is_dir()
@@ -2065,8 +2103,7 @@ def test_a_folder_under_the_users_real_profile_has_safe_parents(tmp_path, record
     assert profile.parent.name.lower() == "users" and profile.parent.parent == Path(profile.anchor)
     # Not the temporary home that the test process itself was given.
     assert Path(os.environ["LOCALAPPDATA"]) != local
-    assert tmp_path.anchor != "" and profile not in tmp_path.parents
-    target = local / "TeamUp"
+    target = local / SERVER_FOLDER
     chain = [parent for parent in target.parents if parent != parent.parent]
     assert chain[0] == local and chain[-1] == profile.parent and profile in chain
     for folder in chain:
@@ -2075,7 +2112,7 @@ def test_a_folder_under_the_users_real_profile_has_safe_parents(tmp_path, record
         owner, entries = private_paths._parent_security(folder)
         private_paths._require_parent_acl(entries, private_paths._current_sid())
         private_paths._require_parent_owner(owner, private_paths._current_sid())
-    # The documented location itself: %LOCALAPPDATA%\TeamUp.
+    # The documented location itself: %LOCALAPPDATA%\TeamUp-Server.
     private_paths._windows_ancestry(target)
 
 
@@ -2088,11 +2125,10 @@ def test_the_real_program_data_folder_is_refused(record_property):
     with pytest.raises(PrivatePathError) as failure:
         private_paths._windows_ancestry(program_data / "TeamUp")
     assert failure.value.category == "private_path_acl_unsafe"
+    # Which account lets it down is Windows' business, and is in the record above.
     assert failure.value.folder == str(program_data)
-    assert failure.value.account == private_paths._sid_bytes("S-1-5-32-545")
-    assert not failure.value.owner
     assert failure.value.describe().startswith(
-        f"private_path_acl_unsafe: folder {program_data} can be changed by S-1-5-32-545"
+        f"private_path_acl_unsafe: folder {program_data}"
     )
 
 
@@ -2155,19 +2191,22 @@ def test_a_real_parent_owned_by_someone_other_than_the_process_is_refused(
     )
     assert taken.returncode == 0, taken.stderr
     assert private_paths._parent_security(parent)[0] == user
-    # Only SYSTEM and Administrators have entries, so the entries pass for anyone.
-    _set_dacl(parent, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
     try:
-        private_paths._windows_ancestry(private)
-        with monkeypatch.context() as patch:
-            patch.setattr(private_paths, "_current_sid", lambda: ACCOUNT)
-            with pytest.raises(PrivatePathError) as failure:
-                private_paths._windows_ancestry(private)
-        assert failure.value.category == "private_path_acl_unsafe"
-        assert (failure.value.folder, failure.value.account, failure.value.owner) == (
-            str(parent), user, True,
-        )
-        assert f"folder {parent} is owned by " in failure.value.describe()
+        # With entries for SYSTEM and Administrators only, and then with no
+        # entry at all, the entries pass for anyone and the owner decides.
+        for entries in ("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", "D:P"):
+            _set_dacl(parent, entries)
+            assert len(_dacl_entries(parent)) == (2 if "(" in entries else 0)
+            private_paths._windows_ancestry(private)
+            with monkeypatch.context() as patch:
+                patch.setattr(private_paths, "_current_sid", lambda: ACCOUNT)
+                with pytest.raises(PrivatePathError) as failure:
+                    private_paths._windows_ancestry(private)
+            assert failure.value.category == "private_path_acl_unsafe"
+            assert (failure.value.folder, failure.value.account, failure.value.owner) == (
+                str(parent), user, True,
+            )
+            assert f"folder {parent} is owned by " in failure.value.describe()
     finally:
         _set_dacl(parent, safe)
     private_paths._windows_ancestry(private)
@@ -2195,6 +2234,50 @@ def test_provision_and_verify_name_the_folder_and_account_that_refuse(tmp_path, 
     assert failure.value.folder == str(parent)
     name = private_paths._account_name(private_paths._sid_bytes("S-1-5-4"))
     assert name and failure.value.describe().endswith(f"S-1-5-4 ({name})")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows ACL")
+def test_a_database_opening_command_gives_the_category_alone(tmp_path):
+    parent, private, safe = _parent_with(tmp_path)
+    database = private / "teamup.sqlite3"
+    _set_dacl(parent, f"{safe}(A;;0x40000;;;S-1-5-4)")
+    result = subprocess.run(
+        [sys.executable, "-m", "teamup_server.main", "accounts", "--db", str(database), "list"],
+        check=False, capture_output=True, env=minimal_env(), text=True,
+    )
+    assert result.returncode != 0
+    assert "private_path_acl_unsafe" in result.stderr
+    # Neither the folder nor the account is named outside provision and verify.
+    assert str(parent) not in result.stderr
+    assert "S-1-5-4" not in result.stderr and "can be changed by" not in result.stderr
+    assert not database.exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows ACL")
+@pytest.mark.skipif(not os.environ.get("CI"), reason="creates a folder in the real profile")
+def test_the_documented_commands_work_at_the_documented_location():
+    # The guide's own commands, in the real %LOCALAPPDATA% (#662). The folder
+    # has a name nothing else uses, is new, and is removed again.
+    _, local = _real_profile()
+    target = local / f"{SERVER_FOLDER}-ci-{uuid4().hex}"
+    assert local.is_dir() and not target.exists()
+
+    def run(command):
+        return subprocess.run(
+            [sys.executable, "-m", "teamup_server.main", command, "--path", str(target)],
+            check=False, capture_output=True, env=minimal_env(), text=True,
+        )
+
+    try:
+        provision = run("provision")
+        assert provision.returncode == 0, provision.stderr
+        assert target.is_dir()
+        verify = run("verify")
+        assert verify.returncode == 0, verify.stderr
+        assert require_private(target) == target
+    finally:
+        shutil.rmtree(target, ignore_errors=True)
+    assert not target.exists()
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows file attributes")
