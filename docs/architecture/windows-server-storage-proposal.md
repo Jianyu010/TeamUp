@@ -120,14 +120,56 @@ ancestors, verifies owner, rights, inheritance, single link and file identity,
 and covers zero-connection gaps.
 
 An ancestor folder is refused as `private_path_acl_unsafe` when an allow entry
-of any type (plain, object, conditional or conditional object) gives Everyone,
-Authenticated Users or Users a right to change it. A condition is not
-evaluated, so a conditional grant counts as a grant. Deny, audit and alarm
-entries are ignored and never offset a grant. An entry of any other type is
-refused, because it cannot be shown to grant nothing. An ancestor that is
-missing, or whose attributes or DACL cannot be read, is refused as
-`private_path_acl_unavailable`, and one that is a reparse point as
+of any type (plain, object, conditional or conditional object) gives an account
+that is not trusted a right to change it
+([#752](https://github.com/Jianyu010/TeamUp/issues/752)). The rule is a list of
+trusted accounts, not a list of broad groups, so a group nobody thought of is
+refused too. A condition is not evaluated, so a conditional grant counts as a
+grant. Deny, audit and alarm entries are ignored and never offset a grant. An
+entry of any other type is refused, because it cannot be shown to grant
+nothing.
+
+- **Trusted accounts.** The account the process runs as; `SYSTEM` (`S-1-5-18`)
+  and `Administrators` (`S-1-5-32-544`), which can take any folder whatever its
+  entries say; `TrustedInstaller`
+  (`S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464`), which
+  owns the operating system's folders; and the placeholders `CREATOR OWNER`
+  (`S-1-3-0`) and `OWNER RIGHTS` (`S-1-3-4`). `CREATOR OWNER` names whoever
+  creates a child, and only a trusted account may create one. `OWNER RIGHTS`
+  names the folder's owner, who may rewrite the entries with or without it.
+  The owner of an ancestor is not checked.
+- **Everyone else is refused**, whether a group or a single account. That
+  includes Everyone, Authenticated Users, Users, Guests, Domain Users,
+  INTERACTIVE, NETWORK, BATCH, SERVICE, ANONYMOUS LOGON, LOCAL SERVICE,
+  NETWORK SERVICE, ALL APPLICATION PACKAGES, another user's account, and an
+  administrative group that is named directly instead of through
+  `Administrators`, such as Domain Admins.
+- **Rights to change a folder.** Add a file (`0x2`), add a subfolder (`0x4`),
+  delete a child (`0x40`), delete (`0x10000`), change the entries (`0x40000`)
+  and take ownership (`0x80000`). A generic right counts as the file rights
+  Windows maps it to when it checks access: `GENERIC_ALL` (`0x10000000`) as all
+  of them and `GENERIC_WRITE` (`0x40000000`) as add a file and add a subfolder.
+  `GENERIC_READ` and `GENERIC_EXECUTE` map to no right in this list. Reading
+  and traversing are allowed to anyone, as on `C:\Users`.
+- **Inherit-only entries count like any other.** Such an entry does not apply
+  to the folder that carries it. It applies to folders created in it later and
+  to existing ones when inheritance is applied again, and the check sees the
+  path at one moment only. Windows keeps generic rights unmapped on these
+  entries, so this is where a stored generic right is expected.
+
+The root of the drive is never inspected. An ancestor with no DACL is refused:
+as `private_path_acl_unavailable` when Windows returns no DACL at all, and as
+`private_path_acl_unsafe` when the descriptor says none is present. An
+ancestor that is missing, or whose attributes or DACL cannot be read, is
+refused as `private_path_acl_unavailable`, and one that is a reparse point as
 `private_path_reparse`.
+
+Folders under a user's own profile, such as `%LOCALAPPDATA%`, pass when the
+Server runs as that user: Windows gives their ancestors entries for that user,
+`SYSTEM` and `Administrators`, and read-only entries for Users and Everyone on
+`C:\Users`. `C:\ProgramData` does not pass, because Windows lets Users add
+files and folders there
+([#662](https://github.com/Jianyu010/TeamUp/issues/662)).
 
 Checks run before every SQLite open, before the first statement, before a write
 begins and immediately before COMMIT inside the rollback scope. A failure rolls
