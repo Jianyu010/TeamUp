@@ -26,8 +26,18 @@ const closeErrors = {
   unsupported_capability: "The Server does not record how tasks ended. Nothing was changed.",
   invalid_request: "Check the reason and try again.",
 };
-const leaderCloseDenied = "Only the room’s trusted leader or deputy can close a task they have not joined, "
-  + "and only one the selected session can see. Nothing was changed.";
+// A refused finish that names no cause is worded by what a fresh read of the tasks shows.
+const closeRefused = {
+  unread: "The Server refused this, and the tasks could not be read again to say why. Nothing was changed.",
+  gone: "This task is no longer open, or the selected session can no longer see it. Nothing was changed.",
+  leadership: "The room’s leadership changed, so the selected session can no longer close a task "
+    + "it has not joined. Nothing was changed.",
+  authority: "The task is still open, but the Server refused to close it: only the room’s acting leader "
+    + "or deputy, with an account in the room’s trusted pool, can close a task they have not joined. "
+    + "Nothing was changed.",
+  owner: "The task is still open, but this operation is unavailable to the selected session. "
+    + "Nothing was changed.",
+};
 
 export function roomCommandError(state) {
   return Object.hasOwn(commandErrors, state) ? commandErrors[state] : undefined;
@@ -118,9 +128,21 @@ export function finishBody(task, outcome, reason) {
   return {body: {outcome, outcome_reason: text, expected_version: task.version}};
 }
 
-export function finishError(state, role) {
-  if (state === "not_found" && role === "leader") return leaderCloseDenied;
+export function finishError(state) {
   return Object.hasOwn(closeErrors, state) ? closeErrors[state] : undefined;
+}
+
+// Why a finish answered `not_found`, from the tasks and leadership read after the refusal:
+// `read` is false when that read failed, `task` is the task as now listed, if it still is.
+export function finishRefusal(role, read, task, actor, leadership) {
+  if (!read) return closeRefused.unread;
+  if (!task || task.status !== "open" || !actor || !task.visible_to.includes(actor.id)) {
+    return closeRefused.gone;
+  }
+  const now = finishRole(task, actor, leadership);
+  if (role === "leader" && now === "leader") return closeRefused.authority;
+  if (role === "leader" && now === null) return closeRefused.leadership;
+  return closeRefused.owner;
 }
 
 // When the task last moved: its latest progress, else its first join, else its creation.
@@ -1053,10 +1075,16 @@ export function taskPanel(context) {
         status.textContent = role === "leader" ? "Task closed."
           : {join: "Task joined.", progress: "Progress recorded.", finish: "Task finished."}[action];
       } else {
-        if (result.state === "conflict") await refresh({force: true});
+        const reread = result.state === "conflict" || (role && result.state === "not_found");
+        const read = reread ? await refresh({force: true}) === true : false;
         if (!current()) return;
+        const now = painted.find((item) => item.task_id === task.task_id);
         status.textContent = roomCommandError(result.state)
-          ?? (role ? finishError(result.state, role) : undefined)
+          ?? (role && result.state === "not_found" ? finishRefusal(role, read, now, context.actor(),
+            context.leadership?.()) : undefined)
+          // A conflict on a task that has left the open list: there is no state to read again.
+          ?? (role && result.state === "conflict" && read && !now ? closeRefused.gone : undefined)
+          ?? (role ? finishError(result.state) : undefined)
           ?? errors[result.state] ?? errors.unavailable;
       }
     } catch {

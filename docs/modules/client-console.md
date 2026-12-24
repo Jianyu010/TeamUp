@@ -426,13 +426,17 @@ A task card lets its owner record how a task ended, and lets a room's leader clo
 - **Drafts.** The chosen outcome and the reason are kept for that room, task and session while the page is open, so a background refresh does not discard them. They are dropped when the finish succeeds.
 - **Keyboard.** The choice, the reason and the button are ordinary form controls in the card's tab order, each with a visible label.
 
-The page states each refusal in plain words and never retries with a different request:
+The page states each refusal in plain words and never retries with a different request. `not_found` names no cause, so after it the page reads the room's open tasks again and words the refusal by what that read and the current leadership projection show; it never says a close needs a leader when the task is simply gone:
 
 | State | Shown |
 | --- | --- |
-| `not_found` on **Close task** | Only the room's trusted leader or deputy can close a task they have not joined, and only one the selected session can see. Nothing was changed. |
-| `not_found` on **Finish task** | This task operation is unavailable to the selected session. |
+| `not_found`, task no longer listed as open or no longer visible to the session | This task is no longer open, or the selected session can no longer see it. Nothing was changed. |
+| `not_found` on **Close task**, task still open, session no longer the acting leader | The room's leadership changed, so the selected session can no longer close a task it has not joined. Nothing was changed. |
+| `not_found` on **Close task**, task still open, session still shown as acting leader | The task is still open, but the Server refused to close it: only the room's acting leader or deputy, with an account in the room's trusted pool, can close a task they have not joined. Nothing was changed. |
+| `not_found` on **Finish task**, task still open | The task is still open, but this operation is unavailable to the selected session. Nothing was changed. |
+| `not_found`, tasks could not be read again | The Server refused this, and the tasks could not be read again to say why. Nothing was changed. |
 | `conflict` | The task changed before it could be closed. Its current state is shown; read it again before closing. The page refreshes the task first. |
+| `conflict`, task no longer listed as open after the refresh | This task is no longer open, or the selected session can no longer see it. Nothing was changed. |
 | `unsupported_capability` | The Server does not record how tasks ended. Nothing was changed. |
 | `invalid_request` | Check the reason and try again. |
 | `command_outcome_unknown` and the other room command states | The existing room command wording. |

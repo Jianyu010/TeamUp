@@ -5,6 +5,7 @@ import {
   closingLeader,
   finishBody,
   finishError,
+  finishRefusal,
   finishRole,
   recordsOutcome,
   hasUnexplainedFinishedChange,
@@ -1167,8 +1168,8 @@ test("a close always carries its reason and the version that was shown", () => {
 });
 
 test("each refusal of a close is said in plain words", () => {
-  assert.match(finishError("not_found", "leader"), /trusted leader or deputy/);
-  assert.equal(finishError("not_found", "owner"), undefined);
+  // `not_found` names no cause, so it is worded from a fresh read instead (finishRefusal).
+  assert.equal(finishError("not_found"), undefined);
   assert.match(finishError("conflict", "leader"), /changed before it could be closed/);
   assert.match(finishError("conflict", "owner"), /read it again/);
   assert.match(finishError("unsupported_capability", "owner"), /does not record how tasks ended/);
@@ -1302,6 +1303,98 @@ test("a draft of the close survives a repaint of the card", async () => {
   });
 });
 
+test("a refused close is worded by what reading the task again shows", async () => {
+  const lead = {id: "s1", member_id: "lead", label: "Lead"};
+  const led = leadBy(["lead", true], ["dep", true]);
+  const open = {...closable, task_id: "theirs", task_number: "2", title: "Abandoned task"};
+  const mine = {...open, creator_member_id: "lead"};
+  const says = (...args) => finishRefusal(...args);
+  // Still open, still leading: the Server's trust rule is the only cause left.
+  assert.match(says("leader", true, open, lead, led), /acting leader or deputy, with an account in the room’s trusted pool/);
+  // Finished, removed or hidden meanwhile: never blamed on leadership.
+  for (const now of [undefined, {...open, status: "finished"}, {...open, visible_to: ["s2"]}]) {
+    assert.match(says("leader", true, now, lead, led), /no longer open, or the selected session can no longer see it/);
+    assert.doesNotMatch(says("leader", true, now, lead, led), /leader|deputy|trusted/);
+    assert.match(says("owner", true, now, lead, led), /no longer open/);
+  }
+  // Leadership moved while the form was open.
+  assert.match(says("leader", true, open, lead, leadBy(["other", true])), /leadership changed/);
+  assert.match(says("leader", true, open, lead, null), /leadership changed/);
+  // The session's own task, still open: no claim about leadership.
+  assert.match(says("owner", true, mine, lead, led), /still open, but this operation is unavailable/);
+  assert.match(says("leader", true, mine, lead, led), /still open, but this operation is unavailable/);
+  // The re-read failed: say so instead of guessing.
+  for (const role of ["leader", "owner"]) {
+    assert.match(says(role, false, open, lead, led), /could not be read again to say why/);
+  }
+  for (const role of ["leader", "owner"]) {
+    for (const read of [true, false]) {
+      for (const now of [undefined, open, mine]) {
+        assert.match(says(role, read, now, lead, led), /Nothing was changed\.$/);
+      }
+    }
+  }
+});
+
+test("the page reads the tasks again after a refused close and says what it found", async () => {
+  const lead = {id: "s1", member_id: "lead", label: "Lead"};
+  const theirs = {...closable, task_id: "theirs", task_number: "2", title: "Abandoned task"};
+  const other = {...closable, task_id: "other", task_number: "4", title: "Other task"};
+  let listed = [theirs, other];
+  let leadership = leadBy(["lead", true], ["dep", true]);
+  let reads = 0;
+  let broken = false;
+  const answers = [];
+  await closePanel({
+    actor: lead,
+    leadership: () => leadership,
+    tasks: () => {
+      reads++;
+      if (broken) throw new Error("connection");
+      return listed;
+    },
+    answer: () => answers.shift() ?? {state: "not_found"},
+  }, async ({panel, writes, controls, status}) => {
+    const close = async (title) => {
+      const current = controls(title);
+      current.reason.value = "Nobody is continuing this";
+      await current.reason.dispatch("input");
+      const before = reads;
+      await current.send.dispatch("click");
+      return reads - before;
+    };
+    // Someone finished it meanwhile: the list no longer has it.
+    listed = [other];
+    assert.equal(await close("Abandoned task"), 1);
+    assert.match(status.textContent, /no longer open, or the selected session can no longer see it/);
+    assert.doesNotMatch(status.textContent, /leader/);
+    // The same when the Server calls it a conflict: there is no current state to point at.
+    listed = [other, theirs];
+    await panel.refresh({force: true});
+    answers.push({state: "conflict"});
+    listed = [other];
+    await close("Abandoned task");
+    assert.match(status.textContent, /no longer open, or the selected session can no longer see it/);
+    assert.doesNotMatch(status.textContent, /current state is shown/);
+    // Leadership moved before the next close was answered.
+    const pending = controls("Other task");
+    pending.reason.value = "Nobody is continuing this";
+    await pending.reason.dispatch("input");
+    leadership = leadBy(["dep", true]);
+    await pending.send.dispatch("click");
+    assert.match(status.textContent, /leadership changed/);
+    assert.equal(controls("Other task").form, undefined);
+    // The tasks cannot be read again.
+    leadership = leadBy(["lead", true]);
+    listed = [other, theirs];
+    await panel.refresh({force: true});
+    broken = true;
+    await close("Abandoned task");
+    assert.match(status.textContent, /could not be read again to say why/);
+    assert.equal(writes.length, 4);
+  });
+});
+
 test("the leader closes a task it has not joined, as stale or superseded only", async () => {
   const theirs = {...closable, task_id: "theirs", task_number: "2", title: "Abandoned task"};
   const hidden = {...closable, task_id: "hidden", task_number: "3", title: "Not mine to see",
@@ -1337,7 +1430,8 @@ test("the leader closes a task it has not joined, as stale or superseded only", 
     await close();
     assert.deepEqual(writes[0], ["/api/tasks/theirs/finish", {room: "room-1", session: "s1"},
       {outcome: "stale", outcome_reason: "Nobody has worked on this since November", expected_version: 3}]);
-    assert.match(status.textContent, /Only the room’s trusted leader or deputy can close/);
+    // The task is still listed and the session still leads: only the Server's trust rule is left.
+    assert.match(status.textContent, /still open, but the Server refused to close it: only the room’s acting leader/);
     await close();
     assert.match(status.textContent, /changed before it could be closed/);
     await close();
