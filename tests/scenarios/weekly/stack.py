@@ -222,7 +222,6 @@ class Developer:
         self.member_token = secrets.token_urlsafe(32)
         self.account_token = None
         self.install_id = "weekly"
-        self.installed = False  # True once the profile holds an installation secret
         self.endpoint = WakeEndpoint(directory)
         self.attachment: asyncio.Task | None = None
         self.attached = asyncio.Event()
@@ -277,7 +276,6 @@ class Developer:
 
     def sign_in_installation(self, account_token: str) -> None:
         self.account_token = account_token
-        self.installed = True
         self.install_id = f"weekly-{self.name}"
         config = json.loads(self.config_path.read_text())
         del config["enrollment_key"]
@@ -441,6 +439,10 @@ class Developer:
         lines = self.desktop.read_text().splitlines()
         return [json.loads(line) for line in lines if line.endswith("]")]
 
+    def installed(self) -> bool:
+        """Whether the profile, as written, holds an installation secret."""
+        return bool(json.loads(self.config_path.read_text()).get("installs"))
+
     def mcp_args(self) -> list[str]:
         """Launch arguments a real install of this kind uses (docs/modules/mcp-client-v1.md).
 
@@ -451,13 +453,13 @@ class Developer:
         command = ["-m", "teamup_mcp.main"]
         if self.endpoint.dsh:
             return command
-        source = "claude-code" if self.installed else "standalone"
+        source = "claude-code" if self.installed() else "standalone"
         return [*command, "--identity-source", source]
 
     def mcp_environment(self) -> dict[str, str]:
         if self.endpoint.dsh:
             identity = {"TEAMUP_DSH_SESSION": self.endpoint.session_id}
-        elif self.installed:
+        elif self.installed():
             identity = {"CLAUDE_CODE_SESSION_ID": self.endpoint.session_id}
         else:
             identity = {}

@@ -107,6 +107,7 @@ def test_probe_reports_only_a_denial_of_the_model(relay):
         assert cli.relay_refusal("retired", relay["url"]) == f"HTTP {status}: {REFUSAL}"
     # A rate limit, a timeout, a bad request that is not about the model, a wrong
     # path and a failing relay say nothing about the model: the scenarios judge.
+    relay["message"] = "Not Found"
     for status in (400, 404, 408, 409, 422, 429, 500, 503):
         relay["status"] = status
         assert cli.relay_refusal("retired", relay["url"]) is None, status
@@ -241,3 +242,19 @@ def test_a_model_named_only_past_the_cut_is_still_a_refusal(relay):
     reason = cli.relay_refusal("retired", relay["url"])
     assert reason is not None
     assert len(reason) == len("HTTP 400: ") + 400
+
+
+@pytest.mark.parametrize("status", [400, 404])
+def test_a_key_scope_denial_counts_without_the_models_name(relay, status):
+    relay["status"] = status
+    assert "retired" not in REFUSAL
+    assert cli.relay_refusal("retired", relay["url"]) == f"HTTP {status}: {REFUSAL}"
+    for silent in (408, 429, 500):
+        relay["status"] = silent
+        assert cli.relay_refusal("retired", relay["url"]) is None
+
+
+def test_the_models_name_is_matched_without_regard_to_case(relay):
+    relay["status"] = 404
+    relay["message"] = "the model `retired-model` does not exist"
+    assert cli.relay_refusal("Retired-Model", relay["url"]) is not None

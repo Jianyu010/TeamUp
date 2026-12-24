@@ -96,6 +96,12 @@ KEY_SHAPED = re.compile(
 )
 
 
+# The relay's words on 2026-12-20, which do not have to repeat the model's name.
+DENIAL = re.compile(
+    r"not allowed to access model|can only access models", re.IGNORECASE
+)
+
+
 def redacted(text: str, *, keep: str) -> str:
     """`text` without key-shaped runs. `keep`, the model id, is public and survives."""
     if not keep:
@@ -107,7 +113,7 @@ def relay_refusal(model: str, base_url: str) -> str | None:
     """Why the relay denies access to `model`, or None when it does not say so.
 
     Only an access denial counts: 401 or 403, or a 400 or 404 whose message names the
-    model. A rate limit, any other 4xx, a 5xx and an unreachable or broken relay are
+    model or uses the relay's own words for a key that may not use it. A rate limit, any other 4xx, a 5xx and an unreachable or broken relay are
     left to the scenarios, so this check cannot turn a working week red.
     """
     body = {
@@ -138,7 +144,8 @@ def relay_refusal(model: str, base_url: str) -> str | None:
         except (ValueError, KeyError, TypeError):
             reason = text
         reason = " ".join(str(reason).split())
-        if error.code in (400, 404) and model not in reason:
+        named = model.casefold() in reason.casefold() or DENIAL.search(reason)
+        if error.code in (400, 404) and not named:
             return None
         return f"HTTP {error.code}: {redacted(reason, keep=model)[:400]}"
     except (OSError, ValueError, http.client.HTTPException):

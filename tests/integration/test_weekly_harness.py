@@ -146,6 +146,27 @@ def test_an_arrival_that_carries_message_content_is_still_directed():
     assert directed([partial]) == [partial]
 
 
+def test_mcp_launch_follows_the_profile_as_written(tmp_path):
+    developer = Developer(tmp_path, "A", 1)
+
+    def launch():
+        args, env = developer.mcp_args(), developer.mcp_environment()
+        source = args[-1] if "--identity-source" in args else None
+        return source, env.get("CLAUDE_CODE_SESSION_ID")
+
+    # A DSH endpoint (Windows) identifies itself through TEAMUP_DSH_SESSION instead.
+    dsh = bool(developer.endpoint.dsh)
+    static = (None, None) if dsh else ("standalone", None)
+    install = (None, None) if dsh else ("claude-code", developer.endpoint.session_id)
+
+    assert launch() == static
+    developer.sign_in_installation("account")
+    assert launch() == install
+    config = json.loads(developer.config_path.read_text())
+    developer.config_path.write_text(json.dumps(config | {"installs": []}))
+    assert launch() == static
+
+
 def test_non_object_json_frames_are_recorded_as_other():
     for raw in (b'["event"]', b"null", b"42", b'"keepalive"'):
         frame = _decode_frame(raw)

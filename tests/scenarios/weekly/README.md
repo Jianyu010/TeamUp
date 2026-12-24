@@ -24,7 +24,7 @@ WE-06 模拟发布核验流程，有三名协作者和一名观察者，共七�
 
 - 每个 Agent 是一个 opencode 会话，模型为 `csi-provider/DeepSeek-V4.1-Flash-1214`，可用 `TEAMUP_AGENT_MODEL` 覆盖。默认值只写在 `agents.py` 的 `DEFAULT_MODEL` 一处。
 - 中继的密钥只放行固定的几个模型。默认模型必须与其他经中继的任务（`AUTOLABEL_MODEL`、`FORK_REVIEW_MODEL`）的默认值相同，`tests/integration/test_weekly_model.py` 在 PR 门禁里核对这一点。网关换模型时，这几处要在同一个改动里一起换。
-- 真实运行开始前，套件先向中继发一次最小请求。中继明确拒绝访问该模型时（HTTP 401、403，或消息里点名该模型的 400、404），不再启动任何场景，每个场景记为 `error`，详情以 `model preflight:` 开头并带上中继的原话。限流（429）、其他 4xx、5xx 或中继不可达时不作判断，照常运行场景。请求不经过环境里的代理（Agent 也是直连中继）。中继的原话在写入结果前会把形似密钥的片段替换为 `<redacted>`，因为它会出现在公开的结果和 `weekly-failure` issue 里。`--dry-run` 不做这项检查。
+- 真实运行开始前，套件先向中继发一次最小请求。中继明确拒绝访问该模型时（HTTP 401、403，或消息里点名该模型、或带有密钥无权访问模型的原话的 400、404），不再启动任何场景，每个场景记为 `error`，详情以 `model preflight:` 开头并带上中继的原话。限流（429）、其他 4xx、5xx 或中继不可达时不作判断，照常运行场景。请求不经过环境里的代理（Agent 也是直连中继）。中继的原话在写入结果前会把形似密钥的片段替换为 `<redacted>`，因为它会出现在公开的结果和 `weekly-failure` issue 里。`--dry-run` 不做这项检查。
 - 每个 Agent 有自己的 opencode 配置目录和数据目录（`XDG_CONFIG_HOME`、`XDG_DATA_HOME`），工作目录为空目录，环境变量只传 `PATH`、`HOME`、`LANG`、`TZ`。
 - `csi-provider` 指向本机中继 `http://127.0.0.1:18081/v1`（`TEAMUP_LLM_BASE_URL` 可改）。中继注入密钥。配置和代码都不含也不读取密钥。
 - 配置里有一个 `local` MCP 服务器，运行 `python -m teamup_mcp.main`，环境为该 Agent 独享的 `TEAMUP_SOCKET` 和 `TEAMUP_BINDING_KEY`。启动方式与同类真实安装一致（见 [MCP 契约](../../../docs/modules/mcp-client-v1.md)）：静态绑定是脚本化对端，用 `--identity-source standalone`；使用安装密钥的 Client（按账户登录的场景，WE-04 除外）代表一个 Claude Code 安装，用 `--identity-source claude-code` 并通过 `CLAUDE_CODE_SESSION_ID` 提供会话 ID。
