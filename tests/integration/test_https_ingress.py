@@ -1135,3 +1135,94 @@ def test_log_lines_with_impossible_times_are_ignored(deployment, capsys, monkeyp
     assert report["stages"]["external"]["result"] == "pending"
     assert "PENDING" in out
 
+
+def test_status_never_crashes_on_a_stored_report_with_one_value_changed(
+    deployment, capsys, monkeypatch
+):
+    def paths(value, prefix=()):
+        yield prefix
+        if isinstance(value, dict):
+            for key, item in value.items():
+                yield from paths(item, (*prefix, key))
+
+    def changed(document, path, replacement):
+        copy = json.loads(json.dumps(document))
+        parent = copy
+        for key in path[:-1]:
+            parent = parent[key]
+        if replacement is DELETED:
+            del parent[path[-1]]
+        else:
+            parent[path[-1]] = replacement
+        return copy
+
+    DELETED = object()
+    with healthy(deployment), private_interface(monkeypatch, deployment):
+        deployment.write(TEAMUP_HTTPS_PUBLIC_PORT=443)
+        deployment.run(capsys)
+        deployment.sign_in(OUTSIDE, host=HOST)
+        deployment.run(capsys)
+    path = deployment.state_dir / state.STATE_NAME
+    stored = json.loads(path.read_text())
+    assert stored["report"]["stages"]["external"]["result"] == "verified"
+
+    tried = refused = 0
+    for where in paths(stored["report"]):
+        if not where:
+            continue
+        for replacement in (DELETED, None, {}, [], "x", 5, True, 1.5):
+            path.write_text(json.dumps(stored | {"report": changed(stored["report"], where, replacement)}))
+            for arguments in ((), ("--json",)):
+                code, _, err = deployment.run(capsys, *arguments, verb="status")
+                assert code in (0, 4) and err == "", (where, replacement, code, err)
+                refused += code == 4
+                tried += 1
+    assert tried > 500 and refused > tried // 2
+
+
+def test_a_deeply_nested_log_line_is_ignored(deployment, capsys, monkeypatch):
+    with healthy(deployment), private_interface(monkeypatch, deployment):
+        deployment.run(capsys)
+        with (deployment.state_dir / state.LOG_NAME).open("a") as log:
+            log.write("[" * 100_000 + "\n")
+        deployment.sign_in(OUTSIDE)
+        code, report = deployment.report(capsys)
+        (deployment.state_dir / state.STATE_NAME).write_text("[" * 100_000)
+        status_code, _, _ = deployment.run(capsys, verb="status")
+
+    assert code == 0
+    assert report["stages"]["external"]["result"] == "verified"
+    assert status_code == 4
+
+
+def test_a_stored_verification_does_not_survive_on_a_loopback_bind(deployment, capsys):
+    with healthy(deployment):
+        deployment.run(capsys)
+        path = deployment.state_dir / state.STATE_NAME
+        stored = json.loads(path.read_text())
+        assert stored["verified_at"] is None
+        path.write_text(
+            json.dumps(stored | {"verified_at": stored["checked_at"], "verified_peer": OUTSIDE})
+        )
+        code, report = deployment.report(capsys, "--require-external")
+
+    assert code == 3
+    assert report["stages"]["external"]["reason"] == "loopback_bind"
+    assert json.loads(path.read_text())["verified_peer"] is None
+
+
+def test_a_differing_public_port_is_called_out_in_the_output(deployment, capsys, monkeypatch):
+    with healthy(deployment), private_interface(monkeypatch, deployment):
+        _, same, _ = deployment.run(capsys)
+        deployment.write(TEAMUP_HTTPS_PUBLIC_PORT=443)
+        _, pending, _ = deployment.run(capsys)
+        deployment.sign_in(OUTSIDE, host=HOST)
+        _, verified, _ = deployment.run(capsys)
+        _, stored, _ = deployment.run(capsys, verb="status")
+
+    assert "is not checked" not in same
+    for out in (pending, verified, stored):
+        assert "The forward from public port 443 to this port is not checked." in out
+    for out in (verified, stored):
+        assert "Whether it came through public port 443 is not known." in out
+

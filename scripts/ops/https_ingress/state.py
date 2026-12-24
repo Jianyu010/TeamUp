@@ -115,7 +115,7 @@ def read_evidence(config: Config, after: float, now: float, locality: Locality):
             peer = request["remote_ip"]
             if not isinstance(host, str) or not isinstance(peer, str):
                 continue
-        except (ValueError, KeyError, TypeError):
+        except (ValueError, KeyError, TypeError, RecursionError):
             continue
         if not _advertised(host, config) or not after < when <= now + CLOCK_SLACK:
             continue
@@ -155,30 +155,101 @@ def _time(value) -> bool:
     )
 
 
+def _text(value) -> bool:
+    return isinstance(value, str)
+
+
+def _integer(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _keys(value, required: dict, optional: dict | None = None) -> bool:
+    """Whether ``value`` is a dict of exactly these keys, each passing its test."""
+    optional = optional or {}
+    if not isinstance(value, dict) or not set(required) <= set(value) <= set(required) | set(optional):
+        return False
+    return all((required | optional)[name](item) for name, item in value.items())
+
+
+def _local_stage(name: str, stage) -> bool:
+    if not isinstance(stage, dict):
+        return False
+    result = stage.get("result")
+    extra = {"path": _text} if result == "failed" else {}
+    if result == "ok":
+        extra = {
+            "certificate": {"not_after": _text},
+            "backend": {"version": lambda v: v is None or _text(v)},
+            "route": {"strength": lambda v: v in ("version", "shape")},
+        }.get(name, {})
+        required = {"result": _text, "code": lambda v: v is None} | extra
+        return _keys(stage, required)
+    if result == "failed":
+        return _keys(stage, {"result": _text, "code": _text}, extra)
+    return result == "skipped" and _keys(stage, {"result": _text, "code": lambda v: v is None})
+
+
+def _external_stage(stage) -> bool:
+    if not _keys(
+        stage,
+        {
+            "result": lambda v: v in ("pending", "verified"),
+            "reason": lambda v: v is None or _text(v),
+            "local_sign_ins": _integer,
+            "verified_at": lambda v: v is None or _text(v),
+            "certificate_current": lambda v: v is None or isinstance(v, bool),
+        },
+    ):
+        return False
+    verified = stage["result"] == "verified"
+    return verified == (stage["verified_at"] is not None) and verified != _text(stage["reason"])
+
+
 def _report(report) -> bool:
-    """Whether a stored report has the shape ``status`` prints without looking further."""
-    if not isinstance(report, dict) or not isinstance(report.get("checked_at"), str):
+    """Whether a stored report has every value ``status`` reads, in the right shape."""
+    if not _keys(
+        report,
+        {
+            "schema_version": _integer,
+            "checked_at": _text,
+            "origin": _text,
+            "public_port": _integer,
+            "listen": lambda v: _keys(
+                v,
+                {
+                    "address": _text,
+                    "port": _integer,
+                    "loopback_only": lambda b: isinstance(b, bool),
+                },
+            ),
+            "trust": lambda v: _keys(
+                v,
+                {"mode": lambda m: m in ("private-ca", "public-ca")},
+                {"ca_file_sha256": _text},
+            ),
+            "verifier": lambda v: _keys(v, {"python": _text, "openssl": _text}),
+            "stages": lambda v: isinstance(v, dict) and set(v) == set(_STAGES),
+            "ready": lambda v: _keys(
+                v,
+                {
+                    "local": lambda b: isinstance(b, bool),
+                    "external": lambda b: isinstance(b, bool),
+                },
+            ),
+        },
+    ):
         return False
-    stages, ready = report.get("stages"), report.get("ready")
-    if not isinstance(stages, dict) or not isinstance(ready, dict):
-        return False
-    if set(ready) != {"local", "external"} or not all(isinstance(v, bool) for v in ready.values()):
-        return False
-    for name in _STAGES:
-        stage = stages.get(name)
-        if not isinstance(stage, dict) or not isinstance(stage.get("result"), str):
-            return False
-    for name in ("origin", "listen", "trust", "verifier"):
-        if name not in report:
-            return False
-    return True
+    stages = report["stages"]
+    return _external_stage(stages["external"]) and all(
+        _local_stage(name, stages[name]) for name in _STAGES[:-1]
+    )
 
 
 def load(config: Config) -> dict | None:
     """The stored state for this configuration, or None when there is none to trust."""
     try:
         data = json.loads((config.state_dir / STATE_NAME).read_bytes())
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
     if (
         not isinstance(data, dict)

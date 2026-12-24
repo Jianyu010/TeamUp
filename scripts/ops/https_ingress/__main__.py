@@ -293,6 +293,11 @@ def render(report: dict, config, stored_at=None, now=time.time) -> str:
     lines.append(f"Caddy listens on:   {listen['address']} port {listen['port']}")
     if listen["loopback_only"]:
         lines.append("                    Loopback only: no other device can connect.")
+    if report["public_port"] != listen["port"]:
+        lines.append(
+            f"                    The forward from public port {report['public_port']} to this "
+            "port is not checked."
+        )
     if trust["mode"] == "private-ca":
         lines.append("Trust (declared):   private CA. Teammates set the CA file as ca_file.")
         if "ca_file_sha256" in trust:
@@ -340,6 +345,11 @@ def render(report: dict, config, stored_at=None, now=time.time) -> str:
             f"Outside sign-in:    VERIFIED{suffix}. Last seen at {external['verified_at']} "
             "from an address that is not this host's."
         )
+        if report["public_port"] != listen["port"]:
+            lines.append(
+                "                    It named the address to share. Whether it came through "
+                f"public port {report['public_port']} is not known."
+            )
     elif report["checked_at"] is not None or config.state_dir is None:
         template = PENDING.get(external.get("reason"), PENDING["no_sign_in"])
         text = template.format(count=external.get("local_sign_ins", 0))

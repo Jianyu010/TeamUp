@@ -79,7 +79,7 @@ python -m scripts.ops.https_ingress check --env-file /etc/teamup/https.env
 最后一行报告外部登录的状态：
 
 - `PENDING` 表示自第一次检查成功以来，还没有成员从服务器之外登录。你自己在服务器上的登录不算。请让一位成员在另一台设备上运行 `login`，随后尽快再运行一次 `check`。
-- `VERIFIED` 表示有一次针对你所分享地址的登录经过 Caddy 到达，来源地址不属于这台服务器。只有新的 `login` 才算；已经登录的 Client 不会留下记录。监听端口与公开端口不同时，直接发到监听端口的登录不算。Caddy 绑定回环地址的服务器永远不会是 `VERIFIED`。
+- `VERIFIED` 表示有一次针对你所分享地址的登录经过 Caddy 到达，来源地址不属于这台服务器。只有新的 `login` 才算；已经登录的 Client 不会留下记录。`TEAMUP_HTTPS_PUBLIC_PORT` 与监听端口不同时，`VERIFIED` 只表示有一次以所分享地址为目标的登录从服务器之外到达：从公开端口到监听端口的转发本身没有被检查，命令的输出也会说明这一点。Caddy 绑定回环地址的服务器永远不会是 `VERIFIED`。
 - `PENDING` 并提示 `TEAMUP_HTTPS_STATE_DIR` 时，表示没有设置这个变量，因此没有登录日志可读。
 
 每次检查都会重新检验已保存的 `VERIFIED`。当你更改了地址、端口、信任方式或 CA 文件，或者当时登录的来源地址现在属于服务器自己（例如你把它所在的网段加入了 `TEAMUP_HTTPS_LOCAL_PEERS`），状态会回到 `PENDING`。如果你确定某次 `VERIFIED` 是错的，请运行 `reset` 清除它。日志中已有的登录不会再次计入，请让一位成员重新登录一次。
