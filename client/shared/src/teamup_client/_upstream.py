@@ -229,8 +229,21 @@ class WorkspaceRenewal:
 
 
 REQUEST_POOL_COUNT = 8
-REQUEST_KEEPALIVE_CONNECTIONS = 256
+# Also the number of idle connections each pool keeps. Once a pool holds more connections than
+# it may keep, busy ones included, httpcore closes each one after its response, and a busy
+# Windows Client runs out of local ports.
+POOL_CONNECTIONS = 32
+# How long a request waits without being offered a connection. It is not a total: httpcore
+# starts the wait again when another request takes the connection first.
+POOL_WAIT_SECONDS = 4
 SERVER_READ_SECONDS = 30 if sys.platform == "win32" else 10
+
+
+class NoTurn(ClientError):
+    """The request waited too long inside the Client. It says nothing about the Server."""
+
+    def __init__(self):
+        super().__init__("unavailable", "TeamUp Client is busy; try again")
 
 
 @asynccontextmanager
@@ -255,7 +268,7 @@ async def connect(config, *, transport_ready=None):
         return httpx.AsyncClient(
             base_url=config.server_url,
             verify=config.tls,
-            timeout=10,
+            timeout=httpx.Timeout(10, pool=POOL_WAIT_SECONDS),
             trust_env=False,
             follow_redirects=False,
             limits=limits,
@@ -264,8 +277,7 @@ async def connect(config, *, transport_ready=None):
 
     # Use smaller pools so each request scans fewer connections.
     request_limits = httpx.Limits(
-        max_connections=None,
-        max_keepalive_connections=REQUEST_KEEPALIVE_CONNECTIONS // REQUEST_POOL_COUNT,
+        max_connections=POOL_CONNECTIONS, max_keepalive_connections=POOL_CONNECTIONS
     )
     stream_limits = httpx.Limits(max_connections=None, max_keepalive_connections=0)
     async with AsyncExitStack() as stack:
@@ -342,7 +354,7 @@ class Upstream:
             headers["Authorization"] = f"Bearer {token}"
         client = self._request_clients[hash(token) % len(self._request_clients)]
         options: dict[str, httpx.Timeout | bool] = (
-            {"timeout": httpx.Timeout(10, read=SERVER_READ_SECONDS)}
+            {"timeout": httpx.Timeout(10, read=SERVER_READ_SECONDS, pool=POOL_WAIT_SECONDS)}
             if method == "GET" and SERVER_READ_SECONDS != 10 else {}
         )
         if required_renewal:
@@ -361,7 +373,9 @@ class Upstream:
                            else outcome_unknown()) from None
                 if method != "GET" or attempt:
                     raise unavailable() from None
-            except (httpx.ConnectTimeout, httpx.PoolTimeout):
+            except httpx.PoolTimeout:
+                raise (not_sent() if send else NoTurn()) from None
+            except httpx.ConnectTimeout:
                 raise (not_sent() if send else unavailable()) from None
             except httpx.HTTPError:
                 raise (outcome_unknown() if send else unavailable()) from None

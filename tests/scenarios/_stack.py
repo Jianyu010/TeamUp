@@ -29,6 +29,7 @@ from mcp.client.stdio import stdio_client
 from tests._cleanup import remove_folder
 from tests._env import (
     PROCESS_START_TIMEOUT,
+    allow,
     assert_isolated_drivers,
     isolated_client_config,
     minimal_env,
@@ -36,6 +37,7 @@ from tests._env import (
 from tests._env import (
     identity_source as identity_source_for,
 )
+from tests._recorder import RECORDER
 from tests._source import CLIENT_SOURCES, MCP_SOURCES, ROOT, SERVER_SOURCES
 
 CLIENT_PACKAGE = "client/shared"
@@ -46,24 +48,9 @@ SOURCES = {
     "mcp": ("teamup_mcp.main", MCP_SOURCES),
 }
 SCRIPTS = {"server": "teamup-server", "client": "teamup-client", "mcp": "teamup-mcp"}
-# Stands in for osascript: records each desktop notice instead of showing it.
-RECORDER = (
-    "import json, sys, time\n"
-    "with open(sys.argv[1], 'a', encoding='utf-8') as log:\n"
-    "    log.write(json.dumps([time.time(), *sys.argv[2:]]) + '\\n')\n"
-)
 
 
 # Generic helpers -------------------------------------------------------------
-
-
-# Windows runners are slower than Linux ones, so every time limit is this much longer there.
-WINDOWS_TIME = 2
-
-
-def allow(seconds):
-    """A time limit for this platform: ``seconds`` on Linux and macOS, longer on Windows."""
-    return seconds * WINDOWS_TIME if os.name == "nt" else seconds
 
 
 class WaitTimeout(AssertionError):
