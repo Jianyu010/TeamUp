@@ -9,6 +9,7 @@ from typing import Protocol
 
 import httpx
 
+from ._failure import SERVER_UNAVAILABLE, transport_failure
 from ._local import LocalError, private_forward_socket
 from ._protocol import decode_json, is_integer, is_secret, is_string
 from .ipc import ClientError, refusal_reason
@@ -51,8 +52,11 @@ ERROR_MESSAGES = {
 }
 
 
-def unavailable():
-    return ClientError("unavailable", "TeamUp Server is unavailable")
+def unavailable(failure=None):
+    error = ClientError("unavailable", "TeamUp Server is unavailable")
+    # Why a direct origin could not be used (#572). Not part of the IPC envelope.
+    error.failure = failure
+    return error
 
 
 def not_sent():
@@ -136,7 +140,7 @@ def _send_status_error(response, *, member_auth):
 
 def _status_error(response, *, member_auth):
     if response.status_code >= 500 or response.status_code < 400:
-        return unavailable()
+        return unavailable(SERVER_UNAVAILABLE)
     if member_auth and response.status_code == 401:
         return ClientError(
             "not_registered", "This binding has not registered with TeamUp"
@@ -154,7 +158,7 @@ def _status_error(response, *, member_auth):
             )
     except (KeyError, TypeError, ValueError, RecursionError):
         pass
-    return unavailable()
+    return unavailable(SERVER_UNAVAILABLE)
 
 
 async def console_account_owner(request, token, *, include_session_status=False):
@@ -342,13 +346,13 @@ class Upstream:
                 "unavailable",
             }:
                 raise
-            raise unavailable() from None
+            raise unavailable(SERVER_UNAVAILABLE) from None
         if (
             set(result) != {"access_token", "expires_at"}
             or not is_secret(result["access_token"])
             or not is_integer(result["expires_at"], 1)
         ):
-            raise unavailable()
+            raise unavailable(SERVER_UNAVAILABLE)
         return result["access_token"]
 
     async def request(
@@ -380,13 +384,13 @@ class Upstream:
                     raise (not_sent() if isinstance(exc, httpx.ConnectError)
                            else outcome_unknown()) from None
                 if method != "GET" or attempt:
-                    raise unavailable() from None
+                    raise unavailable(transport_failure(exc)) from None
             except httpx.PoolTimeout:
                 raise (not_sent() if send else NoTurn()) from None
-            except httpx.ConnectTimeout:
-                raise (not_sent() if send else unavailable()) from None
-            except httpx.HTTPError:
-                raise (outcome_unknown() if send else unavailable()) from None
+            except httpx.ConnectTimeout as exc:
+                raise (not_sent() if send else unavailable(transport_failure(exc))) from None
+            except httpx.HTTPError as exc:
+                raise (outcome_unknown() if send else unavailable(transport_failure(exc))) from None
             except RuntimeError:
                 if not client.is_closed:
                     raise
@@ -405,9 +409,9 @@ class Upstream:
         try:
             result = decode_json(response.content)
         except (ValueError, RecursionError):
-            raise (outcome_unknown() if send else unavailable()) from None
+            raise (outcome_unknown() if send else unavailable(SERVER_UNAVAILABLE)) from None
         if not isinstance(result, dict) or (send and not result):
-            raise (outcome_unknown() if send else unavailable())
+            raise (outcome_unknown() if send else unavailable(SERVER_UNAVAILABLE))
         return result
 
     @asynccontextmanager

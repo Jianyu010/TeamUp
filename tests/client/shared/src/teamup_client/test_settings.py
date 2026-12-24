@@ -565,3 +565,95 @@ def test_the_helper_reports_fixed_codes_for_setup_refusals(monkeypatch, capsys):
         monkeypatch.setattr(sys, "stdin", type("Input", (), {"buffer": io.BytesIO(json.dumps(request).encode())})())
         settings.main()
         assert json.loads(capsys.readouterr().out) == {"error": "profile_location_unusable"}
+
+
+# Saved connections for the SSH offer (#572): `summary` reports each profile's
+# display-safe destination and nothing else.
+@posix_only
+def test_summary_reports_saved_destinations_and_never_a_path_or_a_user(monkeypatch):
+    from teamup_client._config import create_connection_profile, create_original_profile
+
+    from tests._tls import Authority
+
+    with short_socket_dir() as directory:
+        root = Path(directory).resolve()
+        key = root / "id_test"
+        key.write_text("not a real key\n", encoding="utf-8")
+        ca = Authority(root, "ca").ca_file
+        ssh = root / "client.json"
+        create_original_profile(
+            ssh, "http://127.0.0.1:8765",
+            {"host": "deploy@team-server", "remote_port": 8765, "ssh_port": 2222, "identity_file": str(key)},
+        )
+        https = root / "profiles" / "a" / "client.json"
+        https.parent.mkdir(parents=True)
+        create_connection_profile(https, "https://team.example.com:8443", None, str(ca))
+        local = root / "profiles" / "b" / "client.json"
+        local.parent.mkdir(parents=True)
+        create_connection_profile(local, "http://127.0.0.1:8765", None, None)
+        broken = root / "broken.json"
+        broken.write_text("{", encoding="utf-8")
+        broken.chmod(0o600)
+        before = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in (ssh, https, local, broken)}
+        listing = sorted(str(path) for path in root.rglob("*"))
+        # The certificate and key files are never opened.
+        ca.chmod(0)
+        key.chmod(0)
+        monkeypatch.setenv("HOME", str(root))
+
+        answer = call("summary", configs=[
+            str(ssh), str(https), str(local), str(broken), str(root / "absent.json"),
+            "relative/client.json", "~/client.json", 7,
+        ])
+
+        assert answer == {"destinations": [
+            {"transport": "ssh", "host": "team-server", "port": 8765},
+            {"transport": "https", "origin": "https://team.example.com:8443"},
+            {"transport": "http", "origin": "http://127.0.0.1:8765"},
+            None, None, None,
+            {"transport": "ssh", "host": "team-server", "port": 8765},
+            None,
+        ]}
+        text = str(answer)
+        for private in (str(root), "deploy", "2222", "id_test", "ca.pem", "client.sock"):
+            assert private not in text
+        # Read-only: no file is changed, created or removed.
+        assert {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in before} == before
+        assert sorted(str(path) for path in root.rglob("*")) == listing
+
+
+def test_summary_needs_no_provider_and_refuses_a_malformed_request(monkeypatch, capsys):
+    import io
+    import json
+
+    assert asyncio.run(settings.handle({"op": "summary", "configs": []}, Path("/trusted/ssh.py"))) == {
+        "destinations": [],
+    }
+    for request in ({"op": "summary"}, {"op": "summary", "configs": 3}):
+        monkeypatch.setattr(sys, "argv", ["settings", "/trusted/ssh.py"])
+        monkeypatch.setattr(sys, "stdin", type("In", (), {"buffer": io.BytesIO(json.dumps(request).encode())})())
+        settings.main()
+        assert json.loads(capsys.readouterr().out) == {"error": "invalid_configuration"}
+
+
+@pytest.mark.parametrize(
+    "problem,code",
+    [
+        (httpx.ConnectError("refused"), "connection_failed"),
+        (httpx.ConnectTimeout("timed out"), "connection_failed"),
+        (httpx.ReadTimeout("timed out"), "connection_failed"),
+        (OSError("unreachable"), "connection_failed"),
+        (ValueError("not JSON"), "server_unavailable"),
+    ],
+)
+def test_a_direct_probe_that_gets_no_answer_reports_its_class(problem, code):
+    with (
+        patch.object(httpx.AsyncClient, "get", side_effect=problem),
+        pytest.raises(ProviderError, match=code),
+    ):
+        call("test", "https", values={"url": "https://test.example"})
+    with (
+        patch.object(httpx.AsyncClient, "get", side_effect=problem),
+        pytest.raises(ProviderError, match=code),
+    ):
+        call("test", "http", values={"url": "http://127.0.0.1:8765"})

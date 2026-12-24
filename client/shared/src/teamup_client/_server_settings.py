@@ -9,6 +9,7 @@ import httpx
 
 from ._config import create_connection_profile, create_original_profile, server_origin
 from ._connection import SSHProvider, SSHSettings
+from ._failure import transport_failure
 from .communication import ProviderError
 
 FORMS: list[dict] = [
@@ -93,7 +94,10 @@ async def _probe(origin, ca):
         raise ProviderError("invalid_configuration") from None
     try:
         await _check_server(origin, tls)
-    except (httpx.HTTPError, OSError, ValueError):
+    except (httpx.HTTPError, OSError) as error:
+        # No usable answer: say whether the certificate or the connection failed (#572).
+        raise ProviderError(transport_failure(error)) from None
+    except ValueError:
         raise ProviderError("server_unavailable") from None
 
 

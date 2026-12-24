@@ -10,7 +10,13 @@ from pathlib import Path
 import httpx
 
 from . import _server_settings
-from ._config import ConfigError, ProfileLocationError, private_socket_directory, require_profile_location
+from ._config import (
+    ConfigError,
+    ProfileLocationError,
+    private_socket_directory,
+    read_config,
+    require_profile_location,
+)
 from ._connection import TransportError
 from ._local import LocalError, endpoint_in_use
 from .communication import ProviderError
@@ -37,6 +43,8 @@ async def handle(request: dict, ssh_program: Path) -> dict:
     op = request["op"]
     if op == "describe":
         return {"providers": FORMS}
+    if op == "summary":
+        return {"destinations": [_summary(path) for path in request["configs"]]}
     kind = request["provider"]
     form = next((row for row in FORMS if row["id"] == kind), None)
     if not form:
@@ -65,6 +73,21 @@ async def handle(request: dict, ssh_program: Path) -> dict:
             raise ProviderError("profile_location_unusable") from None
         return {"state": "ready"}
     raise ProviderError("invalid_request")
+
+
+def _summary(config) -> dict | None:
+    """Display-safe destination of a saved profile, for the SSH offer (#572).
+
+    Read-only: no lock, no key or certificate file, no network. Null stands for
+    a profile that is absent, unreadable or invalid.
+    """
+    try:
+        path = _profile_path(config)
+        if not path.is_absolute():
+            return None
+        return read_config(path, load_trust=False).destination
+    except (ConfigError, ProviderError, OSError, ValueError, TypeError):
+        return None
 
 
 def _profile_path(config: str) -> Path:
