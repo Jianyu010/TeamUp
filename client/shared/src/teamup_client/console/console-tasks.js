@@ -1079,9 +1079,22 @@ export function taskPanel(context) {
         const read = reread ? await refresh({force: true}) === true : false;
         if (!current()) return;
         const now = painted.find((item) => item.task_id === task.task_id);
+        // Word a leader's refusal by the leadership the Client reports now, not the
+        // projection this page last drew, which is only as fresh as its Workspace poll.
+        let leadership = context.leadership?.();
+        if (role === "leader" && result.state === "not_found" && read && now) {
+          try {
+            const snapshot = await context.request("/api/workspace");
+            const fresh = snapshot?.rooms?.find((item) => item.id === room);
+            if (fresh) leadership = fresh.leadership ?? null;
+          } catch {
+            // Keep the projection already held.
+          }
+          if (!current()) return;
+        }
         status.textContent = roomCommandError(result.state)
           ?? (role && result.state === "not_found" ? finishRefusal(role, read, now, context.actor(),
-            context.leadership?.()) : undefined)
+            leadership) : undefined)
           // A conflict on a task that has left the open list: there is no state to read again.
           ?? (role && result.state === "conflict" && read && !now ? closeRefused.gone : undefined)
           ?? (role ? finishError(result.state) : undefined)

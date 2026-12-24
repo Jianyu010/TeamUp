@@ -425,6 +425,8 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
   font: inherit; color: inherit; background: var(--shell); border: 1px solid var(--edge);
   border-radius: 4px; padding: 4px; justify-self: start;
 }
+/* Room for the control's focus ring below its caption. */
+.task-finish label { gap: 6px; }
 #task-lanes[data-stale] .task-finish { display: none; }
 @media (max-width: 900px) {
   #task-lane-nav:not([hidden]) { display: flex; }

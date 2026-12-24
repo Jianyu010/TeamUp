@@ -1170,13 +1170,17 @@ def test_finish_carries_how_the_task_ended_and_refuses_malformed_closes():
             # A refused body is never sent in any form, least of all as a plain finish.
             assert len(commands) == sent and direct == []
 
-            for code in (
-                "not_found", "conflict", "unsupported_capability", "command_outcome_unknown",
-                "command_pending",
-            ):
+            # Each refusal keeps its state. The HTTP status is the write table's: states it
+            # does not list answer 503, and the Windows bridge's table gives the same numbers.
+            for code, status in {
+                "not_found": 404, "conflict": 409, "invalid_request": 422,
+                "unsupported_capability": 503, "command_outcome_unknown": 503,
+                "command_pending": 503, "command_not_sent": 503, "command_blocked": 503,
+                "command_result_unavailable": 503,
+            }.items():
                 refusal[:] = [code]
                 refused = await post("finish", json=close)
-                assert refused.json() == {"state": code}
+                assert (refused.status_code, refused.json()) == (status, {"state": code})
                 assert commands[-1] == (actor, "finish_task", {**close, **target})
             assert direct == []
 

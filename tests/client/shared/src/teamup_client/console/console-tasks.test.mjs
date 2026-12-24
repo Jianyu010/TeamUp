@@ -1177,7 +1177,7 @@ test("each refusal of a close is said in plain words", () => {
   assert.equal(finishError("toString", "owner"), undefined);
 });
 
-async function closePanel({actor, leadership = () => null, tasks, answer}, run) {
+async function closePanel({actor, leadership = () => null, workspace, tasks, answer}, run) {
   const elements = new Map([
     ["task-lanes", new OutcomeElement("div")],
     ["task-status", new OutcomeElement("p")],
@@ -1200,6 +1200,8 @@ async function closePanel({actor, leadership = () => null, tasks, answer}, run) 
     readOnly: () => false,
     request: async (path, params, action) => {
       if (path === "/api/tasks") return {state: "ready", tasks: tasks(), next_after: null};
+      // What the Client reports now; the page's own projection may be older.
+      if (path === "/api/workspace") return {rooms: [{id: "room-1", leadership: (workspace ?? leadership)()}]};
       writes.push([path, params, action?.body]);
       return answer(writes.length);
     },
@@ -1344,10 +1346,12 @@ test("the page reads the tasks again after a refused close and says what it foun
   let leadership = leadBy(["lead", true], ["dep", true]);
   let reads = 0;
   let broken = false;
+  let reported = null;
   const answers = [];
   await closePanel({
     actor: lead,
     leadership: () => leadership,
+    workspace: () => reported ?? leadership,
     tasks: () => {
       reads++;
       if (broken) throw new Error("connection");
@@ -1384,6 +1388,16 @@ test("the page reads the tasks again after a refused close and says what it foun
     await pending.send.dispatch("click");
     assert.match(status.textContent, /leadership changed/);
     assert.equal(controls("Other task").form, undefined);
+    // The page still draws the old leadership, but the Client already reports the new one:
+    // the refusal is worded by the fresh read, not by the stale projection.
+    leadership = leadBy(["lead", true]);
+    reported = leadBy(["dep", true]);
+    await panel.refresh({force: true});
+    assert.equal(controls("Other task").send.textContent, "Close task");
+    await close("Other task");
+    assert.match(status.textContent, /leadership changed/);
+    assert.doesNotMatch(status.textContent, /trusted pool/);
+    reported = null;
     // The tasks cannot be read again.
     leadership = leadBy(["lead", true]);
     listed = [other, theirs];
@@ -1391,7 +1405,7 @@ test("the page reads the tasks again after a refused close and says what it foun
     broken = true;
     await close("Abandoned task");
     assert.match(status.textContent, /could not be read again to say why/);
-    assert.equal(writes.length, 4);
+    assert.equal(writes.length, 5);
   });
 });
 

@@ -37,6 +37,8 @@ const focusedTools={
 const finishStates=new Set(['unsupported_capability','command_not_sent','command_outcome_unknown',
   'command_pending','command_blocked','command_result_unavailable']);
 const outcomes=['completed','stale','superseded'];
+// The answer to a finish body that is malformed: the bridge reports it as HTTP 400.
+export const refusedBody=Object.freeze({state:'invalid_request'});
 function validFinish(body) {
   if(body===null||typeof body!=='object'||Array.isArray(body))return false;
   const {outcome,outcome_reason:reason,expected_version:version,...rest}=body;
@@ -96,7 +98,7 @@ export function makeConsoleApi(mcp, { memberId }) {
   }
   const call=async(name,args)=>(await mcp([[name,args]]))[0];
   const progressIds=new Map();
-  return async (method,url,readBody,hasBody=false) => {
+  return async (method,url,readBody,readOptionalBody) => {
     const path=url.pathname;
     const params=url.searchParams;
     // This MCP-only bridge has no private share operation. Do not query the catalog or read a secret.
@@ -192,11 +194,16 @@ export function makeConsoleApi(mcp, { memberId }) {
         if(!progressIds.has(key))progressIds.set(key,randomUUID());
         Object.assign(args,{note,client_progress_id:progressIds.get(key)});
       }
-      if(kind==='finish'&&hasBody) {
-        // How the task ended (client-console.md#finishing-with-an-outcome). A body that is
-        // present but wrong is refused; it is never sent as a plain finish.
-        const fields=await readBody();
-        if(!validFinish(fields))return {state:'invalid_request'};
+      // How the task ended (client-console.md#finishing-with-an-outcome). Whether a body was
+      // sent is decided by reading it, never from a header, so a close sent without a
+      // Content-Length is still a close. A body that is present but wrong is refused; it
+      // is never sent as a plain finish.
+      let fields;
+      if(kind==='finish'&&readOptionalBody) {
+        try { fields=await readOptionalBody(); } catch { return refusedBody; }
+      }
+      if(fields!==undefined) {
+        if(!validFinish(fields))return refusedBody;
         Object.assign(args,fields);
         try {
           return {state:ready,task:await call('teamup_finish_task',args)};
