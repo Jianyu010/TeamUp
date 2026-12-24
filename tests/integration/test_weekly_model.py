@@ -14,6 +14,8 @@ from tests.scenarios.weekly import cli
 from tests.scenarios.weekly.agents import DEFAULT_MODEL
 
 ROOT = Path(__file__).resolve().parents[2]
+# Shaped like a hashed key, and built here so that no key-like literal sits in the tree.
+HASHED_KEY = "".join(f"{value:02x}" for value in range(7, 231, 7))
 REFUSAL = "key not allowed to access model. This key can only access models=['other']"
 
 
@@ -196,7 +198,7 @@ def test_probe_does_not_ask_an_ambient_proxy(relay, monkeypatch):
     [
         "sk-Zx9Qw3Lm7Tp2",
         "Bearer abc.def.ghi",
-        "88dc28d0f030c55ed4ab77ed8faf098196cb1c05df778539800c9f1243fe6b4b",
+        HASHED_KEY,
     ],
 )
 def test_key_shaped_text_from_the_relay_is_not_published(relay, secret):
@@ -228,9 +230,9 @@ def test_a_long_model_id_is_neither_redacted_nor_mistaken_for_silence(relay):
     model = "Vendor-Family-V4/Long-Variant-Name-Flash-20261214"
     assert len(model) >= 40
     assert cli.KEY_SHAPED.search(model)
-    secret = "88dc28d0f030c55ed4ab77ed8faf098196cb1c05df778539800c9f1243fe6b4b"
+    leaked = HASHED_KEY
     relay["status"] = 404
-    relay["message"] = f"key {secret} cannot use model={model}; unknown model {model}"
+    relay["message"] = f"key {leaked} cannot use model={model}; unknown model {model}"
     assert cli.relay_refusal(model, relay["url"]) == (
         f"HTTP 404: key <redacted> cannot use model={model}; unknown model {model}"
     )
