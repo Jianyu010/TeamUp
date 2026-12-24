@@ -10,7 +10,13 @@ from random import uniform
 from ._antigravity_tickets import Tickets
 from ._binding_types import ConfirmedBinding
 from ._console_data import ConsoleSession, expected_actor, require_expected_actor
-from ._ipc_operations import OPERATIONS, OWNER_OPERATIONS, REDEEM_TICKET, valid_params
+from ._ipc_operations import (
+    MINT_TICKET,
+    OPERATIONS,
+    OWNER_OPERATIONS,
+    REDEEM_TICKET,
+    valid_params,
+)
 from ._protocol import is_integer
 from .communication import ChangeWatcher, MessageSender, TextMessage
 from .ipc import ClientError, invalid_authorization
@@ -249,8 +255,11 @@ class Coordinator:
             if not installation or session_ref is not None or not valid_params(REDEEM_TICKET, params):
                 raise invalid_authorization()
             return self._tickets.redeem(installation, **params)
-        if method == "antigravity_mint_ticket" and (not is_owner or session_ref is not None):
-            raise invalid_authorization()
+        if method == "antigravity_mint_ticket":
+            installation = self.bindings.ticket_installation(key)
+            if not installation or session_ref is not None or not valid_params(MINT_TICKET, params):
+                raise invalid_authorization()
+            return self._tickets.mint(installation, **params)
         if is_owner:
             return await self._owner(method, params)
         operation = OPERATIONS.get(method)
@@ -436,10 +445,6 @@ class Coordinator:
         operation = OWNER_OPERATIONS.get(method)
         if operation is None or not valid_params(operation, params):
             raise ClientError("invalid_request", "Invalid owner method or parameters")
-        if method == "antigravity_mint_ticket":
-            if params["harness_instance_id"] not in self.bindings.install_harnesses():
-                raise invalid_authorization()
-            return self._tickets.mint(**params)
         if method == "sessions":
             report = {"sessions": self.lifecycle.session_report()}
             if warning := self.bindings.launcher_warning():

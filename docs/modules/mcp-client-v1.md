@@ -404,13 +404,68 @@ never falls back to an environment pin, a static binding, a previous call or
 model-supplied text, and it never logs the ticket or the arguments. The
 ordinary tool catalog and its goldens are unchanged.
 
-Two internal IPC methods serve the profile. The owner-only
-`antigravity_mint_ticket` takes `harness_instance_id`, `conversation`, `tool`,
-`payload_digest` and optional `tool_call_id`, and returns `{"ticket": "…"}`; it
-requires the owner credential and is unavailable to agents. The agent-side
-`antigravity_redeem_ticket` takes `ticket`, `tool` and `payload_digest` under an
-installation key, returns `{"conversation": "…"}` for one atomic one-use
-redemption, and grants no mint, listing, reset or other owner capability.
+Two internal IPC methods serve the profile. Neither is an MCP tool, and
+neither accepts a session reference.
+
+`antigravity_mint_ticket` is the only request the native hook may make. It is
+authorized by a per-install ticket grant and by nothing else (#428).
+
+- **Credential.** The grant for one installation is
+  `base64url(HMAC-SHA256(secret, "teamup-antigravity-ticket-v1" || 0x00 || harness_instance_id))`
+  without padding, where `secret` is the profile's `account_token` or
+  `enrollment_key`. Only an entry of `installs` has a grant. A profile with
+  neither secret has none, and an empty secret never produces one (profile
+  loading already rejects an empty `account_token` or `enrollment_key`). The grant is not the owner credential and neither can
+  be computed from the other. An installation `binding_key` cannot produce it.
+- **Parameters.** `conversation` (UUID), `tool` (a published `teamup_*` MCP tool
+  name), `payload_digest` (64 lowercase hex characters) and optional
+  `tool_call_id` (up to 256 characters). The request names no installation: the
+  ticket is issued for the installation the grant belongs to, and a
+  `harness_instance_id` parameter is refused.
+- **Result.** `{"ticket": "…"}`.
+- **What a ticket binds.** The issuing installation, the conversation, the tool
+  and the payload digest. It lasts 30 seconds, is kept in Client memory only and
+  can be redeemed once. It carries no member, approval, wake or owner authority;
+  enrollment, owner approval and retirement apply to the redeemed call as to any
+  other.
+
+`antigravity_redeem_ticket` is the agent-side method. It takes `ticket`, `tool`
+and `payload_digest` under an installation `binding_key`, returns
+`{"conversation": "…"}` for one atomic one-use redemption by the installation
+that the ticket was issued for, and grants no mint, listing, reset or other
+owner capability.
+
+| Request | Answer |
+| --- | --- |
+| `antigravity_mint_ticket` with the owner credential, an installation or static `binding_key`, an unknown key, or the grant of an installation removed from the profile | `invalid_request`, `Invalid Antigravity authorization` |
+| Any method with a `binding_key` that is not a JSON string (null, number, list, object, Boolean) | `invalid_request`, `Invalid IPC request`, before the method is looked at. The connection gets its answer and closes normally. |
+| A `binding_key` string that is not ASCII or cannot be encoded as UTF-8 (for example a lone surrogate) | It matches no ticket grant and never mints. On a profile with an owner secret, `antigravity_mint_ticket` and every other call get `invalid_request`, `Invalid IPC request`. On a profile without one it is an unknown key: `Invalid Antigravity authorization` for mint, `unauthorized` for the rest. `attach` always treats it as an unknown binding (`unauthorized` on POSIX). No traceback is logged and the connection gets its answer. |
+| `antigravity_mint_ticket` with a session reference, a `harness_instance_id` or other unlisted parameter, or a malformed value | `invalid_request`, `Invalid Antigravity authorization` |
+| `antigravity_mint_ticket` repeated with a live `tool_call_id` whose conversation, tool or digest differs, or whose ticket is consumed | `invalid_request`, `Invalid Antigravity authorization` |
+| `antigravity_mint_ticket` beyond 16 live records for the conversation or 128 for the installation | `authorization_capacity_exceeded` |
+| `antigravity_redeem_ticket` with a missing, unknown, consumed or expired ticket, a ticket issued for another installation, another tool or payload, a session reference, or a key that is not an installation `binding_key` (the grant and the owner credential included) | `invalid_request`, `Invalid Antigravity authorization` |
+| Any agent method with a ticket grant | `unauthorized`, `This credential only issues Antigravity call tickets.` No session is resolved and no launcher warning starts. |
+| `attach` with a ticket grant | On POSIX, a well-formed attachment gets the same `unauthorized` answer and no lease. Attachment parameters are checked before the credential, so a malformed one gets `invalid_request`, `Invalid session attachment`. Native Windows has no attachment sockets, so every `attach` gets that `invalid_request` answer there, whatever the credential. |
+| Any owner method with a ticket grant (`sessions`, `decide_session`, `set_wake`, `set_dm_wake`, `leave_session_room`, `retire_session`, `release_session`, `bind_session`) | The same `unauthorized` answer |
+| `console_open` with a ticket grant | `unauthorized`, `Console attachment requires the Client owner` |
+
+Compatibility: before #428 the hook presented the owner credential and named
+the installation in `harness_instance_id`. Both forms are now refused with the
+answer above, so a hook and a Client from different versions deny the call
+instead of issuing a ticket. They ship in the same package, but the hook is a
+new process on every call and the Client is a long-lived daemon: **restart the
+Client after upgrading.** Until then every TeamUp call in the per-call profile
+is denied. The Client also computes the grants once at start, so restart it
+after adding an installation or changing the profile's `account_token` or
+`enrollment_key`.
+
+When the Client answers the hook's own mint request with `invalid_request`, the
+hook denies the call with the reason `TeamUp could not authorize this call. If
+TeamUp was updated or its profile changed, restart the TeamUp Client.` Every
+other failure keeps the reason `TeamUp could not authorize this call.` The hook
+cannot tell an older Client from a changed profile or a conflicting retry, so
+the hint is conditional; it names no key, installation, conversation or path,
+and the call is denied either way.
 
 ### Arrival notices (#279)
 
@@ -420,8 +475,8 @@ The Client rechecks the current session and active room memberships with board v
 
 ### Per-call IPC scope
 
-Both `antigravity_mint_ticket` (owner only) and `antigravity_redeem_ticket`
-(installation only) require an absent session. The owner method accepts a
-tool call ID of up to 256 characters. Read the [trust boundary](antigravity-wake.md#mint-authorization-and-trust-boundary)
+`antigravity_mint_ticket` (ticket grant only) and `antigravity_redeem_ticket`
+(installation only) both require an absent session. Read the
+[trust boundary](antigravity-wake.md#mint-authorization-and-trust-boundary)
 and [canonical payload and limits](antigravity-wake.md#routing-experiment-and-activation-limits).
 This is trusted local routing and provides no independent caller authentication.

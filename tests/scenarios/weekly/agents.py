@@ -20,7 +20,10 @@ from pathlib import Path
 from .stack import ROOT, Developer
 
 PROVIDER = "csi-provider"
-DEFAULT_MODEL = "DeepSeek-V4.1-Flash-1017"
+# The one default for the weekly agents. The relay's key admits a fixed set of models,
+# so this follows the model the other relay jobs use (AUTOLABEL_MODEL, FORK_REVIEW_MODEL);
+# tests/integration/test_weekly_model.py keeps them equal.
+DEFAULT_MODEL = "DeepSeek-V4.1-Flash-1214"
 DEFAULT_BASE_URL = "http://127.0.0.1:18081/v1"
 SERVER = "tu"  # MCP server name inside opencode; tools appear as tu_teamup_*
 SKILL = ROOT / "plugin/skills/teamup-collaboration/SKILL.md"

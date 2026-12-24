@@ -1,6 +1,9 @@
 """One MCP server, two synthetic Antigravity callers, real hook CLI and Client IPC."""
 
 import asyncio
+import base64
+import hashlib
+import hmac
 import json
 import secrets
 import sys
@@ -9,6 +12,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from teamup_client._config import owner_key, read_config
 from teamup_client.ipc import ClientError, argument_digest, call
 from test_loop import (
     available_port,
@@ -213,20 +217,66 @@ def test_per_call_bridge():
                     assert not (
                         await mcp.call_tool(name, await hook(second, name, args))
                     ).isError
-                    with pytest.raises(
-                        ClientError, match="Invalid Antigravity authorization"
-                    ):
-                        await call(
-                            dev.socket_path,
-                            dev.install_key,
-                            "antigravity_mint_ticket",
-                            {
-                                "harness_instance_id": "ag-local",
-                                "conversation": first,
-                                "tool": name,
-                                "payload_digest": argument_digest(args),
-                            },
+                    assert (
+                        await hook(first, name, args, install="ag-missing")
+                    )["decision"] == "deny"
+                    request = {
+                        "conversation": first,
+                        "tool": name,
+                        "payload_digest": argument_digest(args),
+                    }
+                    owner = owner_key(read_config(dev.config_path))
+                    # Only the hook's per-install grant issues a ticket (#428).
+                    for key in (dev.install_key, pending_key, owner):
+                        for named in ({}, {"harness_instance_id": "ag-local"}):
+                            with pytest.raises(
+                                ClientError, match="Invalid Antigravity authorization"
+                            ):
+                                await call(
+                                    dev.socket_path,
+                                    key,
+                                    "antigravity_mint_ticket",
+                                    request | named,
+                                )
+                    # Derived here from the published formula, not from the Client's code.
+                    grant = (
+                        base64.urlsafe_b64encode(
+                            hmac.new(
+                                dev.enrollment_key.encode(),
+                                b"teamup-antigravity-ticket-v1\0ag-pending",
+                                hashlib.sha256,
+                            ).digest()
                         )
+                        .decode()
+                        .rstrip("=")
+                    )
+                    ticket = (
+                        await call(
+                            dev.socket_path, grant, "antigravity_mint_ticket", request
+                        )
+                    )["ticket"]
+                    with pytest.raises(ClientError) as scope:
+                        await call(dev.socket_path, grant, "sessions", {})
+                    assert scope.value.code == "unauthorized"
+                    redemption = {k: v for k, v in request.items() if k != "conversation"}
+                    for key in (grant, owner, dev.install_key):
+                        with pytest.raises(
+                            ClientError, match="Invalid Antigravity authorization"
+                        ):
+                            await call(
+                                dev.socket_path,
+                                key,
+                                "antigravity_redeem_ticket",
+                                redemption | {"ticket": ticket},
+                            )
+                    assert await call(
+                        dev.socket_path,
+                        pending_key,
+                        "antigravity_redeem_ticket",
+                        redemption | {"ticket": ticket},
+                    ) == {"conversation": first}
+                    # The owner credential still runs owner operations.
+                    assert "sessions" in await call(dev.socket_path, owner, "sessions", {})
 
     with tempfile.TemporaryDirectory(
         dir=None if sys.platform == "win32" else "/tmp" if Path("/tmp").exists() else None
