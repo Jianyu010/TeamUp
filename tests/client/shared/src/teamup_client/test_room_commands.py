@@ -492,14 +492,14 @@ def test_a_close_another_process_claimed_is_not_reported_as_refused(tmp_path):
     asyncio.run(scenario())
 
 
-def test_the_callers_own_retry_alone_ends_a_queued_close(tmp_path):
+def test_the_callers_own_retry_alone_ends_a_queued_close(socket_dir):
     """No reconnect retry runs: the caller's repeat of the request ends the stored close."""
 
     async def scenario():
         server = Unreachable()
         queue_unsent_close(server)
         target = {"room_id": ROOM, "task_id": TASK}
-        socket_path = tmp_path / "client.sock"
+        socket_path = socket_dir / "client.sock"
         with open_room_store(socket_path) as store, pytest.raises(ClientError):
             await server.client(store).execute(Binding(), "finish_task", {**target, **CLOSE})
         server.offline = False
@@ -584,7 +584,7 @@ def test_a_sent_close_of_unknown_outcome_is_blocked_not_resent(tmp_path):
     asyncio.run(scenario())
 
 
-def test_after_an_unknown_outcome_the_same_close_is_retried_before_anything_else(tmp_path):
+def test_after_an_unknown_outcome_the_same_close_is_retried_before_anything_else(socket_dir):
     """room-tasks.md: retry the same close first; a blocked one needs a changed request."""
 
     async def scenario():
@@ -593,7 +593,7 @@ def test_after_an_unknown_outcome_the_same_close_is_retried_before_anything_else
         server.task_outcomes = True
         server.fail_after_commit = True
         target = {"room_id": ROOM, "task_id": TASK}
-        socket_path = tmp_path / "client.sock"
+        socket_path = socket_dir / "client.sock"
         with open_room_store(socket_path) as store:
             client = server.client(store)
             with pytest.raises(ClientError) as lost:
@@ -619,7 +619,7 @@ def test_after_an_unknown_outcome_the_same_close_is_retried_before_anything_else
         blocked.commands.append("finish_task")
         blocked.task_outcomes = True
         blocked.fail_after_commit = True
-        socket_path = tmp_path / "blocked.sock"
+        socket_path = socket_dir / "blocked.sock"
         with open_room_store(socket_path) as store, pytest.raises(ClientError):
             await blocked.client(store).execute(Binding(), "finish_task", {**target, **CLOSE})
         blocked.task_outcomes = False
