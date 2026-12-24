@@ -36,9 +36,12 @@ credentials remain in each Client. Keep the profile directory private to your
 Windows account.
 
 The `--user-data-dir=PATH` launch switch replaces the shell's user data directory
-(default: `%APPDATA%\TeamUpNativeDesktop`); the `=` form is required, because an
-empty value or `--user-data-dir PATH` gives the default, and an isolated run also
-sets `TEAMUP_DESKTOP_PROFILES`.
+(default: `%APPDATA%\TeamUpNativeDesktop`); an isolated run also sets
+`TEAMUP_DESKTOP_PROFILES`. The `=` form is the only accepted form. If the switch
+is present without a usable value (`--user-data-dir`, `--user-data-dir=`, an
+empty or blank value, or the space-separated `--user-data-dir PATH`), the shell
+shows an error naming `--user-data-dir=PATH` and exits with status 2 without
+creating or using the default directory; it never falls back to it.
 
 The root profile selects the Server transport. If there is no root profile, the
 first valid profile in sorted order selects it. That selection stays pinned for

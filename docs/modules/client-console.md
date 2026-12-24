@@ -99,9 +99,14 @@ The existing MCP-based Windows launcher remains available separately.
 The shell keeps its Electron user data, including saved desktop settings and the
 single-instance lock, in `%APPDATA%\TeamUpNativeDesktop`. The
 `--user-data-dir=PATH` launch switch replaces that directory; a relative path is
-resolved against the launch working directory. The `=` form is required: an
-empty value or the space-separated `--user-data-dir PATH` gives the default
-directory, because Electron reports an empty switch value. No environment
+resolved against the launch working directory. The `=` form is the only
+accepted form. When the switch is present without a usable value
+(`--user-data-dir`, `--user-data-dir=`, an empty or blank value, or the
+space-separated `--user-data-dir PATH`, for which Electron reports an empty
+switch value), the shell refuses to start: it shows an error naming the required
+form `--user-data-dir=PATH` and exits with status 2 before it creates or selects
+any user data directory or takes the single-instance lock. It never falls back
+to `%APPDATA%\TeamUpNativeDesktop` when the switch is present. No environment
 variable selects it. The switch does not move the Client profile directory
 (`TEAMUP_DESKTOP_PROFILES`), so an isolated run sets both.
 
