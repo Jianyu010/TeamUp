@@ -17,6 +17,8 @@ from teamup_client._upstream import Upstream
 from teamup_server.collaboration import Collaboration
 from teamup_server.main import create_app
 
+from tests._private import private_data_dir
+
 A = "https://teamup.test"
 B = "https://other.test"
 PASSWORD = "Workspace test password"
@@ -36,10 +38,12 @@ class Desk:
         self.logins = []
         monkeypatch.setattr("teamup_core.collaboration.time", lambda: self.now)
         monkeypatch.setattr("teamup_client._upstream.monotonic", lambda: self.elapsed)
-        db = tmp_path / "teamup.db"
+        # Windows keeps Server and Client data only in an owner-only folder.
+        root = private_data_dir(tmp_path)
+        db = root / "teamup.db"
         Collaboration(db, {}).create_account("alice", PASSWORD)
         app = create_app(db)
-        self.profile = tmp_path / "client.json"
+        self.profile = root / "client.json"
         self.profile.write_text(json.dumps({"server_url": A, "socket_path": str(socket_path), "bindings": []}))
         if sys.platform != "win32":
             self.profile.chmod(0o600)
@@ -98,7 +102,7 @@ def run(tmp_path, monkeypatch, scenario):
         await scenario(Desk(tmp_path, monkeypatch, socket_path))
 
     if sys.platform == "win32":
-        asyncio.run(main(tmp_path / "client.sock"))
+        asyncio.run(main(private_data_dir(tmp_path) / "client.sock"))
         return
     # A short directory keeps the Client's Unix socket path within the address limit.
     with TemporaryDirectory(dir="/tmp") as directory:
