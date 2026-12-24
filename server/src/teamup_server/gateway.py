@@ -130,6 +130,9 @@ _ShortText = Annotated[
 _Name = Annotated[
     str, StringConstraints(strict=True, max_length=200), AfterValidator(_nonblank)
 ]
+_TaskOutcomeReason = Annotated[
+    str, StringConstraints(strict=True, max_length=500), AfterValidator(_nonblank)
+]
 _Responsibility = Annotated[
     str, StringConstraints(strict=True, min_length=1, max_length=160)
 ]
@@ -538,6 +541,34 @@ class _CommandTaskProgress(_CommandTask, _TaskProgress):
     pass
 
 
+class _TaskFinish(_Body):
+    """How a task ended (room-tasks.md#finish-input). Every field is optional."""
+
+    outcome: Literal["completed", "stale", "superseded"] | None = None
+    outcome_reason: _TaskOutcomeReason | None = None
+    expected_version: Annotated[int, Field(strict=True, gt=0)] | None = None
+
+    @model_validator(mode="after")
+    def validate_outcome(self) -> "_TaskFinish":
+        # A caller omits a field it does not set. An explicit null is rejected.
+        if any(getattr(self, name) is None for name in self.model_fields_set):
+            raise ValueError("Omit a finish field instead of sending null")
+        if self.outcome_reason is not None and self.outcome is None:
+            raise ValueError("A reason needs an outcome")
+        if self.outcome in ("stale", "superseded") and (
+            self.outcome_reason is None or self.expected_version is None
+        ):
+            raise ValueError("Closing without completing needs a reason and a version")
+        return self
+
+    def supplied(self) -> dict:
+        return self.model_dump(exclude_unset=True)
+
+
+class _CommandTaskFinish(_CommandTask, _TaskFinish):
+    pass
+
+
 class _CommandHandoff(_CommandMembership):
     leadership_epoch: Annotated[int, Field(strict=True, gt=0)]
     mode: Literal["choose", "auto", "defer"]
@@ -583,7 +614,7 @@ _ROOM_COMMAND_PARAMETERS: dict[str, type[_Body]] = {
     "create_task": _CommandCreateTask,
     "join_task": _CommandTask,
     "record_task_progress": _CommandTaskProgress,
-    "finish_task": _CommandTask,
+    "finish_task": _CommandTaskFinish,
     "handoff_leadership": _CommandHandoff,
     "confirm_room_leadership": _CommandConfirm,
     "invite": _CommandInvite,
@@ -610,6 +641,12 @@ class _RoomCommand(_SyncRetirement):
         self.parameters = validated.model_dump()
         if self.kind == "send_message":
             for optional in ("mention_member_ids", "wake_event_id"):
+                if optional not in validated.model_fields_set:
+                    self.parameters.pop(optional)
+        if self.kind == "finish_task":
+            # Keep an omitted field out of the stored fingerprint, so a finish first
+            # sent before outcomes existed still matches its receipt when retried.
+            for optional in ("outcome", "outcome_reason", "expected_version"):
                 if optional not in validated.model_fields_set:
                     self.parameters.pop(optional)
         return self
@@ -1788,6 +1825,7 @@ class Gateway:
             before: _Before | None = None,
             limit: _Limit = 50,
             include_counts: bool = True,
+            inactive_for: Annotated[int, Query(ge=1, le=31_536_000)] | None = None,
         ) -> dict:
             return collaboration.list_tasks(
                 token,
@@ -1798,6 +1836,7 @@ class Gateway:
                 order=order,
                 before=before,
                 include_counts=include_counts,
+                inactive_for=inactive_for,
             )
 
         @app.get(
@@ -1849,12 +1888,17 @@ class Gateway:
 
         @app.post(
             "/v1/rooms/{room_id}/tasks/{task_id}/finish",
-            dependencies=[Depends(_reject_body)],
+            dependencies=[Depends(_require_utf8)],
         )
         def finish_task(
-            token: _Bearer, room_id: _Identifier, task_id: _Identifier
+            token: _Bearer,
+            room_id: _Identifier,
+            task_id: _Identifier,
+            body: _TaskFinish | None = None,
         ) -> dict:
-            return collaboration.finish_task(token, room_id, task_id)
+            # An empty body is the finish every earlier Client sends: no outcome.
+            fields = body.supplied() if body is not None else {}
+            return collaboration.finish_task(token, room_id, task_id, **fields)
 
         @app.get(
             "/v1/rooms/{room_id}/tasks/{task_id}/events",
