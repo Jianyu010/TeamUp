@@ -345,7 +345,9 @@ def test_a_socket_directory_stays_short_private_and_unique_under_a_long_temporar
                 assert folder.stat().st_uid == os.getuid()
                 assert not folder.resolve().is_relative_to(long_temporary_root.resolve())
                 for home in real_home_values().values():
-                    assert not folder.resolve().is_relative_to(Path(home).resolve())
+                    real = Path(home).resolve()
+                    # A home that is a filesystem root contains every path; the helper exempts it too.
+                    assert real == Path(real.anchor) or not folder.resolve().is_relative_to(real)
             deepest.parent.mkdir(parents=True)
             with socket.socket(socket.AF_UNIX) as listener:
                 listener.bind(str(deepest))
