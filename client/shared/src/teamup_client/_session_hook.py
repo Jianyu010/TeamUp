@@ -123,7 +123,7 @@ async def register_session(config_path, harness_instance_id, stdin, *, kind, wor
 
 async def authorize_antigravity(config_path, install, server, workspace, stdin):
     """Use the native pre-tool event only. Never echo input or IPC error details."""
-    from ._config import owner_key
+    from ._config import ticket_grant
     from ._local import LocalError
     from .ipc import argument_digest
 
@@ -168,14 +168,13 @@ async def authorize_antigravity(config_path, install, server, workspace, stdin):
         ):
             raise ValueError
         params = {
-            "harness_instance_id": install,
             "conversation": event["conversationId"],
             "tool": tool,
             "payload_digest": argument_digest(args),
             "tool_call_id": proposed["id"],
         }
         config = read_config(config_path)
-        credential = owner_key(config)
+        credential = ticket_grant(config, install)
         if not credential:
             raise ValueError
         async with asyncio.timeout(5):

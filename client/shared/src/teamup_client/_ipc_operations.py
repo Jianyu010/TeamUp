@@ -307,11 +307,12 @@ TICKET_FIELDS = {
     "payload_digest": lambda v: isinstance(v, str) and re.fullmatch(r"[a-f0-9]{64}", v) is not None,
 }
 REDEEM_TICKET = Operation(required={**TICKET_FIELDS, "ticket": SESSION_KEY})
+# The ticket grant names the installation; the request cannot.
+MINT_TICKET = Operation(
+    required={**TICKET_FIELDS, "conversation": is_uuid},
+    optional={"tool_call_id": partial(is_string, limit=256)},
+)
 OWNER_OPERATIONS = {
-    "antigravity_mint_ticket": Operation(
-        required={**TICKET_FIELDS, "harness_instance_id": SESSION_KEY, "conversation": is_uuid},
-        optional={"tool_call_id": partial(is_string, limit=256)},
-    ),
     "sessions": Operation(),
     "decide_session": Operation(
         required={
