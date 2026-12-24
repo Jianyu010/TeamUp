@@ -54,13 +54,19 @@ def authority(common_name="TeamUp ingress test CA"):
     return key, certificate
 
 
-def leaf(ca, names=(HOST,), starts=-1, ends=30):
+def leaf(ca, names=(HOST,), starts=-1, ends=30, authority_key_identifier=True):
     """A server certificate that passes strict X.509 checking. Days are relative to now."""
     ca_key, ca_certificate = ca
     key = ec.generate_private_key(ec.SECP256R1())
     now = datetime.datetime.now(datetime.UTC)
+    builder = x509.CertificateBuilder()
+    if authority_key_identifier:
+        builder = builder.add_extension(
+            x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()),
+            critical=False,
+        )
     certificate = (
-        x509.CertificateBuilder()
+        builder
         .subject_name(_name(names[0]))
         .issuer_name(ca_certificate.subject)
         .public_key(key.public_key())
@@ -74,10 +80,6 @@ def leaf(ca, names=(HOST,), starts=-1, ends=30):
             x509.SubjectAlternativeName([x509.DNSName(name) for name in names]), critical=False
         )
         .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
-        .add_extension(
-            x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()),
-            critical=False,
-        )
         .sign(ca_key, hashes.SHA256())
     )
     return key, certificate

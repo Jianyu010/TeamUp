@@ -415,6 +415,20 @@ def test_an_invalid_certificate_fails_on_disk_and_on_the_listener(deployment, ca
     assert f"listener     FAILED  {expected}" in out
 
 
+def test_a_certificate_that_only_lax_verification_accepts_fails(deployment, capsys, pki):
+    """Python 3.13 Clients verify strictly; the check does so on every Python version."""
+    certificate, key = write_pair(
+        pki["dir"], "lax", leaf(pki["ca"], authority_key_identifier=False)
+    )
+    deployment.write(TEAMUP_TLS_CERT=certificate, TEAMUP_TLS_KEY=key)
+    with healthy(deployment):
+        code, report = deployment.report(capsys)
+
+    assert code == 1
+    assert stage_codes(report)["certificate"] == "certificate_invalid"
+    assert stage_codes(report)["listener"] == "certificate_invalid"
+
+
 def test_a_listener_serving_another_certificate_is_named(deployment, capsys, pki):
     other_certificate, other_key = write_pair(pki["dir"], "older", leaf(pki["ca"]))
     with healthy(deployment, certificate=other_certificate, key=other_key):
