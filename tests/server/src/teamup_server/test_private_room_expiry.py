@@ -120,6 +120,7 @@ def test_schema_room_dependencies_are_covered_by_purge(tmp_path: Path) -> None:
         "messages",
         "task_origins",
         "task_assignments",
+        "task_outcomes",
         "task_reminders",
         "task_retries",
         "task_events",
