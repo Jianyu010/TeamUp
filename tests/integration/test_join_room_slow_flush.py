@@ -12,6 +12,15 @@ What this pins:
 * the join still takes effect afterwards, because the Client finishes the
   request the caller gave up on — which is what the error already says;
 * a retry adds the member only once.
+
+Choosing the delay: it has to stay under the room-command timeout (about
+5.7 s), or the call fails early and this becomes the locked-database test
+instead. That timeout was measured to apply to waiting for a lock, not to a
+commit's own duration — a 6 s commit still took the 15 s path — but the margin
+was too thin to rely on, so the test uses 4 s. The join window sees about ten
+commits, so the total still passes the agent's fixed 15 s limit, which is not
+scaled by ``allow()``. Anyone tuning this must keep both sides: under the
+room-command timeout per step, over 15 s in total.
 """
 
 import asyncio
@@ -39,9 +48,9 @@ from tests._source import CLIENT_PYTHONPATH, SERVER_PYTHONPATH
 from tests.scenarios._stack import allow
 
 INJECT = Path(__file__).parent / "_slow_flush"
-# Each step stays well under the room-command timeout (about 5.7 s), so this is
-# the slow-flush path and not the locked-database one. The join window sees
-# about ten commits, so the total passes the agent's fixed 15 s limit.
+# Under the room-command timeout (about 5.7 s) per step, and over the agent's
+# fixed 15 s limit in total across the join window's ten commits. See the
+# module docstring before changing either side.
 FLUSH_SECONDS = 4.0
 
 
