@@ -108,9 +108,9 @@ SQLite 把最近的提交保存在数据库旁边的 `-wal` 文件里，等检�
 
 拒绝时不会向主文件或 WAL 写入任何内容，不打印路径，命令行以退出码 2 结束。检查可能创建或重写 `-shm` 文件，SQLite 会根据另外两个文件重建它。
 
-**没有主文件的 WAL。** 主文件不存在或为空，而旁边的 `-wal` 文件非空时，无论 WAL 文件头如何，都以 `database_uninitialized_with_wal` 拒绝。否则 SQLite 会删除这个 WAL，TeamUp 会在原处创建一个全新的空部署。两个文件都保持原样。在 Windows 存储守卫下，已存在的零长度主文件会更早被拒绝，类别是 `private_path_database_uninitialized`，无论是否存在 WAL。新数据库仍然可以正常启动：主文件不存在或为空，并且没有 WAL 或 WAL 为空时不会被拒绝；SQLite 在创建数据库的过程中也不会留下空主文件加非空 WAL 的状态。
+**没有主文件的 WAL。** 主文件不存在或为空，而旁边的 `-wal` 文件非空时，无论 WAL 文件头如何，都以 `database_uninitialized_with_wal` 拒绝。否则 SQLite 会删除这个 WAL，TeamUp 会在原处创建一个全新的空部署。两个文件都保持原样。在 Windows 存储守卫下，有两种拒绝发生得更早，无论是否存在 WAL：主文件不存在而本次打开不允许创建时，类别是 `private_path_database_missing`；已存在的零长度主文件，类别是 `private_path_database_uninitialized`。其他所有打开，无论是否启用守卫，得到的都是 `database_uninitialized_with_wal`。主文件在检查过程中消失时也是如此。新数据库仍然可以正常启动：主文件不存在或为空，并且没有 WAL 或 WAL 为空时不会被拒绝；SQLite 在创建数据库的过程中也不会留下空主文件加非空 WAL 的状态。
 
-**检查无法完成时。** 如果文件头没有通过校验，而随后 SQLite 或操作系统在检查过程中出错，就无法得出结论，因此同样拒绝打开。SQLite 报告数据库忙或被锁定时，或者检查点锁被占用约五秒仍未释放时，类别是 `database_busy`；其他失败的类别是 `database_unreadable`，例如主文件不是数据库、WAL 无法读取，或者目录中无法创建 `-shm` 文件。在 Windows 存储守卫下，它们沿用原有的名称 `private_path_database_busy` 和 `private_path_database_unreadable`。WAL 文件存在但无法打开时，类别也是 `database_unreadable`。有一种失败不会中止检查：如果 SQLite 认为主文件已损坏（例如检查点被中断之后），就视为没有提供任何帧，由与 WAL 的比较来决定，所以这种情况报告为 `database_wal_header_damaged`。
+**检查无法完成时。** 如果文件头没有通过校验，而随后 SQLite 或操作系统在检查过程中出错，就无法得出结论，因此同样拒绝打开。SQLite 报告数据库忙或被锁定时，或者检查点锁被占用约五秒仍未释放时，或者文件在检查过程中连续三次消失时，类别是 `database_busy`；其他失败的类别是 `database_unreadable`，例如主文件不是数据库、WAL 无法读取，或者目录中无法创建 `-shm` 文件。在 Windows 存储守卫下，它们沿用原有的名称 `private_path_database_busy` 和 `private_path_database_unreadable`。WAL 文件存在但无法打开时，类别也是 `database_unreadable`。有一种失败不会中止检查：如果 SQLite 认为主文件已损坏（例如检查点被中断之后），就视为没有提供任何帧，由与 WAL 的比较来决定，所以这种情况报告为 `database_wal_header_damaged`。
 
 **何时继续打开。** 文件头损坏本身不等于数据损坏。每次完整的检查点之后重新开始写 WAL 时，SQLite 都会原地重写文件头；如果在写入过程中断电，留下的文件头就通不过校验和。这时文件里的每一帧都已经在主文件中，丢弃 WAL 不会丢失任何数据，拒绝反而会让一个健康的数据库无法启动。以下情况会继续打开：
 

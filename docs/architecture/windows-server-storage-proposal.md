@@ -218,8 +218,10 @@ whose damaged header would hide committed data is refused with
 `database_wal_header_damaged`, and both files stay as they are. If that
 check cannot finish it uses the busy and unreadable categories above. A
 missing or empty main file beside a nonempty WAL is refused with
-`database_uninitialized_with_wal` on every platform; an existing zero-length
-main is still refused first, as stated above
+`database_uninitialized_with_wal`, with or without the guard. Under the
+guard two refusals still come first: `private_path_database_missing` for an
+absent main that the open may not create, and the zero-length refusal stated
+above
 ([Damaged WAL header](../modules/server-backup.md#damaged-wal-header-554)).
 That check finds header damage only: a visible schema is still no guarantee
 that every later frame was recovered. Byte comparisons are
