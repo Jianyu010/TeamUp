@@ -97,4 +97,6 @@ def test_the_shared_limits_open_a_new_connection_instead(monkeypatch):
 
 def test_the_shared_limits_stay_well_below_the_servers_idle_limit():
     # The same 3 s the Client keeps (Client-Server v1, "Idle connections").
+    # Measured against this Server's limit, not the 5 s of older Servers, because the
+    # benchmarks only ever run against the current Server.
     assert 0 < _http.limits().keepalive_expiry <= IDLE - 3

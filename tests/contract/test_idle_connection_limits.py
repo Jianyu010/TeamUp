@@ -6,6 +6,7 @@ Contract: docs/modules/client-server-v1.md, "Idle connections".
 import asyncio
 import sys
 import tempfile
+import time
 from base64 import urlsafe_b64encode
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from hashlib import sha256
@@ -258,8 +259,11 @@ async def send_after_the_server_closed(db_path, transport, socket_path, clock):
         assert clock.readings, "HTTPX did not read the patched clock"
         async with asyncio.timeout(SHORTENED_SERVER_IDLE_SECONDS + 30):
             await relay.server_closed.wait()
-        # The Server closed on its idle limit, not sooner and not for another reason.
-        assert loop.time() - began >= SHORTENED_SERVER_IDLE_SECONDS
+        # The Server closed on its idle limit, not sooner and not for another reason. A
+        # timer can fire one tick of the loop's clock early (about 16 ms on Windows), so
+        # allow that tick and nothing more.
+        tick = time.get_clock_info("monotonic").resolution
+        assert loop.time() - began >= SHORTENED_SERVER_IDLE_SECONDS - tick
         assert (relay.opened, relay.lost_requests) == (1, 0)
         clock.now += OLDER_SERVER_IDLE_SECONDS - 0.1
         try:
