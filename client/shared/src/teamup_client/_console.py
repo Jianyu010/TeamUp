@@ -108,11 +108,16 @@ class ConsoleSession:
         self, reader, sign_in, remember_scope, offline_cache=None, *,
         verify_saved_account=None, managed_connection=None, finish_update=None,
         sign_outs=None, clock=None, no_grant_max_view_age=NO_GRANT_MAX_VIEW_AGE_SECONDS,
+        account_checked=False,
     ):
         self.reader = reader
         self.remember_scope = remember_scope
         self._sign_in = sign_in
         self.account_based = sign_in is not None
+        # A Console with a saved account token is session-checked even without
+        # a sign-in callback (#675): being checked is separate from being able
+        # to sign in.
+        self.account_checked = account_checked or self.account_based
         self._lock = asyncio.Lock()
         self._login_task = None
         self.cache = offline_cache
@@ -194,10 +199,26 @@ class ConsoleSession:
             result["reason"] = self._sign_out_reason
         return result
 
+    def checks_listener(self, *, private):
+        """Whether requests on one of this Console's listeners wait for the session check.
+
+        The TCP listener of every checked Console does. The private Unix socket
+        does only for a Console attached to a headless Client (#675): it has no
+        sign-in of its own and no offline cache, so nothing else on that socket
+        asks the Server. A Console with its own sign-in keeps its socket's rules.
+        """
+        if not private:
+            return self.account_checked
+        return self.account_checked and not self.account_based and self.cache is None
+
     def loopback_signed_out(self):
         result = {"state": "sign_in_required"}
         if self._sign_out_reason == "session_revoked":
             result["reason"] = self._sign_out_reason
+            if self.account_checked and not self.account_based:
+                # Only a Console attached to a headless Client: the page shows
+                # the two restore steps instead of a sign-in form (#675).
+                result["restore"] = "client_login"
         return result
 
     def loopback_status(self):
@@ -1100,6 +1121,7 @@ class Handler(BaseHTTPRequestHandler):
         self._reader = session.reader
         self._secret = secret
         self._disables_wake = False
+        self._refused_locally = False
         self._body_consumed = False
         self._body_bytes_read = 0
         self._rejected_body_incomplete = False
@@ -1206,11 +1228,17 @@ class Handler(BaseHTTPRequestHandler):
         )
 
     def _guarded(self):
-        """Whether this request needs the browser and Windows account session check."""
-        return self._loopback_host is None and self._session.account_based
+        """Whether this request needs the account session check on its listener."""
+        return self._session.checks_listener(private=self._loopback_host is not None)
+
+    def _private(self, *, explicit=False):
+        """Note a private write: a profile that disables them answers it without the Server."""
+        self._refused_locally = self._reader.private_operations_disabled(explicit=explicit)
 
     def _signed_out(self):
-        return self._session.loopback_signed_out() if self._guarded() else {"state": "sign_in_required"}
+        if self._guarded():
+            return self._session.loopback_signed_out()
+        return {"state": "sign_in_required"}
 
     def do_GET(self):
         if not self._origin_allowed():
@@ -1253,6 +1281,16 @@ class Handler(BaseHTTPRequestHandler):
                 self._action_body(required=False)
             except ValueError:
                 self._json(400, {"state": "invalid_request"})
+                return
+            if self._guarded():
+                # The notice comes from the Server: a checked Console reads it
+                # under the shared check and signs out with the same body.
+                if self._reader is None:
+                    self._json(409, self._signed_out())
+                    return
+                self._run(self._session.loopback_read(
+                    self._reader, self._session.maintenance_notice(self._reader),
+                ), desktop=True)
                 return
             self._run(self._session.maintenance_notice(self._reader), desktop=True)
             return
@@ -1379,13 +1417,17 @@ class Handler(BaseHTTPRequestHandler):
                 return
             else:
                 operation = self._write_operation(target.path, target.query)
-                if operation is not None and self._session.cache is not None:
+                refused = self._guarded() and self._refused_locally
+                if operation is not None and self._session.cache is not None and not refused:
+                    # A write the profile refuses itself changes nothing and asks
+                    # the Server nothing, so the offline cache has no say in it.
                     operation = self._session.desktop_write(
                         self._reader, operation, path=target.path, query=target.query,
                     )
                 if operation is not None and self._guarded():
                     operation = self._session.loopback_write(
-                        self._reader, operation, without_server=self._disables_wake,
+                        self._reader, operation,
+                        without_server=self._disables_wake or self._refused_locally,
                     )
         except (KeyError, TypeError, ValueError, RecursionError, OSError):
             self._json(400, {"state": "invalid_request"})
@@ -1497,6 +1539,7 @@ class Handler(BaseHTTPRequestHandler):
                 or ("username" in body and not is_string(body["username"], 64))
             ):
                 raise ValueError
+            self._private(explicit=True)
             return self._reader.room_shares(
                 params["session"], params["expected_member"], params["room"], body,
             )
@@ -1506,6 +1549,8 @@ class Handler(BaseHTTPRequestHandler):
             self._focused_room_scope(params)
             body = self._action_body(required=True)
             self._validate_focused_room_write(path, body)
+            if path == "/api/room-invitations" or body.get("visibility") == "private":
+                self._private()
             return self._reader.focused_room_write(
                 params["session"], params["room"], FOCUSED_ROOM_WRITES[path], body
             )
@@ -1516,6 +1561,7 @@ class Handler(BaseHTTPRequestHandler):
             body = self._action_body(required=True)
             if set(body) != {"invitation_id"} or not is_uuid(body["invitation_id"]):
                 raise ValueError
+            self._private()
             return self._reader.revoke_room_invitation(
                 params["session"], params["room"], body["invitation_id"]
             )
@@ -1555,6 +1601,7 @@ class Handler(BaseHTTPRequestHandler):
                 "add_owner_ids": body.get("add_owner_ids", []),
                 "remove_owner_ids": body.get("remove_owner_ids", []),
             }
+            self._private()
             return self._reader.confirm_trusted_pool(params["room"], body["proposal_id"], payload)
 
         if path == "/api/room-trusted-pool/reject":
@@ -1564,6 +1611,7 @@ class Handler(BaseHTTPRequestHandler):
             body = self._action_body(required=True)
             if set(body) != {"proposal_id"} or not is_uuid(body["proposal_id"]):
                 raise ValueError
+            self._private()
             return self._reader.reject_trusted_pool_proposal(params["room"], body["proposal_id"])
 
         if path == "/api/room-trusted-pool/update":
@@ -1584,6 +1632,7 @@ class Handler(BaseHTTPRequestHandler):
                 "add_owner_ids": body.get("add_owner_ids", []),
                 "remove_owner_ids": body.get("remove_owner_ids", []),
             }
+            self._private()
             return self._reader.update_trusted_pool(params["room"], payload)
 
         if path == "/api/room-visibility":
@@ -1620,6 +1669,7 @@ class Handler(BaseHTTPRequestHandler):
                 )
             ):
                 raise ValueError
+            self._private()
             return self._reader.update_room_visibility(params["room"], body)
 
         if path == "/api/room-recover-leadership":
@@ -1634,6 +1684,7 @@ class Handler(BaseHTTPRequestHandler):
                 or ("leadership_epoch" in body and body["leadership_epoch"] is not None and not is_integer(body["leadership_epoch"], 1))
             ):
                 raise ValueError
+            self._private()
             return self._reader.recover_room_leadership(params["room"], body)
 
         if path == "/api/room-revive":
@@ -1648,6 +1699,7 @@ class Handler(BaseHTTPRequestHandler):
                 or ("client_request_id" in body and not is_string(body["client_request_id"], 128))
             ):
                 raise ValueError
+            self._private()
             return self._reader.revive_private_room(params["room"], body)
 
         if path == "/api/private-retention-approvals":
@@ -1661,6 +1713,7 @@ class Handler(BaseHTTPRequestHandler):
                 or not is_string(body["policy_digest"], 128)
             ):
                 raise ValueError
+            self._private()
             return self._reader.approve_private_retention(body)
 
         parts = path.split("/")
@@ -2208,7 +2261,7 @@ async def desktop_console(profile):
         async def open_console(
             requested_profile, reader, *, sign_in=None, remember_scope=None, offline_cache=None,
             verify_saved_account=None, managed_connection=None, finish_update=None,
-            sign_outs=None, session=None,
+            sign_outs=None, session=None, account_checked=False,
         ):
             nonlocal endpoint
             if requested_profile != profile:
@@ -2222,7 +2275,7 @@ async def desktop_console(profile):
                             reader, sign_in=sign_in, desktop=sys.platform != "win32", remember_scope=remember_scope,
                             offline_cache=offline_cache, verify_saved_account=verify_saved_account,
                             managed_connection=managed_connection, finish_update=finish_update,
-                            sign_outs=sign_outs, session=session,
+                            sign_outs=sign_outs, session=session, account_checked=account_checked,
                         ))
                     except OSError:
                         raise ClientError("unavailable", "Could not open the desktop Console") from None
@@ -2239,7 +2292,7 @@ async def desktop_console(profile):
 async def serve_console(
     reader: ConsoleReader | None, *, sign_in=None, desktop=False, remember_scope=None,
     offline_cache=None, verify_saved_account=None, port: int = 0, managed_connection=None,
-    finish_update=None, sign_outs=None, session=None,
+    finish_update=None, sign_outs=None, session=None, account_checked=False,
 ):
     """Serve a Console. A shared session gives its listeners one human sign-in."""
     loop = asyncio.get_running_loop()
@@ -2248,6 +2301,7 @@ async def serve_console(
         session = ConsoleSession(
             reader, sign_in, remember_scope, offline_cache, verify_saved_account=verify_saved_account,
             managed_connection=managed_connection, finish_update=finish_update, sign_outs=sign_outs,
+            account_checked=account_checked,
         )
     handler = partial(
         Handler, loop=loop, session=session, secret=f"Bearer {token}".encode()
