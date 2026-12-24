@@ -13,10 +13,26 @@
 - **先支持单人安装。** 单个用户在自己的电脑上同时运行 Server 和 Client。
   由登录用户拥有一个全新的私有目录。使用提案中的 `provision` 和 `verify` 操作作为设置路径；
   它们与 Windows 启动拒绝在同一版本发布，绝不晚于后者。以非提升权限运行：
-  在全新目录上执行一次 `teamup-server provision --path C:\ProgramData\TeamUp`，
-  然后运行 `teamup-server verify --path C:\ProgramData\TeamUp`。Windows 上的独立运维人员
+  在全新目录上执行一次 `teamup-server provision --path "%LOCALAPPDATA%\TeamUp-Server"`，
+  然后运行 `teamup-server verify --path "%LOCALAPPDATA%\TeamUp-Server"`
+  （在 PowerShell 中写作 `"$env:LOCALAPPDATA\TeamUp-Server"`）。
+  不要使用 `%LOCALAPPDATA%\TeamUp`：那是 Windows 原生 Client 自己的目录，而 Server 的目录里不能有其他内容。
+  `C:\ProgramData\TeamUp` 会被拒绝，因为 Windows 允许所有用户在 `C:\ProgramData` 中添加文件
+  （[#662](https://github.com/Jianyu010/TeamUp/issues/662)）。
+  其他位置可用的条件是：从该目录往上直到盘符根目录（不含根目录）的每一级父目录，所有者都是你自己的账户、
+  `SYSTEM`、`Administrators` 或 `TrustedInstaller`，并且没有给其他任何账户修改它的权限。
+  父目录上直接出现 Domain Admins 或其他具名账户时会被拒绝。用 `icacls <parent>` 查看权限条目，
+  用 PowerShell 的 `(Get-Acl <parent>).Owner` 查看所有者；`icacls` 不显示所有者。
+  `provision` 或 `verify` 拒绝某个父目录时，错误信息会指出该目录和账户。如果 Server 拒绝启动且只打印
+  `private_path_acl_unsafe` 这样的类别，运行 `teamup-server verify --path <root>` 查看原因。
+  管理员在未提升权限时创建的目录归该管理员的个人账户所有，因此即使之后收紧了权限条目，
+  以另一个账户运行的 Server 仍会在那里被拒绝。迁移后仍归旧账户所有的用户配置目录也是如此。
+  用 `icacls <parent> /setowner <account>` 把目录交给受信任的所有者。
+  把目录交给自己以外的账户需要提升权限的命令行；只为这一条命令提升权限，执行后关闭该窗口。
+  Windows 上的独立运维人员
   需同时安装 `teamup_server` 包；POSIX receiver 不需要。
-  不要以提升权限运行：新文件可能归 `Administrators` 所有而被拒绝。服务账户配置在具备
+  不要以提升权限运行 `provision`、`verify` 或 Server：它们创建的目录和文件可能归 `Administrators`
+  而不是你的账户所有，仅所有者可访问的检查会拒绝它们。服务账户配置在具备
   “提升权限 + 第二账户”实测证据前暂缓，本文不将其列为受支持路径。
 - **仅所有者可访问。** 只允许所有者 SID 访问；拒绝 `SYSTEM`、`Administrators`、
   `Users` 及其他任何 trustee，包括继承和仅继承的授权。DACL 缺失、为 null 或不可读、
@@ -34,7 +50,7 @@
   exit 2（不确定）或 exit 3（被阻止）会停止迁移，非空 WAL 或任何 rollback journal 也会停止。检查后留下的 0 字节 `-wal` 和 `-shm`（SHM 不一定为空）原地保留，不复制也不删除。检查器只针对主数据库运行；
   对 `<db>.maintenance-notices.sqlite3`，仅当文件不存在且无 sidecar 时跳过；出现孤立 sidecar、0 字节或不可读文件、
   任何 rollback journal、非空 WAL 或不确定状态即停止。用
-  `teamup-server provision --path C:\ProgramData\TeamUp --for-migration` 创建无首次安装 marker 的新根。
+  `teamup-server provision --path "%LOCALAPPDATA%\TeamUp-Server" --for-migration` 创建无首次安装 marker 的新根。
   以拥有者账户复制数据库和维护通知数据库，每次复制前检查实际文件及其 sidecar，只复制数据库文件，
   验证两份副本；合成通知可读性在验收中验证，不写入生产数据。再从新目录启动。restore 和迁移
   可以填充无 marker 的根；若存在 marker，必须先持久消费，否则拒绝。只要数据库记录过任何
