@@ -565,17 +565,22 @@ def test_a_wal_that_cannot_be_read_is_a_category(tmp_path, monkeypatch, guard, p
     assert contents(database) == before
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX directory permissions")
-def test_a_directory_that_cannot_take_the_shared_index_is_a_category(tmp_path):
-    if os.geteuid() == 0:
-        pytest.skip("root ignores directory permissions")
+def test_a_shared_index_that_cannot_be_created_is_a_category(tmp_path):
+    """SQLite needs the ``-shm`` file to read a WAL."""
     database = interrupted(tmp_path)
     flip(wal_of(database), 0)
-    Path(f"{database}-shm").unlink(missing_ok=True)
+    shared = Path(f"{database}-shm")
+    shared.unlink(missing_ok=True)
     before = contents(database)
-    tmp_path.chmod(0o500)
+    read_only = sys.platform != "win32" and os.geteuid() != 0
+    if read_only:
+        tmp_path.chmod(0o500)
+    else:
+        # Directory permissions do not stop Windows or root; a directory in the way does.
+        shared.mkdir()
     try:
         assert refusal(database, None) == "database_unreadable"
     finally:
-        tmp_path.chmod(0o700)
+        if read_only:
+            tmp_path.chmod(0o700)
     assert contents(database) == before
