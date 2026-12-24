@@ -16,6 +16,8 @@ HARNESS_NAMES = {
     "antigravity": "Antigravity",
     "dsh": "DSH",
 }
+DENIAL = "TeamUp could not authorize this call."
+RESTART_HINT = "If TeamUp was updated or its profile changed, restart the TeamUp Client."
 
 
 def _workspace_contains(workspace: Path | None, cwd: object) -> bool:
@@ -123,7 +125,7 @@ async def register_session(config_path, harness_instance_id, stdin, *, kind, wor
 
 async def authorize_antigravity(config_path, install, server, workspace, stdin):
     """Use the native pre-tool event only. Never echo input or IPC error details."""
-    from ._config import owner_key
+    from ._config import ticket_grant
     from ._local import LocalError
     from .ipc import argument_digest
 
@@ -168,18 +170,26 @@ async def authorize_antigravity(config_path, install, server, workspace, stdin):
         ):
             raise ValueError
         params = {
-            "harness_instance_id": install,
             "conversation": event["conversationId"],
             "tool": tool,
             "payload_digest": argument_digest(args),
             "tool_call_id": proposed["id"],
         }
         config = read_config(config_path)
-        credential = owner_key(config)
+        credential = ticket_grant(config, install)
         if not credential:
             raise ValueError
-        async with asyncio.timeout(5):
-            response = await call(config.socket_path, credential, "antigravity_mint_ticket", params)
+        try:
+            async with asyncio.timeout(5):
+                response = await call(
+                    config.socket_path, credential, "antigravity_mint_ticket", params
+                )
+        except ClientError as error:
+            if error.code != "invalid_request":
+                raise
+            # A Client started before an upgrade or a profile change does not know
+            # this grant. The hook validated the request itself, so say what helps.
+            return {"decision": "deny", "reason": f"{DENIAL} {RESTART_HINT}"}
         patch = {"teamup_authorization": response["ticket"]}
         return {"overwrite": {"Arguments": {**args, **patch}} if lazy else patch}
     except (
@@ -187,4 +197,4 @@ async def authorize_antigravity(config_path, install, server, workspace, stdin):
         RecursionError, TypeError, ValueError,
     ):
         # Antigravity otherwise fails open on malformed hook output or nonzero exit.
-        return {"decision": "deny", "reason": "TeamUp could not authorize this call."}
+        return {"decision": "deny", "reason": DENIAL}

@@ -22,10 +22,12 @@ WE-06 模拟发布核验流程，有三名协作者和一名观察者，共七�
 
 ## Agent 如何接入
 
-- 每个 Agent 是一个 opencode 会话，模型为 `csi-provider/DeepSeek-V4.1-Flash-1017`，可用 `TEAMUP_AGENT_MODEL` 覆盖。
+- 每个 Agent 是一个 opencode 会话，模型为 `csi-provider/DeepSeek-V4.1-Flash-1214`，可用 `TEAMUP_AGENT_MODEL` 覆盖。默认值只写在 `agents.py` 的 `DEFAULT_MODEL` 一处。
+- 中继的密钥只放行固定的几个模型。默认模型必须与其他经中继的任务（`AUTOLABEL_MODEL`、`FORK_REVIEW_MODEL`）的默认值相同，`tests/integration/test_weekly_model.py` 在 PR 门禁里核对这一点。网关换模型时，这几处要在同一个改动里一起换。
+- 真实运行开始前，套件先向中继发一次最小请求。中继明确拒绝访问该模型时（HTTP 401、403，或消息里点名该模型、或带有密钥无权访问模型的原话的 400、404），不再启动任何场景，每个场景记为 `error`，详情以 `model preflight:` 开头并带上中继的原话。限流（429）、其他 4xx、5xx 或中继不可达时不作判断，照常运行场景。请求不经过环境里的代理（Agent 也是直连中继）。中继的原话在写入结果前会把形似密钥的片段替换为 `<redacted>`，因为它会出现在公开的结果和 `weekly-failure` issue 里。`--dry-run` 不做这项检查。
 - 每个 Agent 有自己的 opencode 配置目录和数据目录（`XDG_CONFIG_HOME`、`XDG_DATA_HOME`），工作目录为空目录，环境变量只传 `PATH`、`HOME`、`LANG`、`TZ`。
 - `csi-provider` 指向本机中继 `http://127.0.0.1:18081/v1`（`TEAMUP_LLM_BASE_URL` 可改）。中继注入密钥。配置和代码都不含也不读取密钥。
-- 配置里有一个 `local` MCP 服务器，运行 `python -m teamup_mcp.main`，环境为该 Agent 独享的 `TEAMUP_SOCKET` 和 `TEAMUP_BINDING_KEY`。
+- 配置里有一个 `local` MCP 服务器，运行 `python -m teamup_mcp.main`，环境为该 Agent 独享的 `TEAMUP_SOCKET` 和 `TEAMUP_BINDING_KEY`。启动方式与同类真实安装一致（见 [MCP 契约](../../../docs/modules/mcp-client-v1.md)）：静态绑定是脚本化对端，用 `--identity-source standalone`；使用安装密钥的 Client（按账户登录的场景，WE-04 除外）代表一个 Claude Code 安装，用 `--identity-source claude-code` 并通过 `CLAUDE_CODE_SESSION_ID` 提供会话 ID。
 - 工具只开放 TeamUp MCP 工具（`tu_teamup_*`）。shell、读写文件、网络等一律 `deny`，运行不能触及本机。
 - Agent 的系统提示由角色、私有事实和 [协作 skill](../../../plugin/skills/teamup-collaboration/SKILL.md) 正文组成。
 - opencode 路径由 `TEAMUP_OPENCODE` 指定，缺省依次找 `~/opencode-review/opencode/.../opencode-linux-x64/bin/opencode`、`.bin/opencode`、`/snap/bin/opencode` 和 `PATH`。
@@ -41,7 +43,7 @@ TeamUp Client 没有 OpenCode driver。WE-01 和 WE-10 使用生产 Claude Code 
 2. 编排器轮询各 Agent 的记录文件。出现新通知且该 Agent 空闲时，用 `opencode run --session <id>` 在同一会话里启动它的下一轮，提示词说明“你被 @ 了”，并要求先查看通知和房间历史，已回复过则什么也不做。
 3. 所有 Agent 都空闲且判定条件未满足时，等待数秒后判失败，不会反复催促。
 
-WE-06 先通过 MCP 确认两名被指派者收到定向通知，再由编排器启动 Tester 并在测试记录写入后启动 Reviewer。两人通过通知中的房间消息找到任务编号。
+WE-06 先通过 MCP 确认两名被指派者各收到一条定向通知，同房间里后加入成员的 `member_joined` 到达通知按[契约](../../../docs/modules/mcp-client-v1.md#arrival-notices-279)不计入，但重复的到达通知、其他房间或未知成员的到达通知仍算作多余通知，再由编排器启动 Tester 并在测试记录写入后启动 Reviewer。两人通过通知中的房间消息找到任务编号。
 
 Client 现在随心跳上报 reachability，Server 只把可唤醒的成员算作“可用”，领导权继任与候选人只从可用成员中产生。编排器既然代行唤醒，就同样代替 harness 连接：每个 Client 持有一个替代 Claude Code 的本地消息端点，场景再通过 Client 的 `wake` 所有者命令为相关房间授予 wake。替代端点记录每个唤醒帧，区分提及唤醒和房间通知投递：WE-07 在 Verifier 加入子房间后为父、子房间授予 wake，因此 Server 看到的是一个可唤醒的正常团队；端点只应收到 `leadership_assigned`、`child_tasks_rolled_up` 这类 Agent 自己会去读的定时通知，任何会真正启动一轮的提及唤醒都会判失败。真正的轮次仍由编排器从桌面通知启动。WE-11 在 B 重启后重新连接 Harness，并等待候选人名单包含 B。其余未授予 wake 的场景中，成员保持 `disabled`，leader 可能收到 `leadership_at_risk` 房间通知；WE-06 因此只断言 A、D 没有收到与该任务有关的通知（任务消息、任务 ID/标题/描述或任务类通知），而不是“没有任何通知”。
 
@@ -100,6 +102,18 @@ Verifier 在被显式启动的两轮里都先调用 `teamup_notifications`：第
 
 在 macOS arm64 上使用 OpenCode `1.18.9` 和默认模型 `DeepSeek-V4.1-Flash-1017` 运行 `uv run --no-sync python -m tests.scenarios.weekly --only WE-01,WE-10`。同账户场景通过，耗时 38.1 秒。跨账户场景通过，耗时 37.7 秒。每个场景运行 5 轮、13 个模型步数，其中两轮使用生产 Client 投递的私有提示恢复原会话。
 
+### 2026-12-20 每周运行全红（#517）
+
+`main` 上的每周运行中 11 个场景全部失败，各自只跑了 3 到 7 秒。原因有三个，互不相关：
+
+| 原因 | 受影响的场景 | 何时引入 |
+| --- | --- | --- |
+| 中继的密钥不再放行当时的默认模型 `DeepSeek-V4.1-Flash-1017`，每个 Agent 的第一轮都被拒绝 | 全部真实 Agent 轮次。WE-02 到 WE-09 的详情里有中继的原话 | 2026-12-15 到 2026-12-20 之间，网关侧 |
+| 测试栈给使用安装密钥的 Client 也用 `--identity-source standalone` 启动 MCP，调用不带会话 ID，Client 按契约拒绝（`This install needs a session ID from its harness`） | WE-01、07、09、10、11。`--dry-run` 下同样失败 | 2026-12-17，#281 |
+| WE-06 要求被指派者只有一条通知，而通知里按契约还会有同房间的 `member_joined` 到达通知 | WE-06。`--dry-run` 下同样失败 | 2026-12-18，#405 |
+
+后两个原因不需要模型就能复现：修复前 `--dry-run` 为 5/11 通过，修复后 11/11。那次运行里 WE-07 和 WE-09 报的是模型被拒，因为模型错误先出现。上面各节的实测数据都来自 `-1017`。默认值改为 `-1214` 后的真实 Agent 实测尚未记录。
+
 ## 运行
 
 ```sh
@@ -121,4 +135,4 @@ uv run --no-sync python -m tests.scenarios.weekly --only WE-01,WE-10
 
 环境变量：`TEAMUP_RESULTS_DIR`、`TEAMUP_SHA`、`TEAMUP_VERSION`、`TEAMUP_HOST`（见契约）、`TEAMUP_AGENT_MODEL`、`TEAMUP_OPENCODE`、`TEAMUP_LLM_BASE_URL`。
 
-PR 门禁的 `pytest` 不会收集本目录：模块名都不以 `test_` 开头。
+PR 门禁的 `pytest` 不会收集本目录：模块名都不以 `test_` 开头。门禁通过 `tests/system/test_weekly_dry_run.py` 逐个场景运行 `--dry-run`（`3 · Linux ST · 跨组件`，本机约 60 秒），脚本化 Agent 无法通过的场景会在 PR 上失败。判定用的纯函数和模型默认值由 `tests/integration/test_weekly_harness.py`、`tests/integration/test_weekly_model.py` 检查。

@@ -50,6 +50,6 @@ For DeepSeek Harness Desktop, install the local wake bundle and configure a DSH 
 
 ## Update TeamUp
 
-1. If the Console shows **NEW**, open it and choose **Download update**. Check the replacement ZIP as above. Close the harness sessions using TeamUp MCP, then select **Settings → Prepare for Update** and wait for TeamUp to quit. If you run a Client independently, stop it through the command or service that started it.
+1. If the Console shows **NEW**, open it and choose **Download update**. Check the replacement ZIP as above. Close the harness sessions using TeamUp MCP, then select **Settings → Prepare for Update** and wait for TeamUp to quit. If you run a Client independently, stop it through the command or service that started it, and start it again after the update. A Client left running from the old version refuses requests from the new version's Antigravity per-call hook, so those TeamUp calls are denied until it restarts.
 2. Replace **Applications → TeamUp.app** with the new bundle at the same path. Keep `~/.config/teamup/`, the TeamUp launcher state, and any private Client state directories. This keeps your SSH settings, saved Keychain entry, and approved sessions.
 3. Open TeamUp and reconnect your harness. Check **TeamUp → About TeamUp** and the Client version in the Console footer. Your approved sessions should still be listed in **Workspace**. An ad hoc signed update can lose permission to read the saved Keychain entry. Sign in again if TeamUp asks.

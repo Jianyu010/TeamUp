@@ -208,6 +208,41 @@ def test_task_routes_payloads_bindings_and_results():
             None,
         )
 
+        close = {"outcome": "stale", "outcome_reason": "Owner left", "expected_version": 3}
+        await client.execute("key-a", "finish_task", {"room_id": ROOM, "task_id": TASK, **close})
+        assert upstream.calls[-1] == (
+            "POST",
+            f"/rooms/{ROOM}/tasks/{TASK}/finish",
+            "token-a",
+            None,
+            close,
+        )
+        await client.execute(
+            "key-a", "finish_task", {"room_id": ROOM, "task_id": TASK, "outcome": "completed"}
+        )
+        assert upstream.calls[-1][4] == {"outcome": "completed"}
+
+        # A Server with the filter echoes it; the page is passed through unchanged.
+        quiet = {"tasks": [task], "next_after": None, "inactive_for": 86400}
+        upstream.results[("GET", f"/rooms/{ROOM}/tasks")] = quiet
+        query = {"status": "open", "inactive_for": 86400}
+        assert await client.execute("key-a", "list_tasks", {"room_id": ROOM, **query}) == quiet
+        assert upstream.calls[-1] == ("GET", f"/rooms/{ROOM}/tasks", "token-a", query, None)
+        # An older Server ignores the parameter and returns every open task. That page
+        # must not be presented as the quiet ones.
+        for unfiltered in (
+            {"tasks": [task], "next_after": None},
+            {"tasks": [task], "next_after": None, "inactive_for": 60},
+        ):
+            upstream.results[("GET", f"/rooms/{ROOM}/tasks")] = unfiltered
+            with pytest.raises(ClientError) as raised:
+                await client.execute("key-a", "list_tasks", {"room_id": ROOM, **query})
+            assert raised.value.code == "unsupported_capability"
+        assert (
+            await client.execute("key-a", "list_tasks", {"room_id": ROOM, "status": "open"})
+            == unfiltered
+        )
+
         upstream.results[("GET", f"/rooms/{ROOM}/tasks/{TASK}/events")] = history
         assert (
             await client.execute(
@@ -336,6 +371,20 @@ def test_task_parameters_are_rejected_locally():
             ("get_task", {"room_id": ROOM, "task_id": "task"}),
             ("join_task", {**common, "unexpected": True}),
             ("finish_task", {"room_id": ROOM}),
+            ("finish_task", {**common, "outcome": "abandoned"}),
+            ("finish_task", {**common, "outcome": None}),
+            ("finish_task", {**common, "outcome_reason": "No outcome named"}),
+            ("finish_task", {**common, "outcome": "completed", "outcome_reason": " "}),
+            ("finish_task", {**common, "outcome": "completed", "outcome_reason": "x" * 501}),
+            ("finish_task", {**common, "outcome": "stale", "outcome_reason": "No version"}),
+            ("finish_task", {**common, "outcome": "superseded", "expected_version": 2}),
+            ("finish_task", {**common, "outcome": "completed", "expected_version": 0}),
+            ("finish_task", {**common, "reason": "Old name"}),
+            ("list_tasks", {"room_id": ROOM, "inactive_for": 60}),
+            ("list_tasks", {"room_id": ROOM, "status": "finished", "inactive_for": 60}),
+            ("list_tasks", {"room_id": ROOM, "status": "open", "inactive_for": 0}),
+            ("list_tasks", {"room_id": ROOM, "status": "open", "inactive_for": 31_536_001}),
+            ("list_tasks", {"room_id": ROOM, "status": "open", "inactive_for": "day"}),
             (
                 "report_progress",
                 {
@@ -474,9 +523,20 @@ def test_mcp_task_schemas_and_guidance():
         "default": 50,
     }
 
-    for name in ("teamup_get_task", "teamup_join_task", "teamup_finish_task"):
+    for name in ("teamup_get_task", "teamup_join_task"):
         assert tools[name]["required"] == ["room_id", "task_id"]
         assert set(tools[name]["properties"]) == {"room_id", "task_id"}
+
+    # An outcome is optional, so a caller written before outcomes existed still works.
+    finish = tools["teamup_finish_task"]
+    assert finish["required"] == ["room_id", "task_id"]
+    assert set(finish["properties"]) == {
+        "room_id", "task_id", "outcome", "outcome_reason", "expected_version",
+    }
+    assert finish["properties"]["outcome"]["enum"] == ["completed", "stale", "superseded"]
+    assert finish["properties"]["outcome_reason"]["maxLength"] == 500
+    assert finish["additionalProperties"] is False
+    assert listed["properties"]["inactive_for"]["maximum"] == 31_536_000
 
     progress = tools["teamup_report_progress"]
     assert progress["required"] == [
@@ -496,6 +556,100 @@ def test_mcp_task_schemas_and_guidance():
     assert "never invent task tools" not in instructions
     for text in ("teamup_create_task", "client_task_id", "teamup_join_task"):
         assert text in instructions
+
+
+def test_the_outcome_hint_survives_malformed_arguments():
+    """The hint runs while an error is being reported, so it must not raise one itself."""
+    from teamup_mcp.main import outcome_support_hint
+
+    finish, listing = "teamup_finish_task", "teamup_list_tasks"
+    for code in ("unsupported_capability", "invalid_request"):
+        for outcome in (["stale"], {"value": "stale"}, 7, True):
+            assert outcome_support_hint(finish, {"outcome": outcome}, code) == ""
+        for arguments in (None, [], "stale"):
+            assert outcome_support_hint(finish, arguments, code) == ""
+            assert outcome_support_hint(listing, arguments, code) == ""
+
+
+def test_mcp_says_what_to_do_when_a_peer_predates_outcomes(monkeypatch):
+    """An older Server or local Client refuses the new fields; the agent is told the next step."""
+    from mcp.shared.memory import create_connected_server_and_client_session
+    from teamup_mcp import main
+
+    refusal = {}
+
+    async def ipc(socket, key, method, params, session):
+        if method == "mention_status":
+            return {"unread_mentions": 0}
+        raise ClientError(*refusal["error"])
+
+    monkeypatch.setattr(main, "call", ipc)
+    target = {"room_id": ROOM, "task_id": TASK}
+    close = {"outcome": "stale", "outcome_reason": "Owner left", "expected_version": 2}
+
+    async def exercise():
+        server = main.create_mcp("test.sock", "key", {"kind": "claude-code", "id": "session"})
+        async with create_connected_server_and_client_session(server) as client:
+
+            async def text(tool, error, **arguments):
+                refusal["error"] = error
+                result = await client.call_tool(tool, arguments)
+                assert result.isError
+                return result.content[0].text
+
+            old_server = ("unsupported_capability", "The Server does not record task outcomes")
+            old_client = ("invalid_request", "Invalid parameters")
+            finish, listing = "teamup_finish_task", "teamup_list_tasks"
+            for error, cause in (
+                (old_server, "The Server predates"),
+                (
+                    old_client,
+                    "Check the arguments first. If they are valid, the local Client predates",
+                ),
+            ):
+                done = await text(finish, error, **target, outcome="completed")
+                assert done.startswith(f"{error[0]}: {error[1]} {cause} task outcomes")
+                assert "finish again without outcome" in done
+                assert "no recorded outcome" in done
+                # A close that was not a completion is never turned into a plain finish.
+                stale = await text(finish, error, **target, **close)
+                assert f"{cause} task outcomes and cannot record this close" in stale
+                assert "Do not finish the task without an outcome" in stale
+                assert "leave it open" in stale
+                assert "finish again" not in stale
+                # A version guard alone is not a close: the advice is to look again.
+                guarded = await text(finish, error, **target, expected_version=2)
+                assert f"{cause} expected_version on a finish" in guarded
+                assert "Read the task again" in guarded
+                assert "finish again without expected_version" in guarded
+                assert "close" not in guarded and "leave it open" not in guarded
+                quiet = await text(listing, error, room_id=ROOM, status="open", inactive_for=60)
+                assert f"{cause} the inactive_for filter" in quiet
+                assert "list open tasks without it" in quiet
+            # An incomplete close is a mistake in the request, not an old peer.
+            for missing in ("outcome_reason", "expected_version"):
+                partial = {key: value for key, value in close.items() if key != missing}
+                assert await text(finish, old_client, **target, **partial) == (
+                    "invalid_request: Invalid parameters Closing a task as stale needs "
+                    "outcome_reason and expected_version."
+                )
+            for arguments in ({"inactive_for": 60}, {"inactive_for": 60, "status": "finished"}):
+                assert await text(listing, old_client, room_id=ROOM, **arguments) == (
+                    "invalid_request: Invalid parameters inactive_for needs status open."
+                )
+            assert await text(finish, old_client, **target, outcome_reason="Why") == (
+                "invalid_request: Invalid parameters outcome_reason needs an outcome."
+            )
+            # Refusals that have nothing to do with outcomes are reported as before.
+            assert await text(finish, old_client, **target) == "invalid_request: Invalid parameters"
+            assert await text(finish, ("not_found", "Missing"), **target, **close) == (
+                "not_found: Missing"
+            )
+            assert await text(listing, old_client, room_id=ROOM) == (
+                "invalid_request: Invalid parameters"
+            )
+
+    asyncio.run(exercise())
 
 
 def test_assignment_metadata_passes_through_ipc():

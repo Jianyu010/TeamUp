@@ -233,7 +233,10 @@ def read_assignment_prompt(room_id: str) -> str:
 
 async def read_assignment(ctx, room_id: str) -> dict:
     notices = (await ctx.call("notifications"))["notifications"]
-    [notice] = [row for row in notices if row.get("room_id") == room_id]
+    # The feed may also hold the room's arrival notices, which carry no message.
+    [notice] = [
+        row for row in notices if row.get("room_id") == room_id and "message_id" in row
+    ]
     messages = (await ctx.call("read_messages", room_id=room_id))["messages"]
     [message] = [row for row in messages if row["message_id"] == notice["message_id"]]
     number = re.search(r"Task #([0-9]+) assigned", message["text"])
