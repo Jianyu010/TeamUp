@@ -96,6 +96,13 @@ authorized Windows Clients through `teamup-client console-endpoint --config PATH
 and the published authenticated loopback Console API. It does not require WSL.
 The existing MCP-based Windows launcher remains available separately.
 
+The shell keeps its Electron user data, including saved desktop settings and the
+single-instance lock, in `%APPDATA%\TeamUpNativeDesktop`. The
+`--user-data-dir=PATH` launch switch replaces that directory; a relative path is
+resolved against the launch working directory. No environment variable selects
+it. The switch does not move the Client profile directory
+(`TEAMUP_DESKTOP_PROFILES`), so an isolated run sets both.
+
 #### Native Windows connection host (#442)
 
 The original selection opens the unified Windows Workspace. Shared Settings
