@@ -413,6 +413,62 @@ def test_a_binary_without_outcomes_can_still_delete_tasks(tasks):
         assert connection.execute("SELECT COUNT(*) FROM task_outcomes").fetchone()[0] == 0
 
 
+def test_every_page_of_every_ordering_holds_only_quiet_tasks(tasks):
+    """Quiet and active tasks alternate, so a page that forgot the filter shows an active one."""
+    tasks.member("worker")
+    tasks.member("assignee")
+    made = [
+        tasks.task("worker", f"task-{number}", addressed=["assignee"] if number % 3 == 0 else None)
+        for number in range(12)
+    ]
+    tasks.now += timedelta(days=2)
+    for number, task in enumerate(made):
+        if number % 2:  # Every other task is taken up now; one in four also reports progress.
+            taker = "assignee" if number % 3 == 0 else "worker"  # Only an addressee may join.
+            tasks.join(taker, task)
+            if number % 4 == 1:
+                tasks.progress(taker, task, key=f"progress-{number}")
+    tasks.finish("worker", made[0])  # A finished task is never a quiet open one.
+    tasks.now += timedelta(minutes=1)
+
+    day = 86400
+    for viewer in ("original", "worker", "assignee"):
+        visible = tasks.listed(viewer, status="open", limit=100)["tasks"]
+        quiet = [task for task in visible if task["last_activity_at"] == task["created_at"]]
+        numbers = [task["task_number"] for task in quiet]
+        # The room holds both kinds for this viewer, so a missing filter cannot pass.
+        assert 0 < len(numbers) < len(visible)
+        unaddressed = sum(not task["addressed_member_ids"] for task in quiet)
+        for order, cursor, following in (("asc", "after", "next_after"), ("desc", "before", "next_before")):
+            expected = numbers if order == "asc" else numbers[::-1]
+            for limit in (1, 2, 5, 100):
+                for include_counts in (True, False):
+                    seen, position = [], {}
+                    while True:
+                        page = tasks.listed(
+                            viewer, status="open", inactive_for=day, order=order,
+                            limit=limit, include_counts=include_counts, **position,
+                        )
+                        assert page["inactive_for"] == day
+                        assert (page["total_count"], page["unaddressed_count"]) == (
+                            (len(numbers), unaddressed) if include_counts else (None, None)
+                        )
+                        seen += [task["task_number"] for task in page["tasks"]]
+                        if page[following] is None:
+                            break
+                        assert len(page["tasks"]) == limit
+                        position = {cursor: page[following]}
+                    assert seen == expected, (viewer, order, limit)
+            # A cursor in the middle of the room, as legacy ascending paging sends it.
+            for start in range(13):
+                assert [
+                    task["task_number"]
+                    for task in tasks.listed(viewer, status="open", inactive_for=day, after=start)["tasks"]
+                ] == [number for number in numbers if number > start]
+        empty = tasks.listed(viewer, status="open", inactive_for=day, limit=0)
+        assert (empty["tasks"], empty["total_count"], empty["inactive_for"]) == ([], len(numbers), day)
+
+
 def test_inactive_for_lists_quiet_open_tasks_without_the_stall_policy(tasks):
     tasks.member("worker")
     tasks.member("assignee")

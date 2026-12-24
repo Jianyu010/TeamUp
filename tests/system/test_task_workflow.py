@@ -145,6 +145,41 @@ async def outcomes(a, b, c, room, author, reviewer):
         assert (final["status"], final["outcome"]) == (
             ("open", None) if closing.isError else ("finished", "stale")
         )
+    await quiet_pages(b, c, room, post)
+
+
+async def quiet_pages(b, c, room, post):
+    """Page quiet open tasks with the ascending ``after`` cursor past active ones."""
+    for task in (await tool(b, "list_tasks", room_id=room, status="open"))["tasks"]:
+        await tool(b, "finish_task", room_id=room, task_id=task["task_id"])
+    made = [await post(f"page-{number}") for number in range(4)]
+    quiet = [made[0][0]["task_number"], made[2][0]["task_number"]]
+    seconds = 4
+    await asyncio.sleep(seconds + 0.5)
+
+    async def page(round_number, **cursor):
+        # The second and fourth task stay active: progress lands just before each read.
+        for task, ids in (made[1], made[3]):
+            await tool(c, "join_task", **ids)
+            await tool(
+                c, "report_progress", **ids, note="Still working",
+                client_progress_id=f"page-{round_number}-{task['task_number']}",
+            )
+        return await tool(
+            b, "list_tasks", room_id=room, status="open", inactive_for=seconds, limit=1, **cursor
+        )
+
+    first = await page(1)
+    assert [task["task_number"] for task in first["tasks"]] == quiet[:1]
+    assert (first["next_after"], first["total_count"], first["inactive_for"]) == (
+        quiet[0], 2, seconds,
+    )
+    second = await page(2, after=first["next_after"])
+    assert [task["task_number"] for task in second["tasks"]] == quiet[1:]
+    assert (second["next_after"], second["inactive_for"]) == (None, seconds)
+    everything = await tool(b, "list_tasks", room_id=room, status="open")
+    assert len(everything["tasks"]) == 4
+
 
 
 def test_room_task_lifecycle_over_stdio(ws):
