@@ -160,11 +160,11 @@ npm start
 ### 5.2 Antigravity Desktop
 
 > [!IMPORTANT]
-> **目前还不支持让 Antigravity Desktop 的每个对话拥有各自的 TeamUp 身份。** Antigravity Desktop 根据 `mcp_config.json` 只启动一个 `teamup-mcp` 进程，所有对话共用它。工具调用本身不带“来自哪个对话”的信息，所以 TeamUp 无法区分你的各个对话。
+> **目前还不支持让 Antigravity Desktop 的每个对话拥有各自的 TeamUp 身份。** 在 macOS 上的 Antigravity Desktop 2.41.1 中，观察到 Desktop 根据 `mcp_config.json` 只启动一个 `teamup-mcp` 进程，所有对话共用它。Windows 上尚未验证，在验证之前请按同样的情况对待。工具调用本身不带“来自哪个对话”的信息，所以 TeamUp 无法区分共用同一进程的各个对话。
 >
 > 不要把对话 UUID 写进这个共用的配置项，无论是 `TEAMUP_ANTIGRAVITY_CONVERSATION` 还是 `ANTIGRAVITY_CONVERSATION_ID`；也不要给 Antigravity 配置以对话 UUID 作为 `session_key` 的静态绑定。否则所有对话都会以同一个成员的身份行事，TeamUp 无法发现也无法阻止。这条规则属于契约：[Conversation identity and recovery](../modules/antigravity-wake.md#conversation-identity-and-recovery-395)。
 
-**目前支持的方式。** 契约只支持一种启动方式：由可信的启动器为每个对话单独启动一个 `teamup-mcp` 进程，以 `teamup-mcp --identity-source antigravity` 运行，由启动器自己把 `ANTIGRAVITY_CONVERSATION_ID` 设为该对话的 UUID，并使用 `python -m teamup_client.main init-install <harness_instance_id>` 生成的安装密钥。这样每个对话在所有者批准后各自登记为独立成员。Antigravity Desktop 自带的 MCP 配置不属于这种启动器，因为它只为所有对话启动一个进程。如果你的环境没有这样的启动器，请等待受支持的身份桥接方案。
+**目前支持的方式。** 契约只支持一种启动方式：由可信的启动器为每个对话单独启动一个 `teamup-mcp` 进程，以 `teamup-mcp --identity-source antigravity` 运行，由启动器自己把 `ANTIGRAVITY_CONVERSATION_ID` 设为该对话的 UUID，并使用 `python -m teamup_client.main init-install <harness_instance_id>` 生成的安装密钥。这样每个对话在所有者批准后各自登记为独立成员。Antigravity Desktop 自带的 MCP 配置不属于这种启动器，因为所有对话共用一个进程。如果你的环境没有这样的启动器，请等待受支持的身份桥接方案。
 
 **按调用识别对话。**[按调用识别对话的模式](../modules/antigravity-wake.md#per-call-conversation-identity-opt-in-prototype-395)是为共用的 Desktop 进程设计的。它目前是需要手动开启的实验性原型，尚未通过启用前的验证，所以本指南不提供它的配置步骤。请不要依赖它。
 
@@ -197,9 +197,11 @@ npm start
 - 该身份退役之后，新对话调用 `teamup_register`、`teamup_binding_status`、`teamup_release_binding` 等 TeamUp 工具都会得到 `member_retired`。重载 MCP 没有用，已退役的对话也不能再次登记。`teamup_retire_identity` 仍会成功，并再次返回退役回执。
 - 在所有者处理之前，旧对话的会话仍是已批准状态，成员仍然绑定着，`@` 也仍然可以唤醒它。
 
-清理步骤：
+请按顺序完成下面的清理步骤。第 1 步必须最先做：只要固定的对话还留在使用安装密钥的配置项里，任何对话下一次调用 `teamup_register` 都会在被固定的对话名下登记出一个新成员。
 
-1. 从 `mcp_config.json` 的 `teamup` 配置项里删除 `TEAMUP_ANTIGRAVITY_CONVERSATION`，或者删除整个配置项，然后重载 MCP。去掉之后，该配置项会通过旧的静态绑定返回 `unauthorized`，在有受支持的启动方式之前，这是正确的结果。
+1. 从 `mcp_config.json` 的 `teamup` 配置项里删除 `TEAMUP_ANTIGRAVITY_CONVERSATION`，或者删除整个配置项，然后重载 MCP。去掉之后，该配置项里的 TeamUp 工具会被拒绝；在有受支持的启动方式之前，这是正确的结果：
+   - 使用旧的静态绑定时：`unauthorized: Antigravity requires a conversation UUID on every request. Reconnect using --identity-source antigravity.`
+   - 使用安装密钥时：`invalid_request: This install needs a session ID from its harness`
 2. 查看旧会话及其状态：
    ```powershell
    python -m teamup_client.main sessions --config "$env:LOCALAPPDATA\TeamUp\client.json"
@@ -208,10 +210,15 @@ npm start
    ```powershell
    python -m teamup_client.main sessions --config "$env:LOCALAPPDATA\TeamUp\client.json" retire win-antigravity <旧对话 UUID>
    ```
-   如果想把成员留给别的会话，改为释放绑定：
+   如果想保留这个成员，改为释放绑定：
    ```powershell
    python -m teamup_client.main sessions --config "$env:LOCALAPPDATA\TeamUp\client.json" release win-antigravity <旧对话 UUID>
    ```
+   执行 `release` 之后，成员仍然有效，队友也仍然能看到它，但没有任何会话会收到发给它的 `@`。用下面的命令把它交给另一个已批准的会话：
+   ```powershell
+   python -m teamup_client.main sessions --config "$env:LOCALAPPDATA\TeamUp\client.json" bind <harness_instance_id> <session_key> <member_id>
+   ```
+4. 清掉 `client.json` 里的残留：`bindings` 中的 `win-antigravity` 条目和 `antigravity_command`，然后重启 Client。留着它们 Client 也能运行，但会一直把这个会话列为已退役或未绑定。
 
 ---
 

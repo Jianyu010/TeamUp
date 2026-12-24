@@ -156,11 +156,11 @@ Sessions using the same Server transport share a window and keep their own ident
 ### 5.2 Antigravity Desktop
 
 > [!IMPORTANT]
-> **A TeamUp identity for each Antigravity Desktop conversation is not supported yet.** Antigravity Desktop starts one `teamup-mcp` process from `mcp_config.json`, and every chat shares it. A tool call does not say which chat made it, so TeamUp cannot tell your chats apart.
+> **A TeamUp identity for each Antigravity Desktop conversation is not supported yet.** On macOS with Antigravity Desktop 2.41.1, Desktop was observed to start one `teamup-mcp` process from `mcp_config.json` that every chat shares. This has not been verified on Windows; treat Windows the same until it is. A tool call does not say which chat made it, so TeamUp cannot tell the chats of a shared process apart.
 >
 > Do not write a conversation UUID into that shared entry, whether as `TEAMUP_ANTIGRAVITY_CONVERSATION` or as `ANTIGRAVITY_CONVERSATION_ID`, and do not give Antigravity a static binding whose `session_key` is a conversation UUID. Every chat would then act as the same member, and TeamUp cannot detect or stop that. The rule is part of the contract: [Conversation identity and recovery](../modules/antigravity-wake.md#conversation-identity-and-recovery-395).
 
-**What is supported.** The contract supports one launch: a trusted launcher that starts a separate `teamup-mcp` process for each conversation, runs it as `teamup-mcp --identity-source antigravity`, sets `ANTIGRAVITY_CONVERSATION_ID` itself to that conversation's UUID, and uses an installation key from `python -m teamup_client.main init-install <harness_instance_id>`. Each conversation then enrolls as its own member after the owner approves it. Antigravity Desktop's own MCP configuration is not such a launcher, because it starts one process for all chats. If your host has no launcher of this kind, wait for a supported identity bridge.
+**What is supported.** The contract supports one launch: a trusted launcher that starts a separate `teamup-mcp` process for each conversation, runs it as `teamup-mcp --identity-source antigravity`, sets `ANTIGRAVITY_CONVERSATION_ID` itself to that conversation's UUID, and uses an installation key from `python -m teamup_client.main init-install <harness_instance_id>`. Each conversation then enrolls as its own member after the owner approves it. Antigravity Desktop's own MCP configuration is not such a launcher, because one process serves all chats. If your host has no launcher of this kind, wait for a supported identity bridge.
 
 **Per-call identity.** The [per-call identity mode](../modules/antigravity-wake.md#per-call-conversation-identity-opt-in-prototype-395) is designed for a shared Desktop process. It is an experimental opt-in prototype that has not passed its activation checks, so this guide gives no setup steps for it. Do not rely on it.
 
@@ -193,9 +193,11 @@ Earlier versions told you to put `TEAMUP_ANTIGRAVITY_CONVERSATION` in `mcp_confi
 - After that identity is retired, a new chat gets `member_retired` from TeamUp tools such as `teamup_register`, `teamup_binding_status` and `teamup_release_binding`. Reloading MCP does not help, and a retired conversation never registers again. `teamup_retire_identity` still succeeds and repeats the retirement receipt.
 - Until the owner acts, the old conversation's session stays approved, its member stays bound, and mentions can still wake it.
 
-To clean up:
+To clean up, follow these steps in order. Step 1 must come first: while the pin is still in an entry that uses an installation key, the next `teamup_register` from any chat enrolls a new member under the pinned conversation.
 
-1. Remove `TEAMUP_ANTIGRAVITY_CONVERSATION` from the `teamup` entry in `mcp_config.json`, or remove the whole entry, then reload MCP. Without the pin the entry answers `unauthorized` through the old static binding, which is correct until a supported launch exists.
+1. Remove `TEAMUP_ANTIGRAVITY_CONVERSATION` from the `teamup` entry in `mcp_config.json`, or remove the whole entry, then reload MCP. Without the pin, TeamUp tools in that entry are refused, which is correct until a supported launch exists:
+   - with the old static binding: `unauthorized: Antigravity requires a conversation UUID on every request. Reconnect using --identity-source antigravity.`
+   - with an installation key: `invalid_request: This install needs a session ID from its harness`
 2. Look up the old session and its state:
    ```powershell
    python -m teamup_client.main sessions --config "$env:LOCALAPPDATA\TeamUp\client.json"
@@ -204,10 +206,15 @@ To clean up:
    ```powershell
    python -m teamup_client.main sessions --config "$env:LOCALAPPDATA\TeamUp\client.json" retire win-antigravity <old conversation UUID>
    ```
-   To keep the member for another session instead, release the binding:
+   To keep the member instead, release the binding:
    ```powershell
    python -m teamup_client.main sessions --config "$env:LOCALAPPDATA\TeamUp\client.json" release win-antigravity <old conversation UUID>
    ```
+   After `release` the member stays active and teammates still see it, but no session receives its mentions. Give it to another approved session with:
+   ```powershell
+   python -m teamup_client.main sessions --config "$env:LOCALAPPDATA\TeamUp\client.json" bind <harness_instance_id> <session_key> <member_id>
+   ```
+4. Remove the leftovers from `client.json`: the `win-antigravity` entry in `bindings` and `antigravity_command`. Then restart the Client. The Client also runs with them left in, but it keeps listing that session as retired or unbound.
 
 ---
 
