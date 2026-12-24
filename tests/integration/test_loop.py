@@ -15,6 +15,7 @@ from mcp.client.stdio import stdio_client
 
 from tests._env import (
     PROCESS_START_TIMEOUT,
+    allow,
     assert_isolated_drivers,
     isolated_client_config,
     minimal_env,
@@ -113,7 +114,7 @@ def _child_log_tail(child):
 
 
 def wait_for(predicate, child=None, timeout=15):
-    deadline = time.monotonic() + timeout
+    deadline = time.monotonic() + allow(timeout)
     while time.monotonic() < deadline:
         if child and child.poll() is not None:
             raise AssertionError(
