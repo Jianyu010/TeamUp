@@ -1376,6 +1376,214 @@ def test_an_acl_that_cannot_be_read_in_full_is_refused(raw):
     assert failure.value.category == "private_path_acl_unavailable"
 
 
+ADMINISTRATORS = bytes.fromhex("01020000000000052000000020020000")
+FULL, WRITE, READ = 0x1F01FF, 0x2, 0x1200A9
+CONDITION = b"artx" + bytes(8)
+
+
+def _object_ace(kind, flags, mask, sid, *, object_type=None, inherited_type=None, data=b""):
+    """An object entry: the SID follows a flags field and up to two GUIDs."""
+    present = (1 if object_type else 0) | (2 if inherited_type else 0)
+    body = (
+        struct.pack("<II", mask, present)
+        + (object_type or b"") + (inherited_type or b"") + sid + data
+    )
+    return struct.pack("<BBH", kind, flags, 4 + len(body)) + body
+
+
+def _granting_aces(mask, sid):
+    """Every kind of allow entry (#707), by name."""
+    guid, other = bytes(range(16)), bytes(range(16, 32))
+    return {
+        "plain": _ace(0, 0, mask, sid),
+        "object": _object_ace(5, 0, mask, sid),
+        "object-type": _object_ace(5, 0, mask, sid, object_type=guid),
+        "object-inherited-type": _object_ace(5, 0, mask, sid, inherited_type=guid),
+        "object-both-types": _object_ace(
+            5, 0, mask, sid, object_type=guid, inherited_type=other
+        ),
+        "conditional": _ace(9, 0, mask, sid + CONDITION),
+        "conditional-object": _object_ace(11, 0, mask, sid, data=CONDITION),
+        "conditional-object-both-types": _object_ace(
+            11, 0, mask, sid, object_type=guid, inherited_type=other, data=CONDITION
+        ),
+    }
+
+
+GRANTING_NAMES = list(_granting_aces(0, USERS))
+
+
+@pytest.mark.parametrize("name", GRANTING_NAMES)
+def test_every_kind_of_allow_entry_is_read_with_its_mask_and_sid(name):
+    ace = _granting_aces(WRITE, USERS)[name]
+    assert private_paths._acl_entries(_acl(ace)) == [(ace[0], 0, WRITE, USERS)]
+
+
+@pytest.mark.parametrize("name", GRANTING_NAMES)
+def test_a_parent_is_refused_for_any_kind_of_grant_to_a_broad_group(name):
+    owner = _ace(0, 0x13, FULL, ADMINISTRATORS)
+    with pytest.raises(PrivatePathError) as failure:
+        private_paths._require_parent_acl(
+            private_paths._acl_entries(_acl(owner, _granting_aces(WRITE, USERS)[name]))
+        )
+    assert failure.value.category == "private_path_acl_unsafe"
+    # The same entry is harmless when it only lets the group read, or names
+    # an account that is not a broad group.
+    for harmless in (_granting_aces(READ, USERS), _granting_aces(FULL, ADMINISTRATORS)):
+        private_paths._require_parent_acl(
+            private_paths._acl_entries(_acl(owner, harmless[name]))
+        )
+
+
+def test_a_guid_is_never_read_as_the_account_of_an_object_entry():
+    # These sixteen bytes are a GUID here, and would be Administrators as a SID.
+    ace = _object_ace(5, 0, WRITE, USERS, object_type=ADMINISTRATORS)
+    entries = private_paths._acl_entries(_acl(ace))
+    assert entries == [(5, 0, WRITE, USERS)]
+    with pytest.raises(PrivatePathError) as failure:
+        private_paths._require_parent_acl(entries)
+    assert failure.value.category == "private_path_acl_unsafe"
+
+
+@pytest.mark.parametrize("raw", [
+    _acl(_object_ace(5, 0, WRITE, b"")),
+    _acl(struct.pack("<BBHIH", 5, 0, 10, WRITE, 0)),
+    _acl(struct.pack("<BBHII", 5, 0, 12 + len(USERS), WRITE, 1) + USERS),
+    _acl(_object_ace(11, 0, WRITE, USERS[:-4], inherited_type=bytes(16))),
+    _acl(_ace(9, 0, WRITE, USERS[:-4])),
+], ids=[
+    "object-without-sid", "object-with-cut-flags", "object-with-missing-guid",
+    "conditional-object-with-cut-sid", "conditional-with-cut-sid",
+])
+def test_an_allow_entry_that_cannot_be_read_in_full_is_refused(raw):
+    with pytest.raises(PrivatePathError) as failure:
+        private_paths._acl_entries(raw)
+    assert failure.value.category == "private_path_acl_unavailable"
+
+
+@pytest.mark.parametrize("kind", [4, 17, 18, 19, 20, 21, 22, 255])
+def test_a_parent_with_an_entry_of_an_unknown_kind_is_refused(kind):
+    # It is refused even though it names nobody and grants nothing readable.
+    unknown = struct.pack("<BBHI", kind, 0, 8, 0)
+    with pytest.raises(PrivatePathError) as failure:
+        private_paths._require_parent_acl(private_paths._acl_entries(_acl(unknown)))
+    assert failure.value.category == "private_path_acl_unsafe"
+
+
+# Deny entries are 1, 6, 10 and 12; the rest only audit or raise an alarm.
+NOT_GRANTING = [1, 6, 10, 12, 2, 3, 7, 8, 13, 14, 15, 16]
+
+
+@pytest.mark.parametrize("kind", NOT_GRANTING)
+def test_a_deny_or_audit_entry_on_a_parent_is_not_a_grant(kind):
+    entry = _ace(kind, 0, FULL, USERS)
+    assert private_paths._acl_entries(_acl(entry)) == [(kind, 0, 0, b"")]
+    private_paths._require_parent_acl(private_paths._acl_entries(_acl(entry)))
+
+
+@pytest.mark.parametrize("kind", NOT_GRANTING)
+def test_a_deny_or_audit_entry_never_excuses_a_grant(kind):
+    # No entry is weighed against another, whichever comes first.
+    entry, grant = _ace(kind, 0, FULL, USERS), _ace(0, 0, WRITE, USERS)
+    for acl in (_acl(entry, grant), _acl(grant, entry)):
+        with pytest.raises(PrivatePathError) as failure:
+            private_paths._require_parent_acl(private_paths._acl_entries(acl))
+        assert failure.value.category == "private_path_acl_unsafe"
+
+
+def test_a_parent_with_no_entry_for_a_broad_group_is_accepted():
+    private_paths._require_parent_acl(private_paths._acl_entries(_acl()))
+    private_paths._require_parent_acl(private_paths._acl_entries(_acl(
+        _ace(0, 0x13, FULL, ADMINISTRATORS), _ace(0, 0x13, READ, USERS),
+    )))
+
+
+def _set_dacl(path, sddl):
+    """Replace a folder's permission entries; icacls cannot write a conditional one."""
+    import ctypes
+    from ctypes import wintypes
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(wintypes.ULONG),
+    ]
+    advapi32.GetSecurityDescriptorDacl.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(wintypes.BOOL),
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.BOOL),
+    ]
+    advapi32.SetNamedSecurityInfoW.argtypes = [
+        wintypes.LPCWSTR, ctypes.c_int, wintypes.DWORD, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    advapi32.SetNamedSecurityInfoW.restype = wintypes.DWORD
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+    descriptor = ctypes.c_void_p()
+    assert advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        sddl, 1, ctypes.byref(descriptor), None
+    ), f"winerror={ctypes.get_last_error()}"
+    try:
+        present, defaulted, acl = wintypes.BOOL(), wintypes.BOOL(), ctypes.c_void_p()
+        assert advapi32.GetSecurityDescriptorDacl(
+            descriptor, ctypes.byref(present), ctypes.byref(acl), ctypes.byref(defaulted)
+        ) and present.value and acl
+        # The DACL alone, protected so that only these entries remain.
+        status = advapi32.SetNamedSecurityInfoW(
+            str(path), 1, 0x00000004 | 0x80000000, None, None, acl, None
+        )
+        assert status == 0, f"winerror={status}"
+    finally:
+        kernel32.LocalFree(descriptor)
+
+
+def _dacl_kinds(path):
+    """The kind of each permission entry now on ``path``."""
+    import ctypes
+
+    descriptor, dacl = ctypes.c_void_p(), ctypes.c_void_p()
+    status = private_paths._advapi32.GetNamedSecurityInfoW(
+        str(path), 1, 0x00000004, None, None, ctypes.byref(dacl), None,
+        ctypes.byref(descriptor),
+    )
+    assert status == 0 and dacl and descriptor, f"winerror={status}"
+    try:
+        return [entry[0] for entry in private_paths._acl_at(dacl)]
+    finally:
+        private_paths._kernel32.LocalFree(descriptor)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows ACL")
+@pytest.mark.parametrize("group", ["S-1-1-0", "S-1-5-11", "S-1-5-32-545"])
+def test_a_parent_with_a_conditional_grant_to_a_broad_group_is_refused(tmp_path, group):
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    private = create_private_directory(parent / "private")
+    private_paths._windows_ancestry(private)
+
+    # The current user, SYSTEM and Administrators keep full control throughout.
+    safe = f"D:P(A;OICI;FA;;;{private_paths._current_sid_string()})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+    condition = "(Member_of {SID(BA)})"
+    # A conditional denial of adding files, and a conditional grant of reading,
+    # let the group change nothing.
+    _set_dacl(
+        parent,
+        f"{safe}(XD;;0x6;;;{group};{condition})(XA;;FR;;;{group};{condition})",
+    )
+    assert sorted(_dacl_kinds(parent)) == [0, 0, 0, 9, 10]
+    private_paths._windows_ancestry(private)
+
+    _set_dacl(parent, f"{safe}(XA;;FW;;;{group};{condition})")
+    assert sorted(_dacl_kinds(parent)) == [0, 0, 0, 9]
+    with pytest.raises(PrivatePathError) as failure:
+        private_paths._windows_ancestry(private)
+    assert failure.value.category == "private_path_acl_unsafe"
+
+    _set_dacl(parent, safe)
+    private_paths._windows_ancestry(private)
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows ACL")
 def test_the_binary_owner_matches_the_text_form(tmp_path):
     text = private_paths._current_sid_string()

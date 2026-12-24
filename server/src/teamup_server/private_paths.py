@@ -57,6 +57,12 @@ class PrivatePathError(Exception):
 # reads each ACL in one piece, because a Windows call per entry is slow under load.
 _ACCESS_ALLOWED_ACE_TYPE = 0
 _ACCESS_DENIED_ACE_TYPE = 1
+# Object entries keep a flags field and up to two GUIDs before the SID.
+_OBJECT_ALLOW_ACE_TYPES = frozenset({5, 11})
+# Plain, object, conditional and conditional object entries all grant access.
+_ALLOW_ACE_TYPES = frozenset({_ACCESS_ALLOWED_ACE_TYPE, 9}) | _OBJECT_ALLOW_ACE_TYPES
+# Deny entries (1, 6, 10, 12) and audit or alarm entries grant nothing.
+_NOT_GRANTING_ACE_TYPES = frozenset({1, 6, 10, 12, 2, 3, 7, 8, 13, 14, 15, 16})
 _SID_MAX_PARTS = 15
 
 
@@ -80,8 +86,9 @@ def _read_sid(raw: bytes) -> bytes:
 def _acl_entries(raw: bytes) -> list[tuple[int, int, int, bytes]]:
     """The type, flags, mask and SID of each entry in a binary ACL.
 
-    Only access-allowed entries have a mask and SID here. An ACL that cannot be
-    read in full is refused.
+    Only entries that grant access have a mask and SID here, whatever their
+    type; any other entry has neither. An ACL that cannot be read in full is
+    refused.
     """
     if len(raw) < 8:
         raise PrivatePathError("private_path_acl_unavailable")
@@ -95,14 +102,42 @@ def _acl_entries(raw: bytes) -> list[tuple[int, int, int, bytes]]:
         entry = raw[offset : offset + size]
         if size < 4 or len(entry) != size:
             raise PrivatePathError("private_path_acl_unavailable")
-        if kind in (_ACCESS_ALLOWED_ACE_TYPE, _ACCESS_DENIED_ACE_TYPE):
-            sid = _read_sid(entry[8:])
-        if kind == _ACCESS_ALLOWED_ACE_TYPE:
+        if kind in _ALLOW_ACE_TYPES:
+            start = 8
+            if kind in _OBJECT_ALLOW_ACE_TYPES:
+                if size < 12:
+                    raise PrivatePathError("private_path_acl_unavailable")
+                present = int.from_bytes(entry[8:12], "little")
+                start = 12 + 16 * bool(present & 1) + 16 * bool(present & 2)
+            # A conditional entry keeps its condition after the SID.
+            sid = _read_sid(entry[start:])
             entries.append((kind, flags, int.from_bytes(entry[4:8], "little"), sid))
         else:
+            if kind == _ACCESS_DENIED_ACE_TYPE:
+                _read_sid(entry[8:])
             entries.append((kind, flags, 0, b""))
         offset += size
     return entries
+
+
+_DANGEROUS_ACCESS = 0x2 | 0x4 | 0x40 | 0x10000 | 0x40000 | 0x80000
+# Everyone, Authenticated Users and Users.
+_UNTRUSTED_SIDS = frozenset(map(_sid_bytes, ("S-1-1-0", "S-1-5-11", "S-1-5-32-545")))
+
+
+def _require_parent_acl(entries: list[tuple[int, int, int, bytes]]) -> None:
+    """Refuse a parent folder whose entries may let a broad group change it.
+
+    Each entry is judged alone. A condition is not evaluated, so a conditional
+    grant counts as a grant, and a deny entry never excuses one. An entry of a
+    type this module does not know is refused, because it may grant access.
+    """
+    for kind, _, mask, sid in entries:
+        if kind in _ALLOW_ACE_TYPES:
+            if sid in _UNTRUSTED_SIDS and mask & _DANGEROUS_ACCESS:
+                raise PrivatePathError("private_path_acl_unsafe")
+        elif kind not in _NOT_GRANTING_ACE_TYPES:
+            raise PrivatePathError("private_path_acl_unsafe")
 
 
 def _posix_private(path: Path, *, directory: bool) -> None:
@@ -179,9 +214,6 @@ if sys.platform == "win32":
     _FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
     _FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
     _INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
-    _DANGEROUS_ACCESS = 0x2 | 0x4 | 0x40 | 0x10000 | 0x40000 | 0x80000
-    # Everyone, Authenticated Users and Users.
-    _UNTRUSTED_SIDS = frozenset(map(_sid_bytes, ("S-1-1-0", "S-1-5-11", "S-1-5-32-545")))
 
     class _SID_AND_ATTRIBUTES(ctypes.Structure):
         _fields_ = [("Sid", ctypes.c_void_p), ("Attributes", wintypes.DWORD)]
@@ -370,13 +402,7 @@ if sys.platform == "win32":
                     ctypes.byref(defaulted),
                 ) or not present.value or not acl:
                     raise PrivatePathError("private_path_acl_unsafe")
-                for kind, _, mask, sid in _acl_at(acl):
-                    if (
-                        kind == _ACCESS_ALLOWED_ACE_TYPE
-                        and sid in _UNTRUSTED_SIDS
-                        and mask & _DANGEROUS_ACCESS
-                    ):
-                        raise PrivatePathError("private_path_acl_unsafe")
+                _require_parent_acl(_acl_at(acl))
             finally:
                 _kernel32.LocalFree(descriptor)
             parent = parent.parent
