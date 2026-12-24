@@ -13,7 +13,7 @@ from tests.scenarios.weekly import run as run_module
 from tests.scenarios.weekly.agents import OpencodeAgent, Spec
 from tests.scenarios.weekly.binding_swap import verify_task_handoff
 from tests.scenarios.weekly.run import Failure, Run
-from tests.scenarios.weekly.scenarios import notice_refers_to_task
+from tests.scenarios.weekly.scenarios import directed_notices, notice_refers_to_task
 from tests.scenarios.weekly.stack import Developer, Stack, _decode_frame, wait_until
 
 ROOM = "8f0e6a0e-5b0b-4b6f-9e4f-1a9c0e5b2d31"
@@ -94,6 +94,77 @@ def test_unrelated_notices_are_allowed():
     }
     assert not refers(at_risk)
     assert not refers(None)
+
+
+def arrival(member, room=ROOM, event_id=5):
+    return {
+        "event_id": event_id,
+        "kind": "member_joined",
+        "room_id": room,
+        "member_id": member,
+        "role_description": "Observer",
+    }
+
+
+ASSIGNMENT = {"event_id": 20, "room_id": ROOM, "message_id": 4, "sender_member_id": "a"}
+
+
+def directed(notices):
+    return directed_notices(notices, room_id=ROOM, joiners={"b", "d"})
+
+
+def test_room_arrivals_do_not_count_as_directed_notices():
+    # WE-06 reads the Reviewer's notices: two teammates joined after it, then the
+    # assignment mentioned it. Only the mention is directed at the Reviewer.
+    assert directed([arrival("d"), arrival("b", event_id=8), ASSIGNMENT]) == [
+        ASSIGNMENT
+    ]
+    assert directed([arrival("d")]) == []
+
+
+def test_a_second_or_foreign_notice_is_still_directed():
+    again = ASSIGNMENT | {"event_id": 21}
+    other = {"event_id": 22, "room_id": ROOM, "message_id": 5, "sender_member_id": "d"}
+    assert directed([ASSIGNMENT, again]) == [ASSIGNMENT, again]
+    assert directed([arrival("d"), ASSIGNMENT, other]) == [ASSIGNMENT, other]
+
+
+def test_only_this_rooms_first_arrival_of_an_expected_joiner_is_set_aside():
+    elsewhere = arrival("d", room=OTHER)
+    stranger = arrival("z")
+    repeat = arrival("d", event_id=9)
+    assert directed([elsewhere, stranger]) == [elsewhere, stranger]
+    assert directed([arrival("d"), repeat]) == [repeat]
+    assert directed([{"kind": "member_left", "room_id": ROOM, "member_id": "d"}]) != []
+
+
+def test_an_arrival_that_carries_message_content_is_still_directed():
+    for extra in ({"message_id": 4}, {"text": "hello"}, {"sender_member_id": "d"}):
+        loaded = arrival("d") | extra
+        assert directed([loaded]) == [loaded], extra
+    partial = {"kind": "member_joined", "room_id": ROOM, "member_id": "d"}
+    assert directed([partial]) == [partial]
+
+
+def test_mcp_launch_follows_the_profile_as_written(tmp_path):
+    developer = Developer(tmp_path, "A", 1)
+
+    def launch():
+        args, env = developer.mcp_args(), developer.mcp_environment()
+        source = args[-1] if "--identity-source" in args else None
+        return source, env.get("CLAUDE_CODE_SESSION_ID")
+
+    # A DSH endpoint (Windows) identifies itself through TEAMUP_DSH_SESSION instead.
+    dsh = bool(developer.endpoint.dsh)
+    static = (None, None) if dsh else ("standalone", None)
+    install = (None, None) if dsh else ("claude-code", developer.endpoint.session_id)
+
+    assert launch() == static
+    developer.sign_in_installation("account")
+    assert launch() == install
+    config = json.loads(developer.config_path.read_text())
+    developer.config_path.write_text(json.dumps(config | {"installs": []}))
+    assert launch() == static
 
 
 def test_non_object_json_frames_are_recorded_as_other():

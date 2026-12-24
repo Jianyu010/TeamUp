@@ -108,7 +108,7 @@ Paths below are relative to `tests/contract/backend_parity/`. `test_gate.py` rea
 | native | migration | `test_release_migration.py::test_v1[native-migration]` | `test_release_migration.py::test_negative[native-migration]` |
 | native | crash_recovery | `test_release_crash_recovery.py::test_v1[native-crash_recovery]` | `test_release_crash_recovery.py::test_negative[native-crash_recovery]` |
 
-For private-room shares, `private_denied` checks all four Console share requests (list, create, revoke and redeem) with the private path disabled. Each returns `private_transport_unavailable` and no request reaches the Server. When private operations are disabled, the Native Console hides every session, so the denial case uses a well-formed unavailable session. Valid share requests are refused before dispatch without disclosing the identity's existence.
+For private-room shares, `private_denied` checks all four Console share requests (list, create, revoke and redeem) with the private path disabled. Each returns `private_transport_unavailable` and no share request reaches the Server. The test profile holds a saved account token, so its Console makes the [account-session check](../modules/client-console.md#answer-order-for-a-checked-write) first; the negative case leaves that check unanswered and expects the same refusal. When private operations are disabled, the Native Console hides every session, so the denial case uses a well-formed unavailable session. Valid share requests are refused before dispatch without disclosing the identity's existence.
 
 ## Fixture isolation gate
 

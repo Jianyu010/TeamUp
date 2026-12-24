@@ -66,6 +66,14 @@
         <button id="back-to-workspace" type="button" hidden>Back to Workspace</button>
         <p id="sign-in-status" role="status"></p>
       </form>
+      <div id="restore-steps" data-testid="restore-steps" hidden>
+        <h2>Session revoked</h2>
+        <p>The TeamUp Server revoked this account's session. This Console cannot sign in by itself.</p>
+        <ol>
+          <li>Run <code>teamup-client login</code> again on this computer.</li>
+          <li>Restart <code>teamup-client serve</code>.</li>
+        </ol>
+      </div>
     </section>
 
     <div id="stage" class="stage" data-page="workspace" hidden>
