@@ -8,8 +8,6 @@ import asyncio
 import json
 import sys
 from contextlib import asynccontextmanager, suppress
-from pathlib import Path
-from tempfile import TemporaryDirectory
 
 import httpx
 from teamup_client import main as client_main
@@ -17,6 +15,7 @@ from teamup_client._upstream import Upstream
 from teamup_server.collaboration import Collaboration
 from teamup_server.main import create_app
 
+from tests._env import short_socket_dir
 from tests._private import private_data_dir
 
 A = "https://teamup.test"
@@ -104,9 +103,8 @@ def run(tmp_path, monkeypatch, scenario):
     if sys.platform == "win32":
         asyncio.run(main(private_data_dir(tmp_path) / "client.sock"))
         return
-    # A short directory keeps the Client's Unix socket path within the address limit.
-    with TemporaryDirectory(dir="/tmp") as directory:
-        asyncio.run(main(Path(directory) / "client.sock"))
+    with short_socket_dir() as directory:
+        asyncio.run(main(directory / "client.sock"))
 
 
 def test_a_live_workspace_keeps_its_server_and_a_sign_in_sends_nothing_elsewhere(tmp_path, monkeypatch):

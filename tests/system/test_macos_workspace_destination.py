@@ -14,8 +14,6 @@ every platform in tests/system/test_console_destination_sign_in.py.
 import asyncio
 import json
 from contextlib import asynccontextmanager, suppress
-from pathlib import Path
-from tempfile import TemporaryDirectory
 
 import httpx
 import pytest
@@ -23,6 +21,8 @@ from teamup_client import main as client_main
 from teamup_client._upstream import Upstream
 from teamup_server.collaboration import Collaboration
 from teamup_server.main import create_app
+
+from tests._env import short_socket_dir
 
 A = "https://teamup.test"
 B = "https://other.test"
@@ -111,8 +111,8 @@ def run(tmp_path, monkeypatch, scenario):
     async def main(socket_path):
         await scenario(Desk(tmp_path, monkeypatch, socket_path))
 
-    with TemporaryDirectory(dir="/tmp") as directory:
-        asyncio.run(main(Path(directory) / "client.sock"))
+    with short_socket_dir() as directory:
+        asyncio.run(main(directory / "client.sock"))
 
 
 def test_a_typed_sign_in_for_a_kept_workspace_goes_to_its_server_or_nowhere(tmp_path, monkeypatch):
