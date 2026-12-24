@@ -432,6 +432,19 @@ class Coordinator:
             result = await self._upstream.request(
                 operation.verb, path, binding.member_token, body=fields or None
             )
+        if (
+            method == "list_tasks"
+            and "inactive_for" in fields
+            and (
+                not isinstance(result, dict)
+                or result.get("inactive_for") != fields["inactive_for"]
+            )
+        ):
+            # A Server without the filter ignores it and returns every open task.
+            raise ClientError(
+                "unsupported_capability",
+                "The Server does not filter tasks by inactivity; upgrade the Server.",
+            )
         return result
 
     async def _check_retirement(self, session):

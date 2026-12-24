@@ -20,7 +20,12 @@ async def interrupt(app, agent, request, before):
             terminate(app.server.proc)
         finally:
             pause.release.set()
-        assert (await sending).isError
+        lost = await sending
+        # The dead Client can only report itself unreachable, at either kill
+        # point. That never proves the command was unsent (mcp-client-v1.md).
+        assert lost.isError and lost.content[0].text.startswith(
+            "unavailable: TeamUp Client is unavailable"
+        ), lost.content
     app.server.restart()
     assert len(app.relay.calls(COMMANDS, "POST")) == count + int(not before)
     return count
@@ -97,9 +102,12 @@ async def deny_replay(app):
     async with app.client.agent() as agent:
         retry = await agent.call_tool("teamup_create_task", request)
         assert retry.isError, retry.content
-        assert retry.content[0].text.startswith(
-            ("command_blocked:", "command_outcome_unknown:", "board_changed:")
-        ), retry.content
+        # The Client died after marking the dispatch, so it cannot know the
+        # command was unsent. A later denial must keep it unknown, never
+        # `command_blocked`, which would tell the caller nothing was sent.
+        assert retry.content[0].text.startswith("command_outcome_unknown:"), (
+            retry.content
+        )
         assert not app.tasks()
 
 

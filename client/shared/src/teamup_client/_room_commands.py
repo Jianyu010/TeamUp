@@ -37,6 +37,8 @@ RETRY_KEYS = {
     "record_task_progress": "client_progress_id",
 }
 TASKS = {"create_task", "join_task", "record_task_progress", "finish_task"}
+# Finish parameters added by task outcomes (room-tasks.md#finish-input).
+FINISH_FIELDS = ("outcome", "outcome_reason", "expected_version")
 RECEIPT_FIELDS = {
     **{
         kind: {
@@ -173,6 +175,12 @@ def _intent_parameters(kind: str, supplied: dict) -> dict:
             fields["assignment"] = {
                 key: value for key, value in assignment.items() if value is not None
             }
+    elif kind == "finish_task":
+        # An unset field is omitted, never null: a plain finish keeps the intent and
+        # the wire form it had before outcomes existed.
+        for key in FINISH_FIELDS:
+            if fields.get(key) is None:
+                fields.pop(key, None)
     elif kind == "create_room":
         fields.setdefault("history_policy", "since_joining")
     elif kind == "handoff_leadership":
@@ -193,6 +201,13 @@ def _blocked(command: StoredCommand) -> ClientError:
         )
     return ClientError(
         "command_blocked", "The room command was blocked before dispatch"
+    )
+
+
+def _outcomes_unsupported() -> ClientError:
+    return ClientError(
+        "unsupported_capability",
+        "The Server does not record task outcomes; upgrade the Server.",
     )
 
 
@@ -304,7 +319,7 @@ class RoomCommands[ActiveBinding: Binding]:
         if not queue:
             return
         try:
-            generation, supported = await self._capabilities(binding)
+            generation, supported, task_outcomes = await self._capabilities(binding)
         except ClientError:
             return
         if generation is None:
@@ -323,6 +338,14 @@ class RoomCommands[ActiveBinding: Binding]:
                     continue
                 kind = command.request["kind"]
                 if kind not in supported:
+                    continue
+                if (
+                    kind == "finish_task"
+                    and not task_outcomes
+                    and any(key in command.request["parameters"] for key in FINISH_FIELDS)
+                ):
+                    # The Server no longer records outcomes: end the close, never send it.
+                    self._refuse_stored_close(command)
                     continue
                 try:
                     membership = (
@@ -378,12 +401,22 @@ class RoomCommands[ActiveBinding: Binding]:
                 raise _blocked(command)
         pending = self._store.pending_command(scope)
         try:
-            generation, commands = await self._capabilities(binding)
+            generation, commands, task_outcomes = await self._capabilities(binding)
         except ClientError as exc:
             if command is not None:
                 self._block_if_denied(command, exc)
                 raise _blocked(command) from None
             raise
+        if (
+            kind == "finish_task"
+            and not task_outcomes
+            and any(key in fields for key in FINISH_FIELDS)
+        ):
+            # Never fall back to a plain finish: that would turn a close as stale
+            # into what reads as a completion.
+            if command is not None:
+                raise self._refuse_stored_close(command)
+            raise _outcomes_unsupported()
         if kind not in commands or generation is None:
             if command is not None:
                 raise _blocked(command)
@@ -489,14 +522,14 @@ class RoomCommands[ActiveBinding: Binding]:
         self._check_binding(binding)
         return result
 
-    async def _capabilities(self, binding: ActiveBinding) -> tuple[str | None, list]:
+    async def _capabilities(self, binding: ActiveBinding) -> tuple[str | None, list, bool]:
         try:
             result = await self._read(binding, "/sync/capabilities")
         except ClientError as exc:
             if exc.code != "not_found":
                 raise
             self._check_binding(binding)
-            return None, []
+            return None, [], False
         generation = result.get("server_generation")
         commands = result.get("commands", [])
         if (
@@ -507,7 +540,7 @@ class RoomCommands[ActiveBinding: Binding]:
             or not all(is_string(kind, 64) for kind in commands)
         ):
             raise unavailable()
-        return generation, commands
+        return generation, commands, result.get("task_outcomes") is True
 
     async def _membership(
         self, binding: ActiveBinding, room_id: str, generation: str
@@ -597,6 +630,24 @@ class RoomCommands[ActiveBinding: Binding]:
         raise ClientError("command_pending", "The room has an unresolved command")
 
     _capture = staticmethod(capture_context)
+
+    def _refuse_stored_close(self, command: StoredCommand) -> ClientError:
+        """End a stored finish that the Server can no longer record, without sending it.
+
+        A close that was never dispatched is recorded as refused, so the room's queue
+        moves on and the same request can start afresh once the Server records
+        outcomes. One that was dispatched may have committed: it is blocked, and its
+        caller is told the outcome is unknown. So is the caller that loses the claim
+        to another Client process, which may be sending the command: this process
+        then writes nothing and leaves the command to the one that holds it.
+        """
+        if command.attempts:
+            self._store.block_command(command.operation_id)
+            return _blocked(command)
+        if not self._store.mark_command_dispatch(command):
+            return ClientError("command_outcome_unknown", "The room command outcome is unknown")
+        self._store.reject_command(command.operation_id, "unsupported_capability")
+        return _outcomes_unsupported()
 
     def _block_if_denied(self, command: StoredCommand, failure: ClientError) -> None:
         if failure.code != "unavailable":
