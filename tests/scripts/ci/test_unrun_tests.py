@@ -322,10 +322,17 @@ def test_a_file_named_like_a_test_that_no_job_collects_fails(tmp_path, file, pro
     assert issue.startswith(f"{file} {problem}")
 
 
-def test_the_local_full_check_runs_the_linux_unit_paths():
-    """scripts/ci/check.py --full and 3 · Linux UT name the same pytest paths."""
+def test_the_local_full_check_runs_the_linux_job_paths():
+    """scripts/ci/check.py --full names the pytest paths of 3 · Linux UT and 3 · Linux ST."""
     workflow = (ROOT / ".github/workflows/pr.yml").read_text(encoding="utf-8")
-    job = workflow.split("\n  linux-ut:\n", 1)[1].split("\n  linux-st:\n", 1)[0]
-    (linux,) = [run for run in unrun_tests.runs(job) if run.kind == unrun_tests.PYTHON]
-    local = next(args for args in check.commands(True) if "--cov" in args)
-    assert [arg for arg in local if arg.startswith("tests/")] == linux.paths
+    local = [
+        [arg for arg in args if arg.startswith("tests/")] for args in check.commands(True)[3:]
+    ]
+    for job, following, paths in zip(
+        ("linux-ut", "linux-st"), ("linux-st", "linux-st-cross"), local, strict=False
+    ):
+        text = workflow.split(f"\n  {job}:\n", 1)[1].split(f"\n  {following}:\n", 1)[0]
+        (run,) = [run for run in unrun_tests.runs(text) if run.kind == unrun_tests.PYTHON]
+        assert run.paths == paths, job
+    # The unit job is at its time limit, so the newly run tests are in the other one.
+    assert local[0] == ["tests/server", "tests/client/shared", "tests/scripts/ci"]

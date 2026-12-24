@@ -13,8 +13,8 @@ def commands(full: bool) -> list[list[str]]:
     checks = [["ruff", "check", "."], ["mypy"], ["pytest", "-q", "tests/test_boundaries.py"]]
     if full:
         for suite in (
-            "tests/server tests/client/shared tests/client/windows-wsl tests/scripts --cov",
-            "tests/integration tests/plugin/mcp",
+            "tests/server tests/client/shared tests/scripts/ci --cov",
+            "tests/integration tests/plugin/mcp tests/client/windows-wsl tests/scripts/ops",
             "tests/system",
             "tests/contract",
             "tests/install",
