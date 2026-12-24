@@ -1,5 +1,5 @@
 const { app, BrowserWindow, dialog, Menu, protocol, safeStorage, session } = require("electron");
-const { join } = require("node:path");
+const { join, resolve } = require("node:path");
 const { mkdirSync } = require("node:fs");
 const { CONSOLE_URL } = require("./console-protocol.cjs");
 const { nativeSettings, connectionHandler } = require("./native-settings.cjs");
@@ -20,7 +20,9 @@ const workspaces = new Workspaces(async () => {
 }, (profile, request, target, expectedMember, attachment) => clients.call(profile, request, target, expectedMember, attachment));
 
 app.setName("TeamUp");
-const userData = join(app.getPath("appData"), "TeamUpNativeDesktop");
+// The --user-data-dir switch isolates a run from the user's own desktop state.
+const requested = app.commandLine.getSwitchValue("user-data-dir");
+const userData = requested ? resolve(requested) : join(app.getPath("appData"), "TeamUpNativeDesktop");
 mkdirSync(userData, { recursive: true });
 app.setPath("userData", userData);
 protocol.registerSchemesAsPrivileged([{
