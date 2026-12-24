@@ -29,9 +29,16 @@ WINDOWS = sys.platform == "win32"
 
 # The command refuses to run on Windows (see test_windows_hosts_are_refused). Its
 # logic below that refusal is tested on every platform through ``command.execute``.
-# Only tests that need one of these two POSIX facilities are skipped on Windows.
+# Only tests that need a POSIX facility are skipped on Windows, each for its reason.
 posix_modes = pytest.mark.skipif(
     WINDOWS, reason="needs POSIX file mode bits, which Windows does not have"
+)
+private_key = pytest.mark.skipif(
+    WINDOWS,
+    reason=(
+        "expects the certificate stage to accept the key file, and the stage refuses a "
+        "world-readable key by POSIX mode bits, which every Windows file fails"
+    ),
 )
 
 
@@ -191,6 +198,7 @@ def stage_codes(report):
 # --- Acceptance 1 and 2: one configuration, the address to share, trust, no secrets ---
 
 
+@private_key
 def test_healthy_deployment_prints_the_address_trust_and_each_stage(deployment, capsys, pki):
     with healthy(deployment) as (port, upstream):
         code, out, err = deployment.run(capsys)
@@ -231,6 +239,7 @@ def test_default_port_is_443_and_the_origin_matches_the_client_form(deployment):
         assert server_origin(origin) == origin
 
 
+@private_key
 def test_public_ca_is_reported_and_verified_against_the_system_store(deployment, capsys):
     with healthy(deployment):
         deployment.write(TEAMUP_HTTPS_TRUST="public-ca", TEAMUP_TLS_CA=None)
@@ -399,6 +408,7 @@ def test_windows_hosts_are_refused(deployment, capsys, monkeypatch):
 # --- Acceptance 3 and 4: backend and listener checked separately, loud failures ---
 
 
+@private_key
 def test_healthy_backend_behind_blocked_ingress(deployment, capsys):
     with backend() as upstream:
         deployment.write(TEAMUP_HTTPS_PORT=free_port(), TEAMUP_UPSTREAM_PORT=upstream)
@@ -459,6 +469,7 @@ def invalid_tls(pki, kind):
     return write_pair(directory, kind, leaf(authority("Another CA"))), "certificate_untrusted"
 
 
+@private_key
 @pytest.mark.parametrize("kind", ["expired", "not_yet_valid", "wrong_name", "unknown_ca"])
 def test_an_invalid_certificate_fails_on_disk_and_on_the_listener(deployment, capsys, pki, kind):
     (certificate, key), expected = invalid_tls(pki, kind)
@@ -477,6 +488,7 @@ def test_an_invalid_certificate_fails_on_disk_and_on_the_listener(deployment, ca
     assert f"listener     FAILED  {expected}" in out
 
 
+@private_key
 def test_a_certificate_that_only_lax_verification_accepts_fails(deployment, capsys, pki):
     """Python 3.13 Clients verify strictly; the check does so on every Python version."""
     certificate, key = write_pair(
@@ -491,6 +503,7 @@ def test_a_certificate_that_only_lax_verification_accepts_fails(deployment, caps
     assert stage_codes(report)["listener"] == "certificate_invalid"
 
 
+@private_key
 def test_a_listener_serving_another_certificate_is_named(deployment, capsys, pki):
     other_certificate, other_key = write_pair(pki["dir"], "older", leaf(pki["ca"]))
     with healthy(deployment, certificate=other_certificate, key=other_key):
@@ -541,6 +554,7 @@ def test_a_world_readable_key_fails_and_a_group_readable_key_passes(deployment, 
     assert stage_codes(world)["certificate"] == "key_world_readable"
 
 
+@private_key
 def test_an_unreadable_certificate_or_ca_file_is_named(deployment, capsys, pki, tmp_path):
     missing = tmp_path / "absent.pem"
     with healthy(deployment):
@@ -608,6 +622,7 @@ def test_backend_failures_are_reported_apart_from_the_listener(deployment, capsy
     assert stage_codes(foreign)["backend"] == "backend_not_teamup"
 
 
+@private_key
 def test_an_unversioned_server_passes_with_the_weaker_route_strength(deployment, capsys):
     with healthy(deployment, version_body=json.dumps({"version": None}).encode()):
         code, report = deployment.report(capsys)
@@ -1041,6 +1056,7 @@ def test_only_a_sign_in_to_the_advertised_port_verifies(deployment, capsys, monk
     assert advertised["stages"]["external"]["result"] == "verified"
 
 
+@private_key
 def test_an_intermediate_certificate_as_the_ca_file_is_refused(deployment, capsys, pki, tmp_path):
     from cryptography.hazmat.primitives import serialization
 
@@ -1082,6 +1098,7 @@ def test_an_intermediate_certificate_as_the_ca_file_is_refused(deployment, capsy
         probes._memory_handshake(server, strict_client, HOST)
 
 
+@private_key
 def test_without_a_state_directory_local_checks_run_and_outside_stays_pending(
     deployment, capsys
 ):
