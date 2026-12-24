@@ -1,0 +1,229 @@
+"""`GET /api/destination` on the Local Client Console listeners (#573)."""
+
+import asyncio
+import json
+import subprocess
+import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Thread
+from time import monotonic, sleep
+
+import httpx
+import pytest
+from teamup_client._console import serve_console
+from teamup_client._console_cache import open_console_cache
+from teamup_client._console_data import ConsoleReader
+from teamup_client.ipc import ClientError
+
+from tests._env import PROCESS_START_TIMEOUT, isolated_client_config, minimal_env
+from tests._source import CLIENT_PYTHONPATH
+
+HTTPS = {"transport": "https", "origin": "https://team.example.com:8765"}
+SSH = {"transport": "ssh", "host": "team-server", "port": 8765}
+
+
+async def _unreachable(method, path, token, *, query=None):
+    raise ClientError("unavailable", "The Server did not answer")
+
+
+def test_the_browser_listener_reports_the_destination_to_the_launch_credential_only():
+    async def scenario():
+        reader = ConsoleReader(lambda: (), _unreachable)
+        async with serve_console(reader, destination=HTTPS) as url:
+            origin, token = url.split("/#")
+            headers = {"Authorization": "Bearer " + token}
+            async with httpx.AsyncClient(base_url=origin, trust_env=False) as http:
+                assert (await http.get("/api/destination")).status_code == 401
+                assert (
+                    await http.get("/api/destination", headers={"Authorization": "Bearer " + "x" * 43})
+                ).status_code == 401
+                answer = await http.get("/api/destination", headers=headers)
+                assert answer.status_code == 200
+                assert answer.headers["Cache-Control"] == "no-store"
+                assert answer.json() == {"destination": HTTPS}
+                # The path is exact and read-only.
+                assert (await http.get("/api/destination?profile=x", headers=headers)).status_code == 400
+                assert (await http.get("/api/destination/", headers=headers)).status_code != 200
+                written = await http.post(
+                    "/api/destination", headers={**headers, "Origin": origin}, json={"destination": SSH},
+                )
+                assert written.status_code >= 400
+                assert (await http.get("/api/destination", headers=headers)).json() == {"destination": HTTPS}
+
+    asyncio.run(scenario())
+
+
+def test_the_destination_is_reported_while_signed_out_and_makes_no_upstream_call():
+    async def scenario():
+        calls = []
+
+        async def sign_in(username, password, remember_scope):
+            calls.append("sign_in")
+            raise ClientError("unavailable", "offline")
+
+        async with serve_console(None, sign_in=sign_in, destination=SSH) as url:
+            origin, token = url.split("/#")
+            headers = {"Authorization": "Bearer " + token}
+            async with httpx.AsyncClient(base_url=origin, trust_env=False) as http:
+                assert (await http.get("/api/login", headers=headers)).json()["state"] == "sign_in_required"
+                assert (await http.get("/api/workspace", headers=headers)).status_code == 409
+                answer = await http.get("/api/destination", headers=headers)
+                assert (answer.status_code, answer.json()) == (200, {"destination": SSH})
+        assert calls == []
+
+    asyncio.run(scenario())
+
+
+def test_a_console_without_a_destination_answers_null_with_the_key_present():
+    async def scenario():
+        async with serve_console(ConsoleReader(lambda: (), _unreachable)) as url:
+            origin, token = url.split("/#")
+            async with httpx.AsyncClient(base_url=origin, trust_env=False) as http:
+                answer = await http.get("/api/destination", headers={"Authorization": "Bearer " + token})
+                assert (answer.status_code, answer.json()) == (200, {"destination": None})
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="desktop private listener uses Unix sockets")
+def test_the_private_listener_reports_the_destination_signed_out_disconnected_and_offline(tmp_path):
+    class Disconnected:
+        """A managed connection the person has disconnected."""
+
+        def status(self):
+            return {"intent": "disconnected", "state": "disconnected"}
+
+        def available(self):
+            return False
+
+        async def shutdown(self):
+            pass
+
+    async def scenario():
+        reader = ConsoleReader(lambda: (), _unreachable)
+
+        async def sign_in(username, password, remember_scope):
+            return reader, "scope", "cred", "owner"
+
+        with open_console_cache(tmp_path / "client.sock") as cache:
+            async with serve_console(
+                None, sign_in=sign_in, desktop=True, remember_scope="scope", offline_cache=cache,
+                managed_connection=Disconnected(), destination=SSH,
+            ) as endpoint:
+                url, login_socket = endpoint.splitlines()
+                origin, token = url.split("/#")
+                headers = {"Authorization": "Bearer " + token, "Origin": origin}
+                async with httpx.AsyncClient(
+                    transport=httpx.AsyncHTTPTransport(uds=login_socket), base_url=origin, headers=headers,
+                ) as private:
+                    assert (await private.get("/api/connection")).json()["state"] == "disconnected"
+                    # Signed out and disconnected.
+                    assert (await private.get("/api/workspace")).status_code == 409
+                    assert (await private.get("/api/destination")).json() == {"destination": SSH}
+                    assert (await private.get("/api/destination?x=1")).status_code == 400
+                    # Signed in, with a Server that does not answer.
+                    signed_in = await private.post("/api/login", json={"username": "alice", "password": "secret"})
+                    assert signed_in.json()["state"] == "ready"
+                    assert (await private.get("/api/workspace")).json().get("connection") != "live"
+                    assert (await private.get("/api/destination")).json() == {"destination": SSH}
+                    unauthorized = await private.get("/api/destination", headers={"Authorization": "Bearer no"})
+                    assert unauthorized.status_code == 401
+
+    asyncio.run(scenario())
+
+
+class _Server(BaseHTTPRequestHandler):
+    """A loopback stand-in that records every request it receives."""
+
+    seen: list
+
+    def log_message(self, *_args):
+        pass
+
+    def _reply(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        self.rfile.read(length)
+        self.seen.append((self.command, self.path))
+        payload = json.dumps({"error": {"code": "unauthorized"}}).encode()
+        self.send_response(401)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    do_GET = do_POST = _reply
+
+
+def _listen():
+    seen: list = []
+    server = ThreadingHTTPServer(("127.0.0.1", 0), type("Recorder", (_Server,), {"seen": seen}))
+    Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+    return server, seen
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="uses a short Unix socket directory under /tmp")
+def test_a_running_client_shows_its_profile_and_never_sends_a_password_elsewhere():
+    """The real Client: the panel's destination and the sign-in destination cannot differ."""
+    shown, shown_seen = _listen()
+    other, other_seen = _listen()
+    with TemporaryDirectory(prefix="tu-dest-", dir="/tmp") as temp:
+        root = Path(temp).resolve()
+        profile = root / "client.json"
+
+        def write(port):
+            profile.write_text(json.dumps(isolated_client_config({
+                "server_url": f"http://127.0.0.1:{port}", "socket_path": str(root / "client.sock"),
+                "bindings": [],
+            })), encoding="utf-8")
+            profile.chmod(0o600)
+
+        write(shown.server_port)
+        process = subprocess.Popen(
+            [sys.executable, "-m", "teamup_client.main", "serve", "--config", str(profile), "--console"],
+            env=minimal_env({"PYTHONPATH": CLIENT_PYTHONPATH}),
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+        )
+        try:
+            assert process.stdout is not None
+            deadline = monotonic() + PROCESS_START_TIMEOUT
+            url = ""
+            while not url.startswith("http://") and monotonic() < deadline and process.poll() is None:
+                url = process.stdout.readline().strip()
+            assert url.startswith("http://"), "the Client did not print its Console URL"
+            origin, token = url.split("/#")
+            expected = {"destination": {"transport": "http", "origin": f"http://127.0.0.1:{shown.server_port}"}}
+            with httpx.Client(
+                base_url=origin, headers={"Authorization": "Bearer " + token, "Origin": origin},
+                trust_env=False, timeout=30,
+            ) as console:
+                assert console.get("/api/login").json()["state"] == "sign_in_required"
+                assert console.get("/api/destination").json() == expected
+                credentials = {"username": "alice", "password": "a password for the shown server"}
+
+                # The profile file now names another Server. The running Client still
+                # shows the one it loaded, so sign-in must refuse instead of following.
+                write(other.server_port)
+                refused = console.post("/api/login", json=credentials)
+                assert (refused.status_code, refused.json()) == (409, {"state": "profile_unavailable"})
+                assert console.get("/api/destination").json() == expected
+                assert other_seen == []
+
+                # With the file back, the same sign-in reaches the shown Server.
+                write(shown.server_port)
+                before = len(shown_seen)
+                answered = console.post("/api/login", json=credentials)
+                assert answered.json()["state"] == "wrong_credentials"
+                assert ("POST", "/v1/auth/login") in shown_seen[before:]
+                assert other_seen == []
+        finally:
+            process.terminate()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+            for server in (shown, other):
+                server.shutdown()
+                server.server_close()
+            sleep(0)

@@ -269,7 +269,9 @@ async def _serve(path, *, console=False, desktop=False, ssh_provider=None, allow
                 locked_config(path, remove_stale_socket=True)
             )
             config = _migrate_dsh_pin(path, config, data, contents)
-            async with AsyncExitStack() as runtime, desktop_console(str(path)) as open_desktop:
+            async with AsyncExitStack() as runtime, desktop_console(
+                str(path), config.destination,
+            ) as open_desktop:
                 connection = None
                 if config.managed_ssh is not None:
                     if not console or ssh_provider is None or not ssh_provider.is_absolute():
@@ -305,6 +307,9 @@ async def _serve(path, *, console=False, desktop=False, ssh_provider=None, allow
                         raise ConfigError("Server transport changed before sign-in")
                     if connection is not None and profile[0].remember_scope != config.remember_scope:
                         raise ConfigError("Server transport changed before sign-in")
+                    # The password goes only to the destination this Client shows (#573).
+                    if profile[0].destination != config.destination:
+                        raise ConfigError("Server destination changed before sign-in")
                     async with connect(profile[0], transport_ready=transport_ready) as upstream:
                         if offline_cache is not None:
                             async with AsyncExitStack() as replacement:
@@ -369,6 +374,7 @@ async def _serve(path, *, console=False, desktop=False, ssh_provider=None, allow
                     return
                 session = ConsoleSession(
                     reader, sign_in if needs_login else None, config.remember_scope, sign_outs=sign_outs,
+                    destination=config.destination,
                 )
                 viewer = (
                     serve_console(

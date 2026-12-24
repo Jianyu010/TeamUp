@@ -234,3 +234,39 @@ test("a route that disappears takes the panel and the last destination with it",
   assert.equal(panel.hidden, true);
   assert.deepEqual(panel.children, []);
 });
+
+// --- The Console page (#573) ---
+
+import {readFile} from "node:fs/promises";
+
+const consoleDirectory = new URL("../../../../../../client/shared/src/teamup_client/console/", import.meta.url);
+
+test("the page keeps the Live status as it was and adds a labelled details button beside it", async () => {
+  const html = await readFile(new URL("index.html", consoleDirectory), "utf8");
+  const group = /<span id="connection-group"[^>]*>([\s\S]*?)<\/span>\s*<\/div>/.exec(html)?.[1];
+  assert.ok(group, "the status, button and panel share one hover group");
+  // Unchanged: scenario tests and screen readers rely on this exact element.
+  assert.match(group, /<span id="connection" role="status">Connecting<\/span>/);
+  const button = /<button[^>]*id="connection-details"[^>]*>/.exec(group)?.[0];
+  assert.ok(button);
+  for (const attribute of ['type="button"', 'aria-label="Connection details"',
+    'aria-describedby="connection-destination"', 'aria-expanded="false"', " hidden"]) {
+    assert.ok(button.includes(attribute), attribute);
+  }
+  // The panel is outside the live region, so opening it is not announced as a status change.
+  assert.match(group, /<\/span>\s*<button[^>]*id="connection-details"[^>]*>[^<]*<\/button>\s*<div id="connection-destination"[^>]*role="tooltip"[^>]*hidden><\/div>/);
+  assert.equal(html.match(/id="connection"/g).length, 1);
+});
+
+test("the page loads the panel with a read that cannot change sign-in state", async () => {
+  const script = await readFile(new URL("console.js", consoleDirectory), "utf8");
+  assert.match(script, /import \{destinationPanel\} from "\/console-destination\.mjs";/);
+  const wiring = /destinationPanel\(\{[\s\S]*?\n\}\);/.exec(script)?.[0];
+  assert.ok(wiring);
+  assert.match(wiring, /fetch\(new URL\("\/api\/destination", location\.href\)/);
+  for (const id of ["connection-group", "connection-details", "connection-destination", "connection"]) {
+    assert.ok(wiring.includes('get("' + id + '")'), id);
+  }
+  // It never goes through the shared read helper, Settings, or a profile's fields.
+  assert.doesNotMatch(wiring, /\bread\("|\/api\/settings|\.fields\b/);
+});

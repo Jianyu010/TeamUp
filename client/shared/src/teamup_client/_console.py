@@ -71,6 +71,7 @@ STATIC = {
     "/console-settings.mjs": ("console-settings.mjs", "text/javascript; charset=utf-8"),
     "/console.js": ("console.js", "text/javascript; charset=utf-8"),
     "/console-maintenance-notice.mjs": ("console-maintenance-notice.mjs", "text/javascript; charset=utf-8"),
+    "/console-destination.mjs": ("console-destination.mjs", "text/javascript; charset=utf-8"),
     "/console-updates.mjs": ("console-updates.mjs", "text/javascript; charset=utf-8"),
     "/console-history.mjs": ("console-history.mjs", "text/javascript; charset=utf-8"),
     "/console-sessions.mjs": ("console-sessions.mjs", "text/javascript; charset=utf-8"),
@@ -108,7 +109,7 @@ class ConsoleSession:
         self, reader, sign_in, remember_scope, offline_cache=None, *,
         verify_saved_account=None, managed_connection=None, finish_update=None,
         sign_outs=None, clock=None, no_grant_max_view_age=NO_GRANT_MAX_VIEW_AGE_SECONDS,
-        account_checked=False,
+        account_checked=False, destination=None,
     ):
         self.reader = reader
         self.remember_scope = remember_scope
@@ -161,6 +162,8 @@ class ConsoleSession:
             denied=self._preview_denied,
         ) if self.cache is not None else None
         self.finish_update = finish_update
+        # The profile's display-safe destination, from ClientConfig.destination.
+        self.destination = destination
 
     async def prepare_update(self):
         if self.managed_connection is not None:
@@ -1294,6 +1297,13 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._run(self._session.maintenance_notice(self._reader), desktop=True)
             return
+        if target.path == "/api/destination":
+            # Local configuration only: no sign-in, no upstream call, no connection gate.
+            if target.query:
+                self._json(400, {"state": "invalid_request"})
+                return
+            self._json(200, {"destination": self._session.destination})
+            return
         if target.path == "/api/versions":
             if target.query:
                 self._json(400, {"state": "invalid_request"})
@@ -2252,8 +2262,12 @@ else:
 
 
 @asynccontextmanager
-async def desktop_console(profile):
-    """Manage the single desktop listener for the lifetime of this Client."""
+async def desktop_console(profile, destination=None):
+    """Manage the single desktop listener for the lifetime of this Client.
+
+    ``destination`` is the profile's display-safe destination. It is bound here,
+    with the profile, so that every console opened for it reports the same one.
+    """
     lock = asyncio.Lock()
     endpoint = None
     closing = False
@@ -2276,6 +2290,7 @@ async def desktop_console(profile):
                             offline_cache=offline_cache, verify_saved_account=verify_saved_account,
                             managed_connection=managed_connection, finish_update=finish_update,
                             sign_outs=sign_outs, session=session, account_checked=account_checked,
+                            destination=destination,
                         ))
                     except OSError:
                         raise ClientError("unavailable", "Could not open the desktop Console") from None
@@ -2292,7 +2307,7 @@ async def desktop_console(profile):
 async def serve_console(
     reader: ConsoleReader | None, *, sign_in=None, desktop=False, remember_scope=None,
     offline_cache=None, verify_saved_account=None, port: int = 0, managed_connection=None,
-    finish_update=None, sign_outs=None, session=None, account_checked=False,
+    finish_update=None, sign_outs=None, session=None, account_checked=False, destination=None,
 ):
     """Serve a Console. A shared session gives its listeners one human sign-in."""
     loop = asyncio.get_running_loop()
@@ -2301,7 +2316,7 @@ async def serve_console(
         session = ConsoleSession(
             reader, sign_in, remember_scope, offline_cache, verify_saved_account=verify_saved_account,
             managed_connection=managed_connection, finish_update=finish_update, sign_outs=sign_outs,
-            account_checked=account_checked,
+            account_checked=account_checked, destination=destination,
         )
     handler = partial(
         Handler, loop=loop, session=session, secret=f"Bearer {token}".encode()

@@ -2,6 +2,7 @@ import {roomShareDialog} from "/console-room-share.mjs";
 import {startSettings} from "/console-settings.mjs";
 import {directMessages, dmAvailable} from "/console-dms.mjs";
 import {maintenanceNoticePanel} from "/console-maintenance-notice.mjs";
+import {destinationPanel} from "/console-destination.mjs";
 import {
   OlderTranscriptRead, RoomDenials, RoomViewCache, isStaleFallbackBoard, mergeRecentTranscript, messageRow,
   readSavedTranscript, readTranscript, reconcileRecentTranscript, roomViewKey, sameBoard,
@@ -202,6 +203,27 @@ const maintenanceNotice = maintenanceNoticePanel({
   banner: get("maintenance-notice-banner"),
   dialog: get("maintenance-notice-dialog"),
   dismiss: get("dismiss-maintenance-notice"),
+});
+
+// Connection details beside the Live status (#573). The read is a plain fetch:
+// it must not change sign-in or connection state, whatever the answer is.
+destinationPanel({
+  read: async () => {
+    const response = await fetch(new URL("/api/destination", location.href), {
+      headers: key ? {Authorization: "Bearer " + key} : {},
+      cache: "no-store",
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!response.ok) throw new Error("unavailable");
+    return response.json();
+  },
+  group: get("connection-group"),
+  button: get("connection-details"),
+  panel: get("connection-destination"),
+  status: get("connection"),
+  create: (tag) => document.createElement(tag),
+  observe: (node, changed) => new MutationObserver(changed)
+    .observe(node, {childList: true, characterData: true, subtree: true}),
 });
 
 function supports(capability) {
