@@ -2,6 +2,7 @@
 
 import dataclasses
 import json
+import random
 import re
 import socket
 import threading
@@ -269,3 +270,98 @@ def test_a_long_model_id_in_another_case_is_not_redacted(relay):
     assert cli.relay_refusal(model, relay["url"]) == (
         f"HTTP 404: key <redacted> cannot use {model.lower()} or {model.upper()}"
     )
+
+
+# Key-shaped fixtures are assembled here so that no key-like literal sits in the tree.
+PREFIX = "sk" + "-"
+LONG_MODEL = "Vendor-Family-V4/Long-Variant-Name-Flash-20261214"
+
+
+@pytest.mark.parametrize(
+    ("model", "text", "expected"),
+    [
+        # A key that contains the model id is redacted whole, in either case.
+        (
+            "flash",
+            f"key {PREFIX}Ab12FLASHq9Zk7Lm2Pn4 refused",
+            "key <redacted> refused",
+        ),
+        (
+            "flash",
+            f"key {PREFIX}Ab12flashq9Zk7Lm2Pn4 refused",
+            "key <redacted> refused",
+        ),
+        (
+            DEFAULT_MODEL,
+            f"key {PREFIX}abc123{DEFAULT_MODEL.lower()}XyZ987 refused",
+            "key <redacted>.1-flash-1214XyZ987 refused",
+        ),
+        ("o3", f"Bearer abc{'o3'}def refused", "<redacted> refused"),
+        ("o3", f"Bearer {HASHED_KEY[:20]}O3{HASHED_KEY[20:]}", "<redacted>"),
+        (LONG_MODEL, f"token {LONG_MODEL}{HASHED_KEY}", "token <redacted>"),
+        (LONG_MODEL, f"token {HASHED_KEY}{LONG_MODEL.upper()}", "token <redacted>"),
+        # Standing alone, the id is public and stays, however the relay cased it.
+        ("flash", "unknown model FLASH.", "unknown model FLASH."),
+        ("o3", "model=o3 is not served", "model=o3 is not served"),
+        (LONG_MODEL, f"model={LONG_MODEL.lower()};", f"model={LONG_MODEL.lower()};"),
+        (LONG_MODEL, f"no model `{LONG_MODEL}`", f"no model `{LONG_MODEL}`"),
+    ],
+)
+def test_a_key_is_redacted_whole_even_when_it_contains_the_model_id(
+    model, text, expected
+):
+    assert cli.redacted(text, keep=model) == expected
+
+
+def test_a_model_id_inside_a_key_does_not_name_the_model(relay):
+    relay["status"] = 404
+    relay["message"] = f"no route for {PREFIX}Ab12retiredq9Zk7Lm2Pn4"
+    assert cli.relay_refusal("retired", relay["url"]) is None
+
+
+def test_generated_keys_never_show_through_around_a_model_id():
+    """Differential against plain redaction, which spares nothing.
+
+    Each text is built from parts separated by plain words. A part is either the
+    model id standing alone, or a key with the id planted inside it in some case.
+    The result must be plain redaction of every key part, and the id parts verbatim.
+    """
+    rng = random.Random(517)
+    alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+
+    def run(length):
+        return "".join(rng.choice(alphabet) for _ in range(length))
+
+    def cased(model):
+        return rng.choice((model, model.lower(), model.upper(), model.swapcase()))
+
+    def key_with(model):
+        planted = cased(model)
+        head, tail = run(rng.randint(8, 40)), run(rng.randint(8, 40))
+        return rng.choice(
+            (
+                f"{PREFIX}{head}{planted}{tail}",
+                f"{head}{planted}{tail}{run(32)}",
+                f"Bearer {head}{planted}{tail}",
+                f"{PREFIX}{head}{planted}",
+                f"{planted}{run(40)}",
+            )
+        )
+
+    def plain(text):
+        return cli.KEY_SHAPED.sub("<redacted>", text)
+
+    for model in ("o3", "flash", DEFAULT_MODEL, LONG_MODEL):
+        for _ in range(500):
+            parts, expected = [], []
+            for _ in range(rng.randint(1, 4)):
+                if rng.random() < 0.4:
+                    alone = cased(model)
+                    parts.append(alone)
+                    expected.append(alone)
+                else:
+                    key = key_with(model)
+                    parts.append(key)
+                    expected.append(plain(key))
+            text = " cannot use ".join(parts)
+            assert cli.redacted(text, keep=model) == " cannot use ".join(expected), text

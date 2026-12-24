@@ -102,16 +102,30 @@ DENIAL = re.compile(
 )
 
 
+def names(model: str) -> re.Pattern:
+    """`model` in any letter case, where it stands as a token of its own.
+
+    Glued to key characters it may be part of a key, so it does not count: `=` is
+    left out of the left guard so that `model=<id>` still does.
+    """
+    return re.compile(
+        rf"(?<![A-Za-z0-9_\-+/])({re.escape(model)})(?![A-Za-z0-9_\-+/=])",
+        re.IGNORECASE,
+    )
+
+
 def redacted(text: str, *, keep: str) -> str:
-    """`text` without key-shaped runs. `keep`, the model id, is public and survives,
-    in whatever letter case the relay wrote it."""
+    """`text` without key-shaped runs.
+
+    Redaction comes first: a key is replaced whole even when it contains `keep`, the
+    model id. The id is public and survives only where it stands as its own token.
+    """
     if not keep:
         return KEY_SHAPED.sub("<redacted>", text)
-    pieces = re.split(f"({re.escape(keep)})", text, flags=re.IGNORECASE)
-    # With one capturing group, the odd pieces are the occurrences of `keep`.
+    # With one capturing group, the odd pieces are the standalone occurrences.
     return "".join(
         piece if index % 2 else KEY_SHAPED.sub("<redacted>", piece)
-        for index, piece in enumerate(pieces)
+        for index, piece in enumerate(names(keep).split(text))
     )
 
 
@@ -150,7 +164,8 @@ def relay_refusal(model: str, base_url: str) -> str | None:
         except (ValueError, KeyError, TypeError):
             reason = text
         reason = " ".join(str(reason).split())
-        named = model.casefold() in reason.casefold() or DENIAL.search(reason)
+        # The same test of "names the model" that spares it from redaction below.
+        named = names(model).search(reason) or DENIAL.search(reason)
         if error.code in (400, 404) and not named:
             return None
         return f"HTTP {error.code}: {redacted(reason, keep=model)[:400]}"
