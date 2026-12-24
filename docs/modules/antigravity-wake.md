@@ -72,11 +72,32 @@ For a trusted launcher that starts one MCP process per conversation, run
 and `ANTIGRAVITY_CONVERSATION_ID` set by the launcher to the active UUID.
 The launcher must supply a fresh process context for each conversation. A UUID
 identifies a conversation within the trusted installation, it is not a credential.
-Do not put a conversation UUID in a shared Desktop MCP configuration. A single
-shared process with no reliable per-call identifier cannot safely distinguish chats.
+Do not put a conversation UUID in a Desktop MCP entry that more than one chat
+uses. A single shared process with no reliable per-call identifier cannot safely
+distinguish chats.
+
+Antigravity Desktop starts one MCP process per configured entry and every chat
+of that Desktop shares it. Desktop offers no per-conversation launch, so an
+entry there can serve exactly one conversation: it names that conversation's
+UUID, uses a per-session installation key and is used from that chat alone.
+Every other chat reaches TeamUp as the named conversation. TeamUp cannot detect
+or prevent this, and it never guesses the calling chat from the last active
+conversation or a hook. To move to another chat, replace the UUID in the entry
+and reload MCP. The new conversation then enrolls as a new member under the
+normal approval policy. Serving several chats of one Desktop at the same time
+needs the per-call profile below, which is an opt-in prototype and is not a
+supported setup.
 
 Autodetection accepts `TEAMUP_ANTIGRAVITY_CONVERSATION` for legacy dedicated
-processes and ignores empty launch placeholders. Explicit mode ignores other
+processes and ignores empty launch placeholders. This pin is deprecated. It
+still resolves the pinned conversation, and nothing about approval, retirement
+or routing changes. When the pin is the only source of the conversation, the
+plugin names it in the answers of `teamup_register`, `teamup_binding_status`
+and `teamup_release_binding`: a successful answer carries one extra text line
+with the pinned UUID, and a `member_retired` answer states that the entry pins
+that UUID, that the pin is the cause, and the supported launch. See the
+[answer table](mcp-client-v1.md#antigravity-dedicated-launch). The diagnostic
+only adds text. It never selects another conversation. Explicit mode ignores other
 harnesses and rejects missing, empty, invalid or conflicting launch IDs before
 any Client call, including repeated requests over the same connection.
 Static bindings declared or recognized as Antigravity

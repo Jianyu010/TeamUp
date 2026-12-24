@@ -392,6 +392,28 @@ defines the explicit `--identity-source antigravity` launch. The plugin returns
 harness cannot accept Antigravity session references (`unauthorized`).
 Installation approval, wake authorization and retirement policy remain unchanged.
 
+The plugin sends the Client exactly the conversation its launch supplies. It
+never substitutes another one, and a retired conversation never registers again.
+`<id>` below is the UUID in `TEAMUP_ANTIGRAVITY_CONVERSATION`. The pin is
+deprecated in autodetection and still accepted. Removing the variable would be a
+compatibility change and is not part of this contract.
+
+| Launch and state | Answer |
+| --- | --- |
+| Explicit launch, conversation retired | `member_retired`, the Client message, then `A retired conversation cannot be reused. For a new Antigravity chat, remove any global conversation pin and reconnect with its own dedicated launch and the existing installation key.` |
+| Autodetection, `TEAMUP_ANTIGRAVITY_CONVERSATION` is the only source of the conversation, conversation retired, any tool | `member_retired`, the Client message, then `The MCP entry that started this process pins Antigravity conversation <id> with TEAMUP_ANTIGRAVITY_CONVERSATION, and that conversation is retired. The pin is the cause: every chat that uses this entry reaches TeamUp as the pinned conversation, so a new chat cannot get its own identity here and reloading MCP changes nothing. A retired conversation cannot be reused. Supported launch: remove the pin and start one teamup-mcp process per conversation with --identity-source antigravity, ANTIGRAVITY_CONVERSATION_ID set to that conversation's UUID, and a per-session installation key.` |
+| Autodetection, the pin is the only source, `teamup_register`, `teamup_binding_status` or `teamup_release_binding` succeeds | The unchanged result, plus one text block: `TeamUp: this MCP entry pins Antigravity conversation <id> with TEAMUP_ANTIGRAVITY_CONVERSATION. Every chat that uses this entry is answered as that conversation, whichever chat made the call. If this is a different chat, the pin is the cause. The pin is deprecated.` followed by the same `Supported launch` sentence. The structured result is unchanged. |
+| Autodetection, the pin is the only source, any other failure | The Client's code and message, unchanged. |
+| Typed static binding, the launch names a conversation other than its `session_key` | `unauthorized`, `This static binding belongs to a different harness session.` A static binding serves one conversation for its whole life. |
+| Typed static binding, no conversation in the launch | `unauthorized`, `Antigravity requires a conversation UUID on every request.` |
+
+The Client cannot tell a pinned conversation from one a dedicated launcher
+supplied, because the session reference carries no source. A conversation that a
+native `SessionStart` hook recorded under the same installation is likewise
+indistinguishable from one a second dedicated process enrolled. The plugin
+therefore decides the pin diagnostic from its own launch environment alone, and
+no answer depends on which other conversations the Client has recorded.
+
 ### Antigravity per-call identity (opt-in prototype)
 
 [Per-call conversation identity](antigravity-wake.md#per-call-conversation-identity-opt-in-prototype-395)
