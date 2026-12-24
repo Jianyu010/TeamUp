@@ -43,6 +43,9 @@ empty or blank value, a value that reaches the shell with leading or trailing
 whitespace, or the space-separated `--user-data-dir PATH`), the shell shows an
 error naming `--user-data-dir=PATH` and exits with status 2 without creating or
 using the default directory; it never falls back to it and never trims a path.
+A path that cannot be created or selected as a directory (an existing file, a
+missing drive, a parent you cannot write) is refused the same way, with the
+system error code in the message.
 
 The root profile selects the Server transport. If there is no root profile, the
 first valid profile in sorted order selects it. That selection stays pinned for

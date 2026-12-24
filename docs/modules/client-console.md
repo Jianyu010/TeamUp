@@ -108,7 +108,12 @@ shell refuses to start: it shows an error naming the required
 form `--user-data-dir=PATH` and exits with status 2 before it creates or selects
 any user data directory or takes the single-instance lock. It never falls back
 to `%APPDATA%\TeamUpNativeDesktop` when the switch is present, and it never
-trims or otherwise guesses a path. No environment
+trims or otherwise guesses a path. A path that cannot be created or selected
+as a directory (for example an existing file, a missing drive, or a parent the
+account cannot write) is refused the same way: the error names the switch, the
+path, and the system error code, without a stack trace, the status is 2, and no
+lock is taken. A failure to create the default directory, when the switch is
+absent, is not part of this refusal and is unchanged. No environment
 variable selects it. The switch does not move the Client profile directory
 (`TEAMUP_DESKTOP_PROFILES`), so an isolated run sets both.
 
