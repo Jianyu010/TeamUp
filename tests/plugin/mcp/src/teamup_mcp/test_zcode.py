@@ -273,7 +273,7 @@ def test_zcode_client_accepts_ipc_and_preserves_distinct_approved_sessions(tmp_p
                 with pytest.raises(ClientError) as pending:
                     await manager.resolve(identity, found, ref)
                 assert pending.value.code == "session_pending"
-                await manager.decide_session(identity, "approved")
+                manager.decide_session(identity, "approved")
                 session = await manager.resolve(identity, found, ref)
                 credentials.append(session.binding.member_token)
                 assert (

@@ -1,6 +1,7 @@
 """A rejected session's member binding is released on the Server, or stays owed (#657)."""
 
 import asyncio
+import random
 import sqlite3
 from contextlib import closing
 from types import SimpleNamespace
@@ -22,7 +23,7 @@ SERVER = "https://example.invalid"
 
 
 class ReleaseServer:
-    """The three Server routes a rejection uses, with the Server's own answers."""
+    """The Server routes a rejection and its reconciliation use, with the Server's own answers."""
 
     def __init__(self):
         self.bound = {}  # member token -> member ID
@@ -40,6 +41,9 @@ class ReleaseServer:
         # Cleared, the Server accepts every request and answers none of them.
         self.answering = asyncio.Event()
         self.answering.set()
+        self.receipts = {}  # detached member token -> the Server's release receipt
+        self.jitter = None  # a random.Random: every request yields a random number of times
+        self.release_seconds = 0  # how long the Server takes to answer a release
 
     @property
     def epoch(self):
@@ -48,6 +52,12 @@ class ReleaseServer:
     async def request(self, method, path, token, *, body=None, query=None, **kwargs):
         self.requests.append((method, path))
         await self.answering.wait()
+        for _ in range(self.jitter.randint(0, 10) if self.jitter else 0):
+            await asyncio.sleep(0)
+        if path == "/members/me/displacement":
+            if token not in self.receipts:
+                raise ClientError("not_found", "no receipt")
+            return self.receipts[token]
         if path == "/auth/capabilities":
             assert token == ACCOUNT and kwargs["member_auth"] is False
             if not self.account_enabled:
@@ -77,6 +87,9 @@ class ReleaseServer:
             self.releases.append((member_id, body))
             self.release_started.set()
             await self.release_gate.wait()
+            for _ in range(self.jitter.randint(0, 10) if self.jitter else 0):
+                await asyncio.sleep(0)  # The request is with the Server.
+            await asyncio.sleep(self.release_seconds)
             if code := self.fail.get("release"):
                 raise ClientError(code, code)
             if not self.account_enabled:
@@ -110,8 +123,13 @@ class ReleaseServer:
             raise ClientError("binding_unbound", "unbound")
         if binding_epoch != self.epochs.get(member_id, 1):
             raise ClientError("binding_changed", "epoch")
-        self.bound = {t: m for t, m in self.bound.items() if m != member_id}
         self.epochs[member_id] = self.epochs.get(member_id, 1) + 1
+        for token in [t for t, m in self.bound.items() if m == member_id]:
+            del self.bound[token]
+            self.receipts[token] = {
+                "kind": "released", "member_id": member_id,
+                "binding_epoch": self.epochs[member_id],
+            }
         return {
             "member_id": member_id, "released": True,
             "binding_epoch": self.epochs[member_id],
@@ -156,12 +174,16 @@ def owing(store):
     return [(r["harness_instance_id"], r["session_key"]) for r in store.sessions_owing_release()]
 
 
-def run(scenario, tmp_path):
+async def not_retired(session):
+    return False
+
+
+def run(scenario, tmp_path, limit=20):
     async def body():
         with open_store(tmp_path / "client.sock") as store:
             await scenario(store)
 
-    asyncio.run(asyncio.wait_for(body(), 20))
+    asyncio.run(asyncio.wait_for(body(), limit))
 
 
 def test_rejection_releases_the_binding_the_session_credential_holds(tmp_path):
@@ -172,7 +194,7 @@ def test_rejection_releases_the_binding_the_session_credential_holds(tmp_path):
         transitions = []
         manager.subscribe_transitions(transitions.append)
 
-        result = await manager.decide_session(IDENTITY, "rejected")
+        result = manager.decide_session(IDENTITY, "rejected")
 
         # The decision is local and complete before any Server request is made.
         assert result == {"state": "rejected", "server_release": "pending"}
@@ -189,16 +211,20 @@ def test_rejection_releases_the_binding_the_session_credential_holds(tmp_path):
             await resolve(manager, install)
         assert declined.value.code == "unauthorized"
         # Approving again restores the local approval, never the released member.
-        assert await manager.decide_session(IDENTITY, "approved") == {
-            "state": "approved", "binding": "unbound",
-        }
-        assert manager.sessions[IDENTITY].unbound and manager.sessions[IDENTITY].member_id is None
-        assert server.bound == {}
+        assert manager.decide_session(IDENTITY, "approved") == {"state": "approved"}
+        approved = manager.sessions[IDENTITY]
+        assert approved.unbound and approved.member_id is None and server.bound == {}
+        # Nothing is left over from the rejection: it connects again without a conflict.
+        assert "server_release" not in await manager.binding_status(approved, not_retired)
+        assert (await manager.connect_binding(approved, MEMBER, not_retired))["binding_epoch"] == 3
+        assert manager.decide_session(IDENTITY, "rejected")["server_release"] == "pending"
+        assert await manager.release_rejected(IDENTITY) == "released"
+        assert manager.decide_session(IDENTITY, "approved") == {"state": "approved"}
         # A session that holds no binding owes nothing when it is rejected again.
-        assert await manager.decide_session(IDENTITY, "rejected") == {
+        assert manager.decide_session(IDENTITY, "rejected") == {
             "state": "rejected", "server_release": "none",
         }
-        assert owing(store) == [] and len(server.releases) == 1
+        assert owing(store) == [] and len(server.releases) == 2
 
     run(scenario, tmp_path)
 
@@ -234,7 +260,7 @@ def test_a_release_that_cannot_be_made_stays_owed_and_never_delays_the_rejection
                 "account_token_refused": {"release": "unauthorized"},
             }.get(obstacle, {})
 
-        result = await manager.decide_session(IDENTITY, "rejected")
+        result = manager.decide_session(IDENTITY, "rejected")
 
         assert result == {"state": "rejected", "server_release": "pending"}
         assert await manager.release_rejected(IDENTITY) == "pending"
@@ -249,7 +275,7 @@ def test_a_release_that_cannot_be_made_stays_owed_and_never_delays_the_rejection
         assert declined.value.code == "unauthorized"
 
         # An approval cancels the owed release and the session resumes its member.
-        assert await manager.decide_session(IDENTITY, "approved") == {"state": "approved"}
+        assert manager.decide_session(IDENTITY, "approved") == {"state": "approved"}
         assert owing(store) == []
         resumed = manager.sessions[IDENTITY]
         assert not resumed.unbound and resumed.binding.member_token == token
@@ -260,7 +286,7 @@ def test_a_release_that_cannot_be_made_stays_owed_and_never_delays_the_rejection
     run(scenario, tmp_path)
 
 
-def test_a_session_that_never_enrolled_owes_nothing_after_the_quiet_period(
+def test_an_approved_session_that_never_enrolled_owes_nothing_after_the_quiet_period(
     tmp_path, monkeypatch
 ):
     clock = SimpleNamespace(now=0.0)
@@ -268,14 +294,13 @@ def test_a_session_that_never_enrolled_owes_nothing_after_the_quiet_period(
 
     async def scenario(store):
         server = ReleaseServer()
-        manager, install = manager_for(store, server, auto_approve=False)
-        with pytest.raises(ClientError) as pending:
-            await resolve(manager, install)
-        assert pending.value.code == "session_pending"
+        manager, install = manager_for(store, server)
+        await resolve(manager, install)
 
-        await manager.decide_session(IDENTITY, "rejected")
+        # Its enrollment may be on its way to the Server, so the release is owed.
+        assert manager.decide_session(IDENTITY, "rejected")["server_release"] == "pending"
 
-        # One refusal settles nothing: an enrollment could still be on its way.
+        # One refusal settles nothing.
         clock.now = 100.0
         assert await manager.release_rejected(IDENTITY) == "pending"
         clock.now += _bindings.REJECTED_RELEASE_QUIET_SECONDS - 1
@@ -285,46 +310,38 @@ def test_a_session_that_never_enrolled_owes_nothing_after_the_quiet_period(
         assert await manager.release_rejected(IDENTITY) == "none"
         assert owing(store) == [] and server.releases == []
         assert store.session_member_binding(SERVER, IDENTITY) is None
-        assert await manager.decide_session(IDENTITY, "approved") == {"state": "approved"}
+        assert manager.decide_session(IDENTITY, "approved") == {"state": "approved"}
         session = await resolve(manager, install)
         assert not session.unbound  # It may still enroll its first member.
-        assert manager._release_locks == {}
 
     run(scenario, tmp_path)
 
 
-def test_an_approval_waits_for_a_release_in_flight_for_its_own_session_only(tmp_path):
+def test_rejecting_a_session_that_was_never_approved_owes_nothing(tmp_path, monkeypatch):
+    monkeypatch.setattr(_bindings, "REJECTED_RELEASE_RETRY_SECONDS", 0.01)
+
     async def scenario(store):
         server = ReleaseServer()
-        manager, install = manager_for(store, server)
-        await enrolled(manager, install, server)
-        other = (INSTALL.harness_instance_id, "another-session")
-        await manager.resolve(other, install, {"kind": "codex", "id": other[1]})
-        await manager.decide_session(other, "rejected")
-        assert await manager.release_rejected(other) == "pending"
-        server.release_gate.clear()
-
-        await manager.decide_session(IDENTITY, "rejected")
-        releasing = asyncio.create_task(manager.release_rejected(IDENTITY))
-        await server.release_started.wait()
-        # Another session's decisions never wait for this session's release.
-        assert await asyncio.wait_for(manager.decide_session(other, "approved"), 1) == {
-            "state": "approved"
-        }
-        assert (await asyncio.wait_for(manager.decide_session(other, "rejected"), 1))[
-            "state"
-        ] == "rejected"
-        approving = asyncio.create_task(manager.decide_session(IDENTITY, "approved"))
-        for _ in range(20):
-            await asyncio.sleep(0)
-        assert not approving.done() and store.session(*IDENTITY)["state"] == "rejected"
-
-        server.release_gate.set()
-        assert await releasing == "released"
-        assert await approving == {"state": "approved", "binding": "unbound"}
-        # The approved session is what the Server left: unbound, never bound by a stale record.
-        assert manager.sessions[IDENTITY].unbound and server.bound == {}
-        assert owing(store) == [other]
+        manager, install = manager_for(store, server, auto_approve=False)
+        with pytest.raises(ClientError) as pending:
+            await resolve(manager, install)
+        assert pending.value.code == "session_pending"
+        worker = asyncio.create_task(manager.release_rejected_sessions())
+        try:
+            # A pending session never reached the Server: nothing is owed or asked.
+            for _ in range(2):
+                assert manager.decide_session(IDENTITY, "rejected") == {
+                    "state": "rejected", "server_release": "none",
+                }
+                assert owing(store) == []
+                await asyncio.sleep(0.05)
+            assert await manager.release_rejected(IDENTITY) == "none"
+            assert server.requests == []
+        finally:
+            worker.cancel()
+        # Approved and rejected after that, it is treated like any approved session.
+        manager.decide_session(IDENTITY, "approved")
+        assert manager.decide_session(IDENTITY, "rejected")["server_release"] == "pending"
 
     run(scenario, tmp_path)
 
@@ -332,7 +349,6 @@ def test_an_approval_waits_for_a_release_in_flight_for_its_own_session_only(tmp_
 def test_a_server_that_never_answers_delays_no_decision(tmp_path, monkeypatch):
     monkeypatch.setattr(_bindings, "REJECTED_RELEASE_RETRY_SECONDS", 0.01)
     monkeypatch.setattr(_bindings, "REJECTED_RELEASE_RETRY_LIMIT_SECONDS", 0.02)
-    prompt = 1  # Seconds. Nothing below waits for the Server, which answers nothing.
 
     async def scenario(store):
         server = ReleaseServer()
@@ -348,7 +364,7 @@ def test_a_server_that_never_answers_delays_no_decision(tmp_path, monkeypatch):
         worker = asyncio.create_task(manager.release_rejected_sessions())
         try:
             for count, identity in enumerate(rejected, 1):
-                answer = await asyncio.wait_for(manager.decide_session(identity, "rejected"), prompt)
+                answer = manager.decide_session(identity, "rejected")
                 assert answer == {"state": "rejected", "server_release": "pending"}
                 assert identity not in manager.sessions
                 while len(server.requests) < 1:  # The worker is stuck in its first request.
@@ -356,7 +372,7 @@ def test_a_server_that_never_answers_delays_no_decision(tmp_path, monkeypatch):
                 assert len(owing(store)) == count
             # An unrelated session is decided at once, both ways, behind three owed releases.
             for state in ("rejected", "approved"):
-                answer = await asyncio.wait_for(manager.decide_session(bystander, state), prompt)
+                answer = manager.decide_session(bystander, state)
                 assert answer["state"] == state
             assert not manager.sessions[bystander].unbound
             assert server.requests == [("GET", "/members/me")] and server.releases == []
@@ -368,27 +384,6 @@ def test_a_server_that_never_answers_delays_no_decision(tmp_path, monkeypatch):
             assert len(server.releases) == 3
         finally:
             worker.cancel()
-
-    run(scenario, tmp_path)
-
-
-def test_an_attempt_is_bounded_so_an_approval_of_that_session_is_too(tmp_path, monkeypatch):
-    monkeypatch.setattr(_bindings, "REJECTED_RELEASE_ATTEMPT_SECONDS", 0.05)
-
-    async def scenario(store):
-        server = ReleaseServer()
-        manager, install = manager_for(store, server)
-        session = await enrolled(manager, install, server)
-        await manager.decide_session(IDENTITY, "rejected")
-        server.answering.clear()
-        attempt = asyncio.create_task(manager.release_rejected(IDENTITY))
-        while not server.requests:
-            await asyncio.sleep(0)
-        approving = asyncio.create_task(manager.decide_session(IDENTITY, "approved"))
-        assert await asyncio.wait_for(attempt, 1) == "pending"
-        assert await asyncio.wait_for(approving, 1) == {"state": "approved"}
-        # The abandoned attempt released nothing, so the session resumes its member.
-        assert server.bound == {session.binding.member_token: MEMBER} and owing(store) == []
 
     run(scenario, tmp_path)
 
@@ -408,7 +403,7 @@ def test_the_release_names_the_member_and_epoch_the_server_reports(tmp_path):
         )
         server.bound["successor-token"] = stale_member
         server.epochs = {stale_member: 4, MEMBER: 7}
-        await manager.decide_session(IDENTITY, "rejected")
+        manager.decide_session(IDENTITY, "rejected")
 
         assert await manager.release_rejected(IDENTITY) == "released"
 
@@ -437,7 +432,7 @@ def test_a_binding_that_changes_hands_after_the_read_is_not_released(tmp_path, m
             server.epochs[MEMBER] = 2
 
         server.after_read = takeover
-        await manager.decide_session(IDENTITY, "rejected")
+        manager.decide_session(IDENTITY, "rejected")
 
         assert await manager.release_rejected(IDENTITY) == "pending"
         assert server.releases == [(MEMBER, {"binding_epoch": 1, "owner_override": False})]
@@ -457,7 +452,7 @@ def test_an_account_disabled_during_the_attempt_leaves_the_release_owed(tmp_path
         manager, install = manager_for(store, server)
         session = await enrolled(manager, install, server)
         token = session.binding.member_token
-        await manager.decide_session(IDENTITY, "rejected")
+        manager.decide_session(IDENTITY, "rejected")
         # The account is disabled just before the credential is read, so the Server
         # refuses the credential although its member is still bound.
         server.account_enabled = False
@@ -481,7 +476,7 @@ def test_an_owed_release_is_retried_and_survives_a_client_restart(tmp_path, monk
         manager, install = manager_for(store, server)
         await enrolled(manager, install, server)
         server.fail = {"read": "unavailable"}
-        assert (await manager.decide_session(IDENTITY, "rejected"))["server_release"] == "pending"
+        assert (manager.decide_session(IDENTITY, "rejected"))["server_release"] == "pending"
         assert await manager.release_rejected(IDENTITY) == "pending"
 
     async def restarted(store):
@@ -522,7 +517,7 @@ def test_a_candidate_credential_left_by_an_interrupted_bind_is_released_too(tmp_
         store.start_bind(SERVER, IDENTITY, MEMBER, candidate)
         server.bound[candidate] = MEMBER
 
-        await manager.decide_session(IDENTITY, "rejected")
+        manager.decide_session(IDENTITY, "rejected")
 
         assert await manager.release_rejected(IDENTITY) == "released"
         assert server.bound == {} and owing(store) == []
@@ -533,8 +528,14 @@ def test_a_candidate_credential_left_by_an_interrupted_bind_is_released_too(tmp_
     run(scenario, tmp_path)
 
 
-def test_sessions_an_older_client_rejected_owe_their_release_after_the_upgrade(tmp_path):
+def test_after_the_upgrade_only_rejected_sessions_that_can_hold_a_binding_owe_a_release(tmp_path):
     path = tmp_path / "store.sqlite3"
+    rows = [
+        ("bound", "t1", "rejected"), ("interrupted-bind", "t2", "rejected"),
+        ("enrolled-once", "t3", "rejected"), ("released", "t4", "rejected"),
+        ("never-enrolled", "t5", "rejected"), ("approved", "t6", "approved"),
+        ("pending", "t7", "pending"),
+    ]
     with closing(sqlite3.connect(path)) as db:
         db.execute(
             """CREATE TABLE sessions (
@@ -544,21 +545,35 @@ def test_sessions_an_older_client_rejected_owe_their_release_after_the_upgrade(t
                 harness TEXT, PRIMARY KEY (harness_instance_id, session_key)
             ) WITHOUT ROWID"""
         )
-        db.executemany(
-            "INSERT INTO sessions VALUES ('codex-mac', ?, ?, ?, 'codex')",
-            [("old-rejected", "t1", "rejected"), ("old-approved", "t2", "approved"),
-             ("old-pending", "t3", "pending")],
-        )
+        db.executemany("INSERT INTO sessions VALUES ('codex-mac', ?, ?, ?, 'codex')", rows)
         db.commit()
-    for _ in range(2):  # The upgrade records the debt once and reopening changes nothing.
+    server = ReleaseServer()
+    for _ in range(2):  # The upgrade decides once and a restart changes nothing.
         with closing(sqlite3.connect(path)) as db:
             store = NoticeStore(db)
-            assert owing(store) == [("codex-mac", "old-rejected")]
+            # What the older Client knew about each session.
+            for key, token, state in (("bound", "t1", "bound"), ("released", "t4", "unbound")):
+                store.save_session_member_binding(
+                    SERVER, ("codex-mac", key), member_id=str(uuid4()), member_token=token,
+                    scope=key, binding_epoch=2, state=state,
+                )
+            if store.pending_bind(SERVER, ("codex-mac", "interrupted-bind")) is None:
+                store.start_bind(SERVER, ("codex-mac", "interrupted-bind"), MEMBER, "candidate")
+            binding = BindingManager._session_binding(
+                {"harness_instance_id": "codex-mac", "session_key": "enrolled-once",
+                 "member_token": "t3", "harness": "codex"}
+            )
+            store.confirm_binding_member(_bindings.binding_scope(SERVER, binding), MEMBER, "owner")
+            manager_for(store, server)
+            assert owing(store) == [
+                ("codex-mac", "bound"), ("codex-mac", "enrolled-once"),
+                ("codex-mac", "interrupted-bind"),
+            ]
     with closing(sqlite3.connect(path)) as db:
         store = NoticeStore(db)
-        assert store.settle_session_release(SERVER, ("codex-mac", "old-rejected"), "t1")
+        assert store.settle_session_release(SERVER, ("codex-mac", "bound"), "t1")
     with closing(sqlite3.connect(path)) as db:
-        assert owing(NoticeStore(db)) == []
+        assert len(owing(NoticeStore(db))) == 2
 
 
 @pytest.mark.parametrize("request_in_transit", ["bind", "enrollment"])
@@ -582,7 +597,7 @@ def test_a_request_that_binds_the_credential_after_it_was_refused_is_still_relea
             server.epochs[MEMBER] = 2
 
         # Local records alone cannot say "nothing to release" over an unresolved bind.
-        assert await manager.decide_session(IDENTITY, "rejected") == {
+        assert manager.decide_session(IDENTITY, "rejected") == {
             "state": "rejected", "server_release": "pending",
         }
         assert await manager.release_rejected(IDENTITY) == "pending"
@@ -599,116 +614,12 @@ def test_a_request_that_binds_the_credential_after_it_was_refused_is_still_relea
     run(scenario, tmp_path)
 
 
-def unanswered_release(server, how):
-    """Arrange that the Client's release request ends without the Server's answer."""
-    if how == "attempt_abandoned":
-        server.release_gate.clear()  # Held past the attempt's bound; never applied.
-    else:
-        server.lose_release_answer = how
-
-
-@pytest.mark.parametrize("how", ["attempt_abandoned", "dropped", "applied"])
-@pytest.mark.parametrize("late_request", ["never_arrives", "arrives_after_approval"])
-def test_an_approval_after_a_release_of_unknown_outcome_is_unbound_and_says_so(
-    tmp_path, monkeypatch, how, late_request
-):
-    monkeypatch.setattr(_bindings, "REJECTED_RELEASE_ATTEMPT_SECONDS", 0.05)
-
-    async def scenario(store):
-        server = ReleaseServer()
-        manager, install = manager_for(store, server)
-        session = await enrolled(manager, install, server)
-        token = session.binding.member_token
-        await manager.decide_session(IDENTITY, "rejected")
-        unanswered_release(server, how)
-
-        assert await manager.release_rejected(IDENTITY) == "pending"
-        assert store.sessions_owing_release()[0]["sent"] == (MEMBER, 1)
-
-        # The owner is told at once that the approved session holds no binding.
-        assert await manager.decide_session(IDENTITY, "approved") == {
-            "state": "approved", "binding": "unbound",
-        }
-        approved = manager.sessions[IDENTITY]
-        assert approved.unbound and approved.member_id is None
-        assert owing(store) == [IDENTITY]  # Still reported as pending.
-
-        server.release_gate.set()
-        server.lose_release_answer = None
-        if late_request == "arrives_after_approval" and how != "applied":
-            server.land(MEMBER, 1)
-        # The worker repeats the same request until the Server answers it.
-        answer = await manager.release_rejected(IDENTITY)
-        # It releases the binding itself only when the first request never did.
-        first_request_landed = how == "applied" or late_request == "arrives_after_approval"
-        assert answer == ("none" if first_request_landed else "released")
-        assert server.releases == [(MEMBER, {"binding_epoch": 1, "owner_override": False})] * 2
-        # Client and Server agree: unbound, nothing owed, and the old credential is dead.
-        assert server.bound == {} and server.epoch == 2 and token not in server.bound
-        assert owing(store) == [] and manager.sessions[IDENTITY].unbound
-        assert manager._release_locks == {}
-
-    run(scenario, tmp_path)
-
-
-def test_the_repeated_release_cannot_touch_a_binding_made_after_the_approval(tmp_path):
-    async def scenario(store):
-        server = ReleaseServer()
-        manager, install = manager_for(store, server)
-        await enrolled(manager, install, server)
-        await manager.decide_session(IDENTITY, "rejected")
-        server.lose_release_answer = "applied"
-        assert await manager.release_rejected(IDENTITY) == "pending"
-        server.lose_release_answer = None
-        await manager.decide_session(IDENTITY, "approved")
-        # The approved session connects to its member again before the worker's next pass.
-        server.bound["fresh-token"] = MEMBER
-        server.epochs[MEMBER] = 3
-
-        assert await manager.release_rejected(IDENTITY) == "none"
-
-        assert server.releases[-1] == (MEMBER, {"binding_epoch": 1, "owner_override": False})
-        assert server.bound == {"fresh-token": MEMBER} and server.epoch == 3
-        assert owing(store) == []
-
-    run(scenario, tmp_path)
-
-
-def test_a_release_of_unknown_outcome_survives_a_second_rejection_and_a_cooldown(tmp_path):
-    async def scenario(store):
-        server = ReleaseServer()
-        manager, install = manager_for(store, server)
-        session = await enrolled(manager, install, server)
-        token = session.binding.member_token
-        await manager.decide_session(IDENTITY, "rejected")
-        server.lose_release_answer = "dropped"
-        assert await manager.release_rejected(IDENTITY) == "pending"
-        await manager.decide_session(IDENTITY, "approved")
-
-        # The local record says unbound, yet the Server may still hold the binding.
-        assert await manager.decide_session(IDENTITY, "rejected") == {
-            "state": "rejected", "server_release": "pending",
-        }
-        assert store.sessions_owing_release()[0]["sent"] == (MEMBER, 1)
-        # A refusal that the late request could outlast keeps it recorded.
-        server.lose_release_answer, server.fail = None, {"release": "binding_cooldown"}
-        assert await manager.release_rejected(IDENTITY) == "pending"
-        assert store.sessions_owing_release()[0]["sent"] == (MEMBER, 1)
-        assert server.bound == {token: MEMBER}
-
-        server.fail = {}
-        assert await manager.release_rejected(IDENTITY) == "released"
-        assert server.bound == {} and owing(store) == []
-
-    run(scenario, tmp_path)
-
-
 def test_an_attempt_waits_for_a_binding_change_already_in_flight(tmp_path):
     async def scenario(store):
         server = ReleaseServer()
         manager, install = manager_for(store, server)
         await enrolled(manager, install, server)
-        await manager.decide_session(IDENTITY, "rejected")
+        manager.decide_session(IDENTITY, "rejected")
         # A bind holds this lock for as long as its request is with the Server.
         await manager._binding_changes.acquire()
         attempt = asyncio.create_task(manager.release_rejected(IDENTITY))
@@ -740,11 +651,11 @@ def test_a_new_rejection_is_released_without_waiting_for_the_backoff(tmp_path, m
         await enrolled(manager, install, server)
         worker = asyncio.create_task(manager.release_rejected_sessions())
         try:
-            await manager.decide_session(stuck, "rejected")
+            manager.decide_session(stuck, "rejected")
             while ("GET", "/members/me") not in server.requests:
                 await asyncio.sleep(0)
             await asyncio.sleep(0.05)  # The worker is in its hour-long backoff now.
-            await manager.decide_session(IDENTITY, "rejected")
+            manager.decide_session(IDENTITY, "rejected")
             async with asyncio.timeout(2):
                 while MEMBER in server.bound.values():
                     await asyncio.sleep(0.005)
@@ -774,7 +685,7 @@ def test_the_worker_survives_an_unexpected_failure_of_one_pass(tmp_path, monkeyp
         manager.release_rejected = failing_once
         worker = asyncio.create_task(manager.release_rejected_sessions())
         try:
-            await manager.decide_session(IDENTITY, "rejected")
+            manager.decide_session(IDENTITY, "rejected")
             async with asyncio.timeout(2):
                 while owing(store):
                     await asyncio.sleep(0.005)
@@ -787,175 +698,6 @@ def test_the_worker_survives_an_unexpected_failure_of_one_pass(tmp_path, monkeyp
     assert logged == ["Releasing rejected sessions failed (RuntimeError); retrying"]
 
 
-def test_a_lost_answer_found_by_the_repeat_makes_a_later_approval_unbound(tmp_path):
-    async def scenario(store):
-        server = ReleaseServer()
-        manager, install = manager_for(store, server)
-        await enrolled(manager, install, server)
-        await manager.decide_session(IDENTITY, "rejected")
-        server.lose_release_answer = "applied"
-        assert await manager.release_rejected(IDENTITY) == "pending"
-        server.lose_release_answer = None
-
-        # The repeat learns that the first request had released the member.
-        assert await manager.release_rejected(IDENTITY) == "none"
-        assert server.bound == {} and owing(store) == []
-        assert store.session_member_binding(SERVER, IDENTITY)["state"] == "unbound"
-        assert await manager.decide_session(IDENTITY, "approved") == {
-            "state": "approved", "binding": "unbound",
-        }
-
-    run(scenario, tmp_path)
-
-
-async def not_retired(session):
-    return False
-
-
-def test_a_stale_request_record_never_settles_a_binding_the_session_made_since(tmp_path):
-    """The reviewer's sequence: both answers lost, the session reconnects, then is rejected."""
-
-    async def scenario(store):
-        server = ReleaseServer()
-        manager, install = manager_for(store, server)
-        await enrolled(manager, install, server)
-        await manager.decide_session(IDENTITY, "rejected")
-        server.lose_release_answer = "applied"  # The release lands at epoch 2, unanswered.
-        assert await manager.release_rejected(IDENTITY) == "pending"
-        assert (await manager.decide_session(IDENTITY, "approved"))["binding"] == "unbound"
-        server.lose_release_answer = "dropped"  # The repeat's answer is lost too.
-        assert await manager.release_rejected(IDENTITY) == "pending"
-        server.lose_release_answer = None
-        assert store.sessions_owing_release()[0]["sent"] == (MEMBER, 1)
-
-        # The approved session connects to its member again: bound at epoch 3.
-        session = manager.sessions[IDENTITY]
-        bound = await manager.connect_binding(session, MEMBER, not_retired)
-        assert bound["binding_epoch"] == 3 and server.epoch == 3
-        fresh = session.binding.member_token
-        assert server.bound == {fresh: MEMBER}
-        # The Server's confirmation of the newer binding ended the old request's record.
-        assert owing(store) == [] and not manager.pending_release(IDENTITY)
-
-        assert await manager.decide_session(IDENTITY, "rejected") == {
-            "state": "rejected", "server_release": "pending",
-        }
-        assert await manager.release_rejected(IDENTITY) == "released"
-        # What is released is what the Server holds now, at its own epoch.
-        assert server.releases[-1] == (MEMBER, {"binding_epoch": 3, "owner_override": False})
-        assert server.bound == {} and server.epoch == 4 and owing(store) == []
-        saved = store.session_member_binding(SERVER, IDENTITY)
-        assert (saved["state"], saved["binding_epoch"]) == ("unbound", 4)
-
-    run(scenario, tmp_path)
-
-
-@pytest.mark.parametrize("decision", ["worker_repeat", "second_approval"])
-@pytest.mark.parametrize("newer", ["later_epoch", "another_member"])
-def test_a_record_left_beside_a_newer_binding_is_cleared_not_acted_on(tmp_path, decision, newer):
-    """A Client that stopped between the Server's bind and its own confirmation."""
-
-    async def scenario(store):
-        server = ReleaseServer()
-        manager, install = manager_for(store, server)
-        session = await enrolled(manager, install, server)
-        await manager.decide_session(IDENTITY, "rejected")
-        server.lose_release_answer = "applied"
-        assert await manager.release_rejected(IDENTITY) == "pending"
-        server.lose_release_answer = None
-        # The session bound again; the record of the old request was never cleared.
-        member = MEMBER if newer == "later_epoch" else str(uuid4())
-        server.bound = {"fresh-token": member}
-        server.epochs[member] = 3
-        store.save_session_member_binding(
-            SERVER, IDENTITY, member_id=member, member_token="fresh-token",
-            scope=session.scope, binding_epoch=3,
-        )
-        assert store.sessions_owing_release()[0]["sent"] == (MEMBER, 1)
-
-        if decision == "second_approval":
-            # The approval must not overwrite the newer binding as unbound.
-            assert await manager.decide_session(IDENTITY, "approved") == {"state": "approved"}
-            saved = store.session_member_binding(SERVER, IDENTITY)
-            assert (saved["state"], saved["member_id"], saved["binding_epoch"]) == ("bound", member, 3)
-            assert not manager.sessions[IDENTITY].unbound and owing(store) == []
-            assert server.bound == {"fresh-token": member}
-            return
-        # Still rejected: the worker drops the record without asking about it and
-        # releases what the session's current credential holds.
-        assert await manager.release_rejected(IDENTITY) == "released"
-        assert server.releases[-1] == (member, {"binding_epoch": 3, "owner_override": False})
-        assert len(server.releases) == 2
-        assert server.bound == {} and owing(store) == []
-
-    run(scenario, tmp_path)
-
-
-@pytest.mark.parametrize("first_request", ["applied", "dropped"])
-def test_the_repeat_is_still_made_beside_a_fresh_unconfirmed_credential(
-    tmp_path, monkeypatch, first_request
-):
-    monkeypatch.setattr(_bindings, "REJECTED_RELEASE_QUIET_SECONDS", 0)
-
-    async def scenario(store):
-        server = ReleaseServer()
-        manager, install = manager_for(store, server)
-        session = await enrolled(manager, install, server)
-        await manager.decide_session(IDENTITY, "rejected")
-        server.lose_release_answer = first_request
-        assert await manager.release_rejected(IDENTITY) == "pending"
-        server.lose_release_answer = None
-        # The session had prepared a fresh credential to enroll with, not yet confirmed.
-        # That proves nothing about the old binding, which the Server may still hold.
-        store.save_session_member_binding(
-            SERVER, IDENTITY, member_id=None, member_token="fresh-token", scope=session.scope,
-        )
-
-        # The repeat is made and answered. The answer is about the old request only.
-        assert await manager.release_rejected(IDENTITY) == "pending"
-        assert server.releases == [(MEMBER, {"binding_epoch": 1, "owner_override": False})] * 2
-        assert server.bound == {} and server.epoch == 2
-        saved = store.session_member_binding(SERVER, IDENTITY)
-        assert (saved["state"], saved["member_token"]) == ("bound", "fresh-token")
-        assert store.sessions_owing_release()[0]["sent"] is None
-        # Its enrollment arrives late, and the worker finds and releases it.
-        server.bound["fresh-token"] = MEMBER
-        assert await manager.release_rejected(IDENTITY) == "released"
-        assert server.bound == {} and owing(store) == []
-
-    run(scenario, tmp_path)
-
-
-def test_a_waiting_session_is_told_why_the_server_refuses_it(tmp_path):
-    async def scenario(store):
-        server = ReleaseServer()
-        manager, install = manager_for(store, server)
-        await enrolled(manager, install, server)
-        await manager.decide_session(IDENTITY, "rejected")
-        server.lose_release_answer = "dropped"
-        assert await manager.release_rejected(IDENTITY) == "pending"
-        await manager.decide_session(IDENTITY, "approved")
-        session = manager.sessions[IDENTITY]
-
-        assert (await manager.binding_status(session, not_retired))["server_release"] == "pending"
-        with pytest.raises(ClientError) as refused:
-            await manager.connect_binding(session, MEMBER, not_retired)
-        assert refused.value.code == "conflict"
-        explained = manager.explain_conflict(session, refused.value)
-        assert explained.code == "conflict" and "still pending" in explained.message
-        # Any other error, and a conflict with nothing pending, pass through unchanged.
-        other = ClientError("binding_in_use", "held")
-        assert manager.explain_conflict(session, other) is other
-
-        server.lose_release_answer = None
-        assert await manager.release_rejected(IDENTITY) == "released"
-        assert (await manager.binding_status(session, not_retired))["server_release"] is None
-        assert manager.explain_conflict(session, refused.value) is refused.value
-        assert (await manager.connect_binding(session, MEMBER, not_retired))["binding_epoch"] == 3
-
-    run(scenario, tmp_path)
-
-
 def test_a_decision_and_a_bound_credential_each_restart_the_quiet_period(tmp_path, monkeypatch):
     clock = SimpleNamespace(now=100.0)
     monkeypatch.setattr(_bindings, "monotonic", lambda: clock.now)
@@ -966,13 +708,13 @@ def test_a_decision_and_a_bound_credential_each_restart_the_quiet_period(tmp_pat
         manager, install = manager_for(store, server)
         session = await resolve(manager, install)
         token = session.binding.member_token
-        await manager.decide_session(IDENTITY, "rejected")
+        manager.decide_session(IDENTITY, "rejected")
         assert await manager.release_rejected(IDENTITY) == "pending"  # First refusal.
 
         # Approved and rejected again inside the period: the period starts over.
         clock.now += quiet - 10
-        await manager.decide_session(IDENTITY, "approved")
-        await manager.decide_session(IDENTITY, "rejected")
+        manager.decide_session(IDENTITY, "approved")
+        manager.decide_session(IDENTITY, "rejected")
         clock.now += 20
         assert await manager.release_rejected(IDENTITY) == "pending"
         assert owing(store) == [IDENTITY]
@@ -995,24 +737,197 @@ def test_a_decision_and_a_bound_credential_each_restart_the_quiet_period(tmp_pat
     run(scenario, tmp_path)
 
 
-def test_unreadable_and_leftover_values_of_the_release_column(tmp_path):
+def test_a_flag_an_older_client_left_on_an_approved_session_has_no_effect(tmp_path):
+    async def scenario(store):
+        server = ReleaseServer()
+        manager, install = manager_for(store, server)
+        session = await enrolled(manager, install, server)
+        store._db.execute("UPDATE sessions SET server_release = 'pending'")
+        store._db.commit()
+
+        assert owing(store) == []
+        assert await manager.release_rejected(IDENTITY) == "none"
+        assert server.requests == [] and server.bound == {session.binding.member_token: MEMBER}
+        # This Client's next decisions replace it.
+        assert manager.decide_session(IDENTITY, "approved") == {"state": "approved"}
+        assert store._db.execute("SELECT server_release FROM sessions").fetchall() == [(None,)]
+        assert manager.decide_session(IDENTITY, "rejected")["server_release"] == "pending"
+        assert await manager.release_rejected(IDENTITY) == "released"
+
+    run(scenario, tmp_path)
+
+
+@pytest.mark.parametrize("seed", range(30))
+def test_any_interleaving_of_decisions_ends_in_the_last_one_received(tmp_path, monkeypatch, seed):
+    monkeypatch.setattr(_bindings, "REJECTED_RELEASE_RETRY_SECONDS", 0.001)
+    monkeypatch.setattr(_bindings, "REJECTED_RELEASE_RETRY_LIMIT_SECONDS", 0.002)
+    monkeypatch.setattr(_bindings, "REJECTED_RELEASE_QUIET_SECONDS", 0)
+    rng = random.Random(seed)
+
+    async def scenario(store):
+        server = ReleaseServer()
+        server.jitter = rng
+        manager, install = manager_for(store, server)
+        token = (await enrolled(manager, install, server)).binding.member_token
+        worker = asyncio.create_task(manager.release_rejected_sessions())
+        try:
+            for _ in range(rng.randint(2, 12)):
+                # Anywhere in the worker's attempt, which runs between these decisions.
+                for _ in range(rng.randint(0, 8)):
+                    await asyncio.sleep(0)
+                last = rng.choice(("approved", "rejected"))
+                answer = manager.decide_session(IDENTITY, last)
+                assert answer["state"] == last == store.session(*IDENTITY)["state"], seed
+                assert (IDENTITY in manager.sessions) == (last == "approved"), seed
+                assert (owing(store) == [IDENTITY]) == (answer.get("server_release") == "pending")
+            if last == "rejected":
+                async with asyncio.timeout(5):
+                    while owing(store):
+                        await asyncio.sleep(0.001)
+                assert server.bound == {} and IDENTITY not in manager.sessions, seed
+            else:
+                await asyncio.sleep(0.05)  # Whatever the worker had in flight has ended.
+                assert owing(store) == []
+                # A release sent before the approval may have landed. Either way the
+                # session's next call leaves the Client's record equal to the Server's.
+                session = manager.sessions[IDENTITY]
+                await manager.binding_status(session, not_retired)
+                assert session.unbound == (token not in server.bound), seed
+            assert store.session(*IDENTITY)["state"] == last, seed
+        finally:
+            worker.cancel()
+
+    run(scenario, tmp_path)
+
+
+@pytest.mark.parametrize("answer", ["arrives", "lost"])
+def test_a_release_already_sent_is_not_recalled_and_the_approved_session_learns_of_it(
+    tmp_path, answer
+):
+    async def scenario(store):
+        server = ReleaseServer()
+        manager, install = manager_for(store, server)
+        session = await resolve(manager, install)
+        assert (await manager.connect_binding(session, MEMBER, not_retired))["binding_epoch"] == 2
+        token = session.binding.member_token
+        manager.decide_session(IDENTITY, "rejected")
+        server.release_gate.clear()
+        attempt = asyncio.create_task(manager.release_rejected(IDENTITY))
+        await server.release_started.wait()
+
+        # The request is with the Server. The approval is answered and applied at once.
+        assert manager.decide_session(IDENTITY, "approved") == {"state": "approved"}
+        approved = manager.sessions[IDENTITY]
+        assert not approved.unbound and approved.member_id == MEMBER and owing(store) == []
+
+        if answer == "lost":
+            server.lose_release_answer = "applied"
+        server.release_gate.set()
+        # The release lands. The worker's session is no longer rejected: it records nothing.
+        assert await attempt == "pending"
+        assert server.bound == {} and server.epoch == 3
+        saved = store.session_member_binding(SERVER, IDENTITY)
+        assert (saved["state"], saved["binding_epoch"]) == ("bound", 2)
+        assert await manager.release_rejected(IDENTITY) == "none" and len(server.releases) == 1
+
+        # The session's next call reads the Server's release receipt.
+        status = await manager.binding_status(approved, not_retired)
+        assert status["state"] == "unbound" and "server_release" not in status
+        assert approved.unbound and approved.member_id is None
+        saved = store.session_member_binding(SERVER, IDENTITY)
+        assert (saved["state"], saved["member_id"], saved["binding_epoch"]) == ("unbound", MEMBER, 3)
+        assert token not in server.bound and owing(store) == []
+        # It reconnects, with no conflict left over from the rejection.
+        assert (await manager.connect_binding(approved, MEMBER, not_retired))["binding_epoch"] == 4
+
+    run(scenario, tmp_path)
+
+
+def test_a_release_sent_before_an_approval_cannot_release_a_binding_made_after_it(tmp_path):
     async def scenario(store):
         server = ReleaseServer()
         manager, install = manager_for(store, server)
         await enrolled(manager, install, server)
-        await manager.decide_session(IDENTITY, "rejected")
-        for value in ("sent:", "sent:only-a-member", f"sent:{MEMBER}:x", f"sent:{MEMBER}:1:2", "else"):
-            store._db.execute("UPDATE sessions SET server_release = ?", (value,))
-            store._db.commit()
-            # Not a request record: a plain owed release.
-            assert [row["sent"] for row in store.sessions_owing_release()] == [None]
-        assert await manager.release_rejected(IDENTITY) == "released"
+        manager.decide_session(IDENTITY, "rejected")
+        server.release_gate.clear()
+        attempt = asyncio.create_task(manager.release_rejected(IDENTITY))
+        await server.release_started.wait()
+        manager.decide_session(IDENTITY, "approved")
+        # The approved session is bound again before the request reaches the Server.
+        server.bound = {"fresh-token": MEMBER}
+        server.epochs[MEMBER] = 3
 
-        # An older Client approved a session and left the owed release on its row.
-        store._db.execute("UPDATE sessions SET state = 'approved', server_release = 'pending'")
-        store._db.commit()
-        assert owing(store) == [IDENTITY]
-        assert await manager.release_rejected(IDENTITY) == "none"
-        assert owing(store) == [] and len(server.releases) == 1
+        server.release_gate.set()
+        assert await attempt == "pending"
+
+        assert server.releases == [(MEMBER, {"binding_epoch": 1, "owner_override": False})]
+        assert server.bound == {"fresh-token": MEMBER} and server.epoch == 3
+        assert owing(store) == [] and not manager.sessions[IDENTITY].unbound
 
     run(scenario, tmp_path)
+
+
+@pytest.mark.parametrize("wait", ["credential_read", "account_check"])
+def test_an_approval_during_an_attempt_stops_it_before_anything_is_sent_or_settled(
+    tmp_path, monkeypatch, wait
+):
+    monkeypatch.setattr(_bindings, "REJECTED_RELEASE_QUIET_SECONDS", 0)
+
+    async def scenario(store):
+        server = ReleaseServer()
+        manager, install = manager_for(store, server)
+        session = await resolve(manager, install)
+        token = session.binding.member_token
+        if wait == "credential_read":
+            server.bound[token] = MEMBER
+        manager.decide_session(IDENTITY, "rejected")
+        if wait == "account_check":
+            assert await manager.release_rejected(IDENTITY) == "pending"  # First refusal.
+
+        def approve():
+            server.after_read = None
+            manager.decide_session(IDENTITY, "approved")
+            if wait == "account_check":
+                manager.decide_session(IDENTITY, "rejected")
+                server.bound[token] = MEMBER  # Its enrollment arrives now.
+
+        server.after_read = approve
+        assert await manager.release_rejected(IDENTITY) == "pending"
+
+        if wait == "credential_read":
+            # Approved while the Server was reading the credential: no release is sent.
+            assert server.releases == [] and server.bound == {token: MEMBER}
+            assert not manager.sessions[IDENTITY].unbound and owing(store) == []
+        else:
+            # Decided again during the attempt: its refusals settle nothing any more.
+            assert owing(store) == [IDENTITY]
+            assert await manager.release_rejected(IDENTITY) == "released"
+            assert server.bound == {}
+
+    run(scenario, tmp_path)
+
+
+def test_a_release_the_server_answers_after_twelve_seconds_still_completes(tmp_path):
+    async def scenario(store):
+        server = ReleaseServer()
+        manager, install = manager_for(store, server)
+        await enrolled(manager, install, server)
+        other = (INSTALL.harness_instance_id, "another-session")
+        await manager.resolve(other, install, {"kind": "codex", "id": other[1]})
+        manager.decide_session(IDENTITY, "rejected")
+        server.release_seconds = 12
+        loop = asyncio.get_running_loop()
+        began = loop.time()
+        attempt = asyncio.create_task(manager.release_rejected(IDENTITY))
+        await server.release_started.wait()
+        # Nothing waits for the slow release: every decision is applied meanwhile.
+        for state in ("rejected", "approved"):
+            assert manager.decide_session(other, state)["state"] == state
+        assert loop.time() - began < 1
+
+        # The worker has no bound of its own, so the one request is enough.
+        assert await attempt == "released"
+        assert loop.time() - began >= 12 and len(server.releases) == 1
+        assert server.bound == {} and owing(store) == []
+
+    run(scenario, tmp_path, limit=30)

@@ -257,8 +257,10 @@ class NoticeStore:
                 # binding (mcp-client-v1.md#session-attachment). Sessions an older
                 # Client rejected never had theirs released, so they owe it too.
                 db.execute("ALTER TABLE sessions ADD COLUMN server_release TEXT")
+                # Which of them can hold a binding depends on the Server profile,
+                # so the Client decides at its next start (resolve_upgraded_releases).
                 db.execute(
-                    "UPDATE sessions SET server_release = 'pending' WHERE state = 'rejected'"
+                    "UPDATE sessions SET server_release = 'upgrade' WHERE state = 'rejected'"
                 )
             db.execute("""
                 CREATE TABLE IF NOT EXISTS wake_permissions (
@@ -1522,76 +1524,49 @@ class NoticeStore:
 
     def decide_session(self, harness_instance_id, session_key, state):
         with self._db:
-            # A rejection owes the Server a release and an approval cancels it,
-            # except that a release request of unknown outcome stays recorded
-            # through either decision (mcp-client-v1.md#session-attachment).
+            # Rejecting an approved session owes the Server a release of its member
+            # binding, and an approval cancels that, in the same transaction as the
+            # decision (mcp-client-v1.md#session-attachment). A session that was
+            # never approved never reached the Server and owes nothing.
             result = self._db.execute(
-                "UPDATE sessions SET state = ?, server_release = CASE "
-                "WHEN server_release LIKE 'sent:%' THEN server_release ELSE ? END "
-                "WHERE harness_instance_id = ? AND session_key = ?",
-                (
-                    state,
-                    "pending" if state == "rejected" else None,
-                    harness_instance_id,
-                    session_key,
-                ),
+                "UPDATE sessions SET server_release = CASE "
+                "WHEN ?1 != 'rejected' THEN NULL "
+                "WHEN state = 'approved' THEN 'pending' "
+                "ELSE server_release END, state = ?1 "
+                "WHERE harness_instance_id = ?2 AND session_key = ?3",
+                (state, harness_instance_id, session_key),
             )
         return result.rowcount == 1
 
     def sessions_owing_release(self):
-        """Sessions whose member binding the Server may still hold against a rejection.
-
-        ``sent`` is the ``(member_id, binding_epoch)`` of a release request that
-        left the Client and got no answer, or None.
-        """
+        """Rejected sessions whose member binding the Server may still hold."""
         cursor = self._db.execute(
-            "SELECT harness_instance_id, session_key, member_token, state, harness, "
-            "server_release FROM sessions WHERE server_release IS NOT NULL "
+            "SELECT harness_instance_id, session_key, member_token, state, harness "
+            "FROM sessions WHERE state = 'rejected' AND server_release = 'pending' "
             "ORDER BY harness_instance_id, session_key"
         )
-        fields = (
-            "harness_instance_id", "session_key", "member_token", "state", "harness", "sent",
+        fields = ("harness_instance_id", "session_key", "member_token", "state", "harness")
+        return [dict(zip(fields, row, strict=True)) for row in cursor]
+
+    def resolve_upgraded_releases(self, may_hold_binding):
+        """Once after the upgrade: which sessions an older Client rejected owe a release."""
+        cursor = self._db.execute(
+            "SELECT harness_instance_id, session_key, member_token, state, harness "
+            "FROM sessions WHERE server_release = 'upgrade'"
         )
+        fields = ("harness_instance_id", "session_key", "member_token", "state", "harness")
         rows = [dict(zip(fields, row, strict=True)) for row in cursor]
-        for row in rows:
-            kind, member_id, epoch = (row["sent"].split(":") + ["", ""])[:3]
-            # A value that is not a readable request record is a plain owed release.
-            row["sent"] = (
-                (member_id, int(epoch))
-                if kind == "sent" and member_id and epoch.isascii() and epoch.isdigit()
-                and row["sent"].count(":") == 2
-                else None
-            )
-        return rows
-
-    def drop_release(self, identity):
-        """An approved session without a request record owes the Server nothing."""
         with self._db:
-            self._db.execute(
-                "UPDATE sessions SET server_release = NULL WHERE harness_instance_id = ? "
-                "AND session_key = ? AND state != 'rejected'",
-                identity,
-            )
-
-    def mark_release_sent(self, identity, member_id, binding_epoch):
-        """Record, before it is sent, the release request the Client is about to make."""
-        with self._db:
-            self._db.execute(
-                "UPDATE sessions SET server_release = ? WHERE harness_instance_id = ? "
-                "AND session_key = ? AND server_release IS NOT NULL",
-                (f"sent:{member_id}:{int(binding_epoch)}", *identity),
-            )
-
-    def release_answered(self, identity):
-        """The Server answered the recorded release request, so it cannot land later."""
-        with self._db:
-            self._db.execute(
-                "UPDATE sessions SET server_release = "
-                "CASE WHEN state = 'rejected' THEN 'pending' ELSE NULL END "
-                "WHERE harness_instance_id = ? AND session_key = ? "
-                "AND server_release LIKE 'sent:%'",
-                identity,
-            )
+            for row in rows:
+                self._db.execute(
+                    "UPDATE sessions SET server_release = ? WHERE harness_instance_id = ? "
+                    "AND session_key = ? AND server_release = 'upgrade'",
+                    (
+                        "pending" if may_hold_binding(row) else None,
+                        row["harness_instance_id"],
+                        row["session_key"],
+                    ),
+                )
 
     def settle_session_release(self, server_url, identity, token, released=None):
         """Clear the owed release if this rejection is still the current decision.
@@ -1603,7 +1578,7 @@ class NoticeStore:
         with self._db:
             settled = self._db.execute(
                 "UPDATE sessions SET server_release = NULL WHERE harness_instance_id = ? "
-                "AND session_key = ? AND state = 'rejected' AND server_release IS NOT NULL",
+                "AND session_key = ? AND state = 'rejected' AND server_release = 'pending'",
                 identity,
             ).rowcount == 1
             if settled and released is not None:

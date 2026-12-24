@@ -292,10 +292,7 @@ class Coordinator:
 
         await self._check_retirement(session)
         if method in {"register", "register_session"}:
-            try:
-                profile = await self.bindings.register(session, params, passive=method == "register_session")
-            except ClientError as error:
-                raise self.bindings.explain_conflict(session, error) from None
+            profile = await self.bindings.register(session, params, passive=method == "register_session")
             self.delivery.remember_members(session.scope, [profile])
             return profile
         if method == "binding_status":
@@ -307,10 +304,7 @@ class Coordinator:
             )
             return {**status, "secure_private": self.secure_private, "wake_delivery": delivery}
         if method == "connect_binding":
-            try:
-                return await self.bindings.connect_binding(session, sync_retirement=self.lifecycle.sync_retirement, **params)
-            except ClientError as error:
-                raise self.bindings.explain_conflict(session, error) from None
+            return await self.bindings.connect_binding(session, sync_retirement=self.lifecycle.sync_retirement, **params)
         if method == "release_binding":
             return await self.bindings.release_binding(session, self.lifecycle.sync_retirement)
         if method in {"release_wake", "connect_wake"}:
@@ -482,7 +476,7 @@ class Coordinator:
         if method in {"leave_session_room", "retire_session"}:
             return await self._session_action(identity, params.get("room_id"))
         if method == "decide_session":
-            return await self.bindings.decide_session(identity, params["state"])
+            return self.bindings.decide_session(identity, params["state"])
         if session is None:
             raise ClientError("not_found", "Unknown or unapproved session")
         if method == "release_session":

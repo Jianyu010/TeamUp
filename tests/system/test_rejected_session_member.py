@@ -15,6 +15,10 @@ from tests.scenarios._stack import Api, Server, allow, new_secret, wait_for
 
 
 def stack(ws, name):
+    return account_stack(ws, name)[:2]
+
+
+def account_stack(ws, name):
     server = Server(ws, {})
     password = new_secret()
     account_cli(server, "create", name, password=password)
@@ -23,7 +27,7 @@ def stack(ws, name):
         token = api.call(
             "POST", "/v1/auth/login", json={"username": name, "password": password}
         )["access_token"]
-    return server, Installation(ws, "codex-one", server, token, codex_mode="fallback")
+    return server, Installation(ws, "codex-one", server, token, codex_mode="fallback"), token
 
 
 async def server_view(witness, member_id):
@@ -126,7 +130,8 @@ def test_rejecting_a_session_releases_its_member_and_survives_restarts(ws):
             # Approving again restores the local approval only: the member was released.
             assert json.loads(
                 await client.owner("sessions", "approve", client.name, target)
-            ) == {"state": "approved", "binding": "unbound"}
+            ) == {"state": "approved"}
+            assert (await session_row(client, target))["state"] == "unbound"
             await rejected("list_rooms", error="binding_unbound")
             assert (await rejected("binding_status"))["bound_member"] is None
             view = await server_view(witness, seen["member_id"])
@@ -263,3 +268,71 @@ def test_rejecting_while_the_session_is_sending_leaves_no_bound_member(ws):
 
     client.start()
     asyncio.run(asyncio.wait_for(exercise(), allow(120)))
+
+
+def test_a_release_that_lands_after_an_approval_is_learned_from_the_server(ws):
+    server, client, account = account_stack(ws, "late657")
+    target, witness_thread = str(uuid4()), str(uuid4())
+    seen = {}
+
+    def release(epoch, **expect):
+        """The worker's own request: the owner route, at the epoch it read, no override."""
+        with closing(Api(server.url, trust_env=False)) as api:
+            return api.call(
+                "POST", f"/v1/account/members/{seen['member_id']}/release", account,
+                json={"binding_epoch": epoch, "owner_override": False}, **expect,
+            )
+
+    async def enroll():
+        async with (
+            client.session(thread=target) as session,
+            client.session(thread=witness_thread) as witness,
+        ):
+            seen["member_id"] = (
+                await session("register", name="Approved again", description="Is restored.")
+            )["member_id"]
+            await witness("register", name="Witness", description="Asks the Server.")
+            seen["epoch"] = (await server_view(witness, seen["member_id"]))["binding_epoch"]
+
+    async def reject_then_approve():
+        seen["rejected"] = json.loads(
+            await client.owner("sessions", "reject", client.name, target)
+        )
+        seen["approved"] = json.loads(
+            await client.owner("sessions", "approve", client.name, target)
+        )
+        seen["row"] = await session_row(client, target)
+
+    async def inspect():
+        async with (
+            client.session(thread=target) as session,
+            client.session(thread=witness_thread) as witness,
+        ):
+            view = await server_view(witness, seen["member_id"])
+            assert not view["bound"] and view["binding_epoch"] == seen["epoch"] + 1
+            # The approved session's next call learns of the release from the Server.
+            await session("list_rooms", error="binding_unbound")
+            row = await session_row(client, target)
+            assert row["state"] == "unbound" and "server_release" not in row
+            assert (await session("binding_status"))["bound_member"] is None
+            # It reconnects, and the same late request can no longer touch its binding.
+            await session("connect_binding", member_id=seen["member_id"])
+            assert release(seen["epoch"], error="binding_changed") == 409
+            view = await server_view(witness, seen["member_id"])
+            assert view["bound"] and view["bound_session_key"] == target
+            assert view["binding_epoch"] == seen["epoch"] + 2
+            await session("list_rooms")
+            assert (await session_row(client, target))["state"] == "approved"
+
+    client.start()
+    asyncio.run(asyncio.wait_for(enroll(), allow(60)))
+    server.stop()
+    # Both decisions are answered from local state while the Server answers nothing.
+    asyncio.run(asyncio.wait_for(reject_then_approve(), allow(60)))
+    assert seen["rejected"] == {"state": "rejected", "server_release": "pending"}
+    assert seen["approved"] == {"state": "approved"}
+    assert seen["row"]["state"] == "approved" and "server_release" not in seen["row"]
+    server.start()
+    # A release request sent before the approval reaches the Server only now.
+    assert release(seen["epoch"])["released"] is True
+    asyncio.run(asyncio.wait_for(inspect(), allow(90)))
