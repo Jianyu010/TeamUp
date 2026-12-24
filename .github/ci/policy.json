@@ -217,8 +217,13 @@
     }
   },
   "manual_tests": {
-    "tests/client/macos": "macOS Client checks run by hand, not on the Linux or Windows runners (docs/ci/contract.md, Deployment scenarios): npm --prefix client/macos/desktop test for the Node tests, pytest tests/client/macos for the launcher tests.",
-    "tests/scenarios/nightly_macos": "needs a packaged macOS app on a disposable macOS account, so it runs by hand (docs/ci/contract.md, Deployment scenarios)."
+    "tests/client/macos": "macOS Client checks stay off the Linux and Windows runners (docs/ci/contract.md, Deployment scenarios). On a Mac: `npm --prefix client/macos/desktop test` for the Node tests and `uv run --no-sync pytest -q tests/client/macos` for the launcher tests.",
+    "tests/scenarios/nightly/test_ns15_headless_attachment.py": "every test in it carries the macos marker, which every job deselects, because it drives the macOS desktop app attaching to a headless Client (docs/ci/contract.md, Deployment scenarios). On a Mac: `TEAMUP_SCENARIOS=nightly uv run --no-sync pytest -q tests/scenarios/nightly/test_ns15_headless_attachment.py`.",
+    "tests/scenarios/nightly/test_ns28_revoked_desktop_reopen.py": "every test in it carries the macos marker, which every job deselects, because it drives the macOS desktop app reopening after its account is revoked (docs/ci/contract.md, Deployment scenarios). On a Mac: `TEAMUP_SCENARIOS=nightly uv run --no-sync pytest -q tests/scenarios/nightly/test_ns28_revoked_desktop_reopen.py`.",
+    "tests/scenarios/nightly_macos": "it needs a packaged macOS app on a disposable macOS account (docs/ci/contract.md, Deployment scenarios). There: `TEAMUP_SCENARIOS=nightly_macos uv run --no-sync pytest -q tests/scenarios/nightly_macos`, after the packaging steps in that section.",
+    "tests/system/test_macos_client_package.py": "every test in it carries the macos marker, which every job deselects, because it drives the macOS Client package build (docs/ci/contract.md, Deployment scenarios). On a Mac: `uv run --no-sync pytest -q tests/system/test_macos_client_package.py`.",
+    "tests/system/test_macos_desktop_updates.py": "every test in it carries the macos marker, which every job deselects, because it drives the macOS desktop update flow (docs/ci/contract.md, Deployment scenarios). On a Mac: `uv run --no-sync pytest -q tests/system/test_macos_desktop_updates.py`.",
+    "tests/system/test_managed_ssh_connection.py": "every test in it carries the macos marker, which every job deselects, because it drives the macOS desktop's managed SSH connection (docs/ci/contract.md, Deployment scenarios). On a Mac: `uv run --no-sync pytest -q tests/system/test_managed_ssh_connection.py`."
   },
   "freeze_label": "ci/freeze",
   "cadence": {
