@@ -260,3 +260,12 @@ def test_the_models_name_is_matched_without_regard_to_case(relay):
     relay["status"] = 404
     relay["message"] = "the model `retired-model` does not exist"
     assert cli.relay_refusal("Retired-Model", relay["url"]) is not None
+
+
+def test_a_long_model_id_in_another_case_is_not_redacted(relay):
+    model = "Vendor-Family-V4/Long-Variant-Name-Flash-20261214"
+    relay["status"] = 404
+    relay["message"] = f"key {HASHED_KEY} cannot use {model.lower()} or {model.upper()}"
+    assert cli.relay_refusal(model, relay["url"]) == (
+        f"HTTP 404: key <redacted> cannot use {model.lower()} or {model.upper()}"
+    )

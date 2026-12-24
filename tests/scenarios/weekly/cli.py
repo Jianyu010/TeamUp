@@ -103,10 +103,16 @@ DENIAL = re.compile(
 
 
 def redacted(text: str, *, keep: str) -> str:
-    """`text` without key-shaped runs. `keep`, the model id, is public and survives."""
+    """`text` without key-shaped runs. `keep`, the model id, is public and survives,
+    in whatever letter case the relay wrote it."""
     if not keep:
         return KEY_SHAPED.sub("<redacted>", text)
-    return keep.join(KEY_SHAPED.sub("<redacted>", part) for part in text.split(keep))
+    pieces = re.split(f"({re.escape(keep)})", text, flags=re.IGNORECASE)
+    # With one capturing group, the odd pieces are the occurrences of `keep`.
+    return "".join(
+        piece if index % 2 else KEY_SHAPED.sub("<redacted>", piece)
+        for index, piece in enumerate(pieces)
+    )
 
 
 def relay_refusal(model: str, base_url: str) -> str | None:
