@@ -22,9 +22,12 @@ import struct
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
+from threading import Lock
+from time import sleep
 from typing import BinaryIO
 
 DAMAGED = "database_wal_header_damaged"
+ORPHANED = "database_uninitialized_with_wal"
 BUSY = "database_busy"
 UNREADABLE = "database_unreadable"
 
@@ -32,11 +35,20 @@ _HEADER = 32
 _FRAME_HEADER = 24
 _MAGIC = (0x377F0682, 0x377F0683)  # the low bit selects big-endian checksum words
 
+# How long to wait for another process's checkpoint, or for Windows to finish
+# deleting a WAL: about five seconds, as SQLite waits for a lock by default.
+_TRIES = 100
+_PAUSE = 0.05
+
 # POSIX drops every lock a process holds on a file when it closes any
 # descriptor for that file, including the locks of SQLite connections in this
 # process. A descriptor opened on a main file is therefore kept for the life of
 # the process: one per database file that ever had an unreadable WAL header.
+# For the same reason a descriptor is never closed once it is open, not even a
+# second one on a file that already has one: those wait in ``_SPARE``.
 _KEPT: dict[tuple[int, int], int] = {}
+_SPARE: list[int] = []
+_KEPT_LOCK = Lock()
 
 
 def _checksum(order: str, data: bytes, seed: tuple[int, int]) -> tuple[int, int]:
@@ -59,24 +71,46 @@ def _header_readable(header: bytes) -> bool:
 
 
 def _read_header(wal_path: Path) -> bytes:
+    # Windows denies access to a file that another process is deleting, which is
+    # what the last connection does to its WAL. Wait for the file to go.
+    for _ in range(_TRIES if os.name == "nt" else 1):
+        try:
+            with open(wal_path, "rb") as wal:
+                return wal.read(_HEADER)
+        except PermissionError:
+            sleep(_PAUSE)
     with open(wal_path, "rb") as wal:
         return wal.read(_HEADER)
 
 
-def _served_frames(db_path: Path) -> int:
-    """How many WAL frames SQLite serves: 0 for none, -1 outside WAL mode.
+def _served_frames(db_path: Path) -> int | None:
+    """How many WAL frames SQLite serves, or ``None`` if it stays too busy to say.
 
     Without a live connection SQLite rebuilds its index from the unreadable
     header and counts no frames. A count above zero comes from the shared index
     of a live connection, which serves those frames whatever the header says. A
     passive checkpoint reports the count. It moves nothing when the count is
     zero, and the connection does not checkpoint or delete the WAL on close.
+
+    A busy checkpoint reports no count. It only means that another process
+    holds the checkpoint lock, which another inspection does as well, so it is
+    never taken for a live connection. A main file too corrupt for SQLite to
+    read serves no frames; the comparison with the WAL then decides.
     """
     uri = f"{db_path.absolute().as_uri()}?mode=rw"
     with closing(sqlite3.connect(uri, uri=True, isolation_level=None)) as probe:
         probe.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
-        busy, frames, _moved = probe.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
-    return 1 if busy else frames
+        for _ in range(_TRIES):
+            try:
+                busy, frames, _moved = probe.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+            except sqlite3.DatabaseError as error:
+                if getattr(error, "sqlite_errorcode", 0) & 0xFF != sqlite3.SQLITE_CORRUPT:
+                    raise
+                return 0
+            if not busy:
+                return max(frames, 0)
+            sleep(_PAUSE)
+    return None
 
 
 @contextmanager
@@ -91,11 +125,16 @@ def _main_file(db_path: Path) -> Iterator[Callable[[int, int], bytes]]:
 
             yield read
         return
-    status = os.stat(db_path)
-    key = (status.st_dev, status.st_ino)
-    if key not in _KEPT:
-        _KEPT[key] = os.open(db_path, os.O_RDONLY | os.O_CLOEXEC)
-    descriptor = _KEPT[key]
+    with _KEPT_LOCK:
+        named = os.stat(db_path)
+        descriptor = _KEPT.get((named.st_dev, named.st_ino), -1)
+        if descriptor < 0:
+            # The path may name another file by now, so the key is what was opened.
+            opened = os.open(db_path, os.O_RDONLY | os.O_CLOEXEC)
+            status = os.fstat(opened)
+            descriptor = _KEPT.setdefault((status.st_dev, status.st_ino), opened)
+            if descriptor != opened:
+                _SPARE.append(opened)
     yield lambda offset, size: os.pread(descriptor, size, offset)
 
 
@@ -156,19 +195,24 @@ def _hides_commits(db_path: Path, wal_path: Path) -> bool:
 def wal_header_problem(db_path: Path) -> str | None:
     """Why ``db_path`` must not be opened as it is, or ``None`` to go ahead.
 
-    ``DAMAGED``: SQLite would discard commits held in the WAL. ``BUSY`` and
-    ``UNREADABLE``: the header is unreadable and the inspection could not
-    finish, so nothing is known. Neither file is written in any of these.
+    ``DAMAGED``: SQLite would discard commits held in the WAL. ``ORPHANED``: the
+    main file is absent or empty beside a WAL that is not, which SQLite would
+    delete to start a new database. ``BUSY`` and ``UNREADABLE``: the header is
+    unreadable and the inspection could not finish, so nothing is known.
+    Neither file is written in any of these.
     """
     db_path = Path(db_path)
     wal_path = Path(str(db_path) + "-wal")
     try:
-        if not db_path.stat().st_size:
-            return None
+        if not (db_path.exists() and db_path.stat().st_size):
+            return ORPHANED if wal_path.stat().st_size else None
         header = _read_header(wal_path)
         if len(header) < _HEADER or _header_readable(header):
             return None
-        if _served_frames(db_path) or not _hides_commits(db_path, wal_path):
+        frames = _served_frames(db_path)
+        if frames is None:
+            return BUSY
+        if frames or not _hides_commits(db_path, wal_path):
             return None
         # A writer that was rewriting the header has finished by now.
         header = _read_header(wal_path)

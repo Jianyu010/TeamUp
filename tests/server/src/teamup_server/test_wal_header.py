@@ -12,6 +12,8 @@ import sys
 import tracemalloc
 from contextlib import closing
 from pathlib import Path
+from threading import Barrier, Thread
+from time import sleep
 from types import SimpleNamespace
 
 import pytest
@@ -426,14 +428,62 @@ def test_a_field_sqlite_rejects_is_refused_even_with_a_matching_checksum(tmp_pat
     assert wal_header_problem(database) == REFUSAL
 
 
-def test_an_empty_main_file_is_left_to_the_caller(tmp_path):
-    database = state(tmp_path, "pending")
-    flip(wal_of(database), 24)
-    database.write_bytes(b"")
-    before = wal_of(database).read_bytes()
+ORPHANED = "database_uninitialized_with_wal"
 
-    assert wal_header_problem(database) is None
-    assert wal_of(database).read_bytes() == before
+
+@pytest.mark.parametrize("main", [b"", None], ids=["empty", "absent"])
+def test_a_wal_without_its_main_file_is_refused_and_not_started_afresh(tmp_path, main):
+    """SQLite would delete that WAL and Collaboration would create a new deployment."""
+    database = interrupted(tmp_path)
+    kept = wal_of(database).read_bytes()
+    database.unlink()
+    if main is not None:
+        database.write_bytes(main)
+
+    assert wal_header_problem(database) == ORPHANED
+    with pytest.raises(CollaborationError) as refused:
+        Collaboration(database, {})
+    assert refused.value.code == ORPHANED
+    assert wal_of(database).read_bytes() == kept
+    assert not database.exists() or database.read_bytes() == b""
+
+
+MID_CREATION = """
+import os
+import sqlite3
+import sys
+
+connection = sqlite3.connect(sys.argv[1], isolation_level=None)
+connection.execute("PRAGMA journal_mode = WAL")
+connection.execute("BEGIN IMMEDIATE")
+connection.execute("CREATE TABLE unfinished (value)")
+os._exit(0)
+"""
+
+
+@pytest.mark.parametrize("left", ["nothing", "an empty main file", "empty files", "sqlite"])
+def test_a_new_database_still_initializes(tmp_path, left):
+    """Whatever a first start can leave behind when it is interrupted, the next one works."""
+    database = tmp_path / "teamup.sqlite3"
+    if left in ("an empty main file", "empty files"):
+        database.write_bytes(b"")
+    if left == "empty files":
+        wal_of(database).write_bytes(b"")
+    if left == "sqlite":
+        subprocess.run(
+            [sys.executable, "-c", MID_CREATION, str(database)],
+            env=minimal_env(),
+            check=True,
+            timeout=allow(PROCESS_START_TIMEOUT),
+        )
+        assert database.stat().st_size > 0 and wal_of(database).stat().st_size == 0
+
+    collaboration = Collaboration(database, {})
+    try:
+        collaboration.create_account("base", "correct horse battery staple 1")
+    finally:
+        collaboration.close()
+    assert usernames(database) == ["base"]
 
 
 def test_pages_beyond_a_shrinking_commit_are_not_compared(tmp_path):
@@ -471,6 +521,123 @@ def test_a_holder_in_the_middle_of_a_commit_is_not_refused(tmp_path):
         assert wal_header_problem(database) is None
     finally:
         process.communicate("\n", timeout=allow(PROCESS_START_TIMEOUT))
+
+
+class BusyThenFree:
+    """Stands in for SQLite: the checkpoint lock is taken ``busy`` times, then free."""
+
+    def __init__(self, busy, free=(0, 0, 0)):
+        self.busy = busy
+        self.free = free
+        self.asked = 0
+
+    def __call__(self, *_arguments, **_options):
+        return self
+
+    def setconfig(self, *_arguments):
+        pass
+
+    def execute(self, _statement):
+        self.asked += 1
+        return self
+
+    def fetchone(self):
+        return (1, -1, -1) if self.asked <= self.busy else self.free
+
+    def close(self):
+        pass
+
+
+def test_a_checkpoint_lock_that_stays_taken_is_busy_and_never_an_open(tmp_path, monkeypatch):
+    """Another inspection holds that lock too, so it says nothing about a live connection."""
+    database = state(tmp_path, "pending")
+    flip(wal_of(database), 24)
+    before = contents(database)
+    sqlite = BusyThenFree(busy=10**9)
+    monkeypatch.setattr(_wal_header.sqlite3, "connect", sqlite)
+    monkeypatch.setattr(_wal_header, "_PAUSE", 0)
+
+    assert wal_header_problem(database) == "database_busy"
+    assert sqlite.asked == _wal_header._TRIES
+    assert contents(database) == before
+
+
+def test_a_checkpoint_lock_that_is_released_leads_to_the_comparison(tmp_path, monkeypatch):
+    database = state(tmp_path, "pending")
+    flip(wal_of(database), 24)
+    sqlite = BusyThenFree(busy=2)
+    monkeypatch.setattr(_wal_header.sqlite3, "connect", sqlite)
+    monkeypatch.setattr(_wal_header, "_PAUSE", 0)
+
+    assert wal_header_problem(database) == REFUSAL
+    assert sqlite.asked == 3
+
+
+def test_a_checkpoint_without_a_count_leads_to_the_comparison(tmp_path, monkeypatch):
+    """SQLite answers -1 where it has no WAL open: that is not a served frame either."""
+    database = state(tmp_path, "pending")
+    flip(wal_of(database), 24)
+    monkeypatch.setattr(_wal_header.sqlite3, "connect", BusyThenFree(busy=0, free=(0, -1, -1)))
+
+    assert wal_header_problem(database) == REFUSAL
+
+
+def test_a_main_file_cut_short_by_an_interrupted_checkpoint_is_still_named_damaged(tmp_path):
+    """The main file's header already claims pages that the checkpoint never wrote."""
+    database = state(tmp_path, "pending")
+    found = frames(database, 4096)
+    size = database.stat().st_size
+    first_page = [frame for frame in found if frame[1] == 1]
+    copy_into_main(database, 4096, first_page[-1:])
+    assert database.stat().st_size == size
+    flip(wal_of(database), 24)
+    with closing(sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True)) as connection:
+        connection.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
+        with pytest.raises(sqlite3.DatabaseError, match="malformed"):
+            connection.execute("SELECT COUNT(*) FROM probe").fetchone()
+    before = contents(database)
+
+    assert wal_header_problem(database) == REFUSAL
+    assert contents(database) == before
+
+
+OTHER_PROCESS = """
+import sqlite3
+import sys
+
+connection = sqlite3.connect(sys.argv[1], timeout=0, isolation_level=None)
+try:
+    print(connection.execute("PRAGMA journal_mode = DELETE").fetchone()[0])
+except sqlite3.OperationalError:
+    print("locked")
+"""
+
+
+def test_the_check_leaves_the_locks_of_other_connections_in_the_process(tmp_path):
+    """On POSIX, closing a descriptor of the main file would drop this connection's lock.
+
+    Another process could then take the database out of WAL mode, which deletes the WAL.
+    """
+    database = state(tmp_path, "pending")
+    flip(wal_of(database), 24)
+    before = contents(database)
+    with closing(sqlite3.connect(database)) as neighbour:
+        neighbour.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
+        assert neighbour.execute("SELECT COUNT(*) FROM probe").fetchone() == (1,)
+
+        # Nothing in this block may read the main file itself: that would drop the lock too.
+        assert wal_header_problem(database) == REFUSAL
+        result = subprocess.run(
+            [sys.executable, "-c", OTHER_PROCESS, str(database)],
+            env=minimal_env(),
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=allow(PROCESS_START_TIMEOUT),
+        )
+
+        assert result.stdout.strip() in ("wal", "locked")
+    assert contents(database) == before
 
 
 def test_a_main_file_marked_for_a_rollback_journal_is_checked_all_the_same(tmp_path):
@@ -584,3 +751,121 @@ def test_a_shared_index_that_cannot_be_created_is_a_category(tmp_path):
         if read_only:
             tmp_path.chmod(0o700)
     assert contents(database) == before
+
+
+def test_the_guard_verifies_storage_on_both_sides_of_the_inspection(tmp_path, monkeypatch):
+    """As for every other open under the guard: what was inspected is what was verified."""
+    from teamup_core import collaboration as core
+
+    database = tmp_path / "teamup.sqlite3"
+    Collaboration(database, {}).close()
+    events = []
+
+    class Recording:
+        def acquire(self, path, *, create):
+            return SimpleNamespace(
+                path=path, verify=lambda: events.append("verify"), close=lambda: None
+            )
+
+    def inspect(_path):
+        events.append("inspect")
+        return REFUSAL
+
+    monkeypatch.setattr(core, "wal_header_problem", inspect)
+
+    assert refusal(database, Recording()) == REFUSAL
+    assert events == ["verify", "inspect", "verify"]
+
+
+POSIX_ONLY = pytest.mark.skipif(
+    sys.platform == "win32", reason="Windows locks belong to a handle; nothing is kept there"
+)
+
+
+@POSIX_ONLY
+def test_two_threads_open_one_descriptor_for_one_main_file(tmp_path, monkeypatch):
+    database = tmp_path / "main"
+    database.write_bytes(b"main file")
+    opened = []
+    both = Barrier(2)
+    real_open = os.open
+
+    def slow_open(*arguments, **options):
+        opened.append(arguments[0])
+        sleep(0.2)
+        return real_open(*arguments, **options)
+
+    def read():
+        both.wait()
+        with _wal_header._main_file(database) as main:
+            assert main(0, 4) == b"main"
+
+    monkeypatch.setattr(_wal_header.os, "open", slow_open)
+    threads = [Thread(target=read) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert opened == [database]
+
+
+@POSIX_ONLY
+def test_a_file_replaced_between_the_lookup_and_the_open_is_kept_as_itself(tmp_path, monkeypatch):
+    """A restore renames a new file into place: the descriptor is keyed by what it opened."""
+    database = tmp_path / "main"
+    database.write_bytes(b"old file")
+    replacement = tmp_path / "restored"
+    replacement.write_bytes(b"new file")
+    old, new = (
+        (status.st_dev, status.st_ino) for status in (database.stat(), replacement.stat())
+    )
+    closed = []
+    real_open, real_close = os.open, os.close
+
+    def replace_then_open(*arguments, **options):
+        monkeypatch.setattr(_wal_header.os, "open", real_open)
+        replacement.replace(database)
+        return real_open(*arguments, **options)
+
+    monkeypatch.setattr(_wal_header.os, "open", replace_then_open)
+    monkeypatch.setattr(_wal_header.os, "close", lambda descriptor: closed.append(descriptor))
+    try:
+        with _wal_header._main_file(database) as main:
+            assert main(0, 8) == b"new file"
+        assert old not in _wal_header._KEPT and new in _wal_header._KEPT
+        with _wal_header._main_file(database) as main:
+            assert main(0, 8) == b"new file"
+    finally:
+        monkeypatch.setattr(_wal_header.os, "close", real_close)
+    assert closed == []
+
+
+@POSIX_ONLY
+def test_a_second_descriptor_on_a_kept_file_is_never_closed(tmp_path, monkeypatch):
+    """The lookup saw another file, the open found one that is kept already."""
+    database = tmp_path / "main"
+    database.write_bytes(b"main file")
+    other = tmp_path / "other"
+    other.write_bytes(b"other")
+    with _wal_header._main_file(database) as main:
+        assert main(0, 4) == b"main"
+    kept, spare = dict(_wal_header._KEPT), list(_wal_header._SPARE)
+    closed = []
+    real_stat, real_close = os.stat, os.close
+
+    def stale(path, **options):
+        return real_stat(other if Path(path) == database else path, **options)
+
+    monkeypatch.setattr(_wal_header.os, "stat", stale)
+    monkeypatch.setattr(_wal_header.os, "close", lambda descriptor: closed.append(descriptor))
+    try:
+        with _wal_header._main_file(database) as main:
+            assert main(0, 4) == b"main"
+    finally:
+        monkeypatch.setattr(_wal_header.os, "stat", real_stat)
+        monkeypatch.setattr(_wal_header.os, "close", real_close)
+
+    assert closed == []
+    assert _wal_header._KEPT == kept
+    assert len(_wal_header._SPARE) == len(spare) + 1

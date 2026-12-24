@@ -53,7 +53,6 @@ from ._room_changes import (
 from ._room_changes import (
     server_generation as _server_generation,
 )
-from ._wal_header import DAMAGED as _WAL_DAMAGED
 from ._wal_header import wal_header_problem
 from .liveness import Liveness, LivenessError, LivenessHost, LivenessPolicy
 from .ops_metrics import ObservationSource, SourceSnapshot
@@ -2424,8 +2423,9 @@ class Collaboration:
         # Before any SQLite open, on every platform (server-backup.md, "Damaged WAL header").
         self._verify_storage()
         problem = wal_header_problem(self._db_path)
+        self._verify_storage()
         if problem is not None:
-            guarded = self._storage is not None and problem != _WAL_DAMAGED
+            guarded = self._storage is not None and problem in ("database_busy", "database_unreadable")
             raise CollaborationError(f"private_path_{problem}" if guarded else problem)
         if (
             self._storage is not None
