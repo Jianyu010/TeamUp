@@ -20,8 +20,14 @@ const workspaces = new Workspaces(async () => {
 }, (profile, request, target, expectedMember, attachment) => clients.call(profile, request, target, expectedMember, attachment));
 
 app.setName("TeamUp");
-// The --user-data-dir switch isolates a run from the user's own desktop state.
+// The --user-data-dir switch isolates a run from the user's own desktop state, so a
+// switch without a usable value is refused and never falls back to the real profile.
 const requested = app.commandLine.getSwitchValue("user-data-dir");
+if (app.commandLine.hasSwitch("user-data-dir") && !requested) {
+  dialog.showErrorBox("TeamUp", "--user-data-dir needs a value. Use --user-data-dir=PATH.");
+  app.exit(2);
+  throw new Error("--user-data-dir needs a value");
+}
 const userData = requested ? resolve(requested) : join(app.getPath("appData"), "TeamUpNativeDesktop");
 mkdirSync(userData, { recursive: true });
 app.setPath("userData", userData);

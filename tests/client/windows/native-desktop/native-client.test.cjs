@@ -112,7 +112,7 @@ test('fresh startup creates userData before Electron setPath',async t=>{
   const root=await mkdtemp(join(tmpdir(),'teamup-first-launch-'));
   t.after(()=>rm(root,{recursive:true,force:true}));
   let chosen;
-  const app={isPackaged:false,commandLine:{getSwitchValue:()=>''},getPath:name=>root,setName(){},setPath(_key,value){chosen=value; require('node:fs').statSync(value);},
+  const app={isPackaged:false,commandLine:{hasSwitch:()=>false,getSwitchValue:()=>''},getPath:name=>root,setName(){},setPath(_key,value){chosen=value; require('node:fs').statSync(value);},
     requestSingleInstanceLock:()=>false,quit(){}};
   const main=join(__dirname,'../../../../client/windows/native-desktop/main.cjs');
   const source=await readFile(main,'utf8');
