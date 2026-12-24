@@ -12,6 +12,12 @@ from contextlib import asynccontextmanager, contextmanager, suppress
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+from ._private_paths import (
+    PrivatePathError,
+    require_private_file_handle,
+    require_private_path,
+    require_unlinked_path,
+)
 from ._protocol import REQUEST_LIMIT, decode_json, frame
 
 if sys.platform == "win32":
@@ -24,44 +30,43 @@ class LocalError(Exception):
     """An unusable or untrusted local endpoint."""
 
 
+def _private_refusal(subject, error):
+    """The refusal a caller sees: it names the fix and never the path."""
+    if sys.platform != "win32":
+        return f"{subject} must be owned by the current user and private"
+    return (
+        f"{subject} must be owned by the current user and private "
+        f"({error.category}). Remove every other account's access to it, for "
+        "example with icacls, or use the default %LOCALAPPDATA% location. "
+        "TeamUp never changes permissions for you."
+    )
+
+
 def private_directory(path, *, create=False):
-    if sys.platform == "win32":
-        if create:
-            path.mkdir(exist_ok=True)
-        if path.is_symlink():
-            raise LocalError(
-                "Socket directory must be owned by the current user and private"
-            )
-        entry = path.lstat()
-        if not stat.S_ISDIR(entry.st_mode):
-            raise LocalError(
-                "Socket directory must be owned by the current user and private"
-            )
-        return
     if create:
-        path.mkdir(mode=0o700, exist_ok=True)
-    entry = path.lstat()
-    if (
-        not stat.S_ISDIR(entry.st_mode)
-        or entry.st_uid != os.geteuid()
-        or entry.st_mode & 0o077
-    ):
-        raise LocalError(
-            "Socket directory must be owned by the current user and private"
-        )
+        if sys.platform == "win32":
+            path.mkdir(exist_ok=True)
+        else:
+            path.mkdir(mode=0o700, exist_ok=True)
+    try:
+        require_private_path(path, directory=True)
+    except PrivatePathError as error:
+        raise LocalError(_private_refusal("Socket directory", error)) from None
 
 
 def private_file(path, *, create=False):
     if sys.platform == "win32":
-        if path.is_symlink():
-            raise LocalError(
-                "File must be regular, owned by the current user, and private"
-            )
         flags = getattr(os, "O_BINARY", 0)
         if create:
             flags |= os.O_CREAT | os.O_RDWR
         else:
             flags |= os.O_RDONLY
+        try:
+            # Before opening: os.open follows a symbolic link, so create=True
+            # would create the link's target before anything is checked.
+            require_unlinked_path(path)
+        except PrivatePathError as error:
+            raise LocalError(_private_refusal("File", error)) from None
         fd = os.open(path, flags, 0o600)
         try:
             entry = os.fstat(fd)
@@ -69,6 +74,12 @@ def private_file(path, *, create=False):
                 raise LocalError(
                     "File must be regular, owned by the current user, and private"
                 )
+            # The handle that is already open is checked, not the path: by now
+            # the path may name a different file from the one this fd reads.
+            require_private_file_handle(fd, path)
+        except PrivatePathError as error:
+            os.close(fd)
+            raise LocalError(_private_refusal("File", error)) from None
         except BaseException:
             os.close(fd)
             raise
@@ -126,12 +137,11 @@ def same_user(peer):
 
 def private_socket(path):
     if sys.platform == "win32":
-        if path.is_symlink():
-            raise LocalError("Socket must be owned by the current user and private")
-        entry = path.lstat()
-        if not stat.S_ISREG(entry.st_mode):
-            raise LocalError("Socket must be owned by the current user and private")
-        return entry
+        try:
+            require_private_path(path, directory=False)
+        except PrivatePathError as error:
+            raise LocalError(_private_refusal("Socket", error)) from None
+        return path.lstat()
     entry = path.lstat()
     if (
         not stat.S_ISSOCK(entry.st_mode)

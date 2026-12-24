@@ -109,14 +109,10 @@ class SharedFolderAccepted(Exception):
 @pytest.mark.skipif(
     sys.platform != "win32", reason="NS-02 and NS-11 check the mode bits here"
 )
-@pytest.mark.xfail(
-    strict=True, raises=SharedFolderAccepted, reason="expected failure, #672"
-)
 def test_client_refuses_a_shared_folder(ws):
     """The permission check of NS-02 and NS-11, kept on its own so the rest counts.
 
-    Only a Client that starts from the shared folder is the expected failure. When
-    #672 is fixed this test starts passing and the mark has to go.
+    A Client that starts from the shared folder is a failure now that #672 is fixed.
     """
     server, [dev] = deploy(ws, names=("alice",), start=False)
     server.start()
