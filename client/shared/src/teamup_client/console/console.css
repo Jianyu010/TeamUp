@@ -408,7 +408,9 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
 .task-card .task-outcome:is([data-outcome="stale"], [data-outcome="superseded"]) strong { color: #dbab86; }
 .task-quiet { display: flex; align-items: baseline; gap: 4px; }
 .task-quiet[hidden] { display: none; }
-.task-quiet select { font-size: 12px; }
+.task-quiet select {
+  font-size: 12px; padding: 4px; border: 1px solid var(--edge); border-radius: 5px; background: #192224;
+}
 .task-expanded { margin-top: 4px; }
 .task-expanded strong { font-size: 11px; color: #e9ece6; }
 .task-expanded label { color: var(--muted); display: grid; margin-top: 6px; }
