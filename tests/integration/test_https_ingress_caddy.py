@@ -17,6 +17,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from _ingress_fixtures import authority, leaf, write_pair
 from test_account_pilot import login
 from test_https_proxy import (
     CADDY,
@@ -35,6 +36,9 @@ from test_loop import (
     wait_for_start,
 )
 
+from scripts.ops.https_ingress import __main__ as command
+from scripts.ops.https_ingress import config as configuration
+from scripts.ops.https_ingress import state
 from tests._env import PROCESS_START_TIMEOUT, minimal_env
 
 pytestmark = [
@@ -45,13 +49,6 @@ pytestmark = [
         sys.platform == "win32", reason="the contract supports Linux and macOS hosts only"
     ),
 ]
-
-if sys.platform != "win32":
-    from _ingress_fixtures import authority, leaf, write_pair
-
-    from scripts.ops.https_ingress import __main__ as command
-    from scripts.ops.https_ingress import config as configuration
-    from scripts.ops.https_ingress import state
 
 # What deploy/Caddyfile leaves in a sign-in line on the Caddy version under test.
 LINE_KEYS = {"level", "ts", "logger", "msg", "request", "status"}

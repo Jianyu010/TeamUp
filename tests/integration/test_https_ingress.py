@@ -18,19 +18,16 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
+from _ingress_fixtures import HOST, authority, backend, leaf, tls_proxy, write_pair
+
+from scripts.ops.https_ingress import __main__ as command
+from scripts.ops.https_ingress import config as configuration
+from scripts.ops.https_ingress import probes, state
+from tests._env import PROCESS_START_TIMEOUT, minimal_env
 
 pytestmark = pytest.mark.skipif(
     sys.platform == "win32", reason="the contract supports Linux and macOS hosts only"
 )
-
-if sys.platform != "win32":
-    from _ingress_fixtures import HOST, authority, backend, leaf, tls_proxy, write_pair
-
-    from scripts.ops.https_ingress import __main__ as command
-    from scripts.ops.https_ingress import config as configuration
-    from scripts.ops.https_ingress import probes, state
-
-from tests._env import PROCESS_START_TIMEOUT, minimal_env
 
 ROOT = Path(__file__).resolve().parents[2]
 OUTSIDE = "198.51.100.7"

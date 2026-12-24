@@ -3,7 +3,6 @@
 Contract: docs/modules/https-ingress-readiness.md ("Sign-in evidence", "State file").
 """
 
-import fcntl
 import hashlib
 import ipaddress
 import json
@@ -104,6 +103,8 @@ def read_evidence(config: Config, after: float):
 
 @contextmanager
 def locked(config: Config):
+    import fcntl  # POSIX only; the command refuses to run on Windows before this
+
     descriptor = os.open(config.state_dir / LOCK_NAME, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         deadline = monotonic() + LOCK_WAIT
