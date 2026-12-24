@@ -20,6 +20,8 @@ TeamUp 需要 macOS 13 或更新版本。请向团队运维人员索取 macOS ZI
 
 **Test connection** 不会切换连接。**Save & connect** 会先验证连接，再用保存的配置重新打开桌面应用。选择 **Original TeamUp profile → Connect** 可返回原配置。已有智能体仍连接原来的 Client。下文命令使用原配置。
 
+想确认当前工作区连接的是哪台服务器，可以把鼠标移到右上角的连接状态上，或用键盘把焦点移到旁边的 **Connection details** 按钮。面板会显示配置名称、连接方式、服务器地址和当前状态。离线或等待登录时同样可以查看，面板不会显示私钥或证书文件的路径。按 Escape 关闭。
+
 ## 接入智能体
 
 用应用自带的命令配置本机 stdio MCP 服务。下面以 Claude Code 或 Codex 的安装绑定为例。

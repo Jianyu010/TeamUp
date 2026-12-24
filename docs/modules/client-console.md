@@ -550,3 +550,156 @@ account-session check still comes first, and a confirmed revocation answers
 Share requests require both an explicit true profile-level private-path flag and
 a positive check for the selected session. Missing or indeterminate flags deny
 access even if a session resolver independently reports a private path.
+
+## Active destination on the Live status (#573)
+
+A person with several connection profiles needs to see which TeamUp Server the
+open Workspace uses, including while it is offline or waiting for sign-in.
+
+### Owners
+
+| State | Owner | Published through |
+| --- | --- | --- |
+| Transport and destination of a Client profile | The Client configuration owner (`teamup_client._config`): one function, `ClientConfig.destination`, beside `remember_scope`. It works on a profile read with `load_trust=False`, so a later host-only settings helper operation (#572) can return the same object for a profile that is not running. | `GET /api/destination` on the Local Client Console listeners |
+| Profile name | The desktop host's connection catalog (Settings, #359) | The desktop bridge adds `profile_name` to the same response |
+| Connection state label | The renderer's existing Live status (`connection`, managed connection status, sign-in state) | Unchanged |
+
+The Live panel never builds a destination from Settings `fields` (which the
+editor already receives, including key and CA paths), a profile file or any
+other route. This route never carries a path.
+
+### Client read: `GET /api/destination`
+
+Provider: the Client listener (browser Console listener and the private desktop
+listener). Callers: the shared Console renderer in a browser, and the macOS and
+Windows (WSL) desktop bridges. Authorization: the existing Console launch
+credential, exactly as `GET /api/versions`. It needs no TeamUp sign-in, is not
+gated on `connection == "live"`, on connection intent or on Server
+reachability, and makes no upstream request. The path is exact; a query string
+returns HTTP 400 `invalid_request`. It is read-only and has no POST.
+
+Response, HTTP 200:
+
+```json
+{"destination": {"transport": "https", "origin": "https://team.example.com:8765"}}
+{"destination": {"transport": "ssh", "host": "team-server", "port": 8765}}
+{"destination": {"transport": "http", "origin": "http://127.0.0.1:8765"}}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `transport` | The same identifiers as the Settings connection types (`ssh`, `https`, `http`). `"https"`: the profile's `server_url` is an HTTPS origin. `"ssh"`: the profile has `managed_ssh` (TeamUp owns the forward). `"http"`: a loopback HTTP origin without `managed_ssh`, shown as **Local**, whether reached over loopback TCP or through a user-provided `server_socket`. |
+| `origin` (`https`, `http`) | The profile's normalized `server_url` (`server_origin`): `scheme://host[:port]`, default port omitted, IPv6 in brackets. It cannot carry userinfo, a path, a query or a fragment. |
+| `host` (`ssh`) | The OpenSSH host or alias as configured, with any `user@` prefix removed. |
+| `port` (`ssh`) | The TeamUp Server port on the SSH host (`managed_ssh.remote_port`), an integer from 1 to 65535. The SSH daemon port is not reported. |
+| `private_socket` (`http`, optional) | `true` when the profile reaches its loopback origin through a `server_socket`. Absent otherwise. The path is never reported. |
+
+Never reported, in any field or error: an identity file path, a CA file path, a
+socket path, a configuration path, an SSH user name, an SSH daemon port, URL
+userinfo, an account or member token, a password, or raw OpenSSH or network
+error text. Each string is at most 300 characters and contains no Unicode
+control (Cc) or format (Cf) characters. The response always has the
+`destination` key; it is `null` when a value fails these rules. Receivers show
+values as text only.
+
+The destination describes the configuration this Client process loaded, and it
+is bound where the profile is bound (`desktop_console` and the Console
+session), so every console opened for the profile reports the same one. It does
+not say whether the Server is reachable. To keep it true, sign-in refuses with the existing
+`profile_unavailable` when the profile file re-read at sign-in has a different
+destination from the one this Client published (today that check covers only
+managed profiles and callers that send `remember_scope`). The password is
+therefore never sent to a destination other than the one shown; restarting the
+Client adopts the edited profile.
+
+Receivers ignore unknown fields inside `destination` and treat an unknown
+`transport` as "no destination". Later changes may add optional fields
+(for example an `error` code for a failed direct connection, #572) but may not change the meaning
+of the fields above.
+
+### Desktop bridge: `GET teamup://console/api/destination`
+
+Provider: the Electron main process (macOS, Windows WSL). Caller: the renderer,
+from the exact Console origin. The bridge always answers HTTP 200:
+
+```json
+{"profile_name": "Work", "destination": {"transport": "https", "origin": "https://team.example.com"}}
+{"profile_name": "Work", "destination": null, "reason": "client_unavailable"}
+```
+
+- `profile_name` is the selected catalog entry's name (`Original TeamUp profile`
+  for the original configuration). It is a display label only: it never selects
+  a backend or authorizes an operation.
+- `destination` is the object the Client attached to **this** profile returned,
+  copied field by field through an allowlist (known `transport`, string and
+  integer types, the length rule above). The bridge does not read the profile
+  file, the catalog `fields` or the connection status to fill it in.
+- `profile_name` is `settings.current.name`, the same source Settings uses.
+- `reason` is present only when `destination` is null:
+  `setup_required` (the profile does not exist yet), `client_unavailable` (the
+  local Client could not be started or reached), `unsupported` (an older
+  Client: HTTP 404, HTTP 409, or a 200 body without a `destination` key, which
+  is what older listeners answer to an unknown read depending on sign-in
+  state), `invalid` (the key is present but null or fails the allowlist, or the
+  answer is oversized or cannot be decoded).
+- The allowlist lives once in `client/shared/desktop/settings.cjs`, which every
+  host already ships. The route is handled specially, not through the
+  pass-through read list, and nothing is cached across Client endpoints.
+
+The macOS and Windows WSL bridges publish this route only when the settings
+host, which owns the profile name, is present. The app process serves one
+profile for its whole life: **select** and **save**
+in Settings relaunch the app. A response therefore always describes the profile
+the window shows; no response can carry another profile's destination or state.
+
+The native Windows shell merges several Clients into one Workspace and has no
+single destination. It and the legacy Windows bridge do not publish this route. When the renderer itself
+receives HTTP 404 or 401 for this route, or cannot reach it, there is no panel
+and no extra focus stop, and the Live status is unchanged.
+
+### Live control
+
+The existing status element keeps its id, `role="status"`, exact text and data
+attributes. A **Connection details** button sits with it in one group. Pointer
+hover over the group, keyboard focus on the button, and click or Enter all
+show a small panel, a sibling outside the live region, with the profile name
+(when the host supplies one), the transport in words (**HTTPS**,
+**SSH tunnel**, **Local**; **Local, through a private socket** when
+`private_socket` is set), the destination, and whatever text the status shows
+at that moment. The state line is read from the status itself, never from a
+stored copy, so the two cannot disagree. Escape hides the panel without moving
+focus; the panel stays while the pointer is over it; the button names the panel
+as its description.
+
+The panel is available in every state in which the Live status is visible,
+including **Disconnected**, **Connecting** with the Server unreachable, and the
+sign-in screen. When the bridge reports no destination it shows the profile
+name and one plain sentence for the reason, and never a destination kept from
+an earlier answer. The renderer asks again each time the panel opens and each
+time the Live status text changes, with a plain request that cannot change
+sign-in or connection state.
+
+### Compatibility
+
+- Older Client, newer desktop app (normal on WSL, and after attaching to a
+  running Client): the bridge reports `unsupported`; the panel shows the
+  profile name and "This TeamUp Client is too old to report its destination."
+  In a browser the Client serves its own renderer, so there is no skew.
+- Newer Client, older desktop app: the older bridge does not allow the path, so
+  it is never requested. `GET /api/connection` and its `unmanaged` 404 are
+  unchanged, so older apps keep detecting unmanaged profiles.
+- Stored data: no file format changes. Existing profile files and catalogs are
+  read as they are. A catalog entry in a retired mode already opens the
+  original profile and is named accordingly.
+- Server: no Server route, field or permission changes.
+
+### Verification
+
+`test_destination.py` covers the destination of HTTPS, managed SSH, local TCP
+and local socket profiles and asserts that no path, SSH user, token or userinfo
+appears. `test_console_destination.py` covers the launch credential, a query
+string, the signed-out and disconnected states, an unreachable Server, and a
+real Client whose profile file changes before sign-in. `settings.test.cjs`
+covers the allowlist, each `reason`, older Clients and a profile switch on both
+bridges. `console-destination.test.mjs` covers hover, focus, click, Escape, the
+state line and dropping the previous answer.
