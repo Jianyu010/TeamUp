@@ -464,7 +464,7 @@ class SessionLifecycle:
                     ),
                 }
             )
-            if state == "rejected" and identity in owing:
+            if identity in owing:
                 # The Server may still report this session's member as bound.
                 report[-1]["server_release"] = "pending"
         return report

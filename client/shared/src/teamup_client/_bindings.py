@@ -9,10 +9,11 @@ harness message-submission drivers.
 import asyncio
 import hashlib
 import json
+import logging
 import secrets
 import sqlite3
 from collections.abc import Awaitable, Callable
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 from functools import partial
 from time import monotonic
@@ -69,6 +70,10 @@ REJECTED_RELEASE_RETRY_LIMIT_SECONDS = 60
 # One attempt for one session, in total. An approval of that session waits for
 # it, so it stays far below the owner IPC limit on every platform.
 REJECTED_RELEASE_ATTEMPT_SECONDS = 8
+# A credential the Server refuses may still be bound by a request this Client gave
+# up on. Refusals settle the owed release only across this quiet period: four
+# times the longest wait for a Server answer (SERVER_READ_SECONDS on Windows).
+REJECTED_RELEASE_QUIET_SECONDS = 120
 SESSION_KEY = partial(is_string, limit=128)
 TOKEN = partial(is_string, limit=4096)
 ROLE = partial(is_string, limit=200)
@@ -217,7 +222,9 @@ class BindingManager:
         self._binding_changes = asyncio.Lock()
         # Set while a rejected session may still hold a member binding on the Server.
         self._release_owed = asyncio.Event()
-        self._release_locks: dict[tuple[str, str], asyncio.Lock] = {}
+        self._release_locks: dict[tuple[str, str], list] = {}
+        # When the Server first refused every credential of a rejected session.
+        self._refused_since: dict[tuple[str, str], float] = {}
         self._release_owed.set()
 
         saved_bindings = notices.session_member_bindings(self.state_profile)
@@ -2011,21 +2018,64 @@ class BindingManager:
         if self._on_invalidate_rooms is not None:
             self._on_invalidate_rooms(session, None)
 
+    @asynccontextmanager
+    async def _release_lock(self, identity: tuple[str, str]):
+        """Serialize one session's release attempts and approvals, and nothing else."""
+        entry = self._release_locks.setdefault(identity, [asyncio.Lock(), 0])
+        entry[1] += 1
+        try:
+            async with entry[0]:
+                yield
+        finally:
+            entry[1] -= 1
+            if not entry[1]:
+                del self._release_locks[identity]
+
+    def _owed_release(self, identity: tuple[str, str]) -> dict | None:
+        return next(
+            (
+                row
+                for row in self._notices.sessions_owing_release()
+                if (row["harness_instance_id"], row["session_key"]) == identity
+            ),
+            None,
+        )
+
     async def decide_session(self, identity: tuple[str, str], state: str) -> dict:
         if identity[0] not in self._install_harnesses:
             raise ClientError("not_found", "Unknown session")
         if state == "approved":
             # An approval waits only for a release attempt in flight for this
             # session, so it restores the session as the Server left it.
-            async with self._release_locks.setdefault(identity, asyncio.Lock()):
+            async with self._release_lock(identity):
+                owed = self._owed_release(identity)
+                if owed is not None and owed["sent"] is not None:
+                    # A release request of unknown outcome may still land. It is
+                    # carried through, so the session is restored unbound now.
+                    profile = self._record_profile(identity)
+                    saved = self._notices.session_member_binding(profile, identity)
+                    member_id, epoch = owed["sent"]
+                    self._notices.save_session_member_binding(
+                        profile,
+                        identity,
+                        member_id=member_id,
+                        member_token=saved["member_token"] if saved else owed["member_token"],
+                        scope=self._release_scope(owed, saved, member_id),
+                        binding_epoch=epoch,
+                        wake_connected=False,
+                        state="unbound",
+                    )
                 result = self._decide_session(identity, state)
+                self._refused_since.pop(identity, None)
                 session = self.sessions.get(identity)
                 if session is not None and session.unbound:
                     result["binding"] = "unbound"
+                self._release_owed.set()
                 return result
         # The decision answers from local state alone: it makes no Server request
         # and waits for none. The worker makes the release.
         result = self._decide_session(identity, state)
+        self._refused_since.pop(identity, None)
         release = "pending"
         if self._holds_no_binding(identity):
             self._notices.settle_session_release(
@@ -2039,10 +2089,22 @@ class BindingManager:
         """Whether local records already show the Server holds nothing for the session."""
         profile = self._record_profile(identity)
         saved = self._notices.session_member_binding(profile, identity)
+        owed = self._owed_release(identity)
+        if owed is not None and owed["sent"] is not None:
+            return False  # A release request of unknown outcome is not a settled one.
         return identity in self.retired or (
             saved is not None
             and saved["state"] != "bound"
             and self._notices.pending_bind(profile, identity) is None
+        )
+
+    def _release_scope(self, owed: dict, saved: dict | None, member_id: str) -> str:
+        return self._notices.canonical_member_scope(
+            self.state_profile,
+            member_id,
+            saved["scope"]
+            if saved is not None and saved.get("scope")
+            else binding_scope(self.state_profile, self._session_binding(owed)),
         )
 
     def _decide_session(self, identity: tuple[str, str], state: str) -> dict:
@@ -2085,28 +2147,105 @@ class BindingManager:
         # the lock is not held while this attempt waits for the Server.
         async with self._binding_changes:
             pass
-        async with self._release_locks.setdefault(identity, asyncio.Lock()):
+        async with self._release_lock(identity):
             try:
                 async with asyncio.timeout(REJECTED_RELEASE_ATTEMPT_SECONDS):
                     return await self._release_rejected(identity)
             except TimeoutError:
-                return "pending"  # The outcome is unknown; the next attempt reads it.
+                return "pending"  # A request that was sent stays recorded as sent.
+
+    async def _request_release(
+        self, identity: tuple[str, str], member_id: str, epoch: int
+    ) -> dict | str:
+        """Ask the Server for one release. Returns its receipt, or what its answer means.
+
+        ``gone``: the member is unbound or retired. ``changed``: it is bound at
+        another epoch. ``foreign``: it is not this account's. ``kept``: refused for now. ``unknown``: no
+        answer, so the request may still land; it stays recorded and is repeated
+        for the same member and epoch.
+        """
+        self._notices.mark_release_sent(identity, member_id, epoch)
+        try:
+            receipt = await self._upstream.request(
+                "POST",
+                f"/account/members/{member_id}/release",
+                self.account_token,
+                member_auth=False,
+                body={"binding_epoch": epoch, "owner_override": False},
+            )
+        except ClientError as exc:
+            if exc.code in {"unavailable", "outcome_unknown", "not_sent"}:
+                return "unknown"
+            self._notices.release_answered(identity)
+            if exc.code in {"binding_unbound", "member_retired"}:
+                return "gone"
+            if exc.code == "binding_changed":
+                return "changed"  # The binding at that epoch is no more.
+            if exc.code == "not_found":
+                return "foreign"  # Not this account's member: it never succeeds.
+            # A cooldown or a refused account token: the Server answered, and the
+            # release is still owed.
+            return "kept"
+        new_epoch = receipt.get("binding_epoch")
+        if (
+            receipt.get("member_id") != member_id
+            or receipt.get("released") is not True
+            or not is_integer(new_epoch, 1)
+        ):
+            return "unknown"
+        return receipt
 
     async def _release_rejected(self, identity: tuple[str, str]) -> str:
-        owed = next(
-            (
-                row
-                for row in self._notices.sessions_owing_release()
-                if (row["harness_instance_id"], row["session_key"]) == identity
-            ),
-            None,
-        )
+        owed = self._owed_release(identity)
         if owed is None:
             return "none"  # Approved again, or already settled.
         profile = self._record_profile(identity)
         saved = self._notices.session_member_binding(profile, identity)
-        intent = self._notices.pending_bind(profile, identity)
         token = saved["member_token"] if saved is not None else owed["member_token"]
+        if owed["sent"] is not None:
+            # An earlier release request got no answer and may still land. Repeating
+            # it for the same member and epoch gives both the same fate, and can
+            # never release a binding this session made afterwards.
+            if self.account_token is None:
+                return "pending"
+            member_id, epoch = owed["sent"]
+            answer = await self._request_release(identity, member_id, epoch)
+            if answer == "unknown":
+                return "pending"
+            if isinstance(answer, dict):
+                if owed["state"] != "rejected":
+                    self._notices.release_answered(identity)
+                    return "released"
+                return self._settle_released(
+                    owed, saved, token, member_id, answer["binding_epoch"]
+                )
+            if answer == "kept":
+                # Refused for now (a cooldown, an account token), so the earlier
+                # request could still succeed when it lands: it stays recorded.
+                self._notices.mark_release_sent(identity, member_id, epoch)
+                return "pending"
+            if owed["state"] != "rejected":
+                return "none"  # The approved session keeps whatever it holds now.
+            if answer in {"gone", "changed"}:
+                # The binding that request named is no more, so this session holds
+                # nothing through it. A later approval must restore it unbound.
+                self._notices.save_session_member_binding(
+                    profile,
+                    identity,
+                    member_id=member_id,
+                    member_token=token,
+                    scope=self._release_scope(owed, saved, member_id),
+                    binding_epoch=epoch,
+                    wake_connected=False,
+                    state="unbound",
+                )
+                saved = self._notices.session_member_binding(profile, identity)
+            owed = self._owed_release(identity)
+            if owed is None:
+                return "none"
+        if owed["state"] != "rejected":
+            return "none"
+        intent = self._notices.pending_bind(profile, identity)
         if self._holds_no_binding(identity):
             self._notices.settle_session_release(profile, identity, token)
             return "none"
@@ -2128,58 +2267,60 @@ class BindingManager:
                 if exc.code == "not_registered":
                     continue  # Confirmed below before it counts as "nothing bound".
                 return "pending"
+            self._refused_since.pop(identity, None)
             member_id, epoch = member.get("member_id"), member.get("binding_epoch")
             if not (isinstance(member_id, str) and is_uuid(member_id)) or not is_integer(epoch, 1):
                 return "pending"
-            try:
-                receipt = await self._upstream.request(
-                    "POST",
-                    f"/account/members/{member_id}/release",
-                    self.account_token,
-                    member_auth=False,
-                    body={"binding_epoch": epoch, "owner_override": False},
-                )
-            except ClientError as exc:
-                if exc.code in {"binding_unbound", "member_retired"}:
-                    continue
-                # A cooldown, a changed epoch, a refused account token, a member of
-                # another account and an unknown outcome all leave the release owed.
+            answer = await self._request_release(identity, member_id, epoch)
+            if answer == "gone":
+                continue
+            if not isinstance(answer, dict):
                 return "pending"
-            new_epoch = receipt.get("binding_epoch")
-            if (
-                receipt.get("member_id") != member_id
-                or receipt.get("released") is not True
-                or not is_integer(new_epoch, 1)
-            ):
-                return "pending"
-            released = (member_id.lower(), new_epoch, credential)
-        if released is None:
-            try:
-                # A disabled account makes the Server refuse its members'
-                # credentials too. Asked after those refusals, an accepted account
-                # token shows they meant "no member is bound by this credential".
-                await console_account_owner(self._upstream.request, self.account_token)
-            except ClientError:
-                return "pending"
-            self._notices.settle_session_release(profile, identity, token)
-            return "none"
-        member_id, new_epoch, credential = released
+            self._notices.release_answered(identity)
+            released = (member_id.lower(), answer["binding_epoch"], credential)
+        if released is not None:
+            member_id, new_epoch, credential = released
+            return self._settle_released(
+                owed, saved if credential == token else None, credential, member_id, new_epoch
+            )
+        try:
+            # A disabled account makes the Server refuse its members' credentials
+            # too. Asked after those refusals, an accepted account token shows they
+            # meant "no member is bound by this credential".
+            await console_account_owner(self._upstream.request, self.account_token)
+        except ClientError:
+            return "pending"
+        # An enrollment or bind this Client gave up on can still reach the Server
+        # and bind a credential that is refused now, so one refusal settles nothing.
+        since = self._refused_since.get(identity)
+        if since is None:
+            self._refused_since[identity] = monotonic()
+            return "pending"
+        if monotonic() - since < REJECTED_RELEASE_QUIET_SECONDS:
+            return "pending"
+        del self._refused_since[identity]
+        self._notices.settle_session_release(profile, identity, token)
+        return "none"
+
+    def _settle_released(
+        self, owed: dict, saved: dict | None, credential: str, member_id: str, epoch: int
+    ) -> str:
+        identity = (owed["harness_instance_id"], owed["session_key"])
         scope = self._notices.canonical_member_scope(
             self.state_profile,
             member_id,
             saved["scope"]
-            if saved is not None and saved.get("scope") and credential == token
+            if saved is not None and saved.get("scope")
             else binding_scope(
                 self.state_profile,
                 replace(self._session_binding(owed), member_token=credential),
             ),
         )
+        self._refused_since.pop(identity, None)
         if self._notices.settle_session_release(
-            profile, identity, credential, (member_id, scope, new_epoch)
+            self._record_profile(identity), identity, credential, (member_id, scope, epoch)
         ):
-            self._emit(
-                BindingTransition("released", member_id, scope, new_epoch, identity)
-            )
+            self._emit(BindingTransition("released", member_id, scope, epoch, identity))
         return "released"
 
     async def release_rejected_sessions(self) -> None:
@@ -2189,14 +2330,21 @@ class BindingManager:
             await self._release_owed.wait()
             self._release_owed.clear()
             owed = False
-            for row in self._notices.sessions_owing_release():
-                identity = (row["harness_instance_id"], row["session_key"])
-                if identity[0] not in self._install_harnesses:
-                    continue
-                try:
-                    owed = await self.release_rejected(identity) == "pending" or owed
-                except (ClientError, OSError, sqlite3.Error):
-                    owed = True
+            try:
+                for row in self._notices.sessions_owing_release():
+                    identity = (row["harness_instance_id"], row["session_key"])
+                    if identity[0] not in self._install_harnesses:
+                        continue
+                    try:
+                        owed = await self.release_rejected(identity) == "pending" or owed
+                    except (ClientError, OSError, sqlite3.Error):
+                        owed = True
+            except Exception as error:  # noqa: BLE001 - the worker outlives a defect in one pass
+                # The type only: an error text may quote a request.
+                logging.getLogger(__name__).error(
+                    "Releasing rejected sessions failed (%s); retrying", type(error).__name__
+                )
+                owed = True
             if not owed:
                 delay = REJECTED_RELEASE_RETRY_SECONDS
                 continue
