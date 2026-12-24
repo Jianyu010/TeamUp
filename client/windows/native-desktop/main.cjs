@@ -69,13 +69,16 @@ function start() {
   if (app.commandLine.hasSwitch("user-data-dir") && (!requested || requested !== requested.trim())) {
     return refuse("--user-data-dir needs a value without surrounding spaces. Use --user-data-dir=PATH.");
   }
-  userData = requested ? resolve(requested) : join(app.getPath("appData"), "TeamUpNativeDesktop");
+  let directory;
   try {
-    mkdirSync(userData, { recursive: true });
-    app.setPath("userData", userData);
+    // Resolving a relative path reads the working directory, which can fail too.
+    directory = requested ? resolve(requested) : join(app.getPath("appData"), "TeamUpNativeDesktop");
+    mkdirSync(directory, { recursive: true });
+    app.setPath("userData", directory);
+    userData = directory;
   } catch (error) {
     if (!requested) throw error;
-    return refuse(`--user-data-dir=PATH needs a directory that can be created and used. ${userData} failed (${error.code || String(error.message).split("\n")[0]}).`);
+    return refuse(`--user-data-dir=PATH needs a directory that can be created and used. ${directory || requested} failed (${error.code || String(error.message).split("\n")[0]}).`);
   }
   protocol.registerSchemesAsPrivileged([{
     scheme: "teamup", privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true },

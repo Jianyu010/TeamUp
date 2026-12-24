@@ -176,6 +176,22 @@ for (const exit of ['returns', 'ends']) {
     const run = launch(t, home => [`--user-data-dir=${join(home, 'isolated')}`],
       { exit, setPath() { throw new Error('Failed to set path\n    at more detail'); } });
     refusedPath(run, join(run.home, 'isolated'), 'Failed to set path', ['setPath']);
+    // The directory was created before Electron refused it; the shell leaves it, empty.
+    assert.deepEqual(readdirSync(run.home), ['isolated']);
+    assert.deepEqual(readdirSync(join(run.home, 'isolated')), []);
+  });
+
+  test(`a relative --user-data-dir with no readable working directory is refused (app.exit ${exit})`, t => {
+    const cwd = process.cwd;
+    const gone = Object.assign(new Error('ENOENT: no such file or directory, uv_cwd'), { code: 'ENOENT' });
+    let run;
+    try {
+      run = launch(t, () => { process.cwd = () => { throw gone; }; return ['--user-data-dir=relative']; }, { exit });
+    } finally {
+      process.cwd = cwd;
+    }
+    refusedPath(run, 'relative', 'ENOENT');
+    assert.deepEqual(readdirSync(run.home), []);
   });
 
   // Windows does not deny directory creation through chmod, and root ignores it.
