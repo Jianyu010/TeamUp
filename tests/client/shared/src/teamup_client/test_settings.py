@@ -12,6 +12,8 @@ from teamup_client._config import ConfigError, read_config
 from teamup_client._connection import SSHProvider, SSHSettings
 from teamup_client.communication import ProviderError
 
+from tests._env import short_socket_dir
+
 
 def call(op, provider=None, **kwargs):
     return asyncio.run(
@@ -52,8 +54,8 @@ def test_rejects_non_loopback_and_invalid_local_http_before_probe(url):
     "kind,url", [("http", "http://127.0.0.1:8765"), ("https", "https://test.example")]
 )
 def test_direct_test_and_create_are_separate(kind, url):
-    with TemporaryDirectory() as directory:
-        target = Path(directory) / "client.json"
+    with short_socket_dir() as directory:
+        target = directory / "client.json"
         with patch("teamup_client._server_settings._probe") as probe:
             assert call("test", kind, values={"url": url}) == {"state": "ready"}
             probe.assert_awaited_once_with(url, None)
@@ -75,9 +77,9 @@ def test_ssh_alias_and_explicit_options_reach_probe_and_saved_profile():
         yield
 
     commands = []
-    with TemporaryDirectory() as directory, patch.object(SSHProvider, "open", probe):
-        target = Path(directory) / "client.json"
-        key = Path(directory) / "key with spaces"
+    with short_socket_dir() as directory, patch.object(SSHProvider, "open", probe):
+        target = directory / "client.json"
+        key = directory / "key with spaces"
         key.touch()
         fields = {
             "host": "office",
