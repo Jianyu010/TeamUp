@@ -1456,12 +1456,13 @@ HTTP 503 with state `unavailable` and retries every class alike.
   bytes unchanged and invokes no helper; refusals from another origin and
   during `switching`; a restart opens the SSH entry; an older helper.
 - `console-protocol.test.cjs`: the login bridge copies only an allowlisted
-  `failure`; the saved-credential retry still runs with it; a Keychain record
-  saved for the HTTPS profile is not submitted on the SSH profile.
-- `console-destination.test.mjs`, `console-settings.test.mjs`,
-  `console-setup.test.mjs`: the notice and wording for each class, the offer
-  with and without a saved SSH connection, the exact request the button sends,
-  answers without `failure`, and the Settings messages.
+  `failure`, and the saved-credential retry still runs with it.
+  `keychain.test.cjs`: a sign-in remembered for the HTTPS profile is not
+  submitted on the SSH profile, also when its Keychain item is copied there.
+- `console-destination.test.mjs` and `console-setup.test.mjs`: the notice and
+  wording for each class, the offer with and without a saved SSH connection,
+  what the button passes on, answers without `failure`, and the Settings and
+  first-run messages.
 - The real unpackaged macOS app with a temporary profile against a loopback
   TLS Server: without the CA, with the Server stopped, with a wrong password,
   and with and without a saved SSH connection.
