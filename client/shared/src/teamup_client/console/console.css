@@ -56,7 +56,7 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
 #connection[data-live="true"] { color: var(--active); }
 /* Connection details beside the Live status (#573). The panel is a child of
    the group and touches it, so the pointer can move onto it without closing it. */
-.connection-group { position: relative; display: inline-flex; align-items: center; gap: 6px; padding-block: 6px; }
+.connection-group { position: relative; display: inline-flex; align-items: center; gap: 10px; padding-block: 6px; }
 #connection-details {
   width: 18px; height: 18px; padding: 0; border-radius: 50%; border-color: var(--edge);
   background: transparent; color: var(--muted); font-size: 11px; font-weight: 700; font-style: italic;
