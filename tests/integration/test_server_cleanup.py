@@ -3,12 +3,10 @@
 import asyncio
 import sys
 from contextlib import contextmanager
-from pathlib import Path
-from tempfile import TemporaryDirectory
 
 import pytest
 
-from tests._env import PROCESS_START_TIMEOUT
+from tests._env import PROCESS_START_TIMEOUT, short_socket_dir
 from tests.contract.backend_parity import _native_peers as native
 
 
@@ -64,8 +62,7 @@ def test_cleanup_keeps_both_failures():
 
 
 def test_client_cleanup_after_ready():
-    with TemporaryDirectory() as directory:
-        root = Path(directory)
+    with short_socket_dir() as root:
         dev = native.Developer(root, "alice", native.available_port())
         with dev.daemon() as child:
             assert child.poll() is None
