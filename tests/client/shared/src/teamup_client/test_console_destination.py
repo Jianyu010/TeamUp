@@ -12,7 +12,7 @@ from time import monotonic, sleep
 
 import httpx
 import pytest
-from teamup_client._console import serve_console
+from teamup_client._console import ConsoleSession, serve_console
 from teamup_client._console_cache import open_console_cache
 from teamup_client._console_data import ConsoleReader
 from teamup_client.ipc import ClientError
@@ -227,3 +227,41 @@ def test_a_running_client_shows_its_profile_and_never_sends_a_password_elsewhere
                 server.shutdown()
                 server.server_close()
             sleep(0)
+
+
+def test_a_checked_console_answers_the_destination_without_a_session_check_even_once_revoked():
+    """The destination is the Client's own state, like `GET /api/versions` (#573, #675)."""
+
+    class Reader:
+        answer = None
+        checks = 0
+
+        async def verify_console_account(self, *, include_session_status=False):
+            self.checks += 1
+            if self.answer is not None:
+                raise self.answer
+
+        async def access(self, **_):
+            return {"state": "ready"}
+
+    async def scenario():
+        reader = Reader()
+        session = ConsoleSession(reader, None, None, account_checked=True, destination=SSH)
+        async with serve_console(reader, session=session) as url:
+            origin, token = url.split("/#")
+            headers = {"Authorization": "Bearer " + token, "Origin": origin}
+            async with httpx.AsyncClient(base_url=origin, headers=headers, trust_env=False) as http:
+                assert (await http.get("/api/destination")).json() == {"destination": SSH}
+                assert reader.checks == 0
+                reader.answer = ClientError("session_revoked", "The session was revoked")
+                assert (await http.get("/api/access")).status_code == 409
+                checks = reader.checks
+                assert checks > 0
+                answer = await http.get("/api/destination")
+                assert answer.status_code == 200
+                assert answer.json() == {"destination": SSH}
+                reader.answer = OSError("the Server is unreachable")
+                assert (await http.get("/api/destination")).json() == {"destination": SSH}
+                assert reader.checks == checks
+
+    asyncio.run(scenario())

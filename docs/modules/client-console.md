@@ -578,6 +578,14 @@ gated on `connection == "live"`, on connection intent or on Server
 reachability, and makes no upstream request. The path is exact; a query string
 returns HTTP 400 `invalid_request`. It is read-only and has no POST.
 
+Under the [per-listener session check](#revoked-sessions-on-browser-and-windows-consoles) this route
+is not checked on any listener of any Console: like `GET /api/login` and
+`GET /api/versions` it answers from the Client's own state. It starts no
+account-session check and waits for none, and it keeps answering 200 with the
+same body after a `session_revoked`, while the Server is unreachable and while
+the Console is signed out, so the Live status can always say where the Client
+points. It carries no room, member or account data.
+
 Response, HTTP 200:
 
 ```json
