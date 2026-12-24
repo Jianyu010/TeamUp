@@ -352,17 +352,27 @@ def test_without_an_env_file_the_environment_is_the_configuration(deployment, mo
     assert configuration.load(None, os.environ).host == HOST
 
 
+@pytest.mark.parametrize("kind", ["missing", "file"])
+def test_a_state_directory_that_is_absent_or_a_file_is_refused(deployment, capsys, tmp_path, kind):
+    target = tmp_path / kind
+    if kind == "file":
+        target.write_text("")
+
+    code, _, err = deployment.write(TEAMUP_HTTPS_STATE_DIR=target).run(capsys)
+
+    assert code == 2
+    assert "config FAILED  state_dir_unsafe" in err
+
+
 @stored
-@pytest.mark.parametrize("kind", ["missing", "symlink", "group_writable", "file"])
+@pytest.mark.parametrize("kind", ["symlink", "group_writable"])
 def test_an_unsafe_state_directory_is_refused(deployment, capsys, tmp_path, kind):
     target = tmp_path / kind
     if kind == "symlink":
         target.symlink_to(deployment.state_dir, target_is_directory=True)
-    elif kind == "group_writable":
+    else:
         target.mkdir()
         target.chmod(0o770)
-    elif kind == "file":
-        target.write_text("")
 
     code, _, err = deployment.write(TEAMUP_HTTPS_STATE_DIR=target).run(capsys)
 
