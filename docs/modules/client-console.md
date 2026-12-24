@@ -96,6 +96,37 @@ authorized Windows Clients through `teamup-client console-endpoint --config PATH
 and the published authenticated loopback Console API. It does not require WSL.
 The existing MCP-based Windows launcher remains available separately.
 
+The shell keeps its Electron user data, including saved desktop settings and the
+single-instance lock, in `%APPDATA%\TeamUpNativeDesktop`. The
+`--user-data-dir=PATH` launch switch replaces that directory; a relative path is
+resolved against the launch working directory. The `=` form is the only
+accepted form. When the switch is present without a usable value
+(`--user-data-dir`, `--user-data-dir=`, an empty or blank value, a value that
+reaches the shell with leading or trailing whitespace, or the space-separated
+`--user-data-dir PATH`, for which Electron reports an empty switch value), the
+shell refuses to start: it shows an error naming the required
+form `--user-data-dir=PATH` and exits with status 2 before it creates or selects
+any user data directory or takes the single-instance lock. That holds for the
+shell's own code: Electron reads the switch before any shell code runs and may
+already have created the literal path it was given, for example a directory
+whose name starts with a space under the working directory (observed on macOS
+with Electron 45.5.0; not verified on Windows). It never falls back
+to `%APPDATA%\TeamUpNativeDesktop` when the switch is present, and it never
+trims or otherwise guesses a path. A path that cannot be created or selected
+as a directory (for example an existing file, a missing drive, or a parent the
+account cannot write) is refused the same way: the error names the switch, the
+path, and the system error code (or, when the error carries none, the first
+line of its message), without a stack trace, the status is 2, and no lock is
+taken. This refusal also covers a relative path whose working directory can
+no longer be read; the message then names the value as given. Unlike the
+refusal of a malformed value, where the shell creates nothing, an unusable
+path may be refused after the shell has already created the requested
+directory or some of its parents; it leaves them in place, empty, and does
+not delete anything. A failure to create the default directory, when the switch is
+absent, is not part of this refusal and is unchanged. No environment
+variable selects it. The switch does not move the Client profile directory
+(`TEAMUP_DESKTOP_PROFILES`), so an isolated run sets both.
+
 #### Native Windows connection host (#442)
 
 The original selection opens the unified Windows Workspace. Shared Settings
