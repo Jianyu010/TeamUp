@@ -30,13 +30,13 @@ The desktop app ships the Client's console assets and serves them inside the san
 
 ### Managed SSH connection
 
-When the selected macOS profile is absent, TeamUp offers **SSH host or alias** and **Server port**. The port defaults to 8765 and targets IPv4 loopback on the SSH host. Enter a host or OpenSSH alias, optionally prefixed by `user@`. OpenSSH reads the current user's SSH configuration and uses known host keys and available credentials in batch mode. An unknown or changed key, authentication failure, and an unreachable remote TeamUp listener produce distinct setup errors. An operator provisions the SSH access, verified host key, and TeamUp account.
+When the selected profile is absent, TeamUp shows the [first-run connection screen](#first-run-connection-571), which offers HTTPS, SSH and Local. For SSH, the TeamUp port defaults to 8765 and targets IPv4 loopback on the SSH host. Enter a host or OpenSSH alias and, if needed, a user, an SSH port and an identity file. OpenSSH reads the current user's SSH configuration and uses known host keys and available credentials in batch mode. An unknown or changed key, authentication failure, and an unreachable remote TeamUp listener produce distinct setup errors. An operator provisions the SSH access, verified host key, and TeamUp account.
 
-The Client profile owner creates a private profile after a successful verified probe over a disposable forward. The installed runtime's desktop-only `connection-setup` command validates the destination and atomically creates the selected file using exclusive publication. The operation may be repeated after failure, and concurrent setup cannot replace the first saved profile. Existing profiles use their configured transport. A managed profile has `managed_ssh: {"host":"<OpenSSH destination>","remote_port":8765}` and a dedicated `server_socket`. The transport and destination are part of the remembered login scope. Open a managed profile in TeamUp.app. The terminal login and direct Server operations in `teamup-client members` are available with user-managed profiles. Agent IPC continues to use the profile's existing Client socket.
+The Client profile owner creates a private profile after a successful verified probe over a disposable forward. The first-run screen publishes it through the settings bridge. The installed runtime's desktop-only `connection-setup` command, which older renderers reach through `POST /api/connection/setup`, does the same for a host and TeamUp port only: it validates the destination and atomically creates the selected file using exclusive publication. The operation may be repeated after failure, and concurrent setup cannot replace the first saved profile. Existing profiles use their configured transport. A managed profile has `managed_ssh: {"host":"<OpenSSH destination>","remote_port":8765}` and a dedicated `server_socket`. The transport and destination are part of the remembered login scope. Open a managed profile in TeamUp.app. The terminal login and direct Server operations in `teamup-client members` are available with user-managed profiles. Agent IPC continues to use the profile's existing Client socket.
 
 The running Client owns the desired intent in a private file beside its IPC socket, defaults to `connected` for a new managed profile, and atomically persists changes under the Client's existing profile socket lock. The macOS provider starts a dedicated foreground OpenSSH process for the profile. It verifies the host key, disables interactive authentication and inherited forwarding, and adds one private Unix socket forward using its own OpenSSH control socket. Its private ownership record lets a subsequent launch remove a known stale socket after confirming that it has no listener. The Client holds a private input pipe for the provider's lifetime. Closing it asks the provider to stop its SSH child and clean up the forward it created. The provider returns `ready` after the forward returns TeamUp build metadata or the compatible account-capabilities denial. It reports a fixed error code on failure. Raw OpenSSH output and process and socket identities stay inside the transport boundary. An independent forward is unaffected.
 
-The private desktop listener provides `GET /api/connection` and `POST /api/connection` for a managed profile. The caller is the Electron main process, which holds the profile's launch credential and private login socket. The write requires the existing exact loopback Origin and accepts exactly `{"intent":"connected"}` or `{"intent":"disconnected"}`. Status returns `intent` and `state` (`connecting`, `ready`, or `disconnected`), and may return a fixed `error` code. The Electron protocol returns `setup_required` for an absent profile and `unmanaged` for an existing profile without the new control. The named setup operation accepts `host` and `remote_port` only. The private desktop credential and local process details never go to the renderer.
+The private desktop listener provides `GET /api/connection` and `POST /api/connection` for a managed profile. The caller is the Electron main process, which holds the profile's launch credential and private login socket. The write requires the existing exact loopback Origin and accepts exactly `{"intent":"connected"}` or `{"intent":"disconnected"}`. Status returns `intent` and `state` (`connecting`, `ready`, or `disconnected`), and may return a fixed `error` code. The Electron protocol returns `setup_required` for an absent profile and `unmanaged` for an existing profile without the new control. The named setup operation, `POST /api/connection/setup`, accepts `host` and `remote_port` only. It remains for older renderers; the current renderer does not call it. The private desktop credential and local process details never go to the renderer.
 
 **Connection → Disconnect** persists the disconnected intent, gates new upstream calls and harness wakes, and waits for the owned forward to stop. The desktop closes the open Admin window. A request already delivered to the Server may have taken effect. Cached views remain subject to their existing authorization and expiry rules. The Client preserves its IPC listener, bindings, and sign-in. **Connection → Reconnect** persists connected intent and starts transport recovery in the background. Automatic transport recovery runs only while intent is connected, and command recovery keeps its existing semantics. Workspace becomes **Live** after account and workspace revalidation. Closing or reopening a window attaches to the same running Client, including during an explicit disconnect. An older running Client keeps its established attachment behavior, with management controls unavailable.
 
@@ -78,7 +78,7 @@ On Windows x64 the Electron window runs on Windows and the Client runs in WSL2. 
 
 The launcher calls `wsl.exe` with argument arrays, translates its bundled Python launcher paths with `wslpath`, and uses the selected distribution's Python 3 to enter the installed Client runtime. It uses the configured profile, private Client socket, launcher metadata and published loopback console API. The launcher reuses both pending sign-in and active sessions. Closing the Windows window leaves the Client running. The launch credential stays in the main process and never appears in a renderer URL or environment variable.
 
-Windows defaults are WSL paths: `~/.config/teamup/client.json`, `~/.local/share/teamup/clients/current/.venv/bin`, and `~/.local/state/teamup/launcher`. `TEAMUP_DESKTOP_CONFIG`, `TEAMUP_DESKTOP_RUNTIME`, and `TEAMUP_DESKTOP_STATE_DIR` override those paths inside WSL. Optional `TEAMUP_DESKTOP_WSL_DISTRO` selects an installed distribution; otherwise the user's default distribution is used. Missing WSL, Python, runtime, or an unmanaged existing Client produces a startup error. This Windows adapter does not add Server, IPC or authorization operations. WSL's localhost forwarding must make the Client's IPv4 loopback listener reachable from Windows.
+Windows defaults are WSL paths: `~/.config/teamup/client.json`, `~/.local/share/teamup/clients/current/.venv/bin`, and `~/.local/state/teamup/launcher`. `TEAMUP_DESKTOP_CONFIG`, `TEAMUP_DESKTOP_RUNTIME`, and `TEAMUP_DESKTOP_STATE_DIR` override those paths inside WSL. Optional `TEAMUP_DESKTOP_WSL_DISTRO` selects an installed distribution; otherwise the user's default distribution is used. Missing WSL, Python, runtime, or an unmanaged existing Client produces a startup error. An absent selected profile is not an error: the launcher reports the [setup state](#setup-state) and the window shows the first-run connection screen. This Windows adapter does not add Server, IPC or authorization operations. WSL's localhost forwarding must make the Client's IPv4 loopback listener reachable from Windows.
 
 The Windows portable package includes `Install-TeamUp.ps1` for a per-user desktop
 installation or upgrade. It stages the package, replaces only the selected TeamUp
@@ -527,6 +527,7 @@ Only the desktop Console origin may use the desktop settings bridge. Requests ar
 | `list` | Returns provider field descriptions, sanitized profile summaries, current selection and available host actions. |
 | `test` | Checks a draft using the chosen adapter. It does not publish a profile, change active credentials or send messages. |
 | `save` | Verifies a named draft before persisting and selecting it. An edit carries its previous profile ID. Changed destinations get a separate account and binding scope. |
+| `save` with `id: "default"` | First run only. Verifies a draft and publishes it as the original profile, which must be absent. See [First-run connection](#first-run-connection-571). |
 | `select` | Selects a saved ID. A switch opens a fresh view and preserves the previous profile. Native Clients keep serving their bindings. A prior session cannot authorize the new destination. |
 | Provider messaging | The desktop settings endpoint rejects read and send. Messages belong to the authenticated Client IPC session. |
 | `password`, `forget`, `update`, `browse` | Invoke an advertised local host action. The key picker returns a path only. |
@@ -535,11 +536,136 @@ A private profile store owns connection metadata and selection. The Client confi
 
 SSH accepts a host or alias, optional user, SSH port and identity file path, and the TeamUp loopback port. Missing optional fields preserve the user's OpenSSH configuration. Require noninteractive authentication and strict host verification. HTTPS uses certificate verification. HTTP is limited to loopback.
 
+### First-run connection (#571)
+
+**Use case.** A person opening TeamUp for the first time has no profile. Their
+operator may have given them an HTTPS address, SSH access, or a Server on the
+same computer. The first-run screen offers all three and checks the connection
+before it asks for a TeamUp account.
+
+**Provider and callers.** The settings bridge (`client/shared/desktop/settings.cjs`)
+and the settings helper (`teamup_client.settings`) provide the operations. The
+shared renderer on the macOS and Windows (WSL2) desktops is the only caller.
+The Server, the Client runtime's IPC, MCP and CLI contracts, and the browser
+Console do not change.
+
+#### Setup state
+
+`GET teamup://console/api/connection` returns
+`{"state":"setup_required","intent":"disconnected"}` on macOS and Windows (WSL2)
+when the selected profile's file is absent. The launcher, which is handed the
+selected path, reports it; the bridge passes on exactly that object. An existing
+profile never produces this state, whatever its transport and whether or not
+its Server answers.
+
+On Windows (WSL2) the route exists only for this answer. With a profile present
+it returns HTTP 404, as before, and the renderer treats the connection as
+unmanaged. While the state is `setup_required` no Client is running: forwarded
+Console routes answer HTTP 503 `unavailable`, and `GET /api/destination` answers
+`reason: "setup_required"`. The native Windows shell does not publish
+`/api/connection` and never shows this screen.
+
+#### The screen
+
+The renderer shows the screen only for `setup_required`. It builds the choices
+from the provider forms that settings `list` returns, in the order HTTPS, SSH,
+Local:
+
+| Choice | Provider form | Fields |
+| --- | --- | --- |
+| HTTPS | `https` | Server URL (an `https://` origin); optional private CA certificate file |
+| SSH | `ssh` | Host or alias; optional user; optional SSH port; TeamUp port (default 8765); optional identity file |
+| Local | `http` | A loopback HTTP origin, default `http://127.0.0.1:8765` |
+
+Local is the supported loopback HTTP profile. It grants no identity: the person
+still signs in with a provisioned account. Automatic local provisioning is a
+separate feature (#574).
+
+The screen has no username or password field and sends nothing to
+`/api/login`. It does not render a form field of type `password`.
+**Test connection** sends settings `test`. **Connect** sends settings `save`.
+Both run the provider's probe (the transport, then a TeamUp answer from the
+destination) before anything is stored.
+
+#### Publishing the first profile
+
+When the original profile is selected, **Connect** sends
+`{"op":"save","id":"default","provider":…,"fields":…}`. The request carries no
+`name` and no credential.
+
+1. The bridge validates the provider and field names exactly as for any `save`.
+2. It invokes the helper's `setup` operation with the bridge's own base path.
+   The renderer never supplies a path.
+3. The helper validates the draft, probes it, and then publishes the original
+   profile by exclusive creation. Its sockets live in a private
+   `.teamup-<digest>/` directory beside the profile, the layout that
+   `connection-setup` already uses. The directory is created with owner-only
+   access; a directory that exists and is not private is refused.
+4. On `{"state":"ready"}` the bridge selects the original entry (it writes the
+   catalog only if another entry was selected), sets its switching latch and
+   relaunches. It answers `{"state":"switching"}`.
+
+The relaunched desktop finds the profile, starts its Client and shows the
+existing sign-in screen. Nothing else changes for a shared Server: the person
+signs in with the account their administrator provisioned.
+
+Publishing at the original path, not as a named catalog entry, keeps
+`~/.config/teamup/client.json` where the agent setup guides, `init-install` and
+`teamup-client … --config` examples expect it.
+
+**Failures.** Any failed probe or validation returns a fixed code and can be
+retried. Nothing is published, the catalog file is not written, and every
+existing profile file stays byte-for-byte as it was.
+
+| Code | Meaning |
+| --- | --- |
+| The provider and settings codes already listed for `test` and `save` | Unchanged |
+| `profile_exists` | The original profile appeared since the screen opened. The helper publishes by exclusive creation and never replaces it. Reopen TeamUp to use it. |
+| `update_required` | The installed Client runtime predates `setup`. The bridge reports this when the helper rejects the operation. Nothing is published. |
+| `switching` | Another save or select already committed and the desktop is relaunching. |
+
+Two saves at once are serialized by the bridge's queue. The first to succeed
+sets the latch; the other receives `switching` and publishes nothing.
+
+#### A deleted profile beside saved connections
+
+The same state appears when a named entry is selected and its file was deleted,
+or when the original profile is absent while named entries exist. The screen
+then also lists the other saved native connections, each with **Connect**
+(settings `select`). The original profile is listed only when a named entry is
+selected. Unsupported records are not listed; they stay removable in Settings.
+
+When a named entry is selected, the form asks for a connection name and
+**Connect** sends an ordinary named `save` without an `id`, which adds a new
+entry. The entry whose file is missing stays in the catalog untouched.
+
+#### Compatibility
+
+- Existing profiles and catalogs are not migrated or rewritten. A catalog from
+  an earlier build, including one with an unsupported chat record selected,
+  loads as before.
+- A profile that exists never reaches this screen.
+- `POST /api/connection/setup` and the `connection-setup` command remain, so a
+  renderer that predates this screen keeps working with a newer host.
+- The renderer ships inside each desktop package, so a newer renderer always
+  runs with a host that accepts `id: "default"`. A host that predates it
+  answers `invalid_request` and publishes nothing.
+- On Windows (WSL2) the Client runtime is installed separately. A runtime
+  without `setup` yields `update_required`.
+- A Windows (WSL2) host that predates the setup state shows the startup
+  message with **Try again**, as today; Settings → Add connection still works.
+- Native Windows offers no connection types and is unchanged.
+
+**Privacy.** The screen shows only what the person typed. Status text comes from
+fixed codes; raw OpenSSH, TLS or file-system errors never reach the renderer.
+A chosen key or certificate path is visible only in its own input, as in
+Settings.
+
 ### Host and adapter boundary
 
 The Electron main process owns one catalog per base profile and atomically replaces its private file. Each native entry identifies an immutable Client destination. The default entry refers to the preexisting Client file. A changed destination gets a new file and socket. Managed SSH accepts optional `ssh_port` and `identity_file` in addition to `host` and `remote_port`. Those options are passed as separate arguments, validated before launch and included in credential scoping. The Windows Electron build runs the same adapter inside WSL and uses WSL paths. Host facilities encrypt saved provider secrets with Electron safeStorage and refuse to persist a secret without protected storage.
 
-The host invokes `python -I -m teamup_client.settings` from its configured runtime over private standard streams. Its operations are `describe`, `test`, `create` and a host-only `serve` operation. Only the host allocates the profile file ID. Field descriptions are data. The service validates the complete draft against the selected provider. Activation relaunches the desktop against the saved selection. Existing agents remain attached to their original Client.
+The host invokes `python -I -m teamup_client.settings` from its configured runtime over private standard streams. Its operations are `describe`, `test`, `create`, `setup` and a host-only `serve` operation. `setup` is `create` for the original profile: the same draft validation and probe, then exclusive publication with the profile's sockets in a private `.teamup-<digest>/` directory beside it. Only the host allocates the profile file ID. Field descriptions are data. The service validates the complete draft against the selected provider. Activation relaunches the desktop against the saved selection. Existing agents remain attached to their original Client.
 
 ### Workspace capabilities and room pages
 
