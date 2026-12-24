@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { existsSync, mkdtempSync, readdirSync, rmSync } = require('node:fs');
+const { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } = require('node:fs');
 const Module = require('node:module');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
@@ -12,9 +12,9 @@ const MAIN = require.resolve('../../../../client/windows/native-desktop/main.cjs
 // line stand-in follows what Electron 45.5.0 was measured to report: a switch is
 // present in any form, only `--name=value` carries a value, and trailing (not
 // leading) whitespace is removed from it. `raw` reports the value untouched, in
-// case another platform does not trim. `exit` chooses whether app.exit returns
+// case another platform does not trim. `fs` replaces node:fs for main.cjs. `exit` chooses whether app.exit returns
 // or ends the run on the spot; the shell must be safe either way.
-function launch(t, args, { raw = false, exit = 'returns' } = {}) {
+function launch(t, args, { raw = false, exit = 'returns', fs } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'teamup-user-data-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const appData = join(home, 'AppData');
@@ -50,7 +50,9 @@ function launch(t, args, { raw = false, exit = 'returns' } = {}) {
   };
   const load = Module._load;
   Module._load = function (request, ...rest) {
-    return request === 'electron' ? electron : load.call(this, request, ...rest);
+    if (request === 'electron') return electron;
+    const loaded = load.call(this, request, ...rest);
+    return fs && request === 'node:fs' ? fs(loaded) : loaded;
   };
   try {
     delete require.cache[MAIN];
@@ -127,4 +129,53 @@ test('a trailing space that Electron removes leaves a valid --user-data-dir', t 
   const run = launch(t, home => [`--user-data-dir=${join(home, 'isolated')} `]);
   assert.equal(run.lockedOn, join(run.home, 'isolated'));
   assert.equal(run.exitCode, undefined);
+});
+
+function refusedPath(run, code) {
+  assert.equal(run.exitCode, 2);
+  assert.equal(run.errors.length, 1);
+  assert.match(run.errors[0], /--user-data-dir=PATH/);
+  assert.ok(run.errors[0].includes(`(${code})`), run.errors[0]);
+  assert.doesNotMatch(run.errors[0], /\n|\bat /);
+  assert.deepEqual(run.steps, []);
+  assert.equal(run.userData, undefined);
+  assert.equal(run.lockedOn, undefined);
+  assert.equal(existsSync(run.standard), false);
+}
+
+for (const exit of ['returns', 'ends']) {
+  test(`--user-data-dir naming an existing file is refused (app.exit ${exit})`, t => {
+    const run = launch(t, home => {
+      writeFileSync(join(home, 'taken'), 'file');
+      return [`--user-data-dir=${join(home, 'taken')}`];
+    }, { exit });
+    refusedPath(run, 'EEXIST');
+    assert.deepEqual(readdirSync(run.home), ['taken']);
+  });
+
+  test(`--user-data-dir that the system denies is refused (app.exit ${exit})`, t => {
+    const denied = Object.assign(new Error('EACCES: permission denied, mkdir'), { code: 'EACCES' });
+    const run = launch(t, home => [`--user-data-dir=${join(home, 'locked', 'isolated')}`],
+      { exit, fs: real => ({ ...real, mkdirSync() { throw denied; } }) });
+    refusedPath(run, 'EACCES');
+    assert.deepEqual(readdirSync(run.home), []);
+  });
+
+  // Windows does not deny directory creation through chmod, and root ignores it.
+  const noChmod = process.platform === 'win32' || process.getuid?.() === 0;
+  test(`--user-data-dir under a parent that is not writable is refused (app.exit ${exit})`, { skip: noChmod }, t => {
+    const run = launch(t, home => {
+      mkdirSync(join(home, 'locked'));
+      chmodSync(join(home, 'locked'), 0o500);
+      return [`--user-data-dir=${join(home, 'locked', 'isolated')}`];
+    }, { exit });
+    chmodSync(join(run.home, 'locked'), 0o700);
+    refusedPath(run, 'EACCES');
+    assert.deepEqual(readdirSync(join(run.home, 'locked')), []);
+  });
+}
+
+test('a default directory that cannot be created is not turned into a --user-data-dir refusal', t => {
+  const denied = Object.assign(new Error('EACCES: permission denied, mkdir'), { code: 'EACCES' });
+  assert.throws(() => launch(t, () => [], { fs: real => ({ ...real, mkdirSync() { throw denied; } }) }), denied);
 });

@@ -65,14 +65,18 @@ function start() {
   // The --user-data-dir switch isolates a run from the user's own desktop state, so a
   // switch without a usable value is refused and never falls back to the real profile.
   const requested = app.commandLine.getSwitchValue("user-data-dir");
+  const refuse = message => { dialog.showErrorBox("TeamUp", message); app.exit(2); };
   if (app.commandLine.hasSwitch("user-data-dir") && (!requested || requested !== requested.trim())) {
-    dialog.showErrorBox("TeamUp", "--user-data-dir needs a value without surrounding spaces. Use --user-data-dir=PATH.");
-    app.exit(2);
-    return;
+    return refuse("--user-data-dir needs a value without surrounding spaces. Use --user-data-dir=PATH.");
   }
   userData = requested ? resolve(requested) : join(app.getPath("appData"), "TeamUpNativeDesktop");
-  mkdirSync(userData, { recursive: true });
-  app.setPath("userData", userData);
+  try {
+    mkdirSync(userData, { recursive: true });
+    app.setPath("userData", userData);
+  } catch (error) {
+    if (!requested) throw error;
+    return refuse(`--user-data-dir=PATH needs a directory that can be created and used. ${userData} failed (${error.code || "error"}).`);
+  }
   protocol.registerSchemesAsPrivileged([{
     scheme: "teamup", privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true },
   }]);
