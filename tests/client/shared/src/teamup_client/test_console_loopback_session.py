@@ -880,6 +880,7 @@ def test_accepting_without_naming_an_invitation_still_reaches_the_reader():
     {"json": {"invitation_id": "not-a-uuid"}},
     {"json": {"invitation_id": None}},
     {"json": {"invitation_token": ""}},
+    {"json": {"invitation_token": " \t"}},
     {"json": {"invitation_token": "t" * 257}},
     {"json": {"invitation_token": 7}},
     {"json": {"invitation_id": OTHER, "room_id": ROOM}},
@@ -889,7 +890,7 @@ def test_accepting_without_naming_an_invitation_still_reaches_the_reader():
     {"json": {"invitation_id": OTHER}, "params": {**IN_ROOM, "member": MEMBER}},
     {"json": {"invitation_id": OTHER}, "params": {"session": AGENT}},
 ], ids=[
-    "id not a uuid", "null id", "empty token", "long token", "token not a string",
+    "id not a uuid", "null id", "empty token", "blank token", "long token", "token not a string",
     "unknown field", "not an object", "not json", "not declared as json",
     "unknown query", "no room",
 ])
@@ -936,6 +937,19 @@ def test_a_named_accept_follows_the_answer_order_of_a_checked_write(kind, named)
     checked_console(kind, away)
     checked_console(kind, held, secure_private=True)
     checked_console(kind, revoked_first)
+
+
+@CHECKED
+@pytest.mark.parametrize("named", NAMED, ids=NAMED_IDS)
+def test_a_profile_that_does_not_say_holds_a_named_accept_like_any_invitation_write(kind, named):
+    """Only shares need the profile flag to be present; a missing flag refuses no accept."""
+    async def scenario(client, profile):
+        profile.answer = OSError("the Server is unreachable")
+        response = await client.post(ACCEPT, params=IN_ROOM, json=named)
+        assert (response.status_code, response.json()) == (503, {"state": "unavailable"})
+        assert (profile.checks, profile.sent) == (1, [])
+
+    checked_console(kind, scenario, secure_private=UNSET)
 
 
 @CHECKED
