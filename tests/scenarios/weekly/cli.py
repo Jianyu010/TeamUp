@@ -87,12 +87,12 @@ def metrics_for(scenario: Scenario, run) -> list[dict]:
 
 
 # The refusal text is published in the result rows and the weekly-failure issue. A
-# relay may echo a credential in it: a prefixed key, a bearer token in any letter
+# relay may echo a credential in it: a prefixed key or a bearer token, in any letter
 # case, or any unbroken run of 32 or more key characters. A dot is a key character:
 # keys and tokens are often dotted, and a run cut at its dots would show the rest.
 KEY = r"A-Za-z0-9_\-+/=."
 KEY_SHAPED = re.compile(
-    rf"\b(?:sk|pk|rk|ghp|gho|ghs)[-_][{KEY}]{{6,}}"
+    rf"(?<![A-Za-z0-9])(?i:sk|pk|rk|ghp|gho|ghs)[-_][{KEY}]{{6,}}"
     r"|\b(?i:Bearer)\s+\S+"
     rf"|[{KEY}]{{32,}}"
 )

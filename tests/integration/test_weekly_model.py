@@ -316,6 +316,23 @@ LONG_MODEL = "Vendor-Family-V4/Long-Variant-Name-Flash-20261214"
         ("o3", f"key {PREFIX}Ab12.q9Zk.7Lm2 refused", "key <redacted> refused"),
         ("o3", f"key {HASHED_KEY[:34]}.o3 refused", "key <redacted> refused"),
         ("o3", f"key o3.{HASHED_KEY[:30]} refused", "key <redacted> refused"),
+        # A prefixed key is one in any letter case, and after an underscore.
+        (
+            "o3",
+            f"key {PREFIX.upper()}Ab12q9Zk7Lm2Pn4 refused",
+            "key <redacted> refused",
+        ),
+        (
+            "o3",
+            f"key token_{PREFIX}Ab12q9Zk7Lm2Pn4 refused",
+            "key token_<redacted> refused",
+        ),
+        ("o3", f"key=Sk_{HASHED_KEY[:10]} refused", "key=<redacted> refused"),
+        (
+            "o3",
+            "the risk-assessment task-tracking desk_booking",
+            "the risk-assessment task-tracking desk_booking",
+        ),
         # A bearer token is one in any letter case.
         ("o3", f"bearer {HASHED_KEY[:6]}.{HASHED_KEY[6:12]} sent", "<redacted> sent"),
         ("o3", f"BEARER {HASHED_KEY[:6]}.o3 sent", "<redacted> sent"),
