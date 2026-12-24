@@ -641,7 +641,7 @@ class ConsoleReader:
         self, session: ConsoleSession, path: str, query: dict | None = None,
         *, guard: Callable[[], None] | None = None,
     ):
-        if getattr(self._lifecycle, "secure_private", True) is not True and (
+        if self.private_operations_disabled() and (
             path == "/rooms/private-retention-policy" or path.endswith("/invitations")
         ):
             raise ClientError("private_transport_unavailable", "Private operations are disabled.")
@@ -664,12 +664,23 @@ class ConsoleReader:
                 raise self._session_error(session.id, session.revision)
             return response
 
+    def private_operations_disabled(self, *, explicit: bool = False) -> bool:
+        """Whether this profile refuses private operations itself.
+
+        A refused request is answered `private_transport_unavailable` before any
+        session lookup and without a request for it to the Server, so the Console
+        can answer it while the Server can't be reached. Shares pass
+        `explicit=True`: they also need the profile flag to be present and true,
+        so a missing flag refuses them.
+        """
+        return getattr(self._lifecycle, "secure_private", not explicit) is not True
+
     async def _write(
         self, identity: str, path: str, body: dict | None,
         *, command: tuple[str, dict] | None = None,
         guard: Callable[[], None] | None = None,
     ) -> dict:
-        if getattr(self._lifecycle, "secure_private", True) is not True and (
+        if self.private_operations_disabled() and (
             "invitations" in path.split("/") or (body or {}).get("visibility") == "private"
             or {"invitation_token", "invitation_id"} & (body or {}).keys()
             or (
@@ -1390,7 +1401,7 @@ class ConsoleReader:
         self, identity: str, expected_member: str, room_id: str, body: dict | None = None,
     ) -> dict:
         """Relay private share requests directly, without durable command storage."""
-        if getattr(self._lifecycle, "secure_private", None) is not True:
+        if self.private_operations_disabled(explicit=True):
             return {"state": "private_transport_unavailable"}
         session = self._private_scope(identity, expected_member)
         if isinstance(session, dict):
@@ -1471,79 +1482,37 @@ class ConsoleReader:
             return denied
         return {"state": "ready", **result}
 
+    async def _private_account_post(self, path: str, body: dict | None) -> dict:
+        """Send a human-account write that a private-disabled profile always refuses."""
+        if self._lifecycle is None:
+            return {"state": "unauthorized"}
+        if self.private_operations_disabled():
+            return {"state": "private_transport_unavailable"}
+        try:
+            result = await self._lifecycle.console_account_post(path, body)
+        except ClientError as exc:
+            return {"state": exc.code}
+        return {"state": "ready", **result}
+
     async def confirm_trusted_pool(
         self, room_id: str, proposal_id: str, body: dict
     ) -> dict:
-        if self._lifecycle is None:
-            return {"state": "unauthorized"}
-        try:
-            result = await self._lifecycle.console_account_post(
-                f"/account/rooms/{room_id}/trusted-pool/proposals/{proposal_id}/confirm",
-                body,
-            )
-        except ClientError as exc:
-            return {"state": exc.code}
-        return {"state": "ready", **result}
+        return await self._private_account_post(f"/account/rooms/{room_id}/trusted-pool/proposals/{proposal_id}/confirm", body)
 
     async def reject_trusted_pool_proposal(self, room_id: str, proposal_id: str) -> dict:
-        if self._lifecycle is None:
-            return {"state": "unauthorized"}
-        try:
-            result = await self._lifecycle.console_account_post(
-                f"/account/rooms/{room_id}/trusted-pool/proposals/{proposal_id}/reject",
-                None,
-            )
-        except ClientError as exc:
-            return {"state": exc.code}
-        return {"state": "ready", **result}
+        return await self._private_account_post(f"/account/rooms/{room_id}/trusted-pool/proposals/{proposal_id}/reject", None)
 
     async def update_trusted_pool(self, room_id: str, body: dict) -> dict:
-        if self._lifecycle is None:
-            return {"state": "unauthorized"}
-        try:
-            result = await self._lifecycle.console_account_post(
-                f"/account/rooms/{room_id}/trusted-pool",
-                body,
-            )
-        except ClientError as exc:
-            return {"state": exc.code}
-        return {"state": "ready", **result}
+        return await self._private_account_post(f"/account/rooms/{room_id}/trusted-pool", body)
 
     async def update_room_visibility(self, room_id: str, body: dict) -> dict:
-        if self._lifecycle is None:
-            return {"state": "unauthorized"}
-        try:
-            result = await self._lifecycle.console_account_post(
-                f"/account/rooms/{room_id}/visibility",
-                body,
-            )
-        except ClientError as exc:
-            return {"state": exc.code}
-        return {"state": "ready", **result}
+        return await self._private_account_post(f"/account/rooms/{room_id}/visibility", body)
 
     async def recover_room_leadership(self, room_id: str, body: dict) -> dict:
-        if self._lifecycle is None:
-            return {"state": "unauthorized"}
-        try:
-            result = await self._lifecycle.console_account_post(
-                f"/account/rooms/{room_id}/recover-leadership",
-                body,
-            )
-        except ClientError as exc:
-            return {"state": exc.code}
-        return {"state": "ready", **result}
+        return await self._private_account_post(f"/account/rooms/{room_id}/recover-leadership", body)
 
     async def revive_private_room(self, room_id: str, body: dict) -> dict:
-        if self._lifecycle is None:
-            return {"state": "unauthorized"}
-        try:
-            result = await self._lifecycle.console_account_post(
-                f"/account/rooms/{room_id}/revive",
-                body,
-            )
-        except ClientError as exc:
-            return {"state": exc.code}
-        return {"state": "ready", **result}
+        return await self._private_account_post(f"/account/rooms/{room_id}/revive", body)
 
     async def private_retention_policy(self, identity: str) -> dict:
         session = self._current(identity)
@@ -1556,16 +1525,7 @@ class ConsoleReader:
         return {"state": "ready", **result}
 
     async def approve_private_retention(self, body: dict) -> dict:
-        if self._lifecycle is None:
-            return {"state": "unauthorized"}
-        try:
-            result = await self._lifecycle.console_account_post(
-                "/account/private-retention-approvals",
-                body,
-            )
-        except ClientError as exc:
-            return {"state": exc.code}
-        return {"state": "ready", **result}
+        return await self._private_account_post("/account/private-retention-approvals", body)
 
     async def archive_room(self, identity: str, room_id: str) -> dict:
         try:

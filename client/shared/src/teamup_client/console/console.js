@@ -160,7 +160,10 @@ async function read(path, params, action) {
       throw new Error(result.state);
     }
     if (response.status === 409 && result.state === "sign_in_required") {
-      throw new Error(result.state, {cause: result.reason});
+      const cause = result.restore === "client_login"
+        ? {reason: result.reason, restore: result.restore}
+        : result.reason;
+      throw new Error(result.state, {cause});
     }
     if (response.status === 401 || response.status === 403) throw new Error("access");
     throw new Error(response.status >= 500 ? "connection" : "request");
@@ -1958,8 +1961,24 @@ const signOutMessages = {
 };
 let choosingSignIn = false;
 let signOutReason;
+// A headless-attached Console cannot sign in here; its signed-out page shows
+// the two restore steps instead of the form (#675).
+let restoreStepsOnly = false;
 
-function displaySignIn(reason) {
+function applyRestoreMode() {
+  restoreStepsOnly = true;
+  get("sign-in-form").hidden = true;
+  get("restore-steps").hidden = false;
+}
+
+function clearRestoreMode() {
+  restoreStepsOnly = false;
+  get("sign-in-form").hidden = false;
+  get("restore-steps").hidden = true;
+}
+
+function displaySignIn(reason, restore) {
+  if (restore === "client_login") applyRestoreMode();
   browserWorkspaceAvailable = false;
   maintenanceNotice.stop();
   closeSessionMenu();
@@ -1978,7 +1997,7 @@ function displaySignIn(reason) {
   if (opening) {
     loadRememberOption();
     get("retire-dialog").close();
-    get("sign-in-username").focus();
+    if (!restoreStepsOnly) get("sign-in-username").focus();
   }
   if (Object.hasOwn(signOutMessages, reason) && signOutReason !== reason) {
     signOutReason = reason;
@@ -1994,6 +2013,7 @@ function displayWorkspace() {
   signIn.hidden = true;
   signInPassword.value = "";
   get("sign-in-status").textContent = "";
+  clearRestoreMode();
   stage.hidden = false;
   get("client-nav").hidden = false;
   get("versions").hidden = false;
@@ -2261,7 +2281,12 @@ async function refresh({poll = false} = {}) {
       state.focused = null;
       show("workspace");
       choosingSignIn = false;
-      displaySignIn(error.cause);
+      {
+        const cause = error.cause;
+        const reason = typeof cause === "object" && cause !== null ? cause.reason : cause;
+        const restore = typeof cause === "object" && cause !== null ? cause.restore : undefined;
+        displaySignIn(reason, restore);
+      }
       return;
     }
     expire = error.message === "access";
