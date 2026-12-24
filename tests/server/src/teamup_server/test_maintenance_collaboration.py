@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from threading import Event
+from time import sleep
 from uuid import uuid4
 
 import pytest
@@ -303,7 +304,10 @@ def test_maintenance_cli_preserves_existing_schema_and_grants(owner, db_path):
 
 
 class ImmediateLockCollaboration(Collaboration):
+    pause = 0
+
     def _connect(self):
+        sleep(self.pause)
         connection = super()._connect()
         connection.execute("PRAGMA busy_timeout = 0")
         return connection
@@ -356,7 +360,10 @@ def test_owner_counters_include_login_grant_and_sqlite_lock_failures(db_path):
         assert caught.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
 
     owner.grant_console_read(USERNAME)
+    # The Windows clock moves in steps of about 16 ms, so quick transactions can all measure 0.
+    owner.pause = 0.1
     owner.set_maintenance_grant(USERNAME, "maintenance_read", True)
+    owner.pause = 0
     values = owner.console_maintenance_snapshot(token)["values"]
     assert values["login_failures_total"] == 5
     assert values["rate_limited_total"] == 1

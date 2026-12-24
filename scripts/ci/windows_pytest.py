@@ -4,11 +4,13 @@
     python3 -m scripts.ci.windows_pytest run-excluded --out results/x.excluded.jsonl \
         [--ignore-glob GLOB] PATH...
     python3 -m scripts.ci.windows_pytest coverage --linux FILE... --windows FILE...
+    python -m scripts.ci.windows_pytest use-fast-drive
 
 ``deselect`` prints one ``--deselect=<node ID>`` per ``windows_exclusions.pytest`` entry.
 ``run-excluded`` runs the listed IDs that fall under PATH (and not under an ignored glob),
 writing their outcome file; it writes an empty file when none do. ``coverage`` applies the
-shared ``results.windows_coverage`` rule to the outcome files. Standard library only.
+shared ``results.windows_coverage`` rule to the outcome files. ``use-fast-drive`` points the
+job's later steps at a private temporary folder on ``D:``. Standard library only.
 """
 
 from __future__ import annotations
@@ -27,6 +29,7 @@ from scripts.ci.gate import POLICY_PATH
 from scripts.ci.results import covered_by
 
 SUITE = "pytest"
+FAST_DRIVE = Path("D:/")
 PREFIXES = ("covered-by:", "no-equivalent:")
 # The options every Windows pytest step uses; pr.yml's main steps spell out the same ones
 # (tests/scripts/ci/test_windows_pytest.py checks that they match).
@@ -240,6 +243,22 @@ def _coverage(args: argparse.Namespace) -> int:
     return 1 if issues else 0
 
 
+def _use_fast_drive(args: argparse.Namespace) -> int:
+    """C: can stall for seconds on one flush, long enough to time out a healthy Client (#640)."""
+    if not FAST_DRIVE.is_dir():
+        print("::warning::This runner has no D: drive, so the tests use the slower C:.")
+        return 0
+    folder = FAST_DRIVE / "tu-ci-tests"
+    # The Server and Client refuse a folder that other accounts can write to.
+    subprocess.run(
+        [sys.executable, "-m", "teamup_server.main", "provision", "--path", str(folder)],
+        check=True,
+    )
+    with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+        env.write(f"TEMP={folder}\nTMP={folder}\n")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--policy", type=Path, default=POLICY_PATH)
@@ -254,6 +273,7 @@ def main(argv: list[str] | None = None) -> int:
     cover.add_argument("--linux", type=Path, nargs="+", required=True)
     cover.add_argument("--windows", type=Path, nargs="+", required=True)
     cover.set_defaults(run=_coverage)
+    commands.add_parser("use-fast-drive").set_defaults(run=_use_fast_drive)
     args = parser.parse_args(argv)
     return int(args.run(args))
 

@@ -30,6 +30,7 @@ from tests._env import (
     isolated_client_config,
     minimal_env,
 )
+from tests._recorder import RECORDER
 from tests._source import (
     CLIENT_PYTHONPATH,
     CLIENT_SOURCES,
@@ -39,13 +40,6 @@ from tests._source import (
 from tests.scenarios._leadership import accounts_cli
 
 ROOT = Path(__file__).resolve().parents[3]
-# Stands in for osascript: records each desktop notice instead of showing it.
-# Room-mention scenarios also use these records to start their OpenCode turns.
-RECORDER = (
-    "import json, sys, time\n"
-    "with open(sys.argv[1], 'a', encoding='utf-8') as log:\n"
-    "    log.write(json.dumps([time.time(), *sys.argv[2:]]) + '\\n')\n"
-)
 
 
 class StackError(RuntimeError):

@@ -19,7 +19,7 @@ import urllib.parse
 from pathlib import Path
 from typing import Any
 
-from scripts.ci.gate import GitHub, load_policy, referenced_numbers
+from scripts.ci.gate import GitHub, latest_runs, load_policy, referenced_numbers
 
 MANIFEST = Path(__file__).resolve().parents[2] / "docs" / "ci" / "labeling.md"
 MANIFEST_HEADING = "## Label inventory"
@@ -48,6 +48,16 @@ GATE_LABELS = {
     "3 · Linux ST · 跨组件": "gate/linux-st-cross-failed",
     "3 · Contract": "gate/contract-failed",
     "3 · Install": "gate/install-failed",
+    "3 · Windows UT · Server Members": "gate/windows-ut-server-members-failed",
+    "3 · Windows UT · Server": "gate/windows-ut-server-failed",
+    "3 · Windows UT · Client": "gate/windows-ut-client-failed",
+    "3 · Windows UT": "gate/windows-ut-failed",
+    "3 · Windows ST": "gate/windows-st-failed",
+    "3 · Windows ST · 跨组件": "gate/windows-st-cross-failed",
+    "3 · Windows Contract": "gate/windows-contract-failed",
+    "3 · Windows Install": "gate/windows-install-failed",
+    "3 · Windows JavaScript": "gate/windows-javascript-failed",
+    "3 · Windows Coverage": "gate/windows-coverage-failed",
 }
 REVIEW_LABEL = "gate/ai-review-failed"
 FAILED = frozenset({"failure", "timed_out", "startup_failure"})
@@ -250,14 +260,15 @@ def gate_failures(
 ) -> set[str]:
     """The gate labels a head deserves now: failed required checks and a failed review run."""
     failing: set[str] = set()
-    for run in check_runs:
-        label = GATE_LABELS.get(str(run.get("name") or ""))
-        if (
-            label
-            and run.get("status") == "completed"
-            and run.get("conclusion") in FAILED
-        ):
-            failing.add(label)
+    for name, label in GATE_LABELS.items():
+        for run in latest_runs(check_runs, name):
+            # As in the gate, a cancelled check failed: GitHub reports a job that hit its
+            # time limit that way.
+            conclusion = run.get("conclusion")
+            if run.get("status") == "completed" and (
+                conclusion in FAILED or conclusion == "cancelled"
+            ):
+                failing.add(label)
     if review_runs:
         latest = max(
             review_runs,

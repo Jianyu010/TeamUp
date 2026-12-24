@@ -99,7 +99,7 @@ def test_nightly_source_declares_unique_scenario_ids():
     assert {name: paths for name, paths in definitions.items() if len(paths) > 1} == {}
 
 
-@pytest.mark.parametrize("conclusion", ["failure", "skipped", "cancelled", ""])
+@pytest.mark.parametrize("conclusion", ["failure", "skipped", "cancelled", "timed_out", ""])
 def test_required_job_must_succeed_even_if_artifact_looks_green(incoming, conclusion):
     assert results.red(report(incoming, linux=conclusion))[0]["id"] == "linux-updates"
 
