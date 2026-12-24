@@ -799,3 +799,128 @@ def test_addressed_task_numbers_union_counts_and_authorization(tmp_path):
         # Non-members get the same not_found as a missing room.
         enroll(client, "outsider", owner="bob")
         error(get(client, "outsider", f"{numbers_path}?status=finished"), 404, "not_found")
+
+
+def test_finish_accepts_an_outcome_and_still_accepts_the_empty_finish(tmp_path):
+    db_path = tmp_path / "team.sqlite3"
+    with live_server(db_path) as client:
+        members, room_path = team_room(client)
+        for label in ("sender", "target", "reader"):
+            acknowledge(client, label, room_path)
+        assert get(client, "sender", "/sync/capabilities").json()["task_outcomes"] is True
+
+        def task(key):
+            created = create(client, "target", room_path, key=key).json()
+            return created, f"{room_path}/tasks/{created['task_id']}"
+
+        # The request every earlier Client sends: no body, no claim about the outcome.
+        _, old_path = task("old-client")
+        plain = post(client, "target", f"{old_path}/finish")
+        assert plain.status_code == 200, plain.text
+        assert (plain.json()["status"], plain.json()["outcome"]) == ("finished", None)
+        assert plain.json()["finished_by_member_id"] == members["target"]["member_id"]
+        assert post(client, "target", f"{old_path}/finish").json() == plain.json()
+        _, empty_path = task("empty-object")
+        assert post(client, "target", f"{empty_path}/finish", json={}).json()["outcome"] is None
+
+        stale, stale_path = task("stale")
+        for invalid in (
+            {"outcome": None},
+            {"outcome": "stale", "outcome_reason": "Stopped"},
+            {"outcome": "stale", "expected_version": 1},
+            {"outcome": "stale", "outcome_reason": "Stopped", "expected_version": 1, "note": "x"},
+            {"outcome": "stale", "outcome_reason": "Stopped", "expected_version": "1"},
+            {"outcome_reason": "Stopped"},
+            {"reason": "Stopped"},
+            {"outcome": "completed", "outcome_reason": "x" * 501},
+        ):
+            error(post(client, "target", f"{stale_path}/finish", json=invalid), 422, "invalid_request")
+        assert get(client, "target", stale_path).json() == stale
+
+        close = {"outcome": "stale", "outcome_reason": "Owner left", "expected_version": 1}
+        # Nobody but the creator may close it here: this room's leader was enrolled
+        # without a trusted human account, so it holds no privileged authority.
+        error(post(client, "reader", f"{stale_path}/finish", json=close), 404, "not_found")
+        error(post(client, "sender", f"{stale_path}/finish", json=close), 404, "not_found")
+        error(post(client, "sender", f"{stale_path}/finish"), 404, "not_found")
+        error(
+            post(client, "target", f"{stale_path}/finish", json={**close, "expected_version": 2}),
+            409,
+            "conflict",
+        )
+        assert get(client, "target", stale_path).json() == stale
+        closed = post(client, "target", f"{stale_path}/finish", json=close)
+        assert closed.status_code == 200, closed.text
+        assert (closed.json()["status"], closed.json()["outcome"], closed.json()["outcome_reason"]) == (
+            "finished", "stale", "Owner left",
+        )
+        assert closed.json()["finished_by_member_id"] == members["target"]["member_id"]
+        assert post(client, "target", f"{stale_path}/finish", json=close).json() == closed.json()
+        error(
+            post(client, "target", f"{stale_path}/finish", json={"outcome": "completed"}),
+            409,
+            "conflict",
+        )
+        events = get(client, "target", f"{stale_path}/events").json()["events"]
+        assert [(event["kind"], event["outcome"], event["outcome_reason"]) for event in events] == [
+            ("created", None, None), ("finished", "stale", "Owner left"),
+        ]
+        # An addressed task the leader cannot see answers as a missing one.
+        hidden = create(
+            client, "target", room_path, key="hidden",
+            addressed_member_ids=[members["reader"]["member_id"]],
+        ).json()
+        hidden_path = f"{room_path}/tasks/{hidden['task_id']}"
+        error(get(client, "sender", hidden_path), 404, "not_found")
+        error(post(client, "sender", f"{hidden_path}/finish", json=close), 404, "not_found")
+        # A malformed finish is refused by shape before access to the task is examined.
+        error(
+            post(client, "sender", f"{hidden_path}/finish", json={"outcome": "stale"}),
+            422,
+            "invalid_request",
+        )
+        assert get(client, "target", hidden_path).json() == hidden
+
+        finished = get(client, "target", f"{room_path}/tasks?status=finished").json()
+        assert [task["outcome"] for task in finished["tasks"]] == [None, None, "stale"]
+        assert finished["total_count"] == 3
+
+    # A restart keeps the outcome and the tasks that never had one.
+    with live_server(db_path) as client:
+        assert get(client, "target", stale_path).json() == closed.json()
+        assert get(client, "target", old_path).json() == plain.json()
+
+
+def test_inactive_for_is_validated_and_echoed(tmp_path):
+    db_path = tmp_path / "team.sqlite3"
+    with live_server(db_path) as client:
+        _, room_path = team_room(client)
+        for label in ("sender", "target", "reader"):
+            acknowledge(client, label, room_path)
+        quiet = create(client, "sender", room_path, key="quiet").json()
+        fresh = create(client, "sender", room_path, key="fresh").json()
+        assert quiet["last_activity_at"] == quiet["created_at"]
+        for query in (
+            "inactive_for=60",
+            "status=finished&inactive_for=60",
+            "status=open&inactive_for=0",
+            "status=open&inactive_for=31536001",
+            "status=open&inactive_for=soon",
+        ):
+            error(get(client, "sender", f"{room_path}/tasks?{query}"), 422, "invalid_request")
+        with closing(sqlite3.connect(db_path)) as connection:
+            connection.execute(
+                "UPDATE tasks SET created_at = '2026-01-01T00:00:00Z' WHERE task_id = ?",
+                (quiet["task_id"],),
+            )
+            connection.commit()
+        page = get(client, "reader", f"{room_path}/tasks?status=open&inactive_for=86400").json()
+        assert [task["task_id"] for task in page["tasks"]] == [quiet["task_id"]]
+        assert page["tasks"][0]["last_activity_at"] == "2026-01-01T00:00:00Z"
+        assert page["tasks"][0]["stalled_since"] is None  # No stall policy is configured.
+        assert (page["total_count"], page["inactive_for"]) == (1, 86400)
+        unfiltered = get(client, "reader", f"{room_path}/tasks?status=open").json()
+        assert [task["task_id"] for task in unfiltered["tasks"]] == [
+            quiet["task_id"], fresh["task_id"],
+        ]
+        assert "inactive_for" not in unfiltered

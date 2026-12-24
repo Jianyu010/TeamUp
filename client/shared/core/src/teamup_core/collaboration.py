@@ -259,7 +259,29 @@ _INBOX = """
 _TASK = """
     t.task_id, t.task_number, t.room_id, t.creator_member_id, t.title,
     t.description, t.status, t.version, t.created_at, t.updated_at,
-    t.started_at, t.last_progress_at, t.finished_at, a.closing_criteria, a.eta
+    t.started_at, t.last_progress_at, t.finished_at, a.closing_criteria, a.eta,
+    (SELECT o.outcome FROM task_outcomes AS o WHERE o.task_id = t.task_id) AS outcome,
+    (SELECT o.reason FROM task_outcomes AS o WHERE o.task_id = t.task_id) AS outcome_reason,
+    CASE WHEN t.status = 'finished' THEN (
+        SELECT e.actor_member_id FROM task_events AS e
+        WHERE e.task_id = t.task_id AND e.kind = 'finished'
+        ORDER BY e.event_id LIMIT 1
+    ) END AS finished_by_member_id
+"""
+# How a finished task ended (room-tasks.md#task-outcomes). A finished task with no
+# row has no recorded outcome; nothing ever writes one after the finish.
+_TASK_OUTCOMES = ("completed", "stale", "superseded")
+_TASK_CLOSE_OUTCOMES = ("stale", "superseded")
+_TASK_OUTCOME_REASON_LIMIT = 500
+_TASK_INACTIVE_FOR_LIMIT = 31_536_000
+# The instant a task was last active (its latest progress, else its first join, else
+# its creation) as fixed-width text. Stored timestamps omit a zero fraction, so pad
+# it before comparing; otherwise "…00Z" would sort after "…00.5Z".
+_TASK_ACTIVITY = "COALESCE(t.last_progress_at, t.started_at, t.created_at)"
+_TASK_ACTIVITY_INSTANT = f"""
+    CASE WHEN length({_TASK_ACTIVITY}) = 20
+        THEN substr({_TASK_ACTIVITY}, 1, 19) || '.000000Z'
+        ELSE {_TASK_ACTIVITY} END
 """
 _VISIBLE_TASK = """
     (
@@ -929,6 +951,17 @@ def _migrate_room_tasks(connection: sqlite3.Connection) -> None:
             task_id TEXT PRIMARY KEY REFERENCES tasks(task_id),
             closing_criteria TEXT NOT NULL,
             eta TEXT
+        )
+        """
+    )
+    # Additive like assignments: tasks finished before outcomes existed have no row.
+    # The cascade lets a binary that predates this table still purge a room's tasks.
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS task_outcomes (
+            task_id TEXT PRIMARY KEY REFERENCES tasks(task_id) ON DELETE CASCADE,
+            outcome TEXT NOT NULL CHECK (outcome IN ('completed', 'stale', 'superseded')),
+            reason TEXT
         )
         """
     )
@@ -2149,6 +2182,12 @@ def _task_projection(
         "last_progress_at": task["last_progress_at"],
         "finished_at": task["finished_at"],
         "stalled_since": _task_stalled_since(task, stall_after, now),
+        "last_activity_at": (
+            task["last_progress_at"] or task["started_at"] or task["created_at"]
+        ),
+        "outcome": task["outcome"],
+        "outcome_reason": task["outcome_reason"],
+        "finished_by_member_id": task["finished_by_member_id"],
     }
     if task["closing_criteria"] is not None:
         projection["assignment"] = {
@@ -8954,6 +8993,7 @@ class Collaboration:
                 "server_generation": _server_generation(connection),
                 "commands": list(ROOM_COMMAND_KINDS),
                 "task_paging": True,
+                "task_outcomes": True,
             }
 
     def rotate_server_generation(self) -> None:
@@ -9698,6 +9738,7 @@ class Collaboration:
         )
         for table in (
             "task_assignments",
+            "task_outcomes",
             "task_reminders",
             "task_retries",
             "task_events",
@@ -10092,8 +10133,10 @@ class Collaboration:
         # Copy tasks with their original visibility restrictions (task_addressees).
         old_tasks = connection.execute(
             """
-            SELECT task_id, task_number, title, description, status
-            FROM tasks WHERE room_id = ? ORDER BY task_number
+            SELECT t.task_id, t.task_number, t.title, t.description, t.status,
+                o.outcome, o.reason AS outcome_reason
+            FROM tasks AS t LEFT JOIN task_outcomes AS o USING (task_id)
+            WHERE t.room_id = ? ORDER BY t.task_number
             """,
             (room_id,),
         ).fetchall()
@@ -10120,6 +10163,12 @@ class Collaboration:
                 ),
             )
             _add_task_event(connection, new_task_id, reviver_member_id, "created", now_text)
+            if old_task["outcome"] is not None:
+                # The copy keeps how the task ended, though not its history.
+                connection.execute(
+                    "INSERT INTO task_outcomes (task_id, outcome, reason) VALUES (?, ?, ?)",
+                    (new_task_id, old_task["outcome"], old_task["outcome_reason"]),
+                )
             for addr in connection.execute(
                 "SELECT member_id FROM task_addressees WHERE task_id = ?",
                 (old_task["task_id"],),
@@ -10249,8 +10298,10 @@ class Collaboration:
         tasks = []
         for task_row in connection.execute(
             """
-            SELECT task_id, task_number, title, description, status, created_at, updated_at
-            FROM tasks WHERE room_id = ? ORDER BY task_number
+            SELECT t.task_id, t.task_number, t.title, t.description, t.status,
+                t.created_at, t.updated_at, o.outcome, o.reason AS outcome_reason
+            FROM tasks AS t LEFT JOIN task_outcomes AS o USING (task_id)
+            WHERE t.room_id = ? ORDER BY t.task_number
             """,
             (room_id,),
         ).fetchall():
@@ -11560,8 +11611,16 @@ class Collaboration:
         order: str = "asc",
         before: int | None = None,
         include_counts: bool = True,
+        inactive_for: int | None = None,
     ) -> dict:
         if status not in (None, "open", "finished") or order not in ("asc", "desc"):
+            raise CollaborationError("invalid_request")
+        if inactive_for is not None and (
+            status != "open"
+            or isinstance(inactive_for, bool)
+            or not isinstance(inactive_for, int)
+            or not 1 <= inactive_for <= _TASK_INACTIVE_FOR_LIMIT
+        ):
             raise CollaborationError("invalid_request")
         if after is not None and before is not None:
             raise CollaborationError("invalid_request")
@@ -11577,7 +11636,29 @@ class Collaboration:
             _require_current_board(membership)
             total_count: int | None = None
             unaddressed_count: int | None = None
-            if include_counts:
+            # Only ever narrows which open tasks this read returns; changes nothing.
+            quiet_filter = ""
+            quiet_values: tuple[str, ...] = ()
+            echo: dict[str, int] = {}
+            if inactive_for is not None:
+                cutoff = self._now_datetime() - timedelta(seconds=inactive_for)
+                quiet_filter = f" AND {_TASK_ACTIVITY_INSTANT} <= ?"
+                quiet_values = (cutoff.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),)
+                echo = {"inactive_for": inactive_for}
+            if include_counts and inactive_for is not None:
+                row = connection.execute(
+                    f"""
+                    SELECT COUNT(*), COALESCE(SUM(NOT EXISTS (
+                        SELECT 1 FROM task_addressees AS ta WHERE ta.task_id = t.task_id
+                    )), 0)
+                    FROM tasks AS t
+                    WHERE t.room_id = ? AND t.status = 'open'{quiet_filter}
+                        AND {_VISIBLE_TASK}
+                    """,
+                    (room_id, *quiet_values, member_id, member_id),
+                ).fetchone()
+                total_count, unaddressed_count = int(row[0]), int(row[1])
+            elif include_counts:
                 counts = self._task_counts(connection, room_id, member_id)
                 if status == "open":
                     total_count = counts["open"]
@@ -11597,6 +11678,7 @@ class Collaboration:
                     "next_before": None,
                     "total_count": total_count,
                     "unaddressed_count": unaddressed_count,
+                    **echo,
                 }
             status_filter = " AND t.status = ?" if status is not None else ""
             values: list[object] = [room_id]
@@ -11615,12 +11697,12 @@ class Collaboration:
                 order_clause = "ORDER BY t.task_number DESC"
             if status is not None:
                 values.append(status)
-            values.extend((member_id, member_id, limit + 1))
+            values.extend((*quiet_values, member_id, member_id, limit + 1))
             rows = connection.execute(
                 f"""
                 SELECT {_TASK} FROM tasks AS t
                 LEFT JOIN task_assignments AS a USING (task_id)
-                WHERE t.room_id = ?{cursor_filter}{status_filter}
+                WHERE t.room_id = ?{cursor_filter}{status_filter}{quiet_filter}
                     AND {_VISIBLE_TASK}
                 {order_clause}
                 LIMIT ?
@@ -11636,6 +11718,7 @@ class Collaboration:
                 "next_before": next_before,
                 "total_count": total_count,
                 "unaddressed_count": unaddressed_count,
+                **echo,
             }
 
     def addressed_task_numbers(
@@ -11821,8 +11904,40 @@ class Collaboration:
                 raise CollaborationError("not_found")
             return self._projection(connection, updated, member_id)
 
-    def finish_task(self, token: _Actor, room_id: str, task_id: str) -> dict:
+    def finish_task(
+        self,
+        token: _Actor,
+        room_id: str,
+        task_id: str,
+        outcome: str | None = None,
+        outcome_reason: str | None = None,
+        expected_version: int | None = None,
+    ) -> dict:
+        """Finish a task, optionally recording how it ended (room-tasks.md#task-outcomes)."""
+        if outcome is not None and outcome not in _TASK_OUTCOMES:
+            raise CollaborationError("invalid_request")
+        if outcome_reason is not None and (
+            outcome is None
+            or not isinstance(outcome_reason, str)
+            or not outcome_reason.strip()
+            or len(outcome_reason) > _TASK_OUTCOME_REASON_LIMIT
+        ):
+            raise CollaborationError("invalid_request")
+        if expected_version is not None and (
+            isinstance(expected_version, bool)
+            or not isinstance(expected_version, int)
+            or expected_version < 1
+        ):
+            raise CollaborationError("invalid_request")
+        # Closing work without completing it is a decision about the state the caller
+        # read, so it always says why and names that state.
+        if outcome in _TASK_CLOSE_OUTCOMES and (
+            outcome_reason is None or expected_version is None
+        ):
+            raise CollaborationError("invalid_request")
         with self._transaction(write=True) as connection:
+            # Visibility first, through the same check as every task operation: a
+            # leader gains no access to an addressed task it cannot already read.
             member_id, task = _authorized_task(connection, token, room_id, task_id, active=True)
             participant = (
                 connection.execute(
@@ -11834,10 +11949,25 @@ class Collaboration:
                 ).fetchone()
                 is not None
             )
-            if task["creator_member_id"] != member_id and not participant:
+            # Besides the creator and participants, acting privileged authority may
+            # close a visible task, never attest that someone else's work was completed.
+            if (
+                task["creator_member_id"] != member_id
+                and not participant
+                and not (
+                    outcome in _TASK_CLOSE_OUTCOMES
+                    and _has_room_leadership(connection, room_id, member_id)
+                )
+            ):
                 raise CollaborationError("not_found")
             if task["status"] == "finished":
+                if outcome is not None and (
+                    task["outcome"] != outcome or task["outcome_reason"] != outcome_reason
+                ):
+                    raise CollaborationError("conflict")
                 return self._projection(connection, task, member_id)
+            if expected_version is not None and task["version"] != expected_version:
+                raise CollaborationError("conflict")
             now = self._now()
             connection.execute(
                 """
@@ -11850,6 +11980,11 @@ class Collaboration:
                 """,
                 (now, now, task_id),
             )
+            if outcome is not None:
+                connection.execute(
+                    "INSERT INTO task_outcomes (task_id, outcome, reason) VALUES (?, ?, ?)",
+                    (task_id, outcome, outcome_reason),
+                )
             _add_task_event(connection, task_id, member_id, "finished", now)
             self._liveness.post(connection, room_id, member_id, _utc_micros(_parse_rfc3339(now)))
             connection.execute(
@@ -11875,10 +12010,14 @@ class Collaboration:
             cursor = min(max(after, 0), _SQLITE_MAX_ID)
             rows = connection.execute(
                 """
-                SELECT event_id, task_id, actor_member_id, kind, created_at, note
-                FROM task_events
-                WHERE task_id = ? AND event_id > ?
-                ORDER BY event_id
+                SELECT e.event_id, e.task_id, e.actor_member_id, e.kind, e.created_at,
+                    e.note,
+                    CASE WHEN e.kind = 'finished' THEN o.outcome END AS outcome,
+                    CASE WHEN e.kind = 'finished' THEN o.reason END AS outcome_reason
+                FROM task_events AS e
+                LEFT JOIN task_outcomes AS o ON o.task_id = e.task_id
+                WHERE e.task_id = ? AND e.event_id > ?
+                ORDER BY e.event_id
                 LIMIT ?
                 """,
                 (task_id, cursor, limit + 1),
