@@ -97,9 +97,12 @@ async def deny_replay(app):
     async with app.client.agent() as agent:
         retry = await agent.call_tool("teamup_create_task", request)
         assert retry.isError, retry.content
-        assert retry.content[0].text.startswith(
-            ("command_blocked:", "command_outcome_unknown:", "board_changed:")
-        ), retry.content
+        # The Client died after marking the dispatch, so it cannot know the
+        # command was unsent. A later denial must keep it unknown, never
+        # `command_blocked`, which would tell the caller nothing was sent.
+        assert retry.content[0].text.startswith("command_outcome_unknown:"), (
+            retry.content
+        )
         assert not app.tasks()
 
 
