@@ -1108,3 +1108,65 @@ def test_a_file_that_cannot_be_examined_is_a_category_at_every_look(
         looks += 1
         assert problem == "database_unreadable"
     assert looks >= 3
+
+
+def emptied(database):
+    os.truncate(database, 0)
+    wal_of(database).unlink()
+
+
+def exchanged(database):
+    other_file(database)
+    wal_of(database).unlink()
+
+
+@pytest.mark.parametrize("change", [emptied, exchanged])
+@pytest.mark.parametrize("after", [1, 2, 3])
+def test_a_main_file_that_changes_between_two_looks_at_the_files_is_refused(
+    tmp_path, monkeypatch, change, after
+):
+    """The WAL goes and the main file changes between one stat call and the next."""
+    database = interrupted(tmp_path)
+    flip(wal_of(database), 24)
+    ours = (str(database), str(wal_of(database)))
+    real_stat = os.stat
+    stats = []
+
+    def look_again(path):
+        monkeypatch.setattr(_wal_header.os, "stat", stat)  # the second look starts here
+        raise FileNotFoundError(path)
+
+    def stat(path, *arguments, **options):
+        found = real_stat(path, *arguments, **options)
+        if isinstance(path, (str, Path)) and str(path) in ours:
+            stats.append(path)
+            if len(stats) == after:
+                change(database)
+        return found
+
+    monkeypatch.setattr(_wal_header, "_served_frames", look_again)
+
+    assert wal_header_problem(database) == REPLACED
+    assert len(stats) >= after
+
+
+@pytest.mark.parametrize("change", [emptied, exchanged])
+def test_a_main_file_that_changes_during_the_first_look_is_refused(tmp_path, monkeypatch, change):
+    """Seen non-empty, then gone or exchanged together with its WAL: not a new database."""
+    database = interrupted(tmp_path)
+    flip(wal_of(database), 24)
+    ours = (str(database), str(wal_of(database)))
+    real_stat = os.stat
+    stats = []
+
+    def stat(path, *arguments, **options):
+        found = real_stat(path, *arguments, **options)
+        if isinstance(path, (str, Path)) and str(path) in ours:
+            stats.append(path)
+            if len(stats) == 1:
+                change(database)
+        return found
+
+    monkeypatch.setattr(_wal_header.os, "stat", stat)
+
+    assert wal_header_problem(database) == REPLACED
