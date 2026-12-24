@@ -14,6 +14,19 @@ from tests._env import PROCESS_START_TIMEOUT
 SCRIPT = Path(__file__).resolve().parents[3] / "scripts/ops/snapshot_sqlite.py"
 
 
+# Windows file names cannot contain "?", and a file there has no POSIX mode bits.
+WINDOWS = sys.platform == "win32"
+
+
+def assert_private(path: Path) -> None:
+    if WINDOWS:
+        from teamup_server.private_paths import require_private
+
+        require_private(path, directory=False)
+    else:
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
 def run_snapshot(source: Path, destination: Path) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, str(SCRIPT), str(source), str(destination)],
@@ -25,7 +38,7 @@ def run_snapshot(source: Path, destination: Path) -> subprocess.CompletedProcess
 
 
 def test_copies_commits_in_live_wal_to_private_standalone_file(tmp_path):
-    source = tmp_path / "live with spaces #?.db"
+    source = tmp_path / ("live with spaces #.db" if WINDOWS else "live with spaces #?.db")
     destination = tmp_path / "snapshot.sqlite3"
     with closing(sqlite3.connect(source)) as writer:
         assert writer.execute("PRAGMA journal_mode = WAL").fetchone() == ("wal",)
@@ -41,7 +54,7 @@ def test_copies_commits_in_live_wal_to_private_standalone_file(tmp_path):
 
         assert result.returncode == 0, result.stderr
         assert writer.execute("PRAGMA journal_mode").fetchone() == ("wal",)
-        assert stat.S_IMODE(destination.stat().st_mode) == 0o600
+        assert_private(destination)
         with closing(
             sqlite3.connect(destination.as_uri() + "?mode=ro", uri=True)
         ) as copy:
