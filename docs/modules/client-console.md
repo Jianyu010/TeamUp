@@ -36,7 +36,7 @@ The Client profile owner creates a private profile after a successful verified p
 
 The running Client owns the desired intent in a private file beside its IPC socket, defaults to `connected` for a new managed profile, and atomically persists changes under the Client's existing profile socket lock. The macOS provider starts a dedicated foreground OpenSSH process for the profile. It verifies the host key, disables interactive authentication and inherited forwarding, and adds one private Unix socket forward using its own OpenSSH control socket. Its private ownership record lets a subsequent launch remove a known stale socket after confirming that it has no listener. The Client holds a private input pipe for the provider's lifetime. Closing it asks the provider to stop its SSH child and clean up the forward it created. The provider returns `ready` after the forward returns TeamUp build metadata or the compatible account-capabilities denial. It reports a fixed error code on failure. Raw OpenSSH output and process and socket identities stay inside the transport boundary. An independent forward is unaffected.
 
-The private desktop listener provides `GET /api/connection` and `POST /api/connection` for a managed profile. The caller is the Electron main process, which holds the profile's launch credential and private login socket. The write requires the existing exact loopback Origin and accepts exactly `{"intent":"connected"}` or `{"intent":"disconnected"}`. Status returns `intent` and `state` (`connecting`, `ready`, or `disconnected`), and may return a fixed `error` code. The Electron protocol returns `setup_required` for an absent profile and `unmanaged` for an existing profile without the new control. The named setup operation, `POST /api/connection/setup`, accepts `host` and `remote_port` only. It remains for older renderers; the current renderer does not call it. The private desktop credential and local process details never go to the renderer.
+The private desktop listener provides `GET /api/connection` and `POST /api/connection` for a managed profile. The caller is the Electron main process, which holds the profile's launch credential and private login socket. The write requires the existing exact loopback Origin and accepts exactly `{"intent":"connected"}` or `{"intent":"disconnected"}`. Status returns `intent` and `state` (`connecting`, `ready`, or `disconnected`), and may return a fixed `error` code, one of the [SSH transport codes](#fixed-codes). The Electron protocol returns `setup_required` for an absent profile and `unmanaged` for an existing profile without the new control. The named setup operation, `POST /api/connection/setup`, accepts `host` and `remote_port` only. It remains for older renderers; the current renderer does not call it. The private desktop credential and local process details never go to the renderer.
 
 **Connection → Disconnect** persists the disconnected intent, gates new upstream calls and harness wakes, and waits for the owned forward to stop. The desktop closes the open Admin window. A request already delivered to the Server may have taken effect. Cached views remain subject to their existing authorization and expiry rules. The Client preserves its IPC listener, bindings, and sign-in. **Connection → Reconnect** persists connected intent and starts transport recovery in the background. Automatic transport recovery runs only while intent is connected, and command recovery keeps its existing semantics. Workspace becomes **Live** after account and workspace revalidation. Closing or reopening a window attaches to the same running Client, including during an explicit disconnect. An older running Client keeps its established attachment behavior, with management controls unavailable.
 
@@ -216,7 +216,7 @@ When TeamUp.app attaches to an active Client, the Console uses that Client's act
 
 `GET /api/login` reports `{"state":"sign_in_required"}` or `{"state":"ready"}` to the launcher. After a [revocation](#revoked-sessions-on-browser-and-windows-consoles) it adds a `reason`. While sign-in is required, workspace and action routes return 409 `sign_in_required` unless a private desktop read qualifies for [offline access](#offline-workspace-on-macos). `POST /api/login` takes `{"username":"…","password":"…"}`. It requires the console launch credential and the exact loopback Origin. The desktop bridge forwards the named sign-in route only from the sandboxed console origin and sends credentials over a Unix socket inside a private Client-owned directory. The browser uses the existing authenticated loopback listener.
 
-On each attempt the Client reads the current private profile under the socket lock and sends credentials to its configured Server using the [enrollment-purpose login](account-login-v1.md#clientserver-additions). The configuration owner atomically saves the account token if the profile is unchanged since the attempt began, then the Client starts agent IPC and makes the workspace available. The console response contains only a state. Incorrect usernames or passwords, disabled accounts, and invalid credential values produce the same `wrong_credentials` response and the message **Wrong username or password.** Rate limits, unavailable Server connections, and profile failures have separate states. Failed authentication leaves the profile and socket untouched. The offline-capable desktop verifies the fresh account and prepares its replacement Client before saving a renewed token. A failed replacement keeps the previous profile credential and offline grant valid until their established limits. The browser keeps a successfully saved token if its local startup fails. Only one successful submission activates the process. Further submissions to an active Console with an established online session return `ready` without changing the signed-in account.
+On each attempt the Client reads the current private profile under the socket lock and sends credentials to its configured Server using the [enrollment-purpose login](account-login-v1.md#clientserver-additions). The configuration owner atomically saves the account token if the profile is unchanged since the attempt began, then the Client starts agent IPC and makes the workspace available. The console response contains only a state. Incorrect usernames or passwords, disabled accounts, and invalid credential values produce the same `wrong_credentials` response and the message **Wrong username or password.** Rate limits, unavailable Server connections, and profile failures have separate states. For a direct HTTPS or loopback HTTP profile, an `unavailable` answer may also carry a `failure` class that says why the Server could not be reached; see [Direct connection failures](#direct-connection-failures-and-the-saved-ssh-connection-572). Failed authentication leaves the profile and socket untouched. The offline-capable desktop verifies the fresh account and prepares its replacement Client before saving a renewed token. A failed replacement keeps the previous profile credential and offline grant valid until their established limits. The browser keeps a successfully saved token if its local startup fails. Only one successful submission activates the process. Further submissions to an active Console with an established online session return `ready` without changing the signed-in account.
 
 ### Revoked sessions on browser and Windows Consoles
 
@@ -278,7 +278,7 @@ An active signed-in macOS Workspace with a verified Server transport uses its ex
 
 The TeamUp.app sign-in form offers an unchecked **Remember me on this Mac** checkbox. On a successful sign-in requested by this form, the Electron main process can save the username, password and authenticated transport scope as an encrypted generic-password item in the current macOS user's Keychain, scoped to the local profile. A successful sign-in with the checkbox clear removes the saved item. The **Settings → Forget Saved Credentials** action removes it immediately. A sign-in already active in the running Client can continue until that Client exits.
 
-On launch, TeamUp.app checks the private login socket for a pending sign-in and the configured Server transport. If a matching Keychain item exists, it submits the saved credentials in the background. It retries a private login response of HTTP 503 with state `unavailable` every two seconds for up to 35 seconds per cycle, including time spent on requests. The Console can start another cycle while it is showing an unexpired offline grant. Each attempt is bound to the original transport scope. Other responses end the cycle immediately. A rejected password is removed from Keychain. An eligible offline grant can stay in the same Keychain record until its deadline. The Console offers an explicit sign-in action while reauthentication is pending. A locked Keychain or a changed Server origin or socket falls back to the form. A Server that stays unavailable falls back to the form when saved access is unavailable. **Forget Saved Credentials** cancels automatic retries. A Keychain write error leaves successful online login active and reports that the requested Keychain change could not be completed. Stored secrets never return to the renderer and never appear in profile JSON, arguments, logs or browser storage.
+On launch, TeamUp.app checks the private login socket for a pending sign-in and the configured Server transport. If a matching Keychain item exists, it submits the saved credentials in the background. It retries a private login response of HTTP 503 with state `unavailable` every two seconds for up to 35 seconds per cycle, including time spent on requests. The Console can start another cycle while it is showing an unexpired offline grant. Each attempt is bound to the original transport scope. Other responses end the cycle immediately. The optional `failure` class in an `unavailable` answer (#572) does not change this loop: it retries every class alike. A rejected password is removed from Keychain. An eligible offline grant can stay in the same Keychain record until its deadline. The Console offers an explicit sign-in action while reauthentication is pending. A locked Keychain or a changed Server origin or socket falls back to the form. A Server that stays unavailable falls back to the form when saved access is unavailable. **Forget Saved Credentials** cancels automatic retries. A Keychain write error leaves successful online login active and reports that the requested Keychain change could not be completed. Stored secrets never return to the renderer and never appear in profile JSON, arguments, logs or browser storage.
 
 Remember me is available over verified HTTPS or HTTP through a configured private Unix socket. A bare loopback TCP listener still supports manual sign-in. The Client accepts optional `server_socket` in the profile for HTTP loopback origins. All Server requests then use that socket. It must be owned by the current user and private, inside a private directory whose path other users cannot replace, and distinct from the Client IPC socket. An unavailable socket never falls back to TCP. For the pilot, use a private local OpenSSH forward to the same Server so the origin, member bindings, and local notice scope stay stable.
 
@@ -557,6 +557,7 @@ Only the desktop Console origin may use the desktop settings bridge. Requests ar
 | `save` | Verifies a named draft before persisting and selecting it. An edit carries its previous profile ID. Changed destinations get a separate account and binding scope. |
 | `save` with `id: "default"` | First run only. Verifies a draft and publishes it as the original profile, which must be absent. See [First-run connection](#first-run-connection-571). |
 | `select` | Selects a saved ID. A switch opens a fresh view and preserves the previous profile. Native Clients keep serving their bindings. A prior session cannot authorize the new destination. |
+| `alternatives` | Returns the other saved native connections as `{id, name, transport}`, for the [saved SSH connection offer](#the-saved-ssh-connection-offer). It changes nothing. |
 | Provider messaging | The desktop settings endpoint rejects read and send. Messages belong to the authenticated Client IPC session. |
 | `password`, `forget`, `update`, `browse` | Invoke an advertised local host action. The key picker returns a path only. |
 
@@ -739,7 +740,9 @@ operation, and every existing profile file stays byte-for-byte as it was.
 | `profile_location_unusable` | The profile's location cannot be used. It cannot hold the private sockets: the socket path would be too long, the path contains a colon, or a leftover socket directory or Client lock file there is not private to the current user. Or the profile cannot be created there: a directory is not writable, something else has its place, or the write failed. The message says that TeamUp cannot use the place where it keeps its profile and never shows the path. |
 | `invalid_provider` | The helper does not know the provider |
 | `file_unavailable` | A key or certificate file is missing, unreadable or not an absolute path |
-| `server_unavailable` | The destination did not answer as a TeamUp Server |
+| `connection_failed` | HTTPS and Local: no connection to the address could be made (#572) |
+| `certificate_untrusted` | HTTPS: the certificate of the address could not be verified (#572) |
+| `server_unavailable` | The destination was reached but did not answer as a TeamUp Server |
 | `host_verification_failed`, `authentication_failed`, `ssh_unavailable`, `socket_conflict`, `transport_unavailable` | The SSH probe failed |
 | `profile_exists` | Something exists at the original profile path. The helper maps the failed exclusive creation, and its earlier existence check, to this code and never replaces the file. Reopen TeamUp to use that profile. |
 | `client_running` | A live process holds the Client lock beside the profile path: a Client started for a deleted profile at the same path, signed in or still waiting for sign-in. The message says that TeamUp is still running in the background from an earlier setup and to restart the computer, which ends that Client; stopping the `teamup-client` process does the same. |
@@ -833,7 +836,7 @@ Settings.
 
 The Electron main process owns one catalog per base profile and atomically replaces its private file. Each native entry identifies an immutable Client destination. The default entry refers to the preexisting Client file. A changed destination gets a new file and socket. Managed SSH accepts optional `ssh_port` and `identity_file` in addition to `host` and `remote_port`. Those options are passed as separate arguments, validated before launch and included in credential scoping. The Windows Electron build runs the same adapter inside WSL and uses WSL paths. Host facilities encrypt saved provider secrets with Electron safeStorage and refuse to persist a secret without protected storage.
 
-The host invokes `python -I -m teamup_client.settings` from its configured runtime over private standard streams. Its operations are `describe`, `test`, `create`, `setup` and a host-only `serve` operation. `setup` is `create` for the original profile: the same draft validation and probe, then exclusive publication with the profile's sockets in a private `.teamup-<digest>/` directory beside it. `test` with a `config` path is the first-run test: it also reports what `setup` would refuse at that path and publishes nothing. Only the host allocates the profile file ID. Field descriptions are data. The service validates the complete draft against the selected provider. Activation relaunches the desktop against the saved selection. Existing agents remain attached to their original Client.
+The host invokes `python -I -m teamup_client.settings` from its configured runtime over private standard streams. Its operations are `describe`, `test`, `create`, `setup`, `summary` and a host-only `serve` operation. `summary` takes profile paths from the host and returns each profile's [display-safe destination](#client-read-get-apidestination), or null; see [the offer](#the-saved-ssh-connection-offer). `setup` is `create` for the original profile: the same draft validation and probe, then exclusive publication with the profile's sockets in a private `.teamup-<digest>/` directory beside it. `test` with a `config` path is the first-run test: it also reports what `setup` would refuse at that path and publishes nothing. Only the host allocates the profile file ID. Field descriptions are data. The service validates the complete draft against the selected provider. Activation relaunches the desktop against the saved selection. Existing agents remain attached to their original Client.
 
 ### Workspace capabilities and room pages
 
@@ -1002,9 +1005,14 @@ panel asks again when it opens and when the status changes, and the next read
 after the attempt names the profile that attempt read.
 
 Receivers ignore unknown fields inside `destination` and treat an unknown
-`transport` as "no destination". Later changes may add optional fields
-(for example an `error` code for a failed direct connection, #572) but may not change the meaning
-of the fields above.
+`transport` as "no destination". Later changes may add optional fields but may
+not change the meaning of the fields above.
+
+The response may carry one more top-level key, `failure`, beside `destination`
+(#572): the class of this Console's most recent failed exchange with the
+Server. It is described under
+[Direct connection failures](#direct-connection-failures-and-the-saved-ssh-connection-572).
+The route still makes no upstream request to answer.
 
 ### Desktop bridge: `GET teamup://console/api/destination`
 
@@ -1042,6 +1050,9 @@ from the exact Console origin. The bridge always answers HTTP 200:
   default port written out (`https://host:443`, `http://localhost:80`); and a
   host with a percent-encoded character or a space (`a%40b`, `a b`). One form is looser: a host with non-ASCII letters is
   passed through as the Client wrote it, without normalization.
+- `failure` (#572) is copied only when it is one of the three
+  [direct failure classes](#fixed-codes) and the destination is valid with
+  transport `https` or `http`. Any other value is dropped.
 - `reason` is present only when `destination` is null:
   `setup_required` (the profile does not exist yet; the macOS and Windows WSL
   hosts both report this state since #571), `client_unavailable` (the
@@ -1160,3 +1171,262 @@ rule. `console-destination.test.mjs` covers hover, focus, click, Escape with
 focus inside and outside the group, the tooltip pattern, the state line, the
 kept destination after a failed read, the refused-credential wording and
 control or format characters.
+
+## Direct connection failures and the saved SSH connection (#572)
+
+**Use case.** An operator may keep a managed SSH connection while rolling out
+direct HTTPS. When the HTTPS connection fails, the person needs to know which
+check failed (the network, the certificate, or their TeamUp account) and, when
+an SSH connection is already saved on this computer, an obvious way to use it.
+
+**Provider and callers.** The Client classifies the failure (one function,
+`teamup_client._failure.transport_failure`) and publishes the class. The
+callers are the settings helper and bridge, the Console listeners, the macOS
+and Windows (WSL2) desktop bridges and the shared renderer. The Server, the
+Client's IPC, the MCP tools and the CLI do not change.
+
+### Fixed codes
+
+Every connection and sign-in failure reaches a renderer as one of these codes
+and never as raw OpenSSH, TLS, network or file-system text.
+
+**Transport and destination**, in the `error` of a settings `test`, `save` or
+first-run `save` result, and, for the SSH rows only, in the `error` of
+`GET /api/connection`:
+
+| Code | Transport | Meaning |
+| --- | --- | --- |
+| `host_verification_failed` | SSH | The host key is unknown or changed |
+| `authentication_failed` | SSH | OpenSSH could not authenticate without a prompt |
+| `ssh_unavailable` | SSH | OpenSSH could not reach the host |
+| `socket_conflict` | SSH | The private forward socket is in use |
+| `transport_unavailable` | SSH | The forward could not be started, or an unknown transport failure |
+| `connection_failed` | HTTPS, Local | New. No usable connection to the origin: name lookup, refused or reset connection, timeout, or a TLS failure other than certificate verification |
+| `certificate_untrusted` | HTTPS | New. The connection reached a host, but its certificate failed verification: unknown authority, expired, or issued for another name |
+| `server_unavailable` | all | The transport worked, with a verified certificate where one applies, but the endpoint did not answer as a TeamUp Server. For SSH the meaning is unchanged: the forward is up and nothing answered as TeamUp on the port. For HTTPS and Local it no longer covers the two rows above |
+
+**Settings**, in the `error` of a settings result: `invalid_request`,
+`invalid_configuration`, `invalid_provider`, `invalid_name`,
+`file_unavailable`, `unsupported_connection`, `secure_storage_unavailable`,
+`profile_exists`, `client_running`, `update_required`, `switching`, and
+`unavailable` with HTTP 503 when the helper could not be run. `forbidden`
+(HTTP 403) answers a request from another origin.
+
+**Sign-in**, in the `state` of `POST /api/login`:
+
+| State | HTTP | Meaning |
+| --- | --- | --- |
+| `ready` | 200 | Signed in |
+| `wrong_credentials` | 401 | The TeamUp Server was reached and refused the username or password |
+| `rate_limited` | 429 | The TeamUp Server was reached and refused further attempts for now |
+| `profile_unavailable` | 409 | The local profile changed or could not be saved; nothing was sent |
+| `sign_in_required` | 409 | A revoked or expired session must sign in again; carries `reason` |
+| `unavailable` | 503 | Sign-in could not be completed. May carry `failure` |
+
+A person therefore sees three different things: a **connection failure**
+(`connection_failed`), a **certificate trust problem**
+(`certificate_untrusted`), and a **TeamUp sign-in rejection**
+(`wrong_credentials`, `rate_limited`), which is only reported after the Server
+was reached over a verified connection.
+
+### Classification
+
+The three **direct failure classes** are `connection_failed`,
+`certificate_untrusted` and `server_unavailable`. They apply only to a
+**direct** profile: one whose [destination](#client-read-get-apidestination)
+has transport `https`, or transport `http` without `private_socket`. A managed
+SSH profile and a profile that reaches its Server through a `server_socket`
+never get a class from this rule; their codes and states are unchanged.
+
+| What happened | Class |
+| --- | --- |
+| `ssl.SSLCertVerificationError` anywhere in the exception's cause or context chain | `certificate_untrusted` |
+| Any other transport exception: name lookup failure, refused or reset connection, connect or read timeout, a TLS handshake that fails for another reason (for example plain HTTP on the port) | `connection_failed` |
+| An HTTP answer that is not a TeamUp answer: a 5xx or 3xx status, an error body that is not TeamUp's, a body that is not the expected JSON | `server_unavailable` |
+| A TeamUp refusal (`unauthorized`, `invalid_request`, `rate_limited` and the other Server codes) | no class; the existing code or state |
+| A local failure: profile lock, local storage, a request that waited too long inside the Client, a local time limit | no class |
+
+A certificate failure is tested first, so it can never be reported as
+`connection_failed`. `tests/client/shared/src/teamup_client/test_failure.py`
+pins this against a real TLS listener, so a library upgrade that changes the
+exception chain fails the test instead of changing what people see.
+
+The class is carried as an attribute (`failure`) on the existing
+`ClientError("unavailable")`. Its code and message are unchanged, the attribute
+is not part of the IPC envelope, and MCP tools and the CLI see exactly what
+they saw before. Which send failures count as `not_sent` or `outcome_unknown`
+([communication contract](communication.md)) is unchanged.
+
+### Where the class appears
+
+1. **Settings `test`, `save` and first-run `save`** on an HTTPS or Local draft
+   return `{"error": "<class>"}`, the existing shape. This is the one changed
+   answer: a draft that cannot be connected to, or whose certificate cannot be
+   verified, used to return `server_unavailable`.
+2. **`POST /api/login`** keeps state `unavailable` and HTTP 503 and adds the
+   optional field: `{"state":"unavailable","failure":"certificate_untrusted"}`.
+   The field is absent for a local failure, for a profile that is not direct
+   and on a Console that cannot sign in. The macOS bridge, which rebuilds this
+   answer, copies `failure` only when it is one of the three classes. The
+   Windows (WSL2) bridge and the browser receive the Client's body as it is.
+3. **`GET /api/destination`** adds the same optional field beside
+   `destination`:
+   `{"destination": {"transport":"https","origin":"https://team.example.com"}, "failure":"connection_failed"}`.
+   It is the class of the most recent exchange this Console itself made with
+   the Server and that failed with a class: a sign-in attempt, the saved-account
+   check, or the account check behind Workspace reads and writes. A later
+   exchange of those kinds that succeeds, or that the Server answers with a
+   TeamUp refusal, removes it. A failure without a class leaves it as it is.
+   The route still makes no upstream request, is not session-checked, and
+   carries no account or room data. A Console that makes no account checks
+   (an enrollment-key profile) reports no `failure`. The desktop bridges copy
+   it through the allowlist described under
+   [Desktop bridge](#desktop-bridge-get-teamupconsoleapidestination).
+
+Agents and the Client's own event stream do not feed this field; it describes
+what the Console saw. `GET /api/connection` and its `error` are unchanged and
+stay SSH-only.
+
+### What the person sees
+
+Wording is the renderer's and comes from the class alone. `{origin}` is the
+`origin` of the destination.
+
+| Class | Connection problem notice |
+| --- | --- |
+| `connection_failed`, HTTPS | TeamUp could not connect to {origin}. Check your network or VPN, then try again. If it keeps failing, ask your team operator whether this address is still right. |
+| `connection_failed`, Local | No TeamUp Server answered at {origin}. Check that the Server on this computer is running. |
+| `certificate_untrusted` | TeamUp could not confirm that {origin} is your team's Server, so it sent nothing. This can happen on a guest network, behind a network sign-in page or a security proxy, or when the Server's certificate has expired or changed. Try another network, or ask your team operator. |
+| `server_unavailable` | {origin} answered, but not as a TeamUp Server. The Server may be restarting or down for maintenance. Try again later, or ask your team operator. |
+
+- The **connection problem notice** sits under the Live status, on the sign-in
+  screen and in the Workspace alike, for as long as `GET /api/destination`
+  reports a `failure` for a direct destination. It names the failed
+  destination, so the HTTPS address stays visible. On a desktop with Settings
+  it has an **Open Settings** button.
+- The **Live panel** (#573) adds a **Problem** row with the same sentence,
+  beside the profile, transport and destination rows it already shows.
+- The **sign-in form** shows, after a failed attempt, one short line per class
+  (connection, certificate, no TeamUp answer) instead of the general
+  "could not complete sign-in" line. `wrong_credentials` keeps
+  **Wrong username or password.**
+- **Settings** and the **first-run screen** word the three classes for the
+  connection type being tested.
+
+No message tells the person to install or trust a certificate themselves. A
+network sign-in page or an intercepting proxy shows up as
+`certificate_untrusted` or `server_unavailable`, and the right step there is
+another network or the operator. Settings may point at its own optional
+**Custom CA certificate path** field, for a CA file the operator handed out.
+
+### The saved SSH connection offer
+
+**Bridge operation.** `{"op":"alternatives"}` on the
+[settings bridge](#local-contract) returns
+
+```json
+{"alternatives": [{"id": "8c1f…", "name": "Office SSH", "transport": "ssh"}]}
+```
+
+one entry for each saved native connection other than the one this desktop
+process runs, the original configuration included. The bridge passes the
+profile paths it already owns (never a path from the renderer) to the settings
+helper's `summary` operation, which reads each file with
+`read_config(…, load_trust=False)` and returns `ClientConfig.destination`, the
+same function `GET /api/destination` uses, or null for a file that is absent,
+unreadable or not a valid profile. `summary` takes no lock, opens no key or
+certificate file, writes nothing and makes no network request. The bridge
+runs each answer through the destination allowlist and keeps only `id`, `name`
+and `transport`; an entry without a valid destination is left out. It never
+answers with catalog `fields`, a path, a host, a user or a credential. A helper
+that predates `summary`, a helper that fails, and a host that offers no
+connection types (native Windows) give `{"alternatives": []}`. The transport
+comes from the profile file, not from the catalog's `provider`, because the
+original configuration has no provider in the catalog.
+
+**When the offer is shown.** The renderer adds the offer to the connection
+problem notice only when all of these hold:
+
+- `GET /api/destination` reports a valid destination with transport `https`;
+- it reports one of the three direct failure classes;
+- `alternatives` lists at least one entry with transport `ssh`.
+
+The offer therefore appears on the HTTPS profile's sign-in screen and in its
+Workspace while the outage lasts, and disappears when a later exchange
+succeeds. It is never shown for a sign-in rejection, for a Local or SSH
+profile, after a failed Settings test, in a browser Console, or on native
+Windows. Without a saved SSH connection the notice shows the classified
+message and **Open Settings**, and no offer.
+
+**What the offer does.** One button per saved SSH connection, labelled
+**Switch this window to "{name}" (SSH)**, with the sentence: "Only this window
+switches. Agents connected through "{current profile}" stay on that
+connection, and "{name}" asks for its own sign-in." Nothing is selected
+automatically, on a timer or on page load. A click sends exactly
+`{"op":"select","id":"<id>"}`, the existing operation, and nothing else:
+
+- The request carries no username, password, token, grant or scope, and
+  `select` makes no helper call and no network request. It writes the
+  catalog's `active` entry and relaunches the desktop.
+- The HTTPS profile is preserved byte-for-byte: its profile file, account
+  token, Client socket, bindings, offline cache and Keychain item are not
+  read, written or moved, and its running Client keeps serving its agents.
+  Those agents do not follow the window.
+- After the relaunch the SSH profile starts the way it always does. OpenSSH
+  runs in batch mode with strict host verification, so an unknown or changed
+  host key gives `host_verification_failed` and no connection. The SSH profile
+  has its own sign-in: its own profile file and account token, and a Keychain
+  item keyed by its own profile path, which is submitted only when its
+  remembered scope matches the SSH transport (`scope_changed` otherwise). A
+  credential saved for the HTTPS profile is never submitted to it.
+- `select` is refused with `switching` once a save or select has committed,
+  and with HTTP 403 `forbidden` from any other origin. The renderer then shows
+  the existing message and nothing changes.
+- A restart at any point opens whichever entry the catalog names. Before the
+  catalog is written that is the HTTPS profile; after, the SSH profile. To go
+  back, the person selects the HTTPS connection in Settings.
+
+**Saved-credential retry.** The background retry of a remembered sign-in
+([Remember me on macOS](#remember-me-on-macos)) is unchanged. It still keys on
+HTTP 503 with state `unavailable` and retries every class alike.
+
+### Compatibility
+
+| Combination | Behaviour |
+| --- | --- |
+| Older Client, newer desktop or renderer (WSL runtime, or a desktop attached to a running Client) | No `failure` in either answer and Settings returns `server_unavailable` as before: the general sign-in message, no notice and no offer. A helper without `summary` gives no alternatives |
+| Newer Client, older desktop | The older macOS bridge rebuilds the login answer without `failure` and the older destination bridge drops it. The older renderer shows its general messages and treats the two new Settings codes as an unknown code ("Could not complete the request…") |
+| Older renderer, newer Client, in any host | Ignores `failure` and the `alternatives` operation, and never offers a switch |
+| Browser Console | The Client serves its own renderer, so there is no skew. The notice and the sign-in line appear; there is no settings bridge, so no offer and no **Open Settings** |
+| Native Windows | Publishes neither the destination route nor connection types. Unchanged |
+| CLI and MCP | `ClientError` code `unavailable` and its message are unchanged. `teamup-client login` prints what it printed before |
+| Existing profiles and catalogs | Nothing is migrated or rewritten. `transport` is read from the profile file each time |
+| Server | No route, field or permission changes; classification happens in the Client |
+
+### Verification
+
+- `test_failure.py`: each class against real listeners (refused port, plain
+  HTTP on a TLS port, an untrusted, an expired and a wrong-name certificate),
+  and that SSH and private-socket profiles get no class.
+- `test_settings.py`: the probe returns each class; `summary` returns the
+  destinations and never a path, and changes no file.
+- `test_console_failure.py`: `POST /api/login` and `GET /api/destination` on a
+  real Client against a TLS listener, for a certificate failure, a stopped
+  Server, a non-TeamUp answer and a wrong password; the field clears after a
+  success; and a request log showing that signing in to a second profile sends
+  nothing to the first profile's Server and never the first profile's token.
+- `test_upstream_send_errors.py` is unchanged and still passes.
+- `settings.test.cjs`: `alternatives` for a named SSH entry and an SSH
+  original, never fields; the offer's `select` leaves the HTTPS entry and file
+  bytes unchanged and invokes no helper; refusals from another origin and
+  during `switching`; a restart opens the SSH entry; an older helper.
+- `console-protocol.test.cjs`: the login bridge copies only an allowlisted
+  `failure`; the saved-credential retry still runs with it; a Keychain record
+  saved for the HTTPS profile is not submitted on the SSH profile.
+- `console-destination.test.mjs`, `console-settings.test.mjs`,
+  `console-setup.test.mjs`: the notice and wording for each class, the offer
+  with and without a saved SSH connection, the exact request the button sends,
+  answers without `failure`, and the Settings messages.
+- The real unpackaged macOS app with a temporary profile against a loopback
+  TLS Server: without the CA, with the Server stopped, with a wrong password,
+  and with and without a saved SSH connection.
