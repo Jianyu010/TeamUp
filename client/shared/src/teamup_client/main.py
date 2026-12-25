@@ -54,6 +54,7 @@ from ._daemon import handle
 from ._delivery import DeliveryManager
 from ._desktop import DesktopNotifier, default_command, default_dm_command
 from ._inbox import InboxWatcher
+from ._ipc_operations import OWNER_OPERATIONS
 from ._local import LocalError, listen
 from ._login import login, sign_in_profile
 from ._notice_output import NoticeOutput
@@ -554,6 +555,14 @@ def _named_accounts(usernames):
     return usernames
 
 
+#: What the running Client also refuses, in words for the person who typed it.
+_HIDDEN_ROOM_INPUT = {
+    "harness_instance_id": "Harness instance ID must be 1 to 128 characters",
+    "session_key": "Session ID must be 1 to 128 characters",
+    "name": "Room name must be 1 to 200 characters and not only spaces",
+}
+
+
 async def _manage_hidden_room(args):
     """`teamup-client rooms` (docs/modules/room-visibility.md#callers)."""
     config = read_config(args.config)
@@ -570,6 +579,10 @@ async def _manage_hidden_room(args):
         else:
             method = "create_hidden_room"
             params.update(name=args.name, visible_to=_named_accounts(args.visible_to))
+        rules = OWNER_OPERATIONS[method].required
+        for field, problem in _HIDDEN_ROOM_INPUT.items():
+            if field in params and not rules[field](params[field]):
+                raise ConfigError(problem)
         try:
             return await call(config.socket_path, key, method, params)
         except ClientError as error:
@@ -577,8 +590,7 @@ async def _manage_hidden_room(args):
                 raise ClientError(
                     "unsupported_capability",
                     "The running TeamUp Client did not accept this request, and nothing was "
-                    "created. It may be older than this command: update and restart it, and "
-                    "check the session and the room name.",
+                    "created. It may be older than this command: update and restart it.",
                 ) from None
             raise
     if config.account_token is None:

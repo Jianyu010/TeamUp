@@ -7,6 +7,7 @@ recorded.
 
 import asyncio
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -340,6 +341,42 @@ def test_a_creation_that_was_never_sent_ends_when_the_server_stops_offering(tmp_
             assert app.server.sent == []
             await app.create(name="Open")  # it no longer holds up other creations
             assert [body["parameters"]["name"] for body in app.server.sent] == ["Open"]
+
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("noticed_by", ["the same request", "an ordinary creation", "reconnection"])
+def test_a_creation_another_client_takes_over_is_not_called_unsent(tmp_path, monkeypatch, noticed_by):
+    """The other process sends it right after this one claimed it in order to refuse it."""
+    async def go():
+        async with running(tmp_path) as first, running(tmp_path, first.server) as second:
+            server = first.server
+            server.failure = "not_sent"
+            assert (await refused(first.create(**HIDDEN))).code == "command_not_sent"
+            server.sent.clear()
+            server.offers = False
+            claim = first.commands._store.mark_command_dispatch
+
+            def claimed_then_taken_over(command, **options):
+                assert claim(command, **options)
+                assert second.commands._store.mark_command_dispatch(replace(command, attempts=1))
+                server.rooms[command.operation_id] = command.request["parameters"]
+                return True
+
+            with monkeypatch.context() as patch:
+                patch.setattr(first.commands._store, "mark_command_dispatch", claimed_then_taken_over)
+                if noticed_by == "the same request":
+                    error = await refused(first.create(**HIDDEN))
+                    assert error.code == "command_outcome_unknown"
+                    assert "nothing was sent" not in error.message
+                elif noticed_by == "an ordinary creation":
+                    assert (await refused(first.create(name="Open"))).code == "command_pending"
+                else:
+                    await first.reconnect()
+            assert server.sent == []
+            # The command was not ended: asking again finds the room that the other one created.
+            assert (await first.create(**HIDDEN))["room_id"] == ROOM
+            assert len(server.rooms) == 1
 
     asyncio.run(go())
 

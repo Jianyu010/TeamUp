@@ -225,6 +225,29 @@ def test_bad_arguments_are_refused_before_anything_is_sent(cli, arguments):
     assert cli.upstream.calls == []
 
 
+@pytest.mark.parametrize(("arguments", "problem"), [
+    (("create-hidden", *IDENTITY, " "), "Room name"),
+    (("create-hidden", *IDENTITY, "x" * 201), "Room name"),
+    (("create-hidden", "", IDENTITY[1], "Plan"), "Harness instance ID"),
+    (("create-hidden", IDENTITY[0], "x" * 129, "Plan"), "Session ID"),
+    (("visible-to", "x" * 129, IDENTITY[1], ROOM), "Harness instance ID"),
+    (("visible-to", IDENTITY[0], " ", ROOM), "Session ID"),
+])
+def test_a_bad_name_or_session_is_not_taken_for_an_older_client(cli, monkeypatch, capsys, arguments, problem):
+    async def called(*_arguments):
+        raise AssertionError("The running Client was called")
+
+    monkeypatch.setattr(client_main, "call", called)
+    assert cli.run(*arguments) == 1
+    message = capsys.readouterr().err
+    assert problem in message and "older" not in message and "unsupported_capability" not in message
+
+
+def test_the_longest_name_is_accepted(cli):
+    cli.upstream.results[("POST", "/rooms")] = {"room_id": ROOM, "name": "x" * 200, "visible_to_enabled": True}
+    assert cli.run("create-hidden", *IDENTITY, "x" * 200) == 0
+
+
 def test_changing_the_list_needs_a_sign_in_and_a_private_connection(cli, capsys):
     cli.settings.secure_private = False
     assert cli.run("grant", ROOM, "bobby") == 1

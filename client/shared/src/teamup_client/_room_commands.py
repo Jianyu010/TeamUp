@@ -671,9 +671,12 @@ class RoomCommands[ActiveBinding: Binding]:
         return self._refuse_unsent(command, _outcomes_unsupported())
 
     def _refuse_unsent(self, command: StoredCommand, refusal: ClientError) -> ClientError:
-        if not self._store.mark_command_dispatch(command):
+        # Another Client process can take the command before the claim, or between the claim
+        # and the refusal. It may have sent it, so nothing is known here.
+        if not self._store.mark_command_dispatch(command) or not self._store.reject_command(
+            command.operation_id, "unsupported_capability"
+        ):
             return ClientError("command_outcome_unknown", "The room command outcome is unknown")
-        self._store.reject_command(command.operation_id, "unsupported_capability")
         return refusal
 
     async def _settle_hidden_creation(self, binding: ActiveBinding, pending: StoredCommand) -> None:

@@ -1,7 +1,7 @@
 import asyncio
 import sqlite3
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from uuid import uuid4
 
@@ -455,7 +455,8 @@ def test_a_queued_close_ends_refused_when_the_server_stops_recording_outcomes(tm
     asyncio.run(scenario())
 
 
-def test_a_close_another_process_claimed_is_not_reported_as_refused(tmp_path):
+@pytest.mark.parametrize("taken", ["before the claim", "after the claim"])
+def test_a_close_another_process_claimed_is_not_reported_as_refused(tmp_path, taken):
     """Two Client processes share the store; the one that loses the claim claims nothing."""
 
     async def scenario():
@@ -473,8 +474,12 @@ def test_a_close_another_process_claimed_is_not_reported_as_refused(tmp_path):
 
             def lose_the_claim(command, **options):
                 # The other process claims the command between this one's read and its claim.
+                # Or it takes the command over between the claim and the recorded refusal.
                 claims.append(claim(command, **options))
-                return False
+                if taken == "before the claim":
+                    return False
+                assert claim(replace(command, attempts=1))
+                return True
 
             store.mark_command_dispatch = lose_the_claim
             client = server.client(store)
