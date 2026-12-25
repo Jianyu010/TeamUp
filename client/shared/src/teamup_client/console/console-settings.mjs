@@ -17,7 +17,10 @@ const messages = {
   client_running: "TeamUp is still running in the background from an earlier setup, so it cannot connect yet. Restart this computer, then open TeamUp and connect again.",
   profile_location_unusable: "TeamUp cannot use the place where it keeps its profile on this computer. Ask the person who set up TeamUp here to check that folder, then try again.",
   profile_present: "This connection's profile is still on this computer, so it stays in the list. Remove is only for a connection whose profile file is gone.",
-  profile_unconfirmed: "TeamUp cannot tell whether this connection's profile is gone. Connect the disk that holds it, or restore access to its folder, then try again.",
+  profile_blocked: "Something other than a profile file is in the place of this connection's profile. Move it away, then try again.",
+  profile_not_private: "Other users of this computer can open this connection's folder or a file in it, so TeamUp does not use it. Make the folder and its files private to your account, then try again.",
+  profile_undecided: "TeamUp cannot tell whether this connection was deleted or is on a disk that is not connected. Connect the disk and try again, or remove this connection and add it again.",
+  profile_unconfirmed: "TeamUp could not look at this connection's folder. Restore access to it or check its disk, then try again.",
   profile_in_use: "The profile is gone, but its TeamUp Client is still running in the background. Restart this computer, then remove the connection again.",
   update_required: "Update the TeamUp Client runtime, then try again.",
   switching: "TeamUp is already opening a connection.",
@@ -362,7 +365,16 @@ export function startSettings() {
       if (!window.confirm("Remove this connection from the list? This works only if its profile file is gone. " +
           "Other files it left on this computer, which can include old messages, are not deleted.")) return;
       void run(async () => {
-        const result = await request("remove", {id: profile.id});
+        let result;
+        try { result = await request("remove", {id: profile.id}); }
+        catch (error) {
+          if (error.message !== "profile_undecided") throw error;
+          if (!window.confirm("TeamUp cannot tell whether this connection was deleted or is on a disk that is not connected. " +
+              "Removing it only takes it off this list; no file is deleted. If the disk comes back, TeamUp will not find the " +
+              "connection again: you would have to add it as a new connection, sign in and set up your agents again. " +
+              "Remove it anyway?")) return showStatus("");
+          result = await request("remove", {id: profile.id, confirm_undecided: true});
+        }
         if (result.state === "switching") return showStatus("Connection removed. Opening the original profile…");
         data = undefined;
         await reload();

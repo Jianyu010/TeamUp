@@ -191,13 +191,15 @@ async function savedConnection(active, answer) {
     const body = JSON.parse(options.body);
     fx.requests.push(body);
     if (body.op === "remove") {
-      if (!answer.error) present = false;
-      return Response.json(answer);
+      const result = typeof answer === "function" ? answer(body) : answer;
+      if (!result.error) present = false;
+      return Response.json(result);
     }
     return Response.json({providers: [FORM], profiles: present ? [ORIGINAL, NATIVE] : [ORIGINAL],
       active: present ? active : "default", actions: []});
   };
-  globalThis.window.confirm = question => { fx.question = question; return fx.confirmed ?? true; };
+  globalThis.window.confirm = question => { fx.question = question;
+    return fx.answers?.length ? fx.answers.shift() : fx.confirmed ?? true; };
   // fieldInput wraps its box in a label; the select gets its value from the form.
   const {startSettings} = await import(
     "../../../../../../client/shared/src/teamup_client/console/console-settings.mjs");
@@ -245,18 +247,46 @@ test("a saved connection offers removal and says what stays on the computer", as
 
 test("each refused removal says what to do and keeps the connection", async () => {
   for (const [error, words] of [
-    ["profile_present", /still on this computer/], ["profile_unconfirmed", /Connect the disk/],
+    ["profile_present", /still on this computer/], ["profile_unconfirmed", /could not look.*Restore access/],
+    ["profile_blocked", /other than a profile file.*Move it away/], ["profile_not_private", /Other users.*private to your account/],
     ["profile_in_use", /Restart this computer, then remove/], ["update_required", /Update the TeamUp Client runtime/],
   ]) {
     const fx = await savedConnection("native-record", {error});
     try {
       const status = await fx.remove();
       assert.match(status.textContent, words);
+      // Only the undecided case has a second question.
+      assert.match(fx.question, /^Remove this connection from the list/);
+      assert.equal(fx.requests.filter(body => body.op === "remove").length, 1);
       assert.equal(status.dataset.error, "true");
       assert.equal(fx.nodes.get("profile-list").children.length, 2);
     } finally {
       await fx.restore();
     }
+  }
+});
+
+test("a connection that may be on a disk that is away is removed only after a second yes", async () => {
+  const undecided = body => body.confirm_undecided === true ? {state: "removed"} : {error: "profile_undecided"};
+  const fx = await savedConnection("default", undecided);
+  const removals = () => fx.requests.filter(body => body.op === "remove");
+  try {
+    fx.answers = [true, false];
+    let status = await fx.remove();
+    assert.match(fx.question, /cannot tell whether.*disk that is not connected.*no file is deleted/);
+    assert.match(fx.question, /If the disk comes back.*add it as a new connection, sign in and set up your agents again/);
+    assert.deepEqual(removals(), [{id: "native-record", op: "remove"}]);
+    assert.equal(status.textContent, "");
+    assert.equal(fx.nodes.get("profile-list").children.length, 2);
+
+    fx.answers = [true, true];
+    status = await fx.remove();
+    assert.deepEqual(removals().slice(1), [{id: "native-record", op: "remove"},
+      {id: "native-record", confirm_undecided: true, op: "remove"}]);
+    assert.equal(status.textContent, "Connection removed. Other files it left on this computer were not deleted.");
+    assert.equal(fx.nodes.get("profile-list").children.length, 1);
+  } finally {
+    await fx.restore();
   }
 });
 

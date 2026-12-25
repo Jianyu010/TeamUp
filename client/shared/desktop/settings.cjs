@@ -181,14 +181,16 @@ async function createSettings({base, directory, namespace = "", storage, invoke,
   }
 
   // Whether the profile file of a named connection is gone (#763). The Client's
-  // own helper decides: "present", "missing", "in_use" (gone, but its Client
-  // still runs), "unconfirmed", or "unknown" from a helper that predates the question.
+  // own helper decides. Returns "gone" or the code that refuses a removal;
+  // "update_required" stands for a helper that predates the question.
   async function presence(profile) {
-    const result = await invoke({op: "missing", config: profile.config, original: base});
-    if (result?.state === "present") return "present";
-    if (result?.state === "missing" && typeof result.client_running === "boolean")
-      return result.client_running ? "in_use" : "missing";
-    return result?.error === "invalid_configuration" ? "unknown" : "unconfirmed";
+    let result;
+    try { result = await invoke({op: "missing", config: profile.config}); }
+    catch { return "failed"; }
+    if (result?.state === "missing") return {none: "gone", running: "profile_in_use",
+      not_private: "profile_not_private"}[result.client] ?? "failed";
+    return {present: "profile_present", blocked: "profile_blocked", undecided: "profile_undecided"}[result?.state] ??
+      {profile_unconfirmed: "profile_unconfirmed", invalid_configuration: "update_required"}[result?.error] ?? "failed";
   }
 
   async function apply(input) {
@@ -235,9 +237,10 @@ async function createSettings({base, directory, namespace = "", storage, invoke,
     if (op === "remove") {
       if (!selected || selected === original || (noConnectionTypes && !unsupported(selected))) return {error: "invalid_request"};
       if (!unsupported(selected)) {
-        const refusal = {present: "profile_present", in_use: "profile_in_use", unconfirmed: "profile_unconfirmed",
-          unknown: "update_required"}[await presence(selected)];
-        if (refusal) return {error: refusal};
+        const found = await presence(selected);
+        // The person may decide what the helper cannot, and nothing else.
+        const decided = found === "profile_undecided" && input.confirm_undecided === true;
+        if (found !== "gone" && !decided) return {error: found === "failed" ? "profile_unconfirmed" : found};
       }
       // Removing the selected record must not leave the catalog pointing at
       // it: the app already runs the original profile in its place. Removing
@@ -312,8 +315,9 @@ async function createSettings({base, directory, namespace = "", storage, invoke,
       // A profile that is gone is created again in a folder of its own, like
       // that of a new connection, and leaves no "(previous)" record (#763).
       const found = selected ? await presence(selected) : undefined;
-      if (same && found === "unconfirmed") return {error: "profile_unconfirmed"};
-      const gone = found === "missing" || found === "in_use";
+      if (same && ["profile_blocked", "profile_undecided", "profile_unconfirmed"].includes(found)) return {error: found};
+      // Neither its Client nor its folder's permissions matter to the new one.
+      const gone = ["gone", "profile_in_use", "profile_not_private"].includes(found);
       const keep = same && !gone;
       if (form.mode === "native") {
         entry.config = keep ? selected.config :

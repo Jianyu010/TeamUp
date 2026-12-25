@@ -42,7 +42,7 @@ async function start(t, name, platform, replacements, hold = null, earlier = und
     if (input.op === "describe") return {providers};
     if (input.op === "missing") {
       run.asked = input;
-      return {state: "missing", client_running: false};
+      return {state: "undecided"};
     }
     if (input.op === "setup") {
       if (run.published) return {error: "profile_exists"};
@@ -290,8 +290,11 @@ async function removesAMissingConnection(t, name, platform, replacements) {
   const id = run.list.active;
   assert.deepEqual(run.list.profiles.map(row => row.name), ["Original TeamUp profile", "Work"]);
   assert.equal((await (await run.send("/api/connection")).json()).state, "setup_required");
-  assert.deepEqual(await (await run.send("/api/settings", {op: "remove", id})).json(), {state: "switching"});
-  assert.equal(run.asked.original, join(first.directory, "client.json"));
+  assert.deepEqual(await (await run.send("/api/settings", {op: "remove", id})).json(), {error: "profile_undecided"});
+  assert.equal(run.restarts, 0);
+  const yes = {op: "remove", id, confirm_undecided: true};
+  assert.deepEqual(await (await run.send("/api/settings", yes)).json(), {state: "switching"});
+  assert.deepEqual(Object.keys(run.asked), ["op", "config"]);
   assert.match(run.asked.config, /profiles.[0-9a-f]{16}.client\.json$/);
   await new Promise(done => setImmediate(done));
   // relaunch and quit.

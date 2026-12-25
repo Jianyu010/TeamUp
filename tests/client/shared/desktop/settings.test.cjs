@@ -136,12 +136,15 @@ test("generated backup names fit and avoid case-insensitive collisions", async t
 // A named connection whose profile file is gone (#763). The real helper's
 // answers are tested in test_settings.py and tests/integration/test_settings_bridge.py.
 const refusals = [
-  [{state:"present"}, "profile_present"],
-  [{state:"missing", client_running:true}, "profile_in_use"],
+  [{state:"present"}, "profile_present"], [{state:"blocked"}, "profile_blocked"],
+  [{state:"undecided"}, "profile_undecided"],
+  [{state:"missing", client:"running"}, "profile_in_use"],
+  [{state:"missing", client:"not_private"}, "profile_not_private"],
   [{error:"profile_unconfirmed"}, "profile_unconfirmed"],
   // A helper that predates the operation.
   [{error:"invalid_configuration"}, "update_required"],
   // Nothing but the exact answer proves that the file is gone.
+  [new Error("the helper ended at its time limit"), "profile_unconfirmed"],
   [{error:"unavailable"}, "profile_unconfirmed"], [{state:"missing"}, "profile_unconfirmed"],
   [{state:"ready"}, "profile_unconfirmed"], [null, "profile_unconfirmed"],
 ];
@@ -174,27 +177,45 @@ test("a named connection is removed only when its profile is reported gone", asy
     for (const id of [work.id, lab.id])
       assert.deepEqual(await (await open()).send({op:"remove", id}), {error}, JSON.stringify(result));
   }
-  answer(new Error("the helper could not be run"));
-  assert.deepEqual(await (await open()).send({op:"remove", id:work.id}), {error:"unavailable"});
   assert.deepEqual(await stored(), before);
 
-  answer({state:"missing", client_running:false});
+  answer({state:"missing", client:"none"});
   calls.length = 0;
   const session = await open();
   assert.deepEqual(await session.send({op:"remove", id:"default"}), {error:"invalid_request"});
   assert.deepEqual(await session.send({op:"remove", id:work.id, config:"/other"}), {state:"removed"});
   // The paths are the bridge's own, and nothing else is asked of the helper.
-  assert.deepEqual(calls.filter(call => call.op !== "describe"), [{op:"missing", config:work.config, original:base}]);
+  assert.deepEqual(calls.filter(call => call.op !== "describe"), [{op:"missing", config:work.config}]);
   assert.deepEqual(await stored(), {profiles:[lab], active:lab.id});
   assert.equal(session.settings.config, lab.config);
   // The name is free again.
   assert.equal((await session.send({op:"save", provider:"native-test", name:"work", fields:{url:"three"}})).state, "switching");
 });
 
+test("the person's yes counts only while the helper cannot decide", async t => {
+  const {open, calls, answer, stored} = await twoConnections(t);
+  const before = await stored();
+  const [work, lab] = before.profiles;
+  const remove = async confirm_undecided => (await open()).send({op:"remove", id:work.id, confirm_undecided});
+  for (const [result, error] of refusals.filter(([, code]) => code !== "profile_undecided")) {
+    answer(result);
+    assert.deepEqual(await remove(true), {error});
+  }
+  answer({state:"undecided"});
+  for (const value of [undefined, false, 1, "true", {}]) assert.deepEqual(await remove(value), {error:"profile_undecided"});
+  assert.deepEqual(await stored(), before);
+  calls.length = 0;
+  assert.deepEqual(await remove(true), {state:"removed"});
+  // The yes does not replace the look.
+  assert.deepEqual(calls.filter(call => call.op !== "describe"), [{op:"missing", config:work.config}]);
+  assert.deepEqual(await stored(), {profiles:[lab], active:lab.id});
+  assert.deepEqual(await (await open()).send({op:"remove", id:"default", confirm_undecided:true}), {error:"invalid_request"});
+});
+
 test("removing the current connection opens the original profile", async t => {
   const {open, calls, answer, stored} = await twoConnections(t);
   const [work, lab] = (await stored()).profiles;
-  answer({state:"missing", client_running:false});
+  answer({state:"missing", client:"none"});
   calls.length = 0;
   const session = await open();
   const results = await Promise.all([1, 2].map(() => session.send({op:"remove", id:lab.id})));
@@ -216,10 +237,10 @@ test("a host without connection types never asks about a named connection", asyn
 });
 
 test("saving a connection whose profile is gone creates it in a new folder", async t => {
-  for (const client_running of [false, true]) for (const url of ["two", "moved"]) {
+  for (const client of ["none", "running", "not_private"]) for (const url of ["two", "moved"]) {
     const {open, calls, answer, stored, draft} = await twoConnections(t);
     const [work, lab] = (await stored()).profiles;
-    answer({state:"missing", client_running});
+    answer({state:"missing", client});
     calls.length = 0;
     const session = await open();
     // A failed check keeps the record.
@@ -237,26 +258,35 @@ test("saving a connection whose profile is gone creates it in a new folder", asy
   }
 });
 
-test("a save without a change is refused when nobody can say whether the profile is there", async t => {
+test("a save without a change never reports success for a profile that is not there", async t => {
   const {open, calls, answer, stored, draft} = await twoConnections(t);
   const before = await stored();
   const lab = before.profiles[1];
-  answer({error:"profile_unconfirmed"});
-  calls.length = 0;
   const same = {...draft, id:lab.id, name:"Office", fields:{url:"two"}};
-  assert.deepEqual(await (await open()).send(same), {error:"profile_unconfirmed"});
+  calls.length = 0;
+  for (const [result, error] of [[{state:"blocked"}, "profile_blocked"], [{state:"undecided"}, "profile_undecided"],
+    [{error:"profile_unconfirmed"}, "profile_unconfirmed"]]) {
+    answer(result);
+    assert.deepEqual(await (await open()).send(same), {error});
+  }
   assert.deepEqual(calls.filter(call => call.values), []);
   assert.deepEqual(await stored(), before);
-  // With an older helper the save works as it did.
-  answer({error:"invalid_configuration"});
-  assert.deepEqual(await (await open()).send(same), {state:"switching"});
-  assert.equal((await stored()).profiles[1].config, lab.config);
-  assert.equal(calls.filter(call => call.values).at(-1).op, "test");
   // A changed destination has a new profile in any case and keeps the earlier record.
-  answer({error:"profile_unconfirmed"});
-  const {id} = (await stored()).profiles[1];
-  assert.deepEqual(await (await open()).send({...same, id, fields:{url:"moved"}}), {state:"switching"});
-  assert.deepEqual((await stored()).profiles.map(p => p.name), ["Work", "Office (previous)", "Office"]);
+  answer({state:"undecided"});
+  assert.deepEqual(await (await open()).send({...same, fields:{url:"moved"}}), {state:"switching"});
+  assert.deepEqual((await stored()).profiles.map(p => p.name), ["Work", "Lab (previous)", "Office"]);
+});
+
+test("a look that fails or takes too long does not stop the save of a working connection", async t => {
+  for (const result of [new Error("the helper ended at its time limit"), {error:"unavailable"}, {error:"invalid_configuration"}]) {
+    const {open, calls, answer, stored, draft} = await twoConnections(t);
+    const lab = (await stored()).profiles[1];
+    answer(result);
+    assert.deepEqual(await (await open()).send({...draft, id:lab.id, name:"Office", fields:{url:"two"}}), {state:"switching"});
+    const saved = (await stored()).profiles[1];
+    assert.deepEqual([saved.name, saved.config], ["Office", lab.config]);
+    assert.equal(calls.filter(call => call.values).at(-1).op, "test");
+  }
 });
 
 const CHAT_RECORD = {id: "chat-record", name: "Old chat", provider: "chat-test", mode: "chat",

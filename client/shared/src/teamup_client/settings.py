@@ -53,7 +53,7 @@ async def handle(request: dict, ssh_program: Path) -> dict:
     if op == "summary":
         return {"destinations": [_summary(path) for path in request["configs"]]}
     if op == "missing":
-        return _missing(request["config"], request["original"])
+        return _missing(request["config"])
     kind = request["provider"]
     form = next((row for row in FORMS if row["id"] == kind), None)
     if not form:
@@ -97,30 +97,43 @@ def _summary(config) -> dict | None:
         return None
 
 
-def _missing(config, original) -> dict:
+def _missing(config) -> dict:
     """Whether the profile file of a named connection is proven to be gone (#763).
 
     Read-only. "Not found" is no proof by itself: a disk that is not connected
-    gives the same answer. The folder that held the profile must answer too.
+    gives the same answer, so the `profiles` folder must answer with content.
     """
     try:
         path = _profile_path(config)
-        if _lstat(path) is not None:
-            return {"state": "present"}
-        folder, profiles = path.parent, path.parent.parent
-        # stat follows a link, and raises where it leads to nothing.
-        if _lstat(profiles) is not None:
-            answers = stat.S_ISDIR(os.stat(profiles).st_mode)
-        else:
-            answers = stat.S_ISREG(os.stat(_profile_path(original)).st_mode)
-        if not answers:
-            raise ProviderError("profile_unconfirmed")
-        # create_connection_profile puts the socket beside the profile file. The
-        # lock owner also refuses a folder that is a link or not a folder.
-        running = _lstat(folder) is not None and endpoint_in_use(folder / "client.sock")
-    except (ProviderError, LocalError, OSError, ValueError, TypeError):
+        entry, folder = _lstat(path), _lstat(path.parent)
+        if entry is not None:
+            return {"state": "present" if stat.S_ISREG(entry.st_mode) else "blocked"}
+        if folder is None:
+            return {"state": "missing", "client": "none"} if _has_folders(path.parent.parent) else {"state": "undecided"}
+        if not stat.S_ISDIR(folder.st_mode):
+            return {"state": "blocked"}
+        # create_connection_profile puts the socket beside the profile file.
+        running = endpoint_in_use(path.parent / "client.sock")
+        return {"state": "missing", "client": "running" if running else "none"}
+    except NotADirectoryError:
+        return {"state": "blocked"}
+    except LocalError:
+        return {"state": "missing", "client": "not_private"}
+    except (ProviderError, OSError, ValueError, TypeError):
         raise ProviderError("profile_unconfirmed") from None
-    return {"state": "missing", "client_running": running}
+
+
+def _has_folders(profiles: Path) -> bool:
+    """Whether ``profiles`` holds the folder of any connection.
+
+    Files do not count: the system leaves its own, such as .DS_Store, in the
+    place where a disk was mounted.
+    """
+    try:
+        with os.scandir(profiles) as entries:
+            return any(entry.is_dir(follow_symlinks=False) for entry in entries)
+    except FileNotFoundError:
+        return False
 
 
 def _lstat(path: Path):

@@ -229,15 +229,27 @@ def test_a_connection_whose_profile_is_gone_can_be_saved_again_and_removed(provi
         assert [row["name"] for row in saved["list"]["profiles"]] == ["Original TeamUp profile", "Other", "Work"]
         assert before.items() <= contents(profiles).items()
 
-        # While the folder does not answer, nothing is removed.
-        second.unlink()
+        # The folder is away, as with a disk that is not connected, with or
+        # without an empty folder in its place. Nothing is removed unasked.
         folder, away = profiles / "profiles", profiles / "away"
         folder.rename(away)
-        assert launch({"op": "remove", "id": current})["answer"] == {"error": "profile_unconfirmed"}
-        assert launch({**draft, "id": current})["answer"] == {"error": "profile_unconfirmed"}
+        for place in (False, True):
+            if place:
+                folder.mkdir()
+            assert launch({"op": "remove", "id": current})["answer"] == {"error": "profile_undecided"}
+            assert launch({**draft, "id": current})["answer"] == {"error": "profile_undecided"}
         assert launch()["list"] == saved["list"]
+        folder.rmdir()
         away.rename(folder)
+        # It is back, so an earlier question no longer allows anything.
+        sure = {"op": "remove", "id": current, "confirm_undecided": True}
+        assert launch(sure)["answer"] == {"error": "profile_present"}
 
+        second.unlink()
+        second.mkdir()
+        assert launch(sure)["answer"] == {"error": "profile_blocked"}
+        assert launch({**draft, "id": current})["answer"] == {"error": "profile_blocked"}
+        second.rmdir()
         before = contents(profiles)
         assert launch({"op": "remove", "id": current})["answer"] == {"state": "switching"}
         after = launch()
@@ -245,3 +257,18 @@ def test_a_connection_whose_profile_is_gone_can_be_saved_again_and_removed(provi
         assert [row["name"] for row in after["list"]["profiles"]] == ["Original TeamUp profile", "Other"]
         assert contents(profiles) == before and left.read_bytes() == b"old messages"
         assert launch(draft)["answer"] == {"state": "switching"}
+
+
+def test_a_connection_whose_whole_folder_was_deleted_can_be_removed_after_a_yes():
+    # #763: nobody can tell this from a disk that is not connected.
+    with teamup_answer() as url, desktop() as (profiles, launch):
+        draft = {"op": "save", "provider": "http", "name": "Work", "fields": {"url": url}}
+        assert launch(draft)["answer"] == {"state": "switching"}
+        current = launch()["list"]["active"]
+        shutil.rmtree(profiles / "profiles")
+        assert launch({"op": "remove", "id": current})["answer"] == {"error": "profile_undecided"}
+        yes = {"op": "remove", "id": current, "confirm_undecided": True}
+        assert launch(yes)["answer"] == {"state": "switching"}
+        assert launch()["list"]["active"] == "default"
+        assert launch(draft)["answer"] == {"state": "switching"}
+        assert Path(launch()["config"]).is_file()

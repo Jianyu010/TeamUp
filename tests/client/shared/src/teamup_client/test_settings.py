@@ -714,106 +714,118 @@ def test_the_helper_reports_fixed_codes_for_setup_refusals(monkeypatch, capsys):
 
 
 # A named connection whose profile file is gone (#763): `missing` decides it.
-def missing(profile, original):
+def missing(profile):
     try:
-        return call("missing", config=str(profile), original=str(original))
+        return call("missing", config=str(profile) if isinstance(profile, Path) else profile)
     except ProviderError as error:
         return {"error": error.code}
 
 
-GONE = {"state": "missing", "client_running": False}
+GONE = {"state": "missing", "client": "none"}
+BLOCKED, UNDECIDED = {"state": "blocked"}, {"state": "undecided"}
 UNCONFIRMED = {"error": "profile_unconfirmed"}
 
 
 @pytest.fixture
-def saved_connection():
-    """The paths of a named connection and of the original profile, both published."""
+def connection():
+    """The profile path of a published named connection."""
     with short_socket_dir() as directory:
-        root = private_data_dir(directory)
-        original, profile = root / "client.json", root / "profiles" / "0123456789abcdef" / "client.json"
-        original.write_text("{}", encoding="utf-8")
+        profile = private_data_dir(directory) / "profiles" / "0123456789abcdef" / "client.json"
         create_connection_profile(profile, "http://127.0.0.1:8765")
-        yield profile, original
+        yield profile
 
 
-def test_a_profile_file_counts_as_gone_only_beside_a_folder_that_answers(saved_connection):
-    profile, original = saved_connection
-    folder, profiles = profile.parent, profile.parent.parent
-    assert missing(profile, original) == {"state": "present"}
-    profile.write_bytes(b"not a profile")
-    assert missing(profile, original) == {"state": "present"}
-    profile.unlink()
+def test_a_profile_file_counts_as_gone_only_in_a_place_that_holds_connections(connection):
+    folder, profiles = connection.parent, connection.parent.parent
+    assert missing(connection) == {"state": "present"}
+    connection.write_bytes(b"not a profile")
+    assert missing(connection) == {"state": "present"}
+    connection.unlink()
     left = folder / "client.sock.rooms.sqlite3"
     left.write_bytes(b"old messages")
-    assert missing(profile, original) == GONE
+    assert missing(connection) == GONE
     assert [path.name for path in folder.iterdir()] == [left.name]
     left.unlink()
     folder.rmdir()
-    assert missing(profile, original) == GONE
-    # The `profiles` folder is enough without the original profile.
-    original.unlink()
-    assert missing(profile, original) == GONE
-    # Without either, an empty folder can be the place of a disk that is not connected.
+    other = profiles / "fedcba9876543210"
+    other.mkdir()
+    assert missing(connection) == GONE
+    # An empty folder can be the place of a disk that is not connected, also
+    # with a file that the system left there and beside an original profile.
+    other.rmdir()
+    (profiles.parent / "client.json").write_text("{}", encoding="utf-8")
+    assert missing(connection) == UNDECIDED
+    (profiles / ".DS_Store").write_bytes(b"")
+    assert missing(connection) == UNDECIDED
+    (profiles / ".DS_Store").unlink()
     profiles.rmdir()
-    assert missing(profile, original) == UNCONFIRMED
-    original.mkdir()
-    assert missing(profile, original) == UNCONFIRMED
-    original.rmdir()
-    original.write_text("{}", encoding="utf-8")
-    assert missing(profile, original) == GONE
-    assert sorted(path.name for path in original.parent.iterdir()) == ["client.json"]
+    assert missing(connection) == UNDECIDED
+    assert [path.name for path in profiles.parent.iterdir()] == ["client.json"]
 
 
-def test_a_path_that_is_not_a_folder_or_not_absolute_proves_nothing(saved_connection):
-    profile, original = saved_connection
-    profile.unlink()
-    for taken in (profile.parent, profile.parent.parent):
+def test_something_else_in_the_place_of_a_profile_is_named_as_that(connection):
+    connection.unlink()
+    connection.mkdir()
+    assert missing(connection) == BLOCKED
+    connection.rmdir()
+    for taken in (connection.parent, connection.parent.parent):
         taken.rmdir()
         taken.write_bytes(b"a file")
-        assert missing(profile, original) == UNCONFIRMED
+        assert missing(connection) == BLOCKED
         taken.unlink()
-    assert missing(profile, original) == GONE
-    assert missing(profile, "relative/client.json") == UNCONFIRMED
     for config in ("relative/client.json", "~teamup-no-such-user/x/y/client.json", 7, None):
-        assert missing(config, original) == UNCONFIRMED
+        assert missing(config) == UNCONFIRMED
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX links and permission bits")
-def test_a_link_to_nothing_or_a_closed_folder_proves_nothing(saved_connection):
-    profile, original = saved_connection
-    folder, profiles, nowhere = profile.parent, profile.parent.parent, original.parent / "unmounted"
-    profile.unlink()
-    profile.symlink_to(nowhere)
-    assert missing(profile, original) == {"state": "present"}
-    profile.unlink()
+def test_a_link_to_nothing_is_no_proof(connection):
+    folder, profiles, nowhere = connection.parent, connection.parent.parent, connection.parents[2] / "unmounted"
+    connection.unlink()
+    connection.symlink_to(nowhere)
+    assert missing(connection) == BLOCKED
+    connection.unlink()
+    folder.rmdir()
+    folder.symlink_to(nowhere, target_is_directory=True)
+    assert missing(connection) == BLOCKED
+    # On Windows a link to a folder is removed like a folder.
+    remove = os.rmdir if sys.platform == "win32" else os.unlink
+    remove(folder)
+    (profiles / "fedcba9876543210").symlink_to(nowhere, target_is_directory=True)
+    assert missing(connection) == UNDECIDED
+    remove(profiles / "fedcba9876543210")
+    profiles.rmdir()
+    profiles.symlink_to(nowhere, target_is_directory=True)
+    assert missing(connection) == UNDECIDED
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
+def test_a_closed_or_shared_folder_is_named_as_that(connection):
+    folder, profiles = connection.parent, connection.parent.parent
+    connection.unlink()
     for closed in (folder, profiles):
         closed.chmod(0o600)
         try:
-            assert missing(profile, original) == UNCONFIRMED
+            assert missing(connection) == UNCONFIRMED
         finally:
             closed.chmod(0o700)
-    for link in (folder, profiles):
-        link.rmdir()
-        link.symlink_to(nowhere)
-        assert missing(profile, original) == UNCONFIRMED
-        link.unlink()
-    original.unlink()
-    original.symlink_to(nowhere)
-    assert missing(profile, original) == UNCONFIRMED
+    shared = {"state": "missing", "client": "not_private"}
+    folder.chmod(0o755)
+    assert missing(connection) == shared
+    folder.chmod(0o700)
+    lock = folder / "client.sock.lock"
+    lock.touch(mode=0o600)
+    assert missing(connection) == GONE
+    lock.chmod(0o644)
+    assert missing(connection) == shared
 
 
-def test_a_client_that_still_runs_for_a_missing_profile_is_reported(saved_connection):
-    profile, original = saved_connection
-    endpoint = read_config(profile).socket_path
-    profile.unlink()
+def test_a_client_that_still_runs_for_a_missing_profile_is_reported(connection):
+    endpoint = read_config(connection).socket_path
+    connection.unlink()
     with lock_endpoint(endpoint, remove_stale_socket=False):
-        assert missing(profile, original) == {"state": "missing", "client_running": True}
+        assert missing(connection) == {"state": "missing", "client": "running"}
     # The lock file that an exited Client leaves is not a running Client.
     assert endpoint.with_name(endpoint.name + ".lock").exists()
-    assert missing(profile, original) == GONE
-    if sys.platform != "win32":
-        endpoint.with_name(endpoint.name + ".lock").chmod(0o644)
-        assert missing(profile, original) == UNCONFIRMED
+    assert missing(connection) == GONE
 
 
 # Saved connections for the SSH offer (#572): `summary` reports each profile's
