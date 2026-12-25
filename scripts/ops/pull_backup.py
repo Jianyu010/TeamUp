@@ -24,7 +24,12 @@ ABANDONED_STAGE = re.compile(r"\.teamup-pull-[a-z0-9_]{8}")
 EXPIRED_PREFIX = ".teamup-expired-"
 GENERATION_FORMAT = "%Y%m%dT%H%M%S.%fZ"
 HEX_DIGEST = re.compile(r"[0-9a-f]{64}")
-RECEIPT = re.compile(rb"TEAMUP_BACKUP_SHA256 ([0-9a-f]{64})\n")
+RECEIPT = re.compile(
+    rb"TEAMUP_BACKUP_SHA256 ([0-9a-f]{64})\n"
+    rb"(?:TEAMUP_BACKUP_LEDGER ([a-z_]{1,32})(?: ([0-9a-f]{64}) ([0-9]{1,18}))?\n)?"
+)
+LEDGER_PROBLEM = re.compile(r"[a-z_]{1,32}")
+FILE_FIELDS = {"file", "sha256", "size_bytes"}
 MANIFEST = "manifest.json"
 MAX_MANIFEST_BYTES = 1024 * 1024
 SSH_TIMEOUT_SECONDS = 180
@@ -38,6 +43,10 @@ class RetentionError(BackupError):
     """A published generation whose retention pass failed."""
 
 
+class LedgerError(BackupError):
+    """A published generation without a usable reconciliation ledger."""
+
+
 def utc_now() -> datetime:
     return datetime.now(UTC)
 
@@ -48,6 +57,19 @@ def utc_timestamp(value: datetime) -> str:
 
 def snapshot_name(source: str) -> str:
     return f"{source}.sqlite3"
+
+
+def ledger_name(source: str) -> str:
+    return f"{source}.reconciliation.jsonl"
+
+
+def ledger_problems(entries: dict) -> str:
+    """Name each source whose ledger is missing or does not fit its database."""
+    return ", ".join(
+        f"{source}: {record['ledger']['problem']}"
+        for source, record in sorted(entries.items())
+        if "ledger" in record and record["ledger"]["problem"] is not None
+    )
 
 
 @contextmanager
@@ -91,6 +113,36 @@ def private_file(path: Path, *, create: bool = False):
         raise
 
 
+def split_ledger(
+    staging: Path, source: str, snapshot, state: str, digest: str, size: int
+) -> dict:
+    """Move the ledger from the end of the response into its own file.
+
+    The database copy must survive a disk with no room for that, so a local
+    failure is recorded like any other problem of the ledger.
+    """
+    name = ledger_name(source)
+    start = os.fstat(snapshot.fileno()).st_size - size
+    if start <= 0:
+        raise BackupError(f"incomplete response received for {source}")
+    problem = None if state == "ok" else state
+    snapshot.seek(start)
+    try:
+        with private_file(staging / name, create=True) as ledger:
+            shutil.copyfileobj(snapshot, ledger)
+            ledger.flush()
+            ledger.seek(0)
+            if hashlib.file_digest(ledger, "sha256").hexdigest() != digest:
+                raise BackupError(f"ledger checksum mismatch for {source}")
+            os.fsync(ledger.fileno())
+    except OSError:
+        (staging / name).unlink(missing_ok=True)
+        snapshot.truncate(start)
+        return {"problem": "not_copied"}
+    snapshot.truncate(start)
+    return {"file": name, "sha256": digest, "size_bytes": size, "problem": problem}
+
+
 def receive_snapshot(
     staging: Path, ssh_config: Path, host: str, source: str, timeout_seconds: float
 ) -> dict:
@@ -128,8 +180,21 @@ def receive_snapshot(
             raise BackupError(f"SSH capture failed for {source}")
 
         receipt.seek(0)
-        if not (match := RECEIPT.fullmatch(receipt.read(128))):
+        if not (match := RECEIPT.fullmatch(receipt.read(512))):
             raise BackupError(f"invalid SSH checksum receipt for {source}")
+        ledger = None
+        if match[2] is not None:
+            state = match[2].decode("ascii")
+            if (state == "none" and match[3] is not None) or (
+                state == "ok" and match[3] is None
+            ):
+                raise BackupError(f"invalid SSH checksum receipt for {source}")
+            if match[3] is not None:
+                ledger = split_ledger(
+                    staging, source, snapshot, state, match[3].decode("ascii"), int(match[4])
+                )
+            else:
+                ledger = {"problem": state}
         size = os.fstat(snapshot.fileno()).st_size
         if size == 0:
             raise BackupError(f"empty snapshot received for {source}")
@@ -138,7 +203,52 @@ def receive_snapshot(
         if digest != match.group(1).decode("ascii"):
             raise BackupError(f"snapshot checksum mismatch for {source}")
         os.fsync(snapshot.fileno())
-    return {"file": name, "sha256": digest, "size_bytes": size}
+    record = {"file": name, "sha256": digest, "size_bytes": size}
+    return record if ledger is None else record | {"ledger": ledger}
+
+
+def settle_ledgers(root: Path, receipts: dict) -> None:
+    """Drop the answer "none", and notice a ledger that is no longer sent without it."""
+    earlier: dict = {}
+    if any("ledger" not in record for record in receipts.values()):
+        for stamp, path in list_generations(root):
+            try:
+                earlier = read_generation(path, stamp)
+                break
+            except (BackupError, OSError):
+                continue
+    for source, record in receipts.items():
+        if "ledger" not in record:
+            if "ledger" in earlier.get(source, {}):
+                record["ledger"] = {"problem": "not_sent"}
+        elif record["ledger"]["problem"] == "none":
+            del record["ledger"]
+
+
+def is_file_record(record: object, name: str, smallest: int) -> bool:
+    return (
+        isinstance(record, dict)
+        and record["file"] == name
+        and isinstance(record["sha256"], str)
+        and HEX_DIGEST.fullmatch(record["sha256"]) is not None
+        and type(record["size_bytes"]) is int
+        and record["size_bytes"] >= smallest
+    )
+
+
+def is_ledger_record(record: object, source: str) -> bool:
+    if not isinstance(record, dict) or "problem" not in record:
+        return False
+    problem = record["problem"]
+    if problem is not None and not (
+        isinstance(problem, str) and LEDGER_PROBLEM.fullmatch(problem)
+    ):
+        return False
+    if set(record) == {"problem"}:
+        return problem is not None
+    return set(record) == FILE_FIELDS | {"problem"} and is_file_record(
+        record, ledger_name(source), 0
+    )
 
 
 def list_generations(root: Path) -> list[tuple[datetime, Path]]:
@@ -169,7 +279,7 @@ def read_generation(path: Path, stamp: datetime) -> dict:
             not isinstance(manifest, dict)
             or set(manifest) != {"version", "created_at", "sources"}
             or type(manifest["version"]) is not int
-            or manifest["version"] != 1
+            or manifest["version"] not in (1, 2)
             or manifest["created_at"] != utc_timestamp(stamp)
             or not isinstance(manifest["sources"], dict)
             or not manifest["sources"]
@@ -181,16 +291,17 @@ def read_generation(path: Path, stamp: datetime) -> dict:
             if (
                 not SOURCE_LABEL.fullmatch(source)
                 or not isinstance(record, dict)
-                or set(record) != {"file", "sha256", "size_bytes"}
-                or record["file"] != snapshot_name(source)
-                or not isinstance(record["sha256"], str)
-                or not HEX_DIGEST.fullmatch(record["sha256"])
-                or type(record["size_bytes"]) is not int
-                or record["size_bytes"] <= 0
+                or set(record) - {"ledger"} != FILE_FIELDS
+                or not is_file_record(record, snapshot_name(source), 1)
+                or "ledger" in record
+                and not (
+                    manifest["version"] == 2
+                    and is_ledger_record(record["ledger"], source)
+                )
             ):
                 raise BackupError("invalid generation manifest")
 
-        filenames = {snapshot_name(source) for source in entries}
+        filenames = {record["file"] for record in stored_files(entries)}
         if {file.name for file in path.iterdir()} != filenames | {MANIFEST}:
             raise BackupError("generation files do not match the manifest")
         for name in filenames:
@@ -199,17 +310,23 @@ def read_generation(path: Path, stamp: datetime) -> dict:
     return entries
 
 
+def stored_files(entries: dict) -> list[dict]:
+    """The record of every database copy and ledger copy in a generation."""
+    ledgers = [record["ledger"] for record in entries.values() if "ledger" in record]
+    return [*entries.values(), *(record for record in ledgers if "file" in record)]
+
+
 def verify_snapshots(
     generation: Path, entries: dict, *, metadata_only: bool = False
 ) -> None:
-    for source, record in entries.items():
-        with private_file(generation / snapshot_name(source)) as snapshot:
+    for record in stored_files(entries):
+        with private_file(generation / record["file"]) as snapshot:
             if os.fstat(snapshot.fileno()).st_size != record["size_bytes"] or (
                 not metadata_only
                 and hashlib.file_digest(snapshot, "sha256").hexdigest()
                 != record["sha256"]
             ):
-                raise BackupError(f"backup snapshot failed verification for {source}")
+                raise BackupError(f"backup file failed verification: {record['file']}")
 
 
 def clean_abandoned_directories(root: Path) -> None:
@@ -252,7 +369,12 @@ def prune_generations(root: Path, root_fd: int, now: datetime) -> None:
             except (BackupError, OSError):
                 daily_candidates[day] = (path, entries)
                 continue
-            daily_candidates[day] = None
+            if not ledger_problems(candidate[1]):
+                daily_candidates[day] = None
+            elif not ledger_problems(entries):
+                # Keep both: this one is the day's newest pair that can be restored.
+                daily_candidates[day] = (path, entries)
+                continue
 
         # A retry can finish cleanup even if deletion was interrupted halfway.
         expired = root / (EXPIRED_PREFIX + path.name)
@@ -283,10 +405,12 @@ def pull(
                 )
                 for source in sources
             }
+            settle_ledgers(root, receipts)
             stamp = utc_now()
             destination = root / stamp.strftime(GENERATION_FORMAT)
             manifest = {
-                "version": 1,
+                # A receiver that knows no ledger must refuse these, not half of them.
+                "version": 2 if any("ledger" in r for r in receipts.values()) else 1,
                 "created_at": utc_timestamp(stamp),
                 "sources": receipts,
             }
@@ -311,13 +435,19 @@ def pull(
                 os.rename(destination, staging)
                 raise
 
+        ledger_message = ""
+        if problems := ledger_problems(receipts):
+            ledger_message = f" Reconciliation ledger failed ({problems})."
         try:
             prune_generations(root, root_fd, stamp)
             os.fsync(root_fd)
         except (BackupError, OSError):
             raise RetentionError(
                 f"Generation {destination.name} published. Backup retention failed."
+                + ledger_message
             ) from None
+        if ledger_message:
+            raise LedgerError(f"Generation {destination.name} published.{ledger_message}")
     return destination
 
 
@@ -344,6 +474,10 @@ def check(
             raise BackupError("latest generation has a future timestamp")
         if age > max_age_hours:
             raise BackupError("latest generation is stale")
+        if problems := ledger_problems(entries):
+            raise BackupError(
+                f"latest generation has no usable reconciliation ledger ({problems})"
+            )
     return generation
 
 
@@ -392,7 +526,7 @@ def main(argv: list[str] | None = None) -> int:
                 metadata_only=args.metadata_only,
             )
             print(f"Verified backup generation {generation.name}")
-    except RetentionError as exc:
+    except (RetentionError, LedgerError) as exc:
         print(exc, file=sys.stderr)
         return 1
     except BackupError as exc:

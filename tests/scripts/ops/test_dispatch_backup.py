@@ -50,3 +50,29 @@ def test_only_an_exact_configured_source_is_accepted(tmp_path, requested_source)
     assert result.returncode != 0
     assert result.stdout == b""
     assert result.stderr == b"Backup request denied.\n"
+
+
+def test_the_ledger_settings_become_arguments_in_the_documented_order(tmp_path):
+    config = tmp_path / "sources.json"
+    source = {
+        "owner": "teamup", "database": "/srv/pilot.db", "teamup_server": "/srv/teamup-server",
+        "ledger": "/srv/ledger.jsonl", "timeout_seconds": 90,
+    }
+    config.write_text(json.dumps({"pilot": source, "plain": source | {"ledger": "none"}}))
+
+    assert capture_command(config, "pilot")[-6:] == [
+        "--timeout-seconds", "90", "--ledger", "/srv/ledger.jsonl",
+        "--teamup-server", "/srv/teamup-server",
+    ]
+    assert capture_command(config, "plain")[-4:-2] == ["--ledger", "none"]
+
+
+@pytest.mark.parametrize(
+    "setting", [{"ledger": "ledger.jsonl"}, {"ledger": ""}, {"teamup_server": "none"}]
+)
+def test_an_unusable_ledger_setting_is_refused(tmp_path, setting):
+    config = tmp_path / "sources.json"
+    source = {"owner": "teamup", "database": "/srv/pilot.db"}
+    config.write_text(json.dumps({"pilot": source | setting}))
+    with pytest.raises(ValueError):
+        capture_command(config, "pilot")

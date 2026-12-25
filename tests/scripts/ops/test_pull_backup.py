@@ -396,3 +396,161 @@ def test_receiver_accepts_an_operator_configured_ssh_deadline(backup_root, monke
         )
         == 0
     )
+
+
+LEDGER = b'{"seq":1}\n'
+LEDGER_FILE = "primary.reconciliation.jsonl"
+
+
+def with_ledger(state="ok", ledger=LEDGER, digest=None):
+    payload = SNAPSHOTS["primary"]
+    line = f"TEAMUP_BACKUP_LEDGER {state}"
+    if ledger is not None:
+        line += f" {digest or hashlib.sha256(ledger).hexdigest()} {len(ledger)}"
+    return 0, payload + (ledger or b""), receipt(payload) + line.encode() + b"\n"
+
+
+def write_pair(root, timestamp, problem=None):
+    generation = write_generation(root, timestamp)
+    data = manifest(timestamp) | {"version": 2}
+    data["sources"]["primary"]["ledger"] = {
+        "file": LEDGER_FILE,
+        "sha256": hashlib.sha256(LEDGER).hexdigest(),
+        "size_bytes": len(LEDGER),
+        "problem": problem,
+    }
+    (generation / "manifest.json").write_text(json.dumps(data))
+    (generation / LEDGER_FILE).write_bytes(LEDGER)
+    (generation / LEDGER_FILE).chmod(0o600)
+    return generation
+
+
+def stored_ledger(root, timestamp=NOW):
+    data = json.loads((root / generation_name(timestamp) / "manifest.json").read_text())
+    return data["version"], data["sources"]["primary"].get("ledger")
+
+
+def test_publishes_the_ledger_beside_its_database(backup_root, ssh):
+    ssh["primary"] = with_ledger()
+
+    assert run_cli("pull", backup_root) == 0
+
+    generation = backup_root / generation_name(NOW)
+    assert (generation / "primary.sqlite3").read_bytes() == SNAPSHOTS["primary"]
+    assert (generation / LEDGER_FILE).read_bytes() == LEDGER
+    assert stat.S_IMODE((generation / LEDGER_FILE).stat().st_mode) == 0o600
+    assert stored_ledger(backup_root) == (2, {
+        "file": LEDGER_FILE, "sha256": hashlib.sha256(LEDGER).hexdigest(),
+        "size_bytes": len(LEDGER), "problem": None,
+    })
+    assert not (generation / "pilot.reconciliation.jsonl").exists()
+    assert run_cli("check", backup_root) == 0
+
+
+@pytest.mark.parametrize("ledger", [LEDGER, None], ids=["copy", "no-copy"])
+def test_a_ledger_problem_keeps_the_database_and_fails_the_jobs(backup_root, ssh, capsys, ledger):
+    ssh["primary"] = with_ledger("refused", ledger)
+
+    assert run_cli("pull", backup_root) == 1
+
+    assert "published" in (error := capsys.readouterr().err) and "primary: refused" in error
+    generation = backup_root / generation_name(NOW)
+    assert (generation / "primary.sqlite3").read_bytes() == SNAPSHOTS["primary"]
+    assert (generation / LEDGER_FILE).exists() == (ledger is not None)
+    assert run_cli("check", backup_root) == 1
+    assert "primary: refused" in capsys.readouterr().err
+
+
+def test_a_response_that_broke_off_publishes_nothing(backup_root, ssh):
+    code, payload, diagnostic = with_ledger()
+    for broken in (
+        (code, payload[:-1], diagnostic),
+        (code, payload[: -len(LEDGER)], diagnostic),
+        (code, payload[:3], diagnostic),
+        (code, payload, receipt(SNAPSHOTS["primary"])),
+        (code, payload, diagnostic[:-5]),
+        (255, payload, diagnostic),
+        with_ledger(digest="0" * 64),
+        with_ledger("ok", None),
+        with_ledger("none"),
+    ):
+        ssh["primary"] = broken
+        assert run_cli("pull", backup_root) == 1
+        assert list(backup_root.iterdir()) == []
+
+
+def test_a_local_disk_without_room_for_the_ledger_keeps_the_database(
+    backup_root, ssh, monkeypatch
+):
+    ssh["primary"] = with_ledger()
+
+    def full(*_):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(pull_backup.shutil, "copyfileobj", full)
+    assert run_cli("pull", backup_root) == 1
+    assert stored_ledger(backup_root) == (2, {"problem": "not_copied"})
+    generation = backup_root / generation_name(NOW)
+    assert (generation / "primary.sqlite3").read_bytes() == SNAPSHOTS["primary"]
+    assert not (generation / LEDGER_FILE).exists()
+
+
+def test_a_ledger_that_is_no_longer_sent_is_reported_until_the_source_says_none(
+    backup_root, ssh, monkeypatch, capsys
+):
+    write_pair(backup_root, NOW - timedelta(hours=3))
+    plain = ssh["primary"]
+    answers = [(plain, 1), (plain, 1), (with_ledger("none", None), 0), (plain, 0)]
+    for hours, (answer, code) in enumerate(answers):
+        ssh["primary"] = answer
+        now = NOW + timedelta(hours=hours)
+        monkeypatch.setattr(pull_backup, "utc_now", lambda now=now: now)
+        assert run_cli("pull", backup_root) == code
+        assert ("primary: not_sent" in capsys.readouterr().err) == bool(code)
+        expected = (2, {"problem": "not_sent"}) if code else (1, None)
+        assert stored_ledger(backup_root, now) == expected
+
+
+@pytest.mark.parametrize("damage", ["changed", "removed", "readable", "unlisted"])
+def test_check_covers_the_ledger_copy(backup_root, damage):
+    generation = write_pair(backup_root, NOW)
+    assert run_cli("check", backup_root) == 0
+    ledger = generation / LEDGER_FILE
+    if damage == "changed":
+        ledger.write_bytes(LEDGER.replace(b"1", b"2"))
+    elif damage == "removed":
+        ledger.unlink()
+    elif damage == "readable":
+        ledger.chmod(0o644)
+    else:
+        (generation / "manifest.json").write_text(json.dumps(manifest(NOW)))
+    assert run_cli("check", backup_root) == 1
+
+
+@pytest.mark.parametrize("change", [
+    {"file": "../primary.reconciliation.jsonl"}, {"sha256": "x"}, {"size_bytes": -1},
+    {"size_bytes": True}, {"problem": ""}, {"problem": 1}, {"more": 1},
+], ids=["file", "digest", "size", "type", "empty", "number", "field"])
+def test_a_damaged_ledger_record_is_refused(backup_root, change, capsys):
+    path = write_pair(backup_root, NOW) / "manifest.json"
+    data = json.loads(path.read_text())
+    data["sources"]["primary"]["ledger"] |= change
+    path.write_text(json.dumps(data))
+    assert run_cli("check", backup_root) == 1
+    assert "invalid generation manifest" in capsys.readouterr().err
+
+
+def test_retention_deletes_a_pair_together_and_prefers_a_complete_one(backup_root, ssh):
+    day = NOW - timedelta(days=8)
+    newest = write_pair(backup_root, day, "refused")
+    also_refused = write_pair(backup_root, day - timedelta(hours=1), "refused")
+    complete = write_pair(backup_root, day - timedelta(hours=2))
+    superseded = write_pair(backup_root, day - timedelta(hours=3))
+    expired = write_pair(backup_root, NOW - timedelta(days=31))
+    ssh["primary"] = with_ledger()
+
+    assert run_cli("pull", backup_root) == 0
+
+    kept = {newest, complete, backup_root / generation_name(NOW)}
+    assert set(backup_root.iterdir()) == kept, (also_refused, superseded, expired)
+    assert (complete / LEDGER_FILE).exists()

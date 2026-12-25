@@ -148,6 +148,48 @@ def restore_database(
             ) from exc
 
 
+def publish_ledger(source: Path, destination: Path, expected_digest: str) -> None:
+    """Publish the ledger copy of a backup under a new name, whole or not at all."""
+    if not re.fullmatch(r"[0-9a-f]{64}", expected_digest):
+        raise RestoreError("SHA-256 must be 64 lowercase hexadecimal characters")
+    parent = destination.parent.resolve(strict=True)
+    info = parent.stat()
+    if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise RestoreError(
+            "destination directory must be private and owned by the current user"
+        )
+    with TemporaryDirectory(prefix=".teamup-restore-", dir=parent) as staging:
+        staged = Path(staging) / "verified.jsonl"
+        copy_verified_snapshot(source, staged, expected_digest)
+        with staged.open("rb") as file:
+            os.fsync(file.fileno())
+        try:
+            os.link(staged, parent / destination.name)
+        except FileExistsError:
+            raise RestoreError("choose a new ledger destination") from None
+    directory = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def restore_pair(args: argparse.Namespace) -> None:
+    """Restore the database, after the ledger that belongs to it if one is given."""
+    if args.ledger is not None:
+        publish_ledger(args.ledger, args.ledger_destination, args.ledger_sha256)
+    try:
+        restore_database(
+            args.snapshot, args.destination, args.sha256, args.timeout_seconds
+        )
+    except (PublishedStagingRetained, PublishedUnconfirmed):
+        raise
+    except BaseException:
+        if args.ledger is not None:
+            args.ledger_destination.unlink()
+        raise
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--snapshot", required=True, type=Path, help="stored snapshot")
@@ -163,11 +205,27 @@ def main() -> int:
     parser.add_argument(
         "--timeout-seconds", type=float, default=DEFAULT_TIMEOUT_SECONDS
     )
+    parser.add_argument("--ledger", type=Path, help="stored reconciliation ledger")
+    parser.add_argument("--ledger-sha256", help="its SHA-256 from the manifest")
+    parser.add_argument(
+        "--ledger-destination", type=Path, help="new path in a private directory"
+    )
     args = parser.parse_args()
-    try:
-        restore_database(
-            args.snapshot, args.destination, args.sha256, args.timeout_seconds
+    ledger_options = (args.ledger, args.ledger_sha256, args.ledger_destination)
+    if any(ledger_options) and not all(ledger_options):
+        parser.error("--ledger, --ledger-sha256 and --ledger-destination belong together")
+    if args.ledger is not None and sys.platform == "win32":
+        parser.error("the ledger options need a POSIX host")
+    stored_ledger = args.snapshot.with_name(f"{args.snapshot.stem}.reconciliation.jsonl")
+    if args.ledger is None and stored_ledger.exists():
+        print(
+            f"This backup holds a reconciliation ledger, {stored_ledger.name}. Run"
+            " reconcile-restore with it, or with the live ledger if that survived,"
+            " before the Server starts",
+            file=sys.stderr,
         )
+    try:
+        restore_pair(args)
     except PublishedStagingRetained:
         print(_RETAINED_WARNING, file=sys.stderr)
         return 0
