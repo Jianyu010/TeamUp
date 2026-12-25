@@ -258,7 +258,7 @@ class NoticeStore:
                 # Client rejected never had theirs released, so they owe it too.
                 db.execute("ALTER TABLE sessions ADD COLUMN server_release TEXT")
                 # Which of them can hold a binding depends on the Server profile,
-                # so the Client decides at its next start (resolve_upgraded_releases).
+                # so the release worker decides when it starts (resolve_upgraded_releases).
                 db.execute(
                     "UPDATE sessions SET server_release = 'upgrade' WHERE state = 'rejected'"
                 )

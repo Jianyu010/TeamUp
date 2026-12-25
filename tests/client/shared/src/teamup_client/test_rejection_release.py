@@ -548,7 +548,7 @@ def test_after_the_upgrade_only_rejected_sessions_that_can_hold_a_binding_owe_a_
         db.executemany("INSERT INTO sessions VALUES ('codex-mac', ?, ?, ?, 'codex')", rows)
         db.commit()
     server = ReleaseServer()
-    for _ in range(2):  # The upgrade decides once and a restart changes nothing.
+    for start in range(2):  # The upgrade decides once and a restart changes nothing.
         with closing(sqlite3.connect(path)) as db:
             store = NoticeStore(db)
             # What the older Client knew about each session.
@@ -564,7 +564,16 @@ def test_after_the_upgrade_only_rejected_sessions_that_can_hold_a_binding_owe_a_
                  "member_token": "t3", "harness": "codex"}
             )
             store.confirm_binding_member(_bindings.binding_scope(SERVER, binding), MEMBER, "owner")
-            manager_for(store, server)
+
+
+            async def start_worker(store=store, first=start == 0):
+                manager, _ = manager_for(store, server)
+                assert not first or owing(store) == []  # Decided when the worker starts.
+                worker = asyncio.create_task(manager.release_rejected_sessions())
+                await asyncio.sleep(0.05)
+                worker.cancel()
+
+            asyncio.run(start_worker())
             assert owing(store) == [
                 ("codex-mac", "bound"), ("codex-mac", "enrolled-once"),
                 ("codex-mac", "interrupted-bind"),

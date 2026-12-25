@@ -223,8 +223,6 @@ class BindingManager:
         self._refused_since: dict[tuple[str, str], float] = {}
         self._release_owed.set()
 
-        # Sessions an older Client rejected never had their binding released.
-        notices.resolve_upgraded_releases(self._may_hold_binding)
         saved_bindings = notices.session_member_bindings(self.state_profile)
         for binding in config.bindings:
             identity = (binding.harness_instance_id, binding.session_key)
@@ -2217,6 +2215,8 @@ class BindingManager:
 
     async def release_rejected_sessions(self) -> None:
         """Retry every owed release until the Server has none left to make."""
+        # Sessions an older Client rejected never had their binding released.
+        self._notices.resolve_upgraded_releases(self._may_hold_binding)
         delay = REJECTED_RELEASE_RETRY_SECONDS
         while True:
             await self._release_owed.wait()
