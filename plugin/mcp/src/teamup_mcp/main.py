@@ -359,7 +359,7 @@ TOOLS = [
         "be undone from here: only a trusted human can remove an account, in the Console. "
         "It does not let an account back in after one of its members was removed from the "
         "room, even if the account was also removed from the list since: that takes a new "
-        "grant by a trusted human or a new named invitation. "
+        "grant by a trusted human. A new named invitation lets in only the member it names. "
         "Repeating it for a listed account changes nothing.",
         ROOM | {"username": USERNAME},
     ),
