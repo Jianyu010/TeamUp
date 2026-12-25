@@ -12,6 +12,7 @@ import shutil
 import sqlite3
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
+from itertools import pairwise
 from pathlib import Path
 from threading import Thread
 from types import SimpleNamespace
@@ -19,6 +20,7 @@ from types import SimpleNamespace
 import pytest
 from teamup_core import collaboration as core
 from teamup_core.collaboration import Collaboration, CollaborationError
+from teamup_core.reconciliation_ledger import ReconciliationLedgerError
 from test_private_room_races import _create_private_room, _setup_account_and_member
 
 _START = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
@@ -82,8 +84,12 @@ def _purged(path: Path, room_id: str) -> bool:
 
 
 @pytest.fixture(autouse=True)
-def _no_pause(monkeypatch):
+def timer(monkeypatch) -> SimpleNamespace:
+    """The core's stopwatch, which moves only when a test moves it."""
+    timer = SimpleNamespace(now=1_000.0)
+    monkeypatch.setattr(core, "monotonic", lambda: timer.now)
     monkeypatch.setattr(core, "sleep", lambda seconds: None)
+    return timer
 
 
 @pytest.fixture(scope="module")
@@ -308,21 +314,68 @@ def test_other_writers_and_readers_get_their_turn_between_batches(world, monkeyp
     assert len(turns) >= 5
 
 
-def test_the_purge_leaves_the_write_lock_free_after_each_batch(world, monkeypatch) -> None:
+@pytest.mark.parametrize(("held", "pause"), [(0.0, 0.01), (0.2, 0.2), (3.0, 0.5)])
+def test_the_purge_leaves_the_write_lock_free_after_each_batch(
+    world, monkeypatch, timer, held, pause
+) -> None:
     monkeypatch.setattr(core, "_PURGE_BATCH_ROWS", 10)
     svc = _Service(world.path, world.clock)
     pauses = []
 
-    def pause(seconds: float) -> None:
+    def rest(seconds: float) -> None:
         assert not svc._write_lock.locked()
         pauses.append(seconds)
 
-    monkeypatch.setattr(core, "sleep", pause)
+    def hold() -> None:
+        timer.now += held
+
+    monkeypatch.setattr(core, "sleep", rest)
+    svc.after_write = hold
+    svc.writes.clear()
+    svc.sweep_private_rooms()
+    assert len(pauses) == len(svc.writes) - 1  # The lifecycle step is not a batch.
+    assert pauses == pytest.approx([pause] * len(pauses))
+
+
+def test_one_pass_is_bounded_by_batches_and_by_time(world, monkeypatch, timer) -> None:
+    _add_room_rows(world, messages=150, deliveries=0)
+    monkeypatch.setattr(core, "_PURGE_BATCH_ROWS", 1)
+    svc = _Service(world.path, world.clock)
+    svc.writes.clear()
+    assert svc.sweep_private_rooms()
+    assert len(svc.writes) == 1 + 100
+
+    def rest(seconds: float) -> None:
+        timer.now += 0.5
+
+    monkeypatch.setattr(core, "sleep", rest)
+    svc.writes.clear()
+    assert svc.sweep_private_rooms()
+    assert len(svc.writes) == 1 + 4  # Two seconds.
+
+
+def test_the_last_transaction_is_bounded_in_a_room_with_many_members(world, monkeypatch) -> None:
+    with closing(sqlite3.connect(world.path)) as connection, connection:
+        connection.executemany(
+            "INSERT INTO room_members (room_id, member_id, joined_after, membership_id) VALUES (?, ?, 0, ?)",
+            [(world.room, f"m{number}", f"s{number}") for number in range(600)],
+        )
+        connection.executemany(
+            "INSERT OR REPLACE INTO room_membership_revisions VALUES (?, ?, 1)",
+            [(world.room, f"m{number}") for number in range(5_000)],
+        )
+    monkeypatch.setattr(core, "_PURGE_BATCH_ROWS", 100)
+    svc = _Service(world.path, world.clock)
+    left = []
+    svc.after_write = lambda: left.append(
+        _query(world.path, "SELECT COUNT(*) FROM room_members WHERE room_id = ?", world.room)[0][0]
+    )
     svc.writes.clear()
     _drain(svc)
-    lifecycle_passes = 1
-    assert len(pauses) == len(svc.writes) - lifecycle_passes
-    assert all(0.01 <= seconds <= 0.5 for seconds in pauses)
+    assert _purged(world.path, world.room)
+    assert max(before - after for before, after in pairwise(left)) <= 250 + 100
+    # A member costs its row, two sync changes and a new revision.
+    assert max(changes for changes, _ in svc.writes) <= 6 * (100 + 250)
 
 
 def test_a_crash_at_every_batch_boundary_resumes_and_changes_nothing(world, tmp_path, monkeypatch) -> None:
@@ -384,6 +437,20 @@ def test_a_batch_leaves_a_room_alone_that_is_not_due(world) -> None:
         assert svc._purge_private_room_batch(connection, world.room)
         assert svc._purge_private_room_batch(connection, world.live)
     assert _dump(world.path) == before
+
+
+def test_a_deadline_that_an_older_server_left_negative_is_accepted(world) -> None:
+    svc = _Service(world.path, world.clock)
+    _drain(svc)
+    with svc._transaction(write=True) as connection:
+        connection.execute(
+            "UPDATE rooms SET production_expires_us = -production_expires_us WHERE purged_at IS NOT NULL"
+        )
+    before = _dump(world.path)["rooms"]
+    _assert_gone(world, svc)
+    _drain(svc)
+    assert _dump(world.path)["rooms"] == before
+    assert svc.reconcile_restored_database()["purged_private_rooms"] == 0
 
 
 def test_rows_added_between_batches_are_purged_too(world, monkeypatch) -> None:
@@ -506,7 +573,56 @@ def test_an_interrupted_build_is_repeated(world) -> None:
     assert _purged(world.path, world.room)
 
 
-def test_a_full_disk_during_the_build_leaves_the_server_working(world, monkeypatch, caplog) -> None:
+@pytest.mark.parametrize("wrong", [
+    "room_activity_by_message ON room_activity (at)",
+    "room_activity_by_message ON messages (message_id)",
+    "room_activity_by_message ON room_activity (message_id) WHERE kind = 'message'",
+    "task_retries_by_task ON task_retries (task_id COLLATE NOCASE)",
+])
+def test_an_index_with_the_right_name_but_the_wrong_rows_stops_the_purge(
+    world, caplog, timer, wrong
+) -> None:
+    name = wrong.split()[0]
+    with closing(sqlite3.connect(world.path)) as connection:
+        connection.execute(f"DROP INDEX {name}")
+        connection.execute(f"CREATE INDEX {wrong}")
+    svc = _Service(world.path, world.clock)
+    assert not svc.sweep_private_rooms()
+    assert f"Index {name} is not a complete index" in caplog.text
+    assert not _purged(world.path, world.room)
+    before = _dump(world.path)
+    with pytest.raises(ReconciliationLedgerError, match="lacks an index"):
+        _Service(world.path, world.clock).reconcile_restored_database()
+    assert _dump(world.path) == before
+    with svc._transaction(write=True) as connection:
+        connection.execute(f"DROP INDEX {name}")
+    timer.now += 601
+    _drain(svc)
+    assert _purged(world.path, world.room)
+
+
+def test_a_busy_database_delays_the_build_for_one_minute_only(world, timer) -> None:
+    _without_indexes(world)
+    svc = _Service(world.path, world.clock)
+    build = svc._transaction
+
+    def busy(*, write: bool = False):
+        if write:
+            error = sqlite3.OperationalError("database is locked")
+            error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+            raise error
+        return build(write=write)
+
+    svc._transaction = busy
+    assert not svc._ensure_delete_indexes()
+    svc._transaction = build
+    timer.now += 59
+    assert not svc._ensure_delete_indexes()
+    timer.now += 2
+    assert svc._ensure_delete_indexes()
+
+
+def test_a_full_disk_during_the_build_leaves_the_server_working(world, timer, caplog) -> None:
     _without_indexes(world)
     _add_unrelated_rows(world, 5_000)
     svc = _Service(world.path, world.clock)
@@ -525,7 +641,7 @@ def test_a_full_disk_during_the_build_leaves_the_server_working(world, monkeypat
     svc.page_limit = 0
     assert not svc.sweep_private_rooms()
     assert _index_pages(world.path) == {}  # Not on every maintenance tick.
-    monkeypatch.setattr(core, "monotonic", lambda now=core.monotonic: now() + 601)
+    timer.now += 601
     _drain(svc)
     assert set(_index_pages(world.path)) == _INDEXES
     assert _purged(world.path, world.room)

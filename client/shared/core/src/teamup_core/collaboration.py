@@ -310,6 +310,7 @@ _DELETE_INDEXES = (
     ("task_retries_by_task", "task_retries", "task_id"),
 )
 _DELETE_INDEX_RETRY_SECONDS = 600.0
+_DELETE_INDEX_BUSY_RETRY_SECONDS = 60.0
 # The dependents of a message and of a task, by the column that names their owner.
 _MESSAGE_DEPENDENTS = tuple(
     (table, "message_id")
@@ -332,6 +333,7 @@ _PURGE_ROOM_TABLES = (
     "room_shares", "room_share_fences", "room_share_owner_fences",
     "room_invitations", "room_invitation_requests", "room_pool_proposals",
     "room_departures", "retired_room_access", "operator_grants", "room_log",
+    "room_membership_revisions",  # One row for everybody who ever joined.
 )
 # Removed together with the tombstone: what decides who belongs to the room.
 _PURGE_FINAL_TABLES = (
@@ -341,6 +343,7 @@ _PURGE_FINAL_TABLES = (
 # Primary keys of the purged tables that have no rowid.
 _PURGE_KEYS = {
     "room_changes": "room_id, position, collection, entity_id",
+    "room_membership_revisions": "room_id, member_id",
     "retired_room_access": "member_id, room_id",
     "liveness_memberships": "room_id, member_id",
     "liveness_alert_marks": "room_id, recipient_member_id",
@@ -789,6 +792,22 @@ _RETENTION_SCHEMA = (
 
 def _create_delete_index(connection: sqlite3.Connection, name: str, table: str, column: str) -> None:
     connection.execute(f"CREATE INDEX IF NOT EXISTS {name} ON {table} ({column})")
+
+
+def _delete_index_state(
+    connection: sqlite3.Connection, name: str, table: str, column: str
+) -> bool | None:
+    """Whether SQLite can use the index for its foreign-key lookups; ``None`` if there is no such index."""
+    if connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?", (name,)
+    ).fetchone() is None:
+        return None
+    complete = any(
+        index["name"] == name and not index["partial"]
+        for index in connection.execute(f"PRAGMA index_list({table})")
+    )
+    first = connection.execute(f"PRAGMA index_xinfo({name})").fetchone()
+    return complete and (first["name"], first["coll"]) == (column, "BINARY")
 
 
 def _has_table(connection: sqlite3.Connection, name: str) -> bool:
@@ -9919,14 +9938,25 @@ class Collaboration:
             return True
         if monotonic() < self._delete_indexes_retry_at:
             return False
+        retry = _DELETE_INDEX_RETRY_SECONDS
         try:
             with self._transaction() as connection:
-                present = {
-                    row["name"]
-                    for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'index'")
+                states = {
+                    index: _delete_index_state(connection, *index) for index in _DELETE_INDEXES
                 }
+            # An operator may have created them by hand, so the name alone proves nothing.
+            wrong = [index for index, usable in states.items() if usable is False]
+            for name, table, column in wrong:
+                _LOGGER.error(
+                    "Index %s is not a complete index on %s (%s). Expired private rooms stay "
+                    "closed but are not purged until it is dropped; the Server then builds it",
+                    name, table, column,
+                )
+            if wrong:
+                self._delete_indexes_retry_at = monotonic() + retry
+                return False
             for name, table, column in _DELETE_INDEXES:
-                if name in present:
+                if states[name, table, column]:
                     continue
                 # Load the table into the system's cache first, without the write lock.
                 with self._transaction() as connection:
@@ -9936,13 +9966,15 @@ class Collaboration:
                     _create_delete_index(connection, name, table, column)
                 _LOGGER.info("Built index %s in %.1f s", name, monotonic() - started)
                 sleep(_PURGE_PAUSE_SECONDS[1])
-        except sqlite3.Error:
+        except sqlite3.Error as error:
+            if _sqlite_busy(error):
+                retry = _DELETE_INDEX_BUSY_RETRY_SECONDS
             _LOGGER.exception(
                 "Could not build the indexes that a purge needs; expired private rooms "
                 "stay closed but are not purged, and the build is tried again in %d s",
-                _DELETE_INDEX_RETRY_SECONDS,
+                retry,
             )
-            self._delete_indexes_retry_at = monotonic() + _DELETE_INDEX_RETRY_SECONDS
+            self._delete_indexes_retry_at = monotonic() + retry
             return False
         self._delete_indexes_ready = True
         return True
@@ -10628,7 +10660,12 @@ class Collaboration:
         applied_membership_revocations = 0
         applied_invitation_decisions = 0
         applied_credential_revocations = 0
-        self._ensure_delete_indexes()
+        if not self._ensure_delete_indexes():
+            raise ReconciliationLedgerError(
+                "Reconciliation blocked: the database lacks an index that purging expired "
+                "private rooms needs. The log names the cause. Nothing was changed; correct "
+                "it and run the command again"
+            )
         with self._transaction(write=True) as connection:
             now_dt = self._now_datetime()
             now_us = _utc_micros(now_dt)
