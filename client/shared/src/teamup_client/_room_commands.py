@@ -735,10 +735,14 @@ class RoomCommands[ActiveBinding: Binding]:
                     "command_outcome_unknown", "The room command outcome is unknown"
                 ) from None
             if unoffered and exc.code == "invalid_request":
-                self._store.reject_command(
-                    command.operation_id, "unsupported_capability", repeated=True
-                )
-                raise _hidden_rooms.not_created() from None
+                if self._store.reject_command(
+                    command.operation_id, "unsupported_capability", attempt=command.attempts + 1
+                ):
+                    raise _hidden_rooms.not_created() from None
+                # Sent again since, by another Client process: this refusal is out of date.
+                raise ClientError(
+                    "command_outcome_unknown", "The room command outcome is unknown"
+                ) from None
             if command.attempts:
                 self._block_if_denied(command, exc)
                 raise _blocked(command) from None
