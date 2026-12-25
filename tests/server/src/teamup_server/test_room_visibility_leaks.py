@@ -31,7 +31,7 @@ from tests.server.src.teamup_server.visibility_world import (
 
 def _room_routes(world: World) -> list[str]:
     found = set()
-    for route in world.client.app.routes:
+    for route in world.app.routes:
         path = getattr(route, "path", "")
         if "{room_id}" not in path or path.startswith(OPERATOR_PREFIXES):
             continue
@@ -43,7 +43,7 @@ def _room_routes(world: World) -> list[str]:
 def _answer(world: World, token: str, method: str, path: str, body, room_id: str):
     """Everything a caller can observe, with the room ID it sent itself made comparable."""
     before = table_digests(world.db_path)
-    response = world.client.request(
+    response = world.send(
         method, path, headers={"Authorization": f"Bearer {token}"}, json=body
     )
     after = table_digests(world.db_path)
@@ -274,6 +274,35 @@ def test_revoked_account_gets_no_further_access_and_no_new_data(cast) -> None:
         unknown = world.get(human, f"/v1/members/{former.member_id}/archive/room/{uuid4()}/messages")
         assert history.status_code not in (200, 401), history.text
         assert (history.status_code, history.content) == (unknown.status_code, unknown.content)
+
+
+def test_retired_history_of_a_hidden_room_closes_with_the_revoke(cast) -> None:
+    """A member that retired inside the room keeps an archive entry; the list decides."""
+    world, who = cast
+    lead, former = who["lead"], who["former"]
+    room_id = _furnish(world, lead, who["friend"], who["friend_two"], "Launch plan")["room_id"]
+    world.ok(lead, "POST", f"/v1/rooms/{room_id}/visible-to", {"username": "dave"})
+    world.join(former, room_id)
+    world.ok(
+        lead, "POST", f"/v1/rooms/{room_id}/messages",
+        {"client_message_id": str(uuid4()), "text": "before he retired"},
+    )
+    world.ok(former, "POST", "/v1/members/me/retire")
+    human, archive = former.account.session, f"/v1/members/{former.member_id}/archive"
+    # The account is still listed, so its human reads what the retired member could read.
+    assert room_id in world.get(human, archive).text
+    assert "before he retired" in world.get(human, f"{archive}/room/{room_id}/messages").text
+
+    world.ok(
+        lead.account, "POST", f"/v1/account/rooms/{room_id}/visible-to/revoke", {"username": "dave"}
+    )
+
+    assert world.get(human, archive).status_code == 200
+    assert room_id not in world.get(human, archive).text
+    closed = world.get(human, f"{archive}/room/{room_id}/messages")
+    unknown = world.get(human, f"{archive}/room/{uuid4()}/messages")
+    assert closed.status_code == 404
+    assert (closed.status_code, closed.content) == (unknown.status_code, unknown.content)
 
 
 def test_operators_still_see_hidden_rooms_and_every_surface_says_so(cast) -> None:

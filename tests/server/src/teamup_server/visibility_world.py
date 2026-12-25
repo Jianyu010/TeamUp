@@ -6,16 +6,25 @@ import hashlib
 import random
 import secrets
 import sqlite3
+import tempfile
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from functools import cache
 from pathlib import Path
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
 from teamup_server.collaboration import Collaboration
+from teamup_server.gateway import Gateway
 from teamup_server.main import create_app
+from teamup_server.presence import Presence
+
+from tests._private import private_data_dir
 
 PASSWORD = "a sufficiently long test password"
+#: Accounts every prepared database holds, each with an enrollment session.
+PREPARED = ("alice", "bobby", "carol", "dave", "erin")
 
 
 class Clock:
@@ -44,6 +53,62 @@ class Member:
     name: str
 
 
+class _Current:
+    """Forwards to the Collaboration of the World whose request is being served."""
+
+    def __init__(self) -> None:
+        self.collaboration: Collaboration | None = None
+
+    def __getattr__(self, name: str):
+        # Looked up at the call: the Gateway keeps some methods from its construction.
+        def call(*args, **kwargs):
+            return getattr(self.collaboration, name)(*args, **kwargs)
+
+        return call
+
+
+class _SharedGateway:
+    """One published Gateway for every World in the process.
+
+    Building the routes costs more than most tests do. The Gateway keeps no state about
+    rooms, so Worlds share one and each request is served by its own World's
+    Collaboration. ``World(composed=True)`` goes through ``create_app`` instead.
+    """
+
+    def __init__(self) -> None:
+        self.current = _Current()
+        self.gateway = Gateway(self.current, Presence(self.current))
+        self.client = TestClient(self.gateway.app)
+
+    def request(self, collaboration: Collaboration, *args, **kwargs):
+        self.current.collaboration = collaboration
+        return self.client.request(*args, **kwargs)
+
+
+@cache
+def _shared_gateway() -> _SharedGateway:
+    return _SharedGateway()
+
+
+@cache
+def _prepared() -> tuple[bytes, dict[str, Account]]:
+    """A migrated database with the ``PREPARED`` accounts, made once per process."""
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as root:
+        path = private_data_dir(Path(root)) / "teamup.sqlite3"
+        core = Collaboration(path, {}, clock=Clock())
+        accounts = {}
+        for username in PREPARED:
+            core.create_account(username, PASSWORD)
+            session = core.login(username, PASSWORD, purpose="enrollment")["access_token"]
+            accounts[username] = Account(username, "", session)
+        for row in core.list_accounts():
+            accounts[row["username"]].owner_id = row["owner_id"]
+        core.close()
+        with closing(sqlite3.connect(path)) as connection:
+            connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        return path.read_bytes(), accounts
+
+
 @dataclass
 class World:
     """One Server on one database, driven only through its public HTTP API."""
@@ -52,24 +117,42 @@ class World:
     clock: Clock = field(default_factory=Clock)
     allow_private: bool = True
     ledger: bool = True  # hidden rooms need the reconciliation ledger
+    composed: bool = False  # serve through ``create_app``, as the Server program does
 
     def __post_init__(self) -> None:
         self.db_path = self.root / "teamup.sqlite3"
+        self.core: Collaboration | None = None
+        database, self.prepared = _prepared()
+        self.db_path.write_bytes(database)
         self.start()
 
     def start(self) -> None:
         """Start (or restart) the Server on the same database."""
-        self.core = Collaboration(self.db_path, {}, clock=self.clock)
-        self.client = TestClient(
-            create_app(
-                self.db_path, clock=self.clock, allow_private_room_creation=self.allow_private,
-                reconciliation_ledger_path=(
-                    self.root / "reconciliation.jsonl" if self.ledger else None
-                ),
-            )
+        if self.core is not None:
+            self.core.close()
+        ledger_path = self.root / "reconciliation.jsonl" if self.ledger else None
+        self.core = Collaboration(
+            self.db_path, {}, clock=self.clock, allow_private_room_creation=self.allow_private,
+            reconciliation_ledger_path=ledger_path,
         )
+        self.composed_client = TestClient(create_app(
+            self.db_path, clock=self.clock, allow_private_room_creation=self.allow_private,
+            reconciliation_ledger_path=ledger_path,
+        )) if self.composed else None
+
+    def send(self, method: str, path: str, **options):
+        """One raw HTTP request to this World's Server."""
+        if self.composed_client is not None:
+            return self.composed_client.request(method, path, **options)
+        return _shared_gateway().request(self.core, method, path, **options)
+
+    @property
+    def app(self):
+        return _shared_gateway().gateway.app
 
     def account(self, username: str) -> Account:
+        if username in self.prepared:
+            return self.prepared[username]
         self.core.create_account(username, PASSWORD)
         with sqlite3.connect(self.db_path) as connection:
             owner_id = connection.execute(
@@ -94,7 +177,7 @@ class World:
 
     def request(self, who: Member | Account | str, method: str, path: str, body=None):
         token = who if isinstance(who, str) else getattr(who, "token", None) or who.session
-        return self.client.request(
+        return self.send(
             method, path, headers={"Authorization": f"Bearer {token}"}, json=body
         )
 
@@ -313,6 +396,12 @@ class HiddenRoomModel:
         self.trusted = {"alice"}
         self.fenced: set[str] = set()
         self.inside: set[str] = {self.lead.member_id}
+        # At most one live child. Its list is the root's; its fences and pool are its own.
+        self.child_id: str | None = None
+        self.child_inside: set[str] = set()
+        self.child_fenced: set[str] = set()
+        # Archived children still inside their production window: ID -> kept memberships.
+        self.archived: dict[str, set[str]] = {}
         self.history: list[str] = []
 
     def enroll(self, username: str) -> Member:
@@ -322,7 +411,9 @@ class HiddenRoomModel:
         return member
 
     def _has_members(self, username: str) -> bool:
-        return any(m.account.username == username and m.member_id in self.inside for m in self.members)
+        """A membership in the root or in its live child, as a revoke counts them."""
+        inside = self.inside | self.child_inside
+        return any(m.account.username == username and m.member_id in inside for m in self.members)
 
     # Each step returns a description; expectations are asserted inside the step.
 
@@ -341,6 +432,7 @@ class HiddenRoomModel:
         assert response.status_code == 200, response.text
         self.listed.add(username)
         self.fenced.discard(username)
+        self.child_fenced.discard(username)
         return f"human grants {username}"
 
     def revoke(self, rng: random.Random) -> str:
@@ -407,6 +499,7 @@ class HiddenRoomModel:
         self.world.ok(member, "POST", "/v1/members/me/retire")
         self.members.remove(member)
         self.inside.discard(member.member_id)
+        self.child_inside.discard(member.member_id)
         return f"retire {member.name}"
 
     def enroll_one(self, rng: random.Random) -> str:
@@ -426,9 +519,93 @@ class HiddenRoomModel:
         self.listed.add(username)
         return f"trust {username}"
 
+    def child(self, rng: random.Random) -> str:
+        if self.child_id is not None:
+            return "child: already one"
+        created = self.world.ok(
+            self.lead, "POST", f"/v1/rooms/{self.room_id}/children",
+            {"name": "Side room", "client_request_id": str(uuid4())},
+        )
+        assert created["visible_to_enabled"] is True
+        self.child_id = created["room_id"]
+        self.child_inside, self.child_fenced = {self.lead.member_id}, set()
+        self.world.ack(self.lead, self.child_id)
+        return "child created"
+
+    def join_child(self, rng: random.Random) -> str:
+        outside = [m for m in self.members if m.member_id not in self.child_inside]
+        if self.child_id is None or not outside:
+            return "join child: nothing to do"
+        member = rng.choice(outside)
+        username = member.account.username
+        response = self.world.post(member, f"/v1/rooms/{self.child_id}/join")
+        # Only the creator's account is in the child's own trusted pool, so a fence on
+        # the root holds at the child's door even for an account trusted in the root.
+        held_out = username in self.fenced | self.child_fenced
+        expected = 404 if username not in self.listed else 403 if held_out else 200
+        assert response.status_code == expected, (username, response.text, self.history)
+        if expected == 200:
+            self.child_inside.add(member.member_id)
+            self.world.ack(member, self.child_id)
+        return f"join child {member.name} -> {expected}"
+
+    def remove_from_child(self, rng: random.Random) -> str:
+        inside = [m for m in self.members if m.member_id in self.child_inside]
+        if self.child_id is None or not inside:
+            return "remove from child: nobody inside"
+        member = rng.choice(inside)
+        self.world.remove(self.lead, self.child_id, member)
+        self.child_inside.discard(member.member_id)
+        self.child_fenced.add(member.account.username)
+        return f"remove {member.name} from child"
+
+    def archive(self, rng: random.Random) -> str:
+        if self.child_id is None:
+            return "archive: no child"
+        self.world.ok(self.lead, "POST", f"/v1/rooms/{self.child_id}/archive")
+        self.archived[self.child_id] = self.child_inside
+        self.child_id, self.child_inside, self.child_fenced = None, set(), set()
+        return "archive child"
+
+    def revive(self, rng: random.Random) -> str:
+        """Every trusted agent goes away, the room closes, and the lead's human revives it."""
+        world = self.world
+        world.core.record_leadership_heartbeat(self.lead.token)
+        world.clock.advance(minutes=2)
+        world.core.sweep_private_rooms()
+        world.clock.advance(hours=24)
+        world.core.sweep_private_rooms()
+        assert world.rows("SELECT archive_reason FROM rooms WHERE room_id = ?", self.room_id) == [
+            ("trusted_leadership_lost",)
+        ], self.history
+        revived = world.ok(
+            self.lead.account, "POST", f"/v1/account/rooms/{self.room_id}/revive",
+            {"member_id": self.lead.member_id},
+        )
+        by_id = {m.member_id: m.account.username for m in self.members}
+        held_out = self.fenced - self.trusted
+        assert set(revived["invited_member_ids"]) == {
+            member_id for member_id in self.inside & set(by_id) if by_id[member_id] not in held_out
+        }, self.history
+        self.room_id = revived["successor_room_id"]
+        world.ack(self.lead, self.room_id)
+        # The list, the pool and the fences come along; memberships and children do not.
+        self.inside = {self.lead.member_id}
+        self.child_id, self.child_inside, self.child_fenced = None, set(), set()
+        self.archived = {}
+        return "revive"
+
     def restart(self, rng: random.Random) -> str:
         self.world.start()
         return "restart"
+
+    def _stored_fences(self, room_id: str) -> set[str]:
+        return {
+            row[0] for row in self.world.rows(
+                "SELECT a.username FROM room_visible_to_fences AS f JOIN accounts AS a USING (owner_id) "
+                "WHERE f.room_id = ?", room_id,
+            )
+        }
 
     def check(self) -> None:
         world, room_id = self.world, self.room_id
@@ -438,13 +615,7 @@ class HiddenRoomModel:
             self.history
         )
         # The stored fences, listed or not: a revoke keeps one, only a human's grant lifts it.
-        stored = {
-            row[0] for row in world.rows(
-                "SELECT a.username FROM room_visible_to_fences AS f JOIN accounts AS a USING (owner_id) "
-                "WHERE f.room_id = ?", room_id,
-            )
-        }
-        assert stored == self.fenced, self.history
+        assert self._stored_fences(room_id) == self.fenced, self.history
         roster = {m["member_id"] for m in world.ok(self.lead, "GET", f"/v1/rooms/{room_id}/members")["members"]}
         assert roster == self.inside, self.history
         for member in self.members:
@@ -457,6 +628,23 @@ class HiddenRoomModel:
             assert (detail.status_code == 200) is (member.member_id in self.inside), (member.name, self.history)
             if member.member_id not in self.inside:
                 assert (room_id in world.directory_ids(member)) is listed, (member.name, self.history)
+            if self.child_id is not None:
+                state = world.get(
+                    member, f"/v1/rooms/{self.child_id}/membership-state?expected_member_id={member.member_id}"
+                )
+                assert state.status_code == (200 if listed else 404), (member.name, self.history)
+                detail = world.get(member, f"/v1/rooms/{self.child_id}")
+                assert (detail.status_code == 200) is (member.member_id in self.child_inside), (
+                    member.name, self.history
+                )
+            # A membership kept in an archived child opens it only while the account is listed.
+            for archived_id, kept in self.archived.items():
+                history = world.get(member, f"/v1/rooms/{archived_id}/messages")
+                assert (history.status_code == 200) is (listed and member.member_id in kept), (
+                    member.name, history.text, self.history
+                )
+        if self.child_id is not None:
+            assert self._stored_fences(self.child_id) == self.child_fenced, self.history
         # Stored state: one row per listed account, and nobody inside from an unlisted account.
         assert world.rows(
             """
@@ -475,4 +663,31 @@ class HiddenRoomModel:
 WEIGHTED_STEPS = (
     ("grant_by_agent", 4), ("grant_by_human", 2), ("revoke", 5), ("join", 8), ("leave", 4),
     ("remove", 3), ("retire", 2), ("enroll_one", 2), ("trust", 1), ("restart", 1),
+    ("child", 3), ("join_child", 4), ("remove_from_child", 1), ("archive", 2), ("revive", 1),
 )
+
+
+def run_history(model: HiddenRoomModel, seed: int, steps: int) -> list[str]:
+    """Take ``steps`` seeded random steps and check the model after every one."""
+    rng = random.Random(seed)
+    names = [name for name, weight in WEIGHTED_STEPS for _ in range(weight)]
+    model.check()
+    for _ in range(steps):
+        model.history.append(getattr(model, rng.choice(names))(rng))
+        model.check()
+    return model.history
+
+
+def unexercised(history: list[str]) -> set[str]:
+    """What a history must contain to guard the rules, and does not."""
+    wanted = {
+        "a fenced join": lambda step: step.startswith("join") and step.endswith("403"),
+        "a join by an unlisted account": lambda step: step.startswith("join") and step.endswith("404"),
+        "a join": lambda step: step.startswith("join") and step.endswith("200"),
+        "a revoke": lambda step: step.startswith("revoke") and "(200, None)" in step,
+        "a child": lambda step: step == "child created",
+        "an archive": lambda step: step == "archive child",
+        "a revive": lambda step: step == "revive",
+        "a restart": lambda step: step == "restart",
+    }
+    return {name for name, found in wanted.items() if not any(found(step) for step in history)}

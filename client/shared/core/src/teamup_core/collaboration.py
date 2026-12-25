@@ -11066,20 +11066,19 @@ class Collaboration:
                 "UPDATE rooms SET visible_to_enabled = 1 WHERE room_id = ?", (successor_id,)
             )
             if successor_parent_id is None:
-                carried = self._revival_visible_to(connection, room_id, frozen_owners)
-                for listed_owner in dict.fromkeys([owner_id, *carried]):
-                    if connection.execute(
-                        "SELECT 1 FROM accounts WHERE owner_id = ? AND disabled = 0", (listed_owner,)
-                    ).fetchone():
-                        connection.execute(
-                            """
-                            INSERT OR IGNORE INTO room_visible_to (
-                                room_id, owner_id, granted_at, granted_by_owner_id,
-                                granted_by_member_id, source
-                            ) VALUES (?, ?, ?, ?, ?, 'revival')
-                            """,
-                            (successor_id, listed_owner, now_text, owner_id, reviver_member_id),
-                        )
+                carried = self._revival_visible_to(connection, room_id)
+                connection.executemany(
+                    """
+                    INSERT INTO room_visible_to (
+                        room_id, owner_id, granted_at, granted_by_owner_id,
+                        granted_by_member_id, source
+                    ) VALUES (?, ?, ?, ?, ?, 'revival')
+                    """,
+                    [
+                        (successor_id, listed_owner, now_text, owner_id, reviver_member_id)
+                        for listed_owner in dict.fromkeys([owner_id, *carried])
+                    ],
+                )
             # A revival is not a way round a rejoin fence. The successor takes over the
             # fences that held at the old room's door: its own and, when it does not
             # stay under the old root, the root's. (Under the root, the root's fences
@@ -11343,35 +11342,25 @@ class Collaboration:
         )
 
     @staticmethod
-    def _revival_visible_to(
-        connection: sqlite3.Connection, room_id: str, frozen_trusted: list[str]
-    ) -> list[str]:
+    def _revival_visible_to(connection: sqlite3.Connection, room_id: str) -> list[str]:
         """The accounts a root successor of closed hidden room ``room_id`` may list.
 
-        Never more than the old room's family lists at this moment: the accounts frozen
-        at the old room's closure that are still on the family root's list (and, when
-        the root has closed too, were on it at its closure). When the root's list is
-        gone because the root was purged, only the accounts of the old room's frozen
-        trusted pool are carried.
+        The accounts frozen at the old room's closure that its family root still lists.
+        A revoke and the deletion of an account remove the row, so neither is put back.
+        A child closes no later than its root and is purged no later, so the root's rows
+        are there for as long as the child can be revived; without them nothing is
+        carried.
         """
         row = connection.execute(
             "SELECT frozen_visible_to FROM rooms WHERE room_id = ?", (room_id,)
         ).fetchone()
-        frozen = [str(owner) for owner in json.loads(row["frozen_visible_to"] or "[]")]
-        root_id = _visible_root(connection, room_id)
-        root = connection.execute(
-            "SELECT archived_at, purged_at, frozen_visible_to FROM rooms WHERE room_id = ?", (root_id,)
-        ).fetchone()
-        if root is None or root["purged_at"] is not None:
-            return [owner for owner in frozen if owner in set(frozen_trusted)]
         allowed = {
             listed["owner_id"] for listed in connection.execute(
-                "SELECT owner_id FROM room_visible_to WHERE room_id = ?", (root_id,)
+                "SELECT owner_id FROM room_visible_to WHERE room_id = ?",
+                (_visible_root(connection, room_id),),
             )
         }
-        if root_id != room_id and root["archived_at"] is not None:
-            allowed &= {str(owner) for owner in json.loads(root["frozen_visible_to"] or "[]")}
-        return [owner for owner in frozen if owner in allowed]
+        return [owner for owner in json.loads(row["frozen_visible_to"] or "[]") if owner in allowed]
 
     @staticmethod
     def _archived_visible_to(connection: sqlite3.Connection, room_id: str) -> dict:

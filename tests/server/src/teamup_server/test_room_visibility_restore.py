@@ -15,7 +15,10 @@ from secrets import token_urlsafe
 
 import pytest
 from teamup_server.collaboration import Collaboration, CollaborationError
-from teamup_server.reconciliation_ledger import ReconciliationLedgerError
+from teamup_server.reconciliation_ledger import (
+    ReconciliationLedger,
+    ReconciliationLedgerError,
+)
 
 _PASSWORD = "a sufficiently long password"
 
@@ -682,3 +685,94 @@ def test_a_database_without_hidden_room_decisions_starts_with_any_ledger_state(t
     assert not world.ledger.exists() or world.ledger_entries("visible_to_revoked") == []
     world.ledger.unlink(missing_ok=True)
     _reopen(world, world.live_db)
+
+
+def test_of_two_revokes_only_the_one_made_after_the_snapshot_is_applied(tmp_path: Path) -> None:
+    world = _Deployment(tmp_path)
+    room_id = world.hidden_room("bobby", "carol")
+    # Inside the snapshot: bobby revoked and granted again. After it: carol revoked.
+    world.svc.revoke_room_visibility(world.sessions["alice"], room_id, "bobby")
+    world.svc.grant_room_visibility_as_account(world.sessions["alice"], room_id, "bobby")
+    backup = world.backup()
+    world.svc.revoke_room_visibility(world.sessions["alice"], room_id, "carol")
+    assert len(world.ledger_entries("visible_to_revoked")) == 2
+
+    restored, restored_db = world.restore(backup)
+    summary = restored.reconcile_restored_database(ledger_path=world.ledger, require_ledger=True)
+
+    assert summary["applied_visibility_revocations"] == 1
+    assert _listed(restored_db, room_id) == {"alice", "bobby"}
+
+
+def test_of_two_fences_only_the_one_set_after_the_snapshot_is_applied(tmp_path: Path) -> None:
+    world = _Deployment(tmp_path)
+    room_id = world.hidden_room("bobby", "carol")
+    bob, carol = world.enroll("bobby", "Bob"), world.enroll("carol", "Carol")
+    for member in (bob, carol):
+        world.svc.join_room(member["token"], room_id)
+        world.ack(member, room_id)
+
+    def remove(member: dict[str, str]) -> None:
+        world.svc.remove_room_member(
+            world.lead["token"], room_id, member["member_id"],
+            _membership(world.live_db, room_id, member),
+        )
+
+    # Inside the snapshot: bobby fenced, and the fence lifted. After it: carol fenced.
+    remove(bob)
+    world.svc.grant_room_visibility_as_account(world.sessions["alice"], room_id, "bobby")
+    backup = world.backup()
+    remove(carol)
+    assert len(world.ledger_entries("visible_to_fenced")) == 2
+
+    restored, restored_db = world.restore(backup)
+    summary = restored.reconcile_restored_database(ledger_path=world.ledger, require_ledger=True)
+
+    assert summary["applied_visibility_fences"] == 1
+    assert _fenced(restored_db) == {"carol"}
+
+
+def test_a_replayed_revoke_ends_the_memberships_and_the_trust_the_snapshot_still_holds(
+    tmp_path: Path,
+) -> None:
+    world = _Deployment(tmp_path)
+    room_id = world.hidden_room("bobby")
+    bob = world.enroll("bobby", "Bob")
+    world.svc.join_room(bob["token"], room_id)
+    world.ack(bob, room_id)
+    pool = world.svc.room_trusted_pool(world.lead["token"], room_id)
+    world.svc.update_trusted_pool_directly(
+        world.sessions["alice"], room_id, pool["policy_revision"], [world.owners["bobby"]], [],
+    )
+    child_id = world.svc.create_linked_room(
+        world.lead["token"], room_id, "Side room", "R", "P", "since_joining", "side-1",
+    )["room_id"]
+    world.ack(world.lead, child_id)
+    world.svc.join_room(bob["token"], child_id)
+    backup = world.backup()
+
+    # A ledger that holds the revoke alone: on a live Server the member leaves first and
+    # that departure has an entry of its own, which would end the membership before the
+    # revoke is replayed. The revoke must be enough by itself.
+    alone = tmp_path / "revoke-only.jsonl"
+    with closing(sqlite3.connect(world.live_db)) as connection:
+        ((deployment_id,),) = connection.execute(
+            "SELECT deployment_id FROM deployment_identity"
+        ).fetchall()
+    revoked_at = "2026-12-12T12:00:00Z"
+    ReconciliationLedger(alone, deployment_id).append(
+        "visible_to_revoked",
+        {"room_id": room_id, "owner_id": world.owners["bobby"], "revoked_at": revoked_at}, revoked_at,
+    )
+
+    restored, restored_db = world.restore(backup)
+    trusted = "SELECT COUNT(*) FROM room_trusted_pool WHERE room_id = ? AND owner_id = ?"
+    inside = "SELECT COUNT(*) FROM room_members WHERE member_id = ? AND room_id IN (?, ?)"
+    assert _query(restored_db, trusted, room_id, world.owners["bobby"]) == [(1,)]
+    assert _query(restored_db, inside, bob["member_id"], room_id, child_id) == [(2,)]
+    summary = restored.reconcile_restored_database(ledger_path=alone, require_ledger=True)
+
+    assert summary["applied_visibility_revocations"] == 1
+    assert _listed(restored_db, room_id) == {"alice"}
+    assert _query(restored_db, inside, bob["member_id"], room_id, child_id) == [(0,)]
+    assert _query(restored_db, trusted, room_id, world.owners["bobby"]) == [(0,)]

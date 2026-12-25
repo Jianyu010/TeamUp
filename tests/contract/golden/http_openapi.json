@@ -7334,15 +7334,22 @@
           "title": "Visibility"
         },
         "visible_to": {
-          "items": {
-            "maxLength": 64,
-            "minLength": 3,
-            "type": "string"
-          },
-          "maxItems": 50,
-          "title": "Visible To",
-          "type": "array",
-          "uniqueItems": true
+          "anyOf": [
+            {
+              "items": {
+                "maxLength": 64,
+                "minLength": 3,
+                "type": "string"
+              },
+              "maxItems": 50,
+              "type": "array",
+              "uniqueItems": true
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Visible To"
         }
       },
       "required": [
@@ -7864,15 +7871,22 @@
           "type": "string"
         },
         "visible_to": {
-          "items": {
-            "maxLength": 64,
-            "minLength": 3,
-            "type": "string"
-          },
-          "maxItems": 50,
-          "title": "Visible To",
-          "type": "array",
-          "uniqueItems": true
+          "anyOf": [
+            {
+              "items": {
+                "maxLength": 64,
+                "minLength": 3,
+                "type": "string"
+              },
+              "maxItems": 50,
+              "type": "array",
+              "uniqueItems": true
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Visible To"
         }
       },
       "required": [

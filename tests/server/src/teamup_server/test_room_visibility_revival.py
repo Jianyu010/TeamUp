@@ -283,6 +283,36 @@ def test_a_fence_set_on_the_child_follows_it_into_the_successor_under_the_parent
     world.join(family.dave, successor)
 
 
+def test_an_account_deleted_after_closure_is_not_carried_into_the_successor(world: World) -> None:
+    family = _family(world)
+    world.core.disable_account("carol")
+
+    successor = _revive(world, family, family.bob_two)["successor_room_id"]
+
+    assert _listed(world, successor) == {"alice", "bobby", "dave"}
+    assert family.carol.member_id not in _invited(world, successor)
+
+
+def test_a_membership_kept_in_a_closed_child_opens_nothing_after_a_revoke(world: World) -> None:
+    family = _family(world)
+    child = f"/v1/rooms/{family.child}"
+    reads = (child, f"{child}/messages", f"{child}/members", f"{child}/board", f"{child}/visible-to")
+    open_before = [path for path in reads if world.get(family.dave, path).status_code == 200]
+    assert f"{child}/messages" in open_before and child in open_before
+
+    _revoke(world, family, family.dave)
+
+    # The membership row is still there; it no longer opens the room.
+    assert world.rows(
+        "SELECT COUNT(*) FROM room_members WHERE room_id = ? AND member_id = ?",
+        family.child, family.dave.member_id,
+    ) == [(1,)]
+    for path in reads:
+        assert world.get(family.dave, path).status_code == 404, path
+    for path in open_before:
+        assert world.get(family.carol, path).status_code == 200, path
+
+
 def test_a_server_without_its_ledger_refuses_to_revive_a_hidden_room(world: World) -> None:
     family = _family(world)
     world.ledger = False

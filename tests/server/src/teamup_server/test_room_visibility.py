@@ -94,7 +94,6 @@ def test_creation_names_more_accounts_and_never_needs_the_creator_named(world: W
         {"name": "Room", "visible_to": ["nobody-here"]},
         {"name": "Room", "visible_to": ["bobby", "bobby"]},
         {"name": "Room", "visible_to": "bobby"},
-        {"name": "Room", "visible_to": None},
         {"name": "Room", "visible_to": [7]},
         {"name": "Room", "visible_to": [f"user{n:03}" for n in range(51)]},
     ],
@@ -106,6 +105,28 @@ def test_a_bad_visible_to_creates_nothing(world: World, body: dict) -> None:
     assert response.status_code == 422, response.text
     assert world.rows("SELECT COUNT(*) FROM rooms") == rooms_before
     assert world.rows("SELECT COUNT(*) FROM room_visible_to") == [(0,)]
+
+
+def test_a_null_visible_to_is_the_same_as_leaving_it_out(world: World) -> None:
+    lead, *_ = _cast(world)
+    for extra in ({}, {"visibility": "public"}):
+        room = world.ok(lead, "POST", "/v1/rooms", {"name": "Room", "visible_to": None, **extra})
+        assert "visible_to_enabled" not in room and room["visibility"] == "public"
+    private = world.ok(lead, "POST", "/v1/rooms", {"name": "Room", "visible_to": None, "visibility": "private"})
+    assert "visible_to_enabled" not in private and private["visibility"] == "private"
+    world.ack(lead, private["room_id"])
+    child = world.ok(lead, "POST", f"/v1/rooms/{private['room_id']}/children", {
+        "name": "Side", "client_request_id": str(uuid4()), "visible_to": None,
+    })
+    assert "visible_to_enabled" not in child
+    assert world.rows("SELECT COUNT(*) FROM rooms WHERE visible_to_enabled = 1") == [(0,)]
+    # The durable command: a retry that spells the null out matches the original, both ways.
+    for first, second in (({}, {"visible_to": None}), ({"visible_to": None}, {})):
+        operation_id = str(uuid4())
+        created = _command(world, lead, operation_id, {"name": "Plain", **first})
+        assert created.status_code == 200 and "visible_to_enabled" not in created.text
+        retried = _command(world, lead, operation_id, {"name": "Plain", **second})
+        assert (retried.status_code, retried.json()) == (200, created.json())
 
 
 def test_a_disabled_account_cannot_be_named(world: World) -> None:
@@ -243,7 +264,7 @@ def test_members_without_the_authority_cannot_grant(world: World) -> None:
 def test_granting_needs_a_real_enabled_account(world: World) -> None:
     lead, *_ = _cast(world)
     room_id = world.hidden_room(lead)
-    world.core.create_account("erin", "a sufficiently long test password")
+    world.account("erin")
     world.core.disable_account("erin")
     for username in ("nobody-here", "erin", "x"):
         assert _grant(world, lead, room_id, username).status_code == 422
@@ -453,6 +474,13 @@ def test_trusting_an_account_lists_it(world: World) -> None:
     assert [(a["username"], a["source"]) for a in accounts] == [
         ("alice", "creator"), ("carol", "trusted_pool")
     ]
+    # The listing is on the record like any other grant.
+    logged = [json.loads(detail) for (detail,) in world.rows(
+        "SELECT detail FROM room_log WHERE room_id = ? AND kind = 'visible_to_granted'", room_id
+    )]
+    assert logged == [{
+        "owner_id": carol.account.owner_id, "by_owner_id": lead.account.owner_id, "source": "trusted_pool",
+    }]
     world.join(carol, room_id)
 
 
@@ -624,7 +652,8 @@ def test_disabling_the_creators_account_keeps_other_grants_and_their_attribution
 # --- Restart, retries and concurrency -------------------------------------------------
 
 
-def test_everything_survives_a_server_restart(world: World) -> None:
+def test_everything_survives_a_server_restart(tmp_path: Path) -> None:
+    world = World(tmp_path, composed=True)  # the Server as ``create_app`` wires it
     lead, bob, bob_two, carol = _cast(world)
     room_id = world.hidden_room(lead, visible_to=["bobby"])
     world.join(bob, room_id)
@@ -856,6 +885,16 @@ def test_a_closed_room_notice_is_withheld_from_an_account_revoked_before_closure
     assert world.rows(
         "SELECT acknowledged FROM room_control_notices WHERE notice_id = ?", notice_id
     ) == [(0,)]
+    # The purge deletes what was withheld and keeps what was served.
+    _lose_trusted_leadership(world, lead)
+    world.clock.advance(hours=24)
+    world.core.sweep_private_rooms()
+    owners = "SELECT member_id FROM room_control_notices WHERE room_id = ? AND kind = 'private_room_closed'"
+    assert sorted(world.rows(owners, room_id)) == sorted([(lead.member_id,), (bob.member_id,)])
+    world.clock.advance(hours=24, minutes=1)
+    world.core.sweep_private_rooms()
+    assert world.rows("SELECT purged_at IS NOT NULL FROM rooms WHERE room_id = ?", room_id) == [(1,)]
+    assert world.rows(owners, room_id) == [(lead.member_id,)]
 
 
 def test_both_capability_routes_advertise_room_visibility(world: World) -> None:
