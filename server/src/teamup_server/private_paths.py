@@ -70,9 +70,23 @@ class PrivatePathError(Exception):
             name = _account_name(self.account)
             if name:
                 who = f"{who} ({name})"
-            text += f" is owned by {who}" if self.owner else f" can be changed by {who}"
+            if self.owner:
+                text += f" is owned by {who}. {_OWNER_REMEDY}"
+            else:
+                text += f" can be changed by {who}. {_ENTRY_REMEDY}"
         return text
 
+
+# What an operator can do about a refused parent folder. TeamUp changes neither.
+_MOVE_REMEDY = "or move the storage to a folder whose parents all pass."
+_OWNER_REMEDY = (
+    "Give the folder a trusted owner (icacls <folder> /setowner <account>, from "
+    f"an elevated prompt), {_MOVE_REMEDY}"
+)
+_ENTRY_REMEDY = (
+    "Remove that account's right to change the folder (inspect it with icacls), "
+    f"{_MOVE_REMEDY}"
+)
 
 # The storage check runs several times for each write. It compares binary SIDs and
 # reads each ACL in one piece, because a Windows call per entry is slow under load.
@@ -157,10 +171,12 @@ def _acl_entries(raw: bytes) -> list[tuple[int, int, int, bytes]]:
 # Rights that let their holder replace a folder or what it holds: add a file,
 # add a subfolder, delete a child, delete, change the entries, take ownership.
 _DANGEROUS_ACCESS = 0x2 | 0x4 | 0x40 | 0x10000 | 0x40000 | 0x80000
-# The root of a drive is held to fewer of them (#767): delete a child, change
-# the entries, take ownership. Windows gives ordinary users the right to add
-# to a default root, which cannot replace a folder that is already there, and
-# the root of a volume cannot itself be deleted or renamed.
+# The root directory of a local volume is held to fewer of them (#767): delete
+# a child, change the entries, take ownership. Windows gives ordinary users
+# the right to add to a default root, which cannot replace a folder that is
+# already there, and the root directory of a volume cannot itself be deleted
+# or renamed. Any other root a path starts from, such as a subst letter or a
+# share, is an ordinary folder and gets the full list.
 _ROOT_DANGEROUS_ACCESS = 0x40 | 0x40000 | 0x80000
 # What Windows turns each generic right into when it checks access to a file
 # or folder: read, write, execute, all.
@@ -233,26 +249,49 @@ def _require_parent_owner(owner: bytes, account: bytes = b"") -> None:
         raise PrivatePathError("private_path_acl_unsafe", account=owner, owner=True)
 
 
-def _check_ancestry(path: PurePath, security, account: bytes) -> None:
+def _names_a_drive_letter(root: PurePath) -> bool:
+    """Whether a root is written as a plain drive letter, such as ``D:\\``."""
+    drive = root.drive
+    return len(drive) == 2 and drive[0].isascii() and drive[0].isalpha() and drive[1] == ":"
+
+
+def _is_root_of_a_volume(root: PurePath, is_volume) -> bool:
+    """Whether ``root`` is the root directory of a local volume.
+
+    ``is_volume`` asks Windows. Anything but a plain yes, a failure included,
+    means no, which gives the root the stricter rule.
+    """
+    if not _names_a_drive_letter(root):
+        return False
+    try:
+        return is_volume(root) is True
+    except (OSError, ValueError, TypeError, ctypes.ArgumentError):
+        return False
+
+
+def _check_ancestry(path: PurePath, security, account: bytes, is_volume) -> None:
     """Refuse ``path`` when a folder above it fails the parent rules.
 
     ``security`` gives the owner and the entries of a folder, and ``account``
     is the SID the process runs as. A refusal records the folder it is about.
 
-    The walk ends with the root of the drive, which is inspected too, by the
-    rule for a root (#767). A path that is not absolute ends at a folder that
-    is not a root, and that folder is not inspected.
+    The walk ends with the root, which is inspected too (#767). A root gets
+    the rule for the root of a volume only when it is written as a drive
+    letter and ``is_volume`` says that Windows has a volume mounted there;
+    every other root is judged like any folder. A path that is not absolute
+    ends at a folder that is not a root, and that folder is not inspected.
     """
     parent = path.parent
     while True:
         is_root = parent == parent.parent
         if is_root and not parent.root:
             return
+        refused = _DANGEROUS_ACCESS
+        if is_root and _is_root_of_a_volume(parent, is_volume):
+            refused = _ROOT_DANGEROUS_ACCESS
         try:
             owner, entries = security(parent)
-            _require_parent_acl(
-                entries, account, _ROOT_DANGEROUS_ACCESS if is_root else _DANGEROUS_ACCESS
-            )
+            _require_parent_acl(entries, account, refused)
             _require_parent_owner(owner, account)
         except PrivatePathError as failure:
             failure.folder = str(parent)
@@ -458,6 +497,10 @@ if sys.platform == "win32":
     _kernel32.GetCurrentProcess.restype = wintypes.HANDLE
     _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     _kernel32.LocalFree.argtypes = [wintypes.HANDLE]
+    _kernel32.GetVolumeNameForVolumeMountPointW.argtypes = [
+        wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD,
+    ]
+    _kernel32.GetVolumeNameForVolumeMountPointW.restype = wintypes.BOOL
     _kernel32.GetFileAttributesW.argtypes = [wintypes.LPWSTR]
     # Without this the failure value 0xFFFFFFFF comes back as a signed -1 (#739).
     _kernel32.GetFileAttributesW.restype = wintypes.DWORD
@@ -583,8 +626,17 @@ if sys.platform == "win32":
         finally:
             _kernel32.LocalFree(descriptor)
 
+    def _is_volume_root(root: Path) -> bool:
+        """Whether Windows has a volume mounted at ``root``.
+
+        False for a subst letter, a mapped network drive and a share, which
+        are folders under another name.
+        """
+        name = ctypes.create_unicode_buffer(64)
+        return bool(_kernel32.GetVolumeNameForVolumeMountPointW(str(root), name, 64))
+
     def _windows_ancestry(path: Path) -> None:
-        _check_ancestry(Path(path), _parent_security, _current_sid())
+        _check_ancestry(Path(path), _parent_security, _current_sid(), _is_volume_root)
 
     def _windows_handle_info(handle) -> _BY_HANDLE_FILE_INFORMATION:
         info = _BY_HANDLE_FILE_INFORMATION()

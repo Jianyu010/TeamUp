@@ -1835,13 +1835,23 @@ def test_a_refusal_names_its_cause_only_when_asked():
         "private_path_acl_unsafe: folder C:\\Data can be changed by S-1-5-4"
     )
     if sys.platform != "win32":
-        assert described.endswith("S-1-5-4")
+        assert described == (
+            "private_path_acl_unsafe: folder C:\\Data can be changed by S-1-5-4. "
+            "Remove that account's right to change the folder (inspect it with "
+            "icacls), or move the storage to a folder whose parents all pass."
+        )
 
     with pytest.raises(PrivatePathError) as caught:
         private_paths._require_parent_owner(USERS, ACCOUNT)
     caught.value.folder = "C:\\Data"
     assert caught.value.describe().startswith(
         "private_path_acl_unsafe: folder C:\\Data is owned by S-1-5-32-545"
+    )
+    # Each cause ends with what the operator can do about it.
+    assert caught.value.describe().endswith(
+        ". Give the folder a trusted owner (icacls <folder> /setowner <account>, "
+        "from an elevated prompt), or move the storage to a folder whose parents "
+        "all pass."
     )
 
     # A refusal with a folder and no account names the folder alone.
@@ -2301,7 +2311,9 @@ def test_provision_and_verify_name_the_folder_and_account_that_refuse(tmp_path, 
     assert str(failure.value) == "private_path_acl_unsafe"
     assert failure.value.folder == str(parent)
     name = private_paths._account_name(private_paths._sid_bytes("S-1-5-4"))
-    assert name and failure.value.describe().endswith(f"S-1-5-4 ({name})")
+    assert name and f"S-1-5-4 ({name}). Remove that account's right" in (
+        failure.value.describe()
+    )
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows ACL")
@@ -2483,13 +2495,22 @@ ROOT_TOLERATED = {
 SAFE_FOLDER = (ADMINISTRATORS, (_ace(0, 0x3, FULL, ADMINISTRATORS),))
 
 
-def _walk(path, folders=None, account=ACCOUNT):
+def _walk(path, folders=None, account=ACCOUNT, volume=True, asked=None):
     """Walk the folders above a Windows path; the folders read, and the refusal.
 
     ``folders`` gives the owner and entries of the folders that matter; any
     other folder belongs to Administrators and grants nothing to anyone else.
+    ``volume`` is what Windows answers when asked whether a root is a volume,
+    or an exception it fails with; ``asked`` collects the roots it is asked about.
     """
     read = []
+
+    def is_volume(root):
+        if asked is not None:
+            asked.append(str(root))
+        if isinstance(volume, BaseException):
+            raise volume
+        return volume
 
     def security(folder):
         read.append(str(folder))
@@ -2497,7 +2518,7 @@ def _walk(path, folders=None, account=ACCOUNT):
         return owner, private_paths._acl_entries(_acl(*aces))
 
     try:
-        private_paths._check_ancestry(PureWindowsPath(path), security, account)
+        private_paths._check_ancestry(PureWindowsPath(path), security, account, is_volume)
     except PrivatePathError as failure:
         return read, failure
     return read, None
@@ -2656,7 +2677,9 @@ def test_a_root_that_cannot_be_read_is_refused_as_any_folder_is():
 
     for path in ("D:\\TeamUp", "D:\\Data\\TeamUp"):
         with pytest.raises(PrivatePathError) as failure:
-            private_paths._check_ancestry(PureWindowsPath(path), security, ACCOUNT)
+            private_paths._check_ancestry(
+                PureWindowsPath(path), security, ACCOUNT, lambda root: True
+            )
         assert failure.value.category == "private_path_acl_unavailable"
         assert failure.value.folder == "D:\\"
 
@@ -2771,6 +2794,71 @@ def test_only_access_denied_is_tried_again(tmp_path, monkeypatch, error):
     assert outcome.__notes__ == [f"winerror={error}"]
 
 
+# A root gets the looser rule only when it is the root directory of a volume.
+ADD_TO_ROOT = (_ace(0, 0, 0x4, _sid("S-1-5-11")),)
+NOT_VOLUMES = {
+    "share": "\\\\host\\share\\",
+    "long-form-letter": "\\\\?\\D:\\",
+    "long-form-share": "\\\\?\\UNC\\host\\share\\",
+    "device": "\\\\.\\D:\\",
+    "no-drive": "\\",
+}
+
+
+@pytest.mark.parametrize("answer", [
+    False, None, 0, 1, "yes", OSError(1, "failed"), ValueError("bad"),
+    TypeError("bad"),
+], ids=["no", "nothing", "zero", "one", "text", "os-error", "value-error", "type-error"])
+def test_a_root_is_a_volume_only_when_windows_plainly_says_so(answer):
+    # Windows not answering, or failing, gives the root the stricter rule.
+    asked = []
+    read, failure = _walk(
+        "D:\\TeamUp", {"D:\\": (ADMINISTRATORS, ADD_TO_ROOT)}, volume=answer, asked=asked
+    )
+    assert (read, asked) == (["D:\\"], ["D:\\"])
+    assert failure is not None and failure.category == "private_path_acl_unsafe"
+    assert (failure.folder, failure.account) == ("D:\\", _sid("S-1-5-11"))
+    # The same root passes once Windows says it is a volume.
+    assert _walk("D:\\TeamUp", {"D:\\": (ADMINISTRATORS, ADD_TO_ROOT)})[1] is None
+
+
+@pytest.mark.parametrize("right", ROOT_TOLERATED)
+def test_a_letter_that_is_not_a_volume_may_not_let_others_add_to_it(right):
+    # A subst letter or a mapped drive: a folder under another name, which a
+    # holder of delete can rename.
+    grant = _ace(0, 0, ROOT_TOLERATED[right], _sid("S-1-5-11"))
+    _, failure = _walk("D:\\TeamUp", _root(grant), volume=False)
+    assert failure is not None and failure.category == "private_path_acl_unsafe"
+    assert failure.folder == "D:\\"
+    assert _walk("D:\\TeamUp", _root(), volume=False) == (["D:\\"], None)
+
+
+@pytest.mark.parametrize("name", NOT_VOLUMES)
+@pytest.mark.parametrize("right", [*ROOT_TOLERATED, *ROOT_REFUSED])
+def test_a_root_without_a_plain_drive_letter_is_judged_as_any_folder(name, right):
+    root = NOT_VOLUMES[name]
+    assert PureWindowsPath(root + "TeamUp").parent == PureWindowsPath(root)
+    mask = {**ROOT_TOLERATED, **ROOT_REFUSED}[right]
+    asked = []
+    folders = {root: (ADMINISTRATORS, (_ace(0, 0, mask, _sid("S-1-5-11")),))}
+    read, failure = _walk(root + "TeamUp", folders, asked=asked)
+    # Windows is not even asked: whatever it answered, such a root is not
+    # known to be one that cannot be renamed.
+    assert (read, asked) == ([root], [])
+    assert failure is not None and failure.category == "private_path_acl_unsafe"
+    assert failure.folder == root
+    assert _walk(root + "TeamUp\\teamup.sqlite3") == ([root + "TeamUp", root], None)
+
+
+@pytest.mark.parametrize("letter", ["C", "d", "Z"])
+def test_windows_is_asked_about_a_root_with_a_plain_drive_letter_only(letter):
+    asked = []
+    root = f"{letter}:\\"
+    assert _walk(root + "Data\\TeamUp", {root: (ADMINISTRATORS, ADD_TO_ROOT)},
+                 asked=asked) == ([root + "Data", root], None)
+    assert asked == [root]
+
+
 def _security_text(folder):
     """The owner and every entry of a real folder, for the test log."""
     owner, entries = private_paths._parent_security(folder)
@@ -2781,18 +2869,24 @@ def _security_text(folder):
     return f"owner {private_paths._sid_text(owner)}; entries {listed}"
 
 
-def _root_rule(folder):
-    """Judge a real folder by the rule for the root of a drive."""
-    owner, entries = private_paths._parent_security(folder)
-    account = private_paths._current_sid()
-    private_paths._require_parent_acl(
-        entries, account, private_paths._ROOT_DANGEROUS_ACCESS
-    )
-    private_paths._require_parent_owner(owner, account)
+def _verdict(folder, refused):
+    """How one list of refused rights judges the entries of a real folder."""
+    try:
+        private_paths._require_parent_acl(
+            private_paths._parent_security(folder)[1], private_paths._current_sid(),
+            refused,
+        )
+    except PrivatePathError as failure:
+        if failure.account:
+            return f"refuses {private_paths._sid_text(failure.account)}"
+        return "refuses"
+    return "accepts the entries"
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows ACL")
-def test_the_real_roots_of_the_drives_in_use_are_inspected_and_pass(tmp_path, request):
+def test_the_real_roots_of_the_drives_in_use_are_inspected_and_pass(
+    tmp_path, request, monkeypatch
+):
     # Nothing is created or changed in a root; they are only read.
     system = Path(Path(os.environ.get("SystemRoot", "C:\\Windows")).anchor)
     temporary = Path(tmp_path.anchor)
@@ -2801,32 +2895,45 @@ def test_the_real_roots_of_the_drives_in_use_are_inspected_and_pass(tmp_path, re
     for root in map(Path, os.listdrives()):
         # What each drive of this machine carries, and how both rules judge it.
         try:
-            text = _security_text(root)
-            verdicts = []
-            for name, refused in (
-                ("root rule", private_paths._ROOT_DANGEROUS_ACCESS),
-                ("ancestor rule", private_paths._DANGEROUS_ACCESS),
-            ):
-                try:
-                    private_paths._require_parent_acl(
-                        private_paths._parent_security(root)[1],
-                        private_paths._current_sid(), refused,
-                    )
-                    verdicts.append(f"{name} accepts the entries")
-                except PrivatePathError as failure:
-                    verdicts.append(
-                        f"{name} refuses {private_paths._sid_text(failure.account)}"
-                        if failure.account else f"{name} refuses"
-                    )
-            _report(request, str(root), f"{text}; {'; '.join(verdicts)}")
+            _report(request, str(root), (
+                f"volume {private_paths._is_volume_root(root)}; {_security_text(root)}; "
+                f"root rule {_verdict(root, private_paths._ROOT_DANGEROUS_ACCESS)}; "
+                f"ancestor rule {_verdict(root, private_paths._DANGEROUS_ACCESS)}"
+            ))
         except PrivatePathError as failure:
             _report(request, str(root), f"not readable: {failure.category}")
-    # The system drive, and the drive these tests keep their files on, pass.
+    assert private_paths._is_volume_root(system), (
+        f"Windows does not report the system drive root {system} as a volume. The "
+        "volume detection has a false negative: the stricter rule would then refuse "
+        "every default install, because a default system root lets users add folders."
+    )
+    assert private_paths._is_volume_root(temporary), (
+        f"Windows does not report {temporary}, the root these tests keep their files "
+        "under, as a volume"
+    )
+    # The tolerated case on a true volume root, read only: the system root
+    # holds an entry that any other folder is refused for, and passes as a root.
+    assert _verdict(system, private_paths._DANGEROUS_ACCESS).startswith("refuses"), (
+        f"the system root {system} grants ordinary users nothing here, so this "
+        "machine does not exercise what the root rule tolerates"
+    )
     for root in {system, temporary}:
-        _root_rule(root)
+        assert _verdict(root, private_paths._ROOT_DANGEROUS_ACCESS) == "accepts the entries"
+        private_paths._require_parent_owner(
+            private_paths._parent_security(root)[0], private_paths._current_sid()
+        )
         # A private root directly under the drive root has the root as its
         # only ancestor.
         private_paths._windows_ancestry(root / "TeamUp-Server")
+    # The same system root, reached by a path without a drive letter, is not
+    # known to be a volume and gets the stricter rule.
+    with monkeypatch.context() as patch:
+        patch.chdir(system)
+        with pytest.raises(PrivatePathError) as failure:
+            private_paths._windows_ancestry(Path("\\TeamUp-Server"))
+    assert (failure.value.category, failure.value.folder) == (
+        "private_path_acl_unsafe", "\\"
+    )
     # The whole chain above a folder of this test, the root included.
     read = []
     real = private_paths._parent_security
@@ -2836,17 +2943,18 @@ def test_the_real_roots_of_the_drives_in_use_are_inspected_and_pass(tmp_path, re
         return real(folder)
 
     private_paths._check_ancestry(
-        tmp_path / "private", security, private_paths._current_sid()
+        tmp_path / "private", security, private_paths._current_sid(),
+        private_paths._is_volume_root,
     )
     assert read[0] == tmp_path and read[-1] == temporary
     assert read == [tmp_path, *tmp_path.parents]
 
 
 def _as_a_drive(folder):
-    """Give ``folder`` a drive letter of its own, so that it is read as a root.
+    """Give ``folder`` a drive letter of its own with ``subst``; the new root.
 
-    ``subst`` needs no privilege and lasts until it is removed. Returns the
-    root of the new drive.
+    ``subst`` needs no privilege and lasts until it is removed. The letter is
+    not a volume: it is the folder under another name.
     """
     for letter in "ZYXWVUTSRQPONMLKJIHG":
         if os.path.exists(f"{letter}:\\"):
@@ -2870,7 +2978,12 @@ def _remove_drive(root):
 
 @pytest.fixture
 def drive(tmp_path):
-    """A folder of this test that is also the root of a drive, and that root."""
+    """A folder of this test that also has a drive letter, and the root of that letter.
+
+    This proves that the root of a path is read with the real calls, and that
+    a letter which is not a volume gets the stricter rule. It proves nothing
+    about what a true volume root tolerates; the system drive does that.
+    """
     folder = tmp_path / "volume"
     folder.mkdir()
     safe = f"D:P(A;OICI;FA;;;{private_paths._current_sid_string()})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
@@ -2879,6 +2992,10 @@ def drive(tmp_path):
     try:
         assert root == root.parent and root.is_dir()
         assert (root / "private").parent == root
+        assert not private_paths._is_volume_root(root), (
+            "Windows reports a subst letter as a volume, so the looser rule would "
+            "apply to a folder that can be renamed"
+        )
         yield folder, root, safe
     finally:
         _remove_drive(root)
@@ -2887,16 +3004,17 @@ def drive(tmp_path):
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows ACL")
 @pytest.mark.parametrize(
-    "mask", [0x40, 0x40000, 0x80000, FULL],
-    ids=["delete-child", "write-dac", "write-owner", "full"],
+    "mask", [0x40, 0x40000, 0x80000, FULL, 0x2, 0x4, 0x10000],
+    ids=["delete-child", "write-dac", "write-owner", "full", "add-file",
+         "add-subfolder", "delete"],
 )
 @pytest.mark.parametrize("group", ["S-1-1-0", "S-1-5-11", "S-1-5-32-545"])
-def test_a_real_drive_root_is_refused_for_each_right_to_move_what_is_in_it(
+def test_a_real_root_that_is_not_a_volume_is_refused_for_each_right_to_change_it(
     drive, mask, group
 ):
     folder, root, safe = drive
     private = root / "private"
-    # The folder is the root of its drive: it is the only folder read.
+    # The folder is the root of its letter: it is the only folder read.
     assert not _ancestry_refused(private)
     _set_dacl(folder, f"{safe}(A;;{mask:#x};;;{group})")
     assert _stored(folder, group) == [(0, mask)], "the entry was not stored"
@@ -2917,25 +3035,16 @@ def test_a_real_drive_root_is_refused_for_each_right_to_move_what_is_in_it(
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows ACL")
-@pytest.mark.parametrize("entries", [
-    "(A;;0x4;;;AU)(A;OICIIO;GRGWGXSD;;;AU)(A;OICI;0x1200a9;;;BU)",
-    "(A;OICI;0x1301bf;;;AU)(A;OICI;0x1200a9;;;BU)",
-    "(A;;0x2;;;BU)(A;;0x4;;;BU)(A;;0x10000;;;BU)(A;;0x1200a9;;;WD)",
-], ids=["system-drive", "data-volume", "each-tolerated-right"])
-def test_a_real_drive_root_may_let_others_add_to_it_and_no_other_folder_may(
-    drive, entries
-):
+def test_storage_works_under_a_real_root_that_is_read_as_one(drive):
     folder, root, safe = drive
-    _set_dacl(folder, f"{safe}{entries}")
-    # Some of these entries hold a right that an ordinary parent is refused for.
-    stored = _dacl_entries(folder)
-    assert len(stored) > 3
-    assert any(
-        private_paths._file_rights(mask) & private_paths._DANGEROUS_ACCESS
-        and sid not in (private_paths._current_sid(), _sid("S-1-5-18"), ADMINISTRATORS)
-        for _, _, mask, sid in stored
-    )
-    # As the root of a drive the folder is accepted, and storage works in it.
+    # With the entries of a default system drive the letter is refused, because
+    # it is not a volume; a true volume root passes with them.
+    _set_dacl(folder, f"{safe}(A;;0x4;;;AU)(A;OICIIO;GRGWGXSD;;;AU)(A;OICI;0x1200a9;;;BU)")
+    with pytest.raises(PrivatePathError) as failure:
+        create_private_directory(root / "private")
+    assert failure.value.category == "private_path_acl_unsafe"
+    assert failure.value.folder == str(root)
+    _set_dacl(folder, safe)
     private = create_private_directory(root / "private")
     require_private(private)
     database = private / "teamup.sqlite3"
@@ -2944,12 +3053,16 @@ def test_a_real_drive_root_may_let_others_add_to_it_and_no_other_folder_may(
         storage.verify()
     finally:
         storage.close()
-    # Reached by its own path the same folder is an ordinary parent, and is
-    # refused as before.
+    # The cause, as verify prints it, ends with the remedy.
+    _set_dacl(folder, f"{safe}(A;;0x40;;;WD)")
     with pytest.raises(PrivatePathError) as failure:
-        private_paths._windows_ancestry(folder / "private")
-    assert failure.value.category == "private_path_acl_unsafe"
-    assert failure.value.folder == str(folder)
+        require_private(private)
+    assert failure.value.describe().startswith(
+        f"private_path_acl_unsafe: folder {root} can be changed by S-1-1-0"
+    )
+    assert failure.value.describe().endswith(
+        "or move the storage to a folder whose parents all pass."
+    )
 
 
 def _hold_delete_pending(path):
