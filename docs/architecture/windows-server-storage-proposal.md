@@ -181,11 +181,63 @@ Before the owner and trusted-account rules such a tree passed the ancestor
 check and was reported as `private_path_owner_mismatch`; both categories
 refuse it, and `verify` names the folder and the account.
 
-The root of the drive is never inspected, neither its owner nor its entries.
-This is a known limit: a private root directly under a drive root gets no
-ancestor check at all, and a drive root that lets other accounts delete or
-rename its children is not detected for any path on that drive. An ancestor
-with no DACL is refused:
+**The root of the drive has a rule of its own**
+([#767](https://github.com/Jianyu010/TeamUp/issues/767)). The root is the last
+ancestor of every path on its drive, and it is inspected like the others: its
+owner, its entries, and the refusals below for a missing DACL, an unreadable
+one and a reparse point. Only the list of rights differs. The rule for an
+ancestor cannot be applied to a root unchanged, because Windows itself lets
+ordinary users add to one: the root of the system drive gives Authenticated
+Users "add a subfolder", and Modify on what is created there. The ancestor
+rule would therefore refuse every path on the system drive of every machine.
+The roots of other volumes carry similar entries; the Windows tests print what
+the roots of the machine they run on really carry.
+What has to hold at the root is narrower: nobody outside the trusted accounts
+may move or remove the folder that is already there, or rewrite the root's
+protection.
+
+- **Refused at the root**, for an account that is not trusted: delete a child
+  (`0x40`), change the entries (`0x40000`) and take ownership (`0x80000`), and
+  so `GENERIC_ALL` and full control, which include them. Delete-a-child on a
+  folder lets its holder rename or delete anything directly in it, whatever
+  the child's own entries say, so the first folder on the path could be moved
+  aside and another put in its place. The other two let their holder grant
+  themselves that right. This is the state of a volume whose root was opened
+  up, for example `Everyone:(OI)(CI)(F)` on a legacy or removable NTFS volume.
+- **Owner.** The same rule as for any ancestor: the account the process runs
+  as, `SYSTEM`, `Administrators` or `TrustedInstaller`. An owner may rewrite
+  the entries whatever they say.
+- **Tolerated at the root only**: add a file (`0x2`), add a subfolder (`0x4`)
+  and delete (`0x10000`), and so `GENERIC_WRITE` and Modify (`0x1301BF`), which
+  hold no right from the refused list. Adding a name cannot replace a folder
+  that exists, since Windows refuses a second entry with the same name. A
+  folder that another account planted before the private root was made is
+  caught lower down: `provision` creates the root exclusively and fails if
+  the name is taken, and every folder below the drive root is still held to
+  the full ancestor rule (trusted owner, no change right for anyone else) or,
+  for the private root itself, to the owner-only rule. Delete on the root is
+  the right to delete the root folder itself, and Windows does not delete or
+  rename the root of a volume.
+- **Everything else is as for an ancestor.** The same trusted accounts, each
+  entry judged alone, a conditional grant counted as a grant, deny entries
+  ignored, an unknown entry type refused, and an inherit-only entry counted
+  like any other. Counting inherit-only entries is stricter than the argument
+  above needs, and no default root carries an inherit-only entry that gives an
+  untrusted account one of the three refused rights, so no exception is made
+  for them.
+
+Before this rule the root was never inspected, neither its owner nor its
+entries: a private root directly under a drive root got no ancestor check at
+all, and a root that lets other accounts rename its children went unnoticed
+for every path on the drive. Limits that remain: the rule looks at whatever
+the path's drive letter or share names. A letter made with `subst`, or mapped
+to a network share, is treated as a drive root, and the folder behind it and
+that folder's own ancestors are not looked up. A volume mounted in a folder is
+never reached, because the mount point is a reparse point and is refused as
+one. A path that is not absolute has no root to inspect and is checked up to
+its first component only, as before.
+
+An ancestor, the root included, with no DACL is refused:
 as `private_path_acl_unavailable` when Windows returns no DACL at all, and as
 `private_path_acl_unsafe` when the descriptor says none is present. An
 ancestor that is missing, or whose attributes or DACL cannot be read, is
@@ -227,11 +279,15 @@ Checks run before every SQLite open, before the first statement, before a write
 begins and immediately before COMMIT inside the rollback scope. A failure rolls
 back; no check after COMMIT may turn a committed write into an error. Sidecars
 are verified before open, and a newly created sidecar must inherit the private
-parent. A sidecar that vanishes or is delete-pending is treated as absent. On a
-volume without POSIX delete semantics, a delete-pending sidecar can still exist
-under its name and make the open fail with access denied; that path fails
-storage closed. This fail-closed behavior is an accepted NTFS assumption, not a
-recovery guarantee.
+parent. A sidecar that vanishes or is delete-pending is treated as absent. A
+sidecar deleted without POSIX delete semantics while another handle still has
+it open stays visible under its name, and opening it fails with access denied
+until that handle closes. The open is retried for at most one second
+(`SIDECAR_RETRY_SECONDS`, [#630](https://github.com/Jianyu010/TeamUp/issues/630)):
+a name that goes away in that time counts as absent, and one that is still
+refused afterwards fails storage closed as `private_path_type`. Any other
+failure to open is not retried. This fail-closed behavior is an accepted NTFS
+assumption, not a recovery guarantee.
 
 ### Held connection while serving
 
