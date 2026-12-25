@@ -362,7 +362,8 @@ def test_a_profile_path_that_is_not_absolute_is_refused_and_writes_nothing(monke
     with short_socket_dir() as directory, patch("teamup_client._server_settings._probe") as probe:
         monkeypatch.chdir(directory)
         try:
-            for config in ("~teamup-no-such-user/client.json", "relative/client.json"):
+            # The last name cannot be encoded, so looking it up fails with a ValueError.
+            for config in ("~teamup-no-such-user/client.json", "relative/client.json", "~\ud800/client.json"):
                 for op in ("test", "create", "setup"):
                     request = {"op": op, "provider": "http", "values": {"url": "http://127.0.0.1:8765"},
                                "config": config, "first_run": True}
