@@ -17,7 +17,7 @@ import time
 from contextlib import contextmanager
 from ctypes import wintypes
 from functools import cache
-from pathlib import Path
+from pathlib import Path, PurePath
 from uuid import uuid4
 
 FIRST_SETUP_MARKER = ".teamup-first-setup"
@@ -47,8 +47,10 @@ class PrivatePathError(Exception):
     """A stable private-path refusal. The message is a category, not a path.
 
     A refused Windows parent folder also records its cause: ``folder``, and for
-    an owner or an entry the binary SID in ``account``. Only ``describe`` puts
-    them into text, and only ``provision`` and ``verify`` print that.
+    an owner or an entry the binary SID in ``account``. ``strict_root`` marks a
+    root that is not known to be a volume, and ``volume_error`` is the Windows
+    error of an unanswered volume query. Only ``describe`` puts them into text,
+    and only ``provision`` and ``verify`` print that.
     """
 
     def __init__(self, category: str, *, account: bytes = b"", owner: bool = False):
@@ -58,6 +60,8 @@ class PrivatePathError(Exception):
         self.folder = ""
         self.account = account
         self.owner = owner
+        self.strict_root = False
+        self.volume_error: int | None = None
         super().__init__(category)
 
     def describe(self) -> str:
@@ -71,8 +75,36 @@ class PrivatePathError(Exception):
             if name:
                 who = f"{who} ({name})"
             text += f" is owned by {who}" if self.owner else f" can be changed by {who}"
+        if self.volume_error is not None:
+            return (
+                f"{text}. Windows did not say whether this root is a local volume "
+                f"(error {self.volume_error})."
+            )
+        if self.category != "private_path_acl_unsafe":
+            return text
+        if self.strict_root:
+            return f"{text}. {_STRICT_ROOT_REMEDY}"
+        if self.account:
+            return f"{text}. {_OWNER_REMEDY if self.owner else _ENTRY_REMEDY}"
         return text
 
+
+# What an operator can do about a refused parent folder. TeamUp changes neither.
+_OWNER_REMEDY = (
+    "Move the storage to a folder whose parents all pass, or give this folder a "
+    "trusted owner from an elevated prompt: icacls <folder> /setowner *S-1-5-32-544"
+)
+_ENTRY_REMEDY = (
+    "Move the storage to a folder whose parents all pass. Removing that account's "
+    "right instead can lock others out of the folder; read "
+    "docs/modules/server-backup.md first."
+)
+# The entry named here may be one that Windows puts on every system drive.
+_STRICT_ROOT_REMEDY = (
+    "This root was not recognised as a local volume, so a stricter rule applies. "
+    "Write the path in full with the drive letter of a local volume, or move the "
+    "storage to one. Do not change the permissions of this root."
+)
 
 # The storage check runs several times for each write. It compares binary SIDs and
 # reads each ACL in one piece, because a Windows call per entry is slow under load.
@@ -157,6 +189,13 @@ def _acl_entries(raw: bytes) -> list[tuple[int, int, int, bytes]]:
 # Rights that let their holder replace a folder or what it holds: add a file,
 # add a subfolder, delete a child, delete, change the entries, take ownership.
 _DANGEROUS_ACCESS = 0x2 | 0x4 | 0x40 | 0x10000 | 0x40000 | 0x80000
+# The root directory of a local volume is held to fewer of them (#767): delete
+# a child, change the entries, take ownership. Windows gives ordinary users
+# the right to add to a default root, which cannot replace a folder that is
+# already there, and the root directory of a volume cannot itself be deleted
+# or renamed. Any other root a path starts from, such as a subst of a folder or
+# a share, is an ordinary folder and gets the full list.
+_ROOT_DANGEROUS_ACCESS = 0x40 | 0x40000 | 0x80000
 # What Windows turns each generic right into when it checks access to a file
 # or folder: read, write, execute, all.
 _GENERIC_FILE_RIGHTS = (
@@ -193,11 +232,14 @@ def _file_rights(mask: int) -> int:
 
 
 def _require_parent_acl(
-    entries: list[tuple[int, int, int, bytes]], account: bytes = b""
+    entries: list[tuple[int, int, int, bytes]],
+    account: bytes = b"",
+    refused: int = _DANGEROUS_ACCESS,
 ) -> None:
     """Refuse a parent folder that an account outside the trusted ones may change.
 
-    ``account`` is the SID the process runs as. Each entry is judged alone. A
+    ``account`` is the SID the process runs as, and ``refused`` the rights that
+    count as changing the folder. Each entry is judged alone. A
     condition is not evaluated, so a conditional grant counts as a grant, and a
     deny entry never excuses one. An inherit-only entry counts too: it applies
     to folders created here later. An entry of a type this module does not know
@@ -208,7 +250,7 @@ def _require_parent_acl(
             if (
                 sid != account
                 and sid not in _TRUSTED_SIDS
-                and _file_rights(mask) & _DANGEROUS_ACCESS
+                and _file_rights(mask) & refused
             ):
                 raise PrivatePathError("private_path_acl_unsafe", account=sid)
         elif kind not in _NOT_GRANTING_ACE_TYPES:
@@ -223,6 +265,119 @@ def _require_parent_owner(owner: bytes, account: bytes = b"") -> None:
     """
     if owner != account and owner not in _TRUSTED_OWNERS:
         raise PrivatePathError("private_path_acl_unsafe", account=owner, owner=True)
+
+
+def _names_a_drive_letter(root: PurePath) -> bool:
+    """Whether a root is written as a plain drive letter, such as ``D:\\``."""
+    drive = root.drive
+    return len(drive) == 2 and drive[0].isascii() and drive[0].isalpha() and drive[1] == ":"
+
+
+# What Windows answers for a root that is not a mount point: a subst of a folder,
+# a mapped letter and a share, as seen on Windows Server 2025.
+_ERROR_INVALID_PARAMETER = 87
+
+
+def _volume_answer(found: bool, error: int) -> bool:
+    """Whether a root is a volume, from the result of asking Windows and its error.
+
+    An error that does not say "not a mount point" leaves the question open. It
+    refuses the path as an unreadable DACL does.
+    """
+    if found:
+        return True
+    if error == _ERROR_INVALID_PARAMETER:
+        return False
+    refusal = PrivatePathError("private_path_acl_unavailable")
+    refusal.volume_error = error
+    refusal.add_note(f"winerror={error}")
+    raise refusal
+
+
+def _is_root_of_a_volume(root: PurePath, is_volume) -> bool:
+    """Whether ``root`` is the root directory of a local volume.
+
+    ``is_volume`` asks Windows and answers yes or no. A failure to ask, or any
+    other answer, refuses the path.
+    """
+    if not _names_a_drive_letter(root):
+        return False
+    try:
+        answer = is_volume(root)
+    except (OSError, ValueError, TypeError, ctypes.ArgumentError) as exc:
+        raise PrivatePathError("private_path_acl_unavailable") from exc
+    if answer is not True and answer is not False:
+        raise PrivatePathError("private_path_acl_unavailable")
+    return answer
+
+
+def _check_ancestry(path: PurePath, security, account: bytes, is_volume) -> None:
+    """Refuse ``path`` when a folder above it fails the parent rules.
+
+    ``security`` gives the owner and the entries of a folder, and ``account``
+    is the SID the process runs as. A refusal records the folder it is about.
+
+    The walk ends with the root, which is inspected too (#767). A root gets
+    the rule for the root of a volume only when it is written as a drive
+    letter and ``is_volume`` says that Windows has a volume mounted there;
+    every other root is judged like any folder, and a refusal says that it was. A path that is not absolute
+    ends at a folder that is not a root, and that folder is not inspected.
+    """
+    parent = path.parent
+    while True:
+        is_root = parent == parent.parent
+        if is_root and not parent.root:
+            return
+        strict_root = False
+        try:
+            strict_root = is_root and not _is_root_of_a_volume(parent, is_volume)
+            refused = (
+                _ROOT_DANGEROUS_ACCESS if is_root and not strict_root else _DANGEROUS_ACCESS
+            )
+            owner, entries = security(parent)
+            _require_parent_acl(entries, account, refused)
+            _require_parent_owner(owner, account)
+        except PrivatePathError as failure:
+            failure.folder = str(parent)
+            failure.strict_root = strict_root
+            raise
+        if is_root:
+            return
+        parent = parent.parent
+
+
+_ERROR_FILE_NOT_FOUND = 2
+_ERROR_PATH_NOT_FOUND = 3
+_ERROR_ACCESS_DENIED = 5
+# What ``_open_sidecar`` returns for a sidecar that is gone; never a handle.
+_SIDECAR_ABSENT = object()
+
+
+def _open_sidecar(path: Path, open_sidecar, invalid):
+    """The handle of a sidecar, or ``_SIDECAR_ABSENT`` when it is gone.
+
+    ``open_sidecar`` returns a handle and the Windows error, and ``invalid`` is
+    the handle of a failed open. SQLite creates and deletes its sidecars while
+    other connections work. A sidecar being deleted refuses to open with
+    access denied while its name is still visible, so access denied is
+    retried for a short, bounded time (#630). Any other failure, and access
+    denied that outlasts the bound, still refuses the storage.
+    """
+    deadline = time.monotonic() + SIDECAR_RETRY_SECONDS
+    while True:
+        handle, error = open_sidecar(path)
+        if handle != invalid:
+            return handle
+        if error in (_ERROR_FILE_NOT_FOUND, _ERROR_PATH_NOT_FOUND):
+            return _SIDECAR_ABSENT
+        # A dangling link is still there, so it is refused like any other link.
+        if not os.path.lexists(path):
+            return _SIDECAR_ABSENT
+        if error != _ERROR_ACCESS_DENIED or time.monotonic() >= deadline:
+            refusal = PrivatePathError("private_path_type")
+            refusal.add_note(f"winerror={error}")
+            raise refusal
+        time.sleep(_SIDECAR_RETRY_PAUSE)
 
 
 def _posix_private(path: Path, *, directory: bool) -> None:
@@ -287,9 +442,6 @@ if sys.platform == "win32":
     _OPEN_EXISTING = 3
     _ERROR_FILE_EXISTS = 80
     _ERROR_ALREADY_EXISTS = 183
-    _ERROR_FILE_NOT_FOUND = 2
-    _ERROR_PATH_NOT_FOUND = 3
-    _ERROR_ACCESS_DENIED = 5
     _FILE_READ_ATTRIBUTES = 0x80
     _DELETE = 0x00010000
     _FILE_RENAME_INFORMATION_CLASS = 10
@@ -390,6 +542,10 @@ if sys.platform == "win32":
     _kernel32.GetCurrentProcess.restype = wintypes.HANDLE
     _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     _kernel32.LocalFree.argtypes = [wintypes.HANDLE]
+    _kernel32.GetVolumeNameForVolumeMountPointW.argtypes = [
+        wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD,
+    ]
+    _kernel32.GetVolumeNameForVolumeMountPointW.restype = wintypes.BOOL
     _kernel32.GetFileAttributesW.argtypes = [wintypes.LPWSTR]
     # Without this the failure value 0xFFFFFFFF comes back as a signed -1 (#739).
     _kernel32.GetFileAttributesW.restype = wintypes.DWORD
@@ -515,17 +671,20 @@ if sys.platform == "win32":
         finally:
             _kernel32.LocalFree(descriptor)
 
+    def _volume_query(root: Path) -> tuple[bool, int]:
+        """Ask Windows for the volume mounted at ``root``: found, and the error if not."""
+        name = ctypes.create_unicode_buffer(64)
+        ctypes.set_last_error(0)
+        if _kernel32.GetVolumeNameForVolumeMountPointW(str(root), name, 64):
+            return True, 0
+        return False, ctypes.get_last_error()
+
+    def _is_volume_root(root: Path) -> bool:
+        """Whether Windows has a volume mounted at ``root``."""
+        return _volume_answer(*_volume_query(root))
+
     def _windows_ancestry(path: Path) -> None:
-        parent = Path(path).parent
-        while parent != parent.parent:
-            try:
-                owner, entries = _parent_security(parent)
-                _require_parent_acl(entries, _current_sid())
-                _require_parent_owner(owner, _current_sid())
-            except PrivatePathError as failure:
-                failure.folder = str(parent)
-                raise
-            parent = parent.parent
+        _check_ancestry(Path(path), _parent_security, _current_sid(), _is_volume_root)
 
     def _windows_handle_info(handle) -> _BY_HANDLE_FILE_INFORMATION:
         info = _BY_HANDLE_FILE_INFORMATION()
@@ -635,26 +794,9 @@ if sys.platform == "win32":
         return handle, error
 
     def _windows_sidecar_private(path: Path) -> bool:
-        # SQLite creates and deletes its sidecars while other connections
-        # work. A sidecar being deleted refuses to open with access denied
-        # while its name is still visible, so access denied is retried for a
-        # short, bounded time (#630). Any other failure, and access denied that
-        # outlasts the bound, still refuses the storage.
-        deadline = time.monotonic() + SIDECAR_RETRY_SECONDS
-        while True:
-            handle, error = _windows_open_sidecar(path)
-            if handle != _INVALID_HANDLE_VALUE:
-                break
-            if error in (_ERROR_FILE_NOT_FOUND, _ERROR_PATH_NOT_FOUND):
-                return False
-            # A dangling link is still there, so it is refused like any other link.
-            if not os.path.lexists(path):
-                return False
-            if error != _ERROR_ACCESS_DENIED or time.monotonic() >= deadline:
-                refusal = PrivatePathError("private_path_type")
-                refusal.add_note(f"winerror={error}")
-                raise refusal
-            time.sleep(_SIDECAR_RETRY_PAUSE)
+        handle = _open_sidecar(path, _windows_open_sidecar, _INVALID_HANDLE_VALUE)
+        if handle is _SIDECAR_ABSENT:
+            return False
         try:
             try:
                 _windows_private_handle(handle, directory=False)
