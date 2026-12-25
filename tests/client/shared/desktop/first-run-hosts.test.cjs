@@ -31,15 +31,19 @@ function execFileStub(run) {
   return execFile;
 }
 
-async function start(t, name, platform, replacements, hold = null) {
+async function start(t, name, platform, replacements, hold = null, earlier = undefined) {
   const main = resolve(__dirname, "../../../../client", name, "desktop/main.cjs");
-  const directory = await mkdtemp(join(tmpdir(), "teamup-first-run-host-"));
+  const directory = earlier ?? await mkdtemp(join(tmpdir(), "teamup-first-run-host-"));
   t.after(() => rm(directory, {recursive: true, force: true}));
   const run = {directory, hold, launches: 0, published: false, now: 1_000_000, helper: [], restarts: 0, errors: []};
   const launch = () => { run.launches++; if (run.fails) throw new Error("the launcher failed"); if (run.hold) return new Promise(done => run.hold.push(done)); return {stdout: run.published ? address : setupAnswer}; };
   const helper = async input => {
     run.helper.push(input.op);
     if (input.op === "describe") return {providers};
+    if (input.op === "missing") {
+      run.asked = input;
+      return {state: "undecided"};
+    }
     if (input.op === "setup") {
       if (run.published) return {error: "profile_exists"};
       run.published = true;
@@ -269,6 +273,40 @@ for (const [label, ...host] of [["WSL", "windows-wsl", "win32", wsl], ["macOS", 
     t => lateAnswerIsIgnored(t, false, ...host));
   test(`the ${label} host ignores a late failure of a launch it replaced`,
     t => lateAnswerIsIgnored(t, true, ...host));
+}
+
+// A named connection is selected and its profile file is gone (#763).
+async function removesAMissingConnection(t, name, platform, replacements) {
+  const first = await start(t, name, platform, replacements);
+  const named = {op: "save", name: "Work", provider: "http", fields: draft.fields};
+  await first.send("/api/settings", {op: "list"});
+  assert.deepEqual(await (await first.send("/api/settings", named)).json(), {state: "switching"});
+  const reopen = async () => {
+    const run = await start(t, name, platform, replacements, null, first.directory);
+    run.list = await (await run.send("/api/settings", {op: "list"})).json();
+    return run;
+  };
+  const run = await reopen();
+  const id = run.list.active;
+  assert.deepEqual(run.list.profiles.map(row => row.name), ["Original TeamUp profile", "Work"]);
+  assert.equal((await (await run.send("/api/connection")).json()).state, "setup_required");
+  assert.deepEqual(await (await run.send("/api/settings", {op: "remove", id})).json(), {error: "profile_undecided"});
+  assert.equal(run.restarts, 0);
+  const yes = {op: "remove", id, confirm_undecided: true};
+  assert.deepEqual(await (await run.send("/api/settings", yes)).json(), {state: "switching"});
+  assert.deepEqual(Object.keys(run.asked), ["op", "config"]);
+  assert.match(run.asked.config, /profiles.[0-9a-f]{16}.client\.json$/);
+  await new Promise(done => setImmediate(done));
+  // relaunch and quit.
+  assert.equal(run.restarts, 2);
+  const after = await reopen();
+  assert.equal(after.list.active, "default");
+  assert.deepEqual(after.list.profiles.map(row => row.name), ["Original TeamUp profile"]);
+}
+
+for (const [label, ...host] of [["WSL", "windows-wsl", "win32", wsl], ["macOS", "macos", "darwin", macos]]) {
+  test(`the ${label} host removes the selected connection whose profile is gone and relaunches`,
+    t => removesAMissingConnection(t, ...host));
 }
 
 test("the WSL host reads the launcher's setup answer and asks the launcher again after the first-run save", async t => {
