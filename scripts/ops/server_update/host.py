@@ -138,7 +138,7 @@ def fsync_directory(path: Path) -> None:
         os.close(descriptor)
 
 
-def _digest(filename: Path) -> str:
+def file_digest(filename: Path) -> str:
     with filename.open("rb") as file:
         return hashlib.file_digest(file, "sha256").hexdigest()
 
@@ -242,7 +242,7 @@ class Host:
             LOGGER.warning("Host command for %s failed: %s", code, type(exc).__name__)
             raise HostFailure(code) from exc
 
-    def _down(self) -> bool:
+    def is_down(self) -> bool:
         try:
             with socket.create_connection(self.health_address, timeout=0.5):
                 return False
@@ -251,7 +251,7 @@ class Host:
 
     def stop(self) -> None:
         self._run(self.config.stop_command, code="service_stop_failed")
-        if not self._down():
+        if not self.is_down():
             raise HostFailure("service_stop_failed")
 
     def start(self) -> None:
@@ -419,10 +419,10 @@ class Host:
         )
 
     def arm_recovery_guard(self, job: dict) -> None:
-        self._check_guard_owner(job)
+        self.check_guard_owner(job)
         _write_text(self.recovery_guard, job["job_id"] + "\n")
 
-    def _check_guard_owner(self, job: dict) -> None:
+    def check_guard_owner(self, job: dict) -> None:
         if (
             entry_mode(self.recovery_guard) is not None
             and self.recovery_guard.read_text().strip() != job["job_id"]
@@ -436,7 +436,7 @@ class Host:
             raise ValueError("previous release or recovered database is unavailable")
 
     def release_recovery_guard(self, job: dict) -> None:
-        self._check_guard_owner(job)
+        self.check_guard_owner(job)
         self.check_prepared_recovery(job)
         self.recovery_guard.unlink(missing_ok=True)
         fsync_directory(self.recovery_guard.parent)
@@ -449,7 +449,7 @@ class Host:
             path,
             timeout_seconds=self.config.command_timeout_seconds,
         )
-        return _digest(path)
+        return file_digest(path)
 
     def restore_recovery_snapshot(self, job: dict) -> None:
         job_dir = self.config.state_dir / job["job_id"]

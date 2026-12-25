@@ -7,12 +7,10 @@ import subprocess
 import sys
 import tarfile
 import threading
-import traceback
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from io import BytesIO
-from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -897,37 +895,6 @@ FAILED_LOOKS = ("ELOOP", "EACCES", "EIO")
 
 class Interrupted(BaseException):
     """The worker dies here."""
-
-
-@pytest.fixture
-def every_case(tmp_path, monkeypatch):
-    """Run a check for every combination of values, and report each one that fails.
-
-    Each case has its own directory, and its patches are undone after it. These
-    are loops, not parameters, because the Windows policy lists every test ID.
-    """
-
-    def run(check, *, count, **values):
-        ran, failures = 0, []
-        for case in product(*values.values()):
-            arguments = dict(zip(values, case, strict=True))
-            folder = tmp_path / f"case-{ran}"
-            folder.mkdir()
-            try:
-                check(folder, **arguments)
-            except (Exception, Interrupted, pytest.fail.Exception):  # noqa: BLE001 - reported below
-                name = ", ".join(f"{key}={value!r}" for key, value in arguments.items())
-                failures.append((name, traceback.format_exc()))
-            finally:
-                monkeypatch.undo()
-            ran += 1
-        if failures:
-            names = "; ".join(name for name, _ in failures)
-            details = "\n".join(f"--- {name}\n{error}" for name, error in failures)
-            pytest.fail(f"{len(failures)} of {ran} cases failed: {names}\n{details}", pytrace=False)
-        assert ran == count
-
-    return run
 
 
 def test_a_guard_that_cannot_be_looked_at_is_not_taken_over(every_case, failed_look):
