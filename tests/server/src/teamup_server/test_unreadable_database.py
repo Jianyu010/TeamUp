@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import pytest
 from teamup_core import collaboration as core
 from teamup_server.collaboration import Collaboration, CollaborationError
+from teamup_server.private_paths import FIRST_SETUP_MARKER
 
 from tests._env import PROCESS_START_TIMEOUT, allow, minimal_env
 from tests._source import SERVER_PYTHONPATH
@@ -90,9 +91,11 @@ def state(database, *, guarded=False):
 
     Every shape comes from a database in WAL mode, so nothing may change in the
     file. The guarded read-only inspection may leave SQLite's shared index and
-    an empty WAL beside a database whose header it could read.
+    an empty WAL beside a database whose header it could read. On Windows the
+    ``tmp_path`` fixture plants the first-setup marker, which the Server
+    consumes at every start (server-backup.md, "Windows host"), refused or not.
     """
-    entries = set(os.listdir(database.parent))
+    entries = set(os.listdir(database.parent)) - {FIRST_SETUP_MARKER}
     wal = f"{database}-wal"
     if guarded and (not os.path.exists(wal) or not os.path.getsize(wal)):
         entries -= {f"{database.name}-wal", f"{database.name}-shm"}
@@ -224,10 +227,20 @@ def test_sqlite_may_merge_the_wal_into_a_wrong_file_of_database_size(tmp_path):
 
 
 def test_what_sqlite_cannot_open_or_remove_is_unreadable(tmp_path):
+    # Not a regular file: refused by its type, before any open, with no path.
     directory = tmp_path / "directory" / "teamup.sqlite3"
     directory.mkdir(parents=True)
-    assert cause(directory) == sqlite3.SQLITE_CANTOPEN
+    with pytest.raises(CollaborationError) as refused:
+        Collaboration(directory, {})
+    assert (str(refused.value), refused.value.__cause__) == ("database_unreadable", None)
     assert os.listdir(directory) == []
+    assert os.listdir(directory.parent) == [directory.name]
+    if hasattr(os, "mkfifo"):
+        pipe = tmp_path / "pipe" / "teamup.sqlite3"
+        pipe.parent.mkdir()
+        os.mkfifo(pipe)
+        assert refusal(pipe, None) == "database_unreadable"
+        assert os.listdir(pipe.parent) == [pipe.name]
     if not MODES_BIND:
         return
 

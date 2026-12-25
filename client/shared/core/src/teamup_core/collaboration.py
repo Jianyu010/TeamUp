@@ -2524,6 +2524,10 @@ class Collaboration:
                 if wal.exists() and wal.stat().st_size:
                     raise CollaborationError("database_uninitialized_with_wal")
                 raise CollaborationError("private_path_database_uninitialized")
+        if self._db_path.exists() and not self._db_path.is_file():
+            # A directory here fails the create below with an error that depends
+            # on the platform and names the path. A guarded open refused it above.
+            raise CollaborationError("database_unreadable")
         with suppress(FileExistsError):
             os.close(
                 os.open(self._db_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
