@@ -219,12 +219,19 @@ When no other connection serves frames from the WAL, which is the case in the lo
 
 After the WAL inspection, Collaboration opens the database and brings its schema up to date. A SQLite failure in that first open is refused with a category as well, on every platform and for the same commands: `teamup-server` and the `accounts`, `rotate-sync-generation` and `reconcile-restore` commands. The refusal prints the category and no path, and exits with code 2 from the command line. The categories are the two that the WAL inspection already uses.
 
-- `database_unreadable`: SQLite cannot open the main file, reports an I/O error on it, or finds that it is not a database or that it is corrupt (SQLite's "file is not a database" and "database disk image is malformed"). Examples are a text file at the database path, a database cut short, a file filled with zeros, a damaged page that the start reads, a directory at the path, and a file that the Server's account may not open.
+- `database_unreadable`: SQLite cannot open the main file or its `-wal`, `-shm` or `-journal` file, reports an I/O error on one of them, or finds that the main file is not a database or that it is corrupt (SQLite's "unable to open database file", "file is not a database" and "database disk image is malformed"). So the category covers two different situations. In one the database is damaged or is not a database: a text file at the database path, a database cut short, a file filled with zeros, a damaged page that the start reads. In the other the database may be healthy and SQLite is only kept from it: a directory at the path, a main file or a `-wal`, `-shm` or `-journal` file that the Server's account may not open, such as a `-shm` file left by a `sqlite3` shell that another account ran, or a leftover `-journal` file in a directory that the account may not write.
 - `database_busy`: SQLite still reports the database busy or locked after its own lock wait of about five seconds, because another process holds the write lock. This refusal is transient: start again once that process has finished.
 
 Under the Windows storage guard these keep their existing names, `private_path_database_unreadable` and `private_path_database_busy`.
 
-TeamUp never repairs or deletes the file. A file that SQLite does not accept as a database is not written at all: it stays byte for byte as it was, and no `-wal`, `-shm` or `-journal` file is left beside it. When the failure comes later, in a database that SQLite reads in part, TeamUp's own changes are rolled back and nothing is committed. Two traces can remain in that case, and neither holds data. Under the Windows storage guard the read-only inspection can leave a zero-byte `-wal` file and a `-shm` file beside the database. A database that had been switched out of WAL mode is switched back before the failure, which rewrites the journal mode and the change counters in its header and none of its pages' content.
+TeamUp never repairs or deletes the file, and its own changes are rolled back: nothing of TeamUp's is committed by a refused start. A main file that SQLite does not accept as a database is not written: it stays byte for byte as it was, and a `-wal` file beside it stays as it was too.
+
+SQLite's own recovery can still run during the refused open, as it does for every program that opens the path, whenever SQLite can read the main file's header. So the files can differ from what they were before the start:
+
+- A `-wal` file that holds committed frames can be checkpointed when the refused connection closes. Its commits are then copied into the main file, which changes and can grow, and the `-wal` and `-shm` files are deleted. No commit is removed by this. Unlike the damaged header above, a WAL that is gone after this refusal was merged, not discarded.
+- A rollback journal left by an interrupted writer is played back into the main file, which undoes that writer's unfinished transaction, as SQLite does at any open. If the journal cannot be deleted afterwards, it stays.
+- A database that had been switched out of WAL mode is switched back before the failure, which rewrites the journal mode and the change counters in its header.
+- The `-shm` file can be created or rewritten in every case, also beside a main file that is not a database. SQLite rebuilds it from the other files. Under the Windows storage guard the read-only inspection can leave a zero-byte `-wal` file and a `-shm` file beside the database.
 
 **Limits.**
 
@@ -232,13 +239,14 @@ TeamUp never repairs or deletes the file. A file that SQLite does not accept as 
 - A valid SQLite database that is not TeamUp's is not refused where the Windows storage guard does not apply: it is opened and gets TeamUp's tables added to it, as described under "A main file replaced during the inspection". Whether to refuse it on every platform is an open design question ([#781](https://github.com/Jianyu010/TeamUp/issues/781)).
 - Other failures have no category yet and end the command with the underlying error: a database file or directory that cannot be written (SQLite's "attempt to write a readonly database"), and a `--db` path whose directory does not exist.
 
-**Recovery from `database_unreadable`.**
+**Recovery from `database_unreadable`.** Restoring a snapshot is the last step, not the first: the refusal alone does not say that data is damaged.
 
 1. Keep the Server stopped, and do not write anything to the path.
 2. Check that `--db` names the file you mean. A wrong path that points at another file is the simplest cause, and then nothing is damaged.
-3. If the file is the database, copy it, with its `-wal` file if there is one, into a new private directory. Keep the original unchanged and work only on copies.
-4. Restore the latest verified snapshot into a new directory with `restore_backup.py` ([Restore a stored generation](#restore-a-stored-generation)), and verify it as in [Verify a restore](#verify-a-restore) before any Client reconnects. Writes made after the snapshot are lost. Copying a file over the database path in place is not supported.
-5. Find out what damaged the file before the storage is trusted again.
+3. Check the type, the owner and the permissions of the main file, of each `-wal`, `-shm` and `-journal` file beside it, and of the directory. The main file must be a regular file, and the Server's account must be able to read and write all of them and to create files in the directory. If something is wrong, correct it without changing any file's content and start again. Nothing is damaged in that case, and no restore is needed.
+4. If the refusal stays, copy the main file, with every `-wal` and `-journal` file that is beside it now, into a new private directory. A `-wal` file that was there before the refused start may be gone, because SQLite merged it into the main file as described above; that is expected. Keep the originals unchanged and work only on copies.
+5. Restore the latest verified snapshot into a new directory with `restore_backup.py` ([Restore a stored generation](#restore-a-stored-generation)), and verify it as in [Verify a restore](#verify-a-restore) before any Client reconnects. Writes made after the snapshot are lost. Copying a file over the database path in place is not supported.
+6. Find out what damaged the file before the storage is trusted again.
 
 ## Scheduled off-host backups
 
