@@ -411,11 +411,14 @@ class World:
             found[name] = {token, pending and pending[1]} - {None}
         return found
 
+    def accepted_twice(self):
+        """Two Servers took it, so each can end it (mcp-client-v1.md, Refused credentials)."""
+        taken = [token for token, _ in self.accepted]
+        return {token for token in taken if taken.count(token) > 1}
+
     async def run(self, event):
         before, allowed = self.usable(), dict(self.made_at)
-        # Two Servers took it, so each can end it (mcp-client-v1.md, Refused credentials).
-        taken = [token for token, _ in self.accepted]
-        twice = {token for token in taken if taken.count(token) > 1}
+        twice = self.accepted_twice()
         await self.happen(event)
         self.check_kept()
         if event[0] not in {"release", "discard", "older"}:
@@ -700,7 +703,14 @@ class World:
         if self.console:
             self.owner = self.place.members[member][4]
             self.start()
-        await self.manager.register(self.session, PROFILE)
+        try:
+            await self.manager.register(self.session, PROFILE)
+        except ClientError as exc:
+            # An older Client used it at a second Server, and a mistaken move brought the first
+            # one's member along. Nothing is lost, and the member's owner can release it.
+            assert exc.code == "member_identity_changed" and own in self.accepted_twice()
+            assert own in self.stored()
+            return
         assert self.session.member_id == member
 
     async def check_owner(self, reconnect):
