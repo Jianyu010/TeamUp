@@ -1325,9 +1325,8 @@ they saw before. Which send failures count as `not_sent` or `outcome_unknown`
 2. **`POST /api/login`** keeps state `unavailable` and HTTP 503 and adds the
    optional field: `{"state":"unavailable","failure":"certificate_untrusted"}`.
    The field is absent for a local failure, for a profile that is not direct
-   and on a Console that cannot sign in. It is also absent when the class was
-   not recorded because a newer exchange with that Server already counts
-   (see item 3). The macOS bridge, which rebuilds this
+   and on a Console that cannot sign in. It is also absent when a
+   newer exchange with that Server was already answered (see item 3). The macOS bridge, which rebuilds this
    answer, copies `failure` only when it is one of the three classes. The
    Windows (WSL2) bridge and the browser receive the Client's body as it is.
 3. **`GET /api/destination`** adds the same optional field beside

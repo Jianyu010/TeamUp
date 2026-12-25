@@ -562,14 +562,17 @@ def test_a_profile_edited_during_the_account_check_names_the_server_the_sign_in_
 
 
 @pytest.mark.parametrize("ended_by", ["error", "time limit"])
-def test_a_sign_in_overtaken_by_a_newer_answer_gives_no_class(monkeypatch, ended_by):
+@pytest.mark.parametrize("newer", ["answered", "failed"])
+def test_only_a_newer_answer_withholds_the_class_of_a_sign_in(monkeypatch, newer, ended_by):
     if ended_by == "time limit":
         monkeypatch.setattr(_console, "CONSOLE_LOGIN_SECONDS", 0)  # Reached at the first wait.
     sessions = []
+    error = _upstream.unavailable("connection_failed") if newer == "failed" else None
+    failure = {"failure": "connection_failed"} if newer == "failed" else {}
 
     async def overtaken(*_arguments, **_options):
-        # A newer exchange with the same Server is answered while this one runs.
-        sessions[0]._note_exchange(HTTPS, next(sessions[0]._exchanges))
+        # A newer exchange with the same Server ends while this one runs.
+        sessions[0]._note_exchange(HTTPS, next(sessions[0]._exchanges), error)
         if ended_by == "error":
             raise httpx.ConnectError("refused")
         await asyncio.Event().wait()
@@ -581,8 +584,8 @@ def test_a_sign_in_overtaken_by_a_newer_answer_gives_no_class(monkeypatch, ended
 
     async def scenario():
         sessions.append(ConsoleSession(None, sign_in, None, destination=HTTPS))
-        assert await sessions[0].login("alice", "a password") == {"state": "unavailable"}
-        assert sessions[0].destination_status() == {"destination": HTTPS}
+        assert await sessions[0].login("alice", "a password") == {"state": "unavailable", **failure}
+        assert sessions[0].destination_status() == {"destination": HTTPS, **failure}
 
     asyncio.run(scenario())
 

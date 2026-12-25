@@ -198,7 +198,8 @@ class ConsoleSession:
         An edited profile gives the sign-in form and the Workspace different
         Servers. What one of them answers says nothing about the other. Exchanges
         with one Server can overlap: the one that started last counts, whichever
-        ends last. Returns whether a failure class was recorded.
+        ends last. Returns whether the exchange failed with a class and the Server has
+        not answered a newer one, so that its caller may report the class.
         """
         last = self._failure
         same = last is None or last[2] == about
@@ -208,7 +209,7 @@ class ConsoleSession:
         if failure in FAILURES and direct(about):
             if began > max(newest, self._answered.get(server, -1)) and (same or last[2] != self.destination):
                 self._failure = failure, self._now(), about, began
-                return True
+            return began > self._answered.get(server, -1)
         elif not timed_out and (
             error is None or error.code != "unavailable" or getattr(error, "answered", False)
         ):
@@ -402,7 +403,7 @@ class ConsoleSession:
                     else:
                         reader, authenticated_scope, profile_credential, owner = authenticated
             except ClientError as error:
-                recorded = self._note_exchange(about, began, error)
+                reportable = self._note_exchange(about, began, error)
                 if error.code == "session_revoked" and self.cache:
                     self._end_session("session_revoked")
                     return self._signed_out()
@@ -412,8 +413,8 @@ class ConsoleSession:
                     return {"state": "rate_limited"}
                 # Without the class when the profile was edited during the attempt, since
                 # it belongs to a Server that is no longer the one shown, or when a
-                # newer exchange with that Server already counts.
-                if recorded and self.destination == about:
+                # newer exchange with that Server was already answered.
+                if reportable and self.destination == about:
                     return {"state": "unavailable", "failure": error.failure}
                 return {"state": "unavailable"}
             except TimeoutError:
@@ -422,8 +423,8 @@ class ConsoleSession:
                 # the Server has answered, and before the first request it was not asked.
                 step = exchange_step.get() if limit.expired() else None
                 if step == "waiting":
-                    recorded = self._note_exchange(about, began, timed_out=True)
-                    if recorded and self.destination == about:
+                    reportable = self._note_exchange(about, began, timed_out=True)
+                    if reportable and self.destination == about:
                         return {"state": "unavailable", "failure": CONNECTION_FAILED}
                 elif step == "answered":
                     self._note_exchange(about, began)
