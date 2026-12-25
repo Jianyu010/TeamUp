@@ -79,6 +79,7 @@ jobs:
     continue-on-error: true
     permissions:
       actions: read # runs and jobs of the test workflows
+      contents: read # main's scripts and workflow files
     env:
       GITHUB_TOKEN: ${{ github.token }}
     steps:

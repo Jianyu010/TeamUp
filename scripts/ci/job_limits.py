@@ -36,22 +36,29 @@ FAILED = (BudgetSpent, OSError, ValueError, http.client.HTTPException)
 
 
 def read_limits(text: str) -> dict[str, int | None]:
-    """Minutes by job name; None when the limit is not understood.
+    """Minutes by job name; None when the limit is not understood, ValueError for the whole file.
 
     A matrix or computed name is not understood either: GitHub shows another name than the file,
     so the job is not found here and its limit is unknown.
     """
     limits: dict[str, int | None] = {}
-    jobs = re.split(r"(?m)^jobs:.*$", text)[-1]
-    parts = re.split(r"(?m)^  ([\w-]+):[ ]*(?:#.*)?$", jobs)
-    for key, body in zip(parts[1::2], parts[2::2], strict=True):
-        shown = re.search(r"(?m)^    name: (.+?)[ ]*(?: #.*)?$", body)
-        name = shown[1] if shown else key
+    section = re.split(r"(?m)^jobs:[ ]*(?:#.*)?$", text)
+    if len(section) != 2:
+        raise ValueError("no plain `jobs:` section")
+    jobs = re.split(r"(?m)^[^\s#]", section[1])[0]  # up to the next top-level key
+    before, *parts = re.split(r"""(?m)^  (["']?)([\w-]+)\1:[ ]*(?:#.*)?$""", jobs)
+    # A job line that is not understood would hand its limit to the job above it.
+    if not parts or re.search(r"(?m)^ {1,3}[^\s#]", "\n".join([before, *parts[2::3]])):
+        raise ValueError("a job line is not understood")
+    for key, body in zip(parts[1::3], parts[2::3], strict=True):
+        shown = re.search(r"""(?m)^    name: (["']?)(.+?)\1[ ]*(?: #.*)?$""", body)
+        name = shown[2] if shown else key
         own = re.search(r"(?m)^    timeout-minutes: (\d+)[ ]*(?:#.*)?$", body)
         limit = int(own[1]) if own else None
-        # Six hours only for a job that surely sets no limit; a step's own limit is deeper.
+        # Six hours only for a job that surely sets no limit: no such property, and no property
+        # that is quoted or merged in (`<<`). Steps and their scripts are deeper.
         if re.search(r"(?m)^    runs-on:", body) and not re.search(
-            r"(?m)^ {0,5}\S?timeout-minutes|<<", body
+            r"(?m)^    (?:timeout-minutes|[^\s\w#-])", body
         ):
             limit = DEFAULT_LIMIT
         limits[name] = limit if limits.get(name, limit) == limit else None
@@ -71,6 +78,7 @@ class Row:
     unknown: bool = False
     read: int = 0
     runs: int = 0
+    note: str = ""  # why nothing is known of the whole workflow
 
     @property
     def percent(self) -> float:
@@ -79,6 +87,8 @@ class Row:
 
     @property
     def status(self) -> str:
+        if self.note:
+            return "unknown"
         if self.limit is None:
             return "unknown limit"
         if self.at_limit:
@@ -95,8 +105,13 @@ class Row:
     def seen(self) -> str:
         shown = "no time" if self.longest < 0 else f"{self.longest} s"
         if self.limit:
-            shown += f" of {self.limit * 60} s ({max(self.percent, 0)}%)"
+            shown += f" of {self.limit * 60} s"
+            shown += f" ({self.percent}%)" if self.longest >= 0 else ""
         return shown
+
+    @property
+    def sampled(self) -> str:
+        return self.note or f"read {self.read} of {self.runs} runs"
 
 
 def _seconds(start: Any, end: Any) -> int | None:
@@ -134,6 +149,11 @@ def sample(runs: list[dict[str, Any]], minutes: int) -> list[dict[str, Any]]:
     return sorted(runs, key=order)[:SAMPLE]
 
 
+def _stop_if_refused(gh: GitHub, exc: BaseException) -> None:
+    if isinstance(exc, urllib.error.HTTPError) and exc.code in (403, 429):
+        gh.deadline = 0.0  # every later call ends as BudgetSpent, without a request
+
+
 def collect(gh: GitHub, day: dt.date, folder: Path = FOLDER) -> list[Row]:
     """Every job of the sampled runs created on ``day``, worst first."""
     rows: dict[tuple[str, str], Row] = {}
@@ -141,11 +161,18 @@ def collect(gh: GitHub, day: dt.date, folder: Path = FOLDER) -> list[Row]:
         whole = Row(file, "all jobs", None)
         try:
             limits = read_limits((folder / file).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            whole.note = "workflow file not understood"
+            rows[file, ""] = whole
+            continue
+        try:
             runs = gh.pages(
                 f"/actions/workflows/{file}/runs?created={day}", key="workflow_runs"
             )
-        except FAILED:
-            rows[file, ""] = whole  # says that nothing is known of this workflow
+        except FAILED as exc:
+            _stop_if_refused(gh, exc)
+            whole.note = "run list not read"
+            rows[file, ""] = whole
             continue
         read = 0
         longest = max((n for n in limits.values() if n), default=DEFAULT_LIMIT)
@@ -156,8 +183,7 @@ def collect(gh: GitHub, day: dt.date, folder: Path = FOLDER) -> list[Row]:
                     f"/actions/runs/{run['id']}/jobs?filter=all", key="jobs"
                 )
             except FAILED as exc:
-                if isinstance(exc, urllib.error.HTTPError) and exc.code in (403, 429):
-                    gh.deadline = 0.0  # refused: every later call ends as BudgetSpent
+                _stop_if_refused(gh, exc)
                 continue
             read += 1
             for job in jobs:
@@ -169,6 +195,7 @@ def collect(gh: GitHub, day: dt.date, folder: Path = FOLDER) -> list[Row]:
                 row = rows.setdefault((file, name), Row(file, name, limits.get(name)))
                 add(row, job)
         if runs and not read:
+            whole.note = f"read 0 of {len(runs)} runs"
             rows[file, ""] = whole
         for (owner, _), row in rows.items():
             if owner == file:
@@ -190,7 +217,7 @@ def summary(rows: list[Row], day: dt.date) -> str:
     for row in rows:
         seen = f"[{row.seen}]({row.url})" if row.url else row.seen
         text += f"| {row.workflow} | `{_plain(row.name)}` | {seen} | {row.status} "
-        text += f"| read {row.read} of {row.runs} runs |\n"
+        text += f"| {row.sampled} |\n"
     return text
 
 
@@ -198,12 +225,13 @@ def commands(rows: list[Row]) -> list[str]:
     """One warning per job near its limit, and one notice when something is unknown."""
     lines = [
         f"warning {TITLE}::{_plain(row.name)} in {row.workflow}: {row.seen}, "
-        f"{row.status}, read {row.read} of {row.runs} runs"
+        f"{row.status}, {row.sampled}"
         for row in rows
         if row.percent >= WARN_PERCENT
     ]
     if unknown := sum(row.status.startswith("unknown") for row in rows):
-        lines.append(f"notice {TITLE}::{unknown} rows are unknown")
+        notes = [f"; {row.workflow}: {row.note}" for row in rows if row.note]
+        lines.append(f"notice {TITLE}::{unknown} rows are unknown{''.join(notes)}")
     return ["::" + line.replace("%", "%25") for line in lines]
 
 

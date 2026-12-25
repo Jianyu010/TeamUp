@@ -204,7 +204,7 @@ A job that runs out of time reports as cancelled and blocks the gate, so it look
 
 - **It reads a sample.** Each workflow has at most 50 runs read, because the merge gate uses the same hourly API quota. Re-runs come first, then the runs whose wall time is nearest to the workflow's longest job limit: shorter runs ended early, and much longer ones mostly waited for runners. Every row says how many of the day's runs were read. The status is `under 70%` only when all of them were read and every one of the job's times is known; otherwise it is `highest seen`, and a slower run may exist.
 - **It skips the day** with a notice when fewer than 500 API calls are left in the hour.
-- **The limits come from the workflow files on `main`.** A job without `timeout-minutes` has GitHub's 360 minutes. A job name or limit it does not understand is `unknown limit`; that includes matrix jobs and jobs that only a pull request adds.
+- **The limits come from the workflow files on `main`.** A job without `timeout-minutes` has GitHub's 360 minutes. A job name or limit it does not understand is `unknown limit`; that includes matrix jobs and jobs that only a pull request adds. A workflow file laid out in a way it does not understand is refused as a whole, and so is a run list it could not read: the row then says so and the status is `unknown`.
 - **`cancelled at its limit`** means that the job was cancelled after its whole limit. The linked job page says whether the limit was the reason or, rarely, a newer run.
 - **Step limits are not compared.** A step can run out of its own time while its job is below 70 percent.
 

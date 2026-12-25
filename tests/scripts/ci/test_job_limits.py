@@ -141,6 +141,43 @@ def test_a_limit_that_is_not_understood_is_unknown_and_not_the_default(
     assert (row.status, row.seen) == ("unknown limit", "100 s")
 
 
+def test_a_here_document_is_not_a_merge_key() -> None:
+    text = (
+        "jobs:\n  a:\n    runs-on: x\n    steps:\n      - run: |\n          cat <<EOF\n"
+    )
+    assert read_limits(text) == {"a": 360}
+
+
+@pytest.mark.parametrize("quote", ['"', "'"])
+def test_quoted_jobs_keep_their_own_limits(quote) -> None:
+    text = (
+        "jobs:\n  a:\n    runs-on: x\n"
+        f"  {quote}b{quote}: # note\n    runs-on: x\n    timeout-minutes: 5\n"
+        f"  c:\n    name: {quote}3 · C # 1{quote} # note\n    runs-on: x\n"
+        "    timeout-minutes: 7\n"
+    )
+    assert read_limits(text) == {"a": 360, "b": 5, "3 · C # 1": 7}
+
+
+@pytest.mark.parametrize(
+    "line", ["  b : # x", "  ? b", "  b: {runs-on: x}", "  b: &anchor", '  "b\\x20c":']
+)
+def test_a_job_line_that_is_not_understood_refuses_the_file(rows, line) -> None:
+    text = f"jobs:\n  a:\n    runs-on: x\n{line}\n    timeout-minutes: 5\n"
+    with pytest.raises(ValueError, match="job line"):
+        read_limits(text)
+    found = rows([_job(100, "a")], text=text)
+    assert {(r.status, r.sampled) for r in found} == {
+        ("unknown", "workflow file not understood")
+    }
+
+
+def test_keys_after_the_jobs_are_not_jobs() -> None:
+    assert read_limits(WORKFLOW + "env:\n  A: b\n") == {CROSS: 15}
+    with pytest.raises(ValueError, match="jobs"):
+        read_limits("jobs: {a: {runs-on: x}}\n")
+
+
 def test_one_name_with_two_limits_is_unknown() -> None:
     two = WORKFLOW + WORKFLOW.replace("jobs:\n  cross", "  b").replace(": 15", ": 60")
     assert read_limits(two) == {CROSS: None}
@@ -207,6 +244,12 @@ def test_missing_data_is_never_shown_as_fine(rows, job, status) -> None:
     assert (job_limits.commands(found) == []) == (status == "highest seen")
 
 
+def test_a_job_without_a_known_time_has_no_percentage(rows) -> None:
+    (row,) = rows([_job(100, status="in_progress")])
+    assert (row.seen, row.status) == ("no time of 900 s", "unknown")
+    assert "%" not in job_limits.summary([row], DAY)
+
+
 def test_a_job_that_never_started_is_left_out(rows) -> None:
     never = _job(0, conclusion="cancelled", steps=[])
     assert rows([never, _job(0, conclusion="skipped")]) == []
@@ -260,19 +303,39 @@ def test_no_call_follows_once_github_refuses(rows, code) -> None:
     assert gh.read == [0, 1]
     assert [(r.workflow, r.status, r.read, r.runs) for r in found] == [
         ("nightly.yml", "highest seen", 1, 3),
-        ("weekly.yml", "unknown limit", 0, 0),
-        ("pr.yml", "unknown limit", 0, 0),
+        ("weekly.yml", "unknown", 0, 0),
+        ("pr.yml", "unknown", 0, 0),
     ]
+
+
+@pytest.mark.parametrize("code", [403, 429])
+def test_no_call_follows_a_refused_run_list(rows, code) -> None:
+    gh = FakeGitHub(
+        {"nightly.yml": _http(code), "weekly.yml": [_run(1)]}, {1: [_job(100)]}
+    )
+    found = rows(gh=gh)
+    assert gh.deadline == 0 and gh.read == []
+    assert [r.note for r in found] == ["run list not read"] * 3
+
+
+@pytest.mark.parametrize("error", [_http(502), TimeoutError(), _http(429)])
+def test_a_run_list_that_was_not_read_says_so(rows, error) -> None:
+    found = rows(gh=FakeGitHub({"pr.yml": error}, {}))
+    text = job_limits.summary(found, DAY)
+    assert "| pr.yml | `all jobs` | no time | unknown | run list not read |" in text
+    assert "0 of 0 runs" not in text and "unknown limit" not in text
+    assert "; pr.yml: run list not read" in job_limits.commands(found)[-1]
 
 
 def test_a_workflow_of_which_nothing_was_read_is_unknown(rows) -> None:
     (row,) = rows(_http(500), _http(500))
     assert (row.name, row.status, row.read, row.runs) == (
         "all jobs",
-        "unknown limit",
+        "unknown",
         0,
         2,
     )
+    assert row.sampled == "read 0 of 2 runs"
     gh = FakeGitHub({"weekly.yml": http.client.IncompleteRead(b"")}, {})
     assert [r.workflow for r in rows(gh=gh)] == ["weekly.yml"]
 
@@ -370,5 +433,6 @@ def test_the_dashboard_job_can_only_read_and_cannot_fail_the_run() -> None:
     assert "run: python3 -E -s -m scripts.ci.job_limits" in job
     assert "\n    continue-on-error: true\n" in job and "needs:" not in job
     permissions = re.search(r"\n    permissions:\n((?:      .+\n)+)", job)
-    assert permissions and permissions[1].split("#")[0].split() == ["actions:", "read"]
-    assert permissions[1].count("\n") == 1
+    assert permissions
+    granted = [line.split("#")[0].strip() for line in permissions[1].splitlines()]
+    assert granted == ["actions: read", "contents: read"]
