@@ -1,4 +1,4 @@
-"""NS-39 to NS-41: hidden rooms (docs/modules/room-visibility.md) on a real Server.
+"""NS-39 to NS-41 and NS-44: hidden rooms (docs/modules/room-visibility.md) on a real Server.
 
 - NS-39: a hidden room does not exist for an account that is not listed. Every HTTP
   route that names a room, taken from the published route list, and every MCP tool
@@ -11,16 +11,20 @@
 - NS-41: a database written by the release before hidden rooms is served by this
   Server: its old members get the answers that release gave, a real Client signs in
   to an old account and reads old history, and a hidden room made afterwards is hidden.
+- NS-44: the same comparison as NS-39 for hidden rooms in every state (open, closed,
+  lease expired, waiting for the purge, purged, revived) and for every kind of outsider
+  (two members of a never-listed account, a member without an account, a revoked account
+  and its members), over room IDs in bodies and under other names, durable commands,
+  event, notice and reminder IDs, wrong tokens and every list.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
-import random
 import secrets
-from contextlib import AsyncExitStack
-from datetime import datetime
+from contextlib import AsyncExitStack, asynccontextmanager
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
@@ -29,24 +33,37 @@ import httpx
 import pytest
 from teamup_server.collaboration import Collaboration
 
+from tests._private import private_data_dir
 from tests.fixtures.room_visibility import make_main_database as main_fixture
 from tests.scenarios._focused_rooms import FocusedApi, FocusedServer, RoomClock
 from tests.scenarios._leadership import Crew
 from tests.scenarios._stack import Developer, allow, tool
 from tests.scenarios._wake import wake_harnesses
+from tests.server.src.teamup_server.visibility_sweep import (
+    furnish,
+    lists_naming_rooms,
+    sweep,
+    sweep_commands,
+    sweep_other_names,
+    sweep_retired_archive,
+    sweep_server_ids,
+    sweep_wrong_tokens,
+)
 from tests.server.src.teamup_server.visibility_world import (
+    ACCOUNT_SESSION_ROUTES,
     GHOST,
     MEMBERSHIP,
     OPERATOR_PREFIXES,
     PASSWORD,
     TIME,
-    WEIGHTED_STEPS,
     Account,
     HiddenRoomModel,
     Member,
     World,
     room_requests,
     room_rows,
+    run_history,
+    unexercised,
 )
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -109,12 +126,14 @@ async def _http_sweep(server: FocusedServer, member_token: str, account_token: s
     for hidden_id in (target["room_id"], target["child_id"]):
         for route in routes:
             method, template = route.split(" ", 1)
-            token = account_token if template.startswith("/v1/account/") else member_token
+            human = template.startswith("/v1/account/") or route in ACCOUNT_SESSION_ROUTES
+            token = account_token if human else member_token
+            member_id = caller["self"] if route in ACCOUNT_SESSION_ROUTES else target["member_id"]
             for query, body in table[route]:
                 answers = []
                 for room_id in (str(uuid4()), hidden_id):
                     path = template.format(
-                        room_id=room_id, task_id=target["task_id"], member_id=target["member_id"],
+                        room_id=room_id, task_id=target["task_id"], member_id=member_id,
                         invitation_id=target["invitation_id"], proposal_id=target["proposal_id"],
                         share_id=GHOST,
                     ) + query
@@ -128,7 +147,9 @@ async def _http_sweep(server: FocusedServer, member_token: str, account_token: s
                     )
                 assert answers[0] == answers[1], (route, query, body, answers)
                 status, _, content = answers[1]
-                assert status != 422, f"{route} {query} was rejected for its shape: {content!r}"
+                assert status not in (401, 422), (
+                    f"{route} {query} was rejected for its token or shape, not for the room: {content!r}"
+                )
                 assert status != 200 or route.endswith("/leave"), (route, content)
                 assert target["name"].encode() not in content and SECRET_TEXT.encode() not in content
                 compared += 1
@@ -198,6 +219,31 @@ async def _mcp_lists(agent) -> str:
     return "\n".join(seen)
 
 
+@asynccontextmanager
+async def _hints(server: FocusedServer, token: str):
+    """The change hints a member's open ``GET /v1/events`` stream receives, as they come."""
+    received: list[str] = []
+    ready = asyncio.Event()
+
+    async def listen() -> None:
+        headers = {**_auth(token), "Accept": "text/event-stream"}
+        async with server.client.stream("GET", "/v1/events", headers=headers, timeout=None) as response:
+            assert response.status_code == 200
+            async for line in response.aiter_lines():
+                if line == ": ready":
+                    ready.set()
+                elif line and not line.startswith(":"):
+                    received.append(line)
+
+    listener = asyncio.create_task(listen())
+    try:
+        await asyncio.wait_for(ready.wait(), allow(15))
+        yield received
+    finally:
+        listener.cancel()
+        await asyncio.gather(listener, return_exceptions=True)
+
+
 async def _start_client(stack: AsyncExitStack, crew: Crew, developer: Developer, account: str, name: str):
     await stack.enter_async_context(wake_harnesses(developer, 0))
     crew.sign_in(developer, account)
@@ -227,6 +273,7 @@ def test_hidden_room_leaks_nothing_to_unlisted_and_revoked_accounts(ws):
             lead = await crew.enroll("Release Lead", "lead")
             friend = await crew.enroll("Friend", "friend")
             former = await crew.enroll("Former", "former")
+            listener = await crew.enroll("Listener", "outsider")
             for index in range(2):  # ordinary rooms, so lists are not trivially empty
                 room = await api.call("POST", "/v1/rooms", lead.token, json={"name": f"Open {index}"})
                 await _ack(api, lead.token, room["room_id"])
@@ -254,7 +301,20 @@ def test_hidden_room_leaks_nothing_to_unlisted_and_revoked_accounts(ws):
                 lists_before = await lists(outsider_token)
                 mcp_before = await _mcp_lists(outsider_agent)
 
-                target = await _furnish(api, lead, friend, listed, "Launch plan")
+                # The outsider's change stream stays silent while the hidden room is made and used,
+                # and reports the first thing that does concern the outsider.
+                async with _hints(server, listener.token) as hints:
+                    target = await _furnish(api, lead, friend, listed, "Launch plan")
+                    await asyncio.sleep(allow(2))
+                    assert not hints, hints
+                    dm = await api.call("POST", "/v1/dms", lead.token, json={"member_id": listener.member_id})
+                    await api.call(
+                        "POST", f"/v1/dms/{dm['dm_id']}/messages", lead.token,
+                        json={"client_message_id": str(uuid4()), "text": "about something else"},
+                    )
+                    async with asyncio.timeout(allow(15)):
+                        while not hints:
+                            await asyncio.sleep(0.05)
                 family = [target["room_id"], target["child_id"]]
 
                 # 1. Never listed: nothing in any list changed, byte for byte.
@@ -315,13 +375,27 @@ def test_hidden_room_leaks_nothing_to_unlisted_and_revoked_accounts(ws):
     asyncio.run(asyncio.wait_for(scenario(), allow(240)))
 
 
+class _Advance:
+    """The scenario clock with the ``advance`` of the Server tests' clock."""
+
+    def __init__(self, clock: RoomClock) -> None:
+        self._clock = clock
+
+    def advance(self, **delta) -> None:
+        self._clock.now += timedelta(**delta)
+
+
 class _ServedWorld(World):
     """The Server tests' ``World``, driving a Server that listens on a socket."""
 
-    def __init__(self, server: FocusedServer, loop: asyncio.AbstractEventLoop) -> None:
-        self.server, self.loop = server, loop
-        self.db_path = server.db
-        self.core = Collaboration(server.db, {})  # creates accounts, as the account CLI does
+    def __init__(self, server: FocusedServer, loop: asyncio.AbstractEventLoop, clock: RoomClock) -> None:
+        self.server, self.loop, self.clock = server, loop, _Advance(clock)
+        self.db_path, self.prepared = server.db, {}
+        # Creates accounts, as the account CLI does, and runs the private-room sweeps on
+        # the scenario's clock without waiting for the Server's 15-second maintenance.
+        self.core = Collaboration(
+            server.db, {}, clock=lambda: clock.now, reconciliation_ledger_path=server.ledger_path
+        )
         self.http = self._connect()
 
     def _connect(self) -> httpx.Client:
@@ -358,31 +432,25 @@ class _ServedWorld(World):
     "NS-40",
     "Random histories with restarts: a member sees a hidden room exactly when its account is listed",
 )
-@pytest.mark.parametrize("seed", [101, 202, 303])
+@pytest.mark.parametrize("seed", [107, 110, 119])
 def test_hidden_room_invariant_holds_through_random_histories(ws, seed):
     async def scenario() -> None:
-        server = FocusedServer(ws, {}, RoomClock())
+        clock = RoomClock()
+        server = FocusedServer(ws, {}, clock)
         server.ledger_path = ws.path("reconciliation.jsonl")  # hidden rooms need the ledger
         async with server:
             loop = asyncio.get_running_loop()
 
             def history() -> list[str]:
-                rng = random.Random(seed)
-                world = _ServedWorld(server, loop)
+                world = _ServedWorld(server, loop, clock)
                 try:
-                    model = HiddenRoomModel(world)
-                    names = [name for name, weight in WEIGHTED_STEPS for _ in range(weight)]
-                    model.check()
-                    for _ in range(60):
-                        model.history.append(getattr(model, rng.choice(names))(rng))
-                        model.check()
-                    return model.history
+                    return run_history(HiddenRoomModel(world), seed, 60)
                 finally:
                     world.http.close()
                     world.core.close()
 
             steps = await asyncio.to_thread(history)
-            assert any(step == "restart" for step in steps), steps
+            assert not unexercised(steps), (seed, unexercised(steps), steps)
             assert any(step.startswith("revoke") and "(200, None)" in step for step in steps), steps
             assert any(step.startswith("join") and step.endswith("404") for step in steps), steps
 
@@ -467,3 +535,218 @@ def test_database_from_the_previous_release_is_served_and_hides_new_rooms(ws):
                 )).status_code == 404
 
     asyncio.run(asyncio.wait_for(scenario(), allow(180)))
+
+
+class _Matrix:
+    """Hidden rooms in every state, and the members they must not exist for.
+
+    alice leads and stays. The rooms led by bobby and erin close when their agents go
+    away: bobby's first, so it is purged while erin's still wait in their last 24 hours.
+    dave is listed everywhere, takes part, and is then revoked everywhere.
+    """
+
+    def __init__(self, root: Path) -> None:
+        legacy_key = secrets.token_urlsafe(32)
+        self.world = world = World(
+            root, composed=True, legacy_keys={"legacy-owner": legacy_key}, stall_after=3600
+        )
+        accounts = {name: world.account(name) for name in ("alice", "bobby", "carol", "dave", "erin", "frank")}
+        self.lead = world.member(accounts["alice"], "Lead")
+        self.purge_lead = world.member(accounts["bobby"], "Purge Lead")
+        self.close_lead = world.member(accounts["erin"], "Close Lead")
+        self.friend = world.member(accounts["frank"], "Friend")
+        self.friend_two = world.member(accounts["frank"], "Friend Two")
+        self.outsider = world.member(accounts["carol"], "Outsider")
+        self.outsider_two = world.member(accounts["carol"], "Outsider Two")
+        self.outsider_retired = world.member(accounts["carol"], "Outsider Retired")
+        self.legacy = world.member(Account("", "", legacy_key), "Legacy")
+        self.legacy.account = Account("", "", "")
+        self.former = world.member(accounts["dave"], "Former")
+        self.former_two = world.member(accounts["dave"], "Former Two")  # joins no room
+        self.former_retired = world.member(accounts["dave"], "Former Retired")
+        self.never_listed = (self.outsider, self.outsider_two, self.legacy)
+        room = world.ok(self.lead, "POST", "/v1/rooms", {"name": "Open"})
+        self.open_room = room["room_id"]
+        world.ack(self.lead, self.open_room)
+        self.rooms: dict[str, dict] = {}
+
+    def stay(self, *members: Member, half_hours: int) -> None:
+        for _ in range(half_hours):
+            self.world.clock.advance(minutes=30)
+            for member in members:
+                self.world.core.record_leadership_heartbeat(member.token)
+            # Not the inactivity sweep: these rooms close for the reason they are here for.
+            self.world.core.sweep_private_rooms()
+            self.world.core.sweep_child_rooms()
+
+    def add(self, label: str, lead: Member) -> dict:
+        """A furnished hidden family that dave takes part in, revoked afterwards."""
+        world, name = self.world, f"Secret {label}"
+        target = self.rooms[label] = furnish(world, lead, self.friend, self.friend_two, name)
+        root, child = target["room_id"], target["child_id"]
+        world.ok(lead, "POST", f"/v1/rooms/{root}/visible-to", {"username": "dave"})
+        world.join(self.former, root)
+        world.join(self.former, child)
+        world.ok(lead, "POST", f"/v1/rooms/{root}/messages", {
+            "client_message_id": str(uuid4()), "text": f"{name} for you",
+            "mention_member_id": self.former.member_id,
+        })
+        task = world.ok(lead, "POST", f"/v1/rooms/{root}/tasks", {
+            "client_task_id": str(uuid4()), "title": f"{name} task",
+            "addressed_member_ids": [self.former.member_id, self.friend.member_id],
+        })
+        for member in (self.former, self.friend):
+            world.ok(member, "POST", f"/v1/rooms/{root}/tasks/{task['task_id']}/join")
+        return target
+
+    def revoke(self, label: str, lead: Member) -> None:
+        self.world.ok(
+            lead.account, "POST", f"/v1/account/rooms/{self.rooms[label]['room_id']}/visible-to/revoke",
+            {"username": "dave"},
+        )
+
+    def state(self, room_id: str) -> tuple:
+        return self.world.rows(
+            "SELECT archive_reason, purged_at IS NOT NULL FROM rooms WHERE room_id = ?", room_id
+        )[0]
+
+
+@pytest.mark.scenario(
+    "NS-44",
+    "Hidden rooms in every state do not exist for any kind of outsider, on any route",
+)
+def test_hidden_rooms_in_every_state_leak_nothing_to_any_outsider(ws):
+    m = _Matrix(private_data_dir(ws.root, "matrix"))
+    world, lead, former = m.world, m.lead, m.former
+    retiring = (m.former_retired, m.outsider_retired)
+    before = {member.member_id: lists_naming_rooms(world, member, retiring) for member in m.never_listed}
+
+    # 1. Rooms that close because their trusted agents go away.
+    m.add("purged", m.purge_lead)
+    for label in ("closed", "revived"):
+        m.add(label, m.close_lead)
+    for label, leader in (("purged", m.purge_lead), ("closed", m.close_lead), ("revived", m.close_lead)):
+        root = m.rooms[label]["room_id"]
+        world.ok(former, "POST", f"/v1/rooms/{m.rooms[label]['child_id']}/leave")
+        world.remove(leader, root, former)  # leaves a departure and a fence, then
+        m.revoke(label, leader)  # the account is revoked while the room is open
+    for member in (lead, m.purge_lead, m.close_lead):
+        world.core.record_leadership_heartbeat(member.token)
+    m.stay(lead, m.close_lead, half_hours=52)
+    m.stay(lead, half_hours=51)
+    lost = "trusted_leadership_lost"
+    assert m.state(m.rooms["purged"]["room_id"]) == (lost, 1)
+    assert m.state(m.rooms["closed"]["room_id"]) == (lost, 0)
+    revived = world.ok(
+        m.close_lead.account, "POST", f"/v1/account/rooms/{m.rooms['revived']['room_id']}/revive",
+        {"member_id": m.close_lead.member_id},
+    )
+    m.rooms["successor"] = {**m.rooms["revived"], "room_id": revived["successor_room_id"]}
+    del m.rooms["successor"]["child_id"]
+
+    # 2. Rooms closed by hand or by their lease, and rooms still open.
+    m.add("lease expired", lead)
+    m.stay(lead, half_hours=11)
+    world.core.scan_task_reminders()  # dave is silent on the task it joined
+    assert m.state(m.rooms["lease expired"]["child_id"]) == ("lease_expired", 0)
+    for label in ("open", "child closed", "archived"):
+        m.add(label, lead)
+    command = ("leave_room", {"membership_id": _membership(m, "open", "child_id")})
+    replayed = str(uuid4())
+    left = world.command(former, replayed, *command, room_id=m.rooms["open"]["child_id"])
+    assert left.status_code == 200, left.text
+    for label in ("child closed", "archived"):
+        world.ok(lead, "POST", f"/v1/rooms/{m.rooms[label]['child_id']}/archive")
+    invitation = world.ok(lead, "POST", f"/v1/rooms/{m.rooms['open']['room_id']}/invitations", {
+        "member_id": m.former_two.member_id, "client_request_id": str(uuid4()),
+    })
+    assert invitation["invitation_id"]
+    world.join(m.former_retired, m.rooms["open"]["room_id"])
+    for member in retiring:
+        world.ok(member, "POST", "/v1/members/me/retire")
+    held = _server_ids(m, former)
+    assert all(held.values()), held
+    for label in ("lease expired", "open", "child closed", "archived"):
+        world.ok(former, "POST", f"/v1/rooms/{m.rooms[label]['room_id']}/leave")
+        m.revoke(label, lead)
+    world.ok(lead, "POST", f"/v1/rooms/{m.rooms['archived']['room_id']}/archive")
+    # dave's membership in the child that closed first is still stored, and opens nothing.
+    assert _membership(m, "child closed", "child_id")
+
+    # 3. Every room, for every outsider: the answer for an ID that was never used.
+    hidden = [
+        (label, target, target[key]) for label, target in m.rooms.items()
+        for key in ("room_id", "child_id") if key in target
+    ]
+    assert len(hidden) == 15
+    stored = room_rows(world.db_path, [room_id for *_, room_id in hidden])
+    ids = _server_ids(m)
+    assert all(ids.values()), {kind: len(found) for kind, found in ids.items()}
+    compared = 0
+    for caller in (*m.never_listed, former, m.former_two):
+        for _, target, room_id in hidden:
+            compared += sweep(world, caller, room_id, target)
+            compared += sweep_other_names(world, caller, room_id, m.open_room)
+        for label in ("open", "child closed", "closed", "purged"):
+            target = m.rooms[label]
+            for key in ("room_id", "child_id"):
+                compared += sweep_commands(world, caller, target[key], target)
+            if caller.account.session:
+                compared += sweep_wrong_tokens(world, caller, target["room_id"], target)
+        compared += sweep_server_ids(world, caller, ids)
+    assert compared > 5000, compared
+    assert room_rows(world.db_path, [room_id for *_, room_id in hidden]) == stored
+
+    # 4. No list of a never-listed account changed, byte for byte.
+    for member in m.never_listed:
+        assert lists_naming_rooms(world, member, retiring) == before[member.member_id], member.name
+
+    # 5. A revoked account keeps the text of its invitation DM and the receipt of its own
+    #    earlier command, and nothing else.
+    secrets_ = [value.encode() for *_, value in hidden] + [b"Secret "]
+    for member in (former, m.former_two):
+        for path, content in lists_naming_rooms(world, member).items():
+            assert not [value for value in secrets_ if value in content], (member.name, path, content)
+    for member in retiring:
+        compared += sweep_retired_archive(world, member, [room_id for *_, room_id in hidden])
+        assert b"Secret " not in world.get(member.account.session, f"/v1/members/{member.member_id}/archive").content
+    (dm,) = world.ok(m.former_two, "GET", "/v1/dms")["dms"]
+    assert "Secret open" in world.get(m.former_two, f"/v1/dms/{dm['dm_id']}/messages").text
+    again = world.command(former, replayed, *command, room_id=m.rooms["open"]["child_id"])
+    assert (again.status_code, again.json()) == (200, left.json())
+    world.core.close()
+
+
+def _membership(m: _Matrix, label: str, key: str) -> str:
+    ((membership_id,),) = m.world.rows(
+        "SELECT membership_id FROM room_members WHERE room_id = ? AND member_id = ?",
+        m.rooms[label][key], m.former.member_id,
+    )
+    return membership_id
+
+
+def _server_ids(m: _Matrix, owner: Member | None = None) -> dict[str, set[int]]:
+    """Stored event, notice and reminder IDs that belong to hidden rooms."""
+    queries = {
+        "events": """
+            SELECT e.event_id, e.member_id FROM inbox_events AS e JOIN messages AS m USING (message_id)
+            JOIN rooms AS r ON r.room_id = m.room_id WHERE r.visible_to_enabled = 1
+            UNION SELECT d.event_id, d.member_id FROM room_departures AS d
+            JOIN rooms AS r USING (room_id) WHERE r.visible_to_enabled = 1
+        """,
+        "notices": """
+            SELECT n.notice_id, n.member_id FROM room_control_notices AS n
+            JOIN rooms AS r USING (room_id) WHERE r.visible_to_enabled = 1
+        """,
+        "reminders": """
+            SELECT m.reminder_id, m.member_id FROM task_reminders AS m JOIN tasks AS t USING (task_id)
+            JOIN rooms AS r ON r.room_id = t.room_id WHERE r.visible_to_enabled = 1
+        """,
+    }
+    return {
+        kind: {
+            number for number, member_id in m.world.rows(sql)
+            if owner is None or member_id == owner.member_id
+        }
+        for kind, sql in queries.items()
+    }

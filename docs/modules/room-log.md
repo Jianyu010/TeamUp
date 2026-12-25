@@ -24,7 +24,7 @@ The log stores metadata only. It never stores message bodies, Board text, task t
 
 | Kind | Subject | `detail` |
 | --- | --- | --- |
-| `room_created` | creator | `{parent_room_id}` |
+| `room_created` | creator | `{parent_room_id}`, and `visible_to_enabled: true` for a [hidden room](room-visibility.md) |
 | `room_archived` | – | `{reason}` (`goal_reached`, `inactive`, `lease_expired`) |
 | `board_published` | – | `{version}` |
 | `member_joined` | member | `{membership_id}` |

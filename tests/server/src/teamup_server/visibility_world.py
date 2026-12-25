@@ -7,6 +7,7 @@ import random
 import secrets
 import sqlite3
 import tempfile
+import weakref
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -117,11 +118,16 @@ class World:
     clock: Clock = field(default_factory=Clock)
     allow_private: bool = True
     ledger: bool = True  # hidden rooms need the reconciliation ledger
+    legacy_keys: dict[str, str] = field(default_factory=dict)  # members without an account
+    stall_after: int | None = None  # seconds until a silent task is stalled
     composed: bool = False  # serve through ``create_app``, as the Server program does
 
     def __post_init__(self) -> None:
         self.db_path = self.root / "teamup.sqlite3"
         self.core: Collaboration | None = None
+        self._watch: sqlite3.Connection | None = None
+        self._version: int | None = None
+        self._digests: dict[str, str] = {}
         database, self.prepared = _prepared()
         self.db_path.write_bytes(database)
         self.start()
@@ -132,11 +138,12 @@ class World:
             self.core.close()
         ledger_path = self.root / "reconciliation.jsonl" if self.ledger else None
         self.core = Collaboration(
-            self.db_path, {}, clock=self.clock, allow_private_room_creation=self.allow_private,
-            reconciliation_ledger_path=ledger_path,
+            self.db_path, self.legacy_keys, clock=self.clock, allow_private_room_creation=self.allow_private,
+            reconciliation_ledger_path=ledger_path, task_stall_after=self.stall_after,
+            task_reminder_interval=self.stall_after,
         )
         self.composed_client = TestClient(create_app(
-            self.db_path, clock=self.clock, allow_private_room_creation=self.allow_private,
+            self.db_path, self.legacy_keys, clock=self.clock, allow_private_room_creation=self.allow_private,
             reconciliation_ledger_path=ledger_path,
         )) if self.composed else None
 
@@ -239,6 +246,22 @@ class World:
             if after is None:
                 return found
 
+    def written(self) -> list[str]:
+        """The tables that changed since the previous call, by content.
+
+        SQLite's ``data_version`` moves whenever another connection commits, so a request
+        that wrote nothing is recognized without reading every table again.
+        """
+        if self._watch is None:
+            self._watch = sqlite3.connect(self.db_path, check_same_thread=False)
+            weakref.finalize(self, self._watch.close)
+        ((version,),) = self._watch.execute("PRAGMA data_version")
+        if version == self._version:
+            return []
+        before, self._digests = self._digests, table_digests(self.db_path)
+        self._version = version
+        return sorted(name for name, digest in self._digests.items() if digest != before.get(name))
+
     def rows(self, sql: str, *parameters) -> list[tuple]:
         with sqlite3.connect(self.db_path) as connection:
             return connection.execute(sql, parameters).fetchall()
@@ -252,6 +275,9 @@ GHOST = "00000000-0000-4000-8000-00000000dead"
 
 # Operator routes are the stated exception and are checked in their own test below.
 OPERATOR_PREFIXES = ("/v1/console/",)
+
+# Member-scoped routes that a signed-in human calls with the account session.
+ACCOUNT_SESSION_ROUTES = frozenset({"PATCH /v1/rooms/{room_id}/members/{member_id}/responsibility"})
 
 
 def room_requests(ids: dict[str, str]) -> dict[str, list[tuple[str, dict | None]]]:
