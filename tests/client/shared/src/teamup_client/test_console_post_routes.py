@@ -703,48 +703,50 @@ async def drive_attached_console(observed):
                 ]
 
                 reader.answer = failure
-                await refuse(name, client, base, secret, calls, observed)
-                observed.expect(
-                    "session", not reader.checks,
-                    f"requests on the {name} listener without the launch credential or the Origin asked the "
-                    f"Server {reader.checks} time(s) with {state}; expected none",
-                )
-                for row in controls:
-                    answer = await post(browser, row, credentials)
-                    observed.expect(
-                        "controls", answer == (404, {"state": "not_found"}) and not calls,
-                        f"POST {row.path} on the attached loopback listener with {state} answered {answer} and "
-                        f"made {names(calls)}; expected 404 not_found and no call",
-                    )
-                    calls.clear()
-
-                # The first control runs before a revocation is known, and again after.
-                # The last one stops the Console.
-                for row in (*controls[:1], *checked, *controls):
-                    if row.unchecked and client is browser:
-                        continue
+                # The first checked write learns of a revocation, so the refusals and the
+                # controls are driven before and after it. The last control stops the Console.
+                for rows in ((*controls[:1], *checked), controls):
                     before = reader.checks
-                    answer = await post(client, row, credentials)
-                    asked = reader.checks - before
-                    if row.unchecked:
-                        await finish_update.settle(row, answer)
+                    await refuse(name, client, base, secret, calls, observed)
+                    observed.expect(
+                        "session", reader.checks == before,
+                        f"requests on the {name} listener without the launch credential or the Origin asked the "
+                        f"Server {reader.checks - before} time(s) with {state}; expected none",
+                    )
+                    for row in controls:
+                        answer = await post(browser, row, credentials)
                         observed.expect(
-                            "controls",
-                            answer == (200, row.expected_answer) and not asked and calls == list(row.reaches),
-                            f"POST {row.path} on the {name} listener with {state} answered {answer}, asked the "
-                            f"Server {asked} time(s) and made {names(calls)}; expected (200, "
-                            f"{row.expected_answer}), no check and {names(row.reaches)}, because {row.unchecked}",
+                            "controls", answer == (404, {"state": "not_found"}) and not calls,
+                            f"POST {row.path} on the attached loopback listener with {state} answered {answer} and "
+                            f"made {names(calls)}; expected 404 not_found and no call",
                         )
-                    else:
-                        # A confirmed revocation ends the session, so only the first write asks.
-                        due = 0 if refusal[0] == 409 and row is not checked[0] else 1
-                        observed.expect(
-                            "session", answer == refusal and asked == due and not calls,
-                            f"POST {row.path} on the {name} listener with {state} answered {answer}, asked the "
-                            f"Server {asked} time(s) and made {names(calls)}; expected {refusal}, {due} check(s) "
-                            "and no call",
-                        )
-                    calls.clear()
+                        calls.clear()
+
+                    for row in rows:
+                        if row.unchecked and client is browser:
+                            continue
+                        before = reader.checks
+                        answer = await post(client, row, credentials)
+                        asked = reader.checks - before
+                        if row.unchecked:
+                            await finish_update.settle(row, answer)
+                            observed.expect(
+                                "controls",
+                                answer == (200, row.expected_answer) and not asked and calls == list(row.reaches),
+                                f"POST {row.path} on the {name} listener with {state} answered {answer}, asked the "
+                                f"Server {asked} time(s) and made {names(calls)}; expected (200, "
+                                f"{row.expected_answer}), no check and {names(row.reaches)}, because {row.unchecked}",
+                            )
+                        else:
+                            # A confirmed revocation ends the session, so only the first write asks.
+                            due = 0 if refusal[0] == 409 and row is not checked[0] else 1
+                            observed.expect(
+                                "session", answer == refusal and asked == due and not calls,
+                                f"POST {row.path} on the {name} listener with {state} answered {answer}, asked the "
+                                f"Server {asked} time(s) and made {names(calls)}; expected {refusal}, {due} check(s) "
+                                "and no call",
+                            )
+                        calls.clear()
             finally:
                 for listener in listeners.values():
                     await listener.aclose()
@@ -824,8 +826,8 @@ def test_private_only_routes_answer_404_on_the_loopback_listener(observed):
 
 def test_every_route_refuses_a_request_without_the_launch_credential_or_the_origin(observed):
     report(observed, "credentials")
-    # The attached Console is driven twice, on the listener that its session check covers.
-    listeners = 5 if HAS_PRIVATE_LISTENER else 4
+    # The attached Console adds one listener, in two states, before and after its checked writes.
+    listeners = 3 + 4 if HAS_PRIVATE_LISTENER else 2 + 4
     assert observed.driven["credentials"] == listeners * (5 * len(ROUTES) + 4)
 
 
@@ -848,7 +850,8 @@ def test_the_connection_controls_work_without_a_session_check_and_only_on_the_pr
     """client-console.md, "Answer order for a checked write" (#806).
 
     `test_every_route_refuses_...` holds both to the launch credential and the Origin
-    on the same Console, in the same two states.
+    on the same Console: with the Server unreachable, and with a revoked session both
+    before the Console learns of it and after.
     """
     report(observed, "controls")
-    assert observed.driven["controls"] == 2 * (2 + (3 if HAS_PRIVATE_LISTENER else 0))
+    assert observed.driven["controls"] == 2 * (2 * 2 + (3 if HAS_PRIVATE_LISTENER else 0))
