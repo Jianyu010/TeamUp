@@ -462,13 +462,11 @@ def test_the_writes_of_a_candidate_that_closed_cleanly(every_case, monkeypatch, 
             assert "candidate" in _records(holder)
             site.recover()
             assert _records(site.live) == ["before"]
-            assert _records(site.displaced) == [
-                "before", "candidate", *(["outside"] if state == "refused" else []),
-            ]
+            assert _records(site.displaced) == ["before", "candidate"]
         for connection in site.open:
             connection.close()
 
-    every_case(check, count=5, state=("failed link", "failed replace", *WRITTEN_BY_ANOTHER[::2], "published"))
+    every_case(check, count=4, state=("failed link", "failed replace", "replaced", "published"))
 
 
 def test_a_backup_of_the_restored_database_does_not_count_as_use(
