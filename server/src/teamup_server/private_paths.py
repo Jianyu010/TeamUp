@@ -47,8 +47,8 @@ class PrivatePathError(Exception):
     """A stable private-path refusal. The message is a category, not a path.
 
     A refused Windows parent folder also records its cause: ``folder``, and for
-    an owner or an entry the binary SID in ``account``. Only ``describe`` puts
-    them into text, and only ``provision`` and ``verify`` print that.
+    an owner or an entry the binary SID in ``account``. ``strict_root`` marks a
+    root that is not known to be a volume. Only ``describe`` puts them into text, and only ``provision`` and ``verify`` print that.
     """
 
     def __init__(self, category: str, *, account: bytes = b"", owner: bool = False):
@@ -58,6 +58,7 @@ class PrivatePathError(Exception):
         self.folder = ""
         self.account = account
         self.owner = owner
+        self.strict_root = False
         super().__init__(category)
 
     def describe(self) -> str:
@@ -70,22 +71,31 @@ class PrivatePathError(Exception):
             name = _account_name(self.account)
             if name:
                 who = f"{who} ({name})"
-            if self.owner:
-                text += f" is owned by {who}. {_OWNER_REMEDY}"
-            else:
-                text += f" can be changed by {who}. {_ENTRY_REMEDY}"
+            text += f" is owned by {who}" if self.owner else f" can be changed by {who}"
+        if self.category != "private_path_acl_unsafe":
+            return text
+        if self.strict_root:
+            return f"{text}. {_STRICT_ROOT_REMEDY}"
+        if self.account:
+            return f"{text}. {_OWNER_REMEDY if self.owner else _ENTRY_REMEDY}"
         return text
 
 
 # What an operator can do about a refused parent folder. TeamUp changes neither.
-_MOVE_REMEDY = "or move the storage to a folder whose parents all pass."
 _OWNER_REMEDY = (
-    "Give the folder a trusted owner (icacls <folder> /setowner <account>, from "
-    f"an elevated prompt), {_MOVE_REMEDY}"
+    "Move the storage to a folder whose parents all pass, or give this folder a "
+    "trusted owner from an elevated prompt: icacls <folder> /setowner *S-1-5-32-544"
 )
 _ENTRY_REMEDY = (
-    "Remove that account's right to change the folder (inspect it with icacls), "
-    f"{_MOVE_REMEDY}"
+    "Move the storage to a folder whose parents all pass. Removing that account's "
+    "right instead can lock others out of the folder; read "
+    "docs/modules/server-backup.md first."
+)
+# The entry named here may be one that Windows puts on every system drive.
+_STRICT_ROOT_REMEDY = (
+    "This root was not recognised as a local volume, so a stricter rule applies. "
+    "Write the path in full with the drive letter of a local volume, or move the "
+    "storage to one. Do not change the permissions of this root."
 )
 
 # The storage check runs several times for each write. It compares binary SIDs and
@@ -255,18 +265,41 @@ def _names_a_drive_letter(root: PurePath) -> bool:
     return len(drive) == 2 and drive[0].isascii() and drive[0].isalpha() and drive[1] == ":"
 
 
+# What Windows answers for a root that is not a mount point: invalid function,
+# not supported, invalid parameter, not a reparse point.
+_NOT_A_MOUNT_POINT = frozenset({1, 50, 87, 4390})
+
+
+def _volume_answer(found: bool, error: int) -> bool:
+    """Whether a root is a volume, from the result of asking Windows and its error.
+
+    An error that does not say "not a mount point" leaves the question open. It
+    refuses the path as an unreadable DACL does.
+    """
+    if found:
+        return True
+    if error in _NOT_A_MOUNT_POINT:
+        return False
+    refusal = PrivatePathError("private_path_acl_unavailable")
+    refusal.add_note(f"winerror={error}")
+    raise refusal
+
+
 def _is_root_of_a_volume(root: PurePath, is_volume) -> bool:
     """Whether ``root`` is the root directory of a local volume.
 
-    ``is_volume`` asks Windows. Anything but a plain yes, a failure included,
-    means no, which gives the root the stricter rule.
+    ``is_volume`` asks Windows and answers yes or no. A failure to ask, or any
+    other answer, refuses the path.
     """
     if not _names_a_drive_letter(root):
         return False
     try:
-        return is_volume(root) is True
-    except (OSError, ValueError, TypeError, ctypes.ArgumentError):
-        return False
+        answer = is_volume(root)
+    except (OSError, ValueError, TypeError, ctypes.ArgumentError) as exc:
+        raise PrivatePathError("private_path_acl_unavailable") from exc
+    if answer is not True and answer is not False:
+        raise PrivatePathError("private_path_acl_unavailable")
+    return answer
 
 
 def _check_ancestry(path: PurePath, security, account: bytes, is_volume) -> None:
@@ -278,7 +311,7 @@ def _check_ancestry(path: PurePath, security, account: bytes, is_volume) -> None
     The walk ends with the root, which is inspected too (#767). A root gets
     the rule for the root of a volume only when it is written as a drive
     letter and ``is_volume`` says that Windows has a volume mounted there;
-    every other root is judged like any folder. A path that is not absolute
+    every other root is judged like any folder, and a refusal says that it was. A path that is not absolute
     ends at a folder that is not a root, and that folder is not inspected.
     """
     parent = path.parent
@@ -286,15 +319,18 @@ def _check_ancestry(path: PurePath, security, account: bytes, is_volume) -> None
         is_root = parent == parent.parent
         if is_root and not parent.root:
             return
-        refused = _DANGEROUS_ACCESS
-        if is_root and _is_root_of_a_volume(parent, is_volume):
-            refused = _ROOT_DANGEROUS_ACCESS
+        strict_root = False
         try:
+            strict_root = is_root and not _is_root_of_a_volume(parent, is_volume)
+            refused = (
+                _ROOT_DANGEROUS_ACCESS if is_root and not strict_root else _DANGEROUS_ACCESS
+            )
             owner, entries = security(parent)
             _require_parent_acl(entries, account, refused)
             _require_parent_owner(owner, account)
         except PrivatePathError as failure:
             failure.folder = str(parent)
+            failure.strict_root = strict_root
             raise
         if is_root:
             return
@@ -626,14 +662,17 @@ if sys.platform == "win32":
         finally:
             _kernel32.LocalFree(descriptor)
 
-    def _is_volume_root(root: Path) -> bool:
-        """Whether Windows has a volume mounted at ``root``.
-
-        False for a subst letter, a mapped network drive and a share, which
-        are folders under another name.
-        """
+    def _volume_query(root: Path) -> tuple[bool, int]:
+        """Ask Windows for the volume mounted at ``root``: found, and the error if not."""
         name = ctypes.create_unicode_buffer(64)
-        return bool(_kernel32.GetVolumeNameForVolumeMountPointW(str(root), name, 64))
+        ctypes.set_last_error(0)
+        if _kernel32.GetVolumeNameForVolumeMountPointW(str(root), name, 64):
+            return True, 0
+        return False, ctypes.get_last_error()
+
+    def _is_volume_root(root: Path) -> bool:
+        """Whether Windows has a volume mounted at ``root``."""
+        return _volume_answer(*_volume_query(root))
 
     def _windows_ancestry(path: Path) -> None:
         _check_ancestry(Path(path), _parent_security, _current_sid(), _is_volume_root)
