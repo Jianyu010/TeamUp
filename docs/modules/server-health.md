@@ -52,7 +52,37 @@ Rules:
 - The line is written after the turn has been handed on, so logging never holds up another write. A log handler that raises an error loses the line and does not change the result of the write. A log handler that blocks holds up the request that was slow, and a stop that waits for it.
 - Only this Server process's own turns are named. When another process holds the database, the waiting write has the turn and is the one named.
 
+## Limits on waiting
+
+One slow write must not collect requests without end. Tracked in [#829](https://github.com/Jianyu010/TeamUp/issues/829).
+
+**The write turn.** A write waits at most 4 seconds for its turn. If it does not get one, it is refused with `unavailable` and changes nothing: neither the database nor the reconciliation ledger was touched. Collaboration enforces this for every caller. The sweeps of a maintenance pass are the exception. They wait as long as it takes, because giving up would only log errors, and the report above already names the turn they wait for.
+
+**Request slots.** The Gateway works on at most 40 requests at once. A request holds its slot from the time its body has arrived until its response starts, so an event stream holds one only while it opens.
+
+- Requests that may need a write turn and requests that only read are counted apart. Each kind gets at most 30 of the 40 slots, so 10 always remain for the other kind. A stuck write can therefore turn away writes, never reads.
+- `GET` requests only read, except those that record something: reading the current Board (`GET /v1/rooms/{room_id}/board`), the operator's transcript and the operator's log. Every other method counts as a write.
+- A request that finds no slot waits in the queue of its kind for at most 4 seconds, in order of arrival. The queue holds at most 200 requests. A request that finds the queue full, or waits too long, is refused. It never reaches a handler.
+- Together the two waits stay below the 10 seconds after which the Client gives up, so an answer still finds its caller, and a write that nobody waits for any more is not carried out later.
+
+**The answer** is HTTP 503 `unavailable` with `Retry-After`. What a Client may conclude from it is in [Client-Server v1](client-server-v1.md#a-busy-or-stopping-server-829).
+
+## Stopping
+
+When the Server is told to stop:
+
+1. Requests that wait for a slot or for the write turn are answered with 503 at once, as are requests that still arrive on open connections.
+2. Maintenance starts no further sweep. A running purge batch, the building of a purge index and the pruning of the room log are interrupted. The interrupted transaction is rolled back, and the next pass after the restart takes the work up again, because each of them starts from what it finds in the database. No other sweep is interrupted, because closing a room, for example, writes to the reconciliation ledger before it commits. Those are short, and the stop waits for them as before.
+3. Requests that are being worked on have 5 seconds to finish. After that they are cancelled and answered with 503 without `Retry-After`, because their write may still be applied.
+
+The stop logs one line for all of these requests, without a traceback, and only if there were any:
+
+```text
+The stop turned away 194 waiting requests and cancelled 1 running request
+```
+
+A write that is stuck inside its turn cannot be interrupted if it belongs to a request. The storage then closes only when the write ends, and the stop waits up to 30 seconds for that, as before.
+
 ## Planned, not implemented
 
-- Limits on waiting requests, and a shorter stop ([#829](https://github.com/Jianyu010/TeamUp/issues/829)).
 - A health check route ([#827](https://github.com/Jianyu010/TeamUp/issues/827)).
