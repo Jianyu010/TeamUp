@@ -6,6 +6,7 @@ import json
 import os
 import ssl
 import sys
+import unicodedata
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -23,6 +24,32 @@ from .wake_driver import HARNESS_KINDS
 
 class ConfigError(Exception):
     """Invalid TeamUp Client configuration."""
+
+
+class ProfileDestinationChanged(ConfigError):
+    """The profile now names another Server than the Workspace this Client holds (#573)."""
+
+
+def require_workspace_destination(config, held, held_key=None):
+    """Refuse a sign-in profile that names another Server than a held Workspace.
+
+    ``held`` is None when the Console holds no Workspace, else a one-item tuple
+    with that Workspace's destination. The comparison is of what
+    ``ClientConfig.destination`` reports, so a change the panel cannot show (an
+    SSH user or key, a CA file) is not a change of destination.
+
+    A destination that is not fit to show is None, and two different Servers
+    can both be None. Those are told apart by ``held_key``, the held profile's
+    ``destination_key``, which stays inside the Client. Without a key, an
+    unshowable held destination matches nothing.
+    """
+    if held is None:
+        return
+    same = config.destination == held[0]
+    if same and held[0] is None:
+        same = held_key is not None and config.destination_key == held_key
+    if not same:
+        raise ProfileDestinationChanged("Server destination changed under a held Workspace")
 
 
 @dataclass(frozen=True)
@@ -80,6 +107,58 @@ class ClientConfig:
             if self.managed_ssh.ssh_port or self.managed_ssh.identity_file:
                 transport += f"\0{self.managed_ssh.ssh_port}\0{self.managed_ssh.identity_file}"
         return hashlib.sha256(transport.encode()).hexdigest()
+
+    @property
+    def destination(self) -> dict | None:
+        """Display-safe transport and destination of this profile (#573).
+
+        The one place that turns a profile into text a person may be shown.
+        It reports the origin, or the SSH host and TeamUp port, and never a
+        path, an SSH user, a credential or URL userinfo. None means that no
+        value is fit to show.
+        """
+        if self.managed_ssh is not None:
+            host = self.managed_ssh.host.rpartition("@")[2]
+            port = self.managed_ssh.remote_port
+            if not _display_text(host) or type(port) is not int or not 1 <= port <= 65535:
+                return None
+            return {"transport": "ssh", "host": host, "port": port}
+        try:
+            origin = server_origin(self.server_url)
+        except ConfigError:
+            return None
+        if not _display_text(origin):
+            return None
+        if origin.startswith("https://"):
+            return {"transport": "https", "origin": origin}
+        result: dict = {"transport": "http", "origin": origin}
+        if self.server_socket is not None:
+            result["private_socket"] = True
+        return result
+
+
+    @property
+    def destination_key(self) -> tuple:
+        """What ``destination`` is derived from, for comparison only (#573).
+
+        It tells apart two profiles whose destination is not fit to show. It
+        holds the configured URL as written, so it is private: never send it
+        to a Console, a host or a log.
+        """
+        if self.managed_ssh is not None:
+            return ("ssh", self.managed_ssh.host.rpartition("@")[2], self.managed_ssh.remote_port)
+        return ("url", self.server_url, self.server_socket is not None)
+
+
+DESTINATION_TEXT_LIMIT = 300
+
+
+def _display_text(value):
+    return (
+        isinstance(value, str)
+        and 0 < len(value) <= DESTINATION_TEXT_LIMIT
+        and not any(unicodedata.category(char) in {"Cc", "Cf"} for char in value)
+    )
 
 
 def server_origin(value):

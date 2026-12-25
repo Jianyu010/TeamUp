@@ -982,6 +982,7 @@ def test_loopback_listener_requires_its_credential_and_serves_bundled_assets():
                     "console-members.js",
                     "console-history.mjs",
                     "console-maintenance-notice.mjs",
+                    "console-destination.mjs",
                     "console-sessions.mjs",
                 ):
                     script = await client.get(origin + asset)

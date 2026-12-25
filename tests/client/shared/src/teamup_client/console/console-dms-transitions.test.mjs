@@ -154,6 +154,7 @@ function installDom() {
   globalThis.matchMedia = (media) => ({matches: true, media, addEventListener() {}, removeEventListener() {}});
   globalThis.requestAnimationFrame = () => 0;
   globalThis.cancelAnimationFrame = () => {};
+  globalThis.MutationObserver = class { observe() {} disconnect() {} };
   globalThis.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} };
   globalThis.CSS = {escape: (value) => String(value), supports: () => false};
   globalThis.Option = function Option(label, value) {
