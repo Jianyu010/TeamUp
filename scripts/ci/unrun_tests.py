@@ -7,7 +7,8 @@ some workflow step passes to ``pytest``, in a job that does not deselect every t
 marker. A Node test file (``*.test.cjs``, ``*.test.mjs``, ``*.test.js``) must be at or below
 a path given to a ``node --test`` command, directly or in a variable the step fills. A file no
 job runs must be under an entry of ``manual_tests`` in ``.github/ci/policy.json``, which maps
-a path to the reason and the command that runs it by hand. An entry whose reason lacks that
+a path to the reason and the command that runs it by hand. ``scripts.ci.deselected_tests``
+does the same for single tests, which are listed there by node ID. An entry whose reason lacks that
 command, one that matches no test file, and one with a file that a job does run are errors.
 So is a file named like a test that no job would collect: one outside ``tests/``, or one with
 another runner's naming. So is a command the check cannot read: it does not guess.
@@ -133,11 +134,14 @@ class Run:
         ignored: list[tuple[bool, str]] | None = None,
         deselected: set[str] | None = None,
         suites: set[str] | None = None,
+        selection: list[str] | None = None,
     ):
         self.kind, self.paths = kind, paths
         self.ignored = ignored or []
         self.deselected = deselected or set()
         self.suites = suites or set()
+        # The -k and --deselect arguments, which only scripts.ci.deselected_tests applies.
+        self.selection = selection or []
 
     def covers(self, file: str, marks: set[str] | frozenset[str] = frozenset()) -> bool:
         """Whether the step runs ``file``, whose every test carries ``marks``."""
@@ -297,6 +301,7 @@ def _pytest(arguments: list[str], suites: set[str]) -> Run | None:
     """The run that pytest arguments describe, or None when they run nothing."""
     paths: list[str] = []
     ignored: list[tuple[bool, str]] = []
+    selection: list[str] = []
     expression, at = "", 0
 
     def value(always: bool) -> str:
@@ -321,6 +326,8 @@ def _pytest(arguments: list[str], suites: set[str]) -> Run | None:
                 continue
             if not given:
                 text = value(name in ("--ignore", "--ignore-glob"))
+            if name == "--deselect":
+                selection.append(f"--deselect={text}")
             if name in ("--ignore", "--ignore-glob"):
                 # pytest normalises the value; the check compares it as written, so a
                 # value that normalising would change is refused, not guessed at.
@@ -339,11 +346,13 @@ def _pytest(arguments: list[str], suites: set[str]) -> Run | None:
             text = word[2:] or value(word in ("-m", "-k", "-p", "-o", "-c", "-W", "-n", "-r"))
             if word[:2] == "-m":
                 expression = text
+            elif word[:2] == "-k":
+                selection += ["-k", text]
         else:
             path = _path(word)
             if path:
                 paths.append(path)
-    return Run(PYTHON, paths, ignored, _deselected(expression), suites)
+    return Run(PYTHON, paths, ignored, _deselected(expression), suites, selection)
 
 
 def _node(arguments: list[str], text: str) -> Run:
@@ -735,21 +744,27 @@ def misnamed(root: Path) -> list[str]:
     return issues
 
 
+def workflow_runs(root: Path, policy: dict[str, Any]) -> tuple[list[Run], list[str]]:
+    """The test runs of every workflow that starts without a person, and what was unreadable."""
+    found: list[Run] = []
+    errors: list[str] = []
+    folder = root / ".github/workflows"
+    for workflow in sorted([*folder.glob("*.yml"), *folder.glob("*.yaml")]):
+        text = workflow.read_text(encoding="utf-8")
+        if scheduled(text, workflow.stem, policy.get("cadence")):
+            readable, unreadable = scan(text)
+            found += readable
+            errors += [workflow.name + error for error in unreadable]
+    return found, errors
+
+
 def problems(root: Path = ROOT, policy: Path | None = None) -> list[str]:
     """One line for each test file no job runs and each wrong ``manual_tests`` entry."""
     data = json.loads((policy or root / POLICY).read_text(encoding="utf-8"))
     manual: Any = data.get("manual_tests", {})
     if not isinstance(manual, dict):
         return ["manual_tests must map a path under tests/ to the reason no job runs it"]
-    found: list[Run] = []
-    errors: list[str] = []
-    folder = root / ".github/workflows"
-    for workflow in sorted([*folder.glob("*.yml"), *folder.glob("*.yaml")]):
-        text = workflow.read_text(encoding="utf-8")
-        if scheduled(text, workflow.stem, data.get("cadence")):
-            readable, unreadable = scan(text)
-            found += readable
-            errors += [workflow.name + error for error in unreadable]
+    found, errors = workflow_runs(root, data)
     files = test_files(root)
     marks: dict[str, set[str]] = {}
     for file, kind in files.items():
@@ -770,7 +785,9 @@ def problems(root: Path = ROOT, policy: Path | None = None) -> list[str]:
     }
     issues = []
     for entry, reason in sorted(manual.items()):
-        listed = {file for file in files if _under(file, entry)}
+        # Whether a job runs a single node is for scripts.ci.deselected_tests to say.
+        path, _, node = entry.partition("::")
+        listed = {file for file in files if (file == path if node else _under(file, path))}
         if not (isinstance(reason, str) and _HOW.search(reason)):
             issues.append(
                 f"manual_tests entry {entry} needs a reason that gives, in backticks, "
@@ -778,7 +795,7 @@ def problems(root: Path = ROOT, policy: Path | None = None) -> list[str]:
             )
         if not listed:
             issues.append(f"manual_tests entry {entry} matches no test file; remove it")
-        elif listed & run_files:
+        elif not node and listed & run_files:
             issues.append(
                 f"manual_tests entry {entry} lists files a job runs; narrow or remove it: "
                 + ", ".join(sorted(listed & run_files))

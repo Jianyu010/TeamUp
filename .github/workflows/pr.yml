@@ -271,6 +271,9 @@ jobs:
           test -n "$found" || { echo "no JavaScript tests found" >&2; exit 1; }
           mapfile -t files <<< "$found"
           node --test "${files[@]}"
+      - name: No test that every job deselects goes unlisted
+        if: ${{ !cancelled() }}
+        run: uv run --no-sync python -m scripts.ci.deselected_tests
       - name: Keep outcomes
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
