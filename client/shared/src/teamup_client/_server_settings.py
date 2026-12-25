@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 
 import httpx
 
-from ._config import create_connection_profile, server_origin
+from ._config import create_connection_profile, create_original_profile, server_origin
 from ._connection import SSHProvider, SSHSettings
 from .communication import ProviderError
 
@@ -118,7 +118,7 @@ async def _check_server(origin, tls):
         raise ProviderError("server_unavailable")
 
 
-async def prepare(kind: str, fields: dict, ssh_program: Path, path: Path | None):
+async def prepare(kind: str, fields: dict, ssh_program: Path, path: Path | None, *, original=False):
     ssh = None
     ca = None
     if kind == "ssh":
@@ -151,4 +151,4 @@ async def prepare(kind: str, fields: dict, ssh_program: Path, path: Path | None)
             ca = _file(fields["ca_file"])
         await _probe(origin, ca)
     if path is not None:
-        create_connection_profile(path, origin, ssh, ca)
+        (create_original_profile if original else create_connection_profile)(path, origin, ssh, ca)

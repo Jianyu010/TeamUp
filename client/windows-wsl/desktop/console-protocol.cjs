@@ -63,6 +63,19 @@ function parseConsoleEndpoint(value) {
   return { port, token: match[2] };
 }
 
+// The launcher prints a Console address, or this exact object when the
+// selected profile does not exist yet (#571).
+function parseLaunch(value) {
+  if (!value.trimStart().startsWith("{")) return parseConsoleEndpoint(value);
+  let status;
+  try { status = JSON.parse(value); } catch { /* Rejected below. */ }
+  if (!status || Object.keys(status).length !== 2 ||
+      status.state !== "setup_required" || status.intent !== "disconnected") {
+    throw new Error("TeamUp could not read the setup result.");
+  }
+  return {setupStatus: {state: "setup_required", intent: "disconnected"}};
+}
+
 async function forward(request, target, { port, token }) {
   const clientHeaders = {
     Authorization: `Bearer ${token}`,
@@ -135,9 +148,19 @@ function createConsoleHandler(directory, getEndpoint, resetEndpoint = () => {}, 
       // replaced while the app runs, so nothing is kept between requests.
       return Response.json(await settings.destination(async () => {
         const endpoint = await getEndpoint();
+        if (endpoint?.setupStatus) return {reason: "setup_required"};
         if (!endpoint) return {reason: "client_unavailable"};
         return forward(new Request(target, {signal: request.signal}), target, endpoint);
       }), {headers});
+    }
+    // First run only (#571): report an absent profile. With a Client endpoint
+    // the route stays unpublished, and a failed launch can be asked again.
+    if (settings && request.method === "GET" && target.pathname === "/api/connection" && !request.url.includes("?")) {
+      if (request.initiatorOrigin !== CONSOLE_ORIGIN) return failure(403, "forbidden");
+      let endpoint;
+      try { endpoint = await getEndpoint(); } catch { return failure(503, "unavailable"); }
+      if (endpoint?.setupStatus) return Response.json(endpoint.setupStatus, {headers});
+      return failure(endpoint ? 404 : 503, endpoint ? "not_found" : "unavailable");
     }
     const asset = assets.get(target.pathname);
     if (request.method === "GET" && asset && !target.search) {
@@ -156,7 +179,7 @@ function createConsoleHandler(directory, getEndpoint, resetEndpoint = () => {}, 
     const refreshesEndpoint = target.pathname === "/api/workspace" || target.pathname === "/api/versions";
     try {
       const endpoint = await pending;
-      if (!endpoint) return failure(503, "unavailable");
+      if (!endpoint || endpoint.setupStatus) return failure(503, "unavailable");
       const response = await forward(request, target, endpoint);
       if (refreshesEndpoint && (response.status === 401 || response.status === 502)) {
         resetEndpoint(pending);
@@ -171,4 +194,4 @@ function createConsoleHandler(directory, getEndpoint, resetEndpoint = () => {}, 
   };
 }
 
-module.exports = { CONSOLE_URL, createConsoleHandler, parseConsoleEndpoint };
+module.exports = { CONSOLE_URL, createConsoleHandler, parseConsoleEndpoint, parseLaunch };

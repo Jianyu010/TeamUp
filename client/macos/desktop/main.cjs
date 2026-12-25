@@ -373,6 +373,9 @@ if (!app.requestSingleInstanceLock()) {
       base: baseProfile, directory: stateDirectory, storage: safeStorage, actions,
       invoke: input => runHelper([join(runtime, "python"), "-IB", "-m", "teamup_client.settings", sshProvider], input),
       restart: () => { app.relaunch(); app.quit(); },
+      // First run published the profile this process already selected: ask
+      // the launcher again in place of the cached setup state.
+      reopen: () => { endpointPromise = null; },
     });
     profile = settings.config ?? baseProfile;
     desktopLogin = createDesktopLogin(createKeychain(keychainHelper, safeStorage), profile);
