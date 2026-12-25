@@ -276,11 +276,16 @@ export function roomVisibleTo({get, node, request, subject, nativeShell, availab
   const trusted = () => data.accounts.length > 0 && data.accounts.every((item) => typeof item.fenced === "boolean");
   const manageable = () => trusted() && !scope.room.parent_room_id && !scope.room.archived_at && !nativeShell();
 
+  // Nobody lifts a fence on their own account, and without another trusted account nobody else can.
+  const ownWayBack = () => trustedNames && !data.accounts.some((item) => !item.own && trustedNames.has(item.username))
+    ? "No other account is trusted here, so your own account comes back with a named invitation to the room it was removed from."
+    : "Only a person of another trusted account can let your own account back in.";
+
   // What a fence means for this account in this room (room-visibility.md#removal-and-the-rejoin-fence).
   function fenceText(account, manage) {
     const child = Boolean(scope.room.parent_room_id);
     const removed = child ? "A member was removed from this child room or its parent room. " : "A member was removed. ";
-    const lift = account.own ? " Only a person of another trusted account can let your own account back in."
+    const lift = account.own ? " " + ownWayBack()
       : child ? " To let it back in, add the account again in the parent room’s list." : "";
     if (trustedNames?.has(account.username)) {
       return removed + "This account is trusted here, so its members can still join this room." +
@@ -448,7 +453,7 @@ export function roomVisibleTo({get, node, request, subject, nativeShell, availab
     }
     const known = data?.accounts.find((item) => item.username === name);
     if (known?.own) {
-      status.textContent = known.fenced ? "Only a person of another trusted account can let your own account back in."
+      status.textContent = known.fenced ? ownWayBack()
         : "This is your own account. It can already see this room.";
       username.focus();
       return;

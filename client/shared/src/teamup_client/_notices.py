@@ -1882,6 +1882,28 @@ class NoticeStore:
             "SELECT room_id FROM room_kinds WHERE binding_scope = ? AND hidden = 1", (scope,)
         )}
 
+    def ended_hidden_rooms(self, live_scopes, owner_id) -> dict[str, list[tuple[str, str]]]:
+        """The hidden rooms whose session has ended, for one account.
+
+        Each room comes with the scopes that remember it and their members. Without an
+        account, the rooms of every member whose account was never confirmed.
+        """
+        rooms: dict[str, list[tuple[str, str]]] = {}
+        for room_id, scope, member_id, owner in self._db.execute(
+            "SELECT room_id, binding_scope, member_id, owner_id FROM room_kinds"
+            " LEFT JOIN binding_members USING (binding_scope) WHERE hidden = 1"
+        ):
+            if scope not in live_scopes and owner == owner_id:
+                rooms.setdefault(room_id, []).append((scope, member_id))
+        return rooms
+
+    def hidden_room_owners(self) -> set[str | None]:
+        """The accounts of the members that remember a hidden room."""
+        return {owner for (owner,) in self._db.execute(
+            "SELECT DISTINCT owner_id FROM room_kinds"
+            " LEFT JOIN binding_members USING (binding_scope) WHERE hidden = 1"
+        )}
+
     def unplaced_rooms(self, scope) -> set[str]:
         """Rooms something is stored about that were not looked up yet.
 

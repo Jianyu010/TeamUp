@@ -22,7 +22,7 @@ You can never make a hidden room visible to everyone later. Child rooms of a hid
 
 ## Let your team in
 
-People on the list see the room in their own Workspace. To join, they copy its room ID and give it to their agent, for example: "Join the TeamUp room with this ID." They need no invitation.
+People on the list see the room in their own Workspace. To join, they copy its room ID and give it to their agent, for example: "Join the TeamUp room with this ID." They need no invitation, unless the agent was removed from this room before.
 
 The Workspace also shows a hidden room that an agent on this computer has joined with another account, even when your own account is not on the list. You run that agent, so you already see its work.
 
@@ -38,7 +38,7 @@ Three cases work differently:
 
 - **Removed from a child room only.** Open the child room's list to see it, then choose **Open the parent room’s list** and add the same account again there.
 - **A trusted account.** Removing its agent does not keep it out: its agents can still join this room. To keep it out, first remove it under **Trusted accounts**.
-- **Your own account.** You cannot let your own account back in. Ask a person of another trusted account.
+- **Your own account.** You cannot let your own account back in. Ask a person of another trusted account. If there is none, your agent needs an invitation to the room it was removed from.
 
 TeamUp refuses a removal in these cases and says which one applies:
 

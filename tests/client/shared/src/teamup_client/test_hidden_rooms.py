@@ -132,11 +132,11 @@ class Upstream:
         return result
 
 
-def configuration(socket, account_token=ACCOUNT_TOKEN):
+def configuration(socket, account_token=ACCOUNT_TOKEN, more=()):
     return SimpleNamespace(
         server_url="http://127.0.0.1", account_token=account_token, enrollment_key=None,
         socket_path=socket, secure_private=True, installs=(),
-        bindings=(Binding("key-a", "token-a", *IDENTITY),),
+        bindings=(Binding("key-a", "token-a", *IDENTITY), *more),
     )
 
 
@@ -808,6 +808,102 @@ def test_a_room_the_console_only_listed_is_forgotten_with_its_saved_entry(tmp_pa
             assert OTHER in view and "launch plan" not in view
             with pytest.raises(ClientError):
                 app.client.console_saw_hidden_rooms("f" * 64, {ROOM})
+
+    asyncio.run(scenario())
+
+
+SECOND, SECOND_MEMBER = ("harness", "session-b"), "00000000-0000-4000-8000-00000000000a"
+
+
+@asynccontextmanager
+async def two_sessions(tmp_path, owners=("alice", "alice"), results=None):
+    """Two confirmed sessions; the first read the directory that lists the hidden ROOM, which is saved."""
+    socket = tmp_path / "c.sock"
+    async with running(tmp_path, results, more=(Binding("key-b", "token-b", *SECOND),)) as app:
+        second = app.client._sessions[SECOND]
+        for session, member, owner in zip((app.session, second), (MEMBER, SECOND_MEMBER), owners, strict=True):
+            session.member_id, session.owner_id, _ = app.notices.confirm_binding_member(session.scope, member, owner)
+        save_pages(socket)
+        app.client.set_saved_room_eraser(lambda room: forget_saved_room(socket, room))
+        app.client.console_saw_hidden_rooms(app.client._console_id(IDENTITY), {ROOM})
+        app.second, app.shown = second, lambda: any("launch plan" in view for view in saved(socket))
+        yield app
+
+
+def end(app, session, way):
+    if way == "retired":
+        receipt = {"member_id": session.member_id, "role_description": "Agent", "retired": True,
+                   "retired_at": "2026-01-01T10:00:00Z"}
+        app.client.bindings.archive_session(session, receipt)
+    else:
+        app.client.bindings._detach(session, session.member_id, 2)
+
+
+ENDINGS = pytest.mark.parametrize("way", ["retired", "binding removed"])
+
+
+@ENDINGS
+def test_another_session_of_the_account_looks_after_the_rooms_of_an_ended_one(tmp_path, way):
+    async def scenario():
+        async with two_sessions(tmp_path) as app:
+            app.notices.remember_room(app.scope, ROOM, "Launch plan")
+            end(app, app.session, way)
+            assert app.shown()  # the account still has a session that can ask the Server
+            app.upstream.results |= {("GET", f"/rooms/{ROOM}"): HIDDEN, ("GET", "/rooms"): {"rooms": []},
+                                     ("GET", "/room-directory"): {"rooms": [], "next_after": None}}
+            await one_check(app.client, app.second, app.upstream)
+            assert app.shown() and app.notices.hidden_rooms(app.second.scope) == {ROOM}
+            app.upstream.results |= GONE
+            await one_check(app.client, app.second, app.upstream)
+            assert not app.shown() and any("lunch" in view for view in saved(tmp_path / "c.sock"))
+            # Nothing of it stays for the ended session's member either.
+            assert naming(app.notices, ROOM) == []
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("owners", [("alice", "bobby"), ("alice", None), (None, None)],
+                         ids=["another-account", "unknown-account", "both-unknown"])
+def test_a_session_of_another_account_says_nothing_about_an_ended_ones_rooms(tmp_path, owners):
+    async def scenario():
+        async with two_sessions(tmp_path, owners, GONE) as app:
+            app.client.set_saved_room_eraser(None)  # the end of the last session is the next test
+            end(app, app.session, "retired")
+            await one_check(app.client, app.second, app.upstream)
+            assert app.notices.hidden_rooms(app.scope) == {ROOM}
+            assert not any(ROOM in path for _, path, *_ in app.upstream.calls)
+
+    asyncio.run(scenario())
+
+
+@ENDINGS
+def test_the_end_of_an_accounts_last_session_erases_its_hidden_rooms_from_the_saved_workspace(tmp_path, way):
+    """Nobody is left who could ask the Server whether the account still sees them."""
+    async def scenario():
+        async with two_sessions(tmp_path, ("alice", "bobby")) as app:
+            app.notices.remember_hidden_rooms(app.second.scope, {OTHER})
+            end(app, app.session, way)
+            assert not app.shown() and app.upstream.calls == []
+            assert any("lunch" in view for view in saved(tmp_path / "c.sock"))  # bobby still has a session
+
+    asyncio.run(scenario())
+
+
+def test_an_erasure_that_failed_at_the_end_is_done_when_the_client_starts(tmp_path, caplog):
+    async def scenario():
+        async with two_sessions(tmp_path) as app:
+            erase = app.client._forget_saved_room
+
+            def fail(_room):
+                raise sqlite3.OperationalError("database is locked")
+
+            app.client.set_saved_room_eraser(fail)
+            for session in (app.session, app.second):
+                end(app, session, "retired")
+            assert app.shown() and "could not be cleaned" in caplog.text and ROOM not in caplog.text
+            app.client.set_saved_room_eraser(erase)
+            async with app.client.watching_inboxes():
+                assert not app.shown()
 
     asyncio.run(scenario())
 

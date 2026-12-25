@@ -170,6 +170,8 @@ test("the Hidden label is on the card, in the room header and in Archived rooms"
   // The account can find this room, and no session here is in it.
   assert.match(cards[FOUND], /Visible to your account.*Hidden/);
   assert.doesNotMatch(cards[FOUND], /Invitation required/);
+  await c.open(FOUND);
+  assert.match(c.get("room-preview").textContent, /through your agent\. If your agent was removed from this room, it needs an invitation\./);
   await c.open(HIDDEN);
   for (const id of ["compact-room", "room-heading"]) assert.match(c.get(id).textContent, /Launch plan.*Hidden/, id);
   await c.open(PRIVATE);

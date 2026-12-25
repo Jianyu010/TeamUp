@@ -1290,7 +1290,8 @@ function renderRoomHeader() {
     : "Room history starts when you join.";
   get("room-preview").textContent = membership ? "" : !supports("board") ? "Register a session through TeamUp MCP to read this room." : (
     isHidden(room)
-      ? "Your account can see this hidden room. Copy the room ID to join through your agent. " + history
+      ? "Your account can see this hidden room. Copy the room ID to join through your agent. " +
+        "If your agent was removed from this room, it needs an invitation. " + history
       : isPrivate
       ? "Invitation required. " + history
       : "Copy the room ID to join through your agent. " + history

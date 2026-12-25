@@ -1,6 +1,7 @@
 """Route local agent and owner requests and supervise verified member sessions."""
 
 import asyncio
+import logging
 import secrets
 import sqlite3
 from collections.abc import Callable
@@ -587,6 +588,7 @@ class Coordinator:
         rooms = (await get("/rooms", {}))["rooms"]
         joined = {room["room_id"].lower() for room in rooms}
         notices.remember_hidden_rooms(scope, _hidden_rooms.hidden_ids(rooms))
+        self._adopt_hidden_rooms(session)
         # Joined and not marked as hidden. Rooms elsewhere are looked up one at a time.
         notices.remember_looked_up_rooms(scope, joined & notices.unplaced_rooms(scope))
         hidden = notices.hidden_rooms(scope)
@@ -611,7 +613,50 @@ class Coordinator:
         self._room_access_ended(session, room_id, archived=True)
         if self._forget_saved_room is not None:
             self._forget_saved_room(room_id)
+        # A list belongs to an account, so its members whose sessions ended lost the room too.
+        for scope, member_id in self._ended_hidden_rooms(session.owner_id).get(room_id, ()):
+            if self._notices.forget_room(
+                scope, room_id, server_url=self.bindings.state_profile, member_id=member_id,
+                identity=(None, None),
+            ):
+                self._notices.forget_room_kind(scope, room_id)
         self._notices.forget_room_kind(session.scope, room_id)
+
+    def _live_sessions(self):
+        return [
+            session for session in self._sessions.values()
+            if not session.unbound and session.displaced_info is None
+        ]
+
+    def _ended_hidden_rooms(self, owner):
+        if owner is None:
+            return {}
+        return self._notices.ended_hidden_rooms({session.scope for session in self._live_sessions()}, owner)
+
+    def _adopt_hidden_rooms(self, session):
+        """Look after the hidden rooms that only an ended session of the same account remembers."""
+        rooms = set(self._ended_hidden_rooms(session.owner_id))
+        for other in self._live_sessions():
+            if rooms and other.owner_id == session.owner_id:
+                rooms -= self._notices.hidden_rooms(other.scope)
+        self._notices.remember_hidden_rooms(session.scope, rooms)
+
+    def _erase_unwatched_rooms(self):
+        """Take the hidden rooms of accounts without a session out of the saved Workspace.
+
+        No session is left that could ask the Server whether the account still sees them.
+        """
+        if self._forget_saved_room is None:
+            return
+        live = self._live_sessions()
+        scopes = {session.scope for session in live}
+        watched = {session.owner_id for session in live} - {None}
+        try:
+            for owner in self._notices.hidden_room_owners() - watched:
+                for room_id in self._notices.ended_hidden_rooms(scopes, owner):
+                    self._forget_saved_room(room_id)
+        except (OSError, ValueError, sqlite3.Error):
+            logging.getLogger(__name__).warning("The saved Console Workspace could not be cleaned; the next start tries again")
 
     async def _check_retirement(self, session):
         if self.bindings.suspended(session):
@@ -873,12 +918,14 @@ class Coordinator:
         session.workers.clear()
         if self.bindings.wake_target(session.identity) is None:
             self.delivery.forget_session(session.identity, session.scope, session.binding_epoch)
+        self._erase_unwatched_rooms()
 
     @asynccontextmanager
     async def watching_inboxes(self):
         self.bindings.set_watching(True)
         for session in self._sessions.values():
             self.start_session(session)
+        self._erase_unwatched_rooms()
         releases = asyncio.create_task(self.bindings.release_rejected_sessions())
         self._workers.add(releases)
         releases.add_done_callback(self._workers.discard)

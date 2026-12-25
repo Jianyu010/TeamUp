@@ -278,7 +278,7 @@ test("letting an account back in is claimed only when the list read back says so
 });
 
 test("nobody is offered to let their own account back in", async (t) => {
-  const p = pane(t, {accounts: [{...creator, own: true, fenced: true}, {...sam, own: true}]});
+  const p = pane(t, {accounts: [{...creator, own: true, fenced: true}, {...sam, own: true}, dana], trusted: ["alex", "dana"]});
   await p.api.refresh();
   assert.equal(p.el("list").find("Let alex back in"), undefined);
   assert.equal(p.el("list").find("Let sam back in"), undefined);
@@ -289,6 +289,24 @@ test("nobody is offered to let their own account back in", async (t) => {
     assert.match(p.el("status").textContent, /another trusted account/);
   }
   assert.deepEqual(p.writes, []);
+});
+
+test("without another trusted account the own account is told to use an invitation", async (t) => {
+  const alone = {accounts: [{...creator, own: true, fenced: true}, sam]};
+  const p = pane(t, {...alone, trusted: ["alex"]});
+  await p.api.refresh();
+  const own = p.el("list").children[0].textContent;
+  assert.match(own, /No other account is trusted here.*named invitation to the room it was removed from/);
+  assert.doesNotMatch(own, /another trusted account/);
+  p.el("username").value = "alex";
+  await p.el("form").submit();
+  assert.match(p.el("status").textContent, /named invitation/);
+  // Another trusted account, or no answer about who is trusted: the person of that account comes first.
+  for (const trusted of [["alex", "sam"], null]) {
+    const other = pane(t, {...alone, trusted});
+    await other.api.refresh();
+    assert.match(other.el("list").children[0].textContent, /Only a person of another trusted account/);
+  }
 });
 
 test("a fence is described by what it does to this account", async (t) => {
