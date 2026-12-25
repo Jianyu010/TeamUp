@@ -30,8 +30,16 @@ class LocalError(Exception):
     """An unusable or untrusted local endpoint."""
 
 
-def require_socket_path(path):
-    """Refuse a Client socket path that this system cannot bind or connect to.
+class SocketPathError(LocalError):
+    """A socket path ``over`` bytes longer than this system allows."""
+
+    def __init__(self, message, over):
+        super().__init__(message)
+        self.over = over
+
+
+def require_socket_path(path, advice="Use a shorter Client directory: the socket path"):
+    """Refuse a socket path that this system cannot bind or connect to.
 
     The one rule for the length, for whoever is about to name, serve or call
     the endpoint. Reading a profile does not apply it: a command that needs no
@@ -45,9 +53,8 @@ def require_socket_path(path):
     limit = (108 if sys.platform.startswith("linux") else 104) - 1
     size = len(os.fsencode(path))
     if size > limit:
-        raise LocalError(
-            f"Use a shorter Client directory: the socket path takes {size} bytes "
-            f"and this system allows at most {limit}"
+        raise SocketPathError(
+            f"{advice} takes {size} bytes and this system allows at most {limit}", size - limit
         )
 
 
@@ -171,6 +178,23 @@ def private_socket(path):
     ):
         raise LocalError("Socket must be owned by the current user and private")
     return entry
+
+
+def server_socket_refusal(path) -> str | None:
+    """Why no connection through a profile's ``server_socket`` can ever work, or None.
+
+    Measured with links resolved, because that is the path the Client connects
+    to. The text is fit for a person or an agent: it holds sizes, never the path.
+    """
+    if path is None:
+        return None
+    try:
+        require_socket_path(path.resolve(), "Use a shorter server_socket path: with links resolved it")
+    except SocketPathError as error:
+        return str(error)
+    except (OSError, RuntimeError):
+        pass  # A path that cannot be resolved is refused where it is used.
+    return None
 
 
 def private_forward_socket(path):

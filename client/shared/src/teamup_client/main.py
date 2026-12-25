@@ -54,7 +54,7 @@ from ._daemon import handle
 from ._delivery import DeliveryManager
 from ._desktop import DesktopNotifier, default_command, default_dm_command
 from ._inbox import InboxWatcher
-from ._local import LocalError, listen
+from ._local import LocalError, listen, server_socket_refusal
 from ._login import login, sign_in_profile
 from ._notice_output import NoticeOutput
 from ._notices import open_store
@@ -270,6 +270,8 @@ async def _serve(path, *, console=False, desktop=False, ssh_provider=None, allow
                 locked_config(path, remove_stale_socket=True)
             )
             config = _migrate_dsh_pin(path, config, data, contents)
+            if (refusal := server_socket_refusal(config.server_socket)) is not None:
+                print(refusal, file=sys.stderr, flush=True)
             # What `GET /api/destination` reports (#573). While the Console holds or
             # shows a Workspace: the destination of the profile that Workspace uses,
             # replaced only by a sign-in that succeeds. With none: the profile as it

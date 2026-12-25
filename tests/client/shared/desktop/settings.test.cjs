@@ -67,6 +67,17 @@ test("both desktop protocols expose settings without needing a connected Client"
   assert.equal(calls.filter(x => x === "password").length,2);
 });
 
+test("a refusal for a path that is too long reaches the page whole and saves nothing", async t => {
+  const refusal = {error: "profile_path_too_long", socket: "server", over: 14};
+  const fx = await fixture(t);
+  const invoke = fx.options.invoke;
+  fx.options.invoke = async input => input.op === "create" ? refusal : invoke(input);
+  const {send} = await fx.open();
+  assert.deepEqual(await send({op: "save", name: "Test", provider: "native-test", fields: {url: "localhost"}}), refusal);
+  assert.deepEqual(await readdir(fx.directory), []);
+  assert.ok(!fx.calls.includes("restart"));
+});
+
 test("only one concurrent activation commits and it cannot replace the original profile", async t => {
   const {open, send, calls, directory} = await fixture(t);
   const base = {name:"Test",provider:"native-test", fields:{url:"localhost"}};

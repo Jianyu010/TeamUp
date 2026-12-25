@@ -15,7 +15,9 @@ from . import _server_settings
 from ._config import (
     ConfigError,
     ProfileLocationError,
+    ProfilePathTooLong,
     read_config,
+    require_connection_paths,
     require_profile_location,
 )
 from ._connection import TransportError
@@ -66,7 +68,10 @@ async def handle(request: dict, ssh_program: Path) -> dict:
         # desktops up to v0.4.15 send it to re-save an existing profile (#814).
         _refuse_setup(request["config"])
     if op in ("test", "create"):
-        path = _profile_path(request["config"]) if op == "create" else None
+        path = None
+        if op == "create":
+            path = _profile_path(request["config"])
+            require_connection_paths(path, ssh=kind == "ssh")
         await _server_settings.prepare(kind, values, ssh_program, path)
         return {"state": "ready"}
     if op == "setup":
@@ -168,8 +173,8 @@ def _profile_path(config: str) -> Path:
 def _refuse_setup(config: str) -> Path:
     """Refuse what first-run setup cannot publish at ``config``; return the path.
 
-    In order: a path that is not absolute, a profile that exists, and a location
-    where the profile or its private sockets cannot be created. What an earlier
+    In order: a path that is not absolute, a profile that exists, a path too long
+    for the private sockets (``ProfilePathTooLong``), and a location where the profile or its private sockets cannot be created. What an earlier
     profile at this path left, a running Client included, is no reason to refuse:
     the new profile gets its own private directory (#762).
     """
@@ -178,8 +183,10 @@ def _refuse_setup(config: str) -> Path:
         raise ProviderError("profile_exists")
     try:
         require_profile_location(path)
+    except ProfilePathTooLong:
+        raise
     except (ConfigError, OSError, RuntimeError):
-        # Too long for a socket path, a colon in the path, a directory that
+        # A colon in the path, a directory that
         # cannot be created or written, or a loop of links (RuntimeError before
         # Python 3.13).
         raise ProviderError("profile_location_unusable") from None
@@ -205,6 +212,8 @@ def main():
                 signal.setitimer(signal.ITIMER_REAL, 0)
     except (TransportError, ProviderError) as exc:
         result = {"error": exc.code}
+    except ProfilePathTooLong as exc:
+        result = {"error": "profile_path_too_long", "socket": exc.socket, "over": exc.over}
     except (ConfigError, ValueError, KeyError, TypeError):
         result = {"error": "invalid_configuration"}
     except (httpx.HTTPError, OSError, sqlite3.Error, ImportError):

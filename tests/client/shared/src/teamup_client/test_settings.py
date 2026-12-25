@@ -20,6 +20,7 @@ import pytest
 from teamup_client import settings
 from teamup_client._config import (
     ConfigError,
+    ProfilePathTooLong,
     create_connection_profile,
     create_managed_profile,
     locked_config,
@@ -292,12 +293,17 @@ def test_setup_refuses_a_path_that_cannot_hold_the_private_sockets_before_probin
         # Every Windows drive path has a colon; elsewhere a folder name supplies one.
         folder = Path(directory) if sys.platform == "win32" else Path(directory) / "a:b"
         too_long = Path(directory) / ("d" * 120) / "client.json"
-        for target in (folder / "client.json", too_long):
-            # A first-run test reports the same refusal as the save it precedes.
-            for op in ({"op": "setup"}, {"op": "test", "first_run": True}):
-                with pytest.raises(ProviderError) as refusal:
+        # A first-run test reports the same refusal as the save it precedes.
+        for op in ({"op": "setup"}, {"op": "test", "first_run": True}):
+            for target in (folder / "client.json", too_long):
+                with pytest.raises((ProviderError, ProfilePathTooLong)) as refusal:
                     call(**op, provider="http", values={"url": "http://127.0.0.1:8765"}, config=str(target))
-                assert refusal.value.code == "profile_location_unusable"
+                # The colon comes first, and on Windows both paths have one.
+                if target == too_long and sys.platform != "win32":
+                    assert refusal.type is ProfilePathTooLong
+                    assert refusal.value.socket == "client"
+                else:
+                    assert refusal.value.code == "profile_location_unusable"
         probe.assert_not_called()
         assert list(Path(directory).iterdir()) == []
 

@@ -241,6 +241,26 @@ test("a failed check is reported in plain words and can be retried", async () =>
   }
 });
 
+test("a path that is too long names the socket, the bytes and what to do", async () => {
+  for (const [answer, text] of [
+    [{socket: "client", over: 14}, /path of the Client's private socket would be 14 bytes too long/],
+    [{socket: "server", over: 1}, /path of the SSH forward's private socket would be 1 byte too long/],
+    [{socket: "<b>", over: "<b>"}, /private socket would be too long/],
+    [{}, /private socket would be too long/],
+  ]) {
+    const fx = screen(body => body.op === "list" ? list() : {error: "profile_path_too_long", ...answer});
+    fx.setup.show();
+    await fx.settle();
+    for (const act of [fx.connect, fx.testConnection]) {
+      await act();
+      const shown = fx.node("setup-status").textContent;
+      assert.match(shown, text);
+      assert.match(shown, /TEAMUP_DESKTOP_CONFIG.*shorter home folder/);
+      assert.ok(!shown.includes("<b>") && !shown.includes("profile_path_too_long"));
+    }
+  }
+});
+
 test("a second click while a check runs sends nothing more", async () => {
   let release;
   const fx = screen(body => body.op === "list" ? list() : new Promise(resolve => { release = resolve; }));

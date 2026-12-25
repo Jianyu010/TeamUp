@@ -5,6 +5,7 @@ the same long path must keep working.
 """
 
 import asyncio
+import io
 import json
 import os
 import secrets
@@ -14,7 +15,15 @@ from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
-from teamup_client import _local, ipc, main, settings
+from teamup_client import (
+    _config,
+    _connection,
+    _local,
+    _server_settings,
+    ipc,
+    main,
+    settings,
+)
 from teamup_client._config import (
     ConfigError,
     create_connection_profile,
@@ -24,7 +33,9 @@ from teamup_client._config import (
     require_profile_location,
     save_account_token,
 )
-from teamup_client._local import LocalError, listen, lock_endpoint
+from teamup_client._connection import Connection, SSHProvider, SSHSettings
+from teamup_client._local import LocalError, SocketPathError, listen, lock_endpoint
+from teamup_client._upstream import connect
 
 from tests._env import short_socket_dir
 from tests._private import private_data_dir
@@ -204,3 +215,153 @@ def test_each_platform_has_its_own_limit(monkeypatch, platform, limit):
     _local.require_socket_path("/" + "d" * (limit - 1))
     with pytest.raises(LocalError, match=f"at most {limit}$"):
         _local.require_socket_path("/" + "d" * limit)
+
+
+# Sockets of a Server connection and of a new named connection (#858). Native
+# Windows has no limit, so there a stand-in rule lets the same handling run.
+
+
+@pytest.fixture
+def limited(monkeypatch):
+    if WINDOWS:
+        def rule(path, advice=REFUSAL + ": the socket path"):
+            size = len(os.fsencode(path))
+            if size > LIMIT:
+                raise SocketPathError(
+                    f"{advice} takes {size} bytes and this system allows at most {LIMIT}", size - LIMIT
+                )
+
+        for module in (_config, _connection, _local):
+            monkeypatch.setattr(module, "require_socket_path", rule)
+
+
+def settings_answer(monkeypatch, capsys, request):
+    monkeypatch.setattr(sys, "argv", ["settings", "/trusted/ssh.py"])
+    monkeypatch.setattr(settings.os, "umask", lambda mask: mask)
+    monkeypatch.setattr(sys, "stdin", type("Input", (), {"buffer": io.BytesIO(json.dumps(request).encode())})())
+    settings.main()
+    return json.loads(capsys.readouterr().out)
+
+
+HTTP = {"op": "create", "provider": "http", "values": {"url": "http://127.0.0.1:1"}}
+
+
+def test_settings_names_a_connection_path_that_is_too_long_before_the_probe(root, limited, monkeypatch, capsys):
+    probes = []
+
+    async def probe(*_args):
+        probes.append(1)
+
+    monkeypatch.setattr(_server_settings, "_probe", probe)
+    for over in (1, 25):
+        folder = folder_for(root, LIMIT + over)
+        answer = settings_answer(monkeypatch, capsys, {**HTTP, "config": str(folder / "client.json")})
+        assert answer == {"error": "profile_path_too_long", "socket": "client", "over": over}
+        assert not folder.exists()
+    assert probes == []
+
+    fits = folder_for(root, LIMIT)
+    assert settings_answer(monkeypatch, capsys, {**HTTP, "config": str(fits / "client.json")}) == {"state": "ready"}
+    assert probes == [1]
+
+
+def test_a_forward_socket_that_is_longer_behind_a_link_is_named(root, limited, monkeypatch):
+    # The Client writes both paths alike. Reading resolves only the forward's.
+    written, real = root / "short" / "client.json", folder_for(root.resolve(), LIMIT + 3)
+    resolve = Path.resolve
+    monkeypatch.setattr(Path, "resolve", lambda path, **options:
+                        real if path == written.parent else resolve(path, **options))
+    _config.require_connection_paths(written, ssh=False)
+    with pytest.raises(_config.ProfilePathTooLong) as refusal:
+        create_connection_profile(written, "http://127.0.0.1:1", {"host": "team", "remote_port": 1})
+    assert (refusal.value.socket, refusal.value.over) == ("server", 3)
+    assert not written.parent.exists()
+
+
+def long_forward(root, *, managed):
+    extra = {"managed_ssh": {"host": "team", "remote_port": 1}} if managed else {}
+    return write_profile(
+        root, root / "client.sock",
+        server_socket=str(folder_for(root.resolve(), LIMIT + 2, below="server.sock") / "server.sock"), **extra,
+    )
+
+
+NAMED = f"Use a shorter server_socket path: with links resolved it takes {LIMIT + 2} bytes and this system allows at most {LIMIT}"
+
+
+@pytest.mark.parametrize("managed", [True, False], ids=["managed", "own"])
+def test_a_request_names_a_server_socket_that_can_never_work(root, limited, managed):
+    config = read_config(long_forward(root, managed=managed))
+
+    async def through_connect(ready=None):
+        async with connect(config, transport_ready=ready) as upstream:
+            for method, path, code in (("GET", "/rooms", "unavailable"), ("POST", "/rooms/x/messages", "not_sent")):
+                with pytest.raises(ipc.ClientError) as error:
+                    await upstream.request(method, path, "k" * 43)
+                assert error.value.code == code
+                assert NAMED in error.value.message
+                assert "retry" not in error.value.message
+            raise ipc.ClientError("reached", "")
+
+    with pytest.raises(ipc.ClientError) as error:
+        asyncio.run(through_connect())
+    assert (error.value.code, error.value.message) == ("unavailable", NAMED)
+    assert str(root) not in error.value.message
+    if managed:  # The running Client keeps going and answers every request.
+        with pytest.raises(ipc.ClientError) as error:
+            asyncio.run(through_connect(lambda: False))
+        assert error.value.code == "reached"
+
+
+def test_serve_says_once_that_the_server_socket_is_too_long(root, limited, capsys):
+    # Without the desktop's provider a managed profile ends right after that line.
+    assert main.main(["serve", "--config", str(long_forward(root, managed=True))]) == 1
+    first, rest = capsys.readouterr().err.split("\n", 1)
+    assert first == NAMED
+    assert rest.startswith("Open TeamUp.app")
+    # An absent forward of a length that fits may still appear: nothing is said.
+    short = write_profile(root, root / "client.sock", server_socket=str(root / "server.sock"),
+                          managed_ssh={"host": "team", "remote_port": 1})
+    assert main.main(["serve", "--config", str(short)]) == 1
+    assert capsys.readouterr().err.startswith("Open TeamUp.app")
+
+
+def test_a_forward_that_can_never_work_is_not_retried(root, limited, monkeypatch):
+    started = []
+
+    async def spawn(*_args, **_options):
+        started.append(1)
+        raise OSError
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    settled = {"intent": "connected", "state": "connecting", "error": "transport_unavailable"}
+
+    async def exercise(size):
+        path = folder_for(root, size, below="server.sock") / "server.sock"
+        attempts = []
+
+        class Counted(SSHProvider):
+            def open(self):
+                attempts.append(1)
+                return super().open()
+
+        provider = Counted(Path("/trusted/ssh.py"), path, SSHSettings("team", 1))
+        connection = Connection(root / f"intent-{size}", provider, retry_delay=0.001)
+        async with connection:
+            await asyncio.sleep(0.1)
+            assert connection.status() == settled
+            if size <= LIMIT:
+                assert len(attempts) > 1
+                monkeypatch.setattr(SSHProvider, "verify_stopped", lambda _self: asyncio.sleep(0))
+                return
+            assert attempts == [1]
+            # Disconnect, Reconnect and the end of the Client still work.
+            await connection.set_intent("disconnected")
+            await connection.set_intent("connected")
+            await asyncio.sleep(0.05)
+            assert (connection.status(), attempts) == (settled, [1, 1])
+
+    asyncio.run(exercise(LIMIT + 1))
+    assert started == []
+    asyncio.run(exercise(LIMIT))
+    assert started

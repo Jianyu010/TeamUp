@@ -11,7 +11,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Protocol
 
-from .._local import private_file
+from .._local import LocalError, private_file, require_socket_path
 
 SSH_HOST = re.compile(r"(?:[a-zA-Z0-9_][a-zA-Z0-9_.-]*@)?[a-zA-Z0-9_][a-zA-Z0-9_.-]*")
 ERRORS = frozenset({
@@ -50,8 +50,10 @@ class SSHSettings:
 
 
 class TransportError(OSError):
-    def __init__(self, code):
+    def __init__(self, code, *, permanent=False):
         self.code = code if code in ERRORS else "transport_unavailable"
+        # Another attempt cannot succeed while this Client runs.
+        self.permanent = permanent
         super().__init__(self.code)
 
 
@@ -170,6 +172,8 @@ class Connection:
                 if task is not None and task.cancelling():
                     raise
                 self._error = error.code
+                if error.permanent:
+                    return
             finally:
                 self._ready = False
             await asyncio.sleep(delay)
@@ -184,6 +188,13 @@ class SSHProvider:
         self._socket = socket
         self._settings = settings
 
+    def _can_exist(self):
+        try:
+            require_socket_path(self._socket)
+        except LocalError:
+            return False
+        return True
+
     def _command(self):
         return (
             sys.executable, "-I", str(self._program),
@@ -194,6 +205,8 @@ class SSHProvider:
         )
 
     async def verify_stopped(self):
+        if not self._can_exist():
+            return  # No forward was ever started there.
         try:
             process = await asyncio.create_subprocess_exec(
                 *self._command(), "--verify-stopped",
@@ -216,6 +229,8 @@ class SSHProvider:
 
     @asynccontextmanager
     async def open(self):
+        if not self._can_exist():
+            raise TransportError("transport_unavailable", permanent=True)
         try:
             process = await asyncio.create_subprocess_exec(
                 *self._command(),

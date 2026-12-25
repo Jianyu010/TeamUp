@@ -19,13 +19,28 @@ if sys.platform != "win32":
     import fcntl
 
 from ._connection import SSHSettings
-from ._local import LocalError, lock_endpoint, private_file, require_socket_path
+from ._local import (
+    LocalError,
+    SocketPathError,
+    lock_endpoint,
+    private_file,
+    require_socket_path,
+)
 from ._protocol import decode_json, is_secret, is_string, is_uuid
 from .wake_driver import HARNESS_KINDS
 
 
 class ConfigError(Exception):
     """Invalid TeamUp Client configuration."""
+
+
+class ProfilePathTooLong(ConfigError):
+    """The ``client`` or ``server`` socket of a new profile would be ``over`` bytes too long."""
+
+    def __init__(self, message, socket, over):
+        super().__init__(message)
+        self.socket = socket
+        self.over = over
 
 
 class ProfileLocationError(ConfigError):
@@ -428,12 +443,27 @@ def _parse(path, data, *, load_trust=True):
     )
 
 
-def _require_new_socket_path(path):
+def _require_new_socket_path(path, socket="client"):
     """Refuse to create a profile whose Client could not open its socket."""
     try:
         require_socket_path(path)
-    except LocalError as error:
-        raise ConfigError(str(error)) from None
+    except SocketPathError as error:
+        raise ProfilePathTooLong(str(error), socket, error.over) from None
+
+
+def require_connection_paths(path, *, ssh):
+    """Refuse a named connection whose sockets beside ``path`` would be too long.
+
+    ``_parse`` resolves the socket of an SSH forward, so behind a link its path
+    can be longer than that of the Client socket.
+    """
+    _require_new_socket_path(path.parent / "client.sock")
+    if ssh:
+        try:
+            folder = path.parent.resolve()
+        except (OSError, RuntimeError):
+            raise ConfigError("The TeamUp profile directory could not be resolved") from None
+        _require_new_socket_path(folder / "server.sock", "server")
 
 
 def new_private_directory(path):
@@ -514,7 +544,7 @@ def create_managed_profile(path, host, port):
 
 def create_connection_profile(path: Path, origin: str, ssh: dict | None = None, ca_file=None):
     """Publish a separate native profile. Never migrate credentials across destinations."""
-    _require_new_socket_path(path.parent / "client.sock")
+    require_connection_paths(path, ssh=ssh is not None)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     data: dict = {"server_url": server_origin(origin), "socket_path": str(path.parent / "client.sock"), "bindings": []}
     if ssh:

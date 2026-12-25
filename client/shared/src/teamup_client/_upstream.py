@@ -10,7 +10,7 @@ from typing import Protocol
 import httpx
 
 from ._failure import SERVER_UNAVAILABLE, exchange_step, transport_failure
-from ._local import LocalError, private_forward_socket
+from ._local import LocalError, private_forward_socket, server_socket_refusal
 from ._protocol import decode_json, is_integer, is_secret, is_string
 from .ipc import ClientError, refusal_reason
 
@@ -52,16 +52,19 @@ ERROR_MESSAGES = {
 }
 
 
-def unavailable(failure=None):
-    error = ClientError("unavailable", "TeamUp Server is unavailable")
+def unavailable(failure=None, *, refusal=None):
+    """``refusal`` says why no attempt can succeed with this profile (#858)."""
+    error = ClientError("unavailable", refusal or "TeamUp Server is unavailable")
     # Why a direct origin could not be used (#572). Not part of the IPC envelope.
     error.failure = failure
     return error
 
 
-def not_sent():
+def not_sent(refusal=None):
     return ClientError(
-        "not_sent", "The request was not sent; retry with the same request ID"
+        "not_sent",
+        f"The request was not sent. {refusal}" if refusal
+        else "The request was not sent; retry with the same request ID",
     )
 
 
@@ -261,15 +264,18 @@ class NoTurn(ClientError):
 @asynccontextmanager
 async def connect(config, *, transport_ready=None):
     server_socket = None
+    refusal = server_socket_refusal(config.server_socket)
     if config.managed_ssh is not None:
         if transport_ready is None:
-            raise unavailable()
+            raise unavailable(refusal=refusal)
         server_socket = config.server_socket
     elif config.server_socket is not None:
         try:
             server_socket = private_forward_socket(config.server_socket)
         except (OSError, LocalError, RuntimeError):
-            raise unavailable() from None
+            raise unavailable(refusal=refusal) from None
+        if refusal is not None:
+            raise unavailable(refusal=refusal)
 
     def client(limits):
         transport = (
@@ -302,11 +308,13 @@ async def connect(config, *, transport_ready=None):
         streams = await stack.enter_async_context(client(stream_limits))
         yield Upstream(
             request_clients, streams, server_socket=server_socket, transport_ready=transport_ready,
+            refusal=refusal,
         )
 
 
 class Upstream:
-    def __init__(self, request_clients, streams, *, server_socket=None, transport_ready=None):
+    def __init__(self, request_clients, streams, *, server_socket=None, transport_ready=None, refusal=None):
+        self._refusal = refusal
         self._request_clients = request_clients
         self._streams = streams
         self.server_socket = server_socket
@@ -315,8 +323,8 @@ class Upstream:
     def _require_transport(self, *, send=False):
         if self._transport_ready is not None and not self._transport_ready():
             if send:
-                raise not_sent()
-            raise unavailable()
+                raise not_sent(self._refusal)
+            raise unavailable(refusal=self._refusal)
 
     async def login_workspace(self, username: str, password: str, *, required: bool = False) -> tuple[str, str | None]:
         secret = token_urlsafe(32)
