@@ -521,6 +521,28 @@ def test_a_child_of_a_hidden_room_shares_the_parents_list(world: World) -> None:
     assert world.rows("SELECT COUNT(*) FROM room_visible_to WHERE room_id = ?", child_id) == [(0,)]
 
 
+@pytest.mark.parametrize("parent", ["hidden", "private", "public"])
+def test_a_hidden_child_is_private_however_its_visibility_is_sent(world: World, parent: str) -> None:
+    """A child request may omit its visibility, and the parent then decides."""
+    lead, *_ = _cast(world)
+    if parent == "hidden":
+        room_id = world.hidden_room(lead)
+    else:
+        room_id = world.ok(lead, "POST", "/v1/rooms", {"name": "Plan", "visibility": parent})["room_id"]
+        world.ack(lead, room_id)
+    for visibility, expected in (({}, 200), ({"visibility": None}, 200), ({"visibility": "private"}, 200),
+                                 ({"visibility": "public"}, 422)):
+        response = world.post(lead, f"/v1/rooms/{room_id}/children", {
+            "name": "Side room", "client_request_id": str(uuid4()), "visible_to": [], **visibility,
+        })
+        # Only a hidden parent has a list to share.
+        assert response.status_code == (409 if parent != "hidden" and expected == 200 else expected)
+        if response.status_code == 200:
+            assert (response.json()["visibility"], response.json()["visible_to_enabled"]) == ("private", True)
+    hidden = world.rows("SELECT visibility FROM rooms WHERE visible_to_enabled = 1")
+    assert hidden == [("private",)] * (4 if parent == "hidden" else 0)
+
+
 def test_a_child_cannot_widen_or_fork_the_list(world: World) -> None:
     lead, _, _, carol = _cast(world)
     room_id = world.hidden_room(lead)

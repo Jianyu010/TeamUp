@@ -306,6 +306,16 @@ def _same(world: World, token: str, method: str, path, body, values: tuple[str, 
     return answers[1]
 
 
+def _reached(status: int, content: bytes) -> bool:
+    """Whether the Server got as far as looking at the ID.
+
+    A malformed request is refused with ``invalid_request`` before that, for any ID, so
+    two such answers prove nothing. The status alone does not tell: ``invalid_peer`` is
+    a 422 too, and it is the answer about the ID.
+    """
+    return status == 200 or (status != 401 and json.loads(content)["error"]["code"] != "invalid_request")
+
+
 def sweep_other_names(world: World, caller: Member, hidden_room_id: str, open_room_id: str) -> int:
     """The hidden ID where a route calls it something else, and as a page cursor."""
     # A cursor is a position in the ID order, so compare with the ID right next to it.
@@ -323,8 +333,7 @@ def sweep_other_names(world: World, caller: Member, hidden_room_id: str, open_ro
     ]
     for method, path, body in probes:
         status, _, content, _ = _same(world, caller.token, method, path, body, values)
-        # A malformed request would be refused before the Server looks at the ID.
-        assert status not in (400, 401, 422), (method, path("<value>"), content)
+        assert _reached(status, content), (method, path("<value>"), status, content)
     presence = world.get(caller, "/v1/presence").text
     assert hidden_room_id not in presence
     return len(probes)
@@ -400,7 +409,9 @@ def sweep_server_ids(world: World, caller: Member, ids: dict[str, set[int]]) -> 
             status, _, content, wrote = _same(
                 world, caller.token, method, path.format, body, (str(unused), str(used))
             )
-            assert status not in (200, 400, 401, 422) and not wrote, (path, used, status, content, wrote)
+            assert _reached(status, content) and status != 200 and not wrote, (
+                path, used, status, content, wrote
+            )
             compared += 1
     return compared
 
