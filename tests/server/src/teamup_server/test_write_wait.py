@@ -129,6 +129,46 @@ def test_a_turn_that_arrives_with_the_time_limit_is_not_lost():
             turns.release()
 
 
+@pytest.mark.parametrize("handed_over", [False, True])
+def test_a_wait_that_breaks_off_leaves_the_queue_and_loses_no_turn(handed_over):
+    turns = WriteTurns()
+
+    class Broken:
+        def acquire(self, timeout):
+            if handed_over:
+                turns.release()  # The turn arrives together with the exception.
+            raise KeyboardInterrupt
+
+        def release(self):
+            pass
+
+    class Queue(deque):
+        def append(self, waiting):
+            waiting.decided = Broken()
+            super().append(waiting)
+
+    turns._queue = Queue()
+    assert turns.acquire()
+    with pytest.raises(KeyboardInterrupt):
+        turns.acquire()
+    assert not turns._queue
+    assert turns.locked() is not handed_over
+    if not handed_over:
+        turns.release()
+    assert turns.acquire(0)
+
+
+def test_after_a_stop_a_taken_turn_is_not_waited_for():
+    turns = WriteTurns()
+    assert turns.acquire()
+    turns.stop()
+    started = time.monotonic()
+    assert not turns.acquire(5)
+    assert time.monotonic() - started < 2 and not turns._queue
+    turns.release()
+    assert turns.acquire()  # A free one can still be taken.
+
+
 def test_a_healthy_server_under_load_refuses_no_write(core, monkeypatch):
     """The queue is long, but it moves: nobody is passed over until the limit is reached."""
     monkeypatch.setattr(core_module, "_WRITE_WAIT_SECONDS", 1.0)

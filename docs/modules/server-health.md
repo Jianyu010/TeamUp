@@ -60,15 +60,21 @@ One slow write must not collect requests without end. Tracked in [#829](https://
 
 A sign-in or password change that is refused this way does not count as a failed attempt ([account login](account-login-v1.md)). Only a password that was checked and found wrong does.
 
-**Request slots.** The Gateway works on at most 38 requests at once. A request holds its slot from the time its body has arrived until its response starts, so an event stream holds one only while it opens.
+**Request slots.** The Gateway works on at most 38 requests at once, not counting those that need no slot. A request holds its slot from the time its body has arrived until its response starts, so an event stream holds one only while it opens.
 
 | Requests | Slots | Of these at most for writes, and at most for reads | Queue, for writes and for reads each |
 | --- | --- | --- | --- |
-| Signed in | 32 | 24 | 200 |
-| All others | 6 | 4 | 100 |
+| Signed in | 30 | 22 | 200 |
+| Sign-in and enrollment | 4 | 4 | 100 |
+| All others | 4 | 3 | 100 |
 
-- **Signed in** means that the bearer credential belongs to a member who is not retired or to an account session that is still valid. All others are requests without a credential, with an unknown, expired or displaced one, or with an enrollment key. Among them are sign-in, the version and the Console's own files. They have slots of their own, so however many there are, they never take the place of a signed-in request.
-- Finding out whether a credential is signed in costs a read, so the Gateway does it only when it matters. While one of the 6 other slots is free, any request takes it without being asked. Once none is, the Gateway asks Collaboration about the credential, on a thread of its own and for all such requests together, and remembers a positive answer for 30 seconds. A signed-in request therefore never waits behind the others. This only chooses the slot. Every request is still authorized as before, so a credential revoked a moment ago gains nothing from it.
+- **Signed in** means that the bearer credential belongs to a member who is not retired or to an account session that is still valid, on any route.
+- **Sign-in and enrollment** are `POST /v1/auth/login`, and `POST /v1/members` with an enrollment key or an unknown credential.
+- **All others** have no credential, an unknown, expired or displaced one, or an enrollment key, and use any other route.
+- Each group has slots of its own. So however many requests with bad credentials arrive, they take no place from signed-in requests, nor from people who sign in.
+- The version (`GET /v1/version`) and the Console's own files need no slot and are never refused, except during a stop. They use neither the database nor password checks.
+- **Too many sign-ins or enrollments at once** can still shut out each other. The surplus gets 503, and a person who signs in with the app then reads "TeamUp could not complete sign-in. Check the Server connection and try again." Trying again after a few seconds is right, and does not count as a failed attempt. The [limits on password checks](account-login-v1.md) apply as before: too many of those give 429 and "Too many sign-in attempts. Try again later."
+- Finding out whether a credential is signed in costs a read, so the Gateway does it only when it matters. While its route's group (sign-in and enrollment, or all others) has a free slot, a request takes that without being asked. Once none is free, the Gateway asks Collaboration about the credential, on a thread of its own and for all such requests together, and remembers a positive answer for 30 seconds. A signed-in request therefore never waits behind the other groups. This only chooses the slot. Every request is still authorized as before, so a credential revoked a moment ago gains nothing from it.
 - Requests that may need a write turn and requests that only read are counted apart, so some slots always remain for the other kind. A stuck write can therefore turn away writes, never reads.
 - `GET` requests only read, except those that record something: reading the current Board (`GET /v1/rooms/{room_id}/board`), the operator's transcript and the operator's log. Every other method counts as a write.
 - A request that finds no slot waits in its queue, in order of arrival. The check of its credential and this wait together take at most 4 seconds. A request that finds the queue full, or waits too long, is refused. It never reaches a handler.

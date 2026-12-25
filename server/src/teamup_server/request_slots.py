@@ -4,6 +4,7 @@ import asyncio
 import re
 from collections import deque
 from collections.abc import Callable, Collection
+from enum import Enum
 from hashlib import sha256
 from random import randint
 from typing import NamedTuple
@@ -20,9 +21,18 @@ class Limits(NamedTuple):
     queue: int
 
 
+class Group(Enum):
+    SIGNED_IN = "signed in"
+    SIGNING_IN = "signing in"  # Sign-in, and enrollment without a session.
+    OTHERS = "others"  # A bad or missing credential on any other route.
+
+
 # Two worker threads remain for event streams that are already open.
-SIGNED_IN = Limits(slots=32, kind_slots=24, queue=200)
-OTHERS = Limits(slots=6, kind_slots=4, queue=100)
+LIMITS = {
+    Group.SIGNED_IN: Limits(slots=30, kind_slots=22, queue=200),
+    Group.SIGNING_IN: Limits(slots=4, kind_slots=4, queue=100),
+    Group.OTHERS: Limits(slots=4, kind_slots=3, queue=100),
+}
 QUEUE_SECONDS = 4.0
 REMEMBER_SECONDS = 30.0
 _REMEMBER_AT_MOST = 10_000
@@ -32,6 +42,13 @@ _READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 _WRITING_READS = re.compile(
     r"/v1/(?:rooms/[^/]+/board|console/rooms/[^/]+/transcript|console/maintenance/logs)"
 )
+_SIGNING_IN = frozenset({"/v1/auth/login", "/v1/members"})
+# They use neither the database nor password checks, so they need no slot. Their
+# handlers are coroutines; only opening a file takes a worker thread, briefly.
+_NO_SLOT = frozenset({
+    "/v1/version", "/console/", "/dashboard/", "/console/console.css", "/console/console.js",
+    "/console/accounts.js", "/console/server-updates.js", "/console/maintenance.js",
+})
 
 
 def may_write(method: str, path: str) -> bool:
@@ -124,22 +141,22 @@ class RequestSlots:
     """Hands out request slots, on the event loop only."""
 
     def __init__(self) -> None:
-        self.lanes = {True: _Lane(SIGNED_IN), False: _Lane(OTHERS)}  # By whether signed in.
+        self.lanes = {group: _Lane(limits) for group, limits in LIMITS.items()}
         self.stopping = False
         self.refused = 0
         self.cancelled = 0
 
-    def at_once(self, signed_in: bool, writes: bool) -> bool:
-        lane = self.lanes[signed_in]
+    def at_once(self, group: Group, writes: bool) -> bool:
+        lane = self.lanes[group]
         return lane.free(writes) and not lane.queues[writes]
 
-    async def take(self, signed_in: bool, writes: bool, seconds: float) -> bool:
+    async def take(self, group: Group, writes: bool, seconds: float) -> bool:
         """Take a slot, waiting for a limited time; return whether there was one."""
-        lane = self.lanes[signed_in]
+        lane = self.lanes[group]
         queue = lane.queues[writes]
         if self.stopping:
             return False
-        if self.at_once(signed_in, writes):
+        if self.at_once(group, writes):
             lane.active[writes] += 1
             return True
         if len(queue) >= lane.limits.queue:
@@ -150,15 +167,15 @@ class RequestSlots:
             await asyncio.wait({turn}, timeout=max(seconds, 0))
         except asyncio.CancelledError:
             if turn.done() and turn.result():
-                self.release(signed_in, writes)  # It was handed over in the same moment.
+                self.release(group, writes)  # It was handed over in the same moment.
             raise
         finally:
             if not turn.done():
                 queue.remove(turn)
         return turn.done() and turn.result()
 
-    def release(self, signed_in: bool, writes: bool) -> None:
-        lane = self.lanes[signed_in]
+    def release(self, group: Group, writes: bool) -> None:
+        lane = self.lanes[group]
         lane.active[writes] -= 1
         # At most one kind can be waiting for a slot of its own; the other kind may
         # have waited only for the total.
@@ -219,6 +236,10 @@ class SlotGate:
         if scope["type"] != "http":
             await self._app(scope, receive, send)
             return
+        slots, method, path = self._slots, scope["method"], _path(scope)
+        if method == "GET" and path in _NO_SLOT and not slots.stopping:
+            await self._app(scope, receive, send)
+            return
         # The body first: a slow sender must not hold a slot.
         arrived: deque[Message] = deque()
         while True:
@@ -229,21 +250,23 @@ class SlotGate:
             if not message.get("more_body", False):
                 break
 
-        slots = self._slots
-        writes = may_write(scope["method"], _path(scope))
+        writes = may_write(method, path)
         clock = asyncio.get_running_loop().time
         latest = clock() + QUEUE_SECONDS
         credential = _credential(scope)
-        signed_in = credential is not None and self._signed_in.remembers(credential)
+        signing_in = method == "POST" and path in _SIGNING_IN
+        group = Group.SIGNING_IN if signing_in else Group.OTHERS
         # Asking costs a read, so ask only when the request would have to wait otherwise.
-        if (
-            credential is not None
-            and not signed_in
-            and not slots.stopping
-            and not slots.at_once(False, writes)
+        if credential is not None and (
+            self._signed_in.remembers(credential)
+            or (
+                not slots.stopping
+                and not slots.at_once(group, writes)
+                and await self._signed_in.includes(credential, QUEUE_SECONDS)
+            )
         ):
-            signed_in = await self._signed_in.includes(credential, QUEUE_SECONDS)
-        if not await slots.take(signed_in, writes, latest - clock()):
+            group = Group.SIGNED_IN
+        if not await slots.take(group, writes, latest - clock()):
             slots.refused += slots.stopping
             await self._refuse(scope, receive, send, retry=True)
             return
@@ -253,7 +276,7 @@ class SlotGate:
             nonlocal holding
             if holding:
                 holding = False
-                slots.release(signed_in, writes)
+                slots.release(group, writes)
 
         async def replay() -> Message:
             return arrived.popleft() if arrived else await receive()

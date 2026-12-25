@@ -947,8 +947,9 @@ class Gateway:
             running_version=build_version, runner=server_update_runner,
         )
 
+        # Not on a worker thread: these answer without a request slot (server-health.md).
         @app.get("/v1/version")
-        def server_version(response: Response) -> _BuildVersion:
+        async def server_version(response: Response) -> _BuildVersion:
             _no_store(response)
             return _BuildVersion(version=build_version)
 
@@ -1142,27 +1143,27 @@ class Gateway:
 
         @app.get("/console/")
         @app.get("/dashboard/")
-        def console_index() -> FileResponse:
+        async def console_index() -> FileResponse:
             return _console_asset("index.html", "text/html; charset=utf-8")
 
         @app.get("/console/console.css")
-        def console_stylesheet() -> FileResponse:
+        async def console_stylesheet() -> FileResponse:
             return _console_asset("console.css", "text/css; charset=utf-8")
 
         @app.get("/console/console.js")
-        def console_script() -> FileResponse:
+        async def console_script() -> FileResponse:
             return _console_asset("console.js", "text/javascript; charset=utf-8")
 
         @app.get("/console/accounts.js")
-        def accounts_script() -> FileResponse:
+        async def accounts_script() -> FileResponse:
             return _console_asset("accounts.js", "text/javascript; charset=utf-8")
 
         @app.get("/console/server-updates.js")
-        def server_updates_script() -> FileResponse:
+        async def server_updates_script() -> FileResponse:
             return _console_asset("server-updates.js", "text/javascript; charset=utf-8")
 
         @app.get("/console/maintenance.js")
-        def maintenance_script() -> FileResponse:
+        async def maintenance_script() -> FileResponse:
             return _console_asset("maintenance.js", "text/javascript; charset=utf-8")
 
         @app.get("/v1/account/members", dependencies=[Depends(_reject_body)])

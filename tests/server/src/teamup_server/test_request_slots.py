@@ -21,7 +21,7 @@ from teamup_server.collaboration import Collaboration, CollaborationError
 from teamup_server.gateway import Gateway
 from teamup_server.main import _compose, _Server, _StorageClose
 from teamup_server.presence import Presence
-from teamup_server.request_slots import RequestSlots, SlotGate, may_write
+from teamup_server.request_slots import Group, RequestSlots, SlotGate, may_write
 
 WAIT = 30
 
@@ -61,10 +61,10 @@ class Bench:
         await self.release.wait()
         await JSONResponse({})(scope, receive, send)
 
-    def start(self, method, count=1, **options):
+    def start(self, method, count=1, path="/v1/x", **options):
         tasks = [
             asyncio.create_task(
-                self.client.request(method, "/v1/x", content=str(len(self.tasks) + n).encode(), **options)
+                self.client.request(method, path, content=str(len(self.tasks) + n).encode(), **options)
             )
             for n in range(count)
         ]
@@ -81,10 +81,11 @@ class Bench:
         assert self.waiting() == 0
 
 
-def bench(test):
+def bench(test, remembered=True):
     async def run():
         world = Bench()
-        world.gate._signed_in.remember("member")
+        if remembered:
+            world.gate._signed_in.remember("member")
         async with asyncio.timeout(WAIT), world.client:
             await test(world)
             await world.finish()
@@ -97,11 +98,11 @@ def test_one_kind_of_request_never_takes_the_last_slots_of_the_other(stuck, othe
     async def test(world):
         world.start(stuck, 50)
         await until(lambda: len(world.reached) + world.waiting() == 50)
-        assert len(world.reached) == 24
+        assert len(world.reached) == 22
         world.start(other, 15)
         await until(lambda: len(world.reached) + world.waiting() == 65)
         assert [method for method, _, _ in world.reached].count(other) == 8
-        assert len(world.reached) == 32
+        assert len(world.reached) == 30
 
     bench(test)
 
@@ -115,23 +116,59 @@ def test_requests_that_are_not_signed_in_have_slots_and_queues_of_their_own(auth
         world.client.headers.pop("Authorization")
         world.start("POST", 300, headers=others)
         world.start("GET", 300, headers=others)
-        await until(lambda: sum(task.done() for task in world.tasks) == 600 - 6 - 200)
-        assert len(world.reached) == 6 and world.waiting() == 200
+        await until(lambda: sum(task.done() for task in world.tasks) == 600 - 4 - 200)
+        assert len(world.reached) == 4 and world.waiting() == 200
         # However many there are, a signed-in request goes on at once.
         world.gate._signed_in._known.clear()
         member = {"Authorization": "bearer  member"}  # As the routes accept it.
-        world.start("POST", 24, headers=member)
+        world.start("POST", 22, headers=member)
         world.start("GET", 8, headers=member)
-        await until(lambda: len(world.reached) == 6 + 32)
+        await until(lambda: len(world.reached) == 4 + 30)
 
     bench(test)
+
+
+def test_a_flood_of_bad_credentials_keeps_nobody_from_signing_in():
+    async def test(world):
+        world.client.headers.pop("Authorization")
+        bad = {"Authorization": "Bearer stranger"}
+        world.start("POST", 300, headers=bad)
+        await until(lambda: sum(task.done() for task in world.tasks) == 300 - 3 - 100)
+        world.start("POST", 2, path="/v1/auth/login")
+        world.start("POST", 2, path="/v1/members", headers=bad)  # Such as an enrollment key.
+        await until(lambda: len(world.reached) == 3 + 4)
+        # Sign-ins have a limit too. An enrollment with a valid session does not share it.
+        flood = world.start("POST", 150, path="/v1/auth/login")
+        await until(lambda: sum(task.done() for task in flood) == 50)
+        assert {t.result().status_code for t in flood if t.done()} == {503}
+        world.start("POST", path="/v1/members", headers={"Authorization": "Bearer member"})
+        await until(lambda: len(world.reached) == 3 + 4 + 1)
+
+    bench(test, remembered=False)
+
+
+@pytest.mark.parametrize("path", sorted(request_slots._NO_SLOT))
+def test_the_version_and_console_files_need_no_slot(tmp_path, monkeypatch, path):
+    for group in Group:
+        monkeypatch.setitem(request_slots.LIMITS, group, request_slots.Limits(0, 0, 0))
+    collaboration = Collaboration(tmp_path / "team.sqlite3", {})
+    gateway = Gateway(collaboration, Presence(collaboration))
+    (route,) = [r for r in gateway.app.routes if isinstance(r, APIRoute) and r.path == path]
+    assert asyncio.iscoroutinefunction(route.endpoint)  # It waits for no worker thread.
+    with TestClient(gateway.app) as client:
+        assert client.get("/v1/members/me").status_code == 503
+        assert client.get(path).status_code == 200
+        assert client.post(path).status_code == 503  # Only GET is free.
+        gateway.stop()
+        assert client.get(path).status_code == 503
+    assert collaboration.close()
 
 
 def test_credentials_are_checked_together_and_a_good_one_is_remembered(monkeypatch):
     slots = None
 
-    async def take_any(signed_in, writes, seconds):
-        slots.lanes[signed_in].active[writes] += 1
+    async def take_any(group, writes, seconds):
+        slots.lanes[group].active[writes] += 1
         return True
 
     async def test(world):
@@ -144,7 +181,7 @@ def test_credentials_are_checked_together_and_a_good_one_is_remembered(monkeypat
         # Nothing waits yet, so nobody is asked.
         await asyncio.gather(*world.start("GET", 3))
         assert world.checks == []
-        monkeypatch.setattr(world.slots.lanes[False], "limits", request_slots.Limits(0, 0, 200))
+        monkeypatch.setattr(world.slots.lanes[Group.OTHERS], "limits", request_slots.Limits(0, 0, 200))
         monkeypatch.setattr(world.slots, "take", take_any)
         strangers = [
             world.start("GET", headers={"Authorization": f"Bearer s{n}"})[0] for n in range(100)
@@ -170,9 +207,9 @@ def test_a_check_that_fails_or_hangs_counts_as_not_signed_in(monkeypatch):
         world.release.set()
         lanes, take, hang = [], world.slots.take, threading.Event()
 
-        async def observed(signed_in, writes, seconds):
-            lanes.append(signed_in)
-            return await take(signed_in, writes, seconds)
+        async def observed(group, writes, seconds):
+            lanes.append(group)
+            return await take(group, writes, seconds)
 
         def broken(credentials):
             raise CollaborationError("storage_closed")
@@ -180,13 +217,13 @@ def test_a_check_that_fails_or_hangs_counts_as_not_signed_in(monkeypatch):
         monkeypatch.setattr(world.slots, "take", observed)
         gate = world.gate
         gate._signed_in._known.clear()
-        monkeypatch.setattr(world.slots, "at_once", lambda signed_in, writes: signed_in)
+        monkeypatch.setattr(world.slots, "at_once", lambda group, writes: group is Group.SIGNED_IN)
         gate._signed_in._check = broken
         assert (await world.start("GET")[0]).status_code == 503
         gate._signed_in._check = lambda credentials: hang.wait(WAIT) and set()
         assert (await world.start("GET")[0]).status_code == 503
         hang.set()
-        assert lanes == [False, False]
+        assert lanes == [Group.OTHERS, Group.OTHERS]
 
     bench(test)
 
@@ -207,7 +244,7 @@ def test_an_open_stream_holds_no_slot():
         ) as client:
             reading = asyncio.create_task(client.get("/v1/events"))
             await opened.wait()
-            assert slots.lanes[False].active == {True: 0, False: 0}
+            assert slots.lanes[Group.OTHERS].active == {True: 0, False: 0}
             close.set()
             assert (await reading).status_code == 200
 
@@ -216,30 +253,31 @@ def test_an_open_stream_holds_no_slot():
 
 def test_waiting_requests_go_on_in_order_and_reach_the_app_whole():
     async def test(world):
-        for number in range(29):
+        for number in range(27):
             world.start("POST")
             await until(lambda n=number: len(world.reached) + world.waiting() == n + 1)
         assert world.waiting() == 5
         world.release.set()
         for response in await asyncio.gather(*world.tasks):
             assert response.status_code == 200
-        assert world.reached == [("POST", "/v1/x", str(n).encode()) for n in range(29)]
+        assert world.reached == [("POST", "/v1/x", str(n).encode()) for n in range(27)]
 
     bench(test)
 
 
 def test_a_full_queue_refuses_at_once_without_reaching_the_app(monkeypatch):
-    monkeypatch.setattr(request_slots, "SIGNED_IN", request_slots.SIGNED_IN._replace(queue=3))
+    limits = request_slots.LIMITS[Group.SIGNED_IN]._replace(queue=3)
+    monkeypatch.setitem(request_slots.LIMITS, Group.SIGNED_IN, limits)
 
     async def test(world):
-        world.start("POST", 27)
+        world.start("POST", 25)
         await until(lambda: world.waiting() == 3)
         responses = [await world.start("POST")[0] for _ in range(40)]
         assert {r.status_code for r in responses} == {503}
         assert {r.headers["cache-control"] for r in responses} == {"no-store"}
         spread = {int(r.headers["retry-after"]) for r in responses}
         assert spread <= set(range(2, 9)) and len(spread) > 1
-        assert len(world.reached) == 24
+        assert len(world.reached) == 22
 
     bench(test)
 
@@ -248,8 +286,8 @@ def test_a_request_waits_only_for_a_limited_time(monkeypatch):
     monkeypatch.setattr(request_slots, "QUEUE_SECONDS", 0.05)
 
     async def test(world):
-        world.start("POST", 24)
-        await until(lambda: len(world.reached) == 24)
+        world.start("POST", 22)
+        await until(lambda: len(world.reached) == 22)
         response = await world.start("POST")[0]
         assert response.status_code == 503 and "retry-after" in response.headers
         assert world.waiting() == 0
@@ -271,7 +309,7 @@ def test_a_slow_body_holds_no_slot():
         slow = asyncio.create_task(world.client.post("/v1/x", content=body()))
         world.tasks.append(slow)
         await sent.wait()
-        assert world.slots.lanes[True].active[True] == 0 and world.reached == []
+        assert world.slots.lanes[Group.SIGNED_IN].active[True] == 0 and world.reached == []
         go_on.set()
         world.release.set()
         assert (await slow).status_code == 200
@@ -281,12 +319,12 @@ def test_a_slow_body_holds_no_slot():
 
 def test_a_cancelled_or_failing_request_gives_its_slot_back():
     async def test(world):
-        world.start("POST", 26)
+        world.start("POST", 24)
         await until(lambda: world.waiting() == 2)
         world.tasks[0].cancel()  # One that runs.
-        world.tasks[25].cancel()  # One that waits.
-        await until(lambda: len(world.reached) == 25)
-        assert world.slots.lanes[True].active[True] == 24 and world.waiting() == 0
+        world.tasks[23].cancel()  # One that waits.
+        await until(lambda: len(world.reached) == 23)
+        assert world.slots.lanes[Group.SIGNED_IN].active[True] == 22 and world.waiting() == 0
 
         async def broken(scope, receive, send):
             raise RuntimeError("broken")
@@ -297,7 +335,7 @@ def test_a_cancelled_or_failing_request_gives_its_slot_back():
         ) as client:
             with pytest.raises(RuntimeError, match="broken"):
                 await client.post("/v1/x")
-        assert slots.lanes[False].active[True] == 0
+        assert slots.lanes[Group.OTHERS].active[True] == 0
 
     bench(test)
 
@@ -305,25 +343,25 @@ def test_a_cancelled_or_failing_request_gives_its_slot_back():
 def test_a_slot_handed_over_while_its_request_is_cancelled_is_not_lost():
     async def test(world):
         slots = world.slots
-        for _ in range(24):
-            assert await slots.take(True, True, WAIT)
-        waiting = asyncio.create_task(slots.take(True, True, WAIT))
+        for _ in range(22):
+            assert await slots.take(Group.SIGNED_IN, True, WAIT)
+        waiting = asyncio.create_task(slots.take(Group.SIGNED_IN, True, WAIT))
         await until(lambda: world.waiting() == 1)
-        slots.release(True, True)
+        slots.release(Group.SIGNED_IN, True)
         waiting.cancel()  # Before the task saw that it has the slot.
         with pytest.raises(asyncio.CancelledError):
             await waiting
-        assert slots.lanes[True].active[True] == 23
-        for _ in range(23):
-            slots.release(True, True)
+        assert slots.lanes[Group.SIGNED_IN].active[True] == 21
+        for _ in range(21):
+            slots.release(Group.SIGNED_IN, True)
 
     bench(test)
 
 
 def test_a_stop_answers_waiting_and_late_requests_and_counts_them():
     async def test(world):
-        running = world.start("POST", 24)
-        await until(lambda: len(world.reached) == 24)
+        running = world.start("POST", 22)
+        await until(lambda: len(world.reached) == 22)
         waiting = world.start("POST", 3)
         await until(lambda: world.waiting() == 3)
         assert world.slots.summary() is None
@@ -481,7 +519,7 @@ def test_the_http_server_stops_with_one_line_and_no_traceback(tmp_path, caplog, 
             first = enroll(0)
             await until(entered.is_set)
             waiting = [enroll(number) for number in range(1, 36)]
-            await until(lambda: len(gateway._slots.lanes[False].queues[True]) == 32)
+            await until(lambda: len(gateway._slots.lanes[Group.SIGNING_IN].queues[True]) == 32)
             server.should_exit = True
             refused = await asyncio.gather(*waiting)
             if not stuck:
