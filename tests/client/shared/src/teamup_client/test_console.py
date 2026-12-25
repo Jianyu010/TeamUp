@@ -1,4 +1,5 @@
 import asyncio
+import json
 import sys
 from importlib.metadata import version
 from types import SimpleNamespace
@@ -982,6 +983,7 @@ def test_loopback_listener_requires_its_credential_and_serves_bundled_assets():
                     "console-members.js",
                     "console-history.mjs",
                     "console-maintenance-notice.mjs",
+                    "console-destination.mjs",
                     "console-sessions.mjs",
                 ):
                     script = await client.get(origin + asset)
@@ -1082,6 +1084,120 @@ def test_task_actions_require_same_origin_and_keep_session_scope():
                     }
                 ]
                 assert "-secret" not in page.text
+
+    asyncio.run(scenario())
+
+
+def test_finish_carries_how_the_task_ended_and_refuses_malformed_closes():
+    """client-console.md#finishing-with-an-outcome: forwarded unchanged or refused whole."""
+    task = "2f47cb81-36dc-42eb-8736-8f51a303455a"
+    actor = "9" * 64
+
+    async def scenario():
+        commands = []
+        direct = []
+        refusal = []
+
+        async def upstream(method, path, token, *, query=None, body=None):
+            direct.append((method, path, body))
+            return {"task_id": task}
+
+        class Lifecycle:
+            async def room_command(self, identity, method, params):
+                commands.append((identity, method, params))
+                if refusal:
+                    raise ClientError(refusal[0], "Refused")
+                return {"task_id": task, "status": "finished"}
+
+        active = [ConsoleSession(actor, "codex", "api", "selected-secret")]
+        async with (
+            serve_console(ConsoleReader(lambda: tuple(active), upstream, Lifecycle())) as url,
+            httpx.AsyncClient(trust_env=False) as client,
+        ):
+            origin, token = url.split("#")
+            auth = {"Authorization": "Bearer " + token, "Origin": origin.rstrip("/")}
+            params = {"session": actor, "room": ROOM}
+            target = {"room_id": ROOM, "task_id": task}
+
+            async def post(action, **request):
+                return await client.post(
+                    origin + f"api/tasks/{task}/{action}", headers=auth, params=params, **request
+                )
+
+            close = {"outcome": "stale", "outcome_reason": "Owner left", "expected_version": 4}
+            accepted = (
+                {"outcome": "completed"},
+                {"outcome": "completed", "outcome_reason": "Shipped in 1.4"},
+                {"outcome": "completed", "expected_version": 2},
+                close,
+                {**close, "outcome": "superseded", "outcome_reason": "x" * 500},
+                {"expected_version": 9},
+                {},
+            )
+            for body in accepted:
+                done = await post("finish", json=body)
+                assert (done.status_code, done.json()["state"]) == (200, "ready"), body
+                # The fields reach the Client's command path exactly as the page sent them.
+                assert commands[-1] == (actor, "finish_task", {**body, **target})
+            # A finish with no body is the plain finish it always was.
+            assert (await post("finish")).json()["state"] == "ready"
+            assert commands[-1] == (actor, "finish_task", target)
+
+            sent = len(commands)
+            malformed = (
+                {"outcome": None},
+                {"outcome": "abandoned"},
+                {"outcome": "stale"},
+                {"outcome": "stale", "outcome_reason": "Owner left"},
+                {"outcome": "superseded", "expected_version": 4},
+                {"outcome_reason": "Owner left"},
+                {**close, "outcome_reason": "   "},
+                {**close, "outcome_reason": "x" * 501},
+                {**close, "outcome_reason": None},
+                {**close, "expected_version": 0},
+                {**close, "expected_version": True},
+                {**close, "expected_version": "4"},
+                {**close, "expected_version": None},
+                {**close, "note": "extra"},
+                {**close, "room_id": ROOM},
+                {"client_progress_id": "progress-1", "note": "Not a finish"},
+                [close],
+            )
+            for body in malformed:
+                assert (await post("finish", json=body)).status_code == 400, body
+            assert (await post("finish", content=b"{")).status_code == 400
+            # A body with no Content-Length (chunked) is refused whole: the route never
+            # decides from a header that a close has no body and finishes plainly.
+
+            async def chunks():
+                yield json.dumps(close).encode()
+
+            chunked = await client.post(
+                origin + f"api/tasks/{task}/finish", params=params, content=chunks(),
+                headers={**auth, "Content-Type": "application/json"},
+            )
+            assert chunked.request.headers.get("Transfer-Encoding") == "chunked"
+            assert "Content-Length" not in chunked.request.headers
+            assert (chunked.status_code, chunked.json()) == (400, {"state": "invalid_request"})
+            # Join takes no body, and progress does not take a finish body.
+            assert (await post("join", json=close)).status_code == 400
+            assert (await post("progress", json=close)).status_code == 400
+            # A refused body is never sent in any form, least of all as a plain finish.
+            assert len(commands) == sent and direct == []
+
+            # Each refusal keeps its state. The HTTP status is the write table's: states it
+            # does not list answer 503, and the Windows bridge's table gives the same numbers.
+            for code, status in {
+                "not_found": 404, "conflict": 409, "invalid_request": 422,
+                "unsupported_capability": 503, "command_outcome_unknown": 503,
+                "command_pending": 503, "command_not_sent": 503, "command_blocked": 503,
+                "command_result_unavailable": 503,
+            }.items():
+                refusal[:] = [code]
+                refused = await post("finish", json=close)
+                assert (refused.status_code, refused.json()) == (status, {"state": code})
+                assert commands[-1] == (actor, "finish_task", {**close, **target})
+            assert direct == []
 
     asyncio.run(scenario())
 

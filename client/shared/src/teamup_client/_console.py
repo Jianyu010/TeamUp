@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 else:
     ThreadingUnixStreamServer = getattr(socketserver, "ThreadingUnixStreamServer", None)
 
-from ._config import ConfigError
+from ._config import ConfigError, ProfileDestinationChanged
 from ._console_cache import OFFLINE_VIEWS, ChatScope
 from ._console_data import (
     MAX_BEFORE,
@@ -41,6 +41,7 @@ from ._console_previews import (
     PreviewScope,
     RoomPreviews,
 )
+from ._ipc_operations import OPERATIONS, TASK_FINISH_FIELDS, valid_params
 from ._local import LocalError
 from ._protocol import REQUEST_LIMIT, decode_json, is_integer, is_string, is_uuid
 from .ipc import ClientError
@@ -71,6 +72,7 @@ STATIC = {
     "/console-settings.mjs": ("console-settings.mjs", "text/javascript; charset=utf-8"),
     "/console.js": ("console.js", "text/javascript; charset=utf-8"),
     "/console-maintenance-notice.mjs": ("console-maintenance-notice.mjs", "text/javascript; charset=utf-8"),
+    "/console-destination.mjs": ("console-destination.mjs", "text/javascript; charset=utf-8"),
     "/console-updates.mjs": ("console-updates.mjs", "text/javascript; charset=utf-8"),
     "/console-history.mjs": ("console-history.mjs", "text/javascript; charset=utf-8"),
     "/console-sessions.mjs": ("console-sessions.mjs", "text/javascript; charset=utf-8"),
@@ -108,7 +110,7 @@ class ConsoleSession:
         self, reader, sign_in, remember_scope, offline_cache=None, *,
         verify_saved_account=None, managed_connection=None, finish_update=None,
         sign_outs=None, clock=None, no_grant_max_view_age=NO_GRANT_MAX_VIEW_AGE_SECONDS,
-        account_checked=False,
+        account_checked=False, destination=None, current_destination=None,
     ):
         self.reader = reader
         self.remember_scope = remember_scope
@@ -161,6 +163,18 @@ class ConsoleSession:
             denied=self._preview_denied,
         ) if self.cache is not None else None
         self.finish_update = finish_update
+        # The display-safe destination, from ClientConfig.destination (#573).
+        # `destination` belongs to the Workspace this Console holds: a value, or a
+        # function when the profile's owner replaces it at a successful sign-in.
+        # `current_destination` reads the profile as it is now, which is what the
+        # next sign-in will use.
+        self._destination = destination
+        self._current_destination = current_destination
+        # A Workspace saved for offline use is shown again after a restart, before
+        # any reader exists. Listener threads read this flag, never the cache.
+        self._offline_workspace = bool(
+            offline_cache is not None and not self._sign_out_reason and offline_cache.holds(remember_scope)
+        )
 
     async def prepare_update(self):
         if self.managed_connection is not None:
@@ -198,6 +212,28 @@ class ConsoleSession:
         if self._sign_out_reason:
             result["reason"] = self._sign_out_reason
         return result
+
+    @property
+    def destination(self):
+        """Where this Console points: its Workspace's Server, else the next sign-in's.
+
+        While the Console holds or shows a Workspace (a live one, one kept for
+        re-authentication, or a saved one opened offline), that Workspace's
+        destination is reported, whatever the profile file says, and sign-in is
+        refused when the profile names another one. With no Workspace, the
+        profile is read again on every call, so the sign-in form names the
+        Server the next password goes to.
+        """
+        if not self._holds_workspace() and self._current_destination is not None:
+            return self._current_destination()
+        return self._workspace_destination()
+
+    def _holds_workspace(self):
+        return self.reader is not None or self._offline_workspace
+
+    def _workspace_destination(self):
+        value = self._destination
+        return value() if callable(value) else value
 
     def checks_listener(self, *, private):
         """Whether requests on one of this Console's listeners wait for the session check.
@@ -244,6 +280,7 @@ class ConsoleSession:
         # Listener threads read the reason once the reader is gone.
         self._sign_out_reason = reason
         self.reader = None
+        self._offline_workspace = False
         self.connection = "connecting"
         self._needs_reauthentication = False
         self._view_revision += 1
@@ -292,7 +329,14 @@ class ConsoleSession:
                         await asyncio.shield(self._probe_saved_account())
                         if self._sign_out_reason:
                             return self._signed_out()
-                    authenticated = await self._sign_in(username, password, remember_scope)
+                    # A sign-in for a Workspace this Console holds must go to that
+                    # Workspace's Server. The profile's owner compares when it reads
+                    # the profile, so nothing is sent to another one (#573).
+                    pinned = (
+                        {"workspace_destination": (self._workspace_destination(),)}
+                        if self._current_destination is not None and self._holds_workspace() else {}
+                    )
+                    authenticated = await self._sign_in(username, password, remember_scope, **pinned)
                     if self.cache is None:
                         reader, authenticated_scope = authenticated
                     else:
@@ -306,9 +350,13 @@ class ConsoleSession:
                 if error.code == "rate_limited":
                     return {"state": "rate_limited"}
                 return {"state": "unavailable"}
+            except ProfileDestinationChanged:
+                # Nothing was sent and nothing is forgotten: the Workspace stays, and
+                # the same sign-in works once the profile names its Server again.
+                return {"state": "profile_unavailable"}
             except ConfigError:
-                if self.cache and grant is not None:
-                    self.cache.forget(grant)
+                if self.cache and grant is not None and self.cache.forget(grant):
+                    self._offline_workspace = False
                 return {"state": "profile_unavailable"}
             except (LocalError, OSError, sqlite3.Error):
                 return {"state": "unavailable"}
@@ -1093,7 +1141,8 @@ class ConsoleSession:
 
     async def forget_offline(self, grant):
         async with self._lock:
-            self.cache.forget(grant)
+            if self.cache.forget(grant):
+                self._offline_workspace = False
         return {"state": "ready"}
 
     async def close(self):
@@ -1293,6 +1342,14 @@ class Handler(BaseHTTPRequestHandler):
                 ), desktop=True)
                 return
             self._run(self._session.maintenance_notice(self._reader), desktop=True)
+            return
+        if target.path == "/api/destination":
+            # Local configuration only: no sign-in, no upstream call, no connection gate.
+            # The path is exact: any query, even an empty one, is refused.
+            if "?" in self.path:
+                self._json(400, {"state": "invalid_request"})
+                return
+            self._json(200, {"destination": self._session.destination})
             return
         if target.path == "/api/versions":
             if target.query:
@@ -1729,8 +1786,17 @@ class Handler(BaseHTTPRequestHandler):
         params = self._params(query)
         if set(params) != {"room", "session"} or not is_uuid(params["room"]):
             raise ValueError
-        data = self._action_body(required=action == "progress")
-        if data is not None and (
+        # A finish says how the task ended only when it carries a body
+        # (client-console.md#finishing-with-an-outcome).
+        with_outcome = action == "finish" and self.headers.get("Content-Length", "0") != "0"
+        data = self._action_body(required=action == "progress" or with_outcome)
+        if with_outcome:
+            if not data.keys() <= set(TASK_FINISH_FIELDS) or not valid_params(
+                OPERATIONS["finish_task"],
+                {"room_id": params["room"], "task_id": task_id, **data},
+            ):
+                raise ValueError
+        elif data is not None and (
             set(data) != {"client_progress_id", "note"}
             or not is_string(data["client_progress_id"], 128)
             or not is_string(data["note"], 8000)
@@ -2256,8 +2322,12 @@ else:
 
 
 @asynccontextmanager
-async def desktop_console(profile):
-    """Manage the single desktop listener for the lifetime of this Client."""
+async def desktop_console(profile, destination=None, current_destination=None):
+    """Manage the single desktop listener for the lifetime of this Client.
+
+    ``destination`` is the profile's display-safe destination. It is bound here,
+    with the profile, so that every console opened for it reports the same one.
+    """
     lock = asyncio.Lock()
     endpoint = None
     closing = False
@@ -2280,6 +2350,7 @@ async def desktop_console(profile):
                             offline_cache=offline_cache, verify_saved_account=verify_saved_account,
                             managed_connection=managed_connection, finish_update=finish_update,
                             sign_outs=sign_outs, session=session, account_checked=account_checked,
+                            destination=destination, current_destination=current_destination,
                         ))
                     except OSError:
                         raise ClientError("unavailable", "Could not open the desktop Console") from None
@@ -2296,7 +2367,8 @@ async def desktop_console(profile):
 async def serve_console(
     reader: ConsoleReader | None, *, sign_in=None, desktop=False, remember_scope=None,
     offline_cache=None, verify_saved_account=None, port: int = 0, managed_connection=None,
-    finish_update=None, sign_outs=None, session=None, account_checked=False,
+    finish_update=None, sign_outs=None, session=None, account_checked=False, destination=None,
+    current_destination=None,
 ):
     """Serve a Console. A shared session gives its listeners one human sign-in."""
     loop = asyncio.get_running_loop()
@@ -2305,7 +2377,8 @@ async def serve_console(
         session = ConsoleSession(
             reader, sign_in, remember_scope, offline_cache, verify_saved_account=verify_saved_account,
             managed_connection=managed_connection, finish_update=finish_update, sign_outs=sign_outs,
-            account_checked=account_checked,
+            account_checked=account_checked, destination=destination,
+            current_destination=current_destination,
         )
     handler = partial(
         Handler, loop=loop, session=session, secret=f"Bearer {token}".encode()

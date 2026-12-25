@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { makeConsoleApi } from '../../../../client/windows/desktop/console-api.mjs';
+import { makeConsoleApi, refusedBody } from '../../../../client/windows/desktop/console-api.mjs';
 
 const room='10000000-0000-0000-0000-000000000000';
 const me='20000000-0000-0000-0000-000000000000';
@@ -201,4 +201,79 @@ test('the MCP-only bridge rejects share operations before reading credentials or
     assert.equal(state.state, 'unsupported');
   }
   assert.deepEqual(calls, []);
+});
+
+// Finishing with an outcome (client-console.md#finishing-with-an-outcome).
+function taskApi(calls,fail) {
+  return makeConsoleApi(async batch=>batch.map(([tool,args])=>{
+    if(tool==='teamup_list_rooms')return {rooms:[{room_id:room,name:'Team chat',current_board_version:1,acked_board_version:1}]};
+    if(tool==='teamup_find_members')return {members:directory};
+    calls.push([tool,args]);
+    if(fail.code)throw Object.assign(new Error(tool),{code:fail.code});
+    return {task_id:args.task_id,status:'finished'};
+  }),{memberId:me});
+}
+const noBody=()=>assert.fail('A finish never uses the plain body reader');
+const taskId='40000000-0000-4000-8000-000000000000';
+const finishUrl=url('/api/tasks/'+taskId+'/finish?session=local-mcp&room='+room);
+const target={room_id:room,task_id:taskId};
+
+test('forwards how a task ended to teamup_finish_task unchanged',async()=>{
+  const calls=[];
+  const api=taskApi(calls,{});
+  const close={outcome:'stale',outcome_reason:'Owner left',expected_version:4};
+  for(const body of [close,{outcome:'completed'},{outcome:'superseded',outcome_reason:'Task 9',expected_version:1},{}]) {
+    const result=await api('POST',finishUrl,noBody,async()=>body);
+    assert.equal(result.state,'ready');
+    assert.deepEqual(calls.at(-1),['teamup_finish_task',{...target,...body}]);
+  }
+  // Without a body it stays the plain finish, and the body is never read.
+  // With no bytes sent it stays the plain finish, whatever the request's framing.
+  await api('POST',finishUrl,noBody,async()=>undefined);
+  assert.deepEqual(calls.at(-1),['teamup_finish_task',target]);
+});
+
+test('a close is read from the body itself, so no header can downgrade it to a plain finish',async()=>{
+  const calls=[];
+  const api=taskApi(calls,{});
+  const close={outcome:'stale',outcome_reason:'Owner left',expected_version:4};
+  // The handler is given no hint about headers: a chunked close has no Content-Length.
+  const result=await api('POST',finishUrl,noBody,async()=>close);
+  assert.equal(result.state,'ready');
+  assert.deepEqual(calls,[['teamup_finish_task',{...target,...close}]]);
+  // A body that cannot be read or parsed is refused, and nothing is finished.
+  for(const broken of [async()=>JSON.parse('{'),async()=>{throw new Error('too large');}]) {
+    assert.equal(await api('POST',finishUrl,noBody,broken),refusedBody);
+  }
+  assert.equal(await api('POST',finishUrl,noBody,async()=>({outcome:'stale'})),refusedBody);
+  assert.equal(calls.length,1);
+});
+
+test('refuses a malformed close without calling MCP, never as a plain finish',async()=>{
+  const calls=[];
+  const api=taskApi(calls,{});
+  const close={outcome:'stale',outcome_reason:'Owner left',expected_version:4};
+  for(const body of [null,[close],'stale',{outcome:null},{outcome:'abandoned'},{outcome:'stale'},
+    {outcome:'stale',outcome_reason:'Owner left'},{outcome:'superseded',expected_version:4},
+    {outcome_reason:'Owner left'},{...close,outcome_reason:'  '},{...close,outcome_reason:'x'.repeat(501)},
+    {...close,expected_version:0},{...close,expected_version:'4'},{...close,expected_version:1.5},
+    {...close,room_id:'other'},{...close,note:'extra'}]) {
+    assert.deepEqual(await api('POST',finishUrl,noBody,async()=>body),{state:'invalid_request'},JSON.stringify(body));
+  }
+  assert.deepEqual(calls,[]);
+});
+
+test('reports each refusal of a close by its own state',async()=>{
+  const calls=[];
+  const fail={};
+  const api=taskApi(calls,fail);
+  const close={outcome:'superseded',outcome_reason:'Task 9',expected_version:2};
+  for(const code of ['not_found','conflict','unsupported_capability','command_outcome_unknown','command_pending','invalid_request']) {
+    fail.code=code;
+    assert.deepEqual(await api('POST',finishUrl,noBody,async()=>close),{state:code});
+    assert.deepEqual(calls.at(-1),['teamup_finish_task',{...target,...close}]);
+  }
+  // A failure the bridge cannot name is not turned into a refusal.
+  fail.code='something_else';
+  await assert.rejects(api('POST',finishUrl,noBody,async()=>close));
 });

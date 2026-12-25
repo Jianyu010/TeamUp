@@ -54,6 +54,26 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
 #admin-entry { color: var(--accent); font-size: 12px; text-decoration: underline; text-underline-offset: 3px; }
 #connection { color: var(--muted); font-size: 12px; }
 #connection[data-live="true"] { color: var(--active); }
+/* Connection details beside the Live status (#573). The panel is a child of
+   the group and touches it, so the pointer can move onto it without closing it. */
+.connection-group { position: relative; display: inline-flex; align-items: center; gap: 10px; padding-block: 6px; }
+#connection-details {
+  width: 18px; height: 18px; padding: 0; border-radius: 50%; border-color: var(--edge);
+  background: transparent; color: var(--muted); font-size: 11px; font-weight: 700; font-style: italic;
+  line-height: 1; font-family: Georgia, "Times New Roman", serif;
+}
+#connection-details:is(:hover, :focus-visible, [data-open="true"]) { color: var(--accent); border-color: var(--accent); }
+#connection-details:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.connection-destination {
+  position: absolute; top: 100%; right: 0; z-index: 30; width: max-content; max-width: min(420px, calc(100vw - 24px));
+  padding: 10px 12px; border: 1px solid var(--edge); border-radius: 8px; background: var(--raised);
+  box-shadow: 0 8px 24px #0008; font-size: 12px; text-align: left;
+}
+.connection-destination dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; margin: 0; }
+.connection-destination dt { color: var(--muted); }
+.connection-destination dd { margin: 0; overflow-wrap: anywhere; user-select: text; }
+.connection-destination p { margin-top: 8px; color: var(--muted); max-width: 44ch; }
+.connection-destination dl:empty + p { margin-top: 0; }
 .sign-in { grid-row: 3; display: grid; align-items: safe center; justify-items: center; padding: 24px; overflow: auto; }
 .sign-in form {
   display: grid; gap: 16px; width: min(100%, 340px);
@@ -420,6 +440,14 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
 }
 .task-expanded button { border-color: var(--edge); color: var(--accent); padding: 3px 5px; margin-top: 4px; }
 .task-actions { display: flex; flex-wrap: wrap; gap: 4px; }
+.task-finish { border-top: 1px solid var(--edge); margin-top: 8px; padding-top: 2px; }
+.task-finish select {
+  font: inherit; color: inherit; background: var(--shell); border: 1px solid var(--edge);
+  border-radius: 4px; padding: 4px; justify-self: start;
+}
+/* Room for the control's focus ring below its caption. */
+.task-finish label { gap: 6px; }
+#task-lanes[data-stale] .task-finish { display: none; }
 @media (max-width: 900px) {
   #task-lane-nav:not([hidden]) { display: flex; }
   #task-lane-nav button { padding-inline: 4px; }

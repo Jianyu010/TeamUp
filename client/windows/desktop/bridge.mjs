@@ -4,7 +4,7 @@ import { createServer } from 'node:http';
 import { readFile, writeFile, rename } from 'node:fs/promises';
 import { isAbsolute, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
-import { makeConsoleApi } from './console-api.mjs';
+import { makeConsoleApi, refusedBody } from './console-api.mjs';
 import { resolveAntigravityCommand, submitToAntigravity } from './antigravity.mjs';
 
 const run = promisify(execFile);
@@ -26,7 +26,7 @@ if (typeof command !== 'string' || !isAbsolute(command) || !Array.isArray(args) 
 }
 const stateFile = join(profileDirectory, 'delivery.json');
 const token = randomBytes(32).toString('hex');
-const failureCode = /^(unauthorized|wrong_credentials|rate_limited|profile_unavailable|not_registered|forbidden|not_found|board_ack_required|conflict|member_retired|membership_changed|room_archived|room_has_live_children|invalid_peer|invalid_request|unavailable)(?::|\s)/;
+const failureCode = /^(unauthorized|wrong_credentials|rate_limited|profile_unavailable|not_registered|forbidden|not_found|board_ack_required|conflict|member_retired|membership_changed|room_archived|room_has_live_children|invalid_peer|invalid_request|unavailable|unsupported_capability|command_not_sent|command_outcome_unknown|command_pending|command_blocked|command_result_unavailable)(?::|\s)/;
 const writeStatus = {ready:200,unauthorized:401,wrong_credentials:401,not_registered:401,rate_limited:429,
   profile_unavailable:409,forbidden:403,not_found:404,board_ack_required:409,conflict:409,member_retired:409,
   membership_changed:409,room_archived:409,room_has_live_children:409,invalid_request:422,invalid_peer:422};
@@ -38,7 +38,7 @@ const files = new Map([
   ['/desktop-nav.js', ['desktop-nav.js','text/javascript']],
 ]);
 files.set('/desktop',['console/index.html','text/html']);
-for(const name of ['console.css','console.js','console-history.mjs','console-maintenance-notice.mjs','console-updates.mjs','console-settings.mjs','console-members.js','console-board.js','console-tasks.js','console-sessions.js','console-sessions.mjs','console-dms.mjs','console-room-share.mjs','console-focused-rooms.mjs','jet-pair.png']) {
+for(const name of ['console.css','console.js','console-history.mjs','console-maintenance-notice.mjs','console-destination.mjs','console-updates.mjs','console-settings.mjs','console-members.js','console-board.js','console-tasks.js','console-sessions.js','console-sessions.mjs','console-dms.mjs','console-room-share.mjs','console-focused-rooms.mjs','jet-pair.png']) {
   const contentType=name.endsWith('.css')?'text/css':name.endsWith('.png')?'image/png':'text/javascript';
   files.set('/'+name,['console/'+name,contentType]);
 }
@@ -235,6 +235,18 @@ async function body(req, limit=8192) {
   }
   return JSON.parse(Buffer.concat(chunks).toString('utf8'));
 }
+// A request body that may be absent: undefined when no bytes were sent, however the
+// request was framed (Content-Length or chunked).
+async function optionalBody(req, limit) {
+  const chunks=[];
+  let length=0;
+  for await (const chunk of req) {
+    length+=chunk.length;
+    if (length>limit) throw new Error('请求过大');
+    chunks.push(chunk);
+  }
+  return length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : undefined;
+}
 function json(res, code, data) {
   res.writeHead(code,{'content-type':'application/json; charset=utf-8'});
   res.end(JSON.stringify(data));
@@ -263,7 +275,8 @@ const app=createServer(async (req,res) => {
     if (!authorized(req) || (req.method==='POST' && req.headers.origin!==`http://${req.headers.host}`)) return json(res,403,{error:'请通过本机快捷方式打开'});
     if(url.pathname.startsWith('/api/')) {
       try {
-        const result=await consoleApi(req.method,url,()=>body(req,128*1024));
+        const result=await consoleApi(req.method,url,()=>body(req,128*1024),()=>optionalBody(req,128*1024));
+        if(result===refusedBody)return json(res,400,result);
         return json(res,req.method==='POST'?(writeStatus[result.state]??503):200,result);
       }
       catch { return json(res,503,{state:'unavailable'}); }
