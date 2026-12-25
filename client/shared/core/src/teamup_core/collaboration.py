@@ -11736,8 +11736,9 @@ class Collaboration:
             if (
                 entry.seq <= reconciled
                 or (payload.get("membership_id"), payload.get("revoked_at")) in endings
-                # Let in again later, by an invitation from after the removal. The clock can
-                # only withhold this proof: the order comes from the ledger.
+                # Let in again later, which the ledger's order shows. That the invitation is
+                # from after the removal rests on the clock: if it was set back in between,
+                # an older invitation, accepted again on an unreconciled backup, passes too.
                 or revoked_us is not None and any(
                     seq > entry.seq and issued > revoked_us
                     for seq, issued in admitted.get((payload["room_id"], payload["member_id"]), ())
