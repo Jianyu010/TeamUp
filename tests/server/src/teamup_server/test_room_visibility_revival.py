@@ -9,6 +9,8 @@ HTTP API.
 
 from __future__ import annotations
 
+import sqlite3
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
@@ -16,7 +18,11 @@ from uuid import uuid4
 import pytest
 from teamup_server.collaboration import Collaboration
 
-from tests.server.src.teamup_server.visibility_world import Member, World
+from tests.server.src.teamup_server.visibility_world import (
+    Member,
+    World,
+    unlisted_trusted_accounts,
+)
 
 WATCHED = (
     "/v1/invitations", "/v1/inbox", "/v1/room-notices?include_grants=true", "/v1/dms",
@@ -339,3 +345,294 @@ def test_a_server_without_its_ledger_refuses_to_revive_a_hidden_room(world: Worl
     assert _revive(world, family, family.bob)["parent_room_id"] == family.root
 
 
+
+
+# --- What a revival copies (room-visibility.md#what-a-revival-copies) ----------------
+
+
+def _stored(world: World, table: str, room_id: str) -> set[str]:
+    return {
+        row[0] for row in world.rows(
+            f"SELECT a.username FROM {table} AS t JOIN accounts AS a USING (owner_id) WHERE t.room_id = ?",
+            room_id,
+        )
+    }
+
+
+def _trust(world: World, human: Member, room_id: str, *accounts: Member, drop: tuple[Member, ...] = ()) -> None:
+    ((revision,),) = world.rows("SELECT policy_revision FROM rooms WHERE room_id = ?", room_id)
+    world.ok(
+        human.account, "POST", f"/v1/account/rooms/{room_id}/trusted-pool",
+        {
+            "policy_revision": revision,
+            "add_owner_ids": [member.account.owner_id for member in accounts],
+            "remove_owner_ids": [member.account.owner_id for member in drop],
+        },
+    )
+
+
+def _grant(world: World, who, room_id: str, member: Member) -> None:
+    prefix = "/v1/rooms" if isinstance(who, Member) else "/v1/account/rooms"
+    world.ok(who, "POST", f"{prefix}/{room_id}/visible-to", {"username": member.account.username})
+
+
+def _revive_room(world: World, room_id: str, reviver: Member) -> dict:
+    return world.ok(
+        reviver.account, "POST", f"/v1/account/rooms/{room_id}/revive", {"member_id": reviver.member_id}
+    )
+
+
+def _close(world: World, room_id: str, leader: Member, *staying: Member) -> None:
+    """``leader``'s room closes for lost leadership; the ``staying`` leaders keep theirs."""
+    for member in (leader, *staying):
+        world.core.record_leadership_heartbeat(member.token)
+    for minutes in (1, 1, *(30 for _ in range(49))):
+        world.clock.advance(minutes=minutes)
+        for member in staying:
+            world.core.record_leadership_heartbeat(member.token)
+        world.core.sweep_private_rooms()
+    assert world.rows("SELECT archive_reason, purged_at FROM rooms WHERE room_id = ?", room_id) == [
+        ("trusted_leadership_lost", None)
+    ]
+
+
+def _task(world: World, creator: Member, room_id: str, title: str, *addressed: Member) -> None:
+    world.ok(creator, "POST", f"/v1/rooms/{room_id}/tasks", {
+        "client_task_id": str(uuid4()), "title": title,
+        "addressed_member_ids": [member.member_id for member in addressed],
+    })
+
+
+def _addressees(world: World, room_id: str) -> dict[str, set[str]]:
+    tasks: dict[str, set[str]] = {}
+    for title, member_id in world.rows(
+        "SELECT t.title, a.member_id FROM tasks AS t LEFT JOIN task_addressees AS a USING (task_id) "
+        "WHERE t.room_id = ?", room_id,
+    ):
+        tasks.setdefault(title, set()).update({member_id} - {None})
+    return tasks
+
+
+@pytest.mark.parametrize("placement", ["root", "child"])
+def test_everything_a_revival_copies_leaves_a_held_out_account_behind(world: World, placement: str) -> None:
+    """Every row of the contract's table, for both kinds of successor, over two revivals."""
+    def fill(family: Family) -> None:
+        # Carol gets every kind of standing the child can hold.
+        _trust(world, family.bob, family.child, family.carol)
+        ((epoch,),) = world.rows(
+            "SELECT leadership_epoch FROM room_leadership WHERE room_id = ?", family.child
+        )
+        ((membership,),) = world.rows(
+            "SELECT membership_id FROM room_members WHERE room_id = ? AND member_id = ?",
+            family.child, family.carol.member_id,
+        )
+        world.ok(family.bob, "POST", f"/v1/rooms/{family.child}/leadership/deputy", {
+            "leadership_epoch": epoch, "member_id": family.carol.member_id, "membership_id": membership,
+        })
+        _task(world, family.bob, family.child, "for carol", family.carol)
+        _task(world, family.bob, family.child, "for both", family.carol, family.dave)
+        _task(world, family.bob, family.child, "for all")
+
+    family = _family(world, before_closure=fill)
+    carol_two = world.member(family.carol.account, "Carol Two")
+    dave_two = world.member(family.dave.account, "Dave Two")
+    assert _stored(world, "room_trusted_pool", family.child) == {"bobby", "carol"}
+    world.remove(family.lead, family.root, family.carol)  # fenced
+    world.ok(
+        family.lead.account, "POST", f"/v1/account/rooms/{family.root}/visible-to/revoke",
+        {"username": "carol"},
+    )
+    as_root = placement == "root"
+    reviver = family.bob_two if as_root else family.bob
+    before = _seen(world, family.carol)
+
+    # First revival: carol was revoked and fenced in the family's root.
+    revived = _revive_room(world, family.child, reviver)
+    first = revived["successor_room_id"]
+
+    assert revived["parent_room_id"] == (None if as_root else family.root)
+    assert _listed(world, first) == ({"alice", "bobby", "dave"} if as_root else set())
+    assert _stored(world, "room_visible_to_fences", first) == ({"carol"} if as_root else set())
+    assert _stored(world, "room_trusted_pool", first) == {"bobby"}
+    assert world.rows(
+        "SELECT leader_member_id, deputy_member_id FROM room_leadership WHERE room_id = ?", first
+    ) == [(reviver.member_id, None)]
+    assert revived["invited_member_ids"] == sorted(_invited(world, first), key=revived["invited_member_ids"].index)
+    assert family.carol.member_id not in _invited(world, first)
+    assert family.dave.member_id in _invited(world, first)
+    # A task that only carol could read does not become a task that everybody can read.
+    assert _addressees(world, first) == {
+        "for carol": {reviver.member_id}, "for both": {family.dave.member_id}, "for all": set(),
+    }
+    for table in (
+        "room_pool_proposals", "room_shares", "room_control_notices", "messages", "retired_room_access",
+    ):
+        assert world.rows(f"SELECT COUNT(*) FROM {table} WHERE room_id = ?", first) == [(0,)], table
+    assert _seen(world, family.carol) == before
+    _assert_absent(world, family.carol, first)
+
+    # An agent lists carol again: no trust and no way in comes back with the listing.
+    world.ack(reviver, first)
+    _grant(world, reviver if as_root else family.lead, first if as_root else family.root, family.carol)
+    for member in (family.carol, carol_two):
+        assert _error(world.post(member, f"/v1/rooms/{first}/join")) == (403, "forbidden", None)
+        assert world.post(
+            member.account, f"/v1/account/rooms/{first}/recover-leadership", {"member_id": member.member_id}
+        ).status_code in (403, 404)
+
+    # Second revival: dave was trusted in the first successor and is then removed.
+    world.join(family.dave, first)
+    _trust(world, reviver, first, family.dave)
+    if as_root:
+        world.remove(reviver, first, family.dave)
+    else:
+        world.remove(family.lead, family.root, family.dave)
+    _close(world, first, reviver, family.lead)
+    revived = _revive_room(world, first, reviver)
+    second = revived["successor_room_id"]
+
+    assert revived["parent_room_id"] == (None if as_root else family.root)
+    assert _listed(world, second) == ({"alice", "bobby", "carol", "dave"} if as_root else set())
+    assert _stored(world, "room_visible_to_fences", second) == ({"carol", "dave"} if as_root else set())
+    assert _stored(world, "room_trusted_pool", second) == {"bobby"}
+    assert _invited(world, second) == set()
+    assert _addressees(world, second) == {
+        "for carol": {reviver.member_id}, "for both": {reviver.member_id}, "for all": set(),
+    }
+    for member in (family.carol, carol_two, family.dave, dave_two):
+        assert _error(world.post(member, f"/v1/rooms/{second}/join")) == (403, "forbidden", None)
+    assert unlisted_trusted_accounts(world) == []
+
+
+def _both_closed(world: World) -> Family:
+    """The child closes, then the root; carol is trusted in the child, both can be revived."""
+    def trust_carol(family: Family) -> None:
+        _trust(world, family.bob, family.child, family.carol)
+
+    family = _family(world, before_closure=trust_carol, lead_stays_for=10)
+    world.clock.advance(hours=6)
+    world.core.sweep_private_rooms()
+    assert world.rows("SELECT archive_reason FROM rooms WHERE room_id = ?", family.root) == [
+        ("trusted_leadership_lost",)
+    ]
+    return family
+
+
+def _child_views(world: World, family: Family, member: Member) -> tuple:
+    """What ``member`` is told about reviving the closed child, by every route that says."""
+    guidance = world.get(member, f"/v1/rooms/{family.child}/revive")
+    archived = [
+        room for room in world.ok(member, "GET", "/v1/rooms/archive")["rooms"]
+        if room["room_id"] == family.child
+    ]
+    attempt = world.post(
+        member.account, f"/v1/account/rooms/{family.child}/revive", {"member_id": member.member_id}
+    )
+    return guidance.status_code, guidance.content, archived, attempt.status_code, attempt.content
+
+
+def test_a_child_revived_after_its_root_follows_the_revived_root(world: World) -> None:
+    family = _both_closed(world)
+    root_two = _revive_room(world, family.root, family.lead)["successor_room_id"]
+    world.ack(family.lead, root_two)
+    world.join(family.carol, root_two)
+    world.remove(family.lead, root_two, family.carol)
+    world.ok(
+        family.lead.account, "POST", f"/v1/account/rooms/{root_two}/visible-to/revoke", {"username": "carol"}
+    )
+    before = _child_views(world, family, family.carol)
+    assert before[3] == 403  # trusted in the old child, revoked in the revived root
+    assert world.ok(family.carol, "GET", f"/v1/rooms/{family.child}/revive")["revivable"] is False
+    # An account listed only after the child closed was never on the child's list.
+    erin = world.member(world.account("erin"), "Erin")
+    _grant(world, family.lead.account, root_two, erin)
+
+    revived = _revive_room(world, family.child, family.bob)
+
+    child_two = revived["successor_room_id"]
+    # The child's own parent has closed, so the successor is a root room of its own.
+    assert revived["parent_room_id"] is None
+    assert _listed(world, child_two) == {"alice", "bobby", "dave"}
+    assert _stored(world, "room_visible_to_fences", child_two) == {"carol"}
+    assert _stored(world, "room_trusted_pool", child_two) == {"bobby"}
+    assert _invited(world, child_two) == {family.dave.member_id}
+    _assert_absent(world, family.carol, child_two)
+    # Carol can still read the old child. It tells her nothing of a successor.
+    assert _child_views(world, family, family.carol) == before
+    assert child_two in str(_child_views(world, family, family.dave))
+    # Listed again in the revived root, she is still not listed in the child's successor.
+    _grant(world, family.lead.account, root_two, family.carol)
+    attempt = world.post(
+        family.carol.account, f"/v1/account/rooms/{family.child}/revive",
+        {"member_id": family.carol.member_id},
+    )
+    assert _error(attempt) == (403, "forbidden", None)
+    _assert_absent(world, family.carol, child_two)
+    assert unlisted_trusted_accounts(world) == []
+
+
+def test_a_child_revived_after_two_revivals_of_its_root_follows_the_newest_root(world: World) -> None:
+    family = _both_closed(world)
+    # Today a revived root cannot close before the child's 24 hours are over. The rule must
+    # not depend on that, so the test keeps the closed family for two days longer.
+    root_two = _revive_room(world, family.root, family.lead)["successor_room_id"]
+    world.ack(family.lead, root_two)
+    with closing(sqlite3.connect(world.db_path)) as connection, connection:
+        connection.execute(
+            "UPDATE rooms SET production_expires_us = production_expires_us + 172800000000 "
+            "WHERE room_id IN (?, ?)",
+            (family.child, family.root),
+        )
+    _close(world, root_two, family.lead)
+    root_three = _revive_room(world, root_two, family.lead)["successor_room_id"]
+    world.ack(family.lead, root_three)
+    world.ok(
+        family.lead.account, "POST", f"/v1/account/rooms/{root_three}/visible-to/revoke", {"username": "dave"}
+    )
+    world.join(family.carol, root_three)
+    world.remove(family.lead, root_three, family.carol)
+
+    child_two = _revive_room(world, family.child, family.bob)["successor_room_id"]
+
+    assert _listed(world, child_two) == {"alice", "bobby", "carol"}
+    assert _stored(world, "room_visible_to_fences", child_two) == {"carol"}
+    assert _stored(world, "room_trusted_pool", child_two) == {"bobby"}
+    assert _invited(world, child_two) == set()
+
+
+def test_a_fence_lifted_on_the_revived_root_does_not_come_back_with_the_child(world: World) -> None:
+    def remove_carol_from_the_root(family: Family) -> None:
+        world.remove(family.lead, family.root, family.carol)
+
+    family = _family(world, before_closure=remove_carol_from_the_root, lead_stays_for=10)
+    world.clock.advance(hours=6)
+    world.core.sweep_private_rooms()
+    root_two = _revive_room(world, family.root, family.lead)["successor_room_id"]
+    assert _stored(world, "room_visible_to_fences", root_two) == {"carol"}
+    _grant(world, family.lead.account, root_two, family.carol)  # a trusted human lifts it
+
+    child_two = _revive_room(world, family.child, family.bob)["successor_room_id"]
+
+    assert _stored(world, "room_visible_to_fences", child_two) == set()
+    assert family.carol.member_id in _invited(world, child_two)
+    world.join(family.carol, child_two)
+
+
+def test_an_ordinary_private_room_is_revived_as_before(world: World) -> None:
+    lead = world.member(world.account("alice"), "Lead")
+    carol = world.member(world.account("carol"), "Carol")
+    room_id = world.ok(lead, "POST", "/v1/rooms", {"name": "Plain", "visibility": "private"})["room_id"]
+    world.ack(lead, room_id)
+    world.ok(lead, "POST", f"/v1/rooms/{room_id}/invitations", {
+        "member_id": carol.member_id, "client_request_id": str(uuid4()),
+    })
+    world.join(carol, room_id)
+    _trust(world, lead, room_id, carol)
+    _task(world, lead, room_id, "for carol", carol)
+    world.remove(lead, room_id, carol)
+    _close(world, room_id, lead)
+
+    successor = _revive_room(world, room_id, lead)["successor_room_id"]
+
+    assert _stored(world, "room_trusted_pool", successor) == {"alice", "carol"}
+    assert _addressees(world, successor) == {"for carol": {carol.member_id}}

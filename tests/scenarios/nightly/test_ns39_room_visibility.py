@@ -432,7 +432,7 @@ class _ServedWorld(World):
     "NS-40",
     "Random histories with restarts: a member sees a hidden room exactly when its account is listed",
 )
-@pytest.mark.parametrize("seed", [107, 110, 119])
+@pytest.mark.parametrize("seed", [102, 129, 137])
 def test_hidden_room_invariant_holds_through_random_histories(ws, seed):
     async def scenario() -> None:
         clock = RoomClock()

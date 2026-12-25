@@ -14,6 +14,7 @@ from pathlib import Path
 from secrets import token_urlsafe
 
 import pytest
+from teamup_core import collaboration
 from teamup_server.collaboration import Collaboration, CollaborationError
 from teamup_server.reconciliation_ledger import (
     ReconciliationLedger,
@@ -774,3 +775,55 @@ def test_a_replayed_revoke_ends_the_memberships_and_the_trust_the_snapshot_still
     assert _listed(restored_db, room_id) == {"alice"}
     assert _query(restored_db, inside, bob["member_id"], room_id, child_id) == [(0,)]
     assert _query(restored_db, trusted, room_id, world.owners["bobby"]) == [(0,)]
+
+
+def test_a_revoke_committed_while_a_second_server_starts_does_not_stop_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    deployment = _Deployment(tmp_path)
+    room_id = deployment.hidden_room("bobby", "carol")
+    deployment.svc.revoke_room_visibility(deployment.sessions["alice"], room_id, "carol")
+    read_ledger = collaboration.load_and_verify_ledger
+    revoked = []
+
+    def read_then_revoke(path: Path, **options):
+        entries = read_ledger(path, **options)
+        if not revoked:
+            revoked.append(deployment.svc.revoke_room_visibility(
+                deployment.sessions["alice"], room_id, "bobby"
+            ))
+        return entries
+
+    # The first Server revokes right after the starting one has read the ledger.
+    monkeypatch.setattr(collaboration, "load_and_verify_ledger", read_then_revoke)
+    second = Collaboration(
+        deployment.live_db, {}, clock=deployment.clock, reconciliation_ledger_path=deployment.ledger
+    )
+
+    assert revoked and _listed(deployment.live_db, room_id) == {"alice"}
+    assert room_id in _directory(second, deployment.enroll("alice", "Another"))
+
+
+def test_a_restore_records_no_decision_for_a_purged_room(tmp_path: Path) -> None:
+    deployment = _Deployment(tmp_path)
+    room_id = deployment.hidden_room("bobby")
+    bob = deployment.enroll("bobby", "Bob")
+    deployment.svc.join_room(bob["token"], room_id)
+    deployment.svc.remove_room_member(
+        deployment.lead["token"], room_id, bob["member_id"],
+        _query(
+            deployment.live_db,
+            "SELECT membership_id FROM room_members WHERE member_id = ?", bob["member_id"],
+        )[0][0],
+    )
+    deployment.svc.revoke_room_visibility(deployment.sessions["alice"], room_id, "bobby")
+    assert len(_query(deployment.live_db, "SELECT 1 FROM room_visible_to_decisions")) == 2
+    deployment.svc.archive_room(deployment.lead["token"], room_id)
+    deployment.clock.advance(hours=25)
+    deployment.svc.sweep_private_rooms()
+    assert _query(deployment.live_db, "SELECT digest FROM room_visible_to_decisions") == []
+
+    restored, restored_db = deployment.restore(deployment.backup())
+    restored.reconcile_restored_database(ledger_path=deployment.ledger, require_ledger=True)
+
+    assert _query(restored_db, "SELECT digest FROM room_visible_to_decisions") == []

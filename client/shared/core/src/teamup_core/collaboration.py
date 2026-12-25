@@ -1560,6 +1560,30 @@ def _visible_root(connection: sqlite3.Connection, room_id: str) -> str:
     return parent["parent_room_id"] if parent is not None else room_id
 
 
+def _newest_successor(connection: sqlite3.Connection, room_id: str) -> str:
+    """The room that carries on ``room_id`` after its revivals, or ``room_id`` itself."""
+    while True:
+        row = connection.execute(
+            "SELECT revived_into_room_id FROM rooms WHERE room_id = ?", (room_id,)
+        ).fetchone()
+        if row is None or row["revived_into_room_id"] is None:
+            return room_id
+        room_id = row["revived_into_room_id"]
+
+
+def _visible_successor(
+    connection: sqlite3.Connection, successor_id: str | None, owner_id: str | None
+) -> str | None:
+    """A revived room's successor as ``owner_id`` may be told about it.
+
+    To an account that the hidden successor is hidden from, the old room looks as if
+    nobody had revived it.
+    """
+    if successor_id is None or _hidden_from(connection, successor_id, owner_id):
+        return None
+    return successor_id
+
+
 def _visible_to_enabled(connection: sqlite3.Connection, room_id: str) -> bool:
     row = connection.execute(
         "SELECT visible_to_enabled FROM rooms WHERE room_id = ?", (room_id,)
@@ -1605,6 +1629,54 @@ def _fenced(connection: sqlite3.Connection, room_id: str, owner_id: str | None) 
         (owner_id, room_id, _visible_root(connection, room_id)),
     ).fetchone()
     return fence is not None and not _is_trusted_owner(connection, room_id, owner_id)
+
+
+@dataclass(frozen=True)
+class _RevivalStanding:
+    """What a hidden room's successor takes over from the accounts of the old one."""
+
+    listed: tuple[str, ...]  # the rows of a root successor; empty for a child
+    fences: dict[str, int]  # the successor's own fences: owner -> when it was set
+    allowed: frozenset[str]  # the accounts that anything copied may give standing to
+
+
+def _revival_standing(
+    connection: sqlite3.Connection, room_id: str, parent_id: str | None, reviver_owner: str
+) -> _RevivalStanding:
+    """The one place that decides which accounts a revival carries over.
+
+    ``parent_id`` is the parent the successor stays under, or None for a root successor.
+    The old family speaks through the newest successor of its root, so a revoke, a fence
+    or a lift anywhere along the chain counts (room-visibility.md#what-a-revival-copies).
+    """
+    family_root = parent_id or _newest_successor(connection, _visible_root(connection, room_id))
+    on_list = {
+        row["owner_id"] for row in connection.execute(
+            "SELECT owner_id FROM room_visible_to WHERE room_id = ?", (family_root,)
+        )
+    }
+    if parent_id is None:
+        frozen = json.loads(connection.execute(
+            "SELECT frozen_visible_to FROM rooms WHERE room_id = ?", (room_id,)
+        ).fetchone()["frozen_visible_to"] or "[]")
+        on_list &= set(frozen)
+    fences: dict[str, int] = {}
+    inherited: set[str] = set()
+    for source in dict.fromkeys((room_id, family_root)):
+        for row in connection.execute(
+            "SELECT owner_id, fenced_at_us FROM room_visible_to_fences WHERE room_id = ?", (source,)
+        ):
+            if source == parent_id:
+                inherited.add(row["owner_id"])  # it covers the successor as its child
+            else:
+                fences[row["owner_id"]] = min(
+                    row["fenced_at_us"], fences.get(row["owner_id"], row["fenced_at_us"])
+                )
+    return _RevivalStanding(
+        listed=() if parent_id else tuple(dict.fromkeys([reviver_owner, *sorted(on_list)])),
+        fences=fences,
+        allowed=frozenset(on_list - fences.keys() - inherited) | {reviver_owner},
+    )
 
 
 def _with_visible_flag(row: sqlite3.Row, fields: tuple[str, ...]) -> dict:
@@ -3039,13 +3111,16 @@ class Collaboration:
             self._reconciliation_ledger = ReconciliationLedger(
                 self._reconciliation_ledger_path, self._deployment_id
             )
+            # The database first, then the ledger. A decision is written to the ledger before
+            # it commits, so one made by another process in between is in the later read.
             with self._transaction() as connection:
-                self._require_ledger_holds_decisions(
-                    connection,
-                    load_and_verify_ledger(
-                        self._reconciliation_ledger_path, expected_deployment_id=self._deployment_id
-                    ) if self._reconciliation_ledger_path.exists() else [],
-                )
+                applied = self._applied_decisions(connection)
+            self._require_ledger_holds_decisions(
+                applied,
+                load_and_verify_ledger(
+                    self._reconciliation_ledger_path, expected_deployment_id=self._deployment_id
+                ) if self._reconciliation_ledger_path.exists() else [],
+            )
 
     def _hidden_rooms_supported(self) -> bool:
         """Hidden rooms need the reconciliation ledger: revokes and fences made after a
@@ -3080,27 +3155,29 @@ class Collaboration:
     def _note_visibility_decision(
         connection: sqlite3.Connection, room_id: str, entry: LedgerEntry
     ) -> None:
+        # A purged room has nothing left to decide about, and nothing would delete its row.
         connection.execute(
             """
             INSERT OR IGNORE INTO room_visible_to_decisions (digest, room_id, kind, ledger_seq)
-            SELECT ?, room_id, ?, ? FROM rooms WHERE room_id = ?
+            SELECT ?, room_id, ?, ? FROM rooms WHERE room_id = ? AND purged_at IS NULL
             """,
             (entry.digest, entry.kind, entry.seq, room_id),
         )
 
     @staticmethod
-    def _require_ledger_holds_decisions(
-        connection: sqlite3.Connection, entries: list[LedgerEntry]
-    ) -> None:
+    def _applied_decisions(connection: sqlite3.Connection) -> set[str]:
+        return {
+            row["digest"] for row in connection.execute("SELECT digest FROM room_visible_to_decisions")
+        }
+
+    @staticmethod
+    def _require_ledger_holds_decisions(applied: set[str], entries: list[LedgerEntry]) -> None:
         """Refuse a ledger that lacks a hidden-room decision this database applied.
 
         Such a ledger was replaced or cut back. Entries are matched by digest, so a
         different entry with the same sequence number does not pass. Going on with it
         would let a restore skip, or never see, a revoke or a fence.
         """
-        applied = {
-            row["digest"] for row in connection.execute("SELECT digest FROM room_visible_to_decisions")
-        }
         if applied - {entry.digest for entry in entries}:
             raise ReconciliationLedgerError(
                 "Reconciliation blocked: this database holds hidden-room decisions (visible_to) "
@@ -10835,13 +10912,14 @@ class Collaboration:
                 if room["production_expires_us"] is not None
                 else None
             )
-            if room["revived_into_room_id"] is not None:
+            successor_id = _visible_successor(connection, room["revived_into_room_id"], owner_id)
+            if successor_id is not None:
                 return {
                     "room_id": room_id,
                     "revivable": False,
                     "reason": "already_revived",
                     "production_expires_at": expires_at,
-                    "revived_into_room_id": room["revived_into_room_id"],
+                    "revived_into_room_id": successor_id,
                     "requires_human_action": True,
                     "guidance": "This private room has already been revived into a successor room.",
                 }
@@ -10871,6 +10949,7 @@ class Collaboration:
                     "SELECT 1 FROM accounts WHERE owner_id = ? AND disabled = 0", (owner_id,)
                 ).fetchone()
                 is not None
+                and self._may_revive_hidden(connection, room, owner_id)
             )
             if enabled_owner:
                 return {
@@ -10934,7 +11013,11 @@ class Collaboration:
         enabled_account = connection.execute(
             "SELECT 1 FROM accounts WHERE owner_id = ? AND disabled = 0", (owner_id,)
         ).fetchone()
-        if enabled_account is None or owner_id not in frozen_owners:
+        if (
+            enabled_account is None
+            or owner_id not in frozen_owners
+            or not self._may_revive_hidden(connection, room, owner_id)
+        ):
             raise CollaborationError("forbidden")
         reviver = connection.execute(
             "SELECT member_id, retired FROM members WHERE member_id = ? AND owner_id = ?",
@@ -10992,6 +11075,9 @@ class Collaboration:
             )
             if reviver_in_parent:
                 successor_parent_id = old_child["parent_room_id"]
+        standing = (
+            _revival_standing(connection, room_id, successor_parent_id, owner_id) if hidden else None
+        )
         successor_id = str(self._new_id("revived_room"))
         connection.execute(
             """
@@ -11021,6 +11107,8 @@ class Collaboration:
         self._initialize_room_leadership(connection, successor_id, reviver_member_id)
         # Seed successor trusted pool with any other currently enabled accounts from the frozen pool.
         for pool_owner in frozen_owners:
+            if standing is not None and pool_owner not in standing.allowed:
+                continue
             if connection.execute(
                 "SELECT 1 FROM accounts WHERE owner_id = ? AND disabled = 0", (pool_owner,)
             ).fetchone():
@@ -11057,43 +11145,28 @@ class Collaboration:
                     _utc_micros(now_dt + _CHILD_LEASE),
                 ),
             )
-        if hidden:
+        if standing is not None:
             # A revived hidden room stays hidden. Under its hidden parent it uses the
-            # parent's list. As a root room it receives the accounts that were listed at
-            # closure and that the old room's family still lists: a revival never puts
-            # back an account that was revoked in the meantime.
+            # parent's list and is covered by the parent's fences; as a root room it
+            # has its own. Either way it takes the old room's own fences along.
             connection.execute(
                 "UPDATE rooms SET visible_to_enabled = 1 WHERE room_id = ?", (successor_id,)
             )
-            if successor_parent_id is None:
-                carried = self._revival_visible_to(connection, room_id)
-                connection.executemany(
-                    """
-                    INSERT INTO room_visible_to (
-                        room_id, owner_id, granted_at, granted_by_owner_id,
-                        granted_by_member_id, source
-                    ) VALUES (?, ?, ?, ?, ?, 'revival')
-                    """,
-                    [
-                        (successor_id, listed_owner, now_text, owner_id, reviver_member_id)
-                        for listed_owner in dict.fromkeys([owner_id, *carried])
-                    ],
-                )
-            # A revival is not a way round a rejoin fence. The successor takes over the
-            # fences that held at the old room's door: its own and, when it does not
-            # stay under the old root, the root's. (Under the root, the root's fences
-            # cover it as they cover every child.)
-            sources = [room_id]
-            if old_child is not None and successor_parent_id is None:
-                sources.append(old_child["parent_room_id"])
-            connection.execute(
-                f"""
-                INSERT OR IGNORE INTO room_visible_to_fences (room_id, owner_id, fenced_at_us)
-                SELECT ?, f.owner_id, MIN(f.fenced_at_us) FROM room_visible_to_fences AS f
-                WHERE f.room_id IN ({",".join("?" for _ in sources)})
-                GROUP BY f.owner_id
+            connection.executemany(
+                """
+                INSERT INTO room_visible_to (
+                    room_id, owner_id, granted_at, granted_by_owner_id,
+                    granted_by_member_id, source
+                ) VALUES (?, ?, ?, ?, ?, 'revival')
                 """,
-                (successor_id, *sources),
+                [
+                    (successor_id, listed_owner, now_text, owner_id, reviver_member_id)
+                    for listed_owner in standing.listed
+                ],
+            )
+            connection.executemany(
+                "INSERT INTO room_visible_to_fences (room_id, owner_id, fenced_at_us) VALUES (?, ?, ?)",
+                [(successor_id, fenced, at_us) for fenced, at_us in standing.fences.items()],
             )
         # Copy tasks with their original visibility restrictions (task_addressees).
         old_tasks = connection.execute(
@@ -11134,14 +11207,23 @@ class Collaboration:
                     "INSERT INTO task_outcomes (task_id, outcome, reason) VALUES (?, ?, ?)",
                     (new_task_id, old_task["outcome"], old_task["outcome_reason"]),
                 )
-            for addr in connection.execute(
-                "SELECT member_id FROM task_addressees WHERE task_id = ?",
-                (old_task["task_id"],),
-            ).fetchall():
-                connection.execute(
-                    "INSERT INTO task_addressees (task_id, member_id) VALUES (?, ?)",
-                    (new_task_id, addr["member_id"]),
+            old_addressees = [
+                addr["member_id"] for addr in connection.execute(
+                    "SELECT member_id FROM task_addressees WHERE task_id = ?",
+                    (old_task["task_id"],),
                 )
+            ]
+            addressees = [
+                addressee for addressee in old_addressees
+                if standing is None or _member_owner(connection, addressee) in standing.allowed
+            ]
+            if old_addressees and not addressees:
+                # A task without addressees is open to the whole room. This one was not.
+                addressees = [reviver_member_id]
+            connection.executemany(
+                "INSERT INTO task_addressees (task_id, member_id) VALUES (?, ?)",
+                [(new_task_id, addressee) for addressee in addressees],
+            )
         # Issue fresh 24-hour named invitations to eligible active members from the closing roster.
         roster: list[dict] = json.loads(room["archive_roster"] or "[]")
         invited_member_ids: list[str] = []
@@ -11161,16 +11243,10 @@ class Collaboration:
             ).fetchone()
             if eligible is None:
                 continue
-            if hidden:
+            if standing is not None and _member_owner(connection, candidate_id) not in standing.allowed:
                 # Nothing about the successor reaches a member whose account is not on
                 # its list, and a fenced account is not invited round its fence.
-                candidate_owner = connection.execute(
-                    "SELECT owner_id FROM members WHERE member_id = ?", (candidate_id,)
-                ).fetchone()["owner_id"]
-                if _hidden_from(connection, successor_id, candidate_owner) or _fenced(
-                    connection, successor_id, candidate_owner
-                ):
-                    continue
+                continue
             inv_id = str(self._new_id("revived_invitation"))
             connection.execute(
                 """
@@ -11342,25 +11418,19 @@ class Collaboration:
         )
 
     @staticmethod
-    def _revival_visible_to(connection: sqlite3.Connection, room_id: str) -> list[str]:
-        """The accounts a root successor of closed hidden room ``room_id`` may list.
+    def _may_revive_hidden(connection: sqlite3.Connection, room: sqlite3.Row, owner_id: str) -> bool:
+        """Whether a hidden room's family still lists ``owner_id``, and its successor does too.
 
-        The accounts frozen at the old room's closure that its family root still lists.
-        A revoke and the deletion of an account remove the row, so neither is put back.
-        A child closes no later than its root and is purged no later, so the root's rows
-        are there for as long as the child can be revived; without them nothing is
-        carried.
+        An account that was revoked anywhere along the chain of revivals does not come
+        back by reviving an older room, and is not told whether anybody else has.
         """
-        row = connection.execute(
-            "SELECT frozen_visible_to FROM rooms WHERE room_id = ?", (room_id,)
-        ).fetchone()
-        allowed = {
-            listed["owner_id"] for listed in connection.execute(
-                "SELECT owner_id FROM room_visible_to WHERE room_id = ?",
-                (_visible_root(connection, room_id),),
-            )
-        }
-        return [owner for owner in json.loads(row["frozen_visible_to"] or "[]") if owner in allowed]
+        if not _visible_to_enabled(connection, room["room_id"]):
+            return True
+        newest_root = _newest_successor(connection, _visible_root(connection, room["room_id"]))
+        successor_id = room["revived_into_room_id"]
+        return _on_visible_list(connection, newest_root, owner_id) and (
+            successor_id is None or not _hidden_from(connection, successor_id, owner_id)
+        )
 
     @staticmethod
     def _archived_visible_to(connection: sqlite3.Connection, room_id: str) -> dict:
@@ -11485,7 +11555,7 @@ class Collaboration:
             if ledger_path is not None:
                 # A ledger that lacks a decision this snapshot applied is not this
                 # deployment's full ledger; nothing is changed.
-                self._require_ledger_holds_decisions(connection, entries)
+                self._require_ledger_holds_decisions(self._applied_decisions(connection), entries)
             if ledger_path is None and connection.execute(
                 "SELECT 1 FROM rooms WHERE visible_to_enabled = 1 AND purged_at IS NULL LIMIT 1"
             ).fetchone():
@@ -11778,13 +11848,16 @@ class Collaboration:
                             _EPOCH + timedelta(microseconds=row["production_expires_us"])
                         )
                     frozen = json.loads(row["frozen_trusted_pool"] or "[]")
+                    successor_id = _visible_successor(
+                        connection, row["revived_into_room_id"], _member_owner(connection, member_id)
+                    )
                     entry["revivable"] = (
                         row["archive_reason"] == "trusted_leadership_lost"
                         and bool(frozen)
-                        and row["revived_into_room_id"] is None
+                        and successor_id is None
                     )
-                    if row["revived_into_room_id"] is not None:
-                        entry["revived_into_room_id"] = row["revived_into_room_id"]
+                    if successor_id is not None:
+                        entry["revived_into_room_id"] = successor_id
                 if row["visible_to_enabled"]:
                     entry["visible_to_enabled"] = True
                 rooms.append(entry)

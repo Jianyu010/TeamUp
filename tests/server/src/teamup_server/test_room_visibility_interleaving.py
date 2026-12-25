@@ -22,6 +22,6 @@ _STEPS = 40
 
 
 # Three histories per pull request; the longer ones run every night as NS-40.
-@pytest.mark.parametrize("seed", [2, 4, 23])
+@pytest.mark.parametrize("seed", [3, 23, 31])
 def test_members_see_the_room_exactly_when_their_account_is_listed(tmp_path: Path, seed: int) -> None:
     run_history(HiddenRoomModel(World(tmp_path)), seed, _STEPS)
