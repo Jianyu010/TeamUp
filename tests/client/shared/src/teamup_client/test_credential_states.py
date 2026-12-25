@@ -8,12 +8,15 @@ Outside the walk: static bindings, disabled accounts, restored Servers, removed 
 at the same time, and stores written by older Clients. test_credential_servers.py has some of them.
 """
 
+import ast
 import asyncio
 import itertools
+import re
 from base64 import urlsafe_b64encode
 from collections import deque
 from contextlib import suppress
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -175,6 +178,7 @@ class Network:
             if member_auth and exc.code == "unauthorized":
                 raise ClientError("not_registered", "") from None
             raise
+        self.world.accepted |= {(body or {}).get("member_token")}
         if self.lose is not None and method == "POST" and path.endswith(self.lose):
             self.lose = None
             raise ClientError("unavailable", "The answer was lost")
@@ -265,15 +269,24 @@ class World:
         ]
         self.minted = 0
         self.made_at = {}  # Credential to the addresses it may be sent to.
-        self.places = {"one": Place(1), "two": Place(2)}
+        # "held" and "gone" are wrong Servers that answer at the configured address for a while.
+        # There the first account's place for this session is taken, or was retired.
+        self.places = {"one": Place(1), "two": Place(2), "held": Place(3), "gone": Place(4)}
         for place in self.places.values():
             place.enroll(OTHER, credential(9_000_000))
-        self.now, self.owner = "a", FIRST
+        for name in ("held", "gone"):
+            self.places[name].enroll(IDENTITY, credential(9_000_001))
+        self.places["gone"].retire(self.places["gone"].held(IDENTITY))
+        self.now, self.owner, self.wrong = "a", FIRST, None
+        self.given_up = frozenset()  # Credentials that a person released.
+        self.accepted = frozenset()  # Those that any Server ever took.
         monkeypatch.setattr(_bindings.secrets, "token_urlsafe", self.mint)
+        clock = itertools.count(step=1000)  # Each call comes long after the last one.
+        monkeypatch.setattr(_bindings, "monotonic", lambda: next(clock))
 
     @property
     def place(self):
-        return self.places["two" if self.now == "else" else "one"]
+        return self.places[self.wrong or ("two" if self.now == "else" else "one")]
 
     @property
     def config(self):
@@ -325,11 +338,13 @@ class World:
         return (
             {table: found for table, found in rows.items() if found},
             {name: place.copy() for name, place in self.places.items()},
-            dict(self.made_at), self.minted, self.now, self.owner,
+            dict(self.made_at), self.minted, self.now, self.owner, self.wrong, self.given_up,
+            self.accepted,
         )
 
     def load(self, saved):
-        rows, places, made_at, self.minted, self.now, self.owner = saved
+        rows, places, made_at, self.minted, self.now, self.owner, *marks = saved
+        self.wrong, self.given_up, self.accepted = marks
         with self.store._db as db:
             for table in self.tables:
                 db.execute(f"DELETE FROM {table}")
@@ -345,6 +360,10 @@ class World:
         yield from itertools.product(("register", "connect", "take"), ("answered", "lost"))
         yield from (("leave",), ("verify",), ("displaced",), ("retire",), ("restart",))
         yield from itertools.product(("release",), ("answered", "lost"))
+        yield from (("hook",), ("discard",))
+        for name in ("held", "gone", None):
+            if name != self.wrong:
+                yield "wrong", name
         for name in self.addresses:
             if name != self.now:
                 yield "configure", name
@@ -353,8 +372,39 @@ class World:
             if owner != self.owner:
                 yield "sign", owner
 
+    def stored(self, url=None):
+        """The session's credentials that the Client has, or those for one address."""
+        db = self.store._db
+        rows = db.execute("""
+            SELECT server_url, member_token FROM session_member_bindings
+            UNION SELECT server_url, member_token FROM pending_member_binds
+        """).fetchall()
+        found = {token for address, token in rows if url in (None, address)}
+        return found | {row[0] for row in db.execute("SELECT member_token FROM sessions")}
+
+    def check_kept(self):
+        """No credential that its Server would still accept is gone, unless a person released it."""
+        for name, place in self.places.items():
+            alive = {
+                row[1] for member, row in place.members.items()
+                if row[0] == IDENTITY and member not in place.retired
+            } - self.given_up - {credential(9_000_001)}
+            assert alive <= self.stored(), f"lost a credential that Server {name} accepts"
+            if self.session is None and name == ("two" if self.now == "else" else "one"):
+                here = _bindings.server_address(self.config).key
+                assert not {
+                    token for token in alive & self.stored(here) if self.now in self.made_at[token]
+                }, "archived a session whose credential still works"
+
     async def run(self, event):
+        await self.happen(event)
+        self.check_kept()
+
+    async def happen(self, event):
         kind, *rest = event
+        if kind == "wrong":  # The Client runs on.
+            self.wrong = rest[0]
+            return None
         if kind == "configure":
             self.now = rest[0]
             return self.start()
@@ -399,22 +449,56 @@ class World:
                 await self.manager.verify_member(self.session, self.check)
             elif kind == "leave":
                 await self.manager.release_binding(self.session, self.check)
+            elif kind == "hook":
+                await self.manager.register(self.session, PROFILE, passive=True)
             elif kind == "release":
                 await self.release()
+            elif kind == "discard":
+                in_use = self.in_use()
+                await self.release(discard=True)
+                self.given_up |= in_use
             else:  # The newest member here, or the one that another session works with.
                 await self.manager.connect_binding(
                     self.session, last if kind == "connect" else self.place.member(1), self.check,
                     owner=True, force=True, owner_override=True,
                 )
         except ClientError as exc:
-            assert exc.code != "member_retired" or any(p.retired for p in self.places.values())
+            assert exc.code != "member_retired" or any(
+                place.retired for name, place in self.places.items() if name in (self.wrong, "one", "two")
+            )
         self.network.lose = None
         return None
 
-    async def release(self):
+    def in_use(self):
+        session = self.session
+        found = {session.pending_bind[1]} if session.pending_bind else set()
+        if session.withheld or not session.unbound and session.displaced_info is None:
+            found.add(session.binding.member_token)
+        return found
+
+    async def release(self, discard=False):
+        extra = {"discard_credential": True} if discard else {}
         return await self.manager.release_binding(
-            self.session, self.check, owner=True, owner_override=True
+            self.session, self.check, owner=True, owner_override=True, **extra
         )
+
+    async def confirmed_release(self):
+        """A person who reads the warning, and goes on."""
+        try:
+            return await self.release()
+        except ClientError as exc:
+            if exc.code != "confirmation_required":
+                raise
+        assert any(self.refused(token) and token in self.accepted for token in self.in_use())
+        await self.unchanged("confirmation_required")
+        return await self.release(discard=True)
+
+    def refused(self, token):
+        """This Server neither accepts it nor says that it has ended, but one may have it."""
+        if not self.manager._may_be_held(token):
+            return False
+        ended = self.place.ended.get(token)
+        return self.place.by(token) is None and (ended is None or ended[0] in self.place.retired)
 
     # Equal states ---------------------------------------------------------
 
@@ -447,6 +531,7 @@ class World:
             ) for url, value, who, state, epoch in db.execute(query)
         )
         parts = [archived, token(own), self.now, self.owner, token(session.binding.member_token)]
+        parts.append(self.wrong)
         parts += [(a, k, token(v), member(w), state) for a, k, v, w, state, _ in held]
         parts.append((
             session.unbound, session.withheld, session.inconsistent, member(session.member_id),
@@ -473,9 +558,8 @@ class World:
             ))
         ids = {_credential_id(value): index for value, index in names.items()}
         parts.append(sorted(
-            (ids[c], urls.get(url, url))
-            for c, url in db.execute("SELECT credential, server_url FROM credential_servers")
-            if c in ids
+            (ids[c], urls.get(url, url), *(bool(mark) for mark in marks))
+            for c, url, *marks in db.execute("SELECT * FROM credential_servers") if c in ids
         ))
         scopes = {
             binding_scope(url, Binding("", value, *IDENTITY)): (name, index)
@@ -506,7 +590,8 @@ class World:
                 if self.session is None:  # Archived, which needs a member that was retired.
                     assert any(
                         row[0] == IDENTITY and member in place.retired
-                        for place in self.places.values() for member, row in place.members.items()
+                        for place in (self.places["one"], self.places["two"])
+                        for member, row in place.members.items()
                     )
                     return
                 await self.check_owner(reconnect)
@@ -540,9 +625,16 @@ class World:
 
     async def works(self, members):
         """The agent works with one of these, once its account is signed in where that matters."""
-        pending = self.session.pending_bind
-        first = pending and self.place.by(pending[1])  # An unanswered connection goes first.
-        member = first if first in members else self.place.by(self.session.binding.member_token)
+        pending, own = self.session.pending_bind, self.session.binding.member_token
+        member = self.place.by(own)  # It goes first, unless it has ended.
+        if member not in members:
+            member = self.place.by(pending[1])
+            if self.refused(own) and own in self.in_use():
+                # Kept, because no one said that it has ended. The owner decides.
+                with pytest.raises(ClientError) as refused:
+                    await self.manager.register(self.session, PROFILE)
+                assert refused.value.code in {"conflict", "member_identity_changed", "unavailable"}
+                return
         assert member in members
         if self.console:
             self.owner = self.place.members[member][4]
@@ -557,15 +649,13 @@ class World:
         place, session = self.place, self.session
         members = {m: list(row) for m, row in place.members.items()}
         held = place.held(IDENTITY, self.owner)
-        in_use = {session.pending_bind[1]} if session.pending_bind else set()
-        if session.withheld or not session.unbound and session.displaced_info is None:
-            in_use.add(session.binding.member_token)
+        in_use = self.in_use()
         found = {place.by(token) for token in in_use} - {None}
         theirs = found - place.retired - {held}
         gone = held in place.retired  # The Server never frees such a place.
         if theirs and (held is None or gone):
             # This account may not cut the agent off from another owner's member.
-            await self.unchanged("not_found")
+            await self.unchanged("confirmation_required")
             if reconnect and gone:  # A refused connection does not end it either.
                 with suppress(ClientError):
                     await self.manager.connect_binding(
@@ -574,13 +664,13 @@ class World:
                     )
                 assert self.session is session
             await self.works(theirs)
-        elif gone and held in found:
+        elif gone and held in found and not any(map(self.refused, in_use)):
             with pytest.raises(ClientError) as refused:
                 await self.release()
             assert refused.value.code == "member_retired"
             assert self.session is None
         elif gone:
-            assert (await self.release())["released"] is False
+            assert (await self.confirmed_release())["released"] is False
             target = next((m for m, r in members.items() if r[4] == self.owner and r[0] is None
                            and m not in place.retired), None)
             with pytest.raises(ClientError) as refused:
@@ -590,7 +680,7 @@ class World:
                     await self.manager.register(session, PROFILE)
             assert refused.value.code == "member_retired"
         else:
-            receipt = await self.release()
+            receipt = await self.confirmed_release()
             assert (receipt["member_id"], receipt["released"]) == (held, held is not None)
             assert theirs or session.unbound and not session.withheld
             if theirs:
@@ -748,6 +838,175 @@ def test_another_account_registers_after_an_ended_registration(
         world = World(tmp_path, store, monkeypatch, console)
         world.start()
         asyncio.run(body(world))
+
+
+def in_world(directory, monkeypatch, console, body):
+    async def run(world):
+        await world.manager.resolve(IDENTITY, INSTALL, {"kind": "codex", "id": IDENTITY[1]})
+        await body(world)
+
+    with open_store(directory / "client.sock") as store:
+        world = World(directory, store, monkeypatch, console)
+        world.start()
+        asyncio.run(run(world))
+
+
+@pytest.mark.parametrize("console", [False, True], ids=["headless", "console"])
+@pytest.mark.parametrize("call", ["hook", "register", "connect"])
+@pytest.mark.parametrize("wrong", ["held", "gone"])
+@pytest.mark.parametrize("before", ["answer_lost", "other_key_file"])
+def test_a_key_member_survives_a_wrong_server(tmp_path, monkeypatch, before, wrong, call, console):
+    async def body(world):
+        await world.run(("sign", KEY))
+        await world.run(("register", "lost" if before == "answer_lost" else "answered"))
+        member = world.places["one"].held(IDENTITY, KEY)
+        if before == "other_key_file":
+            await world.run(("configure", "key"))
+        await world.run(("sign", FIRST))
+        await world.run(("wrong", wrong))
+        for _ in range(2):
+            await world.run((call,) if call == "hook" else (call, "answered"))
+        world.start()
+        await world.run((call,) if call == "hook" else (call, "answered"))
+        assert world.session.refused_since is not None
+        await world.run(("wrong", None))
+        if world.console:
+            await world.run(("sign", KEY))
+        await world.manager.register(world.session, PROFILE)
+        assert world.session.member_id == member and world.session.refused_since is None
+        world.start()
+        assert world.session.refused_since is None
+
+    in_world(tmp_path, monkeypatch, console, body)
+
+
+def test_the_message_names_waiting_before_the_release(tmp_path, monkeypatch):
+    async def body(world):
+        await world.run(("register", "lost"))
+        await world.run(("wrong", "held"))
+        for call in (
+            world.manager.register(world.session, PROFILE),
+            world.manager.connect_binding(world.session, world.place.member(1), world.check, force=True),
+        ):
+            with pytest.raises(ClientError) as refused:
+                await call
+            text = refused.value.message
+            assert refused.value.code == "conflict"
+            assert 0 < text.index("waiting or correcting") < text.index("sessions --config <path> release")
+        assert "enrollment key" in _bindings.BindingManager.loss_error(False).message
+        world.owner = KEY
+        world.start()
+        assert "sign in" in world.manager.held_error(world.session).message
+        assert "sessions release" in world.manager.member_changed_error().message
+
+    in_world(tmp_path, monkeypatch, False, body)
+
+
+def test_calls_repeat_a_refusal_without_asking(tmp_path, monkeypatch):
+    async def body(world):
+        now = [0.0]
+        monkeypatch.setattr(_bindings, "monotonic", lambda: now[0])
+        await world.run(("register", "lost"))
+        await world.run(("wrong", "held"))
+        await world.run(("hook",))
+        world.network.log.clear()
+        since = world.session.refused_since
+        for _ in range(3):
+            await world.run(("hook",))
+            with pytest.raises(ClientError):
+                await world.manager.verify_member(world.session, world.check, ask=False)
+        assert world.network.log == []
+        now[0] = _bindings.REFUSAL_REPEAT_SECONDS
+        await world.run(("hook",))
+        assert world.network.log and world.session.refused_since == since
+        world.network.log.clear()
+        await world.run(("wrong", None))
+        await world.run(("verify",))  # The Client's own check does not wait.
+        assert world.network.log and world.session.last_refusal is None
+        await world.manager.verify_member(world.session, world.check, ask=False)
+
+    in_world(tmp_path, monkeypatch, False, body)
+
+
+@pytest.mark.parametrize("answer", [
+    {"kind": "released", "binding_epoch": 2},  # Names no member.
+    {"kind": "released", "binding_epoch": 2, "member_id": "00000009-0000-4000-8000-000000000001"},
+    {"kind": "else", "binding_epoch": 2, "member_id": "00000001-0000-4000-8000-000000000002"},
+])
+def test_only_a_receipt_for_the_recorded_member_ends_a_credential(tmp_path, monkeypatch, answer):
+    async def body(world):
+        await world.run(("register", "answered"))
+        token = world.session.binding.member_token
+        await world.run(("wrong", "held"))
+        ask = world.network.request
+
+        async def request(method, path, token=None, **kwargs):
+            if path == "/members/me/displacement":
+                return answer
+            return await ask(method, path, token, **kwargs)
+
+        world.network.request = request
+        try:
+            assert not await world.manager.may_drop(world.session, token)
+        except ClientError as exc:
+            assert exc.code == "unavailable"
+
+    in_world(tmp_path, monkeypatch, False, body)
+
+
+# Each place that writes over, deletes or archives a session's credential, and what allows it.
+WRITERS = {
+    "BindingManager._detach": "a receipt, or _judge in _join and _release_place",
+    "BindingManager.reset_unbound_session_for_enroll": "the session is unbound: it has ended",
+    "BindingManager._join": "_judge",
+    "BindingManager._archive": "_judge",
+    "BindingManager._request_bind": "_judge",
+    "BindingManager._recover_bind": "_may_replace",
+    "BindingManager._clear_intent": "see its callers",
+    "BindingManager._release_place": "_judge, or a person",
+    "BindingManager.connect_binding": "_may_replace for the session's, may_drop for the bind's",
+    "BindingManager._apply_local_unbound": "a receipt",
+    "BindingManager._apply_local_displacement": "a receipt",
+    "BindingManager.set_wake_connected": "the same credential",
+    "BindingManager._reject": "a person's rejection",
+    "BindingManager.release_rejected": "a person's rejection",
+    "SessionLifecycle.sync_retirement": "a receipt, and may_drop for a pending bind",
+    "SessionLifecycle._retire_session": "an explicit retirement, after _prepare_retirement",
+    "NoticeStore.forget_bind": "called through _clear_intent",
+    "NoticeStore.refuse_binding": "called by _join",
+    "NoticeStore.save_session_member_binding": "see its callers",
+    "NoticeStore.settle_session_release": "called for a rejected session",
+    "NoticeStore._save_binding_row": "called by _bring",
+    "NoticeStore._bring": "server-moved, for empty places only",
+}
+
+
+def test_no_other_place_gives_up_a_credential():
+    """A new one has to ask the Server first, and to be listed here with its reason."""
+    calls = {
+        "_detach", "_clear_intent", "_archive", "archive_session", "forget_bind", "refuse_binding",
+        "save_session_member_binding", "settle_session_release", "_save_binding_row",
+    }
+    tables = r"(DELETE FROM|REPLACE INTO|UPDATE)\s+(session_member_bindings|pending_member_binds)"
+    found = set()
+    for path in Path(_bindings.__file__).parent.rglob("*.py"):
+        for owner in ast.parse(path.read_text(encoding="utf-8")).body:
+            for function in getattr(owner, "body", []) if isinstance(owner, ast.ClassDef) else [owner]:
+                for node in ast.walk(function):
+                    called = isinstance(node, ast.Call) and getattr(node.func, "attr", None) in calls
+                    assigned = isinstance(node, ast.Assign) and any(
+                        isinstance(part, ast.Attribute) and part.attr == "binding"
+                        and getattr(part.value, "id", None) == "session"
+                        for target in node.targets for part in ast.walk(target)
+                    )
+                    text = isinstance(node, ast.Constant) and isinstance(node.value, str) and (
+                        re.search(tables, node.value)
+                        or re.search(r"DELETE FROM sessions|UPDATE sessions SET member_token", node.value)
+                    )
+                    if called or assigned or text:
+                        prefix = f"{owner.name}." if isinstance(owner, ast.ClassDef) else ""
+                        found.add(prefix + getattr(function, "name", path.name))
+    assert found == WRITERS.keys()
 
 
 def outcome(call):

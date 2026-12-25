@@ -515,6 +515,18 @@ async def _owner(args):
                     raise
                 server = "unknown, because the running Client is older than this command"
             print(f"Server: {server}", file=sys.stderr, flush=True)
+            if args.discard_credential:
+                params["discard_credential"] = True
+            try:
+                return await call(socket_path, key, method, params)
+            except ClientError as error:
+                if error.code != "confirmation_required" or not sys.stdin.isatty():
+                    raise
+                print(error.message, file=sys.stderr, flush=True)
+                print("Delete the credential? Type yes to go on: ", end="", file=sys.stderr, flush=True)
+                if sys.stdin.readline().strip().lower() != "yes":
+                    raise
+                params["discard_credential"] = True
         elif args.decision == "retire":
             method = "retire_session"
         else:
@@ -750,6 +762,11 @@ def main(argv=None):
             action.add_argument("member_id")
             action.add_argument("--force", action="store_true", help="Take over an occupied member")
             action.add_argument("--no-wake", action="store_true", help="Leave automatic wakes paused")
+        if decision == "release":
+            action.add_argument(
+                "--discard-credential", action="store_true",
+                help="Delete the session's credential even if there may be no way back to its member",
+            )
         if decision in {"release", "bind"}:
             action.add_argument("--force-cooldown", action="store_true", help="Override the member cooldown")
     moved = commands.add_parser(

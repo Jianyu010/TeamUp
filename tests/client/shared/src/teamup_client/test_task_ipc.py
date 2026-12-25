@@ -30,6 +30,9 @@ class Notices:
     def use_credential(self, binding, _server_url, **_kwargs):
         return binding.member_token
 
+    def refused_since(self, _token, _server_url):
+        return None
+
     def binding_member(self, _scope):
         return None
 

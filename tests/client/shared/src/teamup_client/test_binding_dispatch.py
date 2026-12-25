@@ -1,8 +1,11 @@
+import asyncio
+import io
 import json
 from types import SimpleNamespace
 
 import pytest
-from teamup_client import main
+from teamup_client import _session_hook, main
+from teamup_client._ipc_operations import OWNER_OPERATIONS, valid_params
 
 MEMBER_ID = "109e4cdd-e64e-44a5-a64b-6e0c1ff6d7b2"
 
@@ -47,6 +50,59 @@ def test_owner_session_binding_commands(monkeypatch, capsys, tmp_path, arguments
     config_arg = ["--config", str(tmp_path / "profile")]
     main.main(["sessions", *(config_arg + arguments if config_first else arguments + config_arg)])
     assert json.loads(capsys.readouterr().out) == {"ok": True}
+
+
+@pytest.mark.parametrize("terminal, typed, option, requests, code", [
+    (False, "yes\n", [], [{}], 1),  # Without a terminal, only the option counts.
+    (False, "", ["--discard-credential"], [{"discard_credential": True}], 0),
+    (True, "\n", [], [{}], 1),
+    (True, "yes\n", [], [{}, {"discard_credential": True}], 0),
+])
+def test_a_release_that_loses_a_credential_is_confirmed(
+    monkeypatch, capsys, tmp_path, terminal, typed, option, requests, code
+):
+    config = SimpleNamespace(socket_path=tmp_path / "client.sock", account_token="login", enrollment_key=None)
+    monkeypatch.setattr(main, "read_config", lambda path: config)
+    stdin = io.StringIO(typed)
+    stdin.isatty = lambda: terminal
+    monkeypatch.setattr(main.sys, "stdin", stdin)
+    seen = []
+
+    async def call(socket, key, operation, params):
+        if operation == "server_address":
+            return {"server": "https://server.example"}
+        extra = {k: v for k, v in params.items() if k == "discard_credential"}
+        seen.append(extra)
+        assert valid_params(OWNER_OPERATIONS[operation], params)
+        if not extra:
+            raise main.ClientError("confirmation_required", "there is no way back")
+        return {"ok": True}
+
+    monkeypatch.setattr(main, "call", call)
+    arguments = ["sessions", "--config", str(tmp_path / "profile"), "release", "install", "thread"]
+    assert (main.main([*arguments, *option]) or 0) == code
+    assert seen == requests
+    assert ("there is no way back" in capsys.readouterr().err) == (not option)
+
+
+def test_the_session_start_hook_says_nothing_when_a_registration_stops(monkeypatch, capsys, tmp_path):
+    install = SimpleNamespace(harness_instance_id="install", binding_key="key")
+    config = SimpleNamespace(socket_path=tmp_path / "client.sock", installs=(install,))
+    monkeypatch.setattr(_session_hook, "read_config", lambda path: config)
+    called = []
+
+    async def call(*args, **kwargs):
+        called.append(args[2])
+        raise main.ClientError("conflict", "The Server does not accept this session's credential")
+
+    monkeypatch.setattr(_session_hook, "call", call)
+    event = {"hook_event_name": "SessionStart", "session_id": MEMBER_ID, "cwd": str(tmp_path)}
+    asyncio.run(_session_hook.register_session(
+        tmp_path / "profile", "install", io.BytesIO(json.dumps(event).encode()),
+        kind="codex", workspace=tmp_path,
+    ))
+    shown = capsys.readouterr()
+    assert (called, shown.out, shown.err) == (["register_session"], "", "")
 
 
 @pytest.mark.parametrize(

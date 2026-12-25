@@ -49,6 +49,8 @@ class BindingServer:
         if path == "/invitations":
             assert method == "GET" and token is not None and token == self.active
             return {"invitations": []}
+        if path == "/members/me/retirement":
+            raise ClientError("not_registered", "not retired")
         if path == "/members/me/displacement":
             if token not in self.previous:
                 raise ClientError("not_found", "unknown")

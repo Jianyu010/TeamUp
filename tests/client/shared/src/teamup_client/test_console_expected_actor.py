@@ -340,7 +340,7 @@ def test_guarded_retirement_allows_its_own_revision_transition():
     async def scenario():
         session = SimpleNamespace(identity=('codex', 'actor'), member_id=OLD, revision=1,
                                   binding=SimpleNamespace(member_token='old-token'), retirement=asyncio.Lock(),
-                                  retirement_generation=None, owner_id='owner')
+                                  retirement_generation=None, pending_bind=None, owner_id='owner')
         class Bindings:
             def __init__(self):
                 self.retired = {}
@@ -381,7 +381,7 @@ def test_retirement_rechecks_actor_after_archive_authorization():
     async def scenario():
         session = SimpleNamespace(identity=('codex', 'actor'), member_id=OLD, revision=1,
                                   binding=SimpleNamespace(member_token='old-token'), retirement=asyncio.Lock(),
-                                  retirement_generation=None)
+                                  retirement_generation=None, pending_bind=None)
         archived = []
         bindings = SimpleNamespace(console_id=lambda identity: ACTOR, retired={}, pending_retirements={},
                                    archive_session=lambda *args: archived.append(args))
@@ -422,7 +422,7 @@ def test_retirement_rechecks_actor_after_waiting_for_member_verification():
     async def scenario():
         session = SimpleNamespace(identity=('codex', 'actor'), member_id=OLD, revision=1,
                                   binding=SimpleNamespace(member_token='old-token'), retirement=asyncio.Lock(),
-                                  verification=asyncio.Lock(), retirement_generation=None)
+                                  verification=asyncio.Lock(), retirement_generation=None, pending_bind=None)
         entered = asyncio.Event()
         class Bindings:
             def __init__(self):
@@ -822,7 +822,7 @@ def test_retirement_rechecks_binding_after_generation_before_mutation():
 
     async def scenario():
         identity = ('codex', 'actor')
-        old = SimpleNamespace(identity=identity, member_id=OLD, revision=1,
+        old = SimpleNamespace(identity=identity, member_id=OLD, revision=1, pending_bind=None,
                               binding=SimpleNamespace(member_token='old-token'))
         replacement = SimpleNamespace(identity=identity, member_id=NEW, revision=2,
                                       binding=SimpleNamespace(member_token='new-token'))

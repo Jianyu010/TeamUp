@@ -426,6 +426,10 @@ class NoticeStore:
                 CREATE TABLE IF NOT EXISTS credential_servers (
                     credential TEXT NOT NULL,
                     server_url TEXT NOT NULL,
+                    -- 0: no Server can have accepted it yet.
+                    offered INTEGER NOT NULL DEFAULT 1,
+                    -- Since when the Server there refuses it, or NULL.
+                    refused_since TEXT,
                     PRIMARY KEY (credential, server_url)
                 ) WITHOUT ROWID
             """)
@@ -1560,12 +1564,49 @@ class NoticeStore:
             "harness": row[2],
         }
 
-    def _assign_credential(self, member_token, server_url):
-        """Inside the caller's transaction."""
+    def _assign_credential(self, member_token, server_url, *, new=False):
+        """Inside the caller's transaction. ``new``: generated here and never sent."""
         self._db.execute(
-            "INSERT OR IGNORE INTO credential_servers (credential, server_url) VALUES (?, ?)",
-            (_credential_id(member_token), server_url),
+            "INSERT OR IGNORE INTO credential_servers (credential, server_url, offered) VALUES (?1, ?2, "
+            "coalesce((SELECT max(offered) FROM credential_servers WHERE credential = ?1), ?3))",
+            (_credential_id(member_token), server_url, int(not new)),
         )
+
+    def assign_new_credential(self, member_token, server_url):
+        with self._db:
+            self._assign_credential(member_token, server_url, new=True)
+
+    def may_be_held(self, member_token):
+        """Whether a Server can have accepted this credential, as far as this store knows."""
+        return self._db.execute(
+            "SELECT coalesce(max(offered), 1) FROM credential_servers WHERE credential = ?",
+            (_credential_id(member_token),),
+        ).fetchone()[0] == 1
+
+    def offer_credential(self, member_token, offered=True):
+        """Record, before it is sent, that a Server can accept it now, or that none did."""
+        with self._db:
+            self._db.execute(
+                "UPDATE credential_servers SET offered = ? WHERE credential = ?",
+                (int(offered), _credential_id(member_token)),
+            )
+
+    def refused_since(self, member_token, server_url):
+        row = self._db.execute(
+            "SELECT refused_since FROM credential_servers WHERE credential = ? AND server_url = ?",
+            (_credential_id(member_token), server_url),
+        ).fetchone()
+        return row and row[0]
+
+    def mark_refused(self, member_token, server_url, since):
+        """Keep the time of the first refusal; None once the Server accepts it again."""
+        with self._db:
+            self._assign_credential(member_token, server_url)
+            self._db.execute(
+                "UPDATE credential_servers SET refused_since = ?1 WHERE credential = ?2 AND server_url = ?3 "
+                "AND (?1 IS NULL OR refused_since IS NULL)",
+                (since, _credential_id(member_token), server_url),
+            )
 
     def credential_belongs(self, binding, server_url):
         return self._db.execute(
@@ -1801,7 +1842,7 @@ class NoticeStore:
                 (harness_instance_id, session_key, member_token, state, harness),
             )
             if server_url is not None and added.rowcount:
-                self._assign_credential(member_token, server_url)
+                self._assign_credential(member_token, server_url, new=True)
         return self.session(harness_instance_id, session_key)
 
     def set_session_harness(self, harness_instance_id, session_key, harness):
@@ -1825,7 +1866,7 @@ class NoticeStore:
                     "DELETE FROM credential_servers WHERE credential = ?",
                     (_credential_id(pending[0]),),
                 )
-                self._assign_credential(pending[0], server_url)
+                self._assign_credential(pending[0], server_url, new=True)
             # Rejecting an approved session owes the Server a release of its member
             # binding, and an approval cancels that, in the same transaction as the
             # decision (mcp-client-v1.md#session-attachment). A session that was
