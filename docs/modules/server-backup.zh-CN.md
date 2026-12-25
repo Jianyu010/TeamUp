@@ -232,9 +232,9 @@ TeamUp 不会修复或删除这个文件，它自己的改动也会被回滚：�
 
 选择配有持久存储的独立 Linux 主机作为接收端。接收端主动通过 SSH 连接运维人员指定的源主机，并把快照保存在接收端的本地备份目录。由运维人员安装并启动接收端定时器后，才会定期拉取。主机地址、数据库路径和 SSH 凭证写入部署本地配置，配置保存在 Git 仓库之外。
 
-为接收端配置专用 SSH 密钥，限制它只能在源服务器上运行分派程序。分派程序只接受配置中精确匹配的源名称，以相应数据库的所有者身份运行采集命令，禁止使用 shell、转发和任意路径。每次采集都在仅该用户可访问的内存目录中生成独立快照。SSH 响应通过标准输出传回快照，通过标准错误输出一行 `TEAMUP_BACKUP_SHA256 <hex>`。若退出状态为非零，整份响应无效。
+为接收端配置专用 SSH 密钥，限制它只能在源服务器上运行分派程序。分派程序只接受配置中精确匹配的源名称，以相应数据库的所有者身份运行采集命令，禁止使用 shell、转发和任意路径。每次采集都在仅该用户可访问的内存目录中生成独立快照。SSH 响应通过标准输出传回快照，通过标准错误输出一行 `TEAMUP_BACKUP_SHA256 <hex>`。如果 Server 使用对账账本，响应还包含[账本副本](#备份对账账本897)：在标准输出中位于快照之后，并在标准错误输出中多一行。若退出状态为非零，整份响应无效。
 
-接收端先核对每个来源的快照摘要，再发布一组带时间戳的备份和相应回执。单次运行失败时，仍可使用先前的备份。通过定时器每小时从已配置的来源拉取备份。最近 7 天内的每组备份都保留，之后到第 30 天为止，每个 UTC 日只保留当天最新的一组。超过 2 小时无新备份时应能检测到。接收端的目录仅限授权人员访问，恢复命令在隔离的恢复环境中运行。接收端以 SQLite 文件保存备份。
+接收端先核对每个来源的快照摘要，再发布一组带时间戳的备份和相应回执。单次运行失败时，仍可使用先前的备份。通过定时器每小时从已配置的来源拉取备份。最近 7 天内的每组备份都保留，之后到第 30 天为止，每个 UTC 日只保留当天最新的一组。超过 2 小时无新备份时应能检测到。接收端的目录仅限授权人员访问，恢复命令在隔离的恢复环境中运行。接收端以 SQLite 文件保存数据库副本，以 JSON Lines 文件保存账本副本。
 
 ### 安装备份源命令
 
@@ -314,6 +314,70 @@ python3 "$HOME/.local/lib/teamup-backup/restore_backup.py" \
   --sha256 "$SNAPSHOT_SHA256" \
   --destination /path/to/private-restore/teamup.db
 ```
+
+### 备份对账账本（#897）
+
+数据库副本里没有它之后做出的决策。因此，如果 Server 带 [`--reconciliation-ledger`](#在提升上线前对账回滚后仍须保留的安全决策316) 运行，定时备份会为每份数据库副本同时保存一份账本。没有账本时一切不变：文件、清单和 SSH 响应都与以前相同。
+
+**一次备份做什么。** 采集命令先生成数据库快照，之后才复制账本；复制时持有账本的共享锁，并且只取完整的行。两者之间做出的决策会在账本副本里，恢复时会应用它。然后，采集命令在其私有临时目录中，用这两份副本对快照运行 `teamup-server reconcile-restore`。这就是恢复测试：由 Server 自己的版本判断两者是否匹配。对正在使用的数据库和账本只读不写。
+
+接收端把账本副本保存为 `<source>.reconciliation.jsonl`，权限为 `0600`，放在 `<source>.sqlite3` 旁边，并核对其 SHA-256。`manifest.json` 中该来源的 `ledger` 条目记录文件名、摘要和大小，这样的清单 `version` 为 2。两个文件在同一个备份目录里，该目录通过一次重命名发布，也作为整体删除。中断的运行不会发布任何内容。
+
+**采集命令如何得知账本。**
+
+1. `sources.json` 中该来源的 `ledger` 设置：账本的绝对路径，或 `"none"`。
+2. 该数据库正在运行的 Server 的参数，从 `/proc` 读取。只考虑属于数据库所有者的进程。
+
+如果两者都有答案，它们必须一致。如果都没有答案，例如 Server 已停止，备份源就不发送账本。如果上一组备份有账本条目，接收端会把这种情况报告为 `not_sent`，直到备份源重新发送账本或明确设为 `"none"`。因此，凡是使用该选项的地方都要设置 `ledger`，否则最初的几次备份可能缺少账本而没有任何提示。
+
+```json
+{
+  "primary": {
+    "owner": "teamup-primary",
+    "database": "/srv/example-teamup/primary.sqlite3",
+    "ledger": "/srv/example-teamup/primary-reconciliation.jsonl",
+    "teamup_server": "/srv/example-teamup/current/.venv/bin/teamup-server"
+  }
+}
+```
+
+`teamup_server` 是已安装版本的命令，用于恢复测试。只有在 Server 停止时备份才需要它；其他情况下使用正在运行的 Server 的命令。每项设置都会给采集命令增加一个参数，因此该来源的精确 sudo 规则必须以相同的参数、按此顺序结尾：`--timeout-seconds N`、`--ledger PATH`、`--teamup-server PATH`。
+
+**账本失败时。** 数据库副本仍会发布，因为有总比没有好。随后 `pull` 服务会失败，两个检查服务也会失败，直到之后有一组完整的备份。清单和错误信息会指出问题：
+
+| 问题 | 含义 | 处理方法 |
+| --- | --- | --- |
+| `missing` | 账本文件不存在。 | Server 在第一次决策时才创建它。如果是新账本，请以 Server 的用户身份创建一个权限为 `0600` 的空文件。如果账本里曾有决策，请找回那个文件。 |
+| `unreadable` | 数据库所有者无法读取它，它不是普通文件，或者一直被锁住。 | 更正路径或权限。 |
+| `incomplete` | 最后一条记录不完整。副本包含它之前的完整行。 | 此时 Server 会拒绝新的决策。按[下文](#在提升上线前对账回滚后仍须保留的安全决策316)恢复账本。 |
+| `not_copied` | 复制失败，例如备份源的临时目录或接收端的磁盘已满。 | 释放空间。 |
+| `differs` | 设置与正在运行的 Server 指向不同的账本，或者两个正在运行的 Server 指向不同的账本。如果正在使用的账本只有一个，副本就是它。 | 更正 `sources.json` 或服务。 |
+| `refused` | `reconcile-restore` 不接受这一对副本。 | 按下文把两者恢复到私有目录，命令会输出原因。 |
+| `untested` | 恢复测试无法运行或未能完成：不知道 `teamup-server` 命令，或者时间已用完。 | 设置 `teamup_server`，或同时调高 `timeout_seconds` 和接收端的 SSH 时限。 |
+| `not_sent` | 之前的备份有账本，而备份源现在没有发送。 | 为该来源设置 `ledger`：填写路径；如果已去掉该选项，则填写 `"none"`。 |
+
+备份源的时限同时涵盖快照、传输和恢复测试。如果同一天较新的一组备份账本不完整，而较旧的一组完整，保留策略会留下较旧的一组。
+
+**安装。** 先更新接收端，再更新备份源。旧版接收端会拒绝含有账本的响应，先前的备份仍会保留。旧版备份源不发送账本，也无法说明这一点。两端都更新后，执行一次拉取，并确认 `manifest.json` 中有 `ledger` 条目。
+
+**用两者恢复。** 使用同一组备份的两个文件和两个摘要：
+
+```sh
+python3 "$HOME/.local/lib/teamup-backup/restore_backup.py" \
+  --snapshot /path/to/generation/primary.sqlite3 \
+  --sha256 "$SNAPSHOT_SHA256" \
+  --destination /path/to/private-restore/teamup.db \
+  --ledger /path/to/generation/primary.reconciliation.jsonl \
+  --ledger-sha256 "$LEDGER_SHA256" \
+  --ledger-destination /path/to/private-restore/reconciliation.jsonl
+teamup-server reconcile-restore \
+  --db /path/to/private-restore/teamup.db \
+  --ledger /path/to/private-restore/reconciliation.jsonl
+```
+
+`restore_backup.py` 先核对两个摘要，最后才发布数据库，因此恢复出的数据库旁边一定有它的账本。只有在 `reconcile-restore` 成功后才能启动 Server，并用 `--reconciliation-ledger` 指向恢复出的账本。与定时备份一样，账本选项只支持 POSIX。
+
+如果正在使用的账本仍然完好，请改用它，因为它更新。只恢复数据库，再用该账本对账。此时命令会提醒你备份中有一份账本。账本副本之后做出的决策会随磁盘丢失，快照之后的数据库写入也是如此。
 
 ### 在提升上线前对账回滚后仍须保留的安全决策（#316）
 
