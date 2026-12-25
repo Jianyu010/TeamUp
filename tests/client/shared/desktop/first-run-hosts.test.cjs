@@ -153,9 +153,9 @@ async function findsAProfileCreatedElsewhere(t, name, platform, replacements) {
   assert.equal(run.restarts, 0);
 }
 
-// A setup answer from a launch that has been replaced must not limit the
-// endpoint that came after it.
-async function lateSetupAnswerIsIgnored(t, name, platform, replacements) {
+// A setup answer or a failure from a launch that has been replaced must not
+// limit the endpoint that came after it.
+async function lateAnswerIsIgnored(t, fails, name, platform, replacements) {
   const run = await start(t, name, platform, replacements);
   await run.send("/api/connection");
   await run.send("/api/settings", {op: "list"});
@@ -167,8 +167,8 @@ async function lateSetupAnswerIsIgnored(t, name, platform, replacements) {
   const current = run.send("/api/connection");
   while (run.hold.length < 2) await new Promise(done => setImmediate(done));
   assert.equal(run.launches, 3);
-  run.hold[0]({stdout: setupAnswer});
-  assert.equal((await (await replaced).json()).state, "setup_required");
+  run.hold[0](fails ? Promise.reject(new Error("the launcher failed")) : {stdout: setupAnswer});
+  assert.equal((await (await replaced).json()).state, fails ? "unavailable" : "setup_required");
   run.hold[1]({stdout: address});
   assert.notEqual((await (await current).json()).state, "setup_required");
   run.now += 60000;
@@ -239,7 +239,9 @@ for (const [label, ...host] of [["WSL", "windows-wsl", "win32", wsl], ["macOS", 
   test(`the ${label} host starts the launcher once for the requests of a failed attempt`,
     t => failedLaunchIsShared(t, ...host));
   test(`the ${label} host ignores a late setup answer from a launch it replaced`,
-    t => lateSetupAnswerIsIgnored(t, ...host));
+    t => lateAnswerIsIgnored(t, false, ...host));
+  test(`the ${label} host ignores a late failure of a launch it replaced`,
+    t => lateAnswerIsIgnored(t, true, ...host));
 }
 
 test("the WSL host reads the launcher's setup answer and asks the launcher again after the first-run save", async t => {

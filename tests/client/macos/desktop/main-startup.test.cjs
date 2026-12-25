@@ -37,6 +37,7 @@ test("packaged Console opens with a failed launcher and can retry without losing
   let liveWindow;
   let quit = false;
   let errorBox;
+  let message;
   let loaded;
   const app = Object.assign(new EventEmitter(), {
     isPackaged: true,
@@ -64,7 +65,7 @@ test("packaged Console opens with a failed launcher and can retry without losing
       }
     },
     Menu: {buildFromTemplate() {}, setApplicationMenu() {}, getApplicationMenu: () => null},
-    dialog: {async showOpenDialog(parent) { assert.equal(parent, liveWindow); return {filePaths:["/fixture/key"]}; }, showErrorBox(_title, detail) { errorBox = detail; }},
+    dialog: {async showOpenDialog(parent) { assert.equal(parent, liveWindow); return {filePaths:["/fixture/key"]}; }, showErrorBox(_title, detail) { errorBox = detail; }, async showMessageBox(options) { message = options.message; }},
     ipcMain: {handle() {}},
     protocol: {registerSchemesAsPrivileged() {}},
     safeStorage: {},
@@ -122,6 +123,13 @@ test("packaged Console opens with a failed launcher and can retry without losing
   assert.deepEqual(opened, [download]);
 
   assert.equal(launches, 1);  // One attempt, however many requests asked.
+
+  // A failed launch leaves no Client this window could stop for an update.
+  await send("/api/settings", {
+    method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({op: "update"}),
+  });
+  assert.match(message, /cannot stop this Client/);
+  assert.equal(quit, false);
 
   launchFails = false;
   now += 1000;
