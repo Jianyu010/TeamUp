@@ -41,6 +41,7 @@ from ._console_previews import (
     PreviewScope,
     RoomPreviews,
 )
+from ._ipc_operations import OPERATIONS, TASK_FINISH_FIELDS, valid_params
 from ._local import LocalError
 from ._protocol import REQUEST_LIMIT, decode_json, is_integer, is_string, is_uuid
 from .ipc import ClientError
@@ -1785,8 +1786,17 @@ class Handler(BaseHTTPRequestHandler):
         params = self._params(query)
         if set(params) != {"room", "session"} or not is_uuid(params["room"]):
             raise ValueError
-        data = self._action_body(required=action == "progress")
-        if data is not None and (
+        # A finish says how the task ended only when it carries a body
+        # (client-console.md#finishing-with-an-outcome).
+        with_outcome = action == "finish" and self.headers.get("Content-Length", "0") != "0"
+        data = self._action_body(required=action == "progress" or with_outcome)
+        if with_outcome:
+            if not data.keys() <= set(TASK_FINISH_FIELDS) or not valid_params(
+                OPERATIONS["finish_task"],
+                {"room_id": params["room"], "task_id": task_id, **data},
+            ):
+                raise ValueError
+        elif data is not None and (
             set(data) != {"client_progress_id", "note"}
             or not is_string(data["client_progress_id"], 128)
             or not is_string(data["note"], 8000)
