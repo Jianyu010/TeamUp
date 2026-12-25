@@ -274,8 +274,6 @@ async def connect(config, *, transport_ready=None):
             server_socket = private_forward_socket(config.server_socket)
         except (OSError, LocalError, RuntimeError):
             raise unavailable(refusal=refusal) from None
-        if refusal is not None:
-            raise unavailable(refusal=refusal)
 
     def client(limits):
         transport = (
@@ -321,7 +319,7 @@ class Upstream:
         self._transport_ready = transport_ready
 
     def _require_transport(self, *, send=False):
-        if self._transport_ready is not None and not self._transport_ready():
+        if self._refusal is not None or (self._transport_ready is not None and not self._transport_ready()):
             if send:
                 raise not_sent(self._refusal)
             raise unavailable(refusal=self._refusal)

@@ -89,7 +89,7 @@ function pathTooLong({socket, over} = {}) {
   return "TeamUp cannot keep a connection in its profile folder: the path of the " +
     (socket === "server" ? "SSH forward's" : "Client's") + " private socket would be " + bytes +
     "too long for this computer. Nothing was saved. Use a profile folder with a shorter path: on Windows, set " +
-    "TEAMUP_DESKTOP_CONFIG to a shorter path inside WSL and open TeamUp again; on a Mac, use an account with a shorter home folder.";
+    "TEAMUP_DESKTOP_CONFIG to a shorter path inside WSL and open TeamUp again, which opens a separate list of connections; on a Mac, use an account with a shorter home folder.";
 }
 
 function report(error, type) {

@@ -191,7 +191,7 @@ def server_socket_refusal(path) -> str | None:
     try:
         require_socket_path(path.resolve(), "Use a shorter server_socket path: with links resolved it")
     except SocketPathError as error:
-        return str(error)
+        return f"{error}. Restart the TeamUp Client after correcting the profile"
     except (OSError, RuntimeError):
         pass  # A path that cannot be resolved is refused where it is used.
     return None

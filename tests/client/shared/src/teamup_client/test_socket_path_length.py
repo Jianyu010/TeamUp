@@ -1,7 +1,7 @@
 """A Client socket path that the system cannot bind gets a named refusal (#776).
 
-Every test runs on every platform. Native Windows has no such socket, so there
-the same long path must keep working.
+Native Windows has no such socket, so there the same long path must keep
+working. Only the last test needs real Unix sockets and does not run there.
 """
 
 import asyncio
@@ -10,9 +10,11 @@ import json
 import os
 import secrets
 import socket
+import subprocess
 import sys
 from contextlib import nullcontext
 from pathlib import Path
+from time import monotonic, sleep
 
 import pytest
 from teamup_client import (
@@ -20,6 +22,7 @@ from teamup_client import (
     _connection,
     _local,
     _server_settings,
+    _upstream,
     ipc,
     main,
     settings,
@@ -37,8 +40,9 @@ from teamup_client._connection import Connection, SSHProvider, SSHSettings
 from teamup_client._local import LocalError, SocketPathError, listen, lock_endpoint
 from teamup_client._upstream import connect
 
-from tests._env import short_socket_dir
+from tests._env import PROCESS_START_TIMEOUT, minimal_env, short_socket_dir
 from tests._private import private_data_dir
+from tests._source import CLIENT_PYTHONPATH, ROOT
 
 WINDOWS = sys.platform == "win32"
 # What the system's own bind takes, written out here and not read from the code:
@@ -286,11 +290,14 @@ def long_forward(root, *, managed):
     )
 
 
-NAMED = f"Use a shorter server_socket path: with links resolved it takes {LIMIT + 2} bytes and this system allows at most {LIMIT}"
+NAMED = f"Use a shorter server_socket path: with links resolved it takes {LIMIT + 2} bytes and this system allows at most {LIMIT}. Restart the TeamUp Client after correcting the profile"
 
 
-@pytest.mark.parametrize("managed", [True, False], ids=["managed", "own"])
-def test_a_request_names_a_server_socket_that_can_never_work(root, limited, managed):
+@pytest.mark.parametrize(("managed", "exists"), [(True, False), (False, False), (False, True)],
+                         ids=["managed", "own", "own-existing"])
+def test_a_request_names_a_server_socket_that_can_never_work(root, limited, monkeypatch, managed, exists):
+    if exists:
+        monkeypatch.setattr(_upstream, "private_forward_socket", lambda path: path)
     config = read_config(long_forward(root, managed=managed))
 
     async def through_connect(ready=None):
@@ -305,12 +312,24 @@ def test_a_request_names_a_server_socket_that_can_never_work(root, limited, mana
 
     with pytest.raises(ipc.ClientError) as error:
         asyncio.run(through_connect())
+    if exists:  # As before the check, the connection opens and each request fails.
+        assert error.value.code == "reached"
+        return
     assert (error.value.code, error.value.message) == ("unavailable", NAMED)
     assert str(root) not in error.value.message
     if managed:  # The running Client keeps going and answers every request.
         with pytest.raises(ipc.ClientError) as error:
             asyncio.run(through_connect(lambda: False))
         assert error.value.code == "reached"
+
+
+def test_a_server_socket_is_measured_with_links_resolved(root, limited, monkeypatch):
+    written, real = root / "link" / "server.sock", folder_for(root, LIMIT + 2, below="server.sock") / "server.sock"
+    assert _local.server_socket_refusal(written) is None
+    resolve = Path.resolve
+    monkeypatch.setattr(Path, "resolve", lambda path, **options:
+                        real if path == written else resolve(path, **options))
+    assert _local.server_socket_refusal(written) == NAMED
 
 
 def test_serve_says_once_that_the_server_socket_is_too_long(root, limited, capsys):
@@ -365,3 +384,67 @@ def test_a_forward_that_can_never_work_is_not_retried(root, limited, monkeypatch
     assert started == []
     asyncio.run(exercise(LIMIT))
     assert started
+
+
+def test_serve_starts_and_ends_with_a_server_socket_that_can_never_work(root):
+    """Every start that works while a Server is away works here too, and says why once."""
+    folder = folder_for(root, LIMIT + 2, below="server.sock")
+    folder.mkdir(mode=0o700)
+    server = folder / "server.sock"
+    # The path cannot be bound as it is, so the socket is made in a short place and moved.
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(str(root / "s"))
+        listener.listen()
+        (root / "s").chmod(0o600)
+        (root / "s").rename(server)
+        provider = ROOT / "client/shared/desktop/ssh.py"
+        cases = []
+        for bindings in range(3):
+            for managed, flag in ((False, None), (False, "--console"), (False, "--desktop-console"),
+                                  (True, "--console"), (True, "--desktop-console")):
+                cases.append((bindings, managed, flag))
+        started = []
+        try:
+            for number, (bindings, managed, flag) in enumerate(cases):
+                place = root / str(number)
+                place.mkdir(mode=0o700)
+                profile = place / "client.json"
+                profile.write_text(json.dumps({
+                    "server_url": "http://127.0.0.1:1", "socket_path": str(place / "client.sock"),
+                    "server_socket": str(folder / "absent.sock" if managed else server),
+                    "enrollment_key": secrets.token_urlsafe(32), "dsh_state": "",
+                    "bindings": [{
+                        "binding_key": secrets.token_urlsafe(32), "member_token": secrets.token_urlsafe(32),
+                        "harness_instance_id": "test", "session_key": str(index),
+                    } for index in range(bindings)],
+                    **({"managed_ssh": {"host": "teamup.invalid", "remote_port": 8765}} if managed else {}),
+                }))
+                profile.chmod(0o600)
+                command = [sys.executable, "-m", "teamup_client.main", "serve", "--config", str(profile)]
+                command += [flag] if flag else []
+                command += ["--ssh-provider", str(provider)] if managed else []
+                started.append((place, subprocess.Popen(
+                    command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                    text=True, env=minimal_env({"PYTHONPATH": CLIENT_PYTHONPATH}, home=place),
+                )))
+                if len(started) % 3 == 0:  # At most three processes at a time.
+                    for place, process in started[-3:]:
+                        deadline = monotonic() + PROCESS_START_TIMEOUT
+                        while not (place / "client.sock").is_socket():
+                            assert process.poll() is None, process.communicate()[1]
+                            assert monotonic() < deadline, "The Client did not open its socket"
+                            sleep(0.05)
+                    for _, process in started[-3:]:
+                        process.terminate()
+                    for _, process in started[-3:]:
+                        _, log = process.communicate(timeout=30)
+                        assert process.returncode == 0, log
+                        assert log.count("Use a shorter server_socket path") == 1
+                        assert log.startswith("Use a shorter server_socket path")
+                        assert len(log.splitlines()) == 1, log
+        finally:
+            for _, process in started:
+                if process.poll() is None:
+                    process.kill()
+                process.communicate()
+    assert len(started) == 15

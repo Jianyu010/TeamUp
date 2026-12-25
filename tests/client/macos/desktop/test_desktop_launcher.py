@@ -371,7 +371,7 @@ def launch_at(directory, paths, python=("-I",)):
         [sys.executable, *python, str(LAUNCHER),
          *(part for name, value in paths.items() for part in (f"--{name}", str(value)))],
         stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, check=False,
-        cwd=directory, env=minimal_env(home=directory),
+        cwd=directory, env=minimal_env({"PYTHONPATH": CLIENT_PYTHONPATH}, home=directory),
     )
 
 
@@ -538,31 +538,3 @@ def test_the_advice_for_a_socket_path_that_is_too_long_works(tmp_path):
                         while monotonic() < deadline:
                             os.kill(pid, 0)
                             sleep(0.05)
-
-
-def test_a_managed_client_opens_and_ends_cleanly_when_its_forward_can_never_work():
-    # #858: Settings and stored messages stay in reach; the log says why, once.
-    provider = LAUNCHER.parents[2] / "shared/desktop/ssh.py"
-    with short_socket_dir() as short:
-        profile = short / "client.json"
-        profile.write_text(json.dumps({
-            "server_url": "http://127.0.0.1:1", "bindings": [], "socket_path": str(short / "client.sock"),
-            "server_socket": str(short / ("d" * 100) / "server.sock"),
-            "managed_ssh": {"host": "teamup.invalid", "remote_port": 8765},
-        }))
-        profile.chmod(0o600)
-        client = Path(sys.executable).with_name("teamup-client")
-        with subprocess.Popen(
-            [client, "serve", "--config", profile, "--desktop-console", "--ssh-provider", provider],
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-            env=minimal_env(home=short),
-        ) as process:
-            try:
-                assert process.stdout.readline().startswith("http://127.0.0.1:")
-                sleep(3)  # More than the delay before a first retry.
-            finally:
-                process.terminate()
-                _, log = process.communicate(timeout=20)
-        assert process.returncode == 0, log
-        assert log.splitlines() == [log.strip()]
-        assert log.startswith("Use a shorter server_socket path")

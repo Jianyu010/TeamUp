@@ -255,7 +255,7 @@ test("a path that is too long names the socket, the bytes and what to do", async
       await act();
       const shown = fx.node("setup-status").textContent;
       assert.match(shown, text);
-      assert.match(shown, /TEAMUP_DESKTOP_CONFIG.*shorter home folder/);
+      assert.match(shown, /TEAMUP_DESKTOP_CONFIG.*separate list of connections.*shorter home folder/);
       assert.ok(!shown.includes("<b>") && !shown.includes("profile_path_too_long"));
     }
   }
