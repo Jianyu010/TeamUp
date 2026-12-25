@@ -3182,7 +3182,8 @@ class Collaboration:
             raise ReconciliationLedgerError(
                 "Reconciliation blocked: this database holds hidden-room decisions (visible_to) "
                 "that the reconciliation ledger does not contain. The ledger file was replaced "
-                "or cut back. Use this deployment's original ledger file."
+                "or cut back. Use this deployment's original ledger file. A Server started without "
+                "--reconciliation-ledger keeps hidden rooms readable and closed to changes."
             )
 
     def _migrate_room_leadership(self, connection: sqlite3.Connection) -> None:
@@ -9376,7 +9377,7 @@ class Collaboration:
             self._revoke_pending_grants(
                 connection, pending["room_id"], pending["invitee_member_id"], actor
             )
-        # The log entry carries the ledger sequence number, so a restore can tell a
+        # The entry's digest is stored in this transaction, so a restore can tell a
         # decision the snapshot already holds from one made after it.
         ledger_seq = self._record_visibility_decision(
             connection, room_id, "visible_to_fenced",
@@ -11680,8 +11681,8 @@ class Collaboration:
                     rid = str(payload["room_id"])
                     oid = str(payload["owner_id"])
                     # A revoke the snapshot already recorded is not applied again: a grant
-                    # the snapshot holds after it is the later decision. The ledger sequence
-                    # number decides, never a clock.
+                    # the snapshot holds after it is the later decision. The entry's digest
+                    # decides, never a clock or a sequence number.
                     cur = connection.execute(
                         "SELECT 1 FROM room_visible_to WHERE room_id = ? AND owner_id = ?",
                         (rid, oid),

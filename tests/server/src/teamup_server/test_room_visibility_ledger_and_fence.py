@@ -146,6 +146,15 @@ def test_hidden_rooms_stay_hidden_and_closed_to_change_when_the_ledger_is_missin
         lead.account, f"/v1/account/rooms/{room_id}/trusted-pool",
         {"policy_revision": pool["policy_revision"], "add_owner_ids": [carol.account.owner_id]},
     )) == LEDGER_REQUIRED
+    proposal = world.ok(
+        lead, "POST", f"/v1/rooms/{room_id}/trusted-pool/proposals",
+        {"policy_revision": pool["policy_revision"], "add_owner_ids": [carol.account.owner_id]},
+    )  # a proposal lists nobody; confirming it would
+    assert _error(world.post(
+        lead.account,
+        f"/v1/account/rooms/{room_id}/trusted-pool/proposals/{proposal['proposal_id']}/confirm",
+        {"policy_revision": pool["policy_revision"], "add_owner_ids": [carol.account.owner_id]},
+    )) == LEDGER_REQUIRED
     assert world.rows("SELECT COUNT(*) FROM room_trusted_pool WHERE room_id = ?", room_id) == [(1,)]
     # A room that is not hidden is unaffected.
     plain = world.ok(lead, "POST", "/v1/rooms", {"name": "Plain", "visibility": "private"})["room_id"]
@@ -335,6 +344,14 @@ def test_a_human_grant_of_a_revoked_fenced_account_lists_it_and_lifts_the_fence(
         )
     ]
     assert [d.get("fence_lifted", False) for d in details if d["owner_id"] == bob.account.owner_id] == [True]
+    # The log says that this first grant after the revoke lifted the fence.
+    granted = [
+        json.loads(detail) for (detail,) in world.rows(
+            "SELECT detail FROM room_log WHERE room_id = ? AND kind = 'visible_to_granted' ORDER BY log_id",
+            room_id,
+        )
+    ]
+    assert granted[-1]["fence_lifted"] is True, granted
 
 
 def test_only_an_account_that_may_lift_a_fence_is_shown_it(world: World) -> None:

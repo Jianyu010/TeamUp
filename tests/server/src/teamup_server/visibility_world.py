@@ -437,6 +437,7 @@ class HiddenRoomModel:
         self.lead = world.member(self.accounts["alice"], "Lead")
         # Leads the children, so that a child can lose its leader before the root does.
         self.side = world.member(self.accounts["alice"], "Side")
+        self.away = world.member(self.accounts["alice"], "Away")  # joins no room: revives as a root
         self.members: list[Member] = []
         self.enrolled = 0
         for name in MODEL_USERS:
@@ -452,7 +453,7 @@ class HiddenRoomModel:
         self.child_inside: set[str] = set()
         self.child_fenced: set[str] = set()
         self.child_trusted: set[str] = set()
-        # The child that closed with the last revived root and can still be revived.
+        # A child that closed for lost leadership and can still be revived.
         self.lost: LostChild | None = None
         # Archived children still inside their production window: ID -> kept memberships.
         self.archived: dict[str, set[str]] = {}
@@ -645,6 +646,40 @@ class HiddenRoomModel:
 
         The child's leader goes first, so the child closes for lost leadership too.
         """
+        self._side_goes_away()
+        world = self.world
+        world.clock.advance(minutes=2)
+        world.core.sweep_private_rooms()
+        world.clock.advance(hours=24)
+        world.core.sweep_private_rooms()
+        self._assert_lost(self.room_id)
+        self.lost = self._closed_child()
+        self.trusted = (self.trusted & self.listed) - self.fenced
+        self.room_id = self._revive(self.room_id, self.inside, self.fenced)
+        world.ack(self.lead, self.room_id)
+        # The list, the fences and the pool come along; memberships and children do not.
+        self.inside = {self.lead.member_id, self.side.member_id}
+        world.join(self.side, self.room_id)
+        self.archived = {}
+        return "revive"
+
+    def lose_child(self, rng: random.Random) -> str:
+        """The child closes for lost leadership; the root's leader stays, so the root is open."""
+        if self.child_id is None:
+            return "lose child: none"
+        self._side_goes_away()
+        for _ in range(49):
+            self.world.clock.advance(minutes=30)
+            self.world.core.record_leadership_heartbeat(self.lead.token)
+            self.world.core.sweep_private_rooms()
+        assert self.world.rows("SELECT archived_at FROM rooms WHERE room_id = ?", self.room_id) == [(None,)]
+        self.lost = self._closed_child()
+        assert self.lost is not None
+        # Whoever was in it can read it for its last day, while the account is listed.
+        self.archived = {self.lost.room_id: self.lost.inside}
+        return "lose child"
+
+    def _side_goes_away(self) -> None:
         world = self.world
         for leader in (self.side, self.lead):
             world.core.record_leadership_heartbeat(leader.token)
@@ -652,59 +687,76 @@ class HiddenRoomModel:
             world.clock.advance(minutes=1)
             world.core.record_leadership_heartbeat(self.lead.token)
         world.core.sweep_private_rooms()
-        world.clock.advance(minutes=2)
-        world.core.sweep_private_rooms()
-        world.clock.advance(hours=24)
-        world.core.sweep_private_rooms()
-        closed = [self.room_id] + ([self.child_id] if self.child_id else [])
-        for room_id in closed:
-            assert world.rows("SELECT archive_reason FROM rooms WHERE room_id = ?", room_id) == [
-                ("trusted_leadership_lost",)
-            ], self.history
-        self.lost = None
-        if self.child_id is not None:
-            self.lost = LostChild(
-                self.child_id, set(self.listed), self.child_trusted, self.child_fenced, self.child_inside
-            )
-        self.trusted = (self.trusted & self.listed) - self.fenced
-        self.room_id = self._revive(self.room_id, self.inside, self.fenced)
-        world.ack(self.lead, self.room_id)
-        # The list, the fences and the pool come along; memberships and children do not.
-        self.inside = {self.lead.member_id, self.side.member_id}
-        world.join(self.side, self.room_id)
-        self._no_child()
-        self.archived = {}
-        return "revive"
 
-    def _revive(self, room_id: str, inside: set[str], fenced: set[str]) -> str:
-        revived = self.world.ok(
-            self.lead.account, "POST", f"/v1/account/rooms/{room_id}/revive",
-            {"member_id": self.lead.member_id},
+    def _assert_lost(self, room_id: str) -> None:
+        assert self.world.rows("SELECT archive_reason FROM rooms WHERE room_id = ?", room_id) == [
+            ("trusted_leadership_lost",)
+        ], self.history
+
+    def _closed_child(self) -> LostChild | None:
+        if self.child_id is None:
+            return None
+        self._assert_lost(self.child_id)
+        lost = LostChild(
+            self.child_id, set(self.listed), self.child_trusted, self.child_fenced, self.child_inside
         )
-        assert revived["parent_room_id"] is None, self.history
-        invitable = {self.side.member_id} | {
+        self._no_child()
+        return lost
+
+    def _revive(
+        self, room_id: str, inside: set[str], fenced: set[str],
+        reviver: Member | None = None, parent_id: str | None = None,
+    ) -> str:
+        reviver = reviver or self.lead
+        revived = self.world.ok(
+            reviver.account, "POST", f"/v1/account/rooms/{room_id}/revive",
+            {"member_id": reviver.member_id},
+        )
+        assert revived["parent_room_id"] == parent_id, self.history
+        # alice's own agents, and the members of accounts that are listed and not fenced.
+        invitable = {self.lead.member_id, self.side.member_id} - {reviver.member_id} | {
             m.member_id for m in self.members if m.account.username in self.listed - fenced
         }
         assert set(revived["invited_member_ids"]) == inside & invitable, self.history
         return revived["successor_room_id"]
 
-    def revive_lost_child(self, rng: random.Random) -> str:
-        """The closed child of a root that was itself revived comes back as its own root."""
-        lost, self.lost = self.lost, None
-        if lost is None:
-            return "revive lost child: none"
-        # What the revived root says today counts, not what the old root said.
+    def revive_lost_child_as_root(self, rng: random.Random) -> str:
+        return self._revive_lost(under_parent=False)
+
+    def revive_lost_child_under_parent(self, rng: random.Random) -> str:
+        if self.child_id is not None:
+            return "revive lost child under its parent: there is another child"
+        return self._revive_lost(under_parent=True)
+
+    def _revive_lost(self, *, under_parent: bool) -> str:
+        lost = self.lost
+        # Under its parent only while that very parent is open.
+        if lost is None or (under_parent and not self._parent_is_open(lost)):
+            return "revive lost child: not possible"
+        self.lost = None
+        # What the root says today counts, and not what it said when the child closed.
         fenced = lost.fenced | self.fenced
-        successor = self._revive(lost.room_id, lost.inside, fenced)
-        self.world.ack(self.lead, successor)
-        assert self._stored("room_visible_to", successor) == (lost.listed & self.listed) | {"alice"}, (
-            self.history
+        reviver = self.side if under_parent else self.away
+        successor = self._revive(
+            lost.room_id, lost.inside, fenced, reviver, self.room_id if under_parent else None
         )
-        assert self._stored("room_visible_to_fences", successor) == fenced, self.history
-        assert self._stored("room_trusted_pool", successor) == (
-            (lost.trusted & self.listed) - fenced
-        ) | {"alice"}, self.history
-        return "revive lost child"
+        self.world.ack(reviver, successor)
+        own_list = set() if under_parent else (lost.listed & self.listed) | {"alice"}
+        own_fences = lost.fenced if under_parent else fenced
+        trusted = ((lost.trusted & self.listed) - fenced) | {"alice"}
+        assert self._stored("room_visible_to", successor) == own_list, self.history
+        assert self._stored("room_visible_to_fences", successor) == own_fences, self.history
+        assert self._stored("room_trusted_pool", successor) == trusted, self.history
+        if not under_parent:
+            return "revive lost child as a root"
+        self.child_id, self.child_inside = successor, {reviver.member_id}
+        self.child_fenced, self.child_trusted = set(own_fences), trusted
+        return "revive lost child under its parent"
+
+    def _parent_is_open(self, lost: LostChild) -> bool:
+        return self.world.rows(
+            "SELECT parent_room_id FROM child_rooms WHERE room_id = ?", lost.room_id
+        ) == [(self.room_id,)]
 
     def restart(self, rng: random.Random) -> str:
         self.world.start()
@@ -790,7 +842,8 @@ WEIGHTED_STEPS = (
     ("grant_by_agent", 5), ("grant_by_human", 2), ("revoke", 5), ("join", 8), ("leave", 3),
     ("remove", 4), ("retire", 1), ("enroll_one", 2), ("trust", 1), ("restart", 2),
     ("child", 5), ("join_child", 4), ("remove_from_child", 2), ("archive", 1), ("revive", 2),
-    ("trust_in_child", 3), ("revive_lost_child", 4),
+    ("trust_in_child", 3), ("lose_child", 1),
+    ("revive_lost_child_as_root", 3), ("revive_lost_child_under_parent", 3),
 )
 
 
@@ -805,6 +858,68 @@ def run_history(model: HiddenRoomModel, seed: int, steps: int) -> list[str]:
     return model.history
 
 
+class _Chosen:
+    """Stands in for the random generator: the step takes the given account's member."""
+
+    def __init__(self, username: str) -> None:
+        self.username = username
+
+    def choice(self, options):
+        for option in options:
+            if self.username == (option if isinstance(option, str) else option.account.username):
+                return option
+        raise AssertionError((self.username, options))
+
+
+#: What a revival must respect, in the shortest histories that show it. Each entry is a
+#: step and the account it is about. The random histories reach these cases too rarely.
+_CHILD_WITH_EVERYBODY = (
+    *(("grant_by_agent", name) for name in ("carol", "dave", "erin")),
+    *(("join", name) for name in ("carol", "dave", "erin")),
+    ("child", ""),
+    *(("join_child", name) for name in ("carol", "dave", "erin")),
+    ("trust_in_child", "carol"), ("trust_in_child", "dave"),
+)
+_ROOT_DECIDES = (
+    ("leave", "carol"), ("revoke", "carol"),  # not on the list any more
+    ("remove", "dave"),  # still listed, and fenced
+    ("grant_by_agent", "bobby"),  # was never on the child's list
+)
+REVIVAL_HISTORIES = {
+    "child as a root": (
+        *_CHILD_WITH_EVERYBODY, ("lose_child", ""), *_ROOT_DECIDES,
+        ("revive_lost_child_as_root", ""), ("grant_by_agent", "carol"),
+    ),
+    "child under its parent, twice": (
+        *_CHILD_WITH_EVERYBODY, ("lose_child", ""), *_ROOT_DECIDES,
+        ("revive_lost_child_under_parent", ""),
+        ("grant_by_agent", "carol"), ("join_child", "carol"),
+        ("join_child", "dave"),  # held out
+        ("join_child", "erin"), ("trust_in_child", "erin"),
+        ("lose_child", ""), ("remove", "erin"),
+        ("revive_lost_child_under_parent", ""), ("join_child", "erin"),  # held out
+    ),
+    "child after its root": (
+        *_CHILD_WITH_EVERYBODY, ("revive", ""),
+        ("join", "carol"), ("join", "dave"), *_ROOT_DECIDES,
+        ("revive_lost_child_as_root", ""),
+    ),
+    "fence lifted before the child": (
+        *_CHILD_WITH_EVERYBODY, ("remove", "dave"), ("revive", ""), ("grant_by_human", "dave"),
+        ("revive_lost_child_as_root", ""),
+    ),
+}
+
+
+def run_script(model: HiddenRoomModel, script: tuple[tuple[str, str], ...]) -> list[str]:
+    """Take the given steps and check the model after every one."""
+    model.check()
+    for name, username in script:
+        model.history.append(getattr(model, name)(_Chosen(username)))
+        model.check()
+    return model.history
+
+
 def unexercised(history: list[str]) -> set[str]:
     """What a history must contain to guard the rules, and does not."""
     wanted = {
@@ -815,7 +930,8 @@ def unexercised(history: list[str]) -> set[str]:
         "a child": lambda step: step == "child created",
         "an archive": lambda step: step == "archive child",
         "a revive": lambda step: step == "revive",
-        "a child of a revived root revived": lambda step: step == "revive lost child",
+        "a closed child revived": lambda step: step.startswith("revive lost child") and "its parent" in step
+        or step == "revive lost child as a root",
         "an account trusted in a child": lambda step: step.startswith("trust") and step.endswith("in child"),
         "a restart": lambda step: step == "restart",
     }

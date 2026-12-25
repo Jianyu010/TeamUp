@@ -753,16 +753,7 @@ def test_a_replayed_revoke_ends_the_memberships_and_the_trust_the_snapshot_still
     # A ledger that holds the revoke alone: on a live Server the member leaves first and
     # that departure has an entry of its own, which would end the membership before the
     # revoke is replayed. The revoke must be enough by itself.
-    alone = tmp_path / "revoke-only.jsonl"
-    with closing(sqlite3.connect(world.live_db)) as connection:
-        ((deployment_id,),) = connection.execute(
-            "SELECT deployment_id FROM deployment_identity"
-        ).fetchall()
-    revoked_at = "2026-12-12T12:00:00Z"
-    ReconciliationLedger(alone, deployment_id).append(
-        "visible_to_revoked",
-        {"room_id": room_id, "owner_id": world.owners["bobby"], "revoked_at": revoked_at}, revoked_at,
-    )
+    alone = _ledger_with_one_entry(world, "visible_to_revoked", room_id, "bobby")
 
     restored, restored_db = world.restore(backup)
     trusted = "SELECT COUNT(*) FROM room_trusted_pool WHERE room_id = ? AND owner_id = ?"
@@ -827,3 +818,45 @@ def test_a_restore_records_no_decision_for_a_purged_room(tmp_path: Path) -> None
     restored.reconcile_restored_database(ledger_path=deployment.ledger, require_ledger=True)
 
     assert _query(restored_db, "SELECT digest FROM room_visible_to_decisions") == []
+
+
+def _ledger_with_one_entry(world: _Deployment, kind: str, room_id: str, username: str) -> Path:
+    """A verified ledger of this deployment that holds one hidden-room decision and nothing else."""
+    path = world.root / f"{kind}-only.jsonl"
+    ((deployment_id,),) = _query(world.live_db, "SELECT deployment_id FROM deployment_identity")
+    at = "2026-12-12T12:00:00Z"
+    field = {"visible_to_revoked": "revoked_at", "visible_to_fenced": "fenced_at"}[kind]
+    ReconciliationLedger(path, deployment_id).append(
+        kind, {"room_id": room_id, "owner_id": world.owners[username], field: at}, at
+    )
+    return path
+
+
+@pytest.mark.parametrize("kind", ["visible_to_revoked", "visible_to_fenced"])
+def test_a_replayed_decision_revokes_the_pending_invitations_by_itself(tmp_path: Path, kind: str) -> None:
+    """On a live Server other entries end them too, which must not be what this rests on."""
+    world = _Deployment(tmp_path)
+    room_id = world.hidden_room("bobby", "carol")
+    child_id = world.svc.create_linked_room(
+        world.lead["token"], room_id, "Side room", "R", "P", "since_joining", "side-1",
+    )["room_id"]
+    world.ack(world.lead, child_id)
+    bob, carol = world.enroll("bobby", "Bob"), world.enroll("carol", "Carol")
+    for target in (room_id, child_id):
+        for member in (bob, carol):
+            world.svc.invite_to_room(
+                world.lead["token"], target, member["member_id"], f"{target}-{member['member_id']}"
+            )
+    pending = (
+        "SELECT invitee_member_id, room_id FROM room_invitations WHERE status = 'pending' ORDER BY 1, 2"
+    )
+    assert len(_query(world.live_db, pending)) == 4
+
+    restored, restored_db = world.restore(world.backup())
+    restored.reconcile_restored_database(
+        ledger_path=_ledger_with_one_entry(world, kind, room_id, "bobby"), require_ledger=True
+    )
+
+    assert _query(restored_db, pending) == sorted(
+        (carol["member_id"], target) for target in (room_id, child_id)
+    )

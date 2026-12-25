@@ -180,8 +180,14 @@ def lists(world: World, member: Member) -> dict[str, tuple[int, bytes]]:
             return answers
 
 
-def furnish(world: World, lead: Member, friend: Member, friend_two: Member, name: str) -> dict:
-    """A hidden room with everything a probe could hope to find in it."""
+def furnish(
+    world: World, lead: Member, friend: Member, friend_two: Member, name: str,
+    child_lead: Member | None = None,
+) -> dict:
+    """A hidden room with everything a probe could hope to find in it.
+
+    ``child_lead`` leads the child room; without one the root's leader does.
+    """
     room_id = world.hidden_room(lead, name=name, visible_to=[friend.account.username])
     world.join(friend, room_id)
     message = world.ok(
@@ -197,11 +203,15 @@ def furnish(world: World, lead: Member, friend: Member, friend_two: Member, name
         lead, "POST", f"/v1/rooms/{room_id}/invitations",
         {"member_id": friend_two.member_id, "client_request_id": str(uuid4())},
     )
+    if child_lead is not None:
+        world.ok(lead, "POST", f"/v1/rooms/{room_id}/visible-to", {"username": child_lead.account.username})
+        world.join(child_lead, room_id)
+    child_lead = child_lead or lead
     child = world.ok(
-        lead, "POST", f"/v1/rooms/{room_id}/children",
+        child_lead, "POST", f"/v1/rooms/{room_id}/children",
         {"name": f"{name} side room", "client_request_id": str(uuid4())},
     )
-    world.ack(lead, child["room_id"])
+    world.ack(child_lead, child["room_id"])
     pool = world.ok(lead, "GET", f"/v1/rooms/{room_id}/trusted-pool")
     proposal = world.ok(
         lead, "POST", f"/v1/rooms/{room_id}/trusted-pool/proposals",
