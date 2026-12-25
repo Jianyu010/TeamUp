@@ -567,7 +567,7 @@ class World:
                     )
                 assert self.session is session
             await self.manager.register(session, PROFILE)
-            assert {session.member_id} == working
+            assert session.member_id in {held, *working}  # An unanswered connection goes first.
             return None
         ended = any(place.by(token) in place.retired for token in in_use)
         if ended or held in place.retired:  # The Server never frees the place.
@@ -678,8 +678,12 @@ def test_every_state_has_the_same_way_back(tmp_path, monkeypatch):
     # The same, but the owner had released it, and the answer to that was lost.
     (("connect", "lost"), ("release", "lost"), ("configure", "key"), ("register", "answered"),
      ("configure", "a")),
+    # Two credentials work, each for another account.
+    (("connect", "lost"), ("configure", "key"), ("sign", SECOND), ("register", "answered"),
+     ("configure", "a")),
 ], ids=["released_twice", "two_accounts", "ended_bind", "retired_bind", "retired_elsewhere",
-        "two_servers", "taken_over", "released_unanswered"])
+        "two_servers", "taken_over", "released_unanswered",
+        "two_working"])
 def test_states_further_away(tmp_path, monkeypatch, events):
     async def body(world):
         await world.manager.resolve(IDENTITY, INSTALL, {"kind": "codex", "id": IDENTITY[1]})

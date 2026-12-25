@@ -121,6 +121,8 @@ class Session:
     reconcile_hold: bool = False
     # The stored credential belongs to another Server address, so it is not here (#854).
     withheld: bool = False
+    # The member belongs to another account, which alone can record whether it is pinned.
+    pin_refused: bool = False
 
     @property
     def identity(self) -> tuple[str, str]:
@@ -1033,6 +1035,7 @@ class BindingManager:
                 and not profile["binding_pinned"]
             )
             and self.account_token
+            and not session.pin_refused
         ):
             # An upgraded Server pins unknown legacy bindings until their original
             # authenticated Client confirms the original session and credential.
@@ -1051,9 +1054,16 @@ class BindingManager:
                     member_auth=False,
                 )
             except ClientError as exc:
-                # The Server has just accepted the credential. A refusal here means that the
-                # member belongs to another account, which alone can pin it.
-                if exc.code not in {"unauthorized", "conflict", "member_retired"}:
+                if exc.code in {"conflict", "member_retired"}:
+                    # The Server has just accepted the credential, so this is about the account.
+                    session.pin_refused = True
+                    logging.getLogger(__name__).warning(
+                        "Session %s %s works with a member of another account, so this account "
+                        "cannot record whether its binding is pinned. To record it, start the "
+                        "Client once signed in with the member's account.",
+                        *session.identity,
+                    )
+                elif exc.code != "unauthorized":
                     raise
         if session.reconcile_hold:
             session.reconcile_hold = False

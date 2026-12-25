@@ -564,28 +564,71 @@ def test_a_member_retired_while_its_session_is_withheld_is_archived(ws, relays, 
     sent_none_of(relay, credentials)
 
 
-def test_a_binding_of_another_account_that_nobody_pinned_still_answers(ws):
-    """The Server refuses this account's request to pin it with 409, not the credential."""
+@pytest.mark.parametrize("pinned", [None, 0], ids=["from_before_pins", "unpinned"])
+def test_a_binding_of_another_account_that_nobody_pinned_still_answers(ws, relays, pinned):
+    """The Server refuses this account's request to pin it, not the credential."""
     server = Server(ws, {}).start()
     first, second = (account_token(server, f"owner854{name}") for name in ("p", "q"))
+    relay = relays(server)
     client = Developer(ws, "static", server, credentials=False)
-    configure(client, account_token=first)
+    configure(client, server_url=relay.url, account_token=first)
     binding = client.bindings[0]
+    place = {name: binding[name] for name in ("harness_instance_id", "session_key", "member_token")}
+
+    def stored():
+        with closing(sqlite3.connect(server.db)) as db:
+            return db.execute(
+                "SELECT binding_pinned, bound, binding_epoch, owner_id FROM member_bindings "
+                "JOIN members USING (member_id) WHERE member_id = ?", (member,),
+            ).fetchone()
+
     with closing(Api(server.url, trust_env=False)) as api:
         member = api.call("POST", "/v1/members", second, json={
-            "name": "Theirs", "description": "Works.", "member_token": binding["member_token"],
-            "harness_instance_id": binding["harness_instance_id"],
-            "session_key": binding["session_key"],
+            "name": "Theirs", "description": "Works.", **place,
         })["member_id"]
+        server.stop()
+        with closing(sqlite3.connect(server.db)) as db, db:
+            db.execute(
+                "UPDATE member_bindings SET binding_pinned = ? WHERE member_id = ?",
+                (pinned, member),
+            )
+        server.start()
+        before = stored()
+        assert before[0] == pinned
 
-    async def answers():
-        async with client.agent() as agent:
-            for _ in range(2):
-                status = await tool(agent, "binding_status")
-                assert status["state"] == "bound"
-                assert status["bound_member"]["member_id"] == member
-                assert (await tool(agent, "list_rooms"))["rooms"] == []
+        async def answers():
+            async with client.agent() as agent:
+                for _ in range(3):
+                    status = await tool(agent, "binding_status")
+                    assert status["state"] == "bound"
+                    assert status["bound_member"]["member_id"] == member
+                    assert member not in {m["member_id"] for m in status["account_members"]}
+                    assert (await tool(agent, "list_rooms"))["rooms"] == []
 
-    client.start()  # On Windows this waits for the status to answer.
-    run(answers)
+        client.start()  # On Windows this waits for the status to answer.
+        run(answers)
+        assert client.proc.text().count("works with a member of another account") == 1
+        client.stop()
+        assert relay.sent.count(b"POST /v1/members ") == 1
+        # Nothing was pinned or moved, and the signed-in account has no say over the member.
+        assert stored() == before
+        other = {**place, "session_key": "another", "member_token": new_secret(), "force": True}
+        api.call("POST", f"/v1/members/{member}/bind", first, "not_found", json=other)
+        api.call("POST", f"/v1/account/members/{member}/release", first, "not_found", json={
+            "binding_epoch": before[2], "owner_override": True,
+        })
+        api.call("POST", "/v1/members/me/release", first, "unauthorized", json={
+            "member_token": binding["member_token"],
+        })
+        assert stored() == before
+
+    configure(client, account_token=second)  # The member's own account records it.
+    client.start()
+    run(lambda: own_account(client))
     client.stop()
+    assert stored()[0] == 1
+
+
+async def own_account(client):
+    async with client.agent() as agent:
+        assert (await tool(agent, "binding_status"))["state"] == "bound"
