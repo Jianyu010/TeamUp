@@ -46,7 +46,7 @@ ssh -N -o ExitOnForwardFailure=yes -o StreamLocalBindUnlink=yes \
   -L "$HOME/.config/teamup/server.sock:127.0.0.1:8765" ubuntu@SSH_HOST
 ```
 
-在私有 Client JSON 中增加 `"server_socket": "/absolute/path/to/server.sock"`，重启 Client 后登录。socket 和它的直接父目录必须归当前用户所有，且不能向其他用户开放。
+在私有 Client JSON 中增加 `"server_socket": "/absolute/path/to/server.sock"`，这会改变 Client 记录的 Server 地址，所以已有 agent 的配置还需要一步：停止 Client，运行 `teamup-client server-moved --config /private/path/client.json --from http://127.0.0.1:18765`（`--from` 填原来的 `server_url`），见 [Owner commands](mcp-client-v1.md#owner-commands)。然后启动 Client 并登录。socket 和它的直接父目录必须归当前用户所有，且不能向其他用户开放。
 
 无控制台的终端或后台部署可以继续使用以下命令。
 
