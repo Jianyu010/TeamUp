@@ -67,6 +67,7 @@ def console(server, *, own=(), sessions=(OTHER, OWN), secure=True, owner=None, s
     )
     lifecycle = SimpleNamespace(
         secure_private=secure, console_retired_sessions=list, console_inactive_read_errors=set,
+        console_bindings_pending=lambda: False,
         console_account_sessions=account_sessions, console_account_owner=account_owner, console_saw_hidden_rooms=saw,
     )
     return ConsoleReader(lambda: listed, server, lifecycle, secure_private=lambda _: secure)
@@ -173,6 +174,27 @@ def test_no_confirmed_capability_offers_nothing(answer, asked):
 
     asyncio.run(scenario())
     assert len(server.asked(CAPABILITIES)) == asked
+
+
+@pytest.mark.parametrize(("before", "after", "marked"), [
+    (False, False, False), (True, True, True),
+    (True, False, True),  # it came back during the read, too late for this answer
+    (False, True, True),
+])
+def test_an_answer_says_when_a_session_may_be_missing_only_for_now(before, after, marked):
+    server = Server()
+    reader = console(server, sessions=(OWN,))
+    reader._lifecycle.console_bindings_pending = lambda: after if server.calls else before
+    assert asyncio.run(reader.live_workspace()).get("bindings_pending") is (True if marked else None)
+
+
+def test_a_session_that_was_confirmed_during_the_read_is_not_taken_for_an_ended_one():
+    server = Server()
+    reader = console(server, sessions=(OTHER, OWN))
+    both = reader._sessions()
+    reader._sessions = lambda: both if server.calls else both[:1]
+    workspace = asyncio.run(reader.live_workspace())
+    assert len(workspace["sessions"]) == 1 and workspace["bindings_pending"] is True
 
 
 def test_an_unconfirmed_private_path_is_not_asked_and_offers_nothing():

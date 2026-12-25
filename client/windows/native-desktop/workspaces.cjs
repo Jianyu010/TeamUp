@@ -198,6 +198,7 @@ class Workspaces {
     let available = 0;
     let revoked = false;
     let directory = false;
+    let pending = false;
     const historyScopes = [];
     for (let i = 0; i < results.length; i++) {
       const result = results[i];
@@ -205,7 +206,9 @@ class Workspaces {
       if (!current.has(attachmentKey(profile))) continue;
       const snapshot = result.status === 'fulfilled' ? result.value : null;
       if (!snapshot || !Array.isArray(snapshot.sessions) || !Array.isArray(snapshot.rooms)) {
-        revoked ||= result.reason?.message === 'session_revoked';
+        const ended = result.reason?.message === 'session_revoked';
+        revoked ||= ended;
+        pending ||= !ended;
         historyScopes.push([attachmentKey(profile), 'unavailable']);
         sessions.push({id:identifier(profile,'unavailable'),label:profile.name,harness:'native',state:'unavailable',member_id:null});
         continue;
@@ -213,6 +216,8 @@ class Workspaces {
       historyScopes.push([attachmentKey(profile), 'available', snapshot.room_history_epoch ?? null]);
       available++;
       directory ||= snapshot.directory_available === true;
+      // A session that cannot be read has no member, so it is listed here under another ID.
+      pending ||= snapshot.bindings_pending === true || snapshot.sessions.some(({state}) => state === 'unavailable');
       const localIds = new Map();
       const activeCounts = new Map();
       for (const session of snapshot.sessions) activeCounts.set(session.id, (activeCounts.get(session.id) ?? 0) + 1);
@@ -262,7 +267,8 @@ class Workspaces {
     this.routes = routes;
     historyScopes.sort((a,b)=>a[0].localeCompare(b[0]));
     const room_history_epoch = createHash('sha256').update(JSON.stringify(historyScopes)).digest('hex');
-    return {sessions,rooms:[...rooms.values()],retired_sessions:retired,directory_available:directory,room_history_epoch,native_shell:true};
+    return {sessions,rooms:[...rooms.values()],retired_sessions:retired,directory_available:directory,room_history_epoch,native_shell:true,
+      ...(pending ? {bindings_pending:true} : {})};
   }
 
   async first(path) {

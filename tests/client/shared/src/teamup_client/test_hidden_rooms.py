@@ -837,6 +837,19 @@ def test_a_text_that_names_the_forgotten_room_does_not_cost_the_saved_workspace(
     assert ROOM.encode() not in Path(path).read_bytes().lower()
 
 
+def test_a_saved_chat_of_another_room_that_names_the_forgotten_one_goes_whole(tmp_path):
+    socket = tmp_path / "c.sock"
+    save_workspace(socket, [{"id": OTHER, "name": "Lunch"}])
+    with open_console_cache(socket) as cache:
+        cache.save("/api/room", f"room={OTHER}&session=s1", {"state": "ready", "messages": [
+            {"event_id": 7, "text": f"The launch plan moved to {ROOM.upper()}"}]})
+        cache.save("/api/room", f"room={CHILD}&session=s1", {"state": "ready", "messages": []})
+    forget_saved_room(socket, ROOM)
+    with open_console_cache(socket) as cache:
+        left = cache._db.execute("SELECT path, query FROM views ORDER BY path").fetchall()
+    assert left == [("/api/room", f"room={CHILD}&session=s1"), ("/api/workspace", "")]
+
+
 def test_a_saved_page_goes_by_the_room_it_was_asked_for(tmp_path):
     socket = tmp_path / "c.sock"
     with open_console_cache(socket) as cache:

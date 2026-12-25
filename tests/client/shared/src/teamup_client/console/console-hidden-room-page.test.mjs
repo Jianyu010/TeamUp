@@ -250,6 +250,41 @@ async function typed(c) {
   assert.equal(c.get("hidden-room-dialog").open, true);
 }
 
+test("the native Windows Workspace, which names no capabilities, offers hidden rooms too", async (t) => {
+  const c = await openConsole(t);
+  delete c.server.workspace.capabilities;
+  c.server.workspace.native_shell = true;
+  await c.update();
+  assert.equal(c.get("open-hidden-room").hidden, false);
+  await typed(c);
+});
+
+test("a session whose binding is pending keeps the dialog; one that ended closes it", async (t) => {
+  const c = await openConsole(t);
+  const other = {...session, id: "b", member_id: "n", owner_username: "sam"};
+  for (const others of [[], [other]]) {  // Alone, or beside a session that is ready.
+    c.server.workspace = workspace();
+    c.server.workspace.sessions.push(...others);
+    await c.update();
+    await typed(c);
+    c.server.workspace.sessions = others;
+    c.server.workspace.bindings_pending = true;
+    await c.update();
+    assert.equal(c.get("hidden-room-dialog").open, true);
+    assert.equal(c.get("hidden-room-name").value, "Quiet work");
+    assert.equal(c.get("hidden-room-create").disabled, true);
+    c.server.workspace.sessions = [{...session}, ...others];
+    delete c.server.workspace.bindings_pending;
+    await c.update();
+    assert.equal(c.get("hidden-room-create").disabled, false);
+    assert.equal(c.get("hidden-room-name").value, "Quiet work");
+    c.server.workspace.sessions = others;  // The connection is back and the session is not.
+    await c.update();
+    assert.equal(c.get("hidden-room-dialog").open, false);
+    assert.equal(c.get("hidden-room-name").value, "");
+  }
+});
+
 test("a sign-out and another account close the creation dialog and discard its entries", async (t) => {
   const c = await openConsole(t);
   for (const change of [

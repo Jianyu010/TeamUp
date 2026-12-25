@@ -122,7 +122,7 @@ export function hiddenRoomDialog({get, node, renderSessionChoices, request, refr
     const known = workspace().sessions.find(({id}) => id === chooser.value);
     const changed = known?.member_id && (known.member_id !== creator?.member_id ||
       known.owner_username !== creator?.owner_username);
-    const ended = !known && !busy && available();
+    const ended = !known && !busy && available() && workspace().bindings_pending !== true;
     if (changed || ended) return reset();
     const lost = !available() || !selected();
     if (lost === paused) return;

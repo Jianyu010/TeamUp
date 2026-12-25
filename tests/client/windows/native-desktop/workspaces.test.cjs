@@ -46,6 +46,20 @@ test('one inventory merges rooms and namespaces colliding local session IDs',asy
   assert.equal(data.rooms[0].leadership_epoch,2);
   assert.equal(JSON.stringify(data).includes('private-owner'),false);
 });
+test('the merged Workspace says when a session may be missing only for now',async()=>{
+  const {workspaces,snapshots,failures}=setup();
+  const pending=async()=>(await workspaces.workspace()).bindings_pending;
+  assert.equal(await pending(),undefined);
+  snapshots.get('worker').bindings_pending=true;
+  assert.equal(await pending(),true);
+  delete snapshots.get('worker').bindings_pending;
+  Object.assign(snapshots.get('worker').sessions[0],{state:'unavailable',member_id:null});
+  assert.equal(await pending(),true);
+  snapshots.get('worker').sessions=[];
+  assert.equal(await pending(),undefined);
+  failures.add('worker');
+  assert.equal(await pending(),true);
+});
 test('selecting a worker forwards its exact original session and never writes through the lead',async()=>{
   const {workspaces,handler,calls}=setup();const data=await workspaces.workspace();
   const worker=data.sessions.find(s=>s.label==='Worker');

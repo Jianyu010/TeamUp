@@ -1085,7 +1085,7 @@ class ConsoleReader:
                 (membership["session"], room_id): value
                 for (membership, room_id), value in zip(work, observations, strict=True)
             }
-        if require_confirmed_bindings and self._lifecycle and self._lifecycle.console_bindings_pending():
+        if require_confirmed_bindings and self._bindings_pending():
             raise ClientError("unavailable", "Previously active bindings are still reconnecting")
         # Negotiation finishes before the final current-session filter, so a
         # session revoked while another session's discovery is in flight cannot
@@ -1203,7 +1203,16 @@ class ConsoleReader:
         return {**workspace, "sessions": sessions}
 
     async def live_workspace(self, *, directory_deadline: float | None = None) -> dict:
-        return {**self.workspace_with_wake_status(await self.workspace(directory_deadline=directory_deadline)), "expected_actor_supported": True}
+        pending = self._bindings_pending()
+        workspace = await self.workspace(directory_deadline=directory_deadline)
+        listed = {session["id"] for session in workspace["sessions"]}
+        # A binding can be lost or come back during the read, and is then missing in this answer.
+        if pending or self._bindings_pending() or any(session.id not in listed for session in self._sessions()):
+            workspace["bindings_pending"] = True
+        return {**self.workspace_with_wake_status(workspace), "expected_actor_supported": True}
+
+    def _bindings_pending(self) -> bool:
+        return self._lifecycle is not None and self._lifecycle.console_bindings_pending()
 
     async def session_action(
         self, session_id: str, room_id: str | None, membership_id: str | None

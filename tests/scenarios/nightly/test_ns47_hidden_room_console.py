@@ -4,6 +4,7 @@ Contract: docs/modules/client-console.md, "Hidden rooms". A real Server with its
 real Client and a real browser page.
 """
 
+import time
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 
@@ -76,10 +77,32 @@ def test_a_hidden_room_is_managed_with_the_keyboard_and_in_a_narrow_window(ws):
                 page.goto(url)
                 expect(page.locator(OPEN)).to_be_visible()
 
-                # Create: Enter in the account field adds the account and does not create the room.
+                # A connection that is lost for longer than the Client keeps its session listed
+                # leaves the dialog open with what was typed, and usable once it is back.
                 tab_to(page, OPEN)
                 page.keyboard.press("Enter")
                 expect(page.locator("#hidden-room-name")).to_be_focused()
+                page.keyboard.type("Typed before the outage")
+                stack.relay.online.clear()
+                with page.expect_response(
+                    lambda answer: "/api/workspace" in answer.url and answer.json().get("sessions") == [],
+                    timeout=60_000,
+                ):
+                    pass
+                lost = time.monotonic()
+                while time.monotonic() - lost < 16:
+                    expect(page.locator("#hidden-room-dialog")).to_be_visible()
+                    expect(page.locator("#hidden-room-name")).to_have_value("Typed before the outage")
+                    expect(page.locator("#hidden-room-name")).to_be_disabled()
+                    page.wait_for_timeout(500)
+                stack.relay.online.set()
+                expect(page.locator("#hidden-room-name")).to_be_enabled(timeout=60_000)
+                expect(page.locator("#hidden-room-name")).to_have_value("Typed before the outage")
+                expect(page.locator("#hidden-room-connection")).to_have_text("")
+
+                # Create: Enter in the account field adds the account and does not create the room.
+                tab_to(page, "#hidden-room-name", back=True)
+                page.keyboard.press("ControlOrMeta+a")
                 shown = page.locator("#hidden-room-session").evaluate(
                     "item => (item.querySelector('selectedcontent') ?? item.selectedOptions[0]).innerText"
                 )

@@ -682,8 +682,7 @@ const hiddenRooms = hiddenRoomDialog({
   get, node, renderSessionChoices, request: read, refresh, openRoom,
   workspace: () => state.workspace,
   focused: () => state.focused,
-  // After a failed refresh the page holds an empty Workspace that names no capabilities.
-  available: () => !readOnly() && state.workspace.capabilities?.includes("room_settings") === true,
+  available: () => !readOnly() && supports("room_settings"),
 });
 
 const visibleTo = roomVisibleTo({
@@ -1883,7 +1882,7 @@ function applyWorkspace(snapshot, {revalidate = false, background = false} = {})
   let taskRead;
   if (snapshotAuthority(snapshot) !== "authorized") {
     clearCachedViews({keepEntries: connectionLost(snapshot)});
-    state.workspace = {sessions: [], rooms: []};
+    state.workspace = {sessions: [], rooms: [], bindings_pending: connectionLost(snapshot)};
     if (state.page === "room") show("workspace");
     else renderWorkspace();
     return;
@@ -2433,7 +2432,8 @@ async function refresh({poll = false} = {}) {
       setConnection(expire ? "Open a fresh console link" : "Reconnecting…", false);
     }
     clearCachedViews({keepEntries: !expire && !desktop});
-    state.workspace = {sessions:[], rooms:[]};
+    // Nothing was read, so no session is known to have ended.
+    state.workspace = {sessions: [], rooms: [], bindings_pending: true};
     state.chat = null;
     state.room = null;
     show("workspace");
