@@ -1,6 +1,7 @@
 """A burst reuses each pool's connections instead of opening one per request."""
 
 import asyncio
+import time
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
@@ -20,6 +21,11 @@ class LocalServer:
         self.opened = 0
         self.paths = []
         self.answer_seconds = 0.005
+        self.release = asyncio.Event()
+
+    def answer_held(self):
+        """Answer the requests held so far and hold the ones that follow."""
+        self.release.set()
         self.release = asyncio.Event()
 
     async def serve(self, reader, writer):
@@ -60,47 +66,82 @@ async def connected():
             local.release.set()  # A failed test must not leave the server holding requests.
 
 
+class HeldClock:
+    """The event loop's clock, moved only by the test, so a stalled machine expires nothing.
+
+    Every wait limit in the Client's connection pools runs on this clock. So does
+    ``asyncio.sleep``: the server must answer without a delay while the clock is held.
+    """
+
+    def __init__(self, local):
+        loop = asyncio.get_running_loop()
+        self.now = loop.time()
+        loop.time = lambda: self.now
+        local.answer_seconds = 0
+
+    async def advance(self, seconds):
+        await self._settle()  # Waits that are about to begin start before the clock moves.
+        self.now += seconds
+        await self._settle()
+
+    async def _settle(self):
+        for _ in range(20):
+            await asyncio.sleep(0)
+
+
+async def burst(upstream, path, count):
+    """Send requests together. If one fails, end the others before the pools close.
+
+    A request that is still connecting when its pool closes keeps its connection open, and
+    the server would wait for that connection forever instead of showing the failure.
+    """
+    async with asyncio.TaskGroup() as group:
+        tasks = [group.create_task(upstream.request("GET", path, "token")) for _ in range(count)]
+    return [task.result() for task in tasks]
+
+
 async def until(ready):
-    async with asyncio.timeout(20):
-        while not ready():
-            await asyncio.sleep(0.01)
+    give_up = time.monotonic() + 20  # Real time, because a test may hold the loop's clock.
+    while not ready():
+        assert time.monotonic() < give_up, "The requests never got this far"
+        await asyncio.sleep(0)
 
 
 def test_a_stuck_pool_answers_before_the_shortest_caller_gives_up():
     assert _upstream.POOL_WAIT_SECONDS < min(CALL_SECONDS, CONSOLE_REQUEST_SECONDS)
 
 
-def test_a_moving_queue_is_not_cut_off_at_the_wait_limit(monkeypatch):
+def test_a_moving_queue_is_not_cut_off_at_the_wait_limit():
     """The limit restarts whenever a connection frees up, so only a stuck pool reaches it."""
-    monkeypatch.setattr(_upstream, "POOL_WAIT_SECONDS", 3)
 
     async def scenario():
-        async with connected() as (local, upstream):
-            local.release.set()
-            local.answer_seconds = 0.5
-            began = asyncio.get_running_loop().time()
-            await asyncio.gather(
-                *(upstream.request("GET", "/rooms", "token") for _ in range(8 * LIMIT))
-            )
-            assert asyncio.get_running_loop().time() - began > 3.5
+        async with connected() as (local, upstream), asyncio.TaskGroup() as group:
+            clock = HeldClock(local)
+            for _ in range(8 * LIMIT):
+                group.create_task(upstream.request("GET", "/rooms", "token"))
+            # The last requests wait through seven turns, 2.8 times the limit in total.
+            for turn in range(1, 9):
+                await until(lambda turn=turn: len(local.paths) >= turn * LIMIT)
+                await clock.advance(0.4 * _upstream.POOL_WAIT_SECONDS)
+                local.answer_held()
         assert len(local.paths) == 8 * LIMIT
 
     asyncio.run(scenario())
 
 
-def test_a_burst_on_one_pool_reuses_its_connections():
+def test_a_burst_on_one_pool_reuses_its_connections(monkeypatch):
+    # The contract lets a connection idle for over 2 s be replaced, however often the test
+    # machine stalls that long. Rule that out, so every extra connection is a missed reuse.
+    monkeypatch.setattr(_upstream, "IDLE_REUSE_SECONDS", 3600)
+
     async def scenario():
-        burst = 3 * LIMIT
+        count = 3 * LIMIT
         async with connected() as (local, upstream):
             local.release.set()
             for _ in range(4):
                 # One token, so every request lands on the same pool.
-                results = await asyncio.gather(
-                    *(upstream.request("GET", "/rooms", "token") for _ in range(burst))
-                )
-                assert results == [{"ok": True}] * burst
-        # Twice the limit: a pause of over 2 s expires idle connections once.
-        assert local.opened <= 2 * LIMIT, f"{local.opened} connections for {4 * burst} requests"
+                assert await burst(upstream, "/rooms", count) == [{"ok": True}] * count
+        assert local.opened <= LIMIT, f"{local.opened} connections for {4 * count} requests"
 
     asyncio.run(scenario())
 
@@ -114,20 +155,24 @@ def test_a_request_that_never_gets_a_connection_was_not_sent(
     monkeypatch, method, path, code, read_seconds
 ):
     monkeypatch.setattr(_upstream, "SERVER_READ_SECONDS", read_seconds)
-    # Set before connecting. The held requests have connections, so only the late one waits.
-    monkeypatch.setattr(_upstream, "POOL_WAIT_SECONDS", 0.5)
+
+    async def refused(upstream):
+        with pytest.raises(ClientError) as failed:
+            await upstream.request(method, path, "token")
+        return failed.value
 
     async def scenario():
         async with connected() as (local, upstream), asyncio.TaskGroup() as group:
+            clock = HeldClock(local)
             for _ in range(LIMIT):
                 group.create_task(upstream.request("GET", "/held", "token"))
             await until(lambda: len(local.paths) == LIMIT)
-            with pytest.raises(ClientError) as failed:
-                async with asyncio.timeout(5):
-                    await upstream.request(method, path, "token")
+            late = group.create_task(refused(upstream))
+            await clock.advance(_upstream.POOL_WAIT_SECONDS)
+            assert late.done(), "The request still waits after the limit"
             local.release.set()
-        assert failed.value.code == code
-        assert isinstance(failed.value, _upstream.NoTurn) == (method == "GET")
+        assert late.result().code == code
+        assert isinstance(late.result(), _upstream.NoTurn) == (method == "GET")
         assert local.paths == ["/v1/held"] * LIMIT
 
     asyncio.run(scenario())
@@ -146,9 +191,7 @@ def test_cancelled_requests_free_their_connections():
             await asyncio.gather(*tasks, return_exceptions=True)
             local.release.set()
             async with asyncio.timeout(20):
-                await asyncio.gather(
-                    *(upstream.request("GET", "/after", "token") for _ in range(2 * LIMIT))
-                )
+                await burst(upstream, "/after", 2 * LIMIT)
         assert local.paths.count("/v1/after") == 2 * LIMIT
 
     asyncio.run(scenario())
