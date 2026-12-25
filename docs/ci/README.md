@@ -199,18 +199,19 @@ Results and statistics are published to the `ci-data` branch. GitHub Pages serve
 
 ### Job time limits
 
-A job that runs out of time reports as cancelled and blocks the gate, so it looks like a flaky check. The daily `Dashboard` run therefore compares how long each job ran the day before (UTC) with that job's own `timeout-minutes`, and shows a warning on the run and a table in its job summary for every job that reached 70 percent. When a job is listed there, split it rather than raise the limit. This is a report only: it never fails a run, the gate does not read it, and it is not published to `ci-data` or the pages.
+A job that runs out of time reports as cancelled and blocks the gate, so it looks like a flaky check. The daily `Dashboard` run therefore has a job, `Job Time Limits`, that compares the test jobs of the day before (UTC) with their own `timeout-minutes`. It covers `pr.yml`, `nightly.yml` and `weekly.yml`. A job that reached 70 percent gets a warning on the run and comes first in the table of the job summary. Split such a job rather than raise its limit. This is a report only: it never fails a run, the gate does not read it, and it is not published to `ci-data` or the pages.
 
-- The limits come from the workflow files on `main`. A job without `timeout-minutes` has GitHub's 360 minutes. Durations from a pull request that changes a limit are compared with the limit on `main`.
-- Only job limits are compared. A step with its own shorter `timeout-minutes` can run out of time while its job is still below 70 percent.
-- Every attempt of a run counts. A cancelled job that ran for its whole limit is shown as cancelled at its limit. The linked job page says whether the limit was the reason or, rarely, a newer run. One that was cancelled below 70 percent is unknown, because nobody knows how long it would have run.
-- Unknown is never shown as fine. It covers jobs that had not finished, times or limits that cannot be read, job names that no workflow on `main` has, and runs that could not be read.
+- **It reads a sample.** Each workflow has at most 50 runs read, because the merge gate uses the same hourly API quota. Re-runs come first, then the runs whose wall time is nearest to the workflow's longest job limit: shorter runs ended early, and much longer ones mostly waited for runners. Every row says how many of the day's runs were read. The status is `under 70%` only when all of them were read and every one of the job's times is known; otherwise it is `highest seen`, and a slower run may exist.
+- **It skips the day** with a notice when fewer than 500 API calls are left in the hour.
+- **The limits come from the workflow files on `main`.** A job without `timeout-minutes` has GitHub's 360 minutes. A job name or limit it does not understand is `unknown limit`; that includes matrix jobs and jobs that only a pull request adds.
+- **`cancelled at its limit`** means that the job was cancelled after its whole limit. The linked job page says whether the limit was the reason or, rarely, a newer run.
+- **Step limits are not compared.** A step can run out of its own time while its job is below 70 percent.
 
-Run it for any day with a token that can read Actions.
+Run it for any day with a token that can read Actions. The table goes to the file in `GITHUB_STEP_SUMMARY`.
 
 ```bash
 GITHUB_REPOSITORY=Jianyu010/TeamUp GITHUB_TOKEN=$(gh auth token) \
-  python3 -m scripts.ci.job_limits --date 2026-12-24
+  GITHUB_STEP_SUMMARY=job-limits.md python3 -m scripts.ci.job_limits --date 2026-12-24
 ```
 
 ## Labels

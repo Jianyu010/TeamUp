@@ -2,7 +2,7 @@
 # PRs, releases, traffic) to data/repo.jsonl and of CI health (pass rates per workflow, merges)
 # to data/ci.jsonl on the ci-data branch, and the static pages from
 # dashboards/site/ synced to that branch's root, which GitHub Pages serves. The daily run also
-# warns about jobs that come close to their own time limit, in its job summary only.
+# warns, in a job of its own, about test jobs that come close to their time limit.
 #
 # Dispatched daily by gate-tick.yml (09:30 Asia/Shanghai) and on every push to main that changes
 # the pages. Runs main's scripts only, on a trusted runner.
@@ -42,7 +42,7 @@ jobs:
             -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
             -o "$RUNNER_TEMP/tree.tar.gz" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA"
           tar -xzf "$RUNNER_TEMP/tree.tar.gz" -C "$GITHUB_WORKSPACE" --strip-components=1 --no-same-owner \
-            --wildcards '*/scripts/ci/*' '*/.github/ci/*' '*/.github/workflows/*' '*/dashboards/site/*'
+            --wildcards '*/scripts/ci/*' '*/.github/ci/*' '*/dashboards/site/*'
           rm -f "$RUNNER_TEMP/tree.tar.gz"
       - name: Repository statistics
         if: ${{ github.event_name == 'workflow_dispatch' }}
@@ -68,11 +68,30 @@ jobs:
             python3 -E -s -m scripts.ci.results publish --kind ci ci.json
           fi
           python3 -E -s -m scripts.ci.results sync-site dashboards/site
-      # Last, and never a failure: a report on yesterday's jobs must not cost the published data.
-      - name: Job time limits
-        if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' }}
-        continue-on-error: true
-        timeout-minutes: 5
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
+
+  # A report on yesterday's test jobs (docs/ci/README.md, "Job time limits"). Its own job, so it has
+  # no write token and cannot delay or fail the publishing.
+  job-limits:
+    name: Job Time Limits
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 7
+    continue-on-error: true
+    permissions:
+      actions: read # runs and jobs of the test workflows
+    env:
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - name: Fetch main's scripts and workflow files (API tarball)
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          curl -sSfL --connect-timeout 10 --max-time 60 --retry 1 \
+            -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github+json" \
+            -o "$RUNNER_TEMP/tree.tar.gz" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA"
+          mkdir "$RUNNER_TEMP/tree"
+          tar -xzf "$RUNNER_TEMP/tree.tar.gz" -C "$RUNNER_TEMP/tree" --strip-components=1 --no-same-owner \
+            --wildcards '*/scripts/ci/*' '*/.github/ci/*' '*/.github/workflows/*'
+      - name: Compare
+        working-directory: ${{ runner.temp }}/tree
         run: python3 -E -s -m scripts.ci.job_limits
