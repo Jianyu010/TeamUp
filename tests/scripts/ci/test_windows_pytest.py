@@ -540,7 +540,12 @@ def children(tmp_path):
     ids=["test", "collection"],
 )
 def test_a_child_that_outlives_pytest_does_not_hold_the_step(tmp_path, body, shown):
-    """It inherits pytest's capture file, not the step's pipe, so ``tee`` ends with pytest."""
+    """It inherits pytest's capture file, not the step's pipe, so ``tee`` ends with pytest.
+
+    That holds for the default capture only. A child started with ``-s``, ``--capture=sys`` or
+    ``capfd.disabled()``, or while pytest exits, keeps the pipe, and the step then fails at its
+    5-minute limit. No test does that today.
+    """
     policy = _suite(tmp_path, CHILD + body, [f"{LISTED}::test_a"])
     # Reading to the end of the output, as the step's tee does.
     result = subprocess.run(

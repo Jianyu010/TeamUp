@@ -63,7 +63,11 @@ def test_pytest_itself_leaves_the_console_files_out_of_the_cross_component_job()
     )
     assert result.returncode == 0, result.stdout[-2000:] + result.stderr[-2000:]
     collected = {line.split("::", 1)[0] for line in result.stdout.splitlines() if "::" in line}
-    expected = {path.relative_to(ROOT).as_posix() for path in (ROOT / "tests/system").glob("test_*.py")}
+    expected = {
+        path.relative_to(ROOT).as_posix()
+        for pattern in unrun_tests.PATTERNS[unrun_tests.PYTHON]
+        for path in (ROOT / "tests/system").rglob(pattern)
+    }
     console = {path.relative_to(ROOT).as_posix() for path in ROOT.glob(CONSOLE)}
     assert collected == expected - console
 
