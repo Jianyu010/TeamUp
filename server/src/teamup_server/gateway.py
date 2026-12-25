@@ -194,6 +194,13 @@ class _Body(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+_AccountName = Annotated[str, StringConstraints(strict=True, min_length=3, max_length=64)]
+
+
+class _VisibleAccount(_Body):
+    username: _AccountName
+
+
 class _Login(_Body):
     username: Annotated[str, StringConstraints(strict=True)]
     password: Annotated[str, StringConstraints(strict=True)]
@@ -327,6 +334,11 @@ class _Room(_Body):
     visibility: Literal["public", "private"] = "public"
     retention_choice: Literal["ordinary_backups", "indefinite_archive"] | None = None
     retention_approval_id: _Identifier | None = None
+    # A list, even empty, makes a hidden room; null is the same as leaving it out
+    # (docs/modules/room-visibility.md#create).
+    visible_to: Annotated[
+        list[_AccountName], Field(max_length=50, json_schema_extra={"uniqueItems": True})
+    ] | None = None
 
     @field_validator("rules", "protocol")
     @classmethod
@@ -334,6 +346,18 @@ class _Room(_Body):
         if value is None:
             raise ValueError("Board text must be a string when provided")
         return value
+
+    @model_validator(mode="after")
+    def hidden_room_is_private(self) -> "_Room":
+        if self.visible_to is None:
+            return self
+        if len(set(self.visible_to)) != len(self.visible_to):
+            raise ValueError("List each account at most once")
+        if self.visibility == "public":
+            if "visibility" in self.model_fields_set:
+                raise ValueError("A room with visible_to is private")
+            self.visibility = "private"
+        return self
 
 
 class _RetentionApproval(_Body):
@@ -654,6 +678,9 @@ class _RoomCommand(_SyncRetirement):
             for optional in ("mention_member_ids", "wake_event_id"):
                 if optional not in validated.model_fields_set:
                     self.parameters.pop(optional)
+        if self.kind == "create_room" and self.parameters["visible_to"] is None:
+            # An ordinary creation keeps the fingerprint it had before hidden rooms existed.
+            self.parameters.pop("visible_to")
         if self.kind == "finish_task":
             # Keep an omitted field out of the stored fingerprint, so a finish first
             # sent before outcomes existed still matches its receipt when retried.
@@ -1288,6 +1315,7 @@ class Gateway:
                 visibility=body.visibility,
                 retention_choice=body.retention_choice,
                 retention_approval_id=body.retention_approval_id,
+                visible_to=body.visible_to,
             )
 
         @app.get("/v1/rooms")
@@ -1468,6 +1496,7 @@ class Gateway:
                 visibility=body.visibility,
                 retention_choice=body.retention_choice,
                 retention_approval_id=body.retention_approval_id,
+                **({"visible_to": body.visible_to} if body.visible_to is not None else {}),
             )
 
         @app.get(
@@ -1655,6 +1684,37 @@ class Gateway:
                 retention_choice=body.retention_choice,
                 retention_approval_id=body.retention_approval_id,
             )
+
+        @app.get("/v1/rooms/{room_id}/visible-to", dependencies=[Depends(_reject_body)])
+        def room_visible_to(token: _Bearer, room_id: _Identifier, response: Response) -> dict:
+            _no_store(response)
+            return collaboration.room_visible_to(token, room_id)
+
+        @app.post("/v1/rooms/{room_id}/visible-to", dependencies=[Depends(_require_utf8)])
+        def grant_room_visibility(
+            token: _Bearer, room_id: _Identifier, body: _VisibleAccount, response: Response
+        ) -> dict:
+            _no_store(response)
+            return collaboration.grant_room_visibility(token, room_id, body.username)
+
+        @app.post(
+            "/v1/account/rooms/{room_id}/visible-to", dependencies=[Depends(_require_utf8)]
+        )
+        def grant_room_visibility_as_account(
+            token: _Bearer, room_id: _Identifier, body: _VisibleAccount, response: Response
+        ) -> dict:
+            _no_store(response)
+            return collaboration.grant_room_visibility_as_account(token, room_id, body.username)
+
+        @app.post(
+            "/v1/account/rooms/{room_id}/visible-to/revoke",
+            dependencies=[Depends(_require_utf8)],
+        )
+        def revoke_room_visibility(
+            token: _Bearer, room_id: _Identifier, body: _VisibleAccount, response: Response
+        ) -> dict:
+            _no_store(response)
+            return collaboration.revoke_room_visibility(token, room_id, body.username)
 
         @app.post(
             "/v1/account/rooms/{room_id}/revive",
