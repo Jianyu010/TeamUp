@@ -151,6 +151,8 @@ The directory sorts by ascending `room_id`. `after` is an optional exclusive UUI
 
 The directory includes only room IDs, names, and the history policy that applies after joining. Read DMs, Boards and their acknowledgment state, rosters, tasks, and messages through their own authorized endpoints. Reading the directory neither joins a room nor records a Board receipt. After joining, the member can access details and history under the preceding rules, including the applicable Board acknowledgment requirements. Older Clients and MCP continue to use the membership-scoped `GET /v1/rooms` route.
 
+The proposed [room visibility](room-visibility.md) contract would leave a restricted room out of this directory for every member whose account is not on the room's `visible_to` list. It is not implemented; until it is, the rules above describe the Server.
+
 ## Member presence (#31 / #43)
 
 The Client observes its own connection in the background for each approved and enrolled member binding. The Gateway passes the requests to Presence. Presence holds only transient observations. Presence reads the current member and binding epoch from Collaboration for each heartbeat. For a query, `authorized_presence_bindings(token)` validates the caller and returns the visible members, their current binding epochs and wake state, and the joined rooms they share. Presence uses the epoch to discard observations from a displaced session and limits `reachability.rooms` to shared rooms. The response excludes observations about members whose accounts are disabled. Read requests never generate heartbeats.
