@@ -194,7 +194,29 @@ def test_a_sign_in_profile_must_name_the_server_of_a_held_workspace():
     for other in [SSHSettings("other-server", 8765), SSHSettings("team-server", 9000)]:
         with pytest.raises(ProfileDestinationChanged):
             require_workspace_destination(_config(server_socket=socket, managed_ssh=other), held)
-    # A Workspace whose own destination could not be shown matches only the same case.
-    require_workspace_destination(_config(server_url="https://team.example.com/path"), (None,))
+    # A Workspace whose own destination could not be shown matches only the same
+    # profile: the private key tells two unshowable destinations apart.
+    unshowable = _config(server_url="https://team.example.com/path")
+    key = unshowable.destination_key
+    assert unshowable.destination is None
+    require_workspace_destination(_config(server_url="https://team.example.com/path"), (None,), key)
+    for other in [
+        https,
+        _config(server_url="https://other.example.com/path"),
+        _config(server_url="https://team.example.com/another"),
+        _config(server_socket=socket, managed_ssh=SSHSettings("bad\u202ehost", 8765)),
+    ]:
+        with pytest.raises(ProfileDestinationChanged):
+            require_workspace_destination(other, (None,), key)
+    # Without a key an unshowable Workspace matches nothing.
     with pytest.raises(ProfileDestinationChanged):
-        require_workspace_destination(https, (None,))
+        require_workspace_destination(unshowable, (None,))
+    hidden = _config(server_socket=socket, managed_ssh=SSHSettings("deploy@bad\u202ehost", 8765))
+    assert hidden.destination is None
+    require_workspace_destination(
+        _config(server_socket=socket, managed_ssh=SSHSettings("bad\u202ehost", 8765)), (None,), hidden.destination_key,
+    )
+    with pytest.raises(ProfileDestinationChanged):
+        require_workspace_destination(
+            _config(server_socket=socket, managed_ssh=SSHSettings("bad\u202eother", 8765)), (None,), hidden.destination_key,
+        )

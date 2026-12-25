@@ -150,6 +150,24 @@ test("the panel stays while hovered or focused, and a click pins and unpins it",
   assert.equal(panel.hidden, true);
 });
 
+test("a click that closes the panel keeps it closed through the next answer", async () => {
+  const {group, button, panel, settle, setStatus} = fixture();
+  await settle();
+  // Focus is on the button and the pointer is over the group, as after a real click.
+  group.fire("mouseenter");
+  button.fire("focus");
+  button.fire("click");
+  assert.equal(panel.hidden, false);
+  button.fire("click");
+  assert.equal(panel.hidden, true);
+  setStatus("Disconnected");
+  await settle();
+  assert.equal(panel.hidden, true, "a status change reopened a panel the user closed");
+  // The next click opens it again.
+  button.fire("click");
+  assert.equal(panel.hidden, false);
+});
+
 test("Escape hides the panel, keeps focus and does not reopen on the next answer", async () => {
   const {root, group, button, panel, settle, setStatus} = fixture();
   await settle();

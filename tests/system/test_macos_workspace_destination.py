@@ -181,14 +181,29 @@ def test_a_saved_workspace_opened_offline_keeps_its_server_through_a_profile_edi
             assert await destination(desktop) == shown(A)
 
             # A profile edit does not relabel the Workspace on screen, and sign-in is refused.
+            saved = desk.profile.read_text()
             desk.point_at(B)
             assert await destination(desktop) == shown(A)
             desk.online = True
-            refused = await desktop.post("/api/login", json={"username": "alice", "password": PASSWORD})
-            assert (refused.status_code, refused.json()) == (409, {"state": "profile_unavailable"})
-            assert desk.logins == [A]
-            assert await destination(desktop) == shown(A)
-            # The saved Workspace survives the refusal.
-            assert (await workspace(desktop, **offline))["connection"] != "live"
+            # With or without the Workspace's remember_scope and its offline grant,
+            # which is what the Console's own sign-in form sends.
+            for carried, grant_header in [({}, {}), ({"remember_scope": scope, "remember_offline": True}, offline)]:
+                refused = await desktop.post(
+                    "/api/login", json={"username": "alice", "password": PASSWORD, **carried}, headers=grant_header,
+                )
+                assert (refused.status_code, refused.json()) == (409, {"state": "profile_unavailable"})
+                assert desk.logins == [A]
+                assert await destination(desktop) == shown(A)
+                # The saved Workspace survives the refusal.
+                assert (await workspace(desktop, **offline))["connection"] != "live"
+
+            # With the profile naming the Workspace's Server again, that sign-in works there.
+            desk.profile.write_text(saved)
+            again = await desktop.post(
+                "/api/login", json={"username": "alice", "password": PASSWORD, "remember_scope": scope, "remember_offline": True},
+                headers=offline,
+            )
+            assert again.status_code == 200, again.text
+            assert desk.logins == [A, A]
 
     run(tmp_path, monkeypatch, scenario)

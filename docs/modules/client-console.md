@@ -638,7 +638,11 @@ to its configured Server. While a Workspace is held or shown, a sign-in whose
 re-read profile has a different destination is refused with the existing
 `profile_unavailable` (HTTP 409) before anything is sent to any Server, with or
 without `remember_scope`. The comparison is of the two destination objects
-above, made by the profile's owner on the same read sign-in uses. The refusal
+above, made by the profile's owner on the same read sign-in uses, before any
+other check of that profile. Two destinations that are both withheld (null)
+are not taken for the same Server: the owner also compares what the destination
+is derived from, the configured URL or the SSH host and TeamUp port, which
+stays inside the Client. The refusal
 changes nothing: the Workspace, its offline admission and the profile file stay
 as they are, and the same sign-in succeeds once the profile names the
 Workspace's Server again.
@@ -648,10 +652,12 @@ private profile file was edited in place under a running Client that holds a
 Workspace, which no product flow does: Settings relaunches the app to change a
 connection. To use the edited profile, restart the app (or the Client); it then
 loads that profile and, having no Workspace for it, shows and signs in to the
-new Server. The two older refusals are unchanged and are checked first: a
-managed profile, or a caller's `remember_scope`, whose transport changed also
-answers `profile_unavailable`, and that one still forgets the offline
-admission the caller presented.
+new Server. The two older refusals are unchanged and are checked next, for a
+change that keeps the destination (an SSH user, SSH port or key, a private
+socket): a managed profile, or a caller's `remember_scope`, whose transport
+changed also answers `profile_unavailable`, and that one still forgets the
+offline admission the caller presented. A sign-in made with no Workspace held
+reaches only these two.
 
 One narrow limit remains, with no Workspace: the profile file can change
 between the panel's last read and the sign-in request that follows it. The
@@ -700,7 +706,9 @@ from the exact Console origin. The bridge always answers HTTP 200:
   host with a percent-encoded character or a space (`a%40b`, `a b`). One form is looser: a host with non-ASCII letters is
   passed through as the Client wrote it, without normalization.
 - `reason` is present only when `destination` is null:
-  `setup_required` (the profile does not exist yet), `client_unavailable` (the
+  `setup_required` (the profile does not exist yet; only the macOS host has
+  this state, and the WSL host answers `client_unavailable` until its Client
+  runs), `client_unavailable` (the
   local Client could not be started or reached), `unauthorized` (a running
   Client answered HTTP 401 or 403: it no longer accepts this window's launch
   credential), `unsupported` (an older
@@ -804,7 +812,8 @@ Workspace opened offline exist only on the macOS Workspace Client
 `tests/system/test_macos_workspace_destination.py` drives that Client for real
 in both states: the typed sign-in after a profile edit is refused with nothing
 sent and accepted once the file is restored, and a saved Workspace opened
-offline keeps its Server. Those two tests carry the `macos` marker, so
+offline keeps its Server and its admission when the sign-in carries its
+`remember_scope` and offline grant, as the Console's form does. Those two tests carry the `macos` marker, so
 automated CI deselects them and they are run locally on a Mac
 ([CI contract](../ci/contract.md#deployment-scenarios)).
 `settings.test.cjs`

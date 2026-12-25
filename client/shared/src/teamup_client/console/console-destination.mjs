@@ -161,6 +161,8 @@ export function destinationPanel({read, group, button, panel, status, create, ob
   });
   button.addEventListener("click", () => {
     if (pinned) {
+      // Closed on purpose: a refresh must not reopen it while focus or the pointer stays.
+      dismissed = true;
       pinned = false;
       show(false);
     } else {

@@ -275,6 +275,8 @@ async def _serve(path, *, console=False, desktop=False, ssh_provider=None, allow
             # replaced only by a sign-in that succeeds. With none: the profile as it
             # is now, read the way sign-in reads it, or nothing when it cannot be read.
             served_destination = [config.destination]
+            # Private: tells apart two destinations that are not fit to show.
+            served_key = [config.destination_key]
 
             def current_destination():
                 try:
@@ -316,14 +318,15 @@ async def _serve(path, *, console=False, desktop=False, ssh_provider=None, allow
 
                 async def sign_in(username, password, remember_scope, workspace_destination=None):
                     profile = read_locked_profile(path, config.socket_path)
+                    # The Console holds a Workspace: its sign-in goes to that Workspace's
+                    # Server or nowhere. The file was edited under a running Client;
+                    # a restart loads the edited profile (#573). This is checked first,
+                    # so the refusal forgets nothing, with or without a remember_scope.
+                    require_workspace_destination(profile[0], workspace_destination, served_key[0])
                     if remember_scope is not None and profile[0].remember_scope != remember_scope:
                         raise ConfigError("Server transport changed before sign-in")
                     if connection is not None and profile[0].remember_scope != config.remember_scope:
                         raise ConfigError("Server transport changed before sign-in")
-                    # The Console holds a Workspace: its sign-in goes to that Workspace's
-                    # Server or nowhere. The file was edited under a running Client;
-                    # a restart loads the edited profile (#573).
-                    require_workspace_destination(profile[0], workspace_destination)
                     async with connect(profile[0], transport_ready=transport_ready) as upstream:
                         if offline_cache is not None:
                             async with AsyncExitStack() as replacement:
@@ -353,6 +356,7 @@ async def _serve(path, *, console=False, desktop=False, ssh_provider=None, allow
                                 )
                                 activation.push_async_exit(replacement.pop_all())
                                 served_destination[0] = updated.destination
+                                served_key[0] = updated.destination_key
                                 return reader, updated.remember_scope, updated.account_token, owner
                         updated = await sign_in_profile(path, profile, upstream.login, username, password)
                     await activation.aclose()
@@ -365,6 +369,7 @@ async def _serve(path, *, console=False, desktop=False, ssh_provider=None, allow
                         transport_ready=transport_ready, profile_path=path,
                     )
                     served_destination[0] = updated.destination
+                    served_key[0] = updated.destination_key
                     return reader, updated.remember_scope
 
                 reader = None if needs_login else await _activate_client(

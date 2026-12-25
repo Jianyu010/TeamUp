@@ -30,15 +30,25 @@ class ProfileDestinationChanged(ConfigError):
     """The profile now names another Server than the Workspace this Client holds (#573)."""
 
 
-def require_workspace_destination(config, held):
+def require_workspace_destination(config, held, held_key=None):
     """Refuse a sign-in profile that names another Server than a held Workspace.
 
     ``held`` is None when the Console holds no Workspace, else a one-item tuple
     with that Workspace's destination. The comparison is of what
     ``ClientConfig.destination`` reports, so a change the panel cannot show (an
     SSH user or key, a CA file) is not a change of destination.
+
+    A destination that is not fit to show is None, and two different Servers
+    can both be None. Those are told apart by ``held_key``, the held profile's
+    ``destination_key``, which stays inside the Client. Without a key, an
+    unshowable held destination matches nothing.
     """
-    if held is not None and config.destination != held[0]:
+    if held is None:
+        return
+    same = config.destination == held[0]
+    if same and held[0] is None:
+        same = held_key is not None and config.destination_key == held_key
+    if not same:
         raise ProfileDestinationChanged("Server destination changed under a held Workspace")
 
 
@@ -125,6 +135,19 @@ class ClientConfig:
         if self.server_socket is not None:
             result["private_socket"] = True
         return result
+
+
+    @property
+    def destination_key(self) -> tuple:
+        """What ``destination`` is derived from, for comparison only (#573).
+
+        It tells apart two profiles whose destination is not fit to show. It
+        holds the configured URL as written, so it is private: never send it
+        to a Console, a host or a log.
+        """
+        if self.managed_ssh is not None:
+            return ("ssh", self.managed_ssh.host.rpartition("@")[2], self.managed_ssh.remote_port)
+        return ("url", self.server_url, self.server_socket is not None)
 
 
 DESTINATION_TEXT_LIMIT = 300
