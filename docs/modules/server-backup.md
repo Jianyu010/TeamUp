@@ -63,10 +63,15 @@ This section states only how backup, restore and migration fit that policy.
      `icacls D:\ /grant "*S-1-5-18:(OI)(CI)F"` (SYSTEM),
      `icacls D:\ /grant "*S-1-5-32-544:(OI)(CI)F"` (Administrators), and
      `icacls D:\ /grant "*<SID of the Server's account>:(OI)(CI)RX"`, because
-     the Server runs unelevated and must be able to read the root;
-     `whoami /user`, run as that account, prints its SID. Then run
+     the Server runs unelevated and must be able to read the root. This last
+     grant is inherited by what is on the drive, and you need it only when no
+     remaining entry, such as read access for Users, already lets that account
+     read the root. `whoami /user`, run as that account, prints its SID. Then run
      `icacls D:\ /remove:g "*<refused SID>"`.
 
+  Steps 2 and 3 are written for a drive root only. When another parent folder
+  is refused, move the Server's folder, or change that folder's owner as
+  described below; an entry it inherits cannot be removed on the folder itself.
   Accounts are written as SIDs because their names differ between language
   editions of Windows. `icacls` needs a `*` in front of a SID, also in front of
   one that `verify` printed.

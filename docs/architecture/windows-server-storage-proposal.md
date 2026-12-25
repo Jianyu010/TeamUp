@@ -297,7 +297,9 @@ the owner. The operator's remedies, safest first:
    granted first: full control for `SYSTEM` and `Administrators`, and read and
    execute for the account the Server runs as, which has to read the owner and
    entries of the root and does not hold the rights of `Administrators` when it
-   runs unelevated. The guide gives the commands.
+   runs unelevated. That read grant is inheritable, so it also reaches what is
+   on the drive, and it is needed only when no remaining entry, such as read
+   for `Users`, already lets that account read the root. The guide gives the commands.
 
 Accounts are given as SIDs, because their names differ between language
 editions of Windows; `icacls` takes a SID with a leading `*`. TeamUp never
@@ -350,7 +352,9 @@ guide's steps for removing the account's right. When the folder is a root that
 was held to the full ancestor rule because it is not known to be a volume, the
 sentence differs: it says so, asks for a path with the drive letter of a local
 volume, and says not to change the permissions of that root. The entry it
-names may be one that Windows itself puts on every system drive. That call may ask a domain controller about a
+names may be one that Windows itself puts on every system drive. When Windows
+did not answer whether a root is a volume, the line says so and gives the
+Windows error number. That call may ask a domain controller about a
 domain account, so it is made only while one of these two commands builds its
 error line, never while the Server checks storage. For example
 `private_path_acl_unsafe: folder C:\Data can be changed by S-1-5-4 (NT AUTHORITY\INTERACTIVE). Move the storage to a folder whose parents all pass. Removing that account's right instead can lock others out of the folder; read docs/modules/server-backup.md first.`
