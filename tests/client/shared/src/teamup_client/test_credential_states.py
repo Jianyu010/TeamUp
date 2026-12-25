@@ -4,8 +4,7 @@ The Client side is the real store and the real ``BindingManager``. The Server si
 stand-in, which the last test compares with the real Server core request by request. The walk
 visits states breadth first and drives every event from each of them.
 
-Outside the walk: static bindings, a signed-in Console (which also compares the account), disabled
-accounts, removed installations, a second session of the same Client, cooldowns that end, requests
+Outside the walk: static bindings, disabled accounts, restored Servers, removed installations, a second session of the same Client, cooldowns that end, requests
 at the same time, and stores written by older Clients. test_credential_servers.py has some of them.
 """
 
@@ -23,6 +22,7 @@ from teamup_client._bindings import BindingManager, server_moved
 from teamup_client._config import Binding, ClientConfig, Install
 from teamup_client._connection import SSHSettings
 from teamup_client._notices import _credential_id, binding_scope, open_store
+from teamup_client._session_lifecycle import SessionLifecycle
 from teamup_client.ipc import ClientError
 from teamup_core.collaboration import Collaboration, CollaborationError
 
@@ -160,8 +160,10 @@ class Network:
 
     def __init__(self, world):
         self.world, self.lose, self.down, self.left = world, None, None, 0
+        self.log = []
 
     async def request(self, method, path, token=None, *, query=None, body=None, member_auth=True):
+        self.log.append((method, path))
         self.world.sent({token, (body or {}).get("member_token")})
         if self.down:
             if self.left == 0:
@@ -189,6 +191,8 @@ class Network:
                 "binding_pinned": None,  # As from before pins, so each check asks to record it.
             }
 
+        if path == "/auth/capabilities":
+            return {"owner_id": token}
         if path == "/members/me":
             return profile(place.me(token))
         if path == "/members/me/displacement":
@@ -235,7 +239,9 @@ class Network:
 class World:
     """One session, its Client's store, two Servers, their addresses and three owners."""
 
-    def __init__(self, directory, store, monkeypatch):
+    def __init__(self, directory, store, monkeypatch, console):
+        self.console = console  # A signed-in Console also compares the account.
+
         def address(host, **ssh):
             return ClientConfig(
                 "http://127.0.0.1:8765", directory / "client.sock", None, FIRST, (), None,
@@ -297,24 +303,15 @@ class World:
             pass
 
         self.manager = BindingManager(
-            self.config, self.network, self.store, SimpleNamespace(show=show), {"codex": object()}
+            self.config, self.network, self.store, SimpleNamespace(show=show), {"codex": object()},
+            signed_in_console=self.console,
         )
+        self.check = SessionLifecycle(self.manager, self.network, self.store).sync_retirement
         self.manager.set_lifecycle_callbacks(
             start_session=lambda s: None, stop_session=lambda s: None,
             invalidate_binding=lambda s: None, invalidate_rooms=lambda s, r: None,
             sync_retirement=self.check,
         )
-
-    async def check(self, session):
-        """As the coordinator does it: only the session's own credential is asked about."""
-        try:
-            receipt = await self.network.request(
-                "GET", "/members/me/retirement", session.binding.member_token
-            )
-        except ClientError:
-            return False
-        self.manager.archive_session(session, receipt)
-        return True
 
     @property
     def session(self):
@@ -526,88 +523,95 @@ class World:
         assert refused.value.code == error
         assert (repr(server()), self.store._db.total_changes) == (before, changes)
 
+    async def check_failures(self):
+        """The Server goes away before any request of the release, or refuses the account."""
+        saved = self.save()
+        with suppress(ClientError):
+            await self.release()
+        methods = [method for method, _ in self.network.log]
+        last = methods.index("POST") + 1 if "POST" in methods else len(methods)
+        self.load(saved)
+        for down, count in ("unavailable", last), ("unauthorized", 1):
+            for answered in range(count):
+                self.start()
+                self.network.down, self.network.left = down, answered
+                await self.unchanged(down)
+        self.start()
+
+    async def works(self, members):
+        """The agent works with one of these, once its account is signed in where that matters."""
+        pending = self.session.pending_bind
+        first = pending and self.place.by(pending[1])  # An unanswered connection goes first.
+        member = first if first in members else self.place.by(self.session.binding.member_token)
+        assert member in members
+        if self.console:
+            self.owner = self.place.members[member][4]
+            self.start()
+        await self.manager.register(self.session, PROFILE)
+        assert self.session.member_id == member
+
     async def check_owner(self, reconnect):
-        place, session = self.place, self.session
         if self.owner == KEY:
             return await self.unchanged("unauthorized")
+        await self.check_failures()
+        place, session = self.place, self.session
         members = {m: list(row) for m, row in place.members.items()}
         held = place.held(IDENTITY, self.owner)
-        in_use = [session.pending_bind[1]] if session.pending_bind else []
+        in_use = {session.pending_bind[1]} if session.pending_bind else set()
         if session.withheld or not session.unbound and session.displaced_info is None:
-            in_use.append(session.binding.member_token)
-        in_use = list(dict.fromkeys(in_use))
-        # The Server goes away before each request of the release; or the account has no authority.
-        asked, active = 1, held is not None and held not in place.retired
-        for token in in_use:
-            member = place.by(token)
-            asked += 1 if member not in {None, *place.retired} else 2
-            if member in place.retired or member not in {None, held}:
-                active = False  # It ends here.
-                break
-        for self.network.down, last in ("unavailable", asked + active), ("unauthorized", 1):
-            for answered in range(last):
-                self.network.left = answered
-                await self.unchanged(self.network.down)
-        self.network.down = None
-        working = {place.by(token) for token in in_use} - {None, held} - place.retired
-        if working:  # Another owner's member: this account may not cut the agent off from it.
+            in_use.add(session.binding.member_token)
+        found = {place.by(token) for token in in_use} - {None}
+        theirs = found - place.retired - {held}
+        gone = held in place.retired  # The Server never frees such a place.
+        if theirs and (held is None or gone):
+            # This account may not cut the agent off from another owner's member.
             await self.unchanged("not_found")
-            if session.pending_bind and session.pending_bind[1] in place.ended:
-                # Its next call finds that its last connection has ended, as before the release.
-                if place.ended[session.pending_bind[1]][2] == "displaced":
-                    with pytest.raises(ClientError) as refused:
-                        await self.manager.register(session, PROFILE)
-                    assert refused.value.code == "binding_displaced"
-                return None
-            if reconnect and held is not None:  # A refused connection does not end it either.
+            if reconnect and gone:  # A refused connection does not end it either.
                 with suppress(ClientError):
                     await self.manager.connect_binding(
                         session, place.member(1), self.check,
                         owner=True, force=True, owner_override=True,
                     )
                 assert self.session is session
-            await self.manager.register(session, PROFILE)
-            assert session.member_id in {held, *working}  # An unanswered connection goes first.
-            return None
-        ended = any(place.by(token) in place.retired for token in in_use)
-        if ended or held in place.retired:  # The Server never frees the place.
-            if ended:
-                with pytest.raises(ClientError) as refused:
-                    await self.release()
-                assert refused.value.code == "member_retired"
-                assert self.session is None
-            else:
-                assert (await self.release())["released"] is False
-                target = next((m for m, r in members.items() if r[4] == self.owner and r[0] is None
-                               and m not in place.retired), None)
-                with pytest.raises(ClientError) as refused:
-                    if reconnect and target:
-                        await self.manager.connect_binding(session, target, self.check)
-                    else:
-                        await self.manager.register(session, PROFILE)
-                assert refused.value.code == "member_retired"
-            assert place.members == members
-            return None
-        receipt = await self.release()
-        assert (receipt["member_id"], receipt["released"]) == (held, held is not None)
-        if reconnect and held is not None:
-            await self.manager.connect_binding(session, held, self.check)
-            assert place.held(IDENTITY, self.owner) == held
+            await self.works(theirs)
+        elif gone and held in found:
+            with pytest.raises(ClientError) as refused:
+                await self.release()
+            assert refused.value.code == "member_retired"
+            assert self.session is None
+        elif gone:
+            assert (await self.release())["released"] is False
+            target = next((m for m, r in members.items() if r[4] == self.owner and r[0] is None
+                           and m not in place.retired), None)
+            with pytest.raises(ClientError) as refused:
+                if reconnect and target:
+                    await self.manager.connect_binding(session, target, self.check)
+                else:
+                    await self.manager.register(session, PROFILE)
+            assert refused.value.code == "member_retired"
         else:
-            await self.manager.register(session, PROFILE)
-        for _ in range(2):
-            await self.manager.verify_member(self.session, self.check)
-            assert place.me(self.session.binding.member_token) == self.session.member_id
-            self.start()
+            receipt = await self.release()
+            assert (receipt["member_id"], receipt["released"]) == (held, held is not None)
+            if theirs:
+                await self.works(theirs)
+            elif reconnect and held is not None:
+                await self.manager.connect_binding(session, held, self.check)
+                assert place.held(IDENTITY, self.owner) == held
+            else:
+                await self.manager.register(session, PROFILE)
+            for _ in range(2):
+                await self.manager.verify_member(self.session, self.check)
+                assert place.me(self.session.binding.member_token) == self.session.member_id
+                self.start()
         assert members.keys() <= place.members.keys()
         assert all(place.members[m] == row for m, row in members.items() if m != held)
         return None
 
 
-def walk(directory, monkeypatch, limit):
+def walk(directory, monkeypatch, limit, console=False):
     """Visit states breadth first; return how many, how many events, and whether that was all."""
     with open_store(directory / "client.sock") as store:
-        world = World(directory, store, monkeypatch)
+        world = World(directory, store, monkeypatch, console)
         world.start()
 
         async def body():
@@ -650,8 +654,9 @@ def walk(directory, monkeypatch, limit):
         return asyncio.run(body())
 
 
-def test_every_state_has_the_same_way_back(tmp_path, monkeypatch):
-    states, _, _ = walk(tmp_path, monkeypatch, STATES)
+@pytest.mark.parametrize("console", [False, True], ids=["headless", "console"])
+def test_every_state_has_the_same_way_back(tmp_path, monkeypatch, console):
+    states, _, _ = walk(tmp_path, monkeypatch, STATES, console)
     assert states == STATES
 
 
@@ -681,10 +686,21 @@ def test_every_state_has_the_same_way_back(tmp_path, monkeypatch):
     # Two credentials work, each for another account.
     (("connect", "lost"), ("configure", "key"), ("sign", SECOND), ("register", "answered"),
      ("configure", "a")),
+    # The unanswered connection was to a member that its account retired since.
+    (("connect", "lost"), ("configure", "key"), ("sign", SECOND), ("register", "answered"),
+     ("sign", FIRST), ("retire",), ("configure", "a")),
+    (("connect", "lost"), ("configure", "key"), ("sign", KEY), ("register", "answered"),
+     ("sign", FIRST), ("retire",), ("configure", "a")),
+    (("connect", "lost"), ("configure", "key"), ("sign", SECOND), ("register", "answered"),
+     ("sign", FIRST), ("retire",), ("configure", "a"), ("sign", SECOND), ("verify",)),
+    # A registration without an answer, whose member its account retired since.
+    (("register", "lost"), ("retire",), ("sign", SECOND)),
 ], ids=["released_twice", "two_accounts", "ended_bind", "retired_bind", "retired_elsewhere",
         "two_servers", "taken_over", "released_unanswered",
-        "two_working"])
-def test_states_further_away(tmp_path, monkeypatch, events):
+        "two_working", "retired_beside_account", "retired_beside_key", "retired_after_check",
+        "retired_unanswered"])
+@pytest.mark.parametrize("console", [False, True], ids=["headless", "console"])
+def test_states_further_away(tmp_path, monkeypatch, events, console):
     async def body(world):
         await world.manager.resolve(IDENTITY, INSTALL, {"kind": "codex", "id": IDENTITY[1]})
         world.start()
@@ -701,7 +717,34 @@ def test_states_further_away(tmp_path, monkeypatch, events):
             await replay()
 
     with open_store(tmp_path / "client.sock") as store:
-        world = World(tmp_path, store, monkeypatch)
+        world = World(tmp_path, store, monkeypatch, console)
+        world.start()
+        asyncio.run(body(world))
+
+
+@pytest.mark.parametrize("console", [False, True], ids=["headless", "console"])
+@pytest.mark.parametrize("withheld", [False, True])
+def test_another_account_registers_after_an_ended_registration(
+    tmp_path, monkeypatch, withheld, console
+):
+    """One call is enough, without a release: only the credential was refused, not the place."""
+    async def body(world):
+        await world.manager.resolve(IDENTITY, INSTALL, {"kind": "codex", "id": IDENTITY[1]})
+        if withheld:
+            await world.run(("register", "answered"))
+            await world.run(("configure", "else"))
+        await world.run(("register", "lost"))
+        await world.run(("retire",))
+        await world.run(("sign", SECOND))
+        await world.manager.register(world.session, PROFILE)
+        member = world.place.held(IDENTITY, SECOND)
+        assert member is not None and world.session.member_id == member
+        world.start()
+        await world.manager.verify_member(world.session, world.check)
+        assert world.session.member_id == member
+
+    with open_store(tmp_path / "client.sock") as store:
+        world = World(tmp_path, store, monkeypatch, console)
         world.start()
         asyncio.run(body(world))
 

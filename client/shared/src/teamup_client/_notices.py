@@ -1664,16 +1664,19 @@ class NoticeStore:
             ]:
                 identity = (binding.harness_instance_id, binding.session_key)
                 old, new = (self._record(a, binding, static) for a in (source, target))
+                here = self.session_member_binding(new, identity)  # Unbound holds nothing.
                 if (
                     identity in retired_here
-                    or self.session_member_binding(new, identity) is not None
+                    or here is not None and here["state"] != "unbound"
                     or self.pending_bind(new, identity) is not None
                     or self.binding_member(binding_scope(target, binding)) is not None
                 ):
                     continue
                 if identity in retired:
                     self._copy_server_rows("retired_sessions", source, target, _OF_SESSION, identity)
-                elif (theirs := self._binding_at(source, old, binding)) is not None:
+                elif (theirs := self._binding_at(source, old, binding)) is not None and (
+                    here is None or theirs["state"] != "unbound"
+                ):
                     self._bring(source, target, old, new, binding, theirs)
                 else:
                     continue
@@ -1753,7 +1756,7 @@ class NoticeStore:
     def _save_binding_row(self, record, identity, row):
         """Inside the caller's transaction."""
         self._db.execute(
-            f"INSERT INTO session_member_bindings (server_url, {_SAVED_BINDING}) "
+            f"INSERT OR REPLACE INTO session_member_bindings (server_url, {_SAVED_BINDING}) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (record, *identity, *(row[name] for name in (
                 "member_id", "member_token", "scope", "binding_epoch", "wake_connected",

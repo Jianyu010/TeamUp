@@ -791,7 +791,7 @@ def test_a_move_brings_an_unanswered_credential_to_an_empty_place(scenario, reco
     scenario(body)
 
 
-@pytest.mark.parametrize("record", ["unanswered", "unbound", "displaced", "pending", "retired", "member"])
+@pytest.mark.parametrize("record", ["unanswered", "displaced", "pending", "retired", "member"])
 def test_a_move_fills_empty_places_only(scenario, record):
     """What is recorded at the target may be all that leads back to a member there."""
 
@@ -933,5 +933,66 @@ def test_a_refused_credential_is_kept_until_the_server_says_it_is_no_members(sce
                     await manager.register(session, {"name": "New", "description": "Again."})
                 saved = store.session_member_binding(B, IDENTITY)
                 assert (saved is None) == (type(server) is Refusing)
+
+    scenario(body)
+
+
+def test_a_released_place_is_empty_for_a_move(scenario):
+    async def body(path):
+        with open_store(path) as store:
+            token = await confirmed(store)
+            for _ in range(2):  # Also when the place was released again after a move.
+                store.save_session_member_binding(
+                    B, IDENTITY, member_id=None, member_token="ended", scope="ended",
+                    state="unbound",
+                )
+                assert server_moved(store, config(B), A)["sessions"] == 1
+                assert server_moved(store, config(B), A)["sessions"] == 0
+                assert store.session_member_binding(B, IDENTITY)["member_token"] == token
+            for address in (A, B):  # Nothing is bound at either address.
+                store.save_session_member_binding(
+                    address, IDENTITY, member_id=None, member_token="ended", scope="ended",
+                    state="unbound",
+                )
+            assert server_moved(store, config(B), A)["sessions"] == 0
+
+    scenario(body)
+
+
+@pytest.mark.parametrize("error", [
+    "conflict", "unauthorized", "member_retired", "invalid_request", "unavailable", "rate_limited",
+])
+@pytest.mark.parametrize("static", [False, True])
+def test_only_the_owners_conflict_leaves_a_binding_unpinned(scenario, caplog, error, static):
+    class Pinning(Server):
+        """An older Server, which does not say whose member it is."""
+
+        async def request(self, method, path, token=None, **kwargs):
+            if path == "/auth/capabilities":
+                raise ClientError("not_found", path)
+            if (method, path) == ("POST", "/members"):
+                self.asked = getattr(self, "asked", 0) + 1
+                raise ClientError(error, "pin")
+            answer = await super().request(method, path, token, **kwargs)
+            answer.pop("owner_id")
+            return {
+                **answer, "role_description": "Agent", "binding_pinned": False if static else None,
+            }
+
+    async def body(path):
+        with open_store(path) as store:
+            token = await confirmed(store, static=static)
+            server = Pinning(**{token: MEMBER})
+            manager = manager_for(store, server, A, bindings=(STATIC,) if static else ())
+            session = next(iter(manager.sessions.values()))
+            for _ in range(2):
+                if error in {"conflict", "unauthorized"}:
+                    assert (await manager.verify_member(session, not_retired))["member_id"] == MEMBER
+                else:
+                    with pytest.raises(ClientError) as refused:
+                        await manager.verify_member(session, not_retired)
+                    assert refused.value.code == error
+            assert server.asked == (1 if error == "conflict" else 2)
+            assert caplog.text.count("another account") == (error == "conflict")
 
     scenario(body)

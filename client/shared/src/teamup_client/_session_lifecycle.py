@@ -72,7 +72,10 @@ class SessionLifecycle:
         return receipt
 
     async def _authorize_retirement_archive(self, session, receipt):
-        if self.bindings.signed_in_console and session.owner_id is None:
+        # An unanswered registration may be another account's, whose retirement ends only that
+        # credential (#854). A member that the session worked with is archived in any case.
+        unanswered = session.member_id is None and self.bindings.account_token is not None
+        if session.owner_id is None and (self.bindings.signed_in_console or unanswered):
             member_id = receipt.get("member_id")
             if receipt.get("retired") is not True or not is_uuid(member_id):
                 raise unavailable()

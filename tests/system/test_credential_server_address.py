@@ -609,7 +609,7 @@ def test_a_binding_of_another_account_that_nobody_pinned_still_answers(ws, relay
         run(answers)
         assert client.proc.text().count("works with a member of another account") == 1
         client.stop()
-        assert relay.sent.count(b"POST /v1/members ") == 1
+        assert b"POST /v1/members " not in relay.sent  # The Server says whose member it is.
         # Nothing was pinned or moved, and the signed-in account has no say over the member.
         assert stored() == before
         other = {**place, "session_key": "another", "member_token": new_secret(), "force": True}
@@ -632,3 +632,49 @@ def test_a_binding_of_another_account_that_nobody_pinned_still_answers(ws, relay
 async def own_account(client):
     async with client.agent() as agent:
         assert (await tool(agent, "binding_status"))["state"] == "bound"
+
+
+@pytest.mark.parametrize("tried", ["release", "register"])
+def test_a_member_of_the_enrollment_key_comes_back_with_its_moved_server(ws, relays, tried):
+    key = new_secret()
+    server = Server(ws, {"legacy": key}).start()
+    account = account_token(server, "owner854k")
+    relay = relays(server)
+    client = Installation(ws, "codex-one", server, account, codex_mode="fallback")
+    config = json.loads(client.config_path.read_text())
+    agent, seen = str(uuid4()), {}
+
+    def sign_in(address, **credential):
+        rest = {k: v for k, v in config.items() if k != "account_token"}
+        client.config_path.write_text(json.dumps({**rest, "server_url": address, **credential}))
+
+    async def register():
+        async with client.session(thread=agent) as call:
+            seen["member"] = (await call("register", name="First", description="Works."))["member_id"]
+
+    async def attempt():
+        if tried == "release":
+            answer = await client.owner("sessions", "release", client.name, agent)
+            assert json.loads(answer)["released"] is False
+        else:
+            async with client.session(thread=agent) as call:
+                await call("register", name="Again", description="Again.", error="conflict")
+
+    async def works():
+        async with client.session(thread=agent) as call:
+            assert (await call("binding_status"))["bound_member"]["member_id"] == seen["member"]
+
+    sign_in(server.url, enrollment_key=key)
+    client.start()
+    run(register)
+    client.power_off()
+    sign_in(relay.url, **({"account_token": account} if tried == "release" else {"enrollment_key": key}))
+    client.start()
+    run(attempt)
+    client.power_off()
+    sign_in(relay.url, enrollment_key=key)
+    moved = asyncio.run(client.owner("server-moved", "--from", server.url))
+    assert json.loads(moved)["sessions"] == 1
+    client.start()
+    run(works)
+    client.power_off()

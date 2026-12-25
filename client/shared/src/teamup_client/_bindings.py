@@ -130,6 +130,14 @@ class Session:
 
 
 @dataclass(frozen=True)
+class Verdict:
+    """What the signed-in account may do about a session's credentials at this address."""
+
+    theirs: frozenset[str]  # They work for another owner's member and stay in use.
+    retired: tuple[str, str, str] | None  # Nothing works: archive this member, name and scope.
+
+
+@dataclass(frozen=True)
 class ServerAddress:
     """The address that credentials belong to."""
 
@@ -1039,6 +1047,19 @@ class BindingManager:
         ):
             # An upgraded Server pins unknown legacy bindings until their original
             # authenticated Client confirms the original session and credential.
+            await self._record_pin(session, profile)
+        if session.reconcile_hold:
+            session.reconcile_hold = False
+            self._transition(session, "verified")
+        return confirmed
+
+    async def _record_pin(self, session, profile) -> None:
+        binding, theirs = session.binding, False
+        if profile.get("owner_id") is not None:
+            with suppress(ClientError):  # Then the Server decides.
+                owner = await self.verify_console_account()
+                theirs = owner is not None and owner != profile["owner_id"]
+        if not theirs:
             try:
                 await self._upstream.request(
                     "POST",
@@ -1054,21 +1075,18 @@ class BindingManager:
                     member_auth=False,
                 )
             except ClientError as exc:
-                if exc.code in {"conflict", "member_retired"}:
-                    # The Server has just accepted the credential, so this is about the account.
-                    session.pin_refused = True
-                    logging.getLogger(__name__).warning(
-                        "Session %s %s works with a member of another account, so this account "
-                        "cannot record whether its binding is pinned. To record it, start the "
-                        "Client once signed in with the member's account.",
-                        *session.identity,
-                    )
-                elif exc.code != "unauthorized":
+                # The Server has just accepted the credential, so a conflict is about the account.
+                theirs = exc.code == "conflict"
+                if not theirs and exc.code != "unauthorized":
                     raise
-        if session.reconcile_hold:
-            session.reconcile_hold = False
-            self._transition(session, "verified")
-        return confirmed
+        if theirs:
+            session.pin_refused = True
+            logging.getLogger(__name__).warning(
+                "Session %s %s works with a member of another account, so this account "
+                "cannot record whether its binding is pinned. To record it, start the "
+                "Client once signed in with the member's account.",
+                *session.identity,
+            )
 
     async def verify_member(
         self,
@@ -1092,38 +1110,62 @@ class BindingManager:
 
     async def _join(self, session, params, check) -> dict:
         """Enroll. A withheld session stays withheld until a Server confirms its credential."""
-        joining = session.withheld
-        self.reset_unbound_session_for_enroll(session)
-        try:
-            return await self._enroll(session, params)
-        except BaseException as exc:
-            code = exc.code if isinstance(exc, ClientError) else None
-            unconfirmed, ended = self._notices.binding_member(session.scope) is None, False
-            if unconfirmed and code in {"conflict", "member_retired"}:
-                with suppress(ClientError, OSError):
-                    ended = await self._member_of(session.binding.member_token) is None
-                    if not ended:
-                        # Another account's registration made it, and its answer was lost.
+        for again in (False, True):
+            joining = session.withheld
+            self.reset_unbound_session_for_enroll(session)
+            verdict = held = None
+            try:
+                return await self._enroll(session, params)
+            except BaseException as exc:
+                code = exc.code if isinstance(exc, ClientError) else None
+                if code in {"conflict", "member_retired"}:
+                    if self.account_token is not None:
+                        with suppress(ClientError, OSError):
+                            held = await self._held_by_account(session, self.account_token)
+                    with suppress(ClientError, OSError):
+                        verdict = await self._judge(
+                            session, held, place_retired=code == "member_retired"
+                        )
+                if verdict is not None and verdict.theirs:
+                    # Another account's registration made it, and its answer was lost.
+                    try:
                         return await self.read_member(session, check)
-            if code == "member_retired" and (ended or not unconfirmed):
-                if not await check(session):
-                    await self._archive_retired_place(session, params)
-                if session.identity in self.retired:
+                    except ClientError as refused:
+                        self._still_withheld(session, joining)
+                        if refused.code != "member_identity_changed":
+                            raise
+                    raise self.other_account_error() from None
+                if verdict is not None and verdict.retired is not None:
+                    await self._archive(session, *verdict.retired)
                     raise self.retired_place_error() from None
-            if unconfirmed:
-                # The Server does not hold this credential, so the next attempt makes another.
-                dropped = ended and self._notices.refuse_binding(
-                    self._record_profile(session.identity), session.identity
-                )
-                if joining or dropped:
-                    session.unbound, session.withheld = True, joining
-                    session.wake_connected = False
-                    session.identity_ready.clear()
-            if code == "conflict":
-                raise self.held_error(session) from None
-            if code == "member_retired":
-                raise self.retired_place_error() from None
-            raise
+                if verdict is None or self.is_static(session.identity):
+                    self._still_withheld(session, joining)
+                elif joining:
+                    # Nobody ever used this credential, so the next attempt makes another.
+                    self._notices.refuse_binding(
+                        self._record_profile(session.identity), session.identity
+                    )
+                    session.binding = replace(
+                        session.binding, member_token=secrets.token_urlsafe(32)
+                    )
+                    self._still_withheld(session, joining)
+                else:
+                    self._detach(session, None, session.binding_epoch)
+                if verdict is not None and code == "conflict" and held is None and not again:
+                    continue  # Only this credential was refused, not the place.
+                if code == "conflict":
+                    raise self.held_error(session) from None
+                if code == "member_retired":
+                    raise self.retired_place_error() from None
+                raise
+        raise AssertionError("unreachable")
+
+    @staticmethod
+    def _still_withheld(session, joining) -> None:
+        if joining:
+            session.unbound = session.withheld = True
+            session.wake_connected = False
+            session.identity_ready.clear()
 
     async def _enroll(self, session, params) -> dict:
         self.require_approved(session)
@@ -1179,40 +1221,74 @@ class BindingManager:
             raise unavailable()
         return profile["member_id"].lower()
 
-    async def _archive_retired_place(self, session, params=None) -> None:
-        """The Server refused this session's place as retired, but not for the credential in use.
+    async def _judge(self, session, held, *, place_retired=False) -> Verdict:
+        """The one place that decides what happens to a session's credentials (#854).
 
-        The credential of the retired member is withheld or was replaced, so the account asks
-        about the members this Client recorded for the session.
+        The Server is asked about each credential by itself, the working one first. Only its
+        answer about exactly that credential counts, not that the account has no such member.
+        ``held`` is the account's own active member for the session. ``place_retired`` says that
+        the Server refused the account's place for the session as retired.
         """
-        if self.account_token is None:
-            return
-        retired = []
-        for member_id, scope in self._notices.session_members(
-            self._stored_binding(session), self.is_static(session.identity)
-        ).items():
+        tokens = []
+        if session.withheld or not session.unbound and session.displaced_info is None:
+            tokens.append(session.binding.member_token)
+        if session.pending_bind is not None:
+            tokens.append(session.pending_bind[1])
+        theirs, retired = set(), {}
+        for token in dict.fromkeys(tokens):
+            if (member_id := await self._member_of(token)) is not None:
+                if held is None or member_id != held["member_id"].lower():
+                    theirs.add(token)
+                continue
             try:
-                await self._upstream.request(
-                    "GET", f"/members/{member_id}/archive", self.account_token, member_auth=False
-                )
+                receipt = await self._upstream.request("GET", "/members/me/retirement", token)
             except ClientError as exc:
-                if exc.code != "not_found":
+                if exc.code not in {"not_registered", "unauthorized", "not_found"}:
                     raise
             else:
-                retired.append((member_id, scope))
-        if len(retired) != 1:
-            return
-        owner_id = await self.verify_account()
+                if not is_uuid(receipt.get("member_id")):
+                    raise unavailable()
+                retired[receipt["member_id"].lower()] = receipt.get("role_description"), binding_scope(
+                    self.state_profile, replace(session.binding, member_token=token)
+                )
+        if theirs or held is not None:
+            return Verdict(frozenset(theirs), None)
+        for member_id, (role, scope) in retired.items():
+            if await self._owns_retired(member_id, place_retired):
+                return Verdict(frozenset(), (member_id, role, scope))
+        if place_retired and self.account_token is not None:
+            # Its credential is withheld or was replaced. Which recorded member was it?
+            recorded = self._notices.session_members(
+                self._stored_binding(session), self.is_static(session.identity)
+            )
+            mine = [m for m in recorded if await self._owns_retired(m, False)]
+            if len(mine) == 1:
+                role = self._notices.member_role(recorded[mine[0]], mine[0]) or "Retired member"
+                return Verdict(frozenset(), (mine[0], role, recorded[mine[0]]))
+        return Verdict(frozenset(), None)
+
+    async def _owns_retired(self, member_id: str, place_retired: bool) -> bool:
+        if self.account_token is None:
+            return place_retired  # The enrollment key has no other way to ask.
+        try:
+            await self._upstream.request(
+                "GET", f"/members/{member_id}/archive", self.account_token, member_auth=False
+            )
+        except ClientError as exc:
+            if exc.code != "not_found":
+                raise
+            return False
+        return True
+
+    async def _archive(self, session, member_id, role, scope) -> None:
+        owner_id = await self.verify_account() or session.owner_id
         self.require_approved(session)
-        (member_id, session.scope), = retired
+        session.scope = self._notices.canonical_member_scope(self.state_profile, member_id, scope)
         session.member_id, session.owner_id = None, owner_id
         with suppress(sqlite3.Error):  # The watcher can retry the local archive.
-            self.archive_session(session, {
-                "member_id": member_id,
-                "role_description": self._notices.member_role(session.scope, member_id)
-                or (params or {}).get("name", "Retired member"),
-                "retired": True,
-            })
+            self.archive_session(
+                session, {"member_id": member_id, "role_description": role, "retired": True}
+            )
 
     async def register(
         self, session: Session, params: dict, *, passive: bool = False
@@ -1906,6 +1982,14 @@ class BindingManager:
                     receipt.get("binding_epoch"), 1
                 ):
                     raise unavailable()
+                if (
+                    session.binding.member_token != token
+                    and not session.unbound and session.displaced_info is None
+                    and await self._member_of(session.binding.member_token) is not None
+                ):
+                    # Only the unanswered bind has ended. The session works with another one.
+                    self._clear_intent(session, token)
+                    return None
                 session.binding = replace(session.binding, member_token=token)
                 self._notices.bring_member(self.state_profile, target_id)
                 session.scope = self._notices.canonical_member_scope(
@@ -2058,9 +2142,12 @@ class BindingManager:
             self._apply_local_unbound(session, member_id, receipt["binding_epoch"])
             return receipt
 
-    async def _request_release(self, session, check, account, member_id, route, body) -> dict:
+    async def _request_release(
+        self, session, check, account, member_id, route, body, *, hold=True
+    ) -> dict:
         try:
-            await self._hold(session)
+            if hold:
+                await self._hold(session)
             receipt = await self._upstream.request(
                 "POST", route, account, member_auth=False, body=body
             )
@@ -2071,7 +2158,8 @@ class BindingManager:
             ):
                 raise unavailable()
         except (ClientError, OSError, asyncio.CancelledError) as exc:
-            await self._restore_after_rejection(session, check, exc)
+            if hold:
+                await self._restore_after_rejection(session, check, exc)
             raise
         return receipt
 
@@ -2084,7 +2172,13 @@ class BindingManager:
         has answered, and a repeat after an interruption finishes the local part.
         """
         held = await self._held_by_account(session, account)
-        await self._require_ended(session, check, held and held["member_id"])
+        verdict = await self._judge(session, held)
+        if verdict.retired is not None:
+            await self._archive(session, *verdict.retired)
+            raise self.retired_error()
+        if held is None and verdict.theirs:
+            raise self.other_account_error()
+        kept = session.binding.member_token in verdict.theirs
         receipt: dict = {"member_id": None, "released": False}
         if held is not None:
             # The listed epoch keeps a delayed command from releasing a later binding.
@@ -2092,11 +2186,14 @@ class BindingManager:
                 session, check, account, held["member_id"],
                 f"/account/members/{held['member_id']}/release",
                 {"binding_epoch": held["binding_epoch"], "owner_override": owner_override},
+                hold=not kept,
             )
         self.require_approved(session)
-        member_id = receipt["member_id"] or session.member_id
-        if session.pending_bind is not None:
+        if session.pending_bind is not None and session.pending_bind[1] not in verdict.theirs:
             self._clear_intent(session, session.pending_bind[1])
+        if kept:
+            return receipt
+        member_id = receipt["member_id"] or session.member_id
         session.withheld = False
         self._detach(session, member_id, receipt.get("binding_epoch", session.binding_epoch))
         if held is not None:
@@ -2117,7 +2214,7 @@ class BindingManager:
             if (member.get("bound_harness"), member.get("bound_session_key")) == session.identity
         ), None)
 
-    async def _request_bind(self, session, check, path, account, body) -> dict:
+    async def _request_bind(self, session, path, account, body) -> dict:
         """Bind; a conflict over a place that no active member holds means a retired one."""
         async def bind():
             return await self._upstream.request(
@@ -2139,40 +2236,12 @@ class BindingManager:
         except ClientError as exc:
             if exc.code != "conflict":
                 raise
-        await self._require_ended(session, check, None)
-        await self._archive_retired_place(session)
+        verdict = await self._judge(session, None, place_retired=True)
+        if verdict.theirs:
+            raise self.other_account_error()
+        if verdict.retired is not None:
+            await self._archive(session, *verdict.retired)
         raise self.retired_place_error()
-
-    async def _require_ended(self, session, check, held) -> None:
-        """Nothing is cleared for a credential that works for a member other than ``held``.
-
-        Only the Server's word about exactly this credential counts, not that the signed-in
-        account has no such member.
-        """
-        pending = session.pending_bind
-        tokens = [pending[1]] if pending else []
-        if session.withheld or not session.unbound and session.displaced_info is None:
-            tokens.append(session.binding.member_token)
-        for token in dict.fromkeys(tokens):
-            if (member_id := await self._member_of(token)) is not None:
-                if held is None or member_id != held.lower():
-                    raise self.other_account_error()
-                continue
-            try:
-                receipt = await self._upstream.request("GET", "/members/me/retirement", token)
-            except ClientError as exc:
-                if exc.code in {"not_registered", "unauthorized", "not_found"}:
-                    continue
-                raise
-            if token == session.binding.member_token:
-                if not await check(session):
-                    raise unavailable()
-            else:
-                session.scope = self._notices.canonical_member_scope(
-                    self.state_profile, pending[0], session.scope
-                )
-                self.archive_session(session, receipt)
-            raise self.retired_error()
 
     async def connect_binding(
         self,
@@ -2200,7 +2269,8 @@ class BindingManager:
                 if recovered is None and session.pending_bind is None:
                     if session.displaced_info is not None:
                         raise self.displaced_error(session.displaced_info)
-                    raise self.unbound_error(session)
+                    if session.unbound:
+                        raise self.unbound_error(session)
             if (
                 session.pending_bind is not None
                 and session.pending_bind[0] != target_id
@@ -2274,7 +2344,7 @@ class BindingManager:
             try:
                 if held is not None:
                     await self._hold(held)
-                result = await self._request_bind(session, sync_retirement, path, account, body)
+                result = await self._request_bind(session, path, account, body)
             except (ClientError, OSError, asyncio.CancelledError) as exc:
                 if isinstance(exc, ClientError) and exc.code != "unavailable":
                     self._clear_intent(session, token)
