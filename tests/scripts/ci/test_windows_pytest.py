@@ -8,10 +8,12 @@ import subprocess
 import sys
 import textwrap
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from scripts.ci import pytest_outcomes, windows_pytest
+from scripts.ci import pytest_outcomes, unrun_tests, windows_pytest
+from tests._env import PROCESS_START_TIMEOUT, allow, minimal_env
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -256,10 +258,298 @@ def test_the_windows_steps_use_the_shared_options_and_fit_the_job_limit():
     windows = workflow.split("# Native Windows layer 3", 1)[1].split("windows-javascript:", 1)[0]
     assert windows.count(f"python -m pytest {options}") == 8
     assert windows.count("-p no:cacheprovider") == 8
+    # The plugin reads the listed exclusions; the step that runs them must not load it.
+    assert windows.count("-p scripts.ci.windows_pytest --outcomes-file=results/") == 8
+    assert windows.count("-p scripts.ci.windows_pytest") == 8
+    assert windows.count("windows_pytest run-excluded") == 8
+    assert "continue-on-error" not in windows  # it would hide a crash of the step (#848)
     # main step 20 + excluded step 5 + setup fit inside #599's 30-minute pull request limit.
     assert windows.count("    timeout-minutes: 30\n") == 8
     assert windows.count("        timeout-minutes: 20\n") == 8
     assert windows.count("        timeout-minutes: 5\n") == 8
+
+
+def _windows_process_substitutions(workflow: str) -> list[str]:
+    """Lines of the jobs on a Windows runner that hold ``<(`` or ``>(``, without comments.
+
+    It reads text, as no YAML parser is installed. It takes a job for a Windows job when
+    ``windows`` stands in its ``runs-on``, or in its ``strategy`` when ``runs-on`` names the
+    matrix. It does not see a runner chosen by any other expression or by a label without that
+    word, a reusable workflow or action, a script file, or ``<(`` right after a word
+    (``cat<(x)``).
+    """
+    found = []
+    for job in unrun_tests._JOB.split(unrun_tests._uncommented(workflow)):
+        keys = dict(re.findall(r"^    ([\w-]+):(.*(?:\n(?: {5}|    -).*)*)", job, re.MULTILINE))
+        runner = keys.get("runs-on", "")
+        if "matrix." in runner:
+            runner += keys.get("strategy", "")
+        if re.search(r"\bwindows\b", runner, re.IGNORECASE):
+            found += [
+                line.strip() for line in job.splitlines()
+                if re.search(r"(?<![^\s<>|&;(])[<>]\(", line)
+            ]
+    return found
+
+
+def test_no_windows_step_uses_a_process_substitution():
+    """It hides its command's exit status and can crash Git Bash (#794, #848)."""
+    workflows = sorted((ROOT / ".github/workflows").glob("*.y*ml"))
+    assert ROOT / ".github/workflows/pr.yml" in workflows
+    for path in workflows:
+        assert _windows_process_substitutions(path.read_text(encoding="utf-8")) == [], path.name
+
+
+WINDOWS_AND_LINUX = """\
+on: push
+jobs:
+  windows:
+    runs-on: {}
+    steps:
+      - run: |
+          {}
+  linux:  # a comment on the key
+    needs: [windows]
+    runs-on: ubuntu-24.04
+    steps:
+      - run: |
+          mapfile -t linux < <(ls)
+"""
+
+
+@pytest.mark.parametrize("line", ["mapfile -t a < <(find x)", "diff <(a) b", "a | tee >(b)"])
+@pytest.mark.parametrize(
+    "runner",
+    ["windows-2025", "windows-latest  # why", "windows-11-arm", "[self-hosted, Windows]",
+     "\n      - self-hosted\n      - windows", "\n    - windows",
+     "${{ matrix.os }}\n    strategy:\n      matrix:\n        os: [ubuntu-24.04, windows-2025]"],
+)
+def test_a_process_substitution_is_refused_in_a_windows_job_only(runner, line):
+    workflow = WINDOWS_AND_LINUX.format(runner, line)
+    assert _windows_process_substitutions(workflow) == [line]
+    assert _windows_process_substitutions(WINDOWS_AND_LINUX.format("macos-15", line)) == []
+
+
+@pytest.mark.parametrize("line", ["grep -P '(?P<n>(a))' x", "ls  # not < <(ls)", "# < <(ls)"])
+def test_what_is_no_process_substitution_is_allowed(line):
+    assert _windows_process_substitutions(WINDOWS_AND_LINUX.format("windows-2025", line)) == []
+
+
+LISTED = "suite/test_listed.py"
+
+
+def _suite(tmp_path: Path, body: str, nodes: list[str], newline: str = "\n") -> Path:
+    """A suite whose ``test_listed.py`` holds ``body``, and a policy that lists ``nodes``."""
+    (tmp_path / "suite").mkdir()
+    (tmp_path / LISTED).write_text("import os, time\n" + textwrap.dedent(body), encoding="utf-8")
+    (tmp_path / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    policy = tmp_path / "policy.json"
+    listed = {"windows_exclusions": {"pytest": {node: "no-equivalent: x" for node in nodes}}}
+    policy.write_bytes(json.dumps(listed, indent=2).replace("\n", newline).encode())
+    return policy
+
+
+def _pytest(tmp_path: Path, *arguments: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-m", "pytest", "-v", "-p", "no:cacheprovider", *arguments, "suite"],
+        cwd=tmp_path, capture_output=True, text=True, check=False,
+        env=minimal_env({"PYTHONPATH": str(ROOT), "CI_POLICY": str(tmp_path / "policy.json")}),
+        timeout=allow(PROCESS_START_TIMEOUT),
+    )
+
+
+PLUGIN = ("-p", "scripts.ci.windows_pytest")
+THREE = """
+import pytest
+def test_a(): pass
+@pytest.mark.parametrize("value", ["x y", "p,q"])
+def test_b(value): pass
+def test_c(): pass
+"""
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["lf", "crlf"])
+def test_the_plugin_deselects_what_the_options_would(tmp_path, newline):
+    nodes = [f"{LISTED}::test_a", f"{LISTED}::test_b[p,q]"]
+    _suite(tmp_path, THREE, nodes, newline)
+
+    def ran(result):
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "2 deselected" in result.stdout.splitlines()[-1]
+        return re.findall(r"^(suite/.+) PASSED", result.stdout, re.MULTILINE)
+
+    plugin = _pytest(tmp_path, *PLUGIN)
+    assert ran(plugin) == [f"{LISTED}::test_b[x y]", f"{LISTED}::test_c"]
+    assert ran(plugin) == ran(_pytest(tmp_path, *(f"--deselect={node}" for node in nodes)))
+    assert "listed Windows exclusions: 2 loaded" in plugin.stdout
+
+
+def test_the_plugin_keeps_a_deselect_option_of_the_command(tmp_path):
+    _suite(tmp_path, THREE, [f"{LISTED}::test_a"])
+    result = _pytest(tmp_path, *PLUGIN, f"--deselect={LISTED}::test_c")
+    assert "2 passed, 2 deselected" in result.stdout
+    assert "listed Windows exclusions: 1 loaded" in result.stdout
+
+
+def test_an_empty_list_excludes_nothing(tmp_path):
+    _suite(tmp_path, THREE, [])
+    result = _pytest(tmp_path, *PLUGIN)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "listed Windows exclusions: 0 loaded" in result.stdout
+    assert "4 passed" in result.stdout
+
+
+@pytest.mark.parametrize(
+    "policy", [None, "", "{broken", "{}", '{"windows_exclusions": {"nightly": {}}}',
+               '{"windows_exclusions": {"pytest": ["a"]}}', '{"windows_exclusions": []}'],
+    ids=["missing", "blank", "broken", "no-key", "no-suite", "a-list", "no-object"],
+)
+def test_pytest_does_not_start_without_a_readable_list(tmp_path, policy):
+    file = _suite(tmp_path, THREE, [])
+    file.unlink() if policy is None else file.write_text(policy, encoding="utf-8")
+    result = _pytest(tmp_path, *PLUGIN)
+    assert result.returncode == 4, result.stdout + result.stderr
+    assert "ERROR: " in result.stderr and "xclusions" in result.stderr
+    assert "PASSED" not in result.stdout
+
+
+def _excluded(tmp_path: Path, monkeypatch, body: str, *names: str) -> int:
+    policy = _suite(tmp_path, body, [f"{LISTED}::{name}" for name in names])
+    monkeypatch.setenv("PYTHONPATH", str(ROOT))
+    monkeypatch.chdir(tmp_path)
+    return windows_pytest.main(["--policy", str(policy), "run-excluded", "--out",
+                                str(tmp_path / "x.jsonl"), "suite"])
+
+
+RESULTS = """
+import pytest
+@pytest.fixture
+def broken(): raise RuntimeError
+def test_pass(): pass
+def test_fail(): assert False
+def test_error(broken): pass
+def test_skip(): pytest.skip("no")
+"""
+
+
+def test_the_results_of_listed_tests_never_fail_the_step(tmp_path, monkeypatch, capfd):
+    names = ["test_pass", "test_fail", "test_error", "test_skip"]
+    assert _excluded(tmp_path, monkeypatch, RESULTS, *names) == 0
+    assert "::" not in re.sub(r"\S+\.py::", "", capfd.readouterr().out)
+    outcomes = pytest_outcomes.read([tmp_path / "x.jsonl"])
+    assert [outcomes[f"{LISTED}::{name}"] for name in names] == ["pass", "fail", "error", "skip"]
+
+
+def test_a_listed_test_that_ends_the_process_is_a_warning_with_the_code(
+    tmp_path, monkeypatch, capfd
+):
+    body = "def test_a(): pass\ndef test_b(): os._exit(7)\ndef test_c(): pass\n"
+    assert _excluded(tmp_path, monkeypatch, body, "test_a", "test_b", "test_c") == 0
+    out = capfd.readouterr().out
+    assert "\n::warning::pytest ended with 7 (0x7) while a listed test ran" in out
+    assert f"without a result: {LISTED}::test_b, {LISTED}::test_c" in out
+
+
+def test_a_listed_test_that_hangs_is_stopped_with_a_warning(tmp_path, monkeypatch, capfd):
+    monkeypatch.setattr(windows_pytest, "EXCLUDED_LIMIT", 5)
+    body = "def test_a(): time.sleep(600)\n"
+    assert _excluded(tmp_path, monkeypatch, body, "test_a") == 0
+    warning = f"\n::warning::Stopped after 5 s; listed tests without a result: {LISTED}::test_a"
+    assert warning in capfd.readouterr().out
+
+
+def test_the_time_of_the_collection_comes_off_the_limit_of_the_tests(tmp_path, monkeypatch):
+    clock, limits = [1000.0], []
+
+    def collected(_paths, _globs):
+        clock[0] += 70
+        return {f"{LISTED}::test_a"}
+
+    def call(_command, limit):
+        limits.append(limit)
+
+    monkeypatch.setattr(windows_pytest.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(windows_pytest, "collected", collected)
+    monkeypatch.setattr(windows_pytest, "_call", call)
+    assert _excluded(tmp_path, monkeypatch, "", "test_a") == 0
+    assert limits == [windows_pytest.EXCLUDED_LIMIT - 70]
+
+
+def test_a_collection_that_hangs_fails_the_step_and_runs_nothing(tmp_path, monkeypatch, capfd):
+    monkeypatch.setattr(windows_pytest, "COLLECT_LIMIT", 1)
+    monkeypatch.setattr(windows_pytest, "_call", lambda *_: pytest.fail("ran the tests"))
+    assert _excluded(tmp_path, monkeypatch, "time.sleep(60)\ndef test_a(): pass\n", "test_a") == 1
+    assert "\n::error::Listed IDs not run: pytest --collect-only took over 1 s" in capfd.readouterr().out
+
+
+def test_a_stopped_run_takes_its_children_along_on_windows(monkeypatch):
+    calls = []
+
+    class Hung:
+        pid = 4321
+
+        def __init__(self, command):
+            calls.append(command)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def wait(self, limit):
+            raise subprocess.TimeoutExpired("pytest", limit)
+
+        def kill(self):
+            calls.append("kill")
+
+    monkeypatch.setattr(windows_pytest, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr(windows_pytest.subprocess, "Popen", Hung)
+    monkeypatch.setattr(windows_pytest.subprocess, "run",
+                        lambda command, check: calls.append(command))
+    assert windows_pytest._call(["pytest"], 1) is None
+    # First the tree: once the parent is gone, taskkill no longer finds its children.
+    assert calls == [["pytest"], ["taskkill", "/T", "/F", "/PID", "4321"], "kill"]
+
+
+def test_the_limits_fit_the_step():
+    # 60 s of the step stay for its start and for ending a hung test; the tests get past
+    # their 120 s stack dump even after the longest collection.
+    assert windows_pytest.EXCLUDED_LIMIT <= 5 * 60 - 60
+    assert windows_pytest.EXCLUDED_LIMIT - windows_pytest.COLLECT_LIMIT > 120
+
+
+@pytest.mark.parametrize(
+    ("code", "phases", "shown"),
+    [
+        (0x80000004, [], "2147483652 (0x80000004)"),  # before the first test
+        (0x80000004, ["setup", "call", "teardown"], "2147483652 (0x80000004)"),  # after the last
+        (-11, [], "-11 (0xfffffff5)"),
+        (1, [], "1 (0x1)"),  # Python's own error, such as a failed import
+        (0, [], "0 (0x0)"),
+        (3, ["setup"], "3 (0x3)"),
+        (4, [], "4 (0x4)"),
+        (5, [], "5 (0x5)"),
+    ],
+)
+def test_a_crash_of_pytest_itself_fails_the_step(
+    tmp_path, monkeypatch, capsys, code, phases, shown
+):
+    def crash(_command, _limit):
+        rows = [{"nodeid": f"{LISTED}::test_a", "when": when, "outcome": "pass"} for when in phases]
+        (tmp_path / "x.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+        return code
+
+    monkeypatch.setattr(windows_pytest, "_call", crash)
+    assert _excluded(tmp_path, monkeypatch, "def test_a(): pass\n", "test_a") == 1
+    assert f"\n::error::pytest itself ended with {shown}" in capsys.readouterr().out
+
+
+def test_a_line_cut_short_by_a_crash_is_passed_over(tmp_path):
+    out = tmp_path / "x.jsonl"
+    whole = b'{"nodeid": "a", "when": "teardown", "outcome": "pass"}\n'
+    out.write_bytes(whole + '{"nodeid": "b[\u00e9'.encode()[:-1])  # inside a character
+    assert windows_pytest._progress(out) == ({"a"}, True)
 
 
 def test_the_coverage_job_reads_every_outcome_file_a_job_writes():

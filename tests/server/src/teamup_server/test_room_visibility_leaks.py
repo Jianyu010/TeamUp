@@ -200,6 +200,61 @@ def test_revoked_account_gets_no_further_access_and_no_new_data(cast) -> None:
         assert (history.status_code, history.content) == (unknown.status_code, unknown.content)
 
 
+def _unknown(world: World, who, method: str, path: str, value: object, unused: object) -> bool:
+    """Whether ``value`` in the path is answered 404 exactly as ``unused`` is, and writes nothing."""
+    world.written()
+    ours, theirs = (world.request(who, method, path.format(item)) for item in (value, unused))
+    return ours.status_code == 404 and ours.content == theirs.content and not world.written()
+
+
+def test_a_departure_from_a_hidden_room_is_not_acknowledged_after_the_revoke(cast) -> None:
+    world, who = cast
+    lead, former = who["lead"], who["former"]
+    events = []
+    for _ in range(2):
+        room_id = world.hidden_room(lead, visible_to=["dave"])
+        world.join(former, room_id)
+        world.remove(lead, room_id, former)
+        ((event_id,),) = world.rows("SELECT event_id FROM room_departures WHERE room_id = ?", room_id)
+        events.append(event_id)
+    # While the account is listed, its member acknowledges a removal.
+    acknowledge = "/v1/inbox/{}/ack"
+    assert world.request(former, "POST", acknowledge.format(events[0])).status_code == 200
+
+    world.ok(lead.account, "POST", f"/v1/account/rooms/{room_id}/visible-to/revoke", {"username": "dave"})
+
+    assert _unknown(world, former, "POST", acknowledge, events[1], 987654)
+    assert world.rows("SELECT acknowledged FROM room_departures WHERE event_id = ?", events[1]) == [(0,)]
+
+
+def test_a_closed_child_is_unknown_to_a_revoked_account_that_was_in_it(cast) -> None:
+    """The membership in the closed child stays; neither its archive entry nor its revival guide does."""
+    world, who = cast
+    lead, former = who["lead"], who["former"]
+    room_id = world.hidden_room(lead, visible_to=["dave"])
+    child_id = world.ok(
+        lead, "POST", f"/v1/rooms/{room_id}/children", {"name": "Side", "client_request_id": str(uuid4())}
+    )["room_id"]
+    world.ack(lead, child_id)
+    world.join(former, child_id)
+    world.ok(lead, "POST", f"/v1/rooms/{child_id}/archive")
+
+    def archived() -> list[str]:
+        return [room["room_id"] for room in world.ok(former, "GET", "/v1/rooms/archive")["rooms"]]
+
+    guide = "/v1/rooms/{}/revive"
+    assert archived() == [child_id]
+    assert world.ok(former, "GET", guide.format(child_id))["revivable"] is False
+
+    world.ok(lead.account, "POST", f"/v1/account/rooms/{room_id}/visible-to/revoke", {"username": "dave"})
+
+    assert world.rows(
+        "SELECT COUNT(*) FROM room_members WHERE room_id = ? AND member_id = ?", child_id, former.member_id
+    ) == [(1,)]
+    assert archived() == []
+    assert _unknown(world, former, "GET", guide, child_id, uuid4())
+
+
 def test_retired_history_of_a_hidden_room_closes_with_the_revoke(cast) -> None:
     """A member that retired inside the room keeps an archive entry; the list decides."""
     world, who = cast
