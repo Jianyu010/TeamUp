@@ -98,7 +98,7 @@ Sidecars that were displaced without a main file stay under their displaced name
 
 A main file of the same name beside it is not enough. It counts as the sidecar's own only if all of these hold:
 
-- It is not empty and begins like an SQLite database. For a WAL, it is also in WAL mode and has the page size that the WAL states.
+- It is not empty and begins like an SQLite database. It has the page size that the sidecar states, and for a WAL it is in WAL mode.
 - The two are known to have stood together. When the worker or the command moves a set, it first writes the inode numbers of the main file and of each sidecar to a `.set` file: `displaced.set` in the job directory, or `database.set` in `set-aside-<n>`. A pair without such a line, such as one that you put together or one that a worker without this record displaced, is unresolved. At the live place there is no such line. Before the restore the command takes the live files as one set. `acknowledge-recovery` does so only if `restored-file` records the live main file or the job records that the candidate never ran on the database.
 
 Every main file in another place can be the one that they belong to: the displaced one, one that was set aside, any other file in the job directory that ends in `.sqlite3` or begins like an SQLite database, and the live one unless `restored-file` records that this job restored it. The snapshot, the copies made from it and empty files are not. A main file outside the job directory is not found. When the command finds none, it says where it looked and for what.

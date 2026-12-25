@@ -1770,6 +1770,34 @@ def test_a_program_that_writes_and_crashes_between_two_steps(every_case, monkeyp
     assert min(ends.values()) > 20, ends
 
 
+def test_what_a_main_file_says_about_its_sidecar(every_case):
+    """At the live place no record is needed, so only the files themselves can object."""
+
+    def check(folder, main, sidecar):
+        site = Site(folder, sidecar)
+        site.worker().jobs.save({**site.job, "state": "rollback_failed", "phase": "recovering"})
+        beside = Path(f"{site.live}-{sidecar}")
+        assert beside.stat().st_size
+        if main == "text":
+            site.live.write_bytes(b"not a database" * 20)
+        elif main != "own":
+            other = folder / "other.db"
+            with closing(sqlite3.connect(other)) as connection, connection:
+                connection.execute(f"PRAGMA page_size = {8192 if main == 'page size' else 4096}")
+                if main == "page size":
+                    connection.execute("PRAGMA journal_mode = WAL")
+                connection.execute("CREATE TABLE records (value)")
+            os.replace(other, site.live)
+        named = "Not known to belong" in site.recover(apply=False)
+        # A journal can belong to a database in either mode.
+        assert named == (main in ("text", "page size") or main != "own" and sidecar == "wal")
+
+    every_case(
+        check, count=8, main=("own", "text", "page size", "not in WAL mode"),
+        sidecar=("wal", "journal"),
+    )
+
+
 def test_a_write_in_the_last_moment_is_noticed(tmp_path, monkeypatch):
     """After the last look, before the restored database is moved to the live place."""
     site = Site(tmp_path)
@@ -1804,11 +1832,16 @@ def test_a_main_file_that_is_not_the_sidecars_own_does_not_hide_them(every_case,
         content = {
             "empty": b"", "text": b"not a database" * 20,
             "snapshot": (site.directory / "quiesced.sqlite3").read_bytes(),
+            "similar": site.live.read_bytes(),  # nothing in the file speaks against it
         }[beside]
         os.rename(site.live, kept)
+        if beside == "text":  # a journal says less about its main file than a WAL
+            wal.unlink()
+            wal = Path(f"{site.live}-journal")
+            wal.write_bytes(FOREIGN_JOURNAL)
         if place == "displaced":
             site.displaced.write_bytes(content)
-            os.rename(wal, wal := Path(f"{site.displaced}-wal"))
+            os.rename(wal, wal := Path(f"{site.displaced}{wal.name.removeprefix(site.live.name)}"))
             shutil.copyfile(site.directory / "quiesced.sqlite3", site.live)
         else:
             site.live.write_bytes(content)
@@ -1830,7 +1863,7 @@ def test_a_main_file_that_is_not_the_sidecars_own_does_not_hide_them(every_case,
             assert f"Looked at {site.live} and for files in {site.directory} that end in" in text
 
     every_case(
-        check, count=6, beside=("empty", "text", "snapshot"), place=("live", "displaced"),
+        check, count=8, beside=("empty", "text", "snapshot", "similar"), place=("live", "displaced"),
     )
 
 

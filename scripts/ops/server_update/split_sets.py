@@ -17,6 +17,7 @@ PARTIAL = "aside.partial"
 _FROM_SNAPSHOT = ("quiesced.sqlite3", "restore.sqlite3", "restore.partial.sqlite3")
 _MAGIC = b"SQLite format 3\0"
 _WAL_MAGIC = (b"\x37\x7f\x06\x82", b"\x37\x7f\x06\x83")
+_JOURNAL_MAGIC = bytes.fromhex("d9d505f920a163d7")
 _COMPARE = Path(__file__).with_name("compare_copies.py")
 
 
@@ -98,12 +99,16 @@ def _fits(main: Path, sidecar: Path) -> bool:
         start = file.read(32)
     if len(header) < 100 or not header.startswith(_MAGIC):
         return False
-    if start[:4] not in _WAL_MAGIC:
+    if start[:4] in _WAL_MAGIC:
+        if header[18:20] != b"\2\2":  # a database that is not in WAL mode
+            return False
+        stated = start[8:12]
+    elif start.startswith(_JOURNAL_MAGIC):
+        stated = start[24:28]
+    else:
         return True
-    if header[18:20] != b"\2\2":  # a database that is not in WAL mode
-        return False
     size = int.from_bytes(header[16:18], "big")
-    return int.from_bytes(start[8:12], "big") == (65536 if size == 1 else size)
+    return int.from_bytes(stated, "big") == (65536 if size == 1 else size)
 
 
 def _is_copy(path: Path, directory: Path, live: Path) -> bool:
