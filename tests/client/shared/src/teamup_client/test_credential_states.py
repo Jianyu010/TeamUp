@@ -592,6 +592,7 @@ class World:
         else:
             receipt = await self.release()
             assert (receipt["member_id"], receipt["released"]) == (held, held is not None)
+            assert theirs or session.unbound and not session.withheld
             if theirs:
                 await self.works(theirs)
             elif reconnect and held is not None:
