@@ -1028,3 +1028,43 @@ def test_a_module_marker_is_kept_beside_the_markers_of_each_test(tmp_path):
     assert unrun_tests.file_marks(tmp_path / "test_both.py") == {"slow", "macos"}
     _file(tmp_path, "test_plain.py", "import pytest\n@pytest.mark.macos\ndef test_a(): pass\n")
     assert unrun_tests.file_marks(tmp_path / "test_plain.py") == {"macos"}
+
+
+@pytest.mark.parametrize(
+    ("line", "bare"),
+    [
+        # An escaped blank is part of a word, so the # after it is too, as in the shell.
+        ("echo foo \\ # kept", "echo foo \\ # kept"),
+        ("echo foo \\\t# kept", "echo foo \\\t# kept"),
+        ("echo foo \\\\\\ # kept", "echo foo \\\\\\ # kept"),
+        # An escaped backslash is followed by a real blank.
+        ("echo foo \\\\ # dropped", "echo foo \\\\"),
+        ("echo foo \\\\\\\\ # dropped", "echo foo \\\\\\\\"),
+        ("echo foo \\\\\t# dropped", "echo foo \\\\"),
+    ],
+)
+def test_a_hash_after_an_escaped_blank_is_not_a_comment(line, bare):
+    assert unrun_tests._bare(line) == bare
+
+
+def test_an_escaped_blank_before_a_hash_does_not_join_the_next_line(tmp_path):
+    # Dropping the "comment" would leave a lone backslash, which continues the line.
+    swallowed = _job("echo foo \\ # not a comment\npytest tests/x\n")
+    assert _problems(tmp_path, ["tests/x/test_a.py"], swallowed) == []
+    joined = _job("pytest tests/a \\ # tests/c\ntests/b\n")
+    files = ["tests/a/test_a.py", "tests/b/test_b.py", "tests/c/test_c.py"]
+    assert _problems(tmp_path, files, joined) == _unrun(files[1:2])
+    ended = _job("pytest tests/a \\\\ # tests/c\ntests/b\n")
+    assert _problems(tmp_path, files, ended) == _unrun(files[1:])
+
+
+def test_pytestmark_written_with_a_compatibility_character_is_the_same_name(tmp_path):
+    """Python reads the full-width p as p, so the file's text lacks the plain word."""
+    name = "\uff50ytestmark"
+    text = f"import pytest\n{name} = pytest.mark.macos\ndef test_a(): pass\n"
+    assert "pytestmark" not in text
+    _file(tmp_path, "test_wide.py", text)
+    assert unrun_tests.file_marks(tmp_path / "test_wide.py") == {"macos"}
+    _file(tmp_path, "test_wide_more.py", text + f"{name} += [pytest.mark.slow]\n")
+    with pytest.raises(unrun_tests.Unreadable):
+        unrun_tests.file_marks(tmp_path / "test_wide_more.py")

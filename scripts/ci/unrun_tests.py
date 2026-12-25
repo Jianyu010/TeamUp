@@ -25,6 +25,7 @@ import os
 import re
 import shlex
 import sys
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -175,7 +176,7 @@ def _shell(script: str, split: bool = True) -> list[str]:
             continue
         elif char in "'\"":
             quote = char
-        elif char == "#" and (at == 0 or script[at - 1].isspace()):
+        elif char == "#" and (at == 0 or script[at - 1].isspace()) and not _escaped(script, at - 1):
             end = script.find("\n", at)
             at = size if end < 0 else end
             continue
@@ -490,8 +491,17 @@ def _commands(script: str, suites: set[str], addopts: list[str]) -> list[Run]:
     return found
 
 
+def _escaped(text: str, at: int) -> bool:
+    """Whether an odd number of backslashes stands before ``text[at]``."""
+    before = text[:max(at, 0)]
+    return (len(before) - len(before.rstrip("\\"))) % 2 == 1
+
+
 def _bare(line: str) -> str:
-    """A line without the comment that follows ``#`` at its start or after a blank."""
+    """A line without the comment that follows ``#`` at its start or after a blank.
+
+    A blank with a backslash before it is part of a word, as in the shell, and so is the ``#``.
+    """
     quote, at = "", 0
     while at < len(line):
         char = line[at]
@@ -502,7 +512,7 @@ def _bare(line: str) -> str:
                 quote = ""
         elif char in "'\"":
             quote = char
-        elif char == "#" and (at == 0 or line[at - 1] in " \t"):
+        elif char == "#" and (at == 0 or line[at - 1] in " \t") and not _escaped(line, at - 1):
             return line[:at].rstrip()
         at += 1
     return line
@@ -660,8 +670,9 @@ def file_marks(path: Path) -> set[str]:
 
     module = _pytestmark(tree.body, understood)
     visit(tree.body, set())
-    # No other binding can exist in a file that never names it.
-    for node in ast.walk(tree) if "pytestmark" in text else ():
+    # No other binding can exist in a file that never names it; Python reads a name's
+    # compatibility characters as the plain ones, so the text is compared the same way.
+    for node in ast.walk(tree) if "pytestmark" in unicodedata.normalize("NFKC", text) else ():
         if isinstance(node, ast.ClassDef):
             _pytestmark(node.body, understood)
         named = (
