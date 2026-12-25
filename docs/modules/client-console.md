@@ -1402,10 +1402,12 @@ expands `~` in each path, as `create` and `setup` do, and answers null for a
 path that is then not absolute. The operation is matched before host actions
 and, like every operation, runs in the bridge's queue and answers `switching`
 once a switch has committed. The renderer calls it once each time a failure
-appears and again when Settings closes while the failure is shown, because a
-connection may have been added, renamed or removed there. It never calls it per
-poll. Any error means no new offer: what is on screen stays, and a later poll
-asks again, 30 seconds after the error at the earliest. The transport
+appears and again when Settings closes while the failure is shown, because the
+file of a saved profile may have disappeared or come back. Adding or renaming a
+connection needs no such read: **Save & connect** relaunches the app, and the new
+page reads the list. The renderer never calls it per poll. Any error means no
+new offer: what is on screen stays, and a later poll asks again, 30 seconds
+after the error at the earliest. The transport
 comes from the profile file, not from the catalog's `provider`, because the
 original configuration has no provider in the catalog.
 
