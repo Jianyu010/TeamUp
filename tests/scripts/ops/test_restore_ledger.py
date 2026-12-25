@@ -4,6 +4,7 @@ Contract: docs/modules/server-backup.md, "Backing up the reconciliation ledger".
 """
 
 import hashlib
+import json
 import os
 import sqlite3
 import subprocess
@@ -169,55 +170,81 @@ def test_an_existing_database_keeps_the_ledger_from_being_published(pair):
     assert existing.read_bytes() == b"live"
 
 
-@pytest.mark.parametrize("error", [KeyboardInterrupt, OSError])
-def test_a_stop_at_any_step_leaves_no_database_without_its_ledger(pair, monkeypatch, error):
-    """Run the restore once for each line that it executes, and stop it at that line."""
-    monkeypatch.syspath_prepend(str(SCRIPT.parent))
-    import restore_backup
+# Restores the pair once for each line that a restore executes, and stops it at that line.
+STOP_AT_EVERY_STEP = """
+import argparse, builtins, hashlib, json, sys
+from pathlib import Path
 
-    sources = {restore_backup.__file__, sys.modules["snapshot_sqlite"].__file__}
-    digests = [hashlib.sha256(path.read_bytes()).hexdigest() for path in pair]
+from teamup_server.private_paths import create_private_directory
 
-    def run(stop_at):
-        target = create_private_directory(pair[0].parent / f"stop-{stop_at}")
-        database, ledger = target / "teamup.db", target / "ledger.jsonl"
-        arguments = restore_backup.argparse.Namespace(
-            snapshot=pair[0], sha256=digests[0], destination=database,
-            ledger=pair[1], ledger_sha256=digests[1], ledger_destination=ledger,
-            timeout_seconds=60,
+folder, scripts, snapshot, copy, error = sys.argv[1:]
+sys.path.insert(0, scripts)
+import restore_backup, snapshot_sqlite
+
+error = getattr(builtins, error)
+sources = {restore_backup.__file__, snapshot_sqlite.__file__}
+
+
+def run(stop_at):
+    target = create_private_directory(Path(folder) / f"stop-{stop_at}")
+    database, ledger = target / "teamup.db", target / "ledger.jsonl"
+    arguments = argparse.Namespace(
+        snapshot=Path(snapshot), destination=database, timeout_seconds=60,
+        sha256=hashlib.sha256(Path(snapshot).read_bytes()).hexdigest(),
+        ledger=Path(copy), ledger_destination=ledger,
+        ledger_sha256=hashlib.sha256(Path(copy).read_bytes()).hexdigest(),
+    )
+    steps, alone, failure = 0, [], None
+
+    def each_line(_frame, event, _argument):
+        nonlocal steps
+        if event == "line":
+            steps += 1
+            if database.exists() and not ledger.exists():
+                alone.append(steps)
+            if steps == stop_at:
+                raise error("stopped")
+        return each_line
+
+    sys.settrace(lambda frame, *_: each_line if frame.f_code.co_filename in sources else None)
+    try:
+        restore_backup.restore_pair(arguments)
+    except BaseException as exc:
+        failure = repr(exc)
+    finally:
+        sys.settrace(None)
+    return steps, alone, failure
+
+
+whole = run(0)
+print(json.dumps([whole, *(run(step) for step in range(1, whole[0] + 1))]))
+"""
+
+
+@pytest.mark.parametrize("error", ["KeyboardInterrupt", "OSError"])
+def test_a_stop_at_any_step_leaves_no_database_without_its_ledger(pair, error):
+    # In a process of its own: a handle that a stop leaves open on Windows ends with it.
+    result = subprocess.run(
+        [sys.executable, "-c", STOP_AT_EVERY_STEP, pair[0].parent, SCRIPT.parent, *pair, error],
+        capture_output=True, text=True, check=False, env=minimal_env(),
+        timeout=PROCESS_START_TIMEOUT,
+    )
+    assert result.returncode == 0, result.stderr
+    (total, _, failure), *stopped = runs = json.loads(result.stdout)
+    assert failure is None
+    assert len(stopped) == total > 50
+    ends = []
+    for step, (_, alone, _) in enumerate(runs):
+        assert alone == [], step
+        database, ledger = (
+            pair[0].parent / f"stop-{step}" / name for name in ("teamup.db", "ledger.jsonl")
         )
-        steps = 0
-
-        def each_line(_frame, event, _argument):
-            nonlocal steps
-            if event == "line":
-                steps += 1
-                assert ledger.exists() or not database.exists(), "the database is alone"
-                if steps == stop_at:
-                    raise error("stopped")
-            return each_line
-
-        before = sys.gettrace()
-        sys.settrace(
-            lambda frame, *_: each_line if frame.f_code.co_filename in sources else None
-        )
-        try:
-            restore_backup.restore_pair(arguments)
-            stopped = False
-        except (error, restore_backup.RestoreError):
-            stopped = True
-        finally:
-            sys.settrace(before)
-        assert ledger.exists() or not database.exists(), (stop_at, "the database is alone")
+        ends.append((database.exists(), ledger.exists()))
+        assert ends[-1] != (True, False), step
         if ledger.exists():
-            assert ledger.read_bytes() == LEDGER
-        return steps, stopped, database.exists(), ledger.exists()
-
-    total, stopped, *both = run(0)
-    assert (stopped, both) == (False, [True, True])
-    assert total > 50
-    ends = [run(step)[1:] for step in range(1, total + 1)]
-    assert {(False, False), (True, True)} <= {end[1:] for end in ends}
+            assert ledger.read_bytes() == LEDGER, step
+    assert ends[0] == (True, True)
+    assert {(False, False), (True, True)} <= set(ends[1:])
 
 
 def test_only_the_file_of_this_run_is_taken_back(pair, monkeypatch):
