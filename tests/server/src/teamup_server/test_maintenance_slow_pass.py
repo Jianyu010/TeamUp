@@ -207,6 +207,34 @@ def test_doublings_missed_by_a_late_watcher_are_reported_once(clock, lines):
         clock.pass_over()
 
 
+def test_a_late_report_never_claims_more_time_than_has_passed(clock, lines):
+    blocked = Blocked()
+    with Maintenance(blocked.maintain_rooms, HOUR):
+        assert blocked.entered.wait(WAIT)
+        clock.advance(19.6)
+        clock.advance(0.4)
+        assert lines() == [running(19), running(20)]
+        blocked.release.set()
+        clock.pass_over()
+
+
+def test_the_report_names_the_write_turn_that_is_running_now(clock, lines):
+    blocked = Blocked()
+    turns = iter([("send_message", 25.9), None])
+    with Maintenance(blocked.maintain_rooms, HOUR, lambda: next(turns)):
+        assert blocked.entered.wait(WAIT)
+        clock.advance(10)
+        clock.advance(10)
+        blocked.release.set()
+        clock.pass_over()
+    level, ten = running(10)
+    assert lines() == [
+        (level, f"{ten}; write turn send_message has been running for 25 s"),
+        (level, f"{running(20)[1]}; no write turn is running"),
+        ended("finished", 20),
+    ]
+
+
 def test_a_slow_pass_gets_its_end_line_even_if_the_watcher_never_woke(clock, lines):
     blocked = Blocked()
     with Maintenance(blocked.maintain_rooms, HOUR):
@@ -399,6 +427,33 @@ def test_stop_and_restart_leave_no_thread_behind(clock, lines, threads):
         assert len(threads) == 2 * (index + 1)
         assert_all_end(threads)
     assert len(lines()) == 2 * len(passes)
+
+
+def test_a_start_does_not_revive_a_loop_that_outlived_its_stop(clock, threads, monkeypatch):
+    monkeypatch.setattr(maintenance, "_STOP_TIMEOUT", timedelta(milliseconds=10))
+    first, second = Blocked(), Blocked()
+    passes, calls = iter([first.maintain_rooms, second.maintain_rooms]), []
+
+    def maintain_rooms():
+        calls.append(None)
+        return next(passes, lambda: False)()
+
+    component = Maintenance(maintain_rooms, HOUR)
+    component.start()
+    assert first.entered.wait(WAIT)
+    component.stop()  # Gives up on the blocked pass.
+    component.start()
+    try:
+        assert second.entered.wait(WAIT)
+        first.release.set()
+        old = threads[:2]
+        for thread in old:
+            thread.join(5)
+        assert [thread.name for thread in old if thread.is_alive()] == []
+        assert len(calls) == 2
+    finally:
+        second.release.set()
+        component.stop()
 
 
 def test_a_raising_log_handler_stops_neither_thread(clock, lines, threads):
