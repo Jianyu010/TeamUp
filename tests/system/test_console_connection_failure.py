@@ -91,6 +91,16 @@ def test_a_running_https_client_tells_the_three_failures_from_a_rejected_passwor
             # 3. A verified listener that is not a TeamUp Server.
             with listener(lambda _h: (502, b"<html>Bad gateway</html>"), tls=trusted.server_context(), port=port):
                 assert await attempt() == failed("server_unavailable")
+            # A Server that refuses the sign-in with a code about sessions has answered, so
+            # the failure before it is over. A sign-in names no session: none is ended.
+            for code in ("session_revoked", "session_expired"):
+                assert await attempt() == failed("connection_failed")
+                before = (await console.get("/api/login")).json()
+                with listener(
+                    lambda _h, code=code: (401, {"error": {"code": code}}), tls=trusted.server_context(), port=port,
+                ):
+                    assert await attempt() == (503, {"state": "unavailable"}, {"destination": destination})
+                assert (await console.get("/api/login")).json() == before
             # 4. The same address again as a TeamUp Server that refuses the password: a retry
             # needs no restart, and a rejection is not a connection problem.
             with listener(tls=trusted.server_context(), port=port) as (_port, seen):

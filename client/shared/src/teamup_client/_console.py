@@ -187,7 +187,9 @@ class ConsoleSession:
         failure = CONNECTION_FAILED if timed_out else getattr(error, "failure", None)
         if failure in FAILURES and direct(about):
             self._failure = failure, self._now(), about
-        elif error is None and not timed_out or error is not None and error.code != "unavailable":
+        elif not timed_out and (
+            error is None or error.code != "unavailable" or getattr(error, "answered", False)
+        ):
             # An answer from the Server, a TeamUp refusal included.
             self._failure = None
 

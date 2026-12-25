@@ -148,6 +148,7 @@ def test_a_sign_in_answer_that_is_not_teamups_is_server_unavailable(tmp_path, an
     (401, "account_locked", "account_locked"),
     # Sign-in names no session, so this must not reach the code that ends one.
     (401, "session_revoked", "unavailable"),
+    (401, "session_expired", "unavailable"),
 ])
 def test_a_teamup_refusal_of_a_sign_in_never_gets_a_class(tmp_path, status, code, expected):
     config = SimpleNamespace(tls=None, managed_ssh=None, server_socket=None)

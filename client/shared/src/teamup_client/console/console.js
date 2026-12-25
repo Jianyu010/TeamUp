@@ -232,6 +232,7 @@ const destination = destinationPanel({
     message: get("connection-problem-text"),
     actions: get("connection-problem-actions"),
     note: get("connection-problem-note"),
+    result: get("connection-problem-result"),
     ...(desktop && location.hash !== "#no-host-settings" ? {
       alternatives: connectionAlternatives,
       select: selectConnection,

@@ -119,7 +119,7 @@ export function destinationView(answer, status, last = null) {
 // `alternatives()` resolves the other saved connections as {id, name,
 // transport}; `select(id)` asks the host to open one; `settings()` returns a
 // function that opens Settings, or null. All three are optional.
-function problemNotice({notice, message, actions, note, create, alternatives, select, settings}) {
+function problemNotice({notice, message, actions, note, result, create, alternatives, select, settings}) {
   let shown = "";
   let origin = "";
   let profile = "";
@@ -131,7 +131,7 @@ function problemNotice({notice, message, actions, note, create, alternatives, se
   let buttons = [];
 
   function noteText() {
-    if (outcome || !offers.length) return outcome;
+    if (!offers.length) return "";
     // TeamUp compares nothing between the two connections, so it must not
     // suggest that they lead to the same Server.
     return "Only this window switches. Agents connected through " + profile + " stay on that connection. " +
@@ -165,10 +165,12 @@ function problemNotice({notice, message, actions, note, create, alternatives, se
     }
     // aria-disabled, not disabled: a disabled button drops the focus too.
     for (const button of buttons) button.setAttribute("aria-disabled", String(busy));
-    // A status of its own, never hidden inside the notice: a screen reader
-    // announces words that change in a status it already knows.
-    const words = noteText();
-    if (note.textContent !== words) note.textContent = words;
+    // Two statuses, never hidden inside the notice: a screen reader announces
+    // words that change in a status it already knows. The warning stays while
+    // the outcome of a click changes, because the buttons are described by it.
+    for (const [line, words] of [[note, noteText()], [result, outcome]]) {
+      if (line.textContent !== words) line.textContent = words;
+    }
   }
 
   async function choose(offer) {
@@ -209,7 +211,7 @@ function problemNotice({notice, message, actions, note, create, alternatives, se
         drawn = "";
         buttons = [];
         actions.replaceChildren();
-        note.textContent = "";
+        note.textContent = result.textContent = "";
         return;
       }
       profile = text(answer.profile_name) ? "\u201c" + answer.profile_name + "\u201d" : "this connection";

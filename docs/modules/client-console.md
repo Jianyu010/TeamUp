@@ -1301,8 +1301,10 @@ they saw before. Which send failures count as `not_sent` or `outcome_unknown`
    the Server and that failed with a class: a sign-in attempt, the saved-account
    check, or the account check behind Workspace reads and writes. A later
    exchange of those kinds that succeeds, or that the Server answers with a
-   TeamUp refusal, removes it; so does the end of a sign-in. A failure without
-   a class leaves it as it is. An account check started for an earlier sign-in
+   TeamUp refusal, removes it; so does the end of a sign-in. The refusal
+   counts whatever the state says: `session_expired` or `session_revoked` on a
+   sign-in answers `unavailable`, but the Server answered. Any other failure
+   without a class leaves it as it is. An account check started for an earlier sign-in
    neither sets nor removes it. The class is reported for at most 5 minutes
    after it was recorded, and only while the route reports the destination the
    exchange was about: after a profile edit with no Workspace held, the route
@@ -1344,9 +1346,10 @@ Wording is the renderer's and comes from the class alone. `{origin}` is the
   on the #573 triggers, so the notice follows the class without a change of
   the Live text. A read that finds the same failure changes nothing on the
   screen: the buttons keep the keyboard focus and a screen reader does not
-  repeat the message. The line under the buttons is a status of its own, so
-  the warning about another Server, "Opening…" and a refused switch are
-  announced, and each switch button names it as its description.
+  repeat the message. Two lines under the buttons are statuses of their own and are
+  announced: the warning about another Server, and the outcome of a click
+  ("Opening…" or a refused switch). The warning stays while the outcome
+  changes, and each switch button names it as its description.
 - The **Live panel** (#573) adds a **Problem** row with the same sentence,
   beside the profile, transport and destination rows it already shows.
 - The **sign-in form** shows, after a failed attempt, one short line per class

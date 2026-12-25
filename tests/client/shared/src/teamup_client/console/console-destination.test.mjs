@@ -444,9 +444,11 @@ const OFFICE = {id: "office", name: "Office SSH", transport: "ssh"};
 
 function noticeFixture({first = https, alternatives, settings = true, withActions = true} = {}) {
   const base = fixture(first);
-  const notice = element(), message = element("span"), actions = element("span"), note = element("small");
+  const notice = element(), message = element("span"), actions = element("span");
+  const note = element("small"), result = element("small");
   notice.hidden = true;
   note.id = "connection-problem-note";
+  result.id = "connection-problem-result";
   const asked = [], selected = [], opened = [];
   let select = async () => {};
   const group = element(), button = element("button"), panel = element(), status = element("span");
@@ -456,7 +458,7 @@ function noticeFixture({first = https, alternatives, settings = true, withAction
     group, button, panel, status, root: element("document"), create: element, observe: () => {},
     read: async () => next,
     problem: {
-      notice, message, actions, note,
+      notice, message, actions, note, result,
       ...(withActions ? {
         alternatives: async () => { asked.push(1); return typeof alternatives === "function" ? alternatives() : alternatives; },
         select: async id => { selected.push(id); return select(id); },
@@ -466,10 +468,16 @@ function noticeFixture({first = https, alternatives, settings = true, withAction
   });
   const labels = () => actions.children.map(child => child.textContent);
   return {
-    ...base, view, panel, notice, message, actions, note, asked, selected, opened, labels,
+    ...base, view, panel, notice, message, actions, note, result, asked, selected, opened, labels,
     async answer(value) { next = value; await view.refresh(); await base.settle(); },
     click(label) { actions.children.find(child => child.textContent === label).fire("click"); return base.settle(); },
-    failSelect(code) { select = async () => { throw new Error(code); }; },
+    // Leaves the next switch unanswered; the function returned refuses it.
+    holdSelect() {
+      let refuse;
+      const answer = new Promise((_, reject) => { refuse = code => reject(new Error(code)); });
+      select = () => answer;
+      return refuse;
+    },
   };
 }
 
@@ -540,7 +548,7 @@ test("a failed HTTPS destination with a saved SSH connection offers an explicit 
   await fx.click("Switch this window to \u201cOffice SSH\u201d (SSH)");
   // The click passes on the saved connection's id and nothing else.
   assert.deepEqual(fx.selected, ["office"]);
-  assert.equal(fx.note.textContent, "Opening \u201cOffice SSH\u201d\u2026");
+  assert.equal(fx.result.textContent, "Opening \u201cOffice SSH\u201d\u2026");
   assert.ok(fx.actions.children.every(child => child.attributes["aria-disabled"] === "true"));
   await fx.click("Switch this window to \u201cOffice SSH\u201d (SSH)");
   assert.deepEqual(fx.selected, ["office"]);
@@ -596,11 +604,24 @@ test("a refused switch is reported and leaves the offer usable", async () => {
     ["access_denied", "TeamUp could not switch connections. Open Settings to choose a connection."]]) {
     const fx = noticeFixture({first: outage("connection_failed"), alternatives: [OFFICE]});
     await fx.settle();
-    fx.failSelect(code);
+    // What a screen reader reads as the button's description.
+    const described = () => {
+      const id = fx.actions.children[0].attributes["aria-describedby"];
+      return [fx.note, fx.result].find(line => line.id === id)?.textContent;
+    };
+    const warning = /TeamUp cannot check whether it leads to the same TeamUp Server\.$/;
+    assert.match(described(), warning);
+    assert.equal(fx.result.textContent, "");
+    const refuse = fx.holdSelect();
     await fx.click("Switch this window to \u201cOffice SSH\u201d (SSH)");
-    assert.equal(fx.note.textContent, text);
+    assert.equal(fx.result.textContent, "Opening \u201cOffice SSH\u201d\u2026");
+    assert.match(described(), warning);
+    refuse(code);
+    await fx.settle();
+    assert.equal(fx.result.textContent, text);
+    assert.match(described(), warning);
     assert.ok(fx.actions.children.every(child => child.attributes["aria-disabled"] === "false"));
-    assert.ok(!fx.note.textContent.includes(code) || code === "switching");
+    assert.ok(!fx.result.textContent.includes(code) || code === "switching");
   }
 });
 
@@ -620,7 +641,7 @@ test("a recheck asks again only on a host that publishes the route", async () =>
 test("the page shows the notice under the Live status and rechecks after sign-in and Workspace answers", async () => {
   const html = await readFile(new URL("index.html", consoleDirectory), "utf8");
   const notices = /<div class="console-notices">([\s\S]*?)\n    <\/div>/.exec(html)?.[1];
-  assert.match(notices, /<div id="connection-problem"[^>]* hidden>\s*<span id="connection-problem-text" role="status"><\/span>\s*<span id="connection-problem-actions"[^>]*><\/span>\s*<small id="connection-problem-note" role="status"><\/small>\s*<\/div>/);
+  assert.match(notices, /<div id="connection-problem"[^>]* hidden>\s*<span id="connection-problem-text" role="status"><\/span>\s*<span id="connection-problem-actions"[^>]*><\/span>\s*<small id="connection-problem-note" role="status"><\/small>\s*<small id="connection-problem-result" role="status"><\/small>\s*<\/div>/);
   const script = await readFile(new URL("console.js", consoleDirectory), "utf8");
   const wiring = /destinationPanel\(\{[\s\S]*?\n\}\);/.exec(script)?.[0];
   // The offer uses the settings bridge's list and select, and only on a desktop with Settings.
@@ -700,5 +721,19 @@ test("a late list of saved connections is dropped once its failure is over", asy
   assert.deepEqual(fx.labels(), ["Open Settings"]);
   pending[2]([OFFICE]);
   await fx.settle();
+  assert.deepEqual(fx.labels(), ["Switch this window to \u201cOffice SSH\u201d (SSH)", "Open Settings"]);
+});
+
+test("a refusal that arrives after its failure is over says nothing about the next one", async () => {
+  const fx = noticeFixture({first: outage("connection_failed"), alternatives: [OFFICE]});
+  await fx.settle();
+  const refuse = fx.holdSelect();
+  await fx.click("Switch this window to \u201cOffice SSH\u201d (SSH)");
+  await fx.answer(https);
+  assert.equal(fx.result.textContent, "");
+  await fx.answer(outage("certificate_untrusted"));
+  refuse("access_denied");
+  await fx.settle();
+  assert.equal(fx.result.textContent, "");
   assert.deepEqual(fx.labels(), ["Switch this window to \u201cOffice SSH\u201d (SSH)", "Open Settings"]);
 });

@@ -350,8 +350,11 @@ class Upstream:
                 raise
             if exc.code in {"session_expired", "session_revoked"}:
                 # Sign-in names no session, so this says nothing about a saved
-                # one and must not end it. The Server did answer: no class.
-                raise unavailable() from None
+                # one and must not end it. The Server did answer: no class, and an
+                # earlier one is over.
+                error = unavailable()
+                error.answered = True
+                raise error from None
             if getattr(exc, "denied", False):
                 raise  # A refusal this Client does not know is still TeamUp's own.
             raise unavailable(SERVER_UNAVAILABLE) from None
