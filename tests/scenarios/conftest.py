@@ -7,12 +7,12 @@ directory is ignored and no scenario is collected. Nightly sets
 
 import os
 import sys
-import threading
 import time
-import traceback
 from pathlib import Path
 
 import pytest
+
+from tests._stacks import log_stacks
 
 _HERE = Path(__file__).resolve().parent
 _SUITES = ("nightly", "nightly_macos", "nightly_linux_updates", "perf", "weekly")
@@ -171,31 +171,6 @@ def _note(text):
     _progress_log.write(f"{time.strftime('%H:%M:%S', time.gmtime())} {text}\n")
 
 
-def _stacks():
-    """Where every other thread is. It returns text only: a kept frame keeps files open."""
-    names = {thread.ident: thread.name for thread in threading.enumerate()}
-    lines = []
-    for ident, frame in sys._current_frames().items():
-        if ident != threading.get_ident():
-            lines.append(f"Thread {names.get(ident, ident)} (most recent call first):")
-            lines += [
-                f'  File "{at.f_code.co_filename}", line {line} in {at.f_code.co_name}'
-                for at, line in traceback.walk_stack(frame)
-            ]
-    return "\n".join(lines)
-
-
-def _log_stacks(id_, ended):
-    """Log the stacks each ``STACKS_AFTER_SECONDS`` until ``ended``.
-
-    Not ``faulthandler.dump_traceback_later``: it reads the frames of running threads
-    without the GIL, which can crash or hang a healthy process. This thread needs the GIL,
-    so a scenario that hangs while it holds the GIL leaves no stacks.
-    """
-    while not ended.wait(STACKS_AFTER_SECONDS):
-        _note(f"{id_} is still running\n{_stacks()}")
-
-
 @pytest.hookimpl(wrapper=True)
 def pytest_runtest_protocol(item):
     """Log each scenario, and where all threads of this process are when it runs for long.
@@ -206,16 +181,11 @@ def pytest_runtest_protocol(item):
     if mark is None:
         return (yield)
     _note(f"{mark.args[0]} started")
-    started, ended = time.monotonic(), threading.Event()
-    watch = threading.Thread(
-        target=_log_stacks, args=(mark.args[0], ended), name="scenario-stacks", daemon=True
-    )
-    watch.start()
+    started = time.monotonic()
     try:
-        return (yield)
+        with log_stacks(mark.args[0], STACKS_AFTER_SECONDS, _note):
+            return (yield)
     finally:
-        ended.set()
-        watch.join()
         _note(f"{mark.args[0]} ended after {time.monotonic() - started:.0f} s")
 
 

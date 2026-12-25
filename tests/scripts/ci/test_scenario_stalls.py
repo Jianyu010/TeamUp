@@ -4,11 +4,13 @@ import json
 import shutil
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import pytest
 
 from tests._env import PROCESS_START_TIMEOUT, allow, minimal_env
+from tests._stacks import log_stacks
 
 SCENARIOS = Path(__file__).resolve().parents[2] / "scenarios"
 SUITE = """
@@ -51,6 +53,25 @@ def test_slow(slow):
 """
 
 
+def test_the_stacks_show_where_a_waiting_thread_is_and_stop_with_the_block():
+    written, seen = [], threading.Event()
+
+    def write(text):
+        written.append(text)
+        if " in waits_for_its_own_stack" in text:  # the first dump can come before that call
+            seen.set()
+
+    def waits_for_its_own_stack():
+        assert seen.wait(allow(PROCESS_START_TIMEOUT))
+
+    with log_stacks("a label", 0.01, write):
+        waits_for_its_own_stack()
+        assert "log-stacks" in {thread.name for thread in threading.enumerate()}
+    assert "log-stacks" not in {thread.name for thread in threading.enumerate()}
+    assert all(text.startswith("a label is still running\nThread ") for text in written)
+    assert not any("Thread log-stacks" in text for text in written)
+
+
 @pytest.mark.parametrize("passes", [True, False])
 def test_the_stacks_of_a_busy_scenario_change_no_result(tmp_path, passes):
     """Also after a failure: the teardown that follows it can be what hangs."""
@@ -66,7 +87,10 @@ def test_the_stacks_of_a_busy_scenario_change_no_result(tmp_path, passes):
     run = subprocess.run(
         [sys.executable, "-m", "pytest", "nightly", "-q", "--rootdir", str(tmp_path), "-p", "no:cacheprovider"],
         cwd=tmp_path, check=False, capture_output=True, text=True, timeout=allow(4 * PROCESS_START_TIMEOUT),
-        env=minimal_env({"TEAMUP_SCENARIOS": "nightly", "TEAMUP_RESULTS_DIR": str(results)}),
+        env=minimal_env({
+            "TEAMUP_SCENARIOS": "nightly", "TEAMUP_RESULTS_DIR": str(results),
+            "PYTHONPATH": str(SCENARIOS.parents[1]),  # for tests._stacks
+        }),
     )
     assert run.returncode == (0 if passes else 1), run.stdout + run.stderr
     log = (results / "progress.log").read_text(encoding="utf-8")
