@@ -20,8 +20,8 @@ from tests.scenarios._stack import (
 
 def terminate(proc):
     """Cut power to a disposable test process without its graceful exit handler."""
-    proc.child.kill()
-    assert proc.child.wait(timeout=10) != 0
+    proc.kill()
+    assert proc.returncode() != 0
 
 
 class NativeDeployment:

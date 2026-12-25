@@ -148,11 +148,25 @@ def test_a_program_that_cannot_start_leaves_nothing_behind(ws):
     assert ws.procs == []
 
 
-def test_kill_leaves_no_time_for_a_graceful_exit(ws, port):
-    proc = listen(ws, port)
-    proc.kill()
-    assert not tcp_ready(port)
-    assert proc.returncode() != 0
+# Says goodbye when it is asked to end, which only POSIX systems can do.
+POLITE = """
+import signal, sys, time
+def leave(*_):
+    print("goodbye", flush=True)
+    sys.exit(0)
+signal.signal(signal.SIGTERM, leave)
+print("ready", flush=True)
+while True:
+    time.sleep(0.05)
+"""
+
+
+@pytest.mark.parametrize("end, says_goodbye", [("stop", os.name != "nt"), ("kill", False)], ids=["stop", "kill"])
+def test_only_a_stop_lets_the_program_leave_gracefully(ws, end, says_goodbye):
+    proc = ws.spawn("polite", [sys.executable, "-c", POLITE])
+    wait_for(lambda: "ready" in proc.text(), proc, what="the program")
+    getattr(proc, end)()
+    assert ("goodbye" in proc.text(), proc.returncode() == 0) == (says_goodbye, says_goodbye)
 
 
 def never_ends(monkeypatch, proc):
