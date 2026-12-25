@@ -4840,8 +4840,13 @@ class Collaboration:
                 (SELECT last_id FROM id_counters WHERE counter = 'message_id')
             FROM room_members AS rm JOIN rooms AS r ON r.room_id = rm.room_id
             WHERE rm.member_id = ? AND rm.acked_board_version = r.version
+                -- Nothing may grant access to an expired private room (#824).
+                AND NOT (
+                    r.visibility = 'private' AND r.archived_at IS NOT NULL
+                    AND COALESCE(r.production_expires_us <= ?, 0)
+                )
             """,
-            (member_id,),
+            (member_id, _utc_micros(self._now_datetime())),
         )
         connection.execute(
             "UPDATE members SET retired = 1 WHERE member_id = ?", (member_id,)
@@ -5617,7 +5622,8 @@ class Collaboration:
             f"""
             SELECT COUNT(*) AS pending_inbox_events,
                 MIN(teamup_expiry_micros(m.created_at)) AS oldest_micros
-            FROM inbox_events AS e JOIN messages AS m USING (message_id)
+            -- The plus keeps the plan on the few pending events, not on all of a room's.
+            FROM inbox_events AS e JOIN messages AS m ON m.message_id = +e.message_id
             JOIN rooms AS r ON r.room_id = m.room_id
             WHERE e.acknowledged = 0 AND r.archived_at IS NULL {room_filter}
             """,
@@ -9596,9 +9602,10 @@ class Collaboration:
             ),
         ).fetchone()
         connection.execute("DELETE FROM member_joined_events WHERE room_id = ?", (room_id,))
+        # The plus keeps the plan on the few outstanding wakes, not on all of the room's events.
         connection.execute(
             "UPDATE inbox_events SET wake_attempt_epoch = NULL WHERE wake_attempt_epoch > 0 "
-            "AND message_id IN (SELECT message_id FROM messages WHERE room_id = ?)", (room_id,),
+            "AND +message_id IN (SELECT message_id FROM messages WHERE room_id = ?)", (room_id,),
         )
         notified = [member["member_id"] for member in members]
         if is_private:
@@ -9844,7 +9851,7 @@ class Collaboration:
         )
         left = _PURGE_BATCH_ROWS
 
-        def drain(table: str, condition: str, value: str, skip: int = 0) -> None:
+        def _drain(table: str, condition: str, value: str, skip: int = 0) -> None:
             nonlocal left
             if left > 0:
                 key = _PURGE_KEYS.get(table, "rowid")
@@ -9854,7 +9861,7 @@ class Collaboration:
                     (value, left, skip),
                 ).rowcount
 
-        def drain_owners(
+        def _drain_owners(
             table: str, key: str, order: str, dependents: tuple[tuple[str, str], ...]
         ) -> None:
             """Remove owner rows from the newest, each after its dependents."""
@@ -9870,20 +9877,20 @@ class Collaboration:
                     return
                 selected = json.dumps(owners)
                 for dependent, column in dependents:
-                    drain(dependent, f"{column} IN (SELECT value FROM json_each(?))", selected)
-                drain(table, f"{key} IN (SELECT value FROM json_each(?))", json.dumps(owners[:left]))
+                    _drain(dependent, f"{column} IN (SELECT value FROM json_each(?))", selected)
+                _drain(table, f"{key} IN (SELECT value FROM json_each(?))", json.dumps(owners[:left]))
 
         # The sync triggers log a change for each removed message and task, so this also
         # removes what the previous batch logged. The last batch clears its own below.
-        drain("room_changes", "room_id = ?", room_id)
+        _drain("room_changes", "room_id = ?", room_id)
         # Before the messages, or each deleted message would first update these rows.
-        drain("room_activity", "room_id = ?", room_id)
-        drain_owners("messages", "message_id", "message_id", _MESSAGE_DEPENDENTS)
-        drain_owners("tasks", "task_id", "task_number", _TASK_DEPENDENTS)
+        _drain("room_activity", "room_id = ?", room_id)
+        _drain_owners("messages", "message_id", "message_id", _MESSAGE_DEPENDENTS)
+        _drain_owners("tasks", "task_id", "task_number", _TASK_DEPENDENTS)
         for table in _PURGE_ROOM_TABLES:
-            drain(table, "room_id = ?", room_id)
-        drain("room_control_notices", "room_id = ? AND kind != 'private_room_closed'", room_id)
-        drain("room_members", "room_id = ?", room_id, skip=_PURGE_FINAL_MEMBERS)
+            _drain(table, "room_id = ?", room_id)
+        _drain("room_control_notices", "room_id = ? AND kind != 'private_room_closed'", room_id)
+        _drain("room_members", "room_id = ?", room_id, skip=_PURGE_FINAL_MEMBERS)
         if left <= 0:
             return False
         for table in _PURGE_FINAL_TABLES:

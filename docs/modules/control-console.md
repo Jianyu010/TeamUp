@@ -40,7 +40,7 @@ The four subcommands under `teamup-server accounts --db PATH` use Collaboration'
 | --- | --- | --- |
 | `grant-console` | `USERNAME` | Grants account-level `console_read`. Idempotent. |
 | `revoke-console` | `USERNAME` | Revokes account-level `console_read` and leaves `transcript_read` in place. Idempotent. An unknown account returns not_found. |
-| `grant-transcript` | `USERNAME ROOM_ID` | Grants the account `transcript_read` for the room. Idempotent. An unknown account or room returns not_found. An invalid room ID returns invalid_request. |
+| `grant-transcript` | `USERNAME ROOM_ID` | Grants the account `transcript_read` for the room. Idempotent. An unknown account or room returns not_found, and so does an expired private room. An invalid room ID returns invalid_request. |
 | `revoke-transcript` | `USERNAME ROOM_ID` | Revokes the grant. Idempotent. An unknown account or room returns not_found. An invalid room ID returns invalid_request. |
 
 Collaboration is the sole owner of grants and stores them in `operator_grants` (`owner_id`, `scope` ∈ {`console_read`,`transcript_read`}, and `room_id`, which is NULL for `console_read` and references the room for `transcript_read`). Grant writes are available only through the CLI, which never prints credentials. Revocation and deactivation take effect on the next page. Each request rechecks session validity and the required grants in the transaction that uses them. A page request using an old cursor after a grant is revoked returns `forbidden`, or 401 if the session is invalid.

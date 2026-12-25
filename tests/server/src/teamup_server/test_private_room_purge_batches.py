@@ -136,7 +136,9 @@ def built(tmp_path_factory) -> SimpleNamespace:
     # A closure for lost leadership is the kind that a trusted human could revive.
     with svc._transaction(write=True) as connection:
         svc._archive_room(connection, room, svc._now(), "trusted_leadership_lost")
+    svc.retire_self(extra)  # Keeps a retired member's access to both closed rooms.
     svc.grant_console_read("alice")
+    svc.set_maintenance_grant("alice", "maintenance_read", True)
     svc.grant_transcript_read("alice", room)
     console = svc.login("alice", "Pass!alice-long-123", purpose="console")["access_token"]
     assert {row["room_id"] for row in svc.list_archived_rooms(lead, None, 10)["rooms"]} == {room, child}
@@ -239,6 +241,12 @@ def _assert_consistent(world: SimpleNamespace) -> None:
     # The newest go first: what is left always starts at the beginning of the room.
     assert oldest in (None, world.first_message)
     assert first in (None, 1)
+    if (oldest, first) != (None, None):
+        # The records that decide who may read outlive everything there is to read.
+        for table in ("operator_grants", "retired_room_access", "room_trusted_pool", "room_members"):
+            assert _query(
+                world.path, f"SELECT COUNT(*) FROM {table} WHERE room_id = ?", world.room
+            ) != [(0,)], table
     if _purged(world.path, world.room):
         assert _purged(world.path, world.child)
 
@@ -401,6 +409,10 @@ def test_a_crash_at_every_batch_boundary_resumes_and_changes_nothing(world, tmp_
         _assert_consistent(world)
         with closing(sqlite3.connect(world.path)) as connection:
             started = connection.execute(f"SELECT {contents}", {"room": world.room}).fetchone() != complete
+        if started and not _purged(world.path, world.room):
+            assert _query(
+                world.path, "SELECT -production_expires_us FROM rooms WHERE room_id = ?", world.room
+            ) == deadline
         # Even a clock that goes back before the deadline does not bring the room back.
         world.clock.now = due - timedelta(hours=1) if started else due
         _assert_gone(world, svc)
@@ -464,6 +476,12 @@ def test_rows_added_between_batches_are_purged_too(world, monkeypatch) -> None:
         if not retired and left == [(0,)] and not _purged(world.path, world.room):
             retired.append(True)
             svc.retire_self(world.peer)
+            # The room log gains an entry, but nobody gains access to the expired room.
+            counts = [
+                _query(world.path, f"SELECT COUNT(*) FROM {table} WHERE room_id = ?", world.room)[0][0]
+                for table in ("room_log", "retired_room_access")
+            ]
+            assert counts[0] > 0 and counts[1] == 0
 
     svc.after_write = retire
     _drain(svc)
@@ -645,6 +663,32 @@ def test_a_full_disk_during_the_build_leaves_the_server_working(world, timer, ca
     _drain(svc)
     assert set(_index_pages(world.path)) == _INDEXES
     assert _purged(world.path, world.room)
+
+
+def test_the_new_index_does_not_slow_down_other_statements(world) -> None:
+    """Closing a room and counting pending deliveries read the few open events, not a room's whole past."""
+    svc = _Service(world.path, world.clock)
+    statements = []
+    configure = svc._configure
+
+    def trace(connection: sqlite3.Connection) -> None:
+        configure(connection)
+        connection.set_trace_callback(statements.append)
+
+    svc._configure = trace
+    svc.record_leadership_heartbeat(world.lead, {"state": "ready", "rooms": None})
+    svc.console_room_load(world.console, world.live)
+    svc.archive_room(world.lead, world.live)
+    checked = [
+        statement for statement in statements
+        if "pending_inbox_events" in statement or "SET wake_attempt_epoch = NULL" in statement
+    ]
+    assert len(checked) == 2
+    with closing(sqlite3.connect(world.path)) as connection:
+        connection.create_function("teamup_expiry_micros", 1, lambda value: 0)
+        for statement in checked:
+            plan = str(connection.execute(f"EXPLAIN QUERY PLAN {statement}").fetchall())
+            assert "INDEX pending_inbox" in plan or "INDEX outstanding_wake" in plan, plan
 
 
 # Parents whose rows the core never deletes: SQLite then never looks for their children.
