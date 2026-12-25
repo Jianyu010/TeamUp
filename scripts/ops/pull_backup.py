@@ -79,6 +79,15 @@ def ledger_problems(entries: dict) -> str:
     )
 
 
+def ledger_advice(problems: str) -> str:
+    if ": untested" not in problems:
+        return ""
+    return (
+        " For untested, set teamup_server in sources.json to the installed command,"
+        " and check that the database owner can run it."
+    )
+
+
 def warn_unknown_ledgers(entries: dict) -> None:
     for source, record in sorted(entries.items()):
         if record.get("ledger", {}).get("problem") == UNKNOWN_LEDGER:
@@ -509,7 +518,7 @@ def pull(
         warn_unknown_ledgers(receipts)
         ledger_message = ""
         if problems := ledger_problems(receipts):
-            ledger_message = f" Reconciliation ledger failed ({problems})."
+            ledger_message = f" Reconciliation ledger failed ({problems}).{ledger_advice(problems)}"
         try:
             prune_generations(root, root_fd, stamp)
             os.fsync(root_fd)
@@ -549,7 +558,8 @@ def check(
         warn_unknown_ledgers(entries)
         if problems := ledger_problems(entries):
             raise BackupError(
-                f"latest generation has no usable reconciliation ledger ({problems})"
+                f"latest generation has no usable reconciliation ledger ({problems})."
+                + ledger_advice(problems)
             )
     return generation
 

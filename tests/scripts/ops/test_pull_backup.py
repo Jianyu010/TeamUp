@@ -815,3 +815,13 @@ def test_a_flood_of_diagnostics_is_read_but_not_kept(tmp_path):
         )
     assert (status, size) == (0, 3)
     assert receipt_ == b"x" * (pull_backup.MAX_RECEIPT_BYTES + 1)
+
+
+def test_an_untested_ledger_says_which_setting_is_missing(backup_root, ssh, capsys):
+    for state, helps in (("untested", True), ("refused", False)):
+        ssh["primary"] = with_ledger(state)
+        assert run_cli("pull", backup_root) == 1
+        assert ("set teamup_server" in capsys.readouterr().err) == helps
+        assert run_cli("check", backup_root) == 1
+        assert ("set teamup_server" in capsys.readouterr().err) == helps
+        shutil.rmtree(backup_root / generation_name(NOW))

@@ -147,6 +147,79 @@ def test_a_failure_after_the_publication_takes_the_ledger_back(pair, monkeypatch
     assert destination.read_bytes() == LEDGER
 
 
+def test_a_folder_of_another_user_gets_no_ledger(pair, monkeypatch):
+    monkeypatch.syspath_prepend(str(SCRIPT.parent))
+    import restore_backup
+
+    user = os.geteuid()
+    monkeypatch.setattr(restore_backup.os, "geteuid", lambda: user + 1)
+    destination = pair[0].parent / "restore/ledger.jsonl"
+    with pytest.raises(restore_backup.RestoreError, match="owned by the current user"):
+        restore_backup.publish_ledger(pair[1], destination, hashlib.sha256(LEDGER).hexdigest())
+    assert list(destination.parent.iterdir()) == []
+
+
+def test_an_existing_database_keeps_the_ledger_from_being_published(pair):
+    existing = pair[0].parent / "restore/teamup.db"
+    existing.write_bytes(b"live")
+    result, names = restore(pair)
+    assert result.returncode == 1
+    assert "new destination" in result.stderr
+    assert names == ["teamup.db"]
+    assert existing.read_bytes() == b"live"
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt, OSError])
+def test_a_stop_at_any_step_leaves_no_database_without_its_ledger(pair, monkeypatch, error):
+    """Run the restore once for each line that it executes, and stop it at that line."""
+    monkeypatch.syspath_prepend(str(SCRIPT.parent))
+    import restore_backup
+
+    sources = {restore_backup.__file__, sys.modules["snapshot_sqlite"].__file__}
+    digests = [hashlib.sha256(path.read_bytes()).hexdigest() for path in pair]
+
+    def run(stop_at):
+        target = create_private_directory(pair[0].parent / f"stop-{stop_at}")
+        database, ledger = target / "teamup.db", target / "ledger.jsonl"
+        arguments = restore_backup.argparse.Namespace(
+            snapshot=pair[0], sha256=digests[0], destination=database,
+            ledger=pair[1], ledger_sha256=digests[1], ledger_destination=ledger,
+            timeout_seconds=60,
+        )
+        steps = 0
+
+        def each_line(_frame, event, _argument):
+            nonlocal steps
+            if event == "line":
+                steps += 1
+                assert ledger.exists() or not database.exists(), "the database is alone"
+                if steps == stop_at:
+                    raise error("stopped")
+            return each_line
+
+        before = sys.gettrace()
+        sys.settrace(
+            lambda frame, *_: each_line if frame.f_code.co_filename in sources else None
+        )
+        try:
+            restore_backup.restore_pair(arguments)
+            stopped = False
+        except (error, restore_backup.RestoreError):
+            stopped = True
+        finally:
+            sys.settrace(before)
+        assert ledger.exists() or not database.exists(), (stop_at, "the database is alone")
+        if ledger.exists():
+            assert ledger.read_bytes() == LEDGER
+        return steps, stopped, database.exists(), ledger.exists()
+
+    total, stopped, *both = run(0)
+    assert (stopped, both) == (False, [True, True])
+    assert total > 50
+    ends = [run(step)[1:] for step in range(1, total + 1)]
+    assert {(False, False), (True, True)} <= {end[1:] for end in ends}
+
+
 def test_only_the_file_of_this_run_is_taken_back(pair, monkeypatch):
     monkeypatch.syspath_prepend(str(SCRIPT.parent))
     import restore_backup

@@ -14,6 +14,7 @@ from tempfile import TemporaryDirectory
 from snapshot_sqlite import (
     DEFAULT_TIMEOUT_SECONDS,
     PublishedUnconfirmed,
+    entry_mode,
     snapshot_database,
 )
 
@@ -242,20 +243,41 @@ def publish_ledger(
         raise
 
 
+def _is_absent(path: Path) -> bool:
+    if sys.platform == "win32":
+        from teamup_server.private_paths import PrivatePathError, name_is_absent
+
+        try:
+            return name_is_absent(path)
+        except PrivatePathError as exc:
+            raise _restore_error(exc.category, exc) from None
+    return entry_mode(path) is None
+
+
 def restore_pair(args: argparse.Namespace) -> None:
-    """Restore the database, after the ledger that belongs to it if one is given."""
-    created = None
-    if args.ledger is not None:
-        created = publish_ledger(args.ledger, args.ledger_destination, args.ledger_sha256)
+    """Restore the database, after the ledger that belongs to it if one is given.
+
+    At every moment there is no database here, or both files. So the ledger comes first,
+    and it goes only while the database is seen to be absent: an interruption can arrive
+    after the database was published and before anybody has noted that.
+    """
+    if args.ledger is None:
+        restore_database(
+            args.snapshot, args.destination, args.sha256, args.timeout_seconds
+        )
+        return
+    if not _is_absent(args.destination):
+        raise FileExistsError("destination already exists")
+    created = publish_ledger(args.ledger, args.ledger_destination, args.ledger_sha256)
     try:
         restore_database(
             args.snapshot, args.destination, args.sha256, args.timeout_seconds
         )
-    except (PublishedStagingRetained, PublishedUnconfirmed):
-        raise
     except BaseException:
-        if args.ledger is not None:
-            _withdraw(args.ledger_destination, created)
+        # If the look itself fails, the ledger stays.
+        with suppress(Exception):
+            if _is_absent(args.destination):
+                _withdraw(args.ledger_destination, created)
         raise
 
 

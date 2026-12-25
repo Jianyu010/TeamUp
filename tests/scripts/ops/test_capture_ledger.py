@@ -41,7 +41,7 @@ def database(tmp_path):
 @pytest.fixture
 def release(tmp_path):
     """Stands in for the installed command: it says what it got, and accepts or refuses."""
-    def make(status=0, wait=0):
+    def make(status=0, wait=0, says="private detail"):
         path, script = tmp_path / "teamup-server", tmp_path / "release.py"
         # A shebang cannot name an interpreter whose path has a space in it.
         path.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n')
@@ -50,7 +50,8 @@ def release(tmp_path):
             f"time.sleep({wait})\n"
             f"Path({str(tmp_path / 'called')!r}).write_text(' '.join(sys.argv[1:]))\n"
             f"assert Path(sys.argv[-1]).stat().st_mode & 0o777 == 0o600\n"
-            f"print('private detail', file=sys.stderr)\nos.kill(os.getpid(), -{status}) if {status} < 0 else sys.exit({status})\n"
+            f"print({says!r}, file=sys.stderr, flush=True)\n"
+            f"os.kill(os.getpid(), -{status}) if {status} < 0 else sys.exit({status})\n"
         )
         path.chmod(0o700)
         return path
@@ -104,14 +105,30 @@ def test_an_empty_ledger_is_a_ledger(database, tmp_path, release):
 def test_a_pair_that_the_release_refuses_is_sent_with_that_verdict(database, tmp_path, release):
     ledger = tmp_path / "ledger.jsonl"
     ledger.write_bytes(ENTRIES)
-    sent = capture(database, "--ledger", ledger, "--teamup-server", release(status=2))
+    sent = capture(database, "--ledger", ledger, "--teamup-server", release(2, says=REFUSAL))
     assert sent == ("refused", ENTRIES)
+
+
+# The words of the real command; test_backup_with_ledger.py compares them with a release.
+REFUSAL = "teamup-server: error: Reconciliation blocked: digest mismatch at private detail:1"
+
+
+def without_script(command):
+    """An installed command whose Python file is gone: the interpreter ends with status 2."""
+    command.with_name("release.py").unlink()
+    return command
 
 
 # What the restore test can come to, and what the receiver is told with and without a ledger.
 VERDICTS = {
     "accepted": ("ok", "unknown"),
     "refused": ("refused", "needed"),
+    "refused with another status": ("untested", "untested"),
+    "another refusal": ("untested", "untested"),
+    "ledger unreadable": ("untested", "untested"),
+    "ledger gone": ("untested", "untested"),
+    "no index": ("untested", "untested"),
+    "script gone": ("untested", "untested"),
     "crashed": ("untested", "untested"),
     "killed": ("untested", "untested"),
     "cannot run": ("untested", "untested"),
@@ -126,7 +143,21 @@ VERDICTS = {
 def test_every_verdict_reaches_the_receiver(database, tmp_path, release, verdict, known):
     options = {
         "accepted": lambda: ["--teamup-server", release()],
-        "refused": lambda: ["--teamup-server", release(status=2)],
+        "refused": lambda: ["--teamup-server", release(2, says=REFUSAL)],
+        "refused with another status": lambda: ["--teamup-server", release(1, says=REFUSAL)],
+        "another refusal": lambda: [
+            "--teamup-server", release(2, says="teamup-server: error: database_unreadable")
+        ],
+        "ledger unreadable": lambda: ["--teamup-server", release(
+            2, says="x: error: Reconciliation blocked: could not read ledger (No space left)"
+        )],
+        "ledger gone": lambda: ["--teamup-server", release(
+            2, says="x: error: Reconciliation blocked: ledger file is missing (/private)"
+        )],
+        "no index": lambda: ["--teamup-server", release(
+            2, says="x: error: Reconciliation blocked: the database lacks an index that purging"
+        )],
+        "script gone": lambda: ["--teamup-server", without_script(release())],
         "crashed": lambda: ["--teamup-server", release(status=1)],
         "killed": lambda: ["--teamup-server", release(status=-9)],
         "cannot run": lambda: ["--teamup-server", tmp_path / "absent"],
@@ -183,7 +214,7 @@ def test_the_database_is_sent_when_the_ledger_cannot_be_read(database, tmp_path)
 def test_a_database_that_nobody_knows_about_is_never_said_to_have_no_ledger(database, release):
     assert capture(database) == ("unknown", b"")
     assert capture(database, "--teamup-server", release()) == ("unknown", b"")
-    assert capture(database, "--teamup-server", release(status=2)) == ("needed", b"")
+    assert capture(database, "--teamup-server", release(2, says=REFUSAL)) == ("needed", b"")
 
 
 def test_a_server_seen_without_a_ledger_sends_what_was_always_sent(
@@ -198,6 +229,29 @@ def test_a_server_seen_without_a_ledger_sends_what_was_always_sent(
     assert capture_backup.main() == 0
     sent, receipt = capfdbinary.readouterr()
     assert receipt.decode() == f"TEAMUP_BACKUP_SHA256 {hashlib.sha256(sent).hexdigest()}\n"
+
+
+def test_no_room_for_an_empty_ledger_still_sends_the_database(
+    capture_backup, database, release, monkeypatch, capfdbinary
+):
+    scratch = database.parent / "scratch"
+    scratch.mkdir()
+    touch = Path.touch
+
+    def no_room(path, *args, **options):
+        if path.name == "ledger.jsonl":
+            raise OSError("no space")
+        touch(path, *args, **options)
+
+    monkeypatch.setattr(Path, "touch", no_room)
+    monkeypatch.setattr(sys, "argv", [
+        "capture", "--source", str(database), "--scratch", str(scratch),
+        "--teamup-server", str(release()),
+    ])
+    assert capture_backup.main() == 0
+    sent, receipt = capfdbinary.readouterr()
+    assert sent.startswith(b"SQLite format 3\0")
+    assert receipt.endswith(b"\nTEAMUP_BACKUP_LEDGER untested\n")
 
 
 def test_the_setting_none_is_an_answer(database):
@@ -244,15 +298,11 @@ def host(capture_backup, tmp_path, monkeypatch):
     processes.mkdir()
     monkeypatch.setattr(capture_backup, "PROCESSES", processes)
 
-    def start(number, *argv, cwd=tmp_path, path=None, exe=None):
+    def start(number, *argv, cwd=tmp_path):
         process = processes / str(number)
         process.mkdir()
         (process / "cmdline").write_bytes(b"".join(os.fsencode(str(a)) + b"\0" for a in argv))
         (process / "cwd").symlink_to(cwd)
-        if path is not None:
-            (process / "environ").write_bytes(b"A=1\0PATH=" + os.fsencode(path) + b"\0")
-        if exe is not None:
-            (process / "exe").symlink_to(exe)
 
     return start
 
@@ -276,23 +326,18 @@ def test_the_ledger_is_learned_from_the_running_server(capture_backup, database,
     host(9)
     host(11, "/r/python", "-c", "from teamup_server.main import main", "--db", database)
 
-    found = sorted(capture_backup.running_servers(database), key=lambda item: item[1])
-    assert found == [
-        (None, ["/r/python", "-Im", "teamup_server.main"]),
-        (None, ["/r/python", "-m", "teamup_server.main"]),
-        (tmp_path / "ledger.jsonl", ["/r/python3.12", "-X", "dev", "-I", "/r/teamup-server"]),
-        (None, ["/r/teamup-server"]),
-    ]
+    found = capture_backup.running_ledgers(database)
+    assert sorted(found, key=str) == [tmp_path / "ledger.jsonl", None, None, None]
 
 
-def test_a_process_of_another_user_is_neither_believed_nor_run(
+def test_a_process_of_another_user_is_not_believed(
     capture_backup, database, host, monkeypatch
 ):
     host(1, "/evil/teamup-server", "--db", database, "--reconciliation-ledger", "/etc/shadow")
-    assert len(capture_backup.running_servers(database)) == 1
+    assert len(capture_backup.running_ledgers(database)) == 1
     user = os.geteuid()
     monkeypatch.setattr(capture_backup.os, "geteuid", lambda: user + 1)
-    assert capture_backup.running_servers(database) == []
+    assert capture_backup.running_ledgers(database) == []
 
 
 def test_the_setting_and_the_running_servers_must_agree(capture_backup, tmp_path):
@@ -313,72 +358,3 @@ def test_the_setting_and_the_running_servers_must_agree(capture_backup, tmp_path
     assert choose(str(one), [None]) == (one, "differs")
     assert choose(None, [one, None]) == (one, "differs")
     assert choose(None, [one, two]) == (None, "differs")
-
-
-@pytest.fixture
-def venv(tmp_path):
-    """Two environments of one interpreter, as venvs are: links to the same program."""
-    base = tmp_path / "base"
-    base.write_text("#!/bin/sh\n")
-    base.chmod(0o755)
-    for name in ("venv", "other"):
-        (tmp_path / name / "bin").mkdir(parents=True, mode=0o755)
-        (tmp_path / name / "bin/python3").symlink_to(base)
-        (tmp_path / name / "bin/teamup-server").write_text("")
-    return tmp_path / "venv/bin", base
-
-
-MODULE = ("-m", "teamup_server.main")
-
-
-def commands(capture_backup, database):
-    return [command for _, command in capture_backup.running_servers(database)]
-
-
-def test_a_command_found_through_its_own_path_is_resolved(
-    capture_backup, database, host, venv, tmp_path, monkeypatch
-):
-    bin_, base = venv
-    monkeypatch.setenv("PATH", str(tmp_path / "other/bin"))  # Ours is never asked.
-    host(1, "python3", *MODULE, "--db", database, path=f"/absent:{bin_}:/usr/bin", exe=base)
-    assert commands(capture_backup, database) == [[str(bin_ / "python3"), *MODULE]]
-
-
-def test_a_relative_command_is_resolved_from_the_directory_of_the_process(
-    capture_backup, database, host, venv, tmp_path
-):
-    bin_, base = venv
-    host(1, "venv/bin/python3", "venv/bin/teamup-server", "--db", database, exe=base)
-    assert commands(capture_backup, database) == [
-        [str(bin_ / "python3"), str(bin_ / "teamup-server")]
-    ]
-
-
-@pytest.mark.parametrize("doubt", [
-    "no PATH", "not in PATH", "another program", "program gone", "shared folder",
-    "shared script", "script gone",
-])
-def test_a_command_that_is_not_certain_is_not_run_but_its_ledger_is_known(
-    capture_backup, database, host, venv, tmp_path, doubt
-):
-    bin_, base = venv
-    options = {"path": str(bin_), "exe": base}
-    command = ["python3", *MODULE]
-    if doubt == "no PATH":
-        del options["path"]
-    elif doubt == "not in PATH":
-        options["path"] = "/absent"
-    elif doubt == "another program":
-        options["exe"] = "/bin/sh"
-    elif doubt == "program gone":
-        options["exe"] = tmp_path / "gone"
-    elif doubt == "shared folder":
-        bin_.chmod(0o777)
-    elif doubt == "shared script":
-        command = [str(bin_ / "python3"), "venv/bin/teamup-server"]
-        bin_.chmod(0o777)
-    else:
-        command = [str(bin_ / "python3"), "gone/teamup-server"]
-    ledger = tmp_path / "ledger.jsonl"
-    host(1, *command, "--db", database, "--reconciliation-ledger", ledger, **options)
-    assert capture_backup.running_servers(database) == [(ledger, None)]

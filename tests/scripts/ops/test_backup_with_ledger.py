@@ -162,6 +162,18 @@ def test_an_account_removed_after_the_snapshot_stays_out_when_only_the_backup_is
     if options:
         assert alone.stderr.endswith(b"\nTEAMUP_BACKUP_LEDGER needed\n"), alone.stderr
 
+    # A ledger that the release itself calls damaged; its words are what the capture reads.
+    if options:
+        damaged = ws.path("damaged.jsonl")
+        damaged.write_bytes(ledger.read_bytes().replace(b'"recorded_at":"2', b'"recorded_at":"1', 1))
+        assert damaged.read_bytes() != ledger.read_bytes()
+        alone = subprocess.run(
+            [sys.executable, str(OPS / "capture_backup.py"), "--source", str(database),
+             "--scratch", str(scratch), "--ledger", str(damaged), *options[2:]],
+            env=minimal_env(), capture_output=True, timeout=allow(60), check=False,
+        )
+        assert b"\nTEAMUP_BACKUP_LEDGER refused " in alone.stderr, alone.stderr
+
     # The disk is lost: only the receiver's files are left.
     for path in live.iterdir():
         path.unlink()
