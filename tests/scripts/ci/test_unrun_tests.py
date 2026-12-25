@@ -1141,13 +1141,73 @@ def test_an_escaped_quote_does_not_keep_a_comment_that_names_a_suite(tmp_path):
 def test_a_block_ends_at_the_next_key(tmp_path):
     """After it, a backslash is a plain character of a YAML value again."""
     after = "      - run: pytest tests/b \\\\ # tests/ab\n"
-    for header in ("run: |", "run: >-", "run: |2-", "- run: |"):
+    for header in ("run: |", "run: >-", "run: |-", "- run: |"):
         block = f"      {header if header[0] == '-' else '- ' + header}\n          pytest tests/a\n\n"
         workflow = f"on: push\njobs:\n  only:\n    steps:\n{block}{after}"
         assert _problems(tmp_path, ABC, workflow) == _unrun(ABC[2:]), header
     # An empty line is part of the block: here the shell gets " #" and tests/ab as arguments.
     inside = _job("pytest tests/a\n\npytest tests/b \\ # tests/ab\n")
     assert _problems(tmp_path, ABC, inside.replace("          \n", "\n")) == []
+
+
+def test_a_key_in_the_column_of_the_block_s_key_ends_the_block(tmp_path):
+    # Read as a line of the name's block, the script would not be known as folded.
+    workflow = (
+        "on: push\njobs:\n  only:\n    steps:\n      - name: |\n          Tests\n"
+        "        run: >-\n          pytest tests/a # c\n          tests/b\n"
+    )
+    assert _problems(tmp_path, ABC, workflow) == _unrun(ABC[1:])
+
+
+# The script's first line is line 10 of the workflow that _job writes.
+MISREAD = [
+    (">-", "pytest tests/a\n\ntests/b", 11, "an empty or deeper line in a folded block"),
+    (">-", "pytest tests/a\n  tests/b", 11, "an empty or deeper line in a folded block"),
+    (">", "echo x\n# c\n\npytest tests/a", 12, "an empty or deeper line in a folded block"),
+    ("|", "pytest tests/a\\\n#b tests/b", 11, "a `#` that continues the word"),
+    ("|", "pytest tests/a\\\n\\\n#b", 12, "a `#` that continues the word"),
+    (">-", "pytest tests/a \\\n# b", 11, "a `#` that continues the word"),
+    ("|2", "  pytest tests/a\ntests/b", 9,
+     "a block with an indentation number"),
+    (">2-", "\npytest tests/a", 9, "a block with an indentation number"),
+    # The word itself may be split.
+    ("|", "pyt\\\nest te\\\nsts/a\\\n#b", 13, "a `#` that continues the word"),
+    ("|", "py''test tests/a\\\n#b", 11, "a `#` that continues the word"),
+    ("|", "$RUNNER tests/a\\\n#b", 11, "a `#` that continues the word"),
+]
+
+
+@pytest.mark.parametrize(("block", "script", "line", "problem"), MISREAD)
+def test_a_line_break_the_check_would_misread_is_an_error(tmp_path, block, script, line, problem):
+    workflow = _job(script).replace("run: |", f"run: {block}")
+    for after in ("", "      - run: |\n          echo done\n"):
+        issues = _problems(tmp_path, ABC, workflow + after)
+        assert issues[0].startswith(f"pr.yml job only: line {line}: {problem}")
+        assert issues[1:] == _unrun(ABC)
+
+
+@pytest.mark.parametrize(("block", "script", "line", "problem"), MISREAD)
+def test_the_same_line_break_is_fine_where_no_test_can_run(tmp_path, block, script, line, problem):
+    plain = re.sub(r"tests/|te\\\nsts/", "docs/", script)
+    plain = re.sub("pytest|pyt\\\\\nest|py''test", "ls", plain)
+    other = _job(plain).replace("run: |", f"run: {block}") + "      - run: pytest tests/a\n"
+    assert _problems(tmp_path, ABC, other) == _unrun(ABC[1:])
+    # Nor does the form matter in a value that is no script.
+    value = _job(script).replace("run: |", f"if: {block}") + "      - run: pytest tests/a\n"
+    assert _problems(tmp_path, ABC, value) == _unrun(ABC[1:])
+
+
+def test_line_breaks_the_check_reads_as_the_shell_does_are_no_error(tmp_path):
+    for block, script in (
+        ("|", "\npytest tests/a\n\n  # c\n    pytest tests/b"),
+        ("|", "pytest tests/a \\\n# c\npytest tests/b"),
+        ("|", "pytest tests/a # c \\\n# d\npytest tests/b"),
+        ("|", "pytest tests/a # c\\\n# d\npytest tests/b"),
+        ("|", "pytest tests/a \\\\\n# d\npytest tests/b"),
+        (">-", "\npytest tests/a\ntests/b\n\n"),
+    ):
+        workflow = _job(script).replace("run: |", f"run: {block}")
+        assert _problems(tmp_path, ABC, workflow) == _unrun(ABC[2:]), script
 
 
 def test_pytestmark_written_with_a_compatibility_character_is_the_same_name(tmp_path):

@@ -57,7 +57,11 @@ _ON = re.compile(r"""^['"]?on['"]?:.*?(?=^\S)""", re.MULTILINE | re.DOTALL)
 _JOB = re.compile(r"^  (?=[\w-]+:\s*$)", re.MULTILINE)
 _STEP = re.compile(r"^\s*- (?=[\w-]+:)", re.MULTILINE)
 # A key whose value is a block: the blanks and dashes before it, and the block's kind.
-_BLOCK = re.compile(r"((?:\s|- )*)[^\s-].*?:\s+([|>])[-+\d]*\s*")
+_BLOCK = re.compile(r"((?:\s|- )*)[^\s-].*?:\s+([|>])([-+\d]*)\s*")
+# A block without any of these runs no test file, whatever else it does.
+_TESTS = re.compile(r"pytest|--test|tests/")
+# Stands around the reason a script cannot be read, inside that script; no workflow has it.
+_DOUBT = "\0"
 _NEVER = re.compile(r"^\s*if:\s*(?:\$\{\{\s*)?false(?:\s*\}\})?\s*$", re.MULTILINE)
 # A tests/ path with a directory below tests/, as a whole argument.
 _PATH = re.compile(r"tests(?:/[\w.*?\[\]-]+)+")
@@ -457,6 +461,8 @@ def _literal(words: list[str], command: str) -> None:
 
 def _commands(script: str, suites: set[str], addopts: list[str]) -> list[Run]:
     """The test runs in one step's script."""
+    if _DOUBT in script:
+        raise Unreadable(script.split(_DOUBT)[1])
     text = _shell(script, split=False)[0]
     if _HEREDOC.search(text) and _RUNNER.search(text):
         raise Unreadable(
@@ -543,21 +549,69 @@ def _bare(line: str, script: bool = True) -> str:
     return line
 
 
+def _doubt(script: list[tuple[int, str]], folded: bool, digits: str) -> str:
+    """Why the line breaks of a script block cannot be read, or an empty string.
+
+    ``script`` has the numbers and the lines of the block as they stand in the workflow.
+    """
+    lines = [(number, line) for number, line in script if line.strip()]
+    whole = "".join(line.strip() for _, line in lines)
+    if not (_TESTS.search(re.sub(r"[\\'\"]", "", whole))):
+        return ""
+    first = lines[0][1]
+    if digits:
+        return f"line {script[0][0] - 1}: a block with an indentation number; leave the number out"
+    indent = len(first) - len(first.lstrip())
+    before = ""
+    for number, line in script[script.index(lines[0]) : script.index(lines[-1]) + 1]:
+        text = line[indent:]
+        if folded and (not text.strip() or text[0].isspace()):
+            return (
+                f"line {number}: an empty or deeper line in a folded block ends a command; "
+                "write the script as `run: |`"
+            )
+        # The shell reads the "#" as part of the word that the backslash continues.
+        word = before[:-1]
+        if (
+            text.startswith("#") and _escaped(before, len(before))
+            and (folded or not word or not word[-1].isspace())
+        ):
+            return f"line {number}: a `#` that continues the word of the line above"
+        before = _bare(text)
+    return ""
+
+
 def _uncommented(workflow: str) -> str:
     """The workflow without its comments, outside quotes that open and close on one line.
 
     A line that was only a comment is dropped, but in a block (``|``, ``>``) it stays as an
     empty line, because it ends a command that the line above continues. A folded block
-    (``>``) is one line to the shell, so a comment hides the rest of it.
+    (``>``) is one line to the shell, so a comment hides the rest of it. A script whose line
+    breaks this would misread gets the reason in its first line, where
+    ``_commands`` finds it; in a value that is no script nothing looks for one.
     """
-    done = []
+    done: list[str] = []
     column, folded, hidden = -1, False, False  # The open block's key, and its state.
-    for line in workflow.splitlines():
+    script: list[tuple[int, str]] = []  # The open block's lines, as they stand.
+    start, digits = 0, ""
+
+    def close() -> None:
+        doubt = _doubt(script, folded, digits)
+        if doubt:
+            first = next(at for at in range(len(script)) if script[at][1].strip())
+            line = script[first][1]
+            blanks = line[: len(line) - len(line.lstrip())]
+            done[start + first] = blanks + _DOUBT + doubt + _DOUBT
+        script.clear()
+
+    for number, line in enumerate(workflow.splitlines(), 1):
         if column >= 0 and line.strip() and len(line) - len(line.lstrip()) <= column:
+            close()
             column = -1
         if column >= 0:
             bare = "" if hidden else _bare(line)
             hidden = hidden or (folded and bare != line)
+            script.append((number, line))
             done.append(bare)
             continue
         bare = _bare(line, script=False)
@@ -565,7 +619,10 @@ def _uncommented(workflow: str) -> str:
             done.append(bare)
         opened = _BLOCK.fullmatch(bare)
         if opened:
-            column, folded, hidden = len(opened.group(1)), opened.group(2) == ">", False
+            blanks, kind, options = opened.groups()
+            column, folded, hidden = len(blanks), kind == ">", False
+            start, digits = len(done), options.strip("+-")
+    close()
     return "\n".join(done)
 
 
