@@ -269,6 +269,18 @@ def ensure_console(config, client, state_dir, ssh_provider=None):
         raise LaunchError(f"The TeamUp Client could not start. See {log_file}.")
 
 
+def absolute_path(path):
+    """A path from the command line, made absolute; an unknown home is refused."""
+    # os.path.expanduser leaves such a path as typed, where Path.expanduser raises.
+    # Without this check absolute() would then place it in the current directory.
+    path = Path(os.path.expanduser(path))
+    if str(path).startswith("~"):
+        raise LaunchError(
+            "TeamUp could not find the home directory of a path. Use an absolute path."
+        )
+    return path.absolute()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
@@ -283,17 +295,15 @@ def main():
             raise LaunchError(
                 "The Console URL must be handed to the launcher over a private pipe."
             )
-        path = args.config.expanduser().absolute()
+        path = absolute_path(args.config)
+        client = absolute_path(args.client)
+        state_dir = absolute_path(args.state_dir)
+        ssh_provider = absolute_path(args.ssh_provider) if args.ssh_provider else None
         if not os.path.lexists(path):
             # First run (#571): the desktop offers to create the profile.
             print(json.dumps({"state": "setup_required", "intent": "disconnected"}), flush=True)
             return 0
-        value = ensure_console(
-            path,
-            args.client.expanduser().absolute(),
-            args.state_dir.expanduser().absolute(),
-            args.ssh_provider.expanduser().absolute() if args.ssh_provider else None,
-        )
+        value = ensure_console(path, client, state_dir, ssh_provider)
         print(value, flush=True)
     except LaunchError as error:
         print(str(error), file=sys.stderr)
