@@ -3,10 +3,13 @@ import json
 import os
 import socket
 import sqlite3
+import subprocess
+import sys
 import tarfile
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -17,7 +20,7 @@ from scripts.ops.server_update import artifact, worker
 from scripts.ops.server_update import host as host_module
 from scripts.ops.server_update.host import UpdateConfig
 from scripts.ops.snapshot_sqlite import snapshot_database
-from tests._env import PROCESS_START_TIMEOUT
+from tests._env import PROCESS_START_TIMEOUT, minimal_env
 
 VERSION = "1.2.3.dev4"
 PREVIOUS_VERSION = "1.2.3.dev3"
@@ -1051,11 +1054,12 @@ def _interrupt(monkeypatch, step, *, after):
 
     monkeypatch.setattr(host_module.os, "replace", patched(os.replace))
     monkeypatch.setattr(host_module.os, "link", patched(os.link))
+    monkeypatch.setattr(host_module.os, "unlink", patched(os.unlink))
     monkeypatch.setattr(host_module, "fsync_directory", patched(host_module.fsync_directory))
     return count
 
 
-RESTORE_STEPS = 8  # -wal, -shm, the main file, two syncs, publish, two syncs
+RESTORE_STEPS = 8  # the main file, -wal, -shm, two syncs, publish, two syncs
 
 
 def test_a_restore_has_the_steps_that_are_interrupted_below(recovery, monkeypatch):
@@ -1080,20 +1084,72 @@ def test_a_restore_interrupted_anywhere_is_finished(recovery, monkeypatch, step,
     _assert_restored(live, displaced)
 
 
-@pytest.mark.parametrize("step", [1, 2, 3, 4, 5])
-def test_a_database_written_to_during_the_recovery_is_refused(recovery, monkeypatch, step):
+def _crash(host, job, step, *, after=True):
+    """Restore until the given change; a restore with fewer changes finishes."""
+    with pytest.MonkeyPatch.context() as patch, suppress(Interrupted):
+        _interrupt(patch, step, after=after)
+        host.restore_recovery_snapshot(job)
+
+
+def _assert_nothing_lost(live, displaced):
+    """One set has the candidate's writes, and no sidecar is displaced alone."""
+    assert any(
+        path.exists() and _records(path) == ["before", "candidate"]
+        for path in (live, displaced)
+    )
+    assert displaced.exists() or not list(displaced.parent.glob("displaced.sqlite3-*"))
+
+
+@pytest.mark.parametrize("step", range(1, RESTORE_STEPS + 1))
+def test_a_backup_after_an_interrupted_restore_does_not_stop_it(recovery, step):
+    """The snapshot command leaves an empty WAL and a -shm behind."""
+    host, job, live, displaced = recovery
+    _crash(host, job, step)
+    _assert_nothing_lost(live, displaced)
+    command = Path(host_module.__file__).parents[1] / "snapshot_sqlite.py"
+    subprocess.run(
+        [sys.executable, command, live, displaced.with_name("backup.sqlite3")],
+        check=True, timeout=PROCESS_START_TIMEOUT, env=minimal_env(),
+    )
+    if 2 <= step <= 5:
+        assert Path(f"{live}-wal").read_bytes() == b""
+        assert Path(f"{live}-shm").exists()
+    _assert_nothing_lost(live, displaced)
+    host.restore_recovery_snapshot(job)
+    _assert_restored(live, displaced)
+
+
+@pytest.mark.parametrize("second", range(1, RESTORE_STEPS + 1))
+@pytest.mark.parametrize("first", range(1, RESTORE_STEPS + 1))
+def test_a_backup_after_each_of_two_crashes_does_not_stop_a_restore(
+    recovery, first, second
+):
+    host, job, live, displaced = recovery
+    for number, step in enumerate((first, second)):
+        _crash(host, job, step)
+        _assert_nothing_lost(live, displaced)
+        snapshot_database(live, displaced.with_name(f"backup-{number}.sqlite3"))
+        _assert_nothing_lost(live, displaced)
+    host.restore_recovery_snapshot(job)
+    _assert_restored(live, displaced)
+
+
+def _write_outside(live):
+    outside = sqlite3.connect(live)
+    outside.execute("PRAGMA wal_autocheckpoint = 0")
+    outside.execute("INSERT INTO records VALUES ('outside')")
+    outside.commit()
+    assert Path(f"{live}-wal").stat().st_size
+    return outside
+
+
+@pytest.mark.parametrize("step", [2, 3, 4, 5])
+def test_a_database_written_to_during_the_recovery_is_refused(recovery, step):
     """Another program uses the live database after an interrupted restore."""
     host, job, live, displaced = recovery
-    with monkeypatch.context() as patch:
-        _interrupt(patch, step, after=True)
-        with pytest.raises(Interrupted):
-            host.restore_recovery_snapshot(job)
-    outside = sqlite3.connect(live)
+    _crash(host, job, step)
+    outside = _write_outside(live)
     try:
-        outside.execute("PRAGMA wal_autocheckpoint = 0")
-        outside.execute("INSERT INTO records VALUES ('outside')")
-        outside.commit()
-        assert Path(f"{live}-wal").stat().st_size
         before = _files(live, displaced)
         with pytest.raises(ValueError, match="changed during recovery"):
             host.restore_recovery_snapshot(job)
@@ -1101,6 +1157,79 @@ def test_a_database_written_to_during_the_recovery_is_refused(recovery, monkeypa
         assert "outside" in _records(live)
     finally:
         outside.close()
+
+
+@pytest.mark.parametrize("step", [1, 2, 3, 4, 5])
+def test_a_writer_that_closed_cleanly_does_not_change_what_is_restored(recovery, step):
+    host, job, live, displaced = recovery
+    _crash(host, job, step)
+    _write_outside(live).close()
+    host.restore_recovery_snapshot(job)
+    assert _records(live) == ["before"]
+    if step == 1:  # its writes went into the set that is displaced afterwards
+        assert _records(displaced) == ["before", "candidate", "outside"]
+
+
+@pytest.mark.parametrize("suffix", ["-wal", "-journal"])
+def test_a_displaced_sidecar_is_never_overwritten(recovery, suffix):
+    host, job, live, displaced = recovery
+    _crash(host, job, 5)
+    kept = Path(f"{displaced}{suffix}")
+    if suffix == "-journal":
+        kept.write_bytes(b"displaced")
+    content = kept.read_bytes()
+    left = Path(f"{live}{suffix}")
+    left.write_bytes(b"new content")
+    before = _files(live, displaced)
+    with pytest.raises(ValueError, match="changed during recovery"):
+        host.restore_recovery_snapshot(job)
+    assert _files(live, displaced) == before
+    left.write_bytes(b"")
+    host.restore_recovery_snapshot(job)
+    assert kept.read_bytes() == content
+    assert _files(live) == {live: live.read_bytes()}
+    assert _records(live) == ["before"]
+
+
+def test_a_published_restore_is_cleaned_but_not_repeated(recovery, monkeypatch):
+    host, job, live, displaced = recovery
+    host.restore_recovery_snapshot(job)
+    monkeypatch.setattr(host, "_run", lambda *_, **__: pytest.fail("restored again"))
+    for suffix in ("-wal", "-shm"):
+        Path(f"{live}{suffix}").touch()
+    host.restore_recovery_snapshot(job)
+    _assert_restored(live, displaced)
+    for suffix in ("-wal", "-journal"):
+        left = Path(f"{live}{suffix}")
+        left.write_bytes(b"new content")
+        before = _files(live, displaced)
+        with pytest.raises(ValueError, match="changed during recovery"):
+            host.restore_recovery_snapshot(job)
+        assert _files(live, displaced) == before
+        left.unlink()
+
+
+def test_a_linked_database_alone_does_not_count_as_restored(recovery):
+    host, job, live, displaced = recovery
+    displaced.hardlink_to(live)
+    host.restore_recovery_snapshot(job)
+    _assert_restored(live, displaced)
+
+
+def test_a_failed_link_changes_nothing(recovery, monkeypatch):
+    host, job, live, displaced = recovery
+    before = _files(live, displaced)
+
+    def link(*_):
+        raise PermissionError("no hard links here")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(host_module.os, "link", link)
+        with pytest.raises(PermissionError):
+            host.restore_recovery_snapshot(job)
+    assert _files(live, displaced) == before
+    host.restore_recovery_snapshot(job)
+    _assert_restored(live, displaced)
 
 
 def test_another_main_file_in_place_of_the_live_one_is_refused(recovery):

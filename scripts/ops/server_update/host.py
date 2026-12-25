@@ -457,14 +457,12 @@ class Host:
         displaced = job_dir / "displaced.sqlite3"
         restore = job_dir / "restore.sqlite3"
         prepared = entry_mode(restore) is not None
-        if (
-            entry_mode(displaced) is not None
-            and not prepared
-            and entry_mode(database) is not None
-        ):
-            # The previous attempt already published the restored database.
-            return
-        if not prepared:
+        live = entry_mode(database) is not None
+        linked = entry_mode(displaced) is not None
+        same = live and linked and os.path.samestat(database.lstat(), displaced.lstat())
+        # A previous attempt may already have published the restored database.
+        published = live and linked and not same and not prepared
+        if not prepared and not published:
             self._run(
                 [
                     sys.executable,
@@ -480,30 +478,41 @@ class Host:
                 ],
                 code="snapshot_failed",
             )
-        # Every look comes before the first move, so that a refusal leaves the live
-        # database and its sidecars together (#844).
-        moves = []
-        for suffix in ("-wal", "-shm", "-journal", ""):
+        # Every look comes before the first change, so that a refusal changes
+        # nothing. The main file is linked before a sidecar moves, so that either
+        # the live or the displaced set is complete at any time (#844).
+        changes = []
+        if live and not linked:
+            changes.append((os.link, database, displaced))
+        elif live and not same and not published:
+            self._refuse_live("")
+        for suffix in ("-wal", "-journal", "-shm"):
             source = Path(f"{database}{suffix}")
             target = Path(f"{displaced}{suffix}")
             if entry_mode(source) is None:
                 continue
-            if entry_mode(target) is None:
-                moves.append((os.replace if suffix else os.link, source, target))
-            elif suffix or not os.path.samestat(source.lstat(), target.lstat()):
-                # An interrupted attempt leaves only the main file under both names.
-                LOGGER.error(
-                    "Live database%s exists although an earlier attempt displaced one",
-                    suffix,
-                )
-                raise ValueError("live database changed during recovery")
-        for move, source, target in moves:
-            move(source, target)
-        fsync_directory(job_dir)
+            if entry_mode(target) is None and not published:
+                changes.append((os.replace, source, target))
+            elif suffix == "-shm" or source.lstat().st_size == 0:
+                # A reader such as the backup leaves these; they hold no writes.
+                changes.append((os.unlink, source))
+            else:
+                self._refuse_live(suffix)
+        for change, *paths in changes:
+            change(*paths)
+        if not published:
+            fsync_directory(job_dir)
+            fsync_directory(database.parent)
+            os.replace(restore, database)
         fsync_directory(database.parent)
-        os.replace(restore, database)
-        fsync_directory(database.parent)
         fsync_directory(job_dir)
+
+    @staticmethod
+    def _refuse_live(suffix: str) -> None:
+        LOGGER.error(
+            "Live database%s was written after an earlier attempt displaced it", suffix
+        )
+        raise ValueError("live database changed during recovery")
 
     def prepare_release_metadata(self, job: dict) -> None:
         previous = Path(job["previous_release"])

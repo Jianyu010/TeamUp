@@ -28,7 +28,11 @@ The gzip tar archive contains `manifest.json` and a `wheelhouse/` of wheels, inc
 
 `install_root/current` is an existing symlink to a release directory under `install_root/releases`. Each release contains `.venv/bin/teamup-server`. An operator configures the live database, exact service stop and start arguments, and the local version URL. The worker installs in a fresh job-specific release directory, starts the candidate on loopback against an isolated online snapshot and verifies its reported version. It writes the notice using the [maintenance notice contract](server-maintenance-notices.md) and waits until the announced start before stopping the service. The stop command must wait for the service to exit. After verifying the listener is down, the worker takes a verified quiesced snapshot, records the prior target and recovery point, atomically switches `current`, and starts and probes the service. An exact version response is required for success. The installation's `REVISION` and `previous-release` filenames follow metadata in the active release through the same `current` symlink. The worker converts any bootstrap metadata to this layout before stopping the service.
 
-If the candidate fails after a switch, the worker stops it and restores the verified quiesced snapshot. It retains the displaced database and its sidecars in the private job recovery directory. The worker holds a durable application startup guard while restoring the database and switching back to the previous release. It records the prepared recovery before releasing the guard, then restarts the previous release and verifies its exact version. Candidate writes made after it opened the live listener are preserved in the displaced database for recovery. An interrupted cutover reconciles the durable phase and live link/version before serving another deployment. A guard, database or sidecar that the worker cannot look at is not taken for absent; the recovery fails instead. The restore looks at every file before it moves the first one, so such a failure leaves the live database and its sidecars together. It also refuses, before moving anything, when a live sidecar exists although an earlier attempt already displaced one, or when the live and the displaced main file are different files: something else has then written to the live database during the recovery. An interruption by itself never leaves that state, and a restarted worker finishes the restore. If recovery cannot be confirmed, the receipt reports `rollback_failed` and the worker prevents further switches until operator recovery.
+If the candidate fails after a switch, the worker stops it and restores the verified quiesced snapshot. It retains the displaced database and its sidecars in the private job recovery directory. The worker holds a durable application startup guard while restoring the database and switching back to the previous release. It records the prepared recovery before releasing the guard, then restarts the previous release and verifies its exact version. Candidate writes made after it opened the live listener are preserved in the displaced database for recovery. An interrupted cutover reconciles the durable phase and live link/version before serving another deployment. A guard, database or sidecar that the worker cannot look at is not taken for absent; the recovery fails instead. The restore looks at every file before it changes the first one, so a refusal or a failed look changes nothing in that attempt. After an earlier crash it can still find the files split between the live location and the job directory. The live main file gets its second name in the job directory before any sidecar moves, so at every step either the live or the displaced set is complete. A restarted worker finishes an interrupted restore, also when a backup has read the live database in between: an empty `-wal` or `-journal` file and any `-shm` file hold no writes and are removed. A displaced file is never overwritten. The restore refuses when a live `-wal` or `-journal` file has content although one was already displaced, or although the restored database is already in place, and when the live and the displaced main file are different files before that.
+
+**What is not noticed.** A program that writes to the live database during a recovery and closes it cleanly leaves no trace that the worker checks. The restored database is still the verified snapshot, but the writes of that program are lost and the displaced copy may be damaged. Keep every other program that writes away from the database during an update.
+
+If recovery cannot be confirmed, the receipt reports `rollback_failed` and the worker prevents further switches until operator recovery.
 
 A fixed host-installed `notice_command` invokes `teamup-server` from a release with the maintenance-notice CLI. This command must stay available throughout the update. The worker appends `maintenance-notice --db PATH` and the approved transition. The worker records the announcement attempt before calling the notice helper. It records approval to cut over only when the acknowledged notice has enough lead time remaining. By default, at least 30 seconds must remain after acknowledgment. A shorter lead is configurable for isolated testing, with a six-second minimum. A terminal notice is sent as `completed`, `rolled_back` or `failed` and can be retried independently of service state. When an announcement could have committed without a usable acknowledgment, the worker finishes that same notice ID if present.
 
@@ -42,7 +46,57 @@ The configured commands must refer to the same application unit and must wait fo
 
 Set `TEAMUP_SERVER_UPDATE_SOCKET` in the application unit to the worker's configured `socket`. Before granting deploy permission, verify that the existing Server can publish maintenance notices, the worker can read the approved feed through the host's network path and the correct Server assets are listed. A local catalog or mirror is useful for offline hosts. Keep any copied catalog and mirror operator-controlled and update them together. Leave the worker enabled independently of application restarts.
 
-On `rollback_failed`, retain the job directory and consult the service and worker journals. Stop the worker. If the worker's journal says that a live database file exists although an earlier attempt displaced one, find and stop the other program that uses the live database first. Then move the live database and all its sidecars together into a new private directory. Do not combine them with the displaced files. Restore and validate the database offline using the published recovery procedure, and verify that the current symlink points to the prior release. Remove the remaining recovery guard, if present, only after those checks. Start the prior release and verify its version. Run `python -m scripts.ops.server_update acknowledge-recovery --config /absolute/config.json` as the worker's OS user, and restart the worker. Acknowledgment checks that the current symlink and live version match the job's prior release. It preserves the original receipt.
+### Recover by hand after `rollback_failed`
+
+These steps work whichever step of the recovery failed. Run them as the worker's OS user from the worker's checkout, in one shell. Set the first three values from the configuration. Keep the job directory, and consult the service and worker journals for the cause.
+
+1. Stop the worker, the application service, and every other program that uses the live database, scheduled backups included. Leave `recovery.pending` in place, so that the service cannot start.
+2. Read the job.
+
+   ```sh
+   umask 077
+   live=/var/lib/teamup/teamup.sqlite3
+   state=/var/lib/teamup/server-update
+   root=/var/lib/teamup/server-install
+   field() { python3 -c 'import json, sqlite3, sys; row = sqlite3.connect(sys.argv[1]).execute("SELECT details FROM jobs ORDER BY sequence DESC LIMIT 1").fetchone(); print(json.loads(row[0]).get(sys.argv[2], ""))' "$state/jobs.sqlite3" "$1"; }
+   job="$state/$(field job_id)"
+   previous="$(field previous_release)"
+   digest="$(field snapshot_digest)"
+   echo "phase=$(field phase) restore_database=$(field restore_database) digest=$digest previous=$previous"
+   ```
+
+   Skip steps 3 and 4 if `phase` is `recovery_ready` (the restored database is in place), if `restore_database` is `False`, or if there is no digest (the candidate never ran on the database).
+3. Set the live files aside, together. If the directory already exists, choose a new name.
+
+   ```sh
+   mkdir "$job/live-set-aside" &&
+   for suffix in "" -wal -shm -journal; do
+     if [ -e "$live$suffix" ]; then mv "$live$suffix" "$job/live-set-aside/database$suffix"; fi
+   done
+   ls -l "$job/live-set-aside" "$live"*
+   ```
+
+   The last command must list no live file.
+4. Restore the verified snapshot. Go on only if it succeeds.
+
+   ```sh
+   python3 scripts/ops/restore_backup.py --snapshot "$job/quiesced.sqlite3" \
+     --sha256 "$digest" --destination "$job/manual.sqlite3" &&
+   mv "$job/manual.sqlite3" "$live"
+   ```
+5. Point `current` to the previous release. This does no harm if it already does.
+
+   ```sh
+   ln -sfn "$previous" "$root/current" && readlink "$root/current"
+   ```
+6. Remove `$state/recovery.pending` if it names this job. Start the application service and check that it reports the previous version.
+7. Acknowledge the recovery, then start the worker. The acknowledgment checks that the `current` symlink and the live version match the job's prior release, and it preserves the original receipt.
+
+   ```sh
+   python3 -m scripts.ops.server_update acknowledge-recovery --config /absolute/config.json
+   ```
+
+The candidate's writes are not in the restored database. They are in `displaced.sqlite3` or in `live-set-aside/database`, each with the sidecars of the same name. Use the set whose `-wal` or `-journal` file has content. If both do, the displaced set is the candidate's, and the other one holds what another program wrote later. If neither does, use the displaced set if it exists. The two main files can be one file under two names, so copy the chosen set to a new private directory and open only the copy. Never move a sidecar from one set to the other.
 
 ## Assemble a bundle on the target platform
 

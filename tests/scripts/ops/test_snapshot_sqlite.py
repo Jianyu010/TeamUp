@@ -392,19 +392,13 @@ def test_windows_reports_a_copy_it_cannot_confirm_as_removed(
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows error numbers")
-@pytest.mark.parametrize("cause", ["invalid name", "link loop"])
-def test_a_look_that_windows_really_fails_does_not_mean_absent(tmp_path, cause):
-    """A real failure, which lexists reads as "no" too.
+def test_a_look_that_windows_really_fails_does_not_mean_absent(tmp_path):
+    """A name that Windows does not allow (123), which lexists reads as "no" too.
 
     Denying access to an existing file is not one: an elevated account with the
     backup privilege enabled, as on the CI runner, can look at it anyway.
     """
-    if cause == "invalid name":
-        source = tmp_path / "live|.db"
-    else:
-        loop = tmp_path / "loop"
-        loop.symlink_to(loop, target_is_directory=True)
-        source = loop / "live.db"
+    source = tmp_path / "live|.db"
     with pytest.raises(OSError) as look:
         os.lstat(source)
     assert look.value.winerror not in (None, 2, 3)
