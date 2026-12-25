@@ -18,9 +18,10 @@ from teamup_client import _local, ipc, main, settings
 from teamup_client._config import (
     ConfigError,
     create_connection_profile,
+    create_original_profile,
     locked_config,
-    private_socket_directory,
     read_config,
+    require_profile_location,
     save_account_token,
 )
 from teamup_client._local import LocalError, listen, lock_endpoint
@@ -172,6 +173,8 @@ def test_creating_a_profile_uses_the_same_limit(root):
 
 
 def test_the_original_profile_uses_the_same_limit(root):
+    # The random name takes the 37 bytes that the name made from the path took,
+    # so a home directory that had room before #762 still has it.
     root = root.resolve()
     below = Path(".teamup-0123456789abcdef") / "client.sock"
     fits = folder_for(root, LIMIT, below=below) / "client.json"
@@ -179,11 +182,16 @@ def test_the_original_profile_uses_the_same_limit(root):
     if WINDOWS:  # A drive letter's colon rules this layout out, whatever the length.
         for profile in (fits, long):
             with pytest.raises(ConfigError, match="without colons"):
-                private_socket_directory(profile)
+                require_profile_location(profile)
         return
-    assert len(os.fsencode(private_socket_directory(fits) / "client.sock")) == LIMIT
-    with refused(ConfigError):
-        private_socket_directory(long)
+    assert len(os.fsencode(fits.parent)) == LIMIT - 37
+    require_profile_location(fits)
+    create_original_profile(fits, "https://team.example")
+    assert len(os.fsencode(read_config(fits).socket_path)) == LIMIT
+    for refuse in (require_profile_location, lambda path: create_original_profile(path, "https://team.example")):
+        with refused(ConfigError):
+            refuse(long)
+    assert not long.parent.exists()
 
 
 @pytest.mark.parametrize("platform,limit", [("linux", 107), ("darwin", 103), ("win32", None)])

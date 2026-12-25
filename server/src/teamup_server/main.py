@@ -63,6 +63,7 @@ def create_app(
     private_archive_destination: str | None = None,
     private_archive_policy_summary: str | None = None,
     ordinary_backup_summary: str | None = None,
+    reconciliation_ledger_path: Path | None = None,
 ) -> FastAPI:
     archive = Path(private_archive_dir) if private_archive_dir is not None else None
     setup = _require_windows_database(Path(db_path), archive, allow_create=True)
@@ -80,6 +81,7 @@ def create_app(
         private_archive_destination=private_archive_destination,
         private_archive_policy_summary=private_archive_policy_summary,
         ordinary_backup_summary=ordinary_backup_summary,
+        reconciliation_ledger_path=reconciliation_ledger_path,
         setup=setup,
     ).app
 

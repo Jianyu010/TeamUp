@@ -129,7 +129,7 @@ python3 scripts/ops/snapshot_sqlite.py \
   "$HOME/teamup-backup-staging/teamup-20261126T081500Z.sqlite3"
 ```
 
-每次运行都使用新的目标路径。快照包含已提交的写入，包括仍位于 WAL（预写日志）中的写入。在线数据库保持原有日志模式。命令生成一个权限为 `0600` 的独立 SQLite 文件，完整性和外键检查通过后才发布快照。如果目标文件或关联的 SQLite 辅助文件已经存在，命令报错并保留原文件。发布前捕获或验证失败时，命令以非零状态退出，目标路径上不会发布快照。若已发布但目标无法重新验证，命令报告“已发布但未确认”，保留目标并禁止自动重试；检查后再选择新的路径。
+每次运行都使用新的目标路径。快照包含已提交的写入，包括仍位于 WAL（预写日志）中的写入。在线数据库保持原有日志模式。命令生成一个权限为 `0600` 的独立 SQLite 文件，完整性和外键检查通过后才发布快照。如果目标文件或关联的 SQLite 辅助文件已经存在，命令报错并保留原文件。无法查看其中某个文件时同样报错：只有系统明确回答“找不到”才算不存在（[#844](https://github.com/Jianyu010/TeamUp/issues/844)）。因此，如果目标文件名过长，加上 `-journal` 后超出文件系统的限制，命令也会拒绝。发布前捕获或验证失败时，命令以非零状态退出，目标路径上不会发布快照。若已发布但目标无法重新验证，命令报告“已发布但未确认”，保留目标并禁止自动重试；检查后再选择新的路径。
 
 按生产数据管理快照。快照包含私聊和认证记录，只允许负责恢复的运维人员访问，并且只能通过已认证的 SSH 连接传输到备份主机。
 
@@ -343,8 +343,28 @@ teamup-server reconcile-restore \
   --ledger /path/to/reconciliation.jsonl
 ```
 
-如果账本缺失、不可读、截断、损坏或与目标 `deployment_id` 不匹配，对账命令会返回非零退出码并阻止提升。校验通过后，对账会幂等地重放快照之后的全部决策、保持私有房间原始到期时间、清理已到期私有房间、拒绝已停用账号/已撤销成员关系和邀请、轮换同步代数、失效旧命令回执，并写入持久化对账证明。
+如果账本缺失、不可读、损坏、在某个条目中间被截断，或与目标 `deployment_id` 不匹配，对账命令会返回非零退出码并阻止提升。如果账本恰好在某个条目的结尾处被截短，或者被清空，它仍然能通过校验：丢失的条目不会被重放，命令也不会发现。唯一的例外是数据库已经应用了某条[隐藏房间决定](#隐藏房间需要对账账本795)而账本里已不再有它，这种情况会被拒绝。校验通过后，对账会幂等地重放快照之后的全部决策、保持私有房间原始到期时间、清理已到期私有房间、拒绝已停用账号/已撤销成员关系和邀请、轮换同步代数、失效旧命令回执，并写入持久化对账证明。
 
 如果快照中的房间仍为公开状态，但已校验的账本记录了同一房间转为私有后关闭的事件，恢复时以账本为准。对账会恢复私有状态、原始关闭时间和生产副本到期时间，关闭通知也使用原始到期时间。重复对账不会重新开放房间或延长保留期。 每个私有房间独立记录关闭事件。对允许恢复的房间，账本还会记录关闭时的受信账号 ID。如果旧账本没有这些 ID，而快照中的房间仍处于活动状态，对账后房间将保持关闭，且无法重新激活。
 
 备份和恢复命令在 TeamUp Server 和 Client 之外运行，独立于应用版本部署。
+
+### 隐藏房间需要对账账本（#795）
+
+[隐藏房间](room-visibility.md)只有 `visible_to` 列表中的账号才能找到。关于这类房间，有两种决定只记录在对账账本里：把账号移出列表（`visible_to_revoked`），以及把成员移出房间时设置的重新加入限制（`visible_to_fenced`）。更早的快照里没有这些决定，不带账本恢复会让这些账号重新进入房间。
+
+- **带账本运行 Server。** 只有用 `--reconciliation-ledger /path/to/reconciliation.jsonl` 启动的 Server 才提供隐藏房间。不带该选项时，Server 不声明此功能，也拒绝创建隐藏房间；其他行为不变。
+- **有了隐藏房间后保留该选项。** 如果已有隐藏房间的 Server 启动时没有带上账本，这些房间仍然隐藏、仍可读取，但授予、撤销、把成员移出隐藏房间、在隐藏房间下创建房间、恢复已关闭的隐藏房间，以及向隐藏的根房间的信任池添加账号，都会被拒绝，错误为 `conflict`，原因为 `reconciliation_ledger_required`。重新用 `--reconciliation-ledger` 启动 Server 即可。
+- **恢复。** `teamup-server reconcile-restore` 始终需要 `--ledger`；对含有隐藏房间的数据库，没有任何办法绕过它。不带账本的对账会被拒绝，并且不会改动恢复出的数据库：
+
+  ```text
+  Reconciliation blocked: this database holds a hidden room (visible_to). Accounts removed from its list and rejoin fences set after the backup are recorded only in the reconciliation ledger. Run reconcile-restore again with --ledger and the path of this deployment's ledger file.
+  ```
+
+  运行 `teamup-server reconcile-restore --db /path/to/private-restore/teamup.db --ledger /path/to/reconciliation.jsonl`，使用本部署原有的账本，而不是新建的空文件：空账本能通过校验，但什么也不会重放。没有隐藏房间的数据库与以前完全一样地对账。
+- **恢复时重放的内容。** 快照之后做出的撤销和重新加入限制会再次生效。快照之后加入列表的账号不在恢复后的列表里，快照之后解除的限制会重新生效；由受信任的人再次授予该账号即可。两个方向都是从严处理。
+- **替换账本文件会被拒绝。** 数据库按账本条目的摘要记录它已经应用的每一次撤销和重新加入限制，只有在所属房间被清除时才会删除对应的记录。如果数据库里有这样的记录而账本文件里没有对应条目，Server 不会启动，`reconcile-restore` 也会拒绝这份账本并且不做任何改动。两者都会报告：`Reconciliation blocked: this database holds hidden-room decisions (visible_to) that the reconciliation ledger does not contain. The ledger file was replaced or cut back. Use this deployment's original ledger file. A Server started without --reconciliation-ledger keeps hidden rooms readable and closed to changes.` 不要用新的、空的或被截短的账本文件启动持有隐藏房间的 Server；请把原来的文件放回去。
+- **先做快照，再复制账本，顺序不能反。** 如果也要备份账本文件，请先生成数据库快照，再复制账本。这样，两者之间做出的决定会保存在账本副本里，恢复时会重放。比快照更早的账本副本可能缺少快照里已经应用的决定，这时它会按上一条被拒绝。恢复时，如果线上的账本文件还在，请使用它；副本只包含复制那一刻之前的内容。
+- **账本彻底丢失。** 如果数据库已经应用过隐藏房间的决定，而原账本和包含该决定的副本都已不存在，目前还没有受支持的办法继续使用这个数据库。让账本选项指向新文件时 Server 不会启动，`reconcile-restore` 也会拒绝。不带该选项启动时，Server 会在上文所述的受限状态下运行。不要手工修改数据库或账本。账本不完整时该如何处理，由 [#816](https://github.com/Jianyu010/TeamUp/issues/816) 跟踪。在此之前，请在另一台机器上保留账本副本。
+- **回滚。** 隐藏房间之前的 Server 无法读取含有 `visible_to_revoked` 或 `visible_to_fenced` 条目的账本：它既不能带着该账本启动，也不能对它运行 `reconcile-restore`。第一条这样的条目写入后，本版本就是可以回滚到的最早版本；在此之前，回滚方式与以前的版本相同。
+

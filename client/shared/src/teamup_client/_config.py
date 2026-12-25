@@ -4,6 +4,7 @@ import hmac
 import ipaddress
 import json
 import os
+import secrets
 import ssl
 import stat
 import sys
@@ -435,11 +436,21 @@ def _require_new_socket_path(path):
         raise ConfigError(str(error)) from None
 
 
-def private_socket_directory(path):
-    """The private directory that holds the sockets of a desktop-created original profile."""
-    canonical_path = path.parent.resolve() / path.name
-    digest = hashlib.sha256(os.fsencode(canonical_path)).hexdigest()[:16]
-    directory = canonical_path.parent / f".teamup-{digest}"
+def new_private_directory(path):
+    """Name an unused private directory for an original profile about to be created at ``path``.
+
+    Every call gives another name, so a new profile never adopts what an earlier
+    one at the same path left behind (#762). The directory of a profile that
+    exists is the one its ``socket_path`` names; it cannot be found from here.
+
+    Nothing is created: the launcher or the Client makes the directory, private
+    to the user, on first start. The name has a fixed length, because a socket
+    path has little room (#776), so whether a location fits does not vary.
+    """
+    folder = path.parent.resolve()
+    directory = folder / f".teamup-{secrets.token_hex(8)}"
+    while os.path.lexists(directory):
+        directory = folder / f".teamup-{secrets.token_hex(8)}"
     if ":" in str(directory):
         raise ConfigError("Choose a TeamUp profile path without colons")
     _require_new_socket_path(directory / "client.sock")
@@ -450,22 +461,20 @@ def require_profile_location(path):
     """Refuse a place where the original profile could not be created. Creates nothing.
 
     The profile's directory, or the nearest existing one above it when it is
-    missing, must be a directory this user can create entries in, and so must a
-    private socket directory that is already there.
+    missing, must be a directory this user can create entries in. The path must
+    also leave room for the profile's sockets.
 
     ``os.access`` is advice, not a promise: it does not see a full disk or a
     quota, and on Windows it reads only the read-only attribute, not the access
     list. ``create_original_profile`` therefore reports a failed write with the
     same error.
     """
-    directory = private_socket_directory(path)
+    new_private_directory(path)
     try:
         folder = path.parent
         while not os.path.lexists(folder) and folder != folder.parent:
             folder = folder.parent
         usable = _can_create_in(folder)
-        if folder == path.parent and os.path.lexists(directory):
-            usable = usable and _can_create_in(directory)
     except OSError:
         usable = False
     if not usable:
@@ -482,7 +491,7 @@ def managed_profile(path, host, port):
         settings = SSHSettings.parse({"host": host, "remote_port": port})
     except ValueError as error:
         raise ConfigError(str(error)) from None
-    directory = private_socket_directory(path)
+    directory = new_private_directory(path)
     socket_path = directory / "client.sock"
     return {
         "server_url": f"http://127.0.0.1:{settings.remote_port}",
@@ -519,11 +528,11 @@ def create_connection_profile(path: Path, origin: str, ssh: dict | None = None, 
 def create_original_profile(path: Path, origin: str, ssh: dict | None = None, ca_file=None):
     """Publish the original profile on first run (#571). Never replace a file.
 
-    Every transport keeps its sockets in the private directory that
-    connection-setup already uses, because the profile's own directory may
-    be shared with other files and other users' read access.
+    Every transport keeps its sockets in a new private directory, as
+    connection-setup does, because the profile's own directory may be shared
+    with other files and other users' read access.
     """
-    directory = private_socket_directory(path)
+    directory = new_private_directory(path)
     data: dict = {"server_url": server_origin(origin), "socket_path": str(directory / "client.sock"), "bindings": []}
     if ssh:
         data.update(managed_ssh=ssh, server_socket=str(directory / "server.sock"))

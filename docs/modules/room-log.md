@@ -24,7 +24,7 @@ The log stores metadata only. It never stores message bodies, Board text, task t
 
 | Kind | Subject | `detail` |
 | --- | --- | --- |
-| `room_created` | creator | `{parent_room_id}` |
+| `room_created` | creator | `{parent_room_id}`, for a revived room `revived_from_room_id`, and for a [hidden room](room-visibility.md), revived or not, `visible_to_enabled: true` |
 | `room_archived` | – | `{reason}` (`goal_reached`, `inactive`, `lease_expired`) |
 | `board_published` | – | `{version}` |
 | `member_joined` | member | `{membership_id}` |
@@ -44,6 +44,9 @@ The log stores metadata only. It never stores message bodies, Board text, task t
 | `member_flagged` | member | `{cause, message_id}` (`no_reply`, `idle`, `deaf`, `offline`) |
 | `member_unflagged` | member | `{}` |
 | `leader_alerted` | recipient | `{member_ids}` |
+| `visible_to_granted` | – | `{owner_id, by_owner_id, source}` when an account is added to a [hidden room's](room-visibility.md) list (`source` is `grant` or `trusted_pool`), and with `fence_lifted: true` when a trusted human's grant lifts a rejoin fence, whether the account was still listed or is listed again after a revoke. The actor is the granting member, or null for a human acting from an account session |
+| `visible_to_revoked` | – | `{owner_id, by_owner_id, source, ledger_seq}` when a trusted human removes an account from the list |
+| `visible_to_fenced` | removed member | `{owner_id, ledger_seq}` when a forced removal from a hidden room fences the member's account. `ledger_seq` is the sequence number of the decision's reconciliation ledger entry |
 
 New kinds can be added; readers must ignore kinds they do not know.
 
