@@ -317,14 +317,14 @@ class Worker:
                 raise HostFailure("notice_failed")
             self._save(job, state="restarting", phase="stopping", ledger=ledger)
             stage = "service_stop_failed"
-            self.host.stop()
+            self._control(job, "stop")
             stage = "snapshot_failed"
             digest = self.host.take_recovery_snapshot(job)
             self._save(job, phase="switching", snapshot_digest=digest)
             stage = "switch_failed"
             self.host.switch(Path(job["candidate"]))
             stage = "service_start_failed"
-            self.host.start()
+            self._control(job, "start")
             stage = "health_failed"
             self._remember_ledgers(job, self.host.candidate_ledgers())
             self.host.verify(job["release"]["version"])
@@ -388,7 +388,7 @@ class Worker:
                     failure=job["failure"] or failure,
                 )
                 self.host.arm_recovery_guard(job)
-                self.host.stop()
+                self._control(job, "stop")
                 self._remember_ledgers(job, set())  # what it decided until it was stopped
                 if restore:
                     self.host.restore_recovery_snapshot(job)
@@ -398,7 +398,7 @@ class Worker:
                 if not self._is_reconciled(job):
                     raise ValueError("the reconciliation ledger changed since it was replayed")
             self.host.release_recovery_guard(job)
-            self.host.start()
+            self._control(job, "start")
             self.host.verify(job["previous_version"])
         except (
             OSError,
@@ -444,6 +444,16 @@ class Worker:
         except ValueError:
             return False  # the recovery refuses it, after it has armed the guard
 
+    def _control(self, job: dict, action: str) -> None:
+        """Stop or start the service, and remember a command that was given up."""
+        try:
+            self.host.stop() if action == "stop" else self.host.start()
+        except HostFailure as exc:
+            timed_out = job.get("timed_out", [])
+            if isinstance(exc.__cause__, subprocess.TimeoutExpired) and action not in timed_out:
+                self._save(job, timed_out=[*timed_out, action])
+            raise
+
     def _terminal(self, job: dict, state: str, failure: str | None = None) -> None:
         if state == "completed":
             observed_version = job["release"]["version"]
@@ -459,6 +469,12 @@ class Worker:
             pending_notice=job.get("announcement_attempted", False)
             or job.get("announced", False),
         )
+        if job.get("timed_out"):
+            LOGGER.warning(
+                "Server update %s ended as %s, but the service command timed out (%s) and can"
+                " still take effect. Check that the Server is still running",
+                job["job_id"], state, ", ".join(job["timed_out"]),
+            )
         self._finish_notice(job)
 
     def _finish_notice(self, job: dict) -> None:

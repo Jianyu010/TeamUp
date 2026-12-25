@@ -1280,6 +1280,57 @@ def test_a_host_command_that_does_not_end_is_given_up(every_case, monkeypatch, c
     every_case(check, count=3, case=("killed", "sudo", "pipe"))
 
 
+def test_a_service_command_that_fails_at_once_is_a_failure(every_case, caplog):
+    """It ends within the limit, but with an error code."""
+
+    def check(folder, action, status):
+        site = Site(folder, "unused")
+        command = (sys.executable, "-c", f"raise SystemExit({status})")
+        host = host_module.Host(replace(site.config, stop_command=command, start_command=command))
+        caplog.clear()
+        if status:
+            with pytest.raises(HostFailure, match=f"service_{action}_failed") as failure:
+                getattr(host, action)()
+            assert failure.value.__cause__.returncode == status
+            assert f"service_{action}_failed failed: CalledProcessError" in caplog.text
+        else:
+            getattr(host, action)()
+
+    every_case(check, count=4, action=("stop", "start"), status=(0, 3))
+
+
+def test_a_service_command_that_timed_out_is_named_in_the_result(every_case, monkeypatch, caplog):
+    """Real Servers. The command is given up, but it can still take effect after the job."""
+
+    def check(folder, action, timed_out):
+        site = Installation(folder, ledger=True)
+        site.start()
+        try:
+            worker = site.worker(monkeypatch)
+            real, calls = getattr(worker.host, action), []
+
+            def control():
+                real()
+                calls.append(True)
+                if len(calls) == 1:
+                    cause = subprocess.TimeoutExpired("x", 1) if timed_out else None
+                    raise HostFailure(f"service_{action}_failed") from cause
+
+            monkeypatch.setattr(worker.host, action, control)
+            caplog.clear()
+            worker.run_pending()
+            job = worker.jobs.load()
+            assert job["state"] == "rolled_back"
+            assert job.get("timed_out") == ([action] if timed_out else None)
+            named = f"timed out ({action}) and can still take effect. Check that the Server is still running"
+            assert (named in caplog.text) == timed_out
+            assert ("still take effect" in caplog.text) == timed_out
+        finally:
+            site.stop()
+
+    every_case(check, count=4, action=("stop", "start"), timed_out=(True, False))
+
+
 def test_which_release_a_process_belongs_to(every_case, monkeypatch):
     def check(folder, case):
         program, version, candidate, counted = {
