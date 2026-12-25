@@ -3,6 +3,7 @@
 Contract: docs/modules/client-console.md, "Hidden rooms".
 """
 
+import asyncio
 import json
 import sqlite3
 import subprocess
@@ -11,6 +12,7 @@ from contextlib import closing, contextmanager
 
 import httpx
 import pytest
+from teamup_client.ipc import call
 
 from tests.scenarios._desktop_offline import live, read, sign_in
 from tests.scenarios._room_sync import (
@@ -188,6 +190,7 @@ def test_one_headless_client_keeps_the_directories_of_two_accounts_apart(ws):
             stack.api.enroll(
                 accounts[account], f"Agent of {account}", harness=binding["harness_instance_id"],
                 session=binding["session_key"], token=binding["member_token"],
+                pinned=True,  # as a Client registers the bindings of its configuration
             )
             for account, binding in zip(accounts, both.bindings, strict=True)
         ]
@@ -202,6 +205,9 @@ def test_one_headless_client_keeps_the_directories_of_two_accounts_apart(ws):
             both.config_path.write_text(json.dumps({**config, "account_token": accounts[account]}))
             both.start()
             try:
+                for binding in both.bindings:  # Both agents work, whichever account is saved.
+                    status = asyncio.run(call(both.socket_path, binding["binding_key"], "binding_status", {}))
+                    assert status["state"] == "bound"
                 with attached_console(both) as console:
                     for member in members:
                         console_session_id(console, member)

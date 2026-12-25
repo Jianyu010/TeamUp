@@ -446,7 +446,7 @@ class Api:
             raise ApiError(response.status_code, err.get("code"), err.get("message"))
         return body
 
-    def enroll(self, key, role, *, harness="h", session="s", token=None):
+    def enroll(self, key, role, *, harness="h", session="s", token=None, pinned=None):
         token = token or new_secret()
         body = self.call(
             "POST",
@@ -458,6 +458,7 @@ class Api:
                 "name": role,
                 "description": f"Handles the {role} work in this scenario.",
                 "member_token": token,
+                **({} if pinned is None else {"binding_pinned": pinned}),
             },
         )
         return Member(body["member_id"], token, body["role_description"])
