@@ -588,7 +588,7 @@ deletes nothing.
 | `{"state":"present"}` | A file is at the path |
 | `{"state":"blocked"}` | Something else is there: a folder or a link at the path, or a file or a link (on Windows also a junction) in the place of the connection's folder, whatever is behind it. Links higher up are followed |
 | `{"state":"missing","client":…}` | The file is proven to be gone. `client` is `"none"`, `"running"` when a live process holds the Client lock beside it (`teamup_client._local.endpoint_in_use`), or `"not_private"` when that cannot be asked because other users can open the folder or the lock file |
-| `{"state":"undecided"}` | There is no file, but nothing shows that the place answers either |
+| `{"state":"undecided"}` | There is no file, but nothing shows that the place answers either, or the connection's folder changed during the look |
 | `{"error":"profile_unconfirmed"}` | The system refused the look, for example for lack of permission |
 
 "Not found" alone proves nothing, because a disk that is not connected gives the

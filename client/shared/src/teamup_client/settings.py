@@ -107,22 +107,29 @@ def _missing(config) -> dict:
         path = _profile_path(config)
         # The folder first: looking at the file would follow a linked folder,
         # which the Client refuses. Links higher up are followed.
-        folder = _lstat(path.parent)
+        folder, client = _lstat(path.parent), "none"
         if folder is None:
-            return {"state": "missing", "client": "none"} if _has_folders(path.parent.parent) else {"state": "undecided"}
-        # The lstat of a Windows junction says that it is a folder.
-        if not stat.S_ISDIR(folder.st_mode) or path.parent.is_junction():
-            return {"state": "blocked"}
-        entry = _lstat(path)
-        if entry is not None:
-            return {"state": "present" if stat.S_ISREG(entry.st_mode) else "blocked"}
-        # create_connection_profile puts the socket beside the profile file.
-        running = endpoint_in_use(path.parent / "client.sock")
-        return {"state": "missing", "client": "running" if running else "none"}
+            if not _has_folders(path.parent.parent):
+                return {"state": "undecided"}
+        else:
+            # The lstat of a Windows junction says that it is a folder.
+            if not stat.S_ISDIR(folder.st_mode) or path.parent.is_junction():
+                return {"state": "blocked"}
+            entry = _lstat(path)
+            if entry is not None:
+                return {"state": "present" if stat.S_ISREG(entry.st_mode) else "blocked"}
+            try:
+                # create_connection_profile puts the socket beside the profile file.
+                client = "running" if endpoint_in_use(path.parent / "client.sock") else "none"
+            except LocalError:
+                client = "not_private"
+        # A disk that went away or came back between the looks proves nothing.
+        again = _lstat(path.parent)
+        if (folder and (folder.st_dev, folder.st_ino)) != (again and (again.st_dev, again.st_ino)):
+            return {"state": "undecided"}
+        return {"state": "missing", "client": client}
     except NotADirectoryError:
         return {"state": "blocked"}
-    except LocalError:
-        return {"state": "missing", "client": "not_private"}
     except (ProviderError, OSError, ValueError, TypeError):
         raise ProviderError("profile_unconfirmed") from None
 

@@ -841,6 +841,43 @@ def test_a_linked_connection_folder_is_blocked_and_a_link_higher_up_is_followed(
     remove(profiles)
 
 
+def test_a_place_that_changes_during_the_look_is_undecided(connection, monkeypatch):
+    # The disk goes away, or comes back, between two looks. The file is there all along.
+    folder, profiles = connection.parent, connection.parent.parent
+    away = profiles.parent / "away"
+    (profiles / "fedcba9876543210").mkdir()
+    real = Path.lstat
+
+    def look(at, source, target, *, before):
+        """`missing`, with ``source`` renamed just before or after its first look ``at``."""
+        moved = []
+
+        def lstat(path):
+            if path != at or moved:
+                return real(path)
+            moved.append(path)
+            if before:
+                source.rename(target)
+                return real(path)
+            try:
+                return real(path)
+            finally:
+                source.rename(target)
+
+        monkeypatch.setattr(Path, "lstat", lstat)
+        try:
+            return missing(connection)
+        finally:
+            monkeypatch.undo()
+            assert moved
+
+    assert look(connection, profiles, away, before=True) == UNDECIDED
+    away.rename(profiles)
+    folder.rename(away)
+    assert look(folder, away, folder, before=False) == UNDECIDED
+    assert missing(connection) == {"state": "present"}
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
 def test_a_closed_or_shared_folder_is_named_as_that(connection):
     folder, profiles = connection.parent, connection.parent.parent

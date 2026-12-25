@@ -188,17 +188,27 @@ async function createSettings({base, directory, namespace = "", storage, invoke,
     let result;
     try { result = await invoke({op: "missing", config: profile.config}); }
     catch { return "failed"; }
-    switch (result?.error ?? (result?.state === "missing" ? "missing " + result.client : result?.state)) {
-      case "missing none": return "gone";
-      case "missing running": return "profile_in_use";
-      case "missing not_private": return "profile_not_private";
+    if (result?.error !== undefined) {
+      switch (result.error) {
+        // The helper ran into a failure of its own.
+        case "unavailable": return "failed";
+        // A helper that predates the question: it misses the provider in it.
+        case "invalid_configuration": return "update_required";
+        default: return "profile_unconfirmed";
+      }
+    }
+    if (result?.state === "missing") {
+      switch (result.client) {
+        case "none": return "gone";
+        case "running": return "profile_in_use";
+        case "not_private": return "profile_not_private";
+        default: return "profile_unconfirmed";
+      }
+    }
+    switch (result?.state) {
       case "present": return "profile_present";
       case "blocked": return "profile_blocked";
       case "undecided": return "profile_undecided";
-      // The helper ran into a failure of its own.
-      case "unavailable": return "failed";
-      // A helper that predates the question: it misses the provider in it.
-      case "invalid_configuration": return "update_required";
       default: return "profile_unconfirmed";
     }
   }

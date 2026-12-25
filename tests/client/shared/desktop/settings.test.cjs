@@ -147,7 +147,9 @@ const refusals = [
   [new Error("the helper ended at its time limit"), "profile_unconfirmed"],
   [{error:"unavailable"}, "profile_unconfirmed"], [{state:"missing"}, "profile_unconfirmed"],
   [{state:"ready"}, "profile_unconfirmed"], [null, "profile_unconfirmed"],
-  [{state:"toString"}, "profile_unconfirmed"], [{state:"missing", client:"toString"}, "profile_unconfirmed"],
+  [{state:"toString"}, "profile_unconfirmed"], [{state:"missing none"}, "profile_unconfirmed"],
+  [{error:"undecided"}, "profile_unconfirmed"], [{state:"missing", client:"none", error:"other"}, "profile_unconfirmed"],
+  [{state:"missing", client:["none"]}, "profile_unconfirmed"], [{state:"missing", client:"toString"}, "profile_unconfirmed"],
 ];
 
 async function twoConnections(t, overrides) {
@@ -268,7 +270,7 @@ test("a save without a change never reports success for a profile that is not th
   for (const [result, error] of [[{state:"blocked"}, "profile_blocked"], [{state:"undecided"}, "profile_undecided"],
     [{error:"profile_unconfirmed"}, "profile_unconfirmed"],
     // Answers this bridge does not know, for example from a newer helper.
-    ...[{state:"missing"}, {state:"missing", client:"asleep"}, {state:"ready"}, {state:"toString"}, {error:"new_reason"}, {}, null]
+    ...[{state:"missing"}, {state:"missing", client:"asleep"}, {state:"ready"}, {state:"toString"}, {error:"new_reason"}, {error:"present"}, {state:"unavailable"}, {}, null]
       .map(result => [result, "profile_unconfirmed"])]) {
     answer(result);
     assert.deepEqual(await (await open()).send(same), {error}, JSON.stringify(result));
