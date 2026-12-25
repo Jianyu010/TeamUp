@@ -1533,6 +1533,37 @@ def test_a_linked_current_log_is_read_and_a_linked_rolled_name_is_not(
     (config.state_dir / state.LOG_NAME).symlink_to(elsewhere, target_is_directory=True)
     assert state.read_evidence(config, 100.0, 400.0, state.Locality(config)) == ([], 0)
 
+    # Only a regular file is read. A pipe would block the check while it holds the
+    # lock, and a device would never end. Each read runs in a thread so that a
+    # blocked one fails this test and not the whole run.
+    def read_promptly():
+        import threading
+
+        result = []
+        reader = threading.Thread(
+            target=lambda: result.append(
+                state.read_evidence(config, 100.0, 400.0, state.Locality(config))
+            ),
+            daemon=True,
+        )
+        reader.start()
+        reader.join(10)
+        assert not reader.is_alive(), "reading the sign-in log did not return"
+        return result[0]
+
+    current = config.state_dir / state.LOG_NAME
+    pipe = elsewhere / "pipe"
+    os.mkfifo(pipe)
+    current.unlink()
+    os.mkfifo(current)
+    assert read_promptly() == ([], 0), "a pipe as the log"
+    current.unlink()
+    current.symlink_to(pipe)
+    assert read_promptly() == ([], 0), "a link to a pipe"
+    current.unlink()
+    current.symlink_to("/dev/zero")
+    assert read_promptly() == ([], 0), "a link to a device"
+
 
 def test_sign_ins_in_rolled_logs_count_and_other_files_do_not(deployment, tmp_path, monkeypatch):
     own_address(monkeypatch)

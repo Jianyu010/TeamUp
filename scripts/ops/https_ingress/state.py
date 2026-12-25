@@ -119,12 +119,25 @@ def _log_lines(directory: Path):
         return
     # The names carry the time of the roll, so the last ones are the newest. The current
     # log is opened as named, so an operator's link to it is followed with this account's
-    # own permissions; rolled names must be regular files.
+    # own permissions; rolled names must be regular files themselves.
     for name in (*rolled[-ROLLED_KEPT:], LOG_NAME):
         try:
-            yield from (directory / name).read_bytes().split(b"\n")
+            yield from _regular_file_bytes(directory / name).split(b"\n")
         except OSError:
             continue
+
+
+def _regular_file_bytes(path: Path) -> bytes:
+    """The content of a regular file, following a link; nothing for anything else.
+
+    A pipe would block the check while it holds the lock and a device might never end,
+    so the open does not wait and the opened file itself is the one that is tested.
+    """
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    with os.fdopen(descriptor, "rb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            return b""
+        return handle.read()
 
 
 def read_evidence(config: Config, after: float, now: float, locality: Locality):
