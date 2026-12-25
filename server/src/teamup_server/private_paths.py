@@ -17,7 +17,7 @@ import time
 from contextlib import contextmanager
 from ctypes import wintypes
 from functools import cache
-from pathlib import Path
+from pathlib import Path, PurePath
 from uuid import uuid4
 
 FIRST_SETUP_MARKER = ".teamup-first-setup"
@@ -225,6 +225,58 @@ def _require_parent_owner(owner: bytes, account: bytes = b"") -> None:
         raise PrivatePathError("private_path_acl_unsafe", account=owner, owner=True)
 
 
+def _check_ancestry(path: PurePath, security, account: bytes) -> None:
+    """Refuse ``path`` when a folder above it fails the parent rules.
+
+    ``security`` gives the owner and the entries of a folder, and ``account``
+    is the SID the process runs as. A refusal records the folder it is about.
+    """
+    parent = path.parent
+    while parent != parent.parent:
+        try:
+            owner, entries = security(parent)
+            _require_parent_acl(entries, account)
+            _require_parent_owner(owner, account)
+        except PrivatePathError as failure:
+            failure.folder = str(parent)
+            raise
+        parent = parent.parent
+
+
+_ERROR_FILE_NOT_FOUND = 2
+_ERROR_PATH_NOT_FOUND = 3
+_ERROR_ACCESS_DENIED = 5
+# What ``_open_sidecar`` returns for a sidecar that is gone; never a handle.
+_SIDECAR_ABSENT = object()
+
+
+def _open_sidecar(path: Path, open_sidecar, invalid):
+    """The handle of a sidecar, or ``_SIDECAR_ABSENT`` when it is gone.
+
+    ``open_sidecar`` returns a handle and the Windows error, and ``invalid`` is
+    the handle of a failed open. SQLite creates and deletes its sidecars while
+    other connections work. A sidecar being deleted refuses to open with
+    access denied while its name is still visible, so access denied is
+    retried for a short, bounded time (#630). Any other failure, and access
+    denied that outlasts the bound, still refuses the storage.
+    """
+    deadline = time.monotonic() + SIDECAR_RETRY_SECONDS
+    while True:
+        handle, error = open_sidecar(path)
+        if handle != invalid:
+            return handle
+        if error in (_ERROR_FILE_NOT_FOUND, _ERROR_PATH_NOT_FOUND):
+            return _SIDECAR_ABSENT
+        # A dangling link is still there, so it is refused like any other link.
+        if not os.path.lexists(path):
+            return _SIDECAR_ABSENT
+        if error != _ERROR_ACCESS_DENIED or time.monotonic() >= deadline:
+            refusal = PrivatePathError("private_path_type")
+            refusal.add_note(f"winerror={error}")
+            raise refusal
+        time.sleep(_SIDECAR_RETRY_PAUSE)
+
+
 def _posix_private(path: Path, *, directory: bool) -> None:
     try:
         info = os.lstat(path)
@@ -287,9 +339,6 @@ if sys.platform == "win32":
     _OPEN_EXISTING = 3
     _ERROR_FILE_EXISTS = 80
     _ERROR_ALREADY_EXISTS = 183
-    _ERROR_FILE_NOT_FOUND = 2
-    _ERROR_PATH_NOT_FOUND = 3
-    _ERROR_ACCESS_DENIED = 5
     _FILE_READ_ATTRIBUTES = 0x80
     _DELETE = 0x00010000
     _FILE_RENAME_INFORMATION_CLASS = 10
@@ -516,16 +565,7 @@ if sys.platform == "win32":
             _kernel32.LocalFree(descriptor)
 
     def _windows_ancestry(path: Path) -> None:
-        parent = Path(path).parent
-        while parent != parent.parent:
-            try:
-                owner, entries = _parent_security(parent)
-                _require_parent_acl(entries, _current_sid())
-                _require_parent_owner(owner, _current_sid())
-            except PrivatePathError as failure:
-                failure.folder = str(parent)
-                raise
-            parent = parent.parent
+        _check_ancestry(Path(path), _parent_security, _current_sid())
 
     def _windows_handle_info(handle) -> _BY_HANDLE_FILE_INFORMATION:
         info = _BY_HANDLE_FILE_INFORMATION()
@@ -635,26 +675,9 @@ if sys.platform == "win32":
         return handle, error
 
     def _windows_sidecar_private(path: Path) -> bool:
-        # SQLite creates and deletes its sidecars while other connections
-        # work. A sidecar being deleted refuses to open with access denied
-        # while its name is still visible, so access denied is retried for a
-        # short, bounded time (#630). Any other failure, and access denied that
-        # outlasts the bound, still refuses the storage.
-        deadline = time.monotonic() + SIDECAR_RETRY_SECONDS
-        while True:
-            handle, error = _windows_open_sidecar(path)
-            if handle != _INVALID_HANDLE_VALUE:
-                break
-            if error in (_ERROR_FILE_NOT_FOUND, _ERROR_PATH_NOT_FOUND):
-                return False
-            # A dangling link is still there, so it is refused like any other link.
-            if not os.path.lexists(path):
-                return False
-            if error != _ERROR_ACCESS_DENIED or time.monotonic() >= deadline:
-                refusal = PrivatePathError("private_path_type")
-                refusal.add_note(f"winerror={error}")
-                raise refusal
-            time.sleep(_SIDECAR_RETRY_PAUSE)
+        handle = _open_sidecar(path, _windows_open_sidecar, _INVALID_HANDLE_VALUE)
+        if handle is _SIDECAR_ABSENT:
+            return False
         try:
             try:
                 _windows_private_handle(handle, directory=False)
