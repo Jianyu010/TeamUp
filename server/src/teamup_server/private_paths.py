@@ -381,11 +381,12 @@ _NOT_FOUND_ERRORS = frozenset({_ERROR_FILE_NOT_FOUND, _ERROR_PATH_NOT_FOUND})
 _SIDECAR_ABSENT = object()
 
 
-def _name_is_gone(path: Path) -> bool:
+def name_is_absent(path: str | Path) -> bool:
     """Whether the system says there is nothing under this name, not even a link.
 
     Any other failure to look is not that answer and is raised with its error
-    (#819). Windows raises ``FileNotFoundError`` for further errors too, so
+    (#819), so a caller can decide with this whether there is a file to check
+    (#844). Windows raises ``FileNotFoundError`` for further errors too, so
     there the number decides.
     """
     try:
@@ -421,7 +422,7 @@ def _open_sidecar(path: Path, open_sidecar, invalid):
         # A dangling link is still there, so it is refused like any other link.
         unanswered = unanswered and error in _UNANSWERED_ERRORS
         try:
-            if _name_is_gone(path):
+            if name_is_absent(path):
                 return _SIDECAR_ABSENT
         except PrivatePathError as failure:
             unanswered = unanswered and failure.unanswered

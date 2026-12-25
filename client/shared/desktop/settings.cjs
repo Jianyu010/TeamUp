@@ -253,7 +253,11 @@ async function createSettings({base, directory, namespace = "", storage, invoke,
       if (firstRun && (credential || input.name !== undefined)) return {error: "invalid_request"};
       // The helper checks the base path of a test marked first_run; one that
       // predates the check ignores both keys and only probes.
-      if (op === "test") return invoke({op, provider: form.id, values, ...(firstRun ? {config: base, first_run: true} : {})});
+      if (op === "test") {
+        const result = await invoke({op, provider: form.id, values, ...(firstRun ? {config: base, first_run: true} : {})});
+        if (firstRun && result.error === "profile_exists") await reopen?.();
+        return result;
+      }
       if (firstRun) {
         // The Client configuration owner probes the draft and then publishes
         // by exclusive creation, so it alone decides that nothing is
@@ -261,6 +265,8 @@ async function createSettings({base, directory, namespace = "", storage, invoke,
         const result = await invoke({op: "setup", provider: form.id, values: fields, config: base});
         // Only a helper that predates the operation rejects it this way.
         if (result.error === "invalid_request") return {error: "update_required"};
+        // Created elsewhere meanwhile (#831): the host's setup answer is out of date.
+        if (result.error === "profile_exists") await reopen?.();
         if (result.state !== "ready") return result;
         if (reopen) {
           await reopen();

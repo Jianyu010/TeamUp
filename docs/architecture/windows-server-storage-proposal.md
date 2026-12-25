@@ -390,6 +390,21 @@ leaves it present, and it is refused. When an opened sidecar fails its check,
 Windows is asked whether the file is being deleted, and only a yes makes it
 absent. If that question fails too, the refusal stands.
 
+The same rule decides, before any check, whether there is a file to check
+([#844](https://github.com/Jianyu010/TeamUp/issues/844)). `private_paths`
+publishes it as `name_is_absent(path)`: true only for a definite "not found",
+false when anything has the name, a dangling link included, and otherwise a
+`PrivatePathError` with the category `private_path_type`. The snapshot tool
+asks it about the source, the destination, the destination's sidecars and its
+own staging file, and the maintenance-notice store asks it about its database.
+`os.path.exists`, `os.path.lexists` and the `Path` methods must not decide
+whether a check runs, because they also answer "no" when the look itself
+failed. Two callers cannot import `private_paths`: the POSIX branch of the
+snapshot tool, where only `FileNotFoundError` means absent, and
+`check_windows_migration.py`, which runs with an older release installed and
+reports a journal or WAL it cannot look at as `inconclusive_journal` or
+`inconclusive_wal`.
+
 **Unsafe or unanswered.** A refusal also says which of two kinds it is, in the
 boolean `PrivatePathError.unanswered`
 ([#809](https://github.com/Jianyu010/TeamUp/issues/809)). It is decided where

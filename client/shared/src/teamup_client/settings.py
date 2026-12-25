@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import signal
 import sqlite3
 import sys
 from pathlib import Path
@@ -13,16 +14,17 @@ from . import _server_settings
 from ._config import (
     ConfigError,
     ProfileLocationError,
-    private_socket_directory,
     read_config,
     require_profile_location,
 )
 from ._connection import TransportError
-from ._local import LocalError, endpoint_in_use
 from .communication import ProviderError
 from .ipc import _expand_home
 
 FORMS = _server_settings.FORMS
+# The desktop ends a `summary` helper after this long, but from Windows it can
+# end only wsl.exe, not this process inside WSL. So the helper has the same limit.
+SUMMARY_SECONDS = 10
 
 
 def validate(form: dict, values: dict) -> None:
@@ -99,24 +101,21 @@ def _profile_path(config: str) -> Path:
 def _refuse_setup(config: str) -> Path:
     """Refuse what first-run setup cannot publish at ``config``; return the path.
 
-    In order: a path that is not absolute, a profile that exists, a location
-    where the profile or its private sockets cannot be created, and an earlier Client that
-    still holds the lock of the Client socket this profile would name.
+    In order: a path that is not absolute, a profile that exists, and a location
+    where the profile or its private sockets cannot be created. What an earlier
+    profile at this path left, a running Client included, is no reason to refuse:
+    the new profile gets its own private directory (#762).
     """
     path = _profile_path(config)
     if os.path.lexists(path):
         raise ProviderError("profile_exists")
     try:
         require_profile_location(path)
-        running = endpoint_in_use(private_socket_directory(path) / "client.sock")
-    except (ConfigError, LocalError, OSError, RuntimeError):
+    except (ConfigError, OSError, RuntimeError):
         # Too long for a socket path, a colon in the path, a directory that
-        # cannot be created or written, a loop of links (RuntimeError before
-        # Python 3.13), or a leftover socket directory or lock file that is not
-        # private to this user.
+        # cannot be created or written, or a loop of links (RuntimeError before
+        # Python 3.13).
         raise ProviderError("profile_location_unusable") from None
-    if running:
-        raise ProviderError("client_running")
     return path
 
 
@@ -126,7 +125,17 @@ def main():
         raw = sys.stdin.buffer.readline(65537)
         if len(raw) > 65536:
             raise ValueError
-        result = asyncio.run(handle(json.loads(raw), Path(sys.argv[1])))
+        request = json.loads(raw)
+        limited = request["op"] == "summary" and sys.platform != "win32"
+        if limited:
+            # The default action ends the process even inside a blocked read.
+            signal.signal(signal.SIGALRM, signal.SIG_DFL)
+            signal.setitimer(signal.ITIMER_REAL, SUMMARY_SECONDS)
+        try:
+            result = asyncio.run(handle(request, Path(sys.argv[1])))
+        finally:
+            if limited:
+                signal.setitimer(signal.ITIMER_REAL, 0)
     except (TransportError, ProviderError) as exc:
         result = {"error": exc.code}
     except (ConfigError, ValueError, KeyError, TypeError):

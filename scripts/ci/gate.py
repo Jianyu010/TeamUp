@@ -680,6 +680,12 @@ PROTECTED_STATUS = "1 · Protected Changes"
 LIMITS_STATUS = "1 · Automation Limits"
 ISSUE_STATUS = "1 · Linked Issue"
 FINDINGS_STATUS = "3 · Review Findings"
+# A commit status has no neutral state, so the text must say that the green tick is not a review.
+# "For this status": a maintainer may still have dispatched a review by hand, which is not read here.
+NO_FORK_REVIEW = (
+    "No OpenCode review ran for this status: the gate requests none for outside (fork) PRs. "
+    "Green is not evidence of a review."
+)
 NO_LIMIT = 10**9
 
 
@@ -847,10 +853,7 @@ def layer1_verdicts(
         PROTECTED_STATUS: guarded,
         LIMITS_STATUS: capped,
         ISSUE_STATUS: linked,
-        FINDINGS_STATUS: (
-            "success",
-            "Fork feedback appears in PR comments when available. The OpenCode ledger does not apply.",
-        )
+        FINDINGS_STATUS: ("success", NO_FORK_REVIEW)
         if outside
         else findings_verdict(gh, pull, ready, exempt),
     }
