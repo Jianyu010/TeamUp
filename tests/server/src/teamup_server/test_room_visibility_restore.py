@@ -860,3 +860,30 @@ def test_a_replayed_decision_revokes_the_pending_invitations_by_itself(tmp_path:
     assert _query(restored_db, pending) == sorted(
         (carol["member_id"], target) for target in (room_id, child_id)
     )
+
+
+def test_a_replayed_revoke_deletes_the_accounts_closed_room_notices(tmp_path: Path) -> None:
+    """A later grant must not bring back a notice that the live revoke had deleted."""
+    world = _Deployment(tmp_path)
+    room_id = world.hidden_room("bobby", "carol")
+    bob, carol = world.enroll("bobby", "Bob"), world.enroll("carol", "Carol")
+    child_id = world.svc.create_linked_room(
+        world.lead["token"], room_id, "Side room", "R", "P", "since_joining", "side-1",
+    )["room_id"]
+    world.ack(world.lead, child_id)
+    for member in (bob, carol):
+        world.svc.join_room(member["token"], child_id)
+    world.svc.archive_room(world.lead["token"], child_id)
+    holders = "SELECT member_id FROM room_control_notices WHERE kind = 'private_room_closed' AND member_id IN (?, ?)"
+    both = (bob["member_id"], carol["member_id"])
+    backup = world.backup()
+    world.svc.revoke_room_visibility(world.sessions["alice"], room_id, "bobby")
+
+    restored, restored_db = world.restore(backup)
+    assert {row[0] for row in _query(restored_db, holders, *both)} == set(both)
+    restored.reconcile_restored_database(ledger_path=world.ledger, require_ledger=True)
+
+    assert _query(restored_db, holders, *both) == [(carol["member_id"],)]
+    restored = Collaboration(restored_db, {}, reconciliation_ledger_path=world.ledger)
+    restored.grant_room_visibility(world.lead["token"], room_id, "bobby")
+    assert _query(restored_db, holders, *both) == [(carol["member_id"],)]

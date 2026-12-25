@@ -683,6 +683,8 @@ def test_a_retried_create_command_returns_the_same_hidden_room(world: World) -> 
     assert first.status_code == 200, first.text
     retry = _command(world, lead, operation_id, parameters)
     assert retry.status_code == 200 and retry.json() == first.json()
+    # The durable receipt is the one every room gets: IDs, and nothing about the list.
+    assert set(first.json()["receipt"]) == {"kind", "room_id", "membership_id"}
     assert world.rows("SELECT COUNT(*) FROM rooms WHERE visible_to_enabled = 1") == [(1,)]
     assert world.rows("SELECT COUNT(*) FROM room_visible_to") == [(2,)]
     # The same operation with a different list is a different request.

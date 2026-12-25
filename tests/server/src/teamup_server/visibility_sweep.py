@@ -323,7 +323,8 @@ def sweep_other_names(world: World, caller: Member, hidden_room_id: str, open_ro
     ]
     for method, path, body in probes:
         status, _, content, _ = _same(world, caller.token, method, path, body, values)
-        assert status != 401, (method, path("<value>"), content)
+        # A malformed request would be refused before the Server looks at the ID.
+        assert status not in (400, 401, 422), (method, path("<value>"), content)
     presence = world.get(caller, "/v1/presence").text
     assert hidden_room_id not in presence
     return len(probes)
@@ -389,22 +390,17 @@ def sweep_server_ids(world: World, caller: Member, ids: dict[str, set[int]]) -> 
         ("events", "POST", "/v1/inbox/{}/complete", None),
         ("events", "POST", "/v1/inbox/{}/wake-attempt",
          lambda v: {"binding_epoch": 1, "action": "reserve", "attempt": 1}),
-        ("events", "POST", "/v1/inbox/ack", lambda v: {"event_ids": [v]}),
-        ("events", "POST", "/v1/inbox/wake-batch", lambda v: {**batch, "event_ids": [v]}),
+        ("events", "POST", "/v1/inbox/ack", lambda v: {"event_ids": [int(v)]}),
+        ("events", "POST", "/v1/inbox/wake-batch", lambda v: {**batch, "event_ids": [int(v)]}),
         ("notices", "POST", "/v1/room-notices/{}/ack", None),
         ("reminders", "POST", "/v1/task-reminders/{}/claim", None),
     ]
     for source, method, path, body in probes:
         for used in ids[source]:
-            answers = []
-            for value in (unused, used):
-                response = world.send(
-                    method, path.format(value), headers={"Authorization": f"Bearer {caller.token}"},
-                    json=body(value) if body else None,
-                )
-                answers.append((response.status_code, response.content.replace(str(value).encode(), b"<id>")))
-            assert answers[0] == answers[1], (path, used, answers)
-            assert answers[1][0] not in (200, 401), (path, used, answers[1])
+            status, _, content, wrote = _same(
+                world, caller.token, method, path.format, body, (str(unused), str(used))
+            )
+            assert status not in (200, 400, 401, 422) and not wrote, (path, used, status, content, wrote)
             compared += 1
     return compared
 

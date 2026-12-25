@@ -9681,19 +9681,7 @@ class Collaboration:
             self._revoke_pending_grants(
                 connection, pending["room_id"], pending["invitee_member_id"], None
             )
-        # A closed child's notice is served without a membership check, so it goes too.
-        connection.execute(
-            """
-            DELETE FROM room_control_notices
-            WHERE kind = 'private_room_closed'
-                AND member_id IN (SELECT member_id FROM members WHERE owner_id = ?1)
-                AND (
-                    room_id = ?2
-                    OR room_id IN (SELECT room_id FROM child_rooms WHERE parent_room_id = ?2)
-                )
-            """,
-            (target_owner, room_id),
-        )
+        self._delete_closed_notices(connection, room_id, target_owner)
         now_text = self._now()
         ledger_seq = self._record_visibility_decision(
             connection, room_id, "visible_to_revoked",
@@ -9717,6 +9705,26 @@ class Collaboration:
             {"change": "revoked", "owner_id": target_owner},
         ))
         return notified
+
+    @staticmethod
+    def _delete_closed_notices(connection: sqlite3.Connection, root_room_id: str, owner_id: str) -> None:
+        """Drop a revoked account's closed-room notices about the root and all its children.
+
+        Such a notice is served without a membership check, so a revoke has to remove it,
+        on the live Server and when a restore replays the revoke.
+        """
+        connection.execute(
+            """
+            DELETE FROM room_control_notices
+            WHERE kind = 'private_room_closed'
+                AND member_id IN (SELECT member_id FROM members WHERE owner_id = ?1)
+                AND (
+                    room_id = ?2
+                    OR room_id IN (SELECT room_id FROM child_rooms WHERE parent_room_id = ?2)
+                )
+            """,
+            (owner_id, root_room_id),
+        )
 
     def _revoke_pending_grants(
         self, connection: sqlite3.Connection, room_id: str, member_id: str, actor: str | None
@@ -11710,6 +11718,7 @@ class Collaboration:
                             """,
                             (now_text, *family, oid),
                         )
+                        self._delete_closed_notices(connection, rid, oid)
                         for stale in connection.execute(
                             f"""
                             SELECT rm.room_id, rm.member_id FROM room_members AS rm
