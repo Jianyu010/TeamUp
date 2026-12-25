@@ -136,8 +136,27 @@ def test_the_database_is_sent_when_the_ledger_cannot_be_read(database, tmp_path)
     assert capture(database, "--ledger", ledger) == ("unreadable", b"")
 
 
-def test_no_ledger_sends_what_was_always_sent(database):
-    assert capture(database) == (None, b"")
+def test_a_database_that_nobody_knows_about_is_never_said_to_have_no_ledger(database, release):
+    assert capture(database) == ("unknown", b"")
+    assert capture(database, "--teamup-server", release()) == ("unknown", b"")
+    assert capture(database, "--teamup-server", release(status=2)) == ("needed", b"")
+
+
+def test_a_server_seen_without_a_ledger_sends_what_was_always_sent(
+    capture_backup, database, host, monkeypatch, capfdbinary
+):
+    host(1, "/r/teamup-server", "--db", database)
+    scratch = database.parent / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(
+        sys, "argv", ["capture", "--source", str(database), "--scratch", str(scratch)]
+    )
+    assert capture_backup.main() == 0
+    sent, receipt = capfdbinary.readouterr()
+    assert receipt.decode() == f"TEAMUP_BACKUP_SHA256 {hashlib.sha256(sent).hexdigest()}\n"
+
+
+def test_the_setting_none_is_an_answer(database):
     assert capture(database, "--ledger", "none") == ("none", b"")
 
 
@@ -198,6 +217,7 @@ def test_the_ledger_is_learned_from_the_running_server(capture_backup, database,
     host(1, "/r/python3.12", "-X", "dev", "-I", "/r/teamup-server", "--db", "server.db",
          "--reconciliation-ledger=old", "--reconciliation-ledger", "ledger.jsonl")
     host(2, "/r/teamup-server", "--db", link)
+    host(10, "/r/python", "-Im", "teamup_server.main", "--db", database)
     host(3, "/r/python", "-m", "teamup_server.main", f"--db={database}")
     # None of these serves the database.
     host(4, "/r/teamup-server", "--db", other, "--reconciliation-ledger", "wrong")
@@ -206,9 +226,11 @@ def test_the_ledger_is_learned_from_the_running_server(capture_backup, database,
     host(7, "/r/python", "-m", "other", "/r/teamup-server", "--db", database)
     host(8, "/r/teamup-server", "--db", tmp_path / "gone.db")
     host(9)
+    host(11, "/r/python", "-c", "from teamup_server.main import main", "--db", database)
 
     found = sorted(capture_backup.running_servers(database), key=lambda item: item[1])
     assert found == [
+        (None, ["/r/python", "-Im", "teamup_server.main"]),
         (None, ["/r/python", "-m", "teamup_server.main"]),
         (tmp_path / "ledger.jsonl", ["/r/python3.12", "-X", "dev", "-I", "/r/teamup-server"]),
         (None, ["/r/teamup-server"]),
@@ -230,7 +252,8 @@ def test_the_setting_and_the_running_servers_must_agree(capture_backup, tmp_path
     one, two = tmp_path / "one", tmp_path / "two"
     link = tmp_path / "link"
     link.symlink_to(one)
-    assert choose(None, []) == (None, None)
+    assert choose(None, []) == (None, "unknown")
+    assert choose("none", []) == (None, None)
     assert choose(None, [None]) == (None, None)
     assert choose(None, [one, link]) == (one, None)
     assert choose("none", [None]) == (None, None)

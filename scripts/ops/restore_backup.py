@@ -148,10 +148,55 @@ def restore_database(
             ) from exc
 
 
+def _publish_windows_ledger(
+    source: Path, destination: Path, expected_digest: str
+) -> None:
+    """The same with the private storage rules of the database restore."""
+    from teamup_server.private_paths import (
+        PrivatePathError,
+        open_windows_parent,
+        open_windows_publish_file,
+        private_identity,
+        private_tempdir,
+        require_windows_private,
+    )
+
+    parent, published = destination.parent, False
+    try:
+        require_windows_private(parent)
+        require_windows_private(source, directory=False)
+        with private_tempdir(parent) as staging:
+            staged = staging / "verified.jsonl"
+            copy_verified_snapshot(source, staged, expected_digest)
+            with staged.open("rb+") as file:
+                os.fsync(file.fileno())
+            with (
+                closing(open_windows_parent(parent)) as guard,
+                closing(open_windows_publish_file(staged, private_identity(staged))) as file,
+            ):
+                guard.verify()
+                try:
+                    file.rename_into(guard, destination.name)
+                except FileExistsError:
+                    raise RestoreError("choose a new ledger destination") from None
+                published = True
+                file.verify()
+                guard.verify()
+    except BaseException as exc:
+        if published:
+            destination.unlink()
+        if isinstance(exc, PrivatePathError):
+            raise _restore_error(exc.category, exc) from None
+        raise
+
+
 def publish_ledger(source: Path, destination: Path, expected_digest: str) -> None:
     """Publish the ledger copy of a backup under a new name, whole or not at all."""
     if not re.fullmatch(r"[0-9a-f]{64}", expected_digest):
         raise RestoreError("SHA-256 must be 64 lowercase hexadecimal characters")
+    if sys.platform == "win32":
+        _publish_windows_ledger(source, destination, expected_digest)
+        return
     parent = destination.parent.resolve(strict=True)
     info = parent.stat()
     if info.st_uid != os.geteuid() or info.st_mode & 0o077:
@@ -214,8 +259,6 @@ def main() -> int:
     ledger_options = (args.ledger, args.ledger_sha256, args.ledger_destination)
     if any(ledger_options) and not all(ledger_options):
         parser.error("--ledger, --ledger-sha256 and --ledger-destination belong together")
-    if args.ledger is not None and sys.platform == "win32":
-        parser.error("the ledger options need a POSIX host")
     stored_ledger = args.snapshot.with_name(f"{args.snapshot.stem}.reconciliation.jsonl")
     if args.ledger is None and stored_ledger.exists():
         print(

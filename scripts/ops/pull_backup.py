@@ -11,6 +11,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from errno import ELOOP
@@ -28,6 +29,7 @@ RECEIPT = re.compile(
     rb"TEAMUP_BACKUP_SHA256 ([0-9a-f]{64})\n"
     rb"(?:TEAMUP_BACKUP_LEDGER ([a-z_]{1,32})(?: ([0-9a-f]{64}) ([0-9]{1,18}))?\n)?"
 )
+UNKNOWN_LEDGER = "unknown"  # Worth a warning; every other problem fails the job.
 LEDGER_PROBLEM = re.compile(r"[a-z_]{1,32}")
 FILE_FIELDS = {"file", "sha256", "size_bytes"}
 MANIFEST = "manifest.json"
@@ -68,8 +70,63 @@ def ledger_problems(entries: dict) -> str:
     return ", ".join(
         f"{source}: {record['ledger']['problem']}"
         for source, record in sorted(entries.items())
-        if "ledger" in record and record["ledger"]["problem"] is not None
+        if "ledger" in record
+        and record["ledger"]["problem"] not in (None, UNKNOWN_LEDGER)
     )
+
+
+def warn_unknown_ledgers(entries: dict) -> None:
+    for source, record in sorted(entries.items()):
+        if record.get("ledger", {}).get("problem") == UNKNOWN_LEDGER:
+            print(
+                f"Warning: it is not known whether {source} uses a reconciliation ledger;"
+                " none was backed up. Set ledger for it in sources.json",
+                file=sys.stderr,
+            )
+
+
+def run_capture(
+    command: list[str], stored, receipt, timeout_seconds: float
+) -> tuple[int, int]:
+    """Run the capture and store its response; return its exit status and full size.
+
+    A disk that fills up does not stop the response: the receipt at its end tells
+    whether the part that found room holds the whole database.
+    """
+    size = 0
+
+    def store(response) -> None:
+        nonlocal size
+        full = False
+        while chunk := response.read(1024 * 1024):
+            size += len(chunk)
+            rest = memoryview(chunk)
+            while rest and not full:
+                try:
+                    rest = rest[os.write(stored.fileno(), rest) :]
+                except OSError:
+                    full = True
+
+    reading, writing = os.pipe()
+    with (
+        os.fdopen(reading, "rb", buffering=0) as response,
+        os.fdopen(writing, "wb") as output,
+    ):
+        reader = threading.Thread(target=store, args=(response,), daemon=True)
+        reader.start()
+        try:
+            result = subprocess.run(
+                command,
+                stdin=subprocess.DEVNULL,
+                stdout=output,
+                stderr=receipt,
+                timeout=timeout_seconds,
+                check=False,
+            )
+        finally:
+            output.close()
+            reader.join()
+    return result.returncode, size
 
 
 @contextmanager
@@ -166,22 +223,18 @@ def receive_snapshot(
         TemporaryFile(dir=staging) as receipt,
     ):
         try:
-            result = subprocess.run(
-                command,
-                stdin=subprocess.DEVNULL,
-                stdout=snapshot,
-                stderr=receipt,
-                timeout=timeout_seconds,
-                check=False,
-            )
+            status, sent = run_capture(command, snapshot, receipt, timeout_seconds)
         except subprocess.TimeoutExpired:
             raise BackupError(f"SSH capture timed out for {source}") from None
-        if result.returncode != 0:
+        if status != 0:
             raise BackupError(f"SSH capture failed for {source}")
 
         receipt.seek(0)
         if not (match := RECEIPT.fullmatch(receipt.read(512))):
             raise BackupError(f"invalid SSH checksum receipt for {source}")
+        stored = os.fstat(snapshot.fileno()).st_size
+        if stored < sent - int(match[4] or 0):
+            raise BackupError(f"no room to store the snapshot of {source}")
         ledger = None
         if match[2] is not None:
             state = match[2].decode("ascii")
@@ -189,12 +242,15 @@ def receive_snapshot(
                 state == "ok" and match[3] is None
             ):
                 raise BackupError(f"invalid SSH checksum receipt for {source}")
-            if match[3] is not None:
+            if match[3] is None:
+                ledger = {"problem": state}
+            elif stored == sent:
                 ledger = split_ledger(
                     staging, source, snapshot, state, match[3].decode("ascii"), int(match[4])
                 )
             else:
-                ledger = {"problem": state}
+                snapshot.truncate(sent - int(match[4]))
+                ledger = {"problem": "not_copied"}
         size = os.fstat(snapshot.fileno()).st_size
         if size == 0:
             raise BackupError(f"empty snapshot received for {source}")
@@ -210,7 +266,12 @@ def receive_snapshot(
 def settle_ledgers(root: Path, receipts: dict) -> None:
     """Drop the answer "none", and notice a ledger that is no longer sent without it."""
     earlier: dict = {}
-    if any("ledger" not in record for record in receipts.values()):
+    silent = [
+        source
+        for source, record in receipts.items()
+        if record.get("ledger", {"problem": UNKNOWN_LEDGER})["problem"] == UNKNOWN_LEDGER
+    ]
+    if silent:
         for stamp, path in list_generations(root):
             try:
                 earlier = read_generation(path, stamp)
@@ -218,8 +279,9 @@ def settle_ledgers(root: Path, receipts: dict) -> None:
             except (BackupError, OSError):
                 continue
     for source, record in receipts.items():
-        if "ledger" not in record:
-            if "ledger" in earlier.get(source, {}):
+        if source in silent:
+            before = earlier.get(source, {}).get("ledger")
+            if before is not None and before["problem"] != UNKNOWN_LEDGER:
                 record["ledger"] = {"problem": "not_sent"}
         elif record["ledger"]["problem"] == "none":
             del record["ledger"]
@@ -435,6 +497,7 @@ def pull(
                 os.rename(destination, staging)
                 raise
 
+        warn_unknown_ledgers(receipts)
         ledger_message = ""
         if problems := ledger_problems(receipts):
             ledger_message = f" Reconciliation ledger failed ({problems})."
@@ -474,6 +537,7 @@ def check(
             raise BackupError("latest generation has a future timestamp")
         if age > max_age_hours:
             raise BackupError("latest generation is stale")
+        warn_unknown_ledgers(entries)
         if problems := ledger_problems(entries):
             raise BackupError(
                 f"latest generation has no usable reconciliation ledger ({problems})"

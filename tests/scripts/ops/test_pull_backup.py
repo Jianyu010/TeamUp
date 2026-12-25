@@ -2,6 +2,7 @@ import fcntl
 import hashlib
 import json
 import os
+import resource
 import shutil
 import stat
 import subprocess
@@ -554,3 +555,59 @@ def test_retention_deletes_a_pair_together_and_prefers_a_complete_one(backup_roo
     kept = {newest, complete, backup_root / generation_name(NOW)}
     assert set(backup_root.iterdir()) == kept, (also_refused, superseded, expired)
     assert (complete / LEDGER_FILE).exists()
+
+
+@pytest.mark.parametrize("room", ["database", "nothing"])
+def test_a_disk_that_fills_up_during_the_transfer_keeps_a_whole_database(
+    backup_root, ssh, monkeypatch, capsys, room
+):
+    database, ledger = b"d" * 200_000, b"l" * 200_000
+    monkeypatch.setitem(SNAPSHOTS, "primary", database)
+    ssh["primary"] = with_ledger(ledger=ledger)
+    before = resource.getrlimit(resource.RLIMIT_FSIZE)
+    limit = 300_000 if room == "database" else 100_000
+    resource.setrlimit(resource.RLIMIT_FSIZE, (limit, before[1]))
+    try:
+        assert run_cli("pull", backup_root) == 1
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, before)
+    error = capsys.readouterr().err
+    if room == "nothing":
+        assert "no room" in error
+        assert list(backup_root.iterdir()) == []
+        return
+    assert "primary: not_copied" in error
+    assert stored_ledger(backup_root) == (2, {"problem": "not_copied"})
+    assert (backup_root / generation_name(NOW) / "primary.sqlite3").read_bytes() == database
+
+
+def test_an_unknown_ledger_warns_and_succeeds(backup_root, ssh, monkeypatch, capsys):
+    ssh["primary"] = with_ledger("unknown", None)
+    for hours in (0, 1):  # The second run has an "unknown" before it, which is no ledger.
+        now = NOW + timedelta(hours=hours)
+        monkeypatch.setattr(pull_backup, "utc_now", lambda now=now: now)
+        assert run_cli("pull", backup_root) == 0
+        assert "not known whether primary uses" in capsys.readouterr().err
+        assert stored_ledger(backup_root, now) == (2, {"problem": "unknown"})
+        assert run_cli("check", backup_root) == 0
+        assert "not known whether primary uses" in capsys.readouterr().err
+
+
+def test_an_unknown_ledger_after_a_known_one_fails(backup_root, ssh, capsys):
+    write_pair(backup_root, NOW - timedelta(hours=1))
+    ssh["primary"] = with_ledger("unknown", None)
+    assert run_cli("pull", backup_root) == 1
+    assert "primary: not_sent" in capsys.readouterr().err
+
+
+def test_a_retention_failure_does_not_hide_the_ledger_problem(
+    backup_root, ssh, monkeypatch, capsys
+):
+    def fail_pruning(*args):
+        raise OSError
+
+    ssh["primary"] = with_ledger("refused")
+    monkeypatch.setattr(pull_backup, "prune_generations", fail_pruning)
+    assert run_cli("pull", backup_root) == 1
+    error = capsys.readouterr().err
+    assert "retention failed" in error and "primary: refused" in error

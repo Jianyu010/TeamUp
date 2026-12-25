@@ -151,6 +151,16 @@ def test_an_account_removed_after_the_snapshot_stays_out_when_only_the_backup_is
     assert churned
     server.stop()
 
+    # Without the setting and the Server, its release still tells that a ledger is missing.
+    scratch = private(ws.path("alone"))
+    alone = subprocess.run(
+        [sys.executable, str(OPS / "capture_backup.py"), "--source", str(database),
+         "--scratch", str(scratch), *options[2:]],
+        env=minimal_env(), capture_output=True, timeout=allow(60), check=False,
+    )
+    if options:
+        assert alone.stderr.endswith(b"\nTEAMUP_BACKUP_LEDGER needed\n"), alone.stderr
+
     # The disk is lost: only the receiver's files are left.
     for path in live.iterdir():
         path.unlink()

@@ -24,7 +24,9 @@ from snapshot_sqlite import snapshot_database
 
 PROCESSES = Path("/proc")
 NO_LEDGER = "none"
+UNKNOWN = "unknown"
 LOCK_WAIT_SECONDS = 30
+MODULE_FLAG = r"-[bBdEhiIOPqRsSuvVx]*m"
 CHUNK = 1024 * 1024
 
 
@@ -40,9 +42,14 @@ def serving_command(argv: list[str]) -> tuple[list[str], list[str]] | None:
     if Path(argv[0]).name != "teamup-server":
         if not re.fullmatch(r"python[0-9.]*t?", Path(argv[0]).name):
             return None
-        while end < len(argv) and argv[end].startswith("-") and argv[end] != "-m":
+        while end < len(argv) and argv[end].startswith("-"):
+            if re.fullmatch(MODULE_FLAG, argv[end]):
+                break
             end += 2 if argv[end] in ("-X", "-W") else 1
-        if argv[end : end + 2] == ["-m", "teamup_server.main"]:
+        # Flags without a value can share one word with -m, as in "-Im".
+        if argv[end + 1 : end + 2] == ["teamup_server.main"] and re.fullmatch(
+            MODULE_FLAG, argv[end]
+        ):
             end += 2
         elif end < len(argv) and Path(argv[end]).name == "teamup-server":
             end += 1
@@ -91,7 +98,12 @@ def running_servers(database: Path) -> list[tuple[Path | None, list[str]]]:
 def choose_ledger(
     setting: str | None, running: list[Path | None]
 ) -> tuple[Path | None, str | None]:
-    """The ledger to copy, and a problem if the setting and the Servers do not agree."""
+    """The ledger to copy, and a problem if the setting and the Servers do not agree.
+
+    Neither of them saying anything is not the same as "no ledger".
+    """
+    if setting is None and not running:
+        return None, UNKNOWN
     in_use = {None if path is None else Path(os.path.realpath(path)) for path in running}
     if setting is None:
         answers = in_use
@@ -190,14 +202,20 @@ def capture(args: argparse.Namespace, staging: Path) -> list[str]:
         problem = copy_ledger(source, copy, deadline) or problem
 
     receipt = [f"TEAMUP_BACKUP_SHA256 {send(snapshot)}"]
+    command = args.teamup_server and [str(args.teamup_server)]
+    if command is None and running:
+        command = running[0][1]
+    if problem == UNKNOWN:
+        # The release refuses an empty ledger for a database that applied decisions.
+        copy.touch(mode=0o600)
+        if restore_test(command, snapshot, copy, deadline) == "refused":
+            problem = "needed"
+        return [*receipt, f"TEAMUP_BACKUP_LEDGER {problem}"]
     if not copy.exists():
         if source is None and problem is None and args.ledger is None:
             return receipt
         return [*receipt, f"TEAMUP_BACKUP_LEDGER {problem or NO_LEDGER}"]
     size, digest = copy.stat().st_size, send(copy)
-    command = args.teamup_server and [str(args.teamup_server)]
-    if command is None and running:
-        command = running[0][1]
     # The snapshot has been sent, so the test may change it instead of a second copy.
     problem = problem or restore_test(command, snapshot, copy, deadline)
     return [*receipt, f"TEAMUP_BACKUP_LEDGER {problem or 'ok'} {digest} {size}"]
