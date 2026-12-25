@@ -19,6 +19,11 @@ UNSUPPORTED = (
     "sent and no room was created or changed. The Server must be upgraded and run with "
     "its reconciliation ledger; ask the person who runs it."
 )
+NOT_CREATED = (
+    "This TeamUp Server does not offer hidden rooms now (room_visibility). It confirmed that "
+    "your earlier request created no room. The Server must be upgraded and run with its "
+    "reconciliation ledger; ask the person who runs it."
+)
 _REASONS = {
     "reconciliation_ledger_required": (
         "This TeamUp Server is running without its reconciliation ledger, so it cannot "
@@ -116,6 +121,11 @@ def _asks_for_an_archive(params: dict) -> bool:
 
 def unsupported() -> ClientError:
     return ClientError("unsupported_capability", UNSUPPORTED)
+
+
+def not_created() -> ClientError:
+    """The Server refused a repeated creation: it has no receipt, so the first one failed too."""
+    return ClientError("unsupported_capability", NOT_CREATED)
 
 
 def offered(capabilities: object) -> bool:
