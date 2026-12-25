@@ -54,5 +54,7 @@ def pytest_ignore_collect(collection_path, config):
     for suite in _OWN_JOB:
         if path == suite or suite in path.parents:
             named = (Path(arg.split("::")[0]).resolve() for arg in config.args)
-            return not any(a == suite or suite in a.parents for a in named)
+            if not any(a == suite or suite in a.parents for a in named):
+                return True
+            break  # False would switch off --ignore and --ignore-glob below the suite
     return None
