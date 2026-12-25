@@ -181,7 +181,6 @@ def test_a_saved_workspace_opened_offline_keeps_its_server_through_a_profile_edi
             assert await destination(desktop) == shown(A)
 
             # A profile edit does not relabel the Workspace on screen, and sign-in is refused.
-            saved = desk.profile.read_text()
             desk.point_at(B)
             assert await destination(desktop) == shown(A)
             desk.online = True
