@@ -239,20 +239,29 @@ TeamUp 不会修复或删除这个文件，它自己的改动也会被回滚：�
 ### 安装备份源命令
 
 1. 将 `snapshot_sqlite.py`、`capture_backup.py` 和 `dispatch_backup.py` 一起安装到 root 所有的目录，例如 `/usr/local/libexec/teamup-backup`。创建专用 SSH 账号，锁定密码，并为其设置一个空的、归 root 所有的主目录。只为这个账号安装备份接收端的公钥。
-2. 将允许访问的备份源写入归 root 所有的 JSON 文件，例如 `/etc/teamup-backup/sources.json`。为每个源名称指定现有数据库所有者和配置中的数据库路径。将示例中的来源名、所有者和路径替换为本地部署的值。
+2. 将允许访问的备份源写入归 root 所有的 JSON 文件，例如 `/etc/teamup-backup/sources.json`。为每个源名称指定现有数据库所有者和配置中的数据库路径。将示例中的来源名、所有者和路径替换为本地部署的值。`ledger` 是 Server 通过 `--reconciliation-ledger` 使用的文件；如果 Server 不带该选项运行，则填写 `"none"`。`teamup_server` 是已安装版本的命令（[详情](#备份对账账本897)）。
 
    ```json
    {
-     "primary": {"owner": "teamup-primary", "database": "/srv/example-teamup/primary.sqlite3"},
-     "secondary": {"owner": "teamup-secondary", "database": "/srv/example-teamup/secondary.sqlite3"}
+     "primary": {
+       "owner": "teamup-primary",
+       "database": "/srv/example-teamup/primary.sqlite3",
+       "ledger": "/srv/example-teamup/primary-reconciliation.jsonl",
+       "teamup_server": "/srv/example-teamup/current/.venv/bin/teamup-server"
+     },
+     "secondary": {
+       "owner": "teamup-secondary",
+       "database": "/srv/example-teamup/secondary.sqlite3",
+       "ledger": "none"
+     }
    }
    ```
 
 3. 在 `authorized_keys` 中给接收端公钥加上 `restrict,command="/usr/bin/python3 /usr/local/libexec/teamup-backup/dispatch_backup.py /etc/teamup-backup/sources.json"` 前缀。为专用账号按备份源逐一设置精确匹配的 sudo 规则，安装前用 `visudo -cf` 检查该文件。此账号只需这些 sudo 规则。
 
    ```sudoers
-   teamup-backup ALL=(teamup-primary) NOPASSWD: NOSETENV: /usr/bin/python3 /usr/local/libexec/teamup-backup/capture_backup.py --source /srv/example-teamup/primary.sqlite3
-   teamup-backup ALL=(teamup-secondary) NOPASSWD: NOSETENV: /usr/bin/python3 /usr/local/libexec/teamup-backup/capture_backup.py --source /srv/example-teamup/secondary.sqlite3
+   teamup-backup ALL=(teamup-primary) NOPASSWD: NOSETENV: /usr/bin/python3 /usr/local/libexec/teamup-backup/capture_backup.py --source /srv/example-teamup/primary.sqlite3 --ledger /srv/example-teamup/primary-reconciliation.jsonl --teamup-server /srv/example-teamup/current/.venv/bin/teamup-server
+   teamup-backup ALL=(teamup-secondary) NOPASSWD: NOSETENV: /usr/bin/python3 /usr/local/libexec/teamup-backup/capture_backup.py --source /srv/example-teamup/secondary.sqlite3 --ledger none
    ```
 
 ### 安装备份接收端
@@ -334,18 +343,7 @@ python3 "$HOME/.local/lib/teamup-backup/restore_backup.py" \
 - 否则任务给出警告并成功，清单中保留 `unknown`。没有设置 `teamup_server` 时，含有这类决策的数据库也只会得到这个结果，因为只有 Server 自己的版本才能判断。其他决策（例如停用账号）不会在数据库中留下这样的标记。
 - 如果上一组备份有账本，接收端会改为报告 `not_sent`，任务失败，直到备份源发送账本或设为 `"none"`。
 
-因此，请为每个来源设置 `ledger`。设为 `"none"` 也会消除警告。
-
-```json
-{
-  "primary": {
-    "owner": "teamup-primary",
-    "database": "/srv/example-teamup/primary.sqlite3",
-    "ledger": "/srv/example-teamup/primary-reconciliation.jsonl",
-    "teamup_server": "/srv/example-teamup/current/.venv/bin/teamup-server"
-  }
-}
-```
+因此，请为每个来源设置 `ledger`。设为 `"none"` 也会消除警告。[示例](#安装备份源命令)中两种写法都有。
 
 `teamup_server` 是已安装版本的命令，用于恢复测试。如果不设置，就使用正在运行的 Server 的命令（前提是能识别它）。每项设置都会给采集命令增加一个参数，因此该来源的精确 sudo 规则必须以相同的参数、按此顺序结尾：`--timeout-seconds N`、`--ledger PATH`、`--teamup-server PATH`。
 

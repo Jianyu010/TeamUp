@@ -311,20 +311,29 @@ The receiver verifies the snapshot digest for each source before publishing one 
 ### Install the source command
 
 1. Install `snapshot_sqlite.py`, `capture_backup.py`, and `dispatch_backup.py` together in a root-owned directory such as `/usr/local/libexec/teamup-backup`. Create a dedicated SSH account with a locked password and an empty, root-owned home. Install only the backup receiver's public key for this account.
-2. Put the allowed sources in a root-owned JSON file such as `/etc/teamup-backup/sources.json`. Each name maps to the existing database owner and configured database path. Replace the sample labels, owners, and paths with those from your own installation.
+2. Put the allowed sources in a root-owned JSON file such as `/etc/teamup-backup/sources.json`. Each name maps to the existing database owner and configured database path. Replace the sample labels, owners, and paths with those from your own installation. `ledger` is the file that the Server gets with `--reconciliation-ledger`, or `"none"` if it runs without that option, and `teamup_server` is the command of the installed release ([details](#backing-up-the-reconciliation-ledger-897)).
 
    ```json
    {
-     "primary": {"owner": "teamup-primary", "database": "/srv/example-teamup/primary.sqlite3"},
-     "secondary": {"owner": "teamup-secondary", "database": "/srv/example-teamup/secondary.sqlite3"}
+     "primary": {
+       "owner": "teamup-primary",
+       "database": "/srv/example-teamup/primary.sqlite3",
+       "ledger": "/srv/example-teamup/primary-reconciliation.jsonl",
+       "teamup_server": "/srv/example-teamup/current/.venv/bin/teamup-server"
+     },
+     "secondary": {
+       "owner": "teamup-secondary",
+       "database": "/srv/example-teamup/secondary.sqlite3",
+       "ledger": "none"
+     }
    }
    ```
 
 3. Prefix the receiver key in `authorized_keys` with `restrict,command="/usr/bin/python3 /usr/local/libexec/teamup-backup/dispatch_backup.py /etc/teamup-backup/sources.json"`. Give the dedicated account one exact sudo rule per source and validate the file with `visudo -cf` before installation. These are the only sudo rules the dedicated backup SSH account needs.
 
    ```sudoers
-   teamup-backup ALL=(teamup-primary) NOPASSWD: NOSETENV: /usr/bin/python3 /usr/local/libexec/teamup-backup/capture_backup.py --source /srv/example-teamup/primary.sqlite3
-   teamup-backup ALL=(teamup-secondary) NOPASSWD: NOSETENV: /usr/bin/python3 /usr/local/libexec/teamup-backup/capture_backup.py --source /srv/example-teamup/secondary.sqlite3
+   teamup-backup ALL=(teamup-primary) NOPASSWD: NOSETENV: /usr/bin/python3 /usr/local/libexec/teamup-backup/capture_backup.py --source /srv/example-teamup/primary.sqlite3 --ledger /srv/example-teamup/primary-reconciliation.jsonl --teamup-server /srv/example-teamup/current/.venv/bin/teamup-server
+   teamup-backup ALL=(teamup-secondary) NOPASSWD: NOSETENV: /usr/bin/python3 /usr/local/libexec/teamup-backup/capture_backup.py --source /srv/example-teamup/secondary.sqlite3 --ledger none
    ```
 
 ### Install the receiver
@@ -406,18 +415,7 @@ If both give an answer, they must agree. If neither does, for example because th
 - Otherwise the job warns and succeeds. The manifest keeps `unknown`. Without `teamup_server` this is also the answer for a database with such decisions, because only the Server's release can tell. Other decisions, such as a disabled account, leave no such mark in the database.
 - If the generation before it had a ledger, the receiver reports `not_sent` instead, and the job fails. It goes on doing so until the source sends a ledger or says `"none"`.
 
-So set `ledger` for every source. `"none"` also ends the warning.
-
-```json
-{
-  "primary": {
-    "owner": "teamup-primary",
-    "database": "/srv/example-teamup/primary.sqlite3",
-    "ledger": "/srv/example-teamup/primary-reconciliation.jsonl",
-    "teamup_server": "/srv/example-teamup/current/.venv/bin/teamup-server"
-  }
-}
-```
+So set `ledger` for every source. `"none"` also ends the warning. The [sample](#install-the-source-command) shows both.
 
 `teamup_server` is the command of the installed release for the restore test. Without it the command of the running Server is used, if that is recognized. Each setting adds an argument to the capture command, so the exact sudo rule of the source must end with the same arguments in this order: `--timeout-seconds N`, `--ledger PATH`, `--teamup-server PATH`.
 
