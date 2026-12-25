@@ -403,8 +403,8 @@ def test_a_locked_database_is_an_error_until_a_commit_succeeds(server, monkeypat
 
     monkeypatch.setattr(core, "_configure", impatient)
     with locked(core):
-        with pytest.raises(sqlite3.OperationalError, match="locked"):
-            core.probe_storage()  # It notices without anybody writing.
+        core.probe_storage()  # It notices without anybody writing.
+        assert core.storage_error() == ("SQLITE_BUSY", 0)
         core._storage_errors.clear()
         for _ in range(2):  # Failed turns are no progress, and the first error counts.
             with pytest.raises(sqlite3.OperationalError):
@@ -505,6 +505,58 @@ def test_an_io_error_is_slow_until_a_commit_succeeds(server):
     assert client.get("/v1/health").json() == {"status": "slow"}
     core.create_account("late", "a sufficiently long password")
     assert client.get("/v1/health").json() == {"status": "ok"}
+
+
+def test_a_health_request_costs_no_write_its_turn_during_a_lock(server):
+    core, _, client = server
+    answers, lock = [], locked(core)
+    lock.__enter__()
+    started = time.monotonic()
+    asking = threading.Thread(target=lambda: answers.append(client.get("/v1/health").json()))
+    asking.start()
+    while core._write_turn is None and core.storage_error() is None:
+        time.sleep(0.001)  # Until the probe has the turn, or has already given up.
+    writing = threading.Thread(
+        target=lambda: answers.append(core.create_account("late", "a sufficiently long password"))
+    )
+    writing.start()
+    time.sleep(max(0, started + 4.6 - time.monotonic()))
+    lock.__exit__(None, None, None)
+    asking.join(WAIT)
+    writing.join(WAIT)
+    assert answers[0] == {"status": "slow"}
+    assert len(answers) == 2  # The write succeeded, although it had to wait.
+
+
+def test_the_probe_passes_on_every_other_error_of_its_write_turn(server, monkeypatch):
+    core, _, _ = server
+    error = sqlite3.OperationalError("disk I/O error")
+    error.sqlite_errorcode = sqlite3.SQLITE_IOERR_LOCK
+
+    def fail():
+        raise error
+
+    monkeypatch.setattr(core, "_wait_for_write_turn", fail)
+    with pytest.raises(sqlite3.OperationalError):
+        core.probe_storage()
+    assert core.storage_error()[0] == "SQLITE_IOERR"
+
+
+def test_a_lock_that_lasts_is_stuck_with_nobody_writing(server, monkeypatch, caplog):
+    core, _, client = server
+    now = [1000.0]
+    for module in (core_module, health_module):
+        monkeypatch.setattr(module, "monotonic", lambda: now[0])
+    with locked(core):
+        assert client.get("/v1/health").json() == {"status": "slow"}
+        now[0] += 29
+        assert client.get("/v1/health").json() == {"status": "slow"}
+        now[0] += 1
+        assert client.get("/v1/health").json() == {"status": "stuck"}
+    assert [r.getMessage() for r in caplog.records if r.name == "teamup_server.health"] == [
+        "Health is slow: storage error (SQLITE_BUSY)",
+        "Health is stuck: storage error (SQLITE_BUSY)",
+    ]
 
 
 def test_the_write_test_gives_a_lock_up_at_once(server):

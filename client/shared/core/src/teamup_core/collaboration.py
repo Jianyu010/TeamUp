@@ -2627,7 +2627,7 @@ _STORAGE_ERRORS = {
 }
 _DATABASE_FULL = "SQLITE_FULL"
 _STORAGE_TEST_BYTES = 64 * 1024
-_STORAGE_TEST_BUSY_MS = 100
+_STORAGE_CHECK_BUSY_MS = 100  # Real writes wait behind the write turn meanwhile.
 
 
 def _open_refusal(error: BaseException) -> str | None:
@@ -4430,7 +4430,7 @@ class Collaboration:
             return False
         with suppress(sqlite3.Error, CollaborationError, OSError):
             with self._transaction(
-                write=True, busy_timeout_ms=_STORAGE_TEST_BUSY_MS
+                write=True, busy_timeout_ms=_STORAGE_CHECK_BUSY_MS
             ) as connection:
                 # New space, because a full database can still change what it has.
                 connection.execute("CREATE TABLE storage_test (content BLOB)")
@@ -4442,7 +4442,10 @@ class Collaboration:
         return False
 
     def probe_storage(self) -> None:
-        """Read, then lock the database for writing, however long that takes. Writes nothing."""
+        """Read, then take a write turn and lock the database. Writes nothing.
+
+        A lock that another process holds is recorded for ``storage_error()`` only.
+        """
         with self._transaction() as connection:
             connection.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone()
         patient = _PATIENT.set(True)
@@ -4455,8 +4458,12 @@ class Collaboration:
                 closing(connection),
             ):
                 # Not `_transaction`, whose room change group writes even when empty.
+                connection.execute(f"PRAGMA busy_timeout = {_STORAGE_CHECK_BUSY_MS}")
                 connection.execute("BEGIN IMMEDIATE")
                 connection.rollback()
+        except sqlite3.Error as error:
+            if not _sqlite_busy(error):
+                raise
         finally:
             _PATIENT.reset(patient)
 

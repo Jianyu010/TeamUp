@@ -128,7 +128,7 @@ The answer needs no sign-in, so it contains that one word and nothing else: no n
 **The probe** takes a worker thread like any request, reads from the database, then takes a write turn and locks the database for writing. It releases both without writing anything, so a Server without traffic stays `ok` and the check causes no writes to disk.
 
 - There is at most one probe at a time, and all callers share it. A finished probe is used again for 5 seconds, so frequent calls cause no extra load.
-- The probe waits for its write turn as long as it takes, like maintenance.
+- The probe waits for its write turn as long as it takes, like maintenance. Once it has the turn, it waits at most 0.1 seconds for a lock that another process holds, so that it does not keep other writes waiting. Not getting the lock is the storage error "locked", as it is for any write, not a failed probe. A lock that is held for a moment can therefore show `slow` for a few seconds.
 - The answer itself needs no worker thread, no database and no slot. It comes within about 1 second, also while the probe is stuck.
 
 **The write test.** After a storage error somebody must write to find out whether it is over. A second maintenance loop does this every 5 seconds, and only while there is an error: it takes 64 KiB of new space in the database, gives it back and commits. It waits at most 0.1 seconds for a lock that another process holds, so it does not keep other writes waiting: not getting the lock is an answer too. Nothing remains in the data. The first test that succeeds can leave the file up to 100 KiB larger, and later writes use that space. A health request never causes such a write.
@@ -160,7 +160,7 @@ The check only reports. Do not let it restart the Server: a restart begins unfin
 
 ## Interfaces of Collaboration
 
-- `probe_storage()` reads, then takes a write turn and SQLite's write lock, and writes nothing. It returns nothing and raises when any of that fails. It can wait as long as another write holds the turn; a stop ends that wait.
+- `probe_storage()` reads, then takes a write turn and SQLite's write lock, and writes nothing. It returns nothing and raises when any of that fails, except when another process holds the lock: that it only records for `storage_error()`. It can wait as long as another write holds the turn; a stop ends that wait.
 - `seconds_since_commit()` returns the seconds since a write was last committed, or `None` if none was. A turn that failed or wrote nothing does not count.
 - `storage_error()` returns SQLite's name of the oldest storage error that is not over yet, and the seconds since then, or `None`. The name is `storage_closed` if the storage guard has closed the storage.
 - `retry_storage()` runs the write test if there is a storage error and does nothing otherwise. It always returns `False`, so it can be scheduled like a maintenance pass, and logs no error, because the health check reports it.
