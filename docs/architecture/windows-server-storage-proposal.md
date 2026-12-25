@@ -135,7 +135,11 @@ nothing.
   (`S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464`), which
   owns the operating system's folders; and the placeholders `CREATOR OWNER`
   (`S-1-3-0`) and `OWNER RIGHTS` (`S-1-3-4`). `CREATOR OWNER` names whoever
-  creates a child, and only a trusted account may create one. `OWNER RIGHTS`
+  creates a child. Below the root of a volume only a trusted account may
+  create one. At the root of a volume others may add a folder, and such an
+  entry then gives them rights to what they create, not to a folder that is
+  already there; every folder on the path is judged by its own owner and
+  entries. `OWNER RIGHTS`
   names the folder's owner, who may rewrite the entries with or without it.
 - **Owner.** The owner of each ancestor must be the account the process runs
   as, `SYSTEM`, `Administrators` or `TrustedInstaller`. An owner may rewrite
@@ -181,11 +185,144 @@ Before the owner and trusted-account rules such a tree passed the ancestor
 check and was reported as `private_path_owner_mismatch`; both categories
 refuse it, and `verify` names the folder and the account.
 
-The root of the drive is never inspected, neither its owner nor its entries.
-This is a known limit: a private root directly under a drive root gets no
-ancestor check at all, and a drive root that lets other accounts delete or
-rename its children is not detected for any path on that drive. An ancestor
-with no DACL is refused:
+**The root of a local volume has a rule of its own**
+([#767](https://github.com/Jianyu010/TeamUp/issues/767)). The root is the last
+ancestor of every path, and it is inspected like the others: its owner, its
+entries, and the refusals below for a missing DACL, an unreadable one and a
+reparse point. For the root directory of a local volume only the list of
+rights differs. The rule for an ancestor cannot be applied to such a root
+unchanged, because Windows itself lets
+ordinary users add to one: the root of the system drive gives Authenticated
+Users "add a subfolder", and Modify on what is created there. The ancestor
+rule would therefore refuse every path on the system drive of every machine.
+The roots of other volumes carry similar entries; the Windows tests print what
+the roots of the machine they run on really carry.
+What has to hold at the root is narrower: nobody outside the trusted accounts
+may move or remove the folder that is already there, or rewrite the root's
+protection.
+
+- **Refused at the root of a volume**, for an account that is not trusted: delete a child
+  (`0x40`), change the entries (`0x40000`) and take ownership (`0x80000`), and
+  so `GENERIC_ALL` and full control, which include them. Delete-a-child on a
+  folder lets its holder rename or delete anything directly in it, whatever
+  the child's own entries say, so the first folder on the path could be moved
+  aside and another put in its place. The other two let their holder grant
+  themselves that right. This is the state of a volume whose root was opened
+  up, for example `Everyone:(OI)(CI)(F)` on a legacy or removable NTFS volume.
+- **Owner.** The same rule as for any ancestor: the account the process runs
+  as, `SYSTEM`, `Administrators` or `TrustedInstaller`. An owner may rewrite
+  the entries whatever they say.
+- **Tolerated at the root of a volume only**: add a file (`0x2`), add a subfolder (`0x4`)
+  and delete (`0x10000`), and so `GENERIC_WRITE` and Modify (`0x1301BF`), which
+  hold no right from the refused list. Adding a name cannot replace a folder
+  that exists, since Windows refuses a second entry with the same name. A
+  folder that another account planted before the private root was made is
+  caught lower down: `provision` creates the root exclusively and fails if
+  the name is taken, and every folder below the drive root is still held to
+  the full ancestor rule (trusted owner, no change right for anyone else) or,
+  for the private root itself, to the owner-only rule. Delete on the root is
+  the right to delete the root folder itself, and Windows does not delete or
+  rename the root directory of a volume.
+- **Which roots these are.** Only a root that Windows itself reports as the
+  mount point of a volume: the root is written with a drive letter, as in
+  `D:\`, and `GetVolumeNameForVolumeMountPointW` returns a volume for it. Any
+  other root is not known to be one that cannot be renamed, so it is held to
+  the full ancestor rule, add and delete rights included. Some of these are an
+  ordinary folder under another name, which a holder of delete can rename: a
+  letter made with `subst` for a folder, a letter mapped to a network share, and a share
+  root such as `\\server\share\`. Others may be a volume written in a form
+  that is not looked up: a root in the `\\?\` form, and the root of a path with
+  no drive letter, such as `\TeamUp\teamup.sqlite3`. And a local volume that is
+  not registered with the Windows Mount Manager, as some disk drivers create,
+  has a letter but no volume name, and gets the stricter rule or is refused:
+  this is a known limit, and was not tested. A `subst` letter for the root of
+  a volume, such as `N:\`, is that root, and Windows reports the volume for
+  it, so the rule for a volume applies. The stricter rule refuses the default entries of a system
+  drive, so a path must name its drive letter in the plain form to be accepted
+  there.
+- **When Windows cannot answer.** Only `ERROR_INVALID_PARAMETER` (87) means
+  that the root is not a mount point, and the full ancestor rule applies. Any
+  other error means that the question was not answered, for example
+  `ERROR_FILE_NOT_FOUND` (2) for a letter that is not in use. The path is then
+  refused as `private_path_acl_unavailable` for that root, as when its DACL
+  cannot be read, and no account is blamed. The effect is also the same as for
+  an unreadable DACL: a command or a start is refused, and a serving Server
+  treats it as a failed storage check, which stays final until restart.
+- **What was observed** on Windows Server 2025 (10.0.26100), elevated and with
+  a filtered token: the call returns a volume for NTFS, ReFS, Dev Drive and
+  FAT32 volumes on a drive letter, and for a `subst` of a volume root. It
+  fails with 87 for a `subst` of a folder or share, a mapped letter and a
+  share. The default roots of NTFS, ReFS and Dev Drive volumes pass the rule
+  above. A FAT32 root has no DACL and is refused as
+  `private_path_acl_unavailable`. The Microsoft documentation lists no error
+  codes for this call, so other releases may differ; an unlisted code refuses.
+- **Everything else is as for an ancestor.** The same trusted accounts, each
+  entry judged alone, a conditional grant counted as a grant, deny entries
+  ignored, an unknown entry type refused, and an inherit-only entry counted
+  like any other. Counting inherit-only entries is stricter than the argument
+  above needs, and no default root carries an inherit-only entry that gives an
+  untrusted account one of the three refused rights, so no exception is made
+  for them.
+
+**Compatibility.** Before this rule the root was never inspected, neither
+its owner nor its entries: a private root directly under a drive root got no
+ancestor check at all, and a root that lets other accounts rename its
+children went unnoticed for every path on the drive. A Server whose storage
+is on a drive with such a root ran before and is refused now, at start-up and
+by `provision`, `verify`, snapshot and restore alike, as
+`private_path_acl_unsafe`. The data is not touched. One real case is a root
+owned by `NETWORK SERVICE` (`S-1-5-20`), an account that many unrelated
+services share: its owner can give itself the right to rename the first
+folder on the path. `teamup-server verify --path <storage root>` names the
+drive root and the account, and its line then begins, for example,
+`private_path_acl_unsafe: folder D:\ is owned by S-1-5-20 (NT AUTHORITY\NETWORK SERVICE)`.
+`icacls D:\` shows the entries, and `(Get-Acl D:\).Owner`, in PowerShell only,
+the owner. The operator's remedies, safest first:
+
+1. Move the storage to a location whose ancestors all pass, such as
+   `%LOCALAPPDATA%\TeamUp-Server`, by the migration steps in the
+   [operator guide](../modules/server-backup.md). This changes nothing for
+   other programs. A deployment with a recorded `artifact_path` cannot be
+   moved yet.
+2. For an untrusted owner, give the root to Administrators from an elevated
+   prompt: `icacls D:\ /setowner *S-1-5-32-544`, or `takeown /F D:\ /A` when
+   that is denied. Both change the root alone, and no entry.
+3. For an entry that gives an untrusted account a refused right, remove the
+   entry, last and with care. `icacls D:\ /remove:g *<SID>` takes away every
+   grant of that account on the root, and the change reaches existing files
+   and folders that inherit from it, so other programs on the drive can lose
+   access. When it is the only entry, as with `Everyone` full control,
+   `icacls` refuses to remove it, because nobody could open the drive
+   afterwards. So trusted access is
+   granted first: full control for `SYSTEM` and `Administrators`, and read and
+   execute for the account the Server runs as, which has to read the owner and
+   entries of the root and does not hold the rights of `Administrators` when it
+   runs unelevated. That read grant is inheritable, so it also reaches what is
+   on the drive, and it is needed only when no remaining entry, such as read
+   for `Users`, already lets that account read the root. The guide gives the commands.
+
+Accounts are given as SIDs, because their names differ between language
+editions of Windows; `icacls` takes a SID with a leading `*`. TeamUp never
+changes the owner or the entries itself.
+
+The same change reaches a Server whose path starts from a root that is not a
+volume: a `subst` or mapped letter, a share, the `\\?\` form, or no drive
+letter at all. That root was not inspected either, and is now refused when it
+gives an untrusted account any right to change a folder. For
+`\TeamUp\teamup.sqlite3` on a default system drive this is always so. The
+remedy is to write the path with the drive letter of its volume, as in
+`C:\TeamUp\teamup.sqlite3`, not to change the entries of the system drive.
+
+Limits that remain. A root that is not a volume is judged as an ordinary
+folder, but the folder behind a `subst` letter or a share, and that folder's
+own ancestors, are not looked up. A volume mounted in a folder is never
+reached, because the mount point is a reparse point and is refused as one. A
+path that is not absolute has no root to inspect and is checked up to its
+first component only, as before. The account the process runs as is read
+once before the walk; if Windows cannot give it, the refusal is
+`private_path_acl_unavailable` and names no folder.
+
+An ancestor, the root included, with no DACL is refused:
 as `private_path_acl_unavailable` when Windows returns no DACL at all, and as
 `private_path_acl_unsafe` when the descriptor says none is present. An
 ancestor that is missing, or whose attributes or DACL cannot be read, is
@@ -209,15 +346,23 @@ a database-opening command, an API response, a maintenance notice or a log
 line carries. `provision` and `verify` add the cause to the category on their
 own standard error when an ancestor is refused: the ancestor folder, and for
 an owner or an entry the account's SID, with its name when
-`LookupAccountSidW` returns one. That call may ask a domain controller about a
+`LookupAccountSidW` returns one, followed by one sentence that gives the
+remedy: another location for the storage first, then a trusted owner, or the
+guide's steps for removing the account's right. When the folder is a root that
+was held to the full ancestor rule because it is not known to be a volume, the
+sentence differs: it says so, asks for a path with the drive letter of a local
+volume, and says not to change the permissions of that root. The entry it
+names may be one that Windows itself puts on every system drive. When Windows
+did not answer whether a root is a volume, the line says so and gives the
+Windows error number. That call may ask a domain controller about a
 domain account, so it is made only while one of these two commands builds its
 error line, never while the Server checks storage. For example
-`private_path_acl_unsafe: folder C:\Data can be changed by S-1-5-4 (NT AUTHORITY\INTERACTIVE)`.
+`private_path_acl_unsafe: folder C:\Data can be changed by S-1-5-4 (NT AUTHORITY\INTERACTIVE). Move the storage to a folder whose parents all pass. Removing that account's right instead can lock others out of the folder; read docs/modules/server-backup.md first.`
 These two commands are run by the operator, at a terminal, on a path the
 operator typed; the folder is a parent of that path, an entry's SID is already
-readable with `icacls <parent>` and the owner with `(Get-Acl <parent>).Owner`,
+readable with `icacls <parent>` and the owner with `(Get-Acl <parent>).Owner` in PowerShell,
 so nothing is disclosed that the operator cannot see. When the Server refuses
-to start with the bare category, `teamup-server verify --path <root>` prints
+to start with the bare category, `teamup-server verify --path <storage root>` prints
 the cause. An untrusted owner is put right with
 `icacls <parent> /setowner <account>`.
 The cause is never stored and never sent to a client. A caller that matches a
@@ -227,11 +372,15 @@ Checks run before every SQLite open, before the first statement, before a write
 begins and immediately before COMMIT inside the rollback scope. A failure rolls
 back; no check after COMMIT may turn a committed write into an error. Sidecars
 are verified before open, and a newly created sidecar must inherit the private
-parent. A sidecar that vanishes or is delete-pending is treated as absent. On a
-volume without POSIX delete semantics, a delete-pending sidecar can still exist
-under its name and make the open fail with access denied; that path fails
-storage closed. This fail-closed behavior is an accepted NTFS assumption, not a
-recovery guarantee.
+parent. A sidecar that vanishes or is delete-pending is treated as absent. A
+sidecar deleted without POSIX delete semantics while another handle still has
+it open stays visible under its name, and opening it fails with access denied
+until that handle closes. The open is retried for at most one second
+(`SIDECAR_RETRY_SECONDS`, [#630](https://github.com/Jianyu010/TeamUp/issues/630)):
+a name that goes away in that time counts as absent, and one that is still
+refused afterwards fails storage closed as `private_path_type`. Any other
+failure to open is not retried. This fail-closed behavior is an accepted NTFS
+assumption, not a recovery guarantee.
 
 ### Held connection while serving
 
