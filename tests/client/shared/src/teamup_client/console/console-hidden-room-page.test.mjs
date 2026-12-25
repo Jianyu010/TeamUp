@@ -110,10 +110,11 @@ async function openConsole(t) {
     const id = /\sid="([^"]+)"/.exec(tag);
     if (id && /\shidden(\s|=|>)/.test(tag)) get(id[1]).hidden = true;
   }
-  const server = {workspace: workspace(), signedOut: false, down: false, requests: []};
-  globalThis.fetch = async (url) => {
+  const server = {workspace: workspace(), signedOut: false, down: false, requests: [], writes: []};
+  globalThis.fetch = async (url, options) => {
     const {pathname, searchParams} = new URL(url);
     if (server.down) throw new TypeError("connection refused");
+    if (options?.method === "POST") server.writes.push([pathname, Object.fromEntries(searchParams), JSON.parse(options.body)]);
     server.requests.push(pathname + (searchParams.get("room") ? "?" + searchParams.get("room") : ""));
     const refused = {state: "sign_in_required", reason: "session_revoked"};
     const answer = server.signedOut ? refused : {
@@ -204,6 +205,29 @@ test("a child room leads to its parent's list", async (t) => {
   assert.equal(c.get("settings-pane-visible-to").hidden, false);
   assert.equal(c.server.requests.filter((path) => path === "/api/room-visible-to?" + HIDDEN).length, 1);
   assert.match(c.get("visible-to-list").textContent, /dana/);
+});
+
+test("a grant and a revoke name the room and the account, and no session", async (t) => {
+  // The signed-in human makes the change. Only the list is read as a member.
+  const c = await openConsole(t);
+  c.server.lists = {state: "ready", can_grant: true, accounts: [
+    {username: "alex", source: "creator", fenced: false}, {username: "dana", source: "grant", fenced: false}]};
+  await c.open(HIDDEN, "visible-to");
+  c.server.writes.length = 0;
+  c.get("visible-to-username").value = "sam";
+  await c.get("visible-to-form").fire("submit");
+  await settle();
+  const labelled = (element) => (element.ariaLabel ?? element.getAttribute?.("aria-label"))?.startsWith("Remove dana") ? element :
+    (element.children ?? []).map(labelled).find(Boolean);
+  const remove = () => labelled(c.get("visible-to-list"));
+  await remove().fire("click");
+  await settle();
+  await remove().fire("click");  // Asked once more.
+  await settle();
+  assert.deepEqual(c.server.writes, [
+    ["/api/room-visible-to/grant", {room: HIDDEN}, {username: "sam"}],
+    ["/api/room-visible-to/revoke", {room: HIDDEN}, {username: "dana"}],
+  ]);
 });
 
 test("the list is not read with a session that has left the room", async (t) => {

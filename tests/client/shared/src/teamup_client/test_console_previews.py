@@ -396,6 +396,9 @@ class PreviewReader:
     def workspace_with_wake_status(self, workspace):
         return workspace
 
+    def for_offline_use(self, room_id, view):
+        return view  # no hidden rooms here
+
     async def verify_console_account(self, **options):
         if self.auth_error:
             raise ClientError(self.auth_error, "Account unavailable")

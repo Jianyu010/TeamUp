@@ -429,6 +429,7 @@ export function roomVisibleTo({get, node, request, subject, nativeShell, availab
     render();
     status.textContent = action === "grant" ? "Letting " + name + " see this room…" : "Removing " + name + "…";
     let result;
+    // No session is sent: the signed-in human makes this change, not the member whose list is shown.
     try { result = await request(listPath + "/" + action, {room: current.room.id}, {body: {username: name}}); } catch {}
     if (ticket !== epoch || !live()) return;
     busy = false;

@@ -50,7 +50,9 @@ class Server:
         return [token for called, token in self.calls if called == path]
 
 
-def console(server, *, own=(), sessions=(OTHER, OWN), secure=True, owner=None, saw=lambda *_: None):
+def console(
+    server, *, own=(), sessions=(OTHER, OWN), secure=True, owner=None, saw=lambda *_: None, remembers=lambda _: True,
+):
     async def account_sessions():
         if isinstance(own, Exception):
             raise own
@@ -69,6 +71,7 @@ def console(server, *, own=(), sessions=(OTHER, OWN), secure=True, owner=None, s
         secure_private=secure, console_retired_sessions=list, console_inactive_read_errors=set,
         console_bindings_pending=lambda: False,
         console_account_sessions=account_sessions, console_account_owner=account_owner, console_saw_hidden_rooms=saw,
+        console_remembers_hidden_room=remembers,
     )
     return ConsoleReader(lambda: listed, server, lifecycle, secure_private=lambda _: secure)
 
@@ -120,6 +123,33 @@ def test_a_hidden_room_that_cannot_be_remembered_is_not_shown(failure):
 
     workspace = asyncio.run(console(Server(), own={OWN}, saw=fail).workspace())
     assert set(rooms(workspace)) == {OPEN} and workspace["directory_available"] is True
+
+
+def test_a_hidden_room_that_a_session_joined_is_remembered_without_the_directory():
+    seen = []
+    asyncio.run(console(Server(joined={"token-a"}), sessions=(OWN,), saw=lambda *told: seen.append(told)).workspace())
+    assert seen == [(OWN, {ROOM})]
+
+
+def refused(*_):
+    raise sqlite3.OperationalError("locked")
+
+
+@pytest.mark.parametrize("remembers", [lambda _: False, refused], ids=["forgotten", "unreadable"])
+def test_nothing_of_a_hidden_room_without_a_mark_is_saved(remembers):
+    """Also for an answer that was on its way while the Client forgot the room."""
+    page = {"state": "ready", "messages": []}
+    marks = SimpleNamespace(answer=lambda _: True)
+    reader = console(Server(joined={"token-a"}), sessions=(OWN,), own={OWN}, remembers=lambda room: marks.answer(room))
+    assert reader.for_offline_use(ROOM, page) is None  # No list named it, so it can be a hidden one.
+    workspace = asyncio.run(reader.workspace())
+    assert set(rooms(workspace)) == {ROOM, OPEN}
+    assert reader.for_offline_use(None, workspace) == workspace
+    assert reader.for_offline_use(ROOM.upper(), page) == page == reader.for_offline_use(OPEN, page)
+    marks.answer = remembers
+    assert set(rooms(workspace)) == {ROOM, OPEN}  # still shown
+    assert set(rooms(reader.for_offline_use(None, workspace))) == {OPEN}
+    assert reader.for_offline_use(ROOM, page) is None and reader.for_offline_use(OPEN, page) == page
 
 
 @pytest.mark.parametrize(("owner", "own"), [

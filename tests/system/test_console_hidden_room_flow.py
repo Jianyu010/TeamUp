@@ -9,6 +9,7 @@ import sqlite3
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
@@ -194,6 +195,7 @@ def test_one_headless_client_keeps_the_directories_of_two_accounts_apart(ws):
             )
             for account, binding in zip(accounts, both.bindings, strict=True)
         ]
+        account_cli(stack.relay.upstream, "create", "third", password=new_secret())
         writers = stack.api.create_room(stack.writer, name="Only the writer", visible_to=[])
         shared = stack.api.create_room(stack.reader, name="Only the reader", visible_to=[])
         joined = stack.api.create_room(stack.writer, name="Joined by the writer's agent", visible_to=[])
@@ -214,6 +216,12 @@ def test_one_headless_client_keeps_the_directories_of_two_accounts_apart(ws):
                     workspace = console.get("/api/workspace")
                     assert {room["id"] for room in workspace.json()["rooms"]} == {found, joined}, account
                     assert kept_away not in workspace.text
+                    # A grant and a revoke act as the saved account, never as a session: the
+                    # other account may change its room, and its session here does not help.
+                    page = Page(console, None)
+                    for action in ("grant", "revoke"):
+                        assert page.change(action, found, "third")[1]["state"] == "ready", (account, action)
+                        assert page.change(action, kept_away, "third") == (404, {"state": "not_found"}), account
             finally:
                 both.stop()
 
@@ -298,6 +306,110 @@ def test_a_listed_room_leaves_the_saved_workspace_although_the_session_that_read
             wait_for(lambda: saved_rooms(client) == {last, ordinary}, timeout=20, what="the revoked room to go")
             stack.api.call("POST", "/v1/members/me/retire", other.token)
             wait_for(lambda: saved_rooms(client) == {ordinary}, timeout=20, what="the account's last session to end")
+        finally:
+            client.stop()
+
+
+PAGES = ("/api/room", "/api/tasks", "/api/task-events")
+
+
+def saved_pages(developer):
+    """Every room page that this profile saved for offline use, as (path, room)."""
+    path = developer.socket_path.with_name(f"{developer.socket_path.name}.console.sqlite3")
+    with closing(sqlite3.connect(path)) as db:
+        rows = db.execute("SELECT path, query FROM views WHERE path != '/api/workspace'").fetchall()
+    return {(path, parse_qs(query)["room"][0]) for path, query in rows}
+
+
+@posix_only
+@pytest.mark.parametrize("directory", [True, False], ids=["directory", "no-directory"])
+@pytest.mark.parametrize("ending", ["revoked", "retired"])
+def test_the_saved_pages_of_a_hidden_room_and_its_child_go_whoever_opened_them(ws, monkeypatch, ending, directory):
+    """Each room is forgotten through its own mark (room-visibility.md#callers).
+
+    The agents join while the Console is open and the Client stops before its next check, so
+    only what the Console read can have marked the rooms. The directory can be out of reach.
+    """
+    with room_sync_stack(ws, desktop=True, server_args=hidden_server_args(ws)) as stack:
+        writer = account_token(stack, stack.writer_account, stack.writer_password)
+        developer = stack.first_reader
+        developer.bindings.append(developer._init_binding(1))
+        config = json.loads(developer.config_path.read_text())
+        config["bindings"] = developer.bindings
+        developer.config_path.write_text(json.dumps(config))
+        binding = developer.bindings[1]
+        second = stack.api.enroll(
+            account_token(stack, stack.account, stack.password), "Second",
+            harness=binding["harness_instance_id"], session=binding["session_key"], token=binding["member_token"],
+        )
+        ordinary = stack.create_room(name="Ordinary")
+        forward = stack.relay.forward
+
+        def without_directory(handler):
+            if urlsplit(handler.path).path == "/v1/room-directory":
+                handler.close_connection = True
+                return
+            forward(handler)
+
+        opened = {}  # room: who opens it
+        with console_listener(developer, desktop=True) as (console, _):
+            grant = sign_in(console, stack)["offline_grant"]
+            live(console, grant)
+            actors = {member.member_id: console_session_id(console, member) for member in (stack.reader, second)}
+            if not directory:
+                monkeypatch.setattr(stack.relay, "forward", without_directory)
+            for number, member in enumerate((stack.reader, second)):
+                root = stack.api.create_room(stack.writer, name=f"Root {number}", visible_to=["reader"])
+                stack.api.read_and_ack_board(stack.writer, root)
+                child = stack.api.call(
+                    "POST", f"/v1/rooms/{root}/children", stack.writer.token,
+                    json={"name": f"Child {number}", "client_request_id": f"child-{number}"},
+                )["room_id"]
+                stack.api.read_and_ack_board(stack.writer, child)
+                # There is no third level that could be left behind.
+                stack.api.call(
+                    "POST", f"/v1/rooms/{child}/children", stack.writer.token,
+                    json={"name": "Deeper", "client_request_id": f"deeper-{number}"}, error="conflict",
+                )
+                for room in (root, child):
+                    stack.api.join(member, room)
+                    stack.api.read_and_ack_board(member, room)
+                    opened[room] = member
+
+            def shown(room):
+                entries = read(console, "/api/workspace", grant)["rooms"]
+                return any(entry["id"] == room and entry["memberships"] for entry in entries)
+
+            for room, member in {**opened, ordinary: stack.reader}.items():
+                task = stack.api.call(
+                    "POST", f"/v1/rooms/{room}/tasks", member.token,
+                    json={"client_task_id": f"task-{room}", "title": "Quiet work"},
+                )["task_id"]
+                wait_for(lambda room=room: shown(room), timeout=12, what="the joined room in the Workspace")
+                session = actors[member.member_id]
+                for path, params in zip(PAGES, (
+                    {"session": session}, {"status": "open"}, {"session": session, "task": task},
+                ), strict=True):
+                    assert read(console, path, grant, room=room, **params)["state"] == "ready", path
+        everything = {(path, room) for path in PAGES for room in (*opened, ordinary)}
+        assert saved_pages(developer) == everything
+        monkeypatch.setattr(stack.relay, "forward", forward)
+        if ending == "revoked":
+            for room, member in reversed(opened.items()):
+                stack.api.call("POST", f"/v1/rooms/{room}/leave", member.token)
+            for root in list(opened)[::2]:
+                stack.api.call(
+                    "POST", f"/v1/account/rooms/{root}/visible-to/revoke", writer, json={"username": "reader"}
+                )
+        else:
+            for member in (stack.reader, second):
+                stack.api.call("POST", "/v1/members/me/retire", member.token)
+        client = developer.start()
+        try:
+            kept = {(path, ordinary) for path in PAGES}
+            wait_for(lambda: not saved_pages(client) & (everything - kept), timeout=20, what="every hidden page to go")
+            assert saved_pages(client) == kept
+            assert saved_rooms(client) == {ordinary}
         finally:
             client.stop()
 

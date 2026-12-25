@@ -98,7 +98,11 @@ class Coordinator:
         session = self.bindings.console_session(session_id)
         if session is None:
             raise ClientError("not_found", "Unknown or unapproved session")
-        self._notices.remember_hidden_rooms(session.scope, room_ids)
+        self._notices.remember_hidden_rooms(session.scope, room_ids - self._notices.hidden_rooms(session.scope))
+
+    def console_remembers_hidden_room(self, room_id: str) -> bool:
+        """Whether some check will forget this room, so that it may be saved for offline use."""
+        return self._notices.remembers_hidden_room(room_id)
 
     async def console_create_hidden_room(self, session_id: str, params: dict) -> dict:
         """Create a hidden root room as one approved session's member (client-console.md)."""

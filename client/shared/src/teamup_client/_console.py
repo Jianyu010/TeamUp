@@ -675,7 +675,7 @@ class ConsoleSession:
             # Publish confirmed room losses before generation verification can suspend a binding.
             candidate, _ = next(iter(retained.values()))
             retained = self.cache.commit_workspace(
-                snapshot, reset=True, owner=self._account, scope=self.remember_scope,
+                reader.for_offline_use(None, snapshot), reset=True, owner=self._account, scope=self.remember_scope,
                 retain=retained, renew=False, recovering=recovering,
             )
             if retained is None:
@@ -717,7 +717,7 @@ class ConsoleSession:
                 self._authority_epoch += 1
         self._scopes = scopes
         committed = self.cache.commit_workspace(
-            snapshot, reset=reset, owner=self._account, scope=self.remember_scope, retain=retained,
+            reader.for_offline_use(None, snapshot), reset=reset, owner=self._account, scope=self.remember_scope, retain=retained,
             recovering=recovering,
         )
         if committed is None:
@@ -1121,7 +1121,11 @@ class ConsoleSession:
                 return self._cached_view(path, query, grant)
             if state == "ready":
                 provenance = self._saved_chat_scope(reader, query, snapshot) if path == "/api/room" else None
-                self.cache.save(path, query, snapshot, chat_scope=provenance)
+                kept = reader.for_offline_use(parse_qs(query).get("room", [None])[0], snapshot)
+                if kept is None:
+                    self.cache.discard(path, query)
+                else:
+                    self.cache.save(path, query, kept, chat_scope=provenance)
             else:
                 self.cache.discard(path, query)
         return snapshot

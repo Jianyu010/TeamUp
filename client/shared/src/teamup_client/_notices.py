@@ -1889,6 +1889,11 @@ class NoticeStore:
             "SELECT room_id FROM room_kinds WHERE binding_scope = ? AND hidden = 1", (scope,)
         )}
 
+    def remembers_hidden_room(self, room_id) -> bool:
+        return self._db.execute(
+            "SELECT 1 FROM room_kinds WHERE room_id = ? AND hidden = 1", (room_id.lower(),)
+        ).fetchone() is not None
+
     def ended_hidden_rooms(self, live_scopes, owner_id) -> dict[str, list[tuple[str, str]]]:
         """The hidden rooms whose session has ended, for one account.
 

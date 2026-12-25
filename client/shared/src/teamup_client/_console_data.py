@@ -345,6 +345,8 @@ class SessionLifecycle(Protocol):
 
     def console_saw_hidden_rooms(self, session_id: str, room_ids: set[str]) -> None: ...
 
+    def console_remembers_hidden_room(self, room_id: str) -> bool: ...
+
     async def console_create_hidden_room(self, session_id: str, params: dict) -> dict: ...
 
     async def console_change_visible_to(self, room_id: str, username: str, *, revoke: bool) -> dict: ...
@@ -407,6 +409,7 @@ class ConsoleReader:
             ConsoleSession, tuple[str, dict[str, _MessageMember]]
         ] = OrderedDict()
         self._version = installed_client_version()
+        self._hidden_by_room: dict[str, bool] = {}  # every room that a list named
         self._room_memberships: dict[
             str, dict[str, tuple[int, int, str | None, str | None]]
         ] = {}
@@ -897,6 +900,7 @@ class ConsoleReader:
         except ClientError as exc:
             description["state"] = exc.code
             return session, description, []
+        self._remembered(session, listing["rooms"])
         return session, description, listing["rooms"]
 
     async def _directory_pages(self, session: ConsoleSession) -> list[dict]:
@@ -937,19 +941,41 @@ class ConsoleReader:
         except (ClientError, OSError):
             return frozenset()  # Unknown: no hidden room is shown from the directory.
 
-    def _remembered(self, session: ConsoleSession, directory: list[dict]) -> bool:
+    def _remembered(self, session: ConsoleSession, rooms: list[dict]) -> bool:
         """Whether the Client will look after every hidden room of this answer.
 
         A listed room can be saved for offline use without anyone joining it, so it is
         remembered before it is shown (room-visibility.md#callers).
         """
-        if hidden := _hidden_rooms.hidden_ids(directory):
-            assert self._lifecycle is not None  # without one, no session is the account's own
+        hidden = _hidden_rooms.hidden_ids(rooms)
+        self._hidden_by_room.update({room["room_id"].lower(): room["room_id"].lower() in hidden for room in rooms})
+        if hidden:
+            if self._lifecycle is None:
+                return False
             try:
                 self._lifecycle.console_saw_hidden_rooms(session.id, hidden)
             except (ClientError, OSError, sqlite3.Error):
                 return False
         return True
+
+    def for_offline_use(self, room_id: str | None, view: dict) -> dict | None:
+        """What of this answer may be saved: of a hidden room only what a check will erase.
+
+        It is asked when the view is saved, so an answer that was on its way while the
+        Client forgot the room does not bring the room back.
+        """
+        if room_id is not None:
+            return view if self._erasable(room_id) else None
+        return {**view, "rooms": [room for room in view["rooms"] if self._erasable(room["id"])]}
+
+    def _erasable(self, room_id: str) -> bool:
+        hidden = self._hidden_by_room.get(room_id.lower())
+        if not hidden:
+            return hidden is False  # No list named the room yet, so it can be a hidden one.
+        try:
+            return self._lifecycle is not None and self._lifecycle.console_remembers_hidden_room(room_id)
+        except (OSError, sqlite3.Error):
+            return False
 
     async def _directory(
         self, candidates: list[ConsoleSession], deadline: float | None
@@ -1885,6 +1911,7 @@ class ConsoleReader:
         try:
             listing = await read("/rooms", {"include_membership": "true"})
             rooms = listing["rooms"]
+            self._remembered(session, rooms)
         except ClientError as exc:
             if sync is not None and access is not None:
                 sync.access_error(access, exc)

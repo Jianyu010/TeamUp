@@ -24,6 +24,7 @@ from tests._env import isolated_client_config
 ROOM = "a1b2c3d4-5e6f-4a7b-8c9d-0e1f2a3b4c5d"  # has letters: it is also compared in upper case
 OTHER = "00000000-0000-4000-8000-000000000004"
 MEMBER = "00000000-0000-4000-8000-000000000009"
+PAGES = ("/api/room", "/api/tasks", "/api/task-events")
 IDENTITY = ("harness", "session-a")
 CAPABILITIES = ("GET", "/sync/capabilities")
 OFFERED = {"version": 1, "commands": [], "task_paging": True, "room_visibility": True}
@@ -815,10 +816,23 @@ def test_a_forgotten_parent_room_leaves_its_child_rooms_without_a_trace_of_it(tm
     save_workspace(socket, [
         {"id": CHILD, "name": "Side room", "parent_room_id": ROOM.upper()}, {"id": ROOM, "name": "Launch plan"}, lunch,
     ])
+    with open_console_cache(socket) as cache:
+        for room in (ROOM, CHILD, OTHER):  # Nothing in a child's pages names the parent.
+            for path in PAGES:
+                cache.save(path, f"room={room}&session=s1", {"state": "ready"})
+
+    def pages():
+        with open_console_cache(socket) as cache:
+            rows = cache._db.execute("SELECT path, query FROM views WHERE path != '/api/workspace'").fetchall()
+        return {(path, query.split("&")[0].removeprefix("room=")) for path, query in rows}
+
+    # One call forgets one room. The child goes through its own mark and its own call.
     forget_saved_room(socket, ROOM)
     assert saved_workspace(socket)["rooms"] == [{"id": CHILD, "name": "Side room"}, lunch]
+    assert pages() == {(path, room) for path in PAGES for room in (CHILD, OTHER)}
     forget_saved_room(socket, CHILD)
     assert saved_workspace(socket)["rooms"] == [lunch]
+    assert pages() == {(path, OTHER) for path in PAGES}
 
 
 def test_a_text_that_names_the_forgotten_room_does_not_cost_the_saved_workspace(tmp_path):
