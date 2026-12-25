@@ -4370,7 +4370,7 @@ class Collaboration:
                 raise CollaborationError("storage_closed")
             yield
         except sqlite3.OperationalError as error:
-            if error.sqlite_errorcode != sqlite3.SQLITE_INTERRUPT:
+            if getattr(error, "sqlite_errorcode", 0) != sqlite3.SQLITE_INTERRUPT:
                 raise
             raise CollaborationError("storage_closed") from None
         finally:
