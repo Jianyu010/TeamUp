@@ -604,10 +604,12 @@ slower first launch shows the usual connecting state until the next poll. The na
 
 A profile can also be created outside the window while the screen is shown, for
 example from a terminal (#831). The setup answer is therefore not kept for good:
-the macOS and Windows (WSL2) hosts reuse it for 10 seconds after the launcher
-gave it, and the first request after that runs the launcher again. Requests that
-arrive together share one launch. The period is longer than the renderer's 5
-second poll, so an answer that came too late for one read still serves the next.
+the macOS and Windows (WSL2) hosts reuse it for 1 second after the launcher gave
+it, for the requests that belong to the same attempt, and the first request after
+that runs the launcher again. Requests that arrive while the launcher runs share
+that launch. A launch that took 6 seconds or longer may have answered too late
+for the read that asked, so its setup answer is reused for 10 seconds. That is
+longer than the renderer's 5 second poll, and the next read still gets it.
 
 The renderer does not poll while the screen is shown, so a window left open
 starts no launcher. It reads `/api/connection` again when the window gets the

@@ -31,11 +31,11 @@ function execFileStub(run) {
   return execFile;
 }
 
-async function start(t, name, platform, replacements) {
+async function start(t, name, platform, replacements, hold = null) {
   const main = resolve(__dirname, "../../../../client", name, "desktop/main.cjs");
   const directory = await mkdtemp(join(tmpdir(), "teamup-first-run-host-"));
   t.after(() => rm(directory, {recursive: true, force: true}));
-  const run = {directory, launches: 0, published: false, now: 1_000_000, helper: [], restarts: 0, errors: []};
+  const run = {directory, hold, launches: 0, published: false, now: 1_000_000, helper: [], restarts: 0, errors: []};
   const launch = () => { run.launches++; if (run.fails) throw new Error("the launcher failed"); if (run.hold) return new Promise(done => run.hold.push(done)); return {stdout: run.published ? address : setupAnswer}; };
   const helper = async input => {
     run.helper.push(input.op);
@@ -131,26 +131,48 @@ async function findsAProfileCreatedElsewhere(t, name, platform, replacements) {
   const setup = async () => (await (await run.send("/api/connection")).json()).state === "setup_required";
   assert.equal(await setup(), true);
   assert.equal(run.launches, 1);
-  // Reads at the renderer's poll interval reuse the answer.
-  run.now += 5000;
-  assert.equal(await setup(), true);
-  assert.equal(run.launches, 1);
-  // Afterwards the launcher is asked again, once for reads that arrive together.
-  run.now += 5000;
+  // Quick focus events share a launch: at most one a second.
+  run.now += 1000;
+  for (let event = 0; event < 5; event++) {
+    assert.equal(await setup(), true);
+    run.now += 199;
+  }
+  assert.equal(run.launches, 2);
+  // So do reads that arrive together.
+  run.now += 1000;
   assert.deepEqual(await Promise.all([setup(), setup(), setup()]), [true, true, true]);
-  assert.equal(run.launches, 2);
-  assert.equal(await setup(), true);
-  assert.equal(run.launches, 2);
-
-  run.published = true;
-  run.now += 10000;
-  assert.equal(await setup(), false);
   assert.equal(run.launches, 3);
+
+  // The next read finds a profile created 2 seconds after an ordinary answer.
+  run.published = true;
+  run.now += 2000;
+  assert.equal(await setup(), false);
+  assert.equal(run.launches, 4);
   // The endpoint that was found is kept.
   run.now += 60000;
   assert.equal(await setup(), false);
-  assert.equal(run.launches, 3);
+  assert.equal(run.launches, 4);
   assert.equal(run.restarts, 0);
+}
+
+// The renderer gives a read up after 6.5 seconds and asks again 5 seconds later:
+// where every launch takes 8 seconds, the first answer must still be there.
+async function slowAnswerServesTheNextPoll(t, name, platform, replacements) {
+  const held = [];
+  const run = await start(t, name, platform, replacements, held);
+  while (!held.length) await new Promise(done => setImmediate(done));
+  run.now += 8000;
+  held[0]({stdout: setupAnswer});
+  run.hold = null;
+  await new Promise(done => setImmediate(done));
+  run.now += 3500;
+  assert.equal((await (await run.send("/api/connection")).json()).state, "setup_required");
+  assert.equal(run.launches, 1);
+  // It is not kept for good.
+  run.published = true;
+  run.now += 6500;
+  assert.notEqual((await (await run.send("/api/connection")).json()).state, "setup_required");
+  assert.equal(run.launches, 2);
 }
 
 // A setup answer or a failure from a launch that has been replaced must not
@@ -234,6 +256,8 @@ const macos = ({load, launch, helper, directory}) => ({
 for (const [label, ...host] of [["WSL", "windows-wsl", "win32", wsl], ["macOS", "macos", "darwin", macos]]) {
   test(`the ${label} host finds a profile created elsewhere without a launch for every read`,
     t => findsAProfileCreatedElsewhere(t, ...host));
+  test(`the ${label} host keeps a setup answer that came too late for the read that asked`,
+    t => slowAnswerServesTheNextPoll(t, ...host));
   test(`the ${label} host asks the launcher at once after profile_exists`,
     t => profileExistsAsksAgain(t, ...host));
   test(`the ${label} host starts the launcher once for the requests of a failed attempt`,

@@ -102,26 +102,31 @@ function resetEndpoint(stale) {
 }
 
 // A profile can be created outside this window while the setup screen is shown
-// (#831), so the launcher's setup answer is reused only this long. It outlasts
-// the renderer's 5 second poll: a late answer still serves the next read.
-const setupReuse = 10000;
+// (#831), so a setup answer, like a failed launch, only serves the requests that
+// belong to the same attempt.
+const attemptReuse = 1000;
+// The renderer waits 6.5 seconds. The answer of a launch this slow may have come
+// too late for it, and is kept beyond the renderer's 5 second poll.
+const slowLaunch = 6000;
+const lateAnswerReuse = 10000;
 let answerExpires = Infinity;
-// A failed launch answers the requests that belong to the same attempt.
-const failureReuse = 1000;
 let failedLaunch;
 
 function getEndpoint() {
   if (preparingUpdate || unconfirmedUpdate) return Promise.resolve(null);
   if (!endpointPromise || performance.now() >= answerExpires) {
+    const started = performance.now();
     const pending = prepareConsole();
     endpointPromise = pending;
     answerExpires = Infinity;
     pending.then(endpoint => {
-      if (endpoint.setupStatus && endpointPromise === pending) answerExpires = performance.now() + setupReuse;
+      if (!endpoint.setupStatus || endpointPromise !== pending) return;
+      const now = performance.now();
+      answerExpires = now + (now - started < slowLaunch ? attemptReuse : lateAnswerReuse);
     }, () => {
       if (endpointPromise !== pending) return;
       failedLaunch = pending;
-      answerExpires = performance.now() + failureReuse;
+      answerExpires = performance.now() + attemptReuse;
     });
   }
   return endpointPromise;
