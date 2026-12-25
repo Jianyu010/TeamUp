@@ -170,6 +170,17 @@ def _note(text):
     _progress_log.write(f"{time.strftime('%H:%M:%S', time.gmtime())} {text}\n")
 
 
+def _dump_stacks_later():
+    faulthandler.dump_traceback_later(STACKS_AFTER_SECONDS, repeat=True, file=_progress_log)
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_exception_interact(node):
+    """pytest itself stops the timer at a failure; the teardown can still hang."""
+    if isinstance(node, pytest.Item) and node.get_closest_marker("scenario") is not None:
+        _dump_stacks_later()
+
+
 @pytest.hookimpl(wrapper=True)
 def pytest_runtest_protocol(item):
     """Log each scenario, and where all threads of this process are when it runs for long.
@@ -181,7 +192,7 @@ def pytest_runtest_protocol(item):
     if mark is None:
         return (yield)
     _note(f"{mark.args[0]} started")
-    faulthandler.dump_traceback_later(STACKS_AFTER_SECONDS, repeat=True, file=_progress_log)
+    _dump_stacks_later()
     started = time.monotonic()
     try:
         return (yield)
