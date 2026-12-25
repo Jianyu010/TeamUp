@@ -135,6 +135,7 @@ class Run:
         deselected: set[str] | None = None,
         suites: set[str] | None = None,
         selection: list[str] | None = None,
+        excluding: bool = False,
     ):
         self.kind, self.paths = kind, paths
         self.ignored = ignored or []
@@ -142,6 +143,8 @@ class Run:
         self.suites = suites or set()
         # The -k and --deselect arguments, which only scripts.ci.deselected_tests applies.
         self.selection = selection or []
+        # Whether the command loads the plugin that deselects the listed Windows exclusions.
+        self.excluding = excluding
 
     def covers(self, file: str, marks: set[str] | frozenset[str] = frozenset()) -> bool:
         """Whether the step runs ``file``, whose every test carries ``marks``."""
@@ -302,6 +305,7 @@ def _pytest(arguments: list[str], suites: set[str]) -> Run | None:
     paths: list[str] = []
     ignored: list[tuple[bool, str]] = []
     selection: list[str] = []
+    excluding = False
     expression, at = "", 0
 
     def value(always: bool) -> str:
@@ -348,11 +352,13 @@ def _pytest(arguments: list[str], suites: set[str]) -> Run | None:
                 expression = text
             elif word[:2] == "-k":
                 selection += ["-k", text]
+            elif word[:2] == "-p" and text == "scripts.ci.windows_pytest":
+                excluding = True
         else:
             path = _path(word)
             if path:
                 paths.append(path)
-    return Run(PYTHON, paths, ignored, _deselected(expression), suites, selection)
+    return Run(PYTHON, paths, ignored, _deselected(expression), suites, selection, excluding)
 
 
 def _node(arguments: list[str], text: str) -> Run:

@@ -120,6 +120,25 @@ def test_what_a_command_leaves_out_by_name_counts_as_deselected(tmp_path, option
     assert deselected_tests.problems(root)[0] == _unlisted("tests/unit/test_mixed.py::test_everywhere")
 
 
+def test_a_listed_windows_exclusion_that_linux_deselects_runs_nowhere(tmp_path):
+    linux = "pytest tests/unit"
+    windows = "pytest -m '' -p scripts.ci.windows_pytest tests/unit"
+    for commands, runs_nowhere in (
+        ([linux, windows], True),
+        ([windows], True),
+        ([linux, windows.replace("windows_pytest", "pytest_outcomes")], False),
+        ([linux, windows, "pytest -m '' tests/unit/test_mixed.py"], False),
+        # A Linux command with the same options for another path does not select it.
+        ([linux, windows, "pytest -m '' tests/other"], True),
+    ):
+        root = _repository(tmp_path, {}, *commands)
+        policy = {"windows_exclusions": {"pytest": {ALIAS: "no-equivalent: x"}}}
+        (root / ".github/ci/policy.json").write_text(json.dumps(policy), encoding="utf-8")
+        (root / "tests/other").mkdir(exist_ok=True)
+        (root / "tests/other/test_plain.py").write_text("def test_plain(): pass\n", encoding="utf-8")
+        assert deselected_tests.problems(root)[0] == (_unlisted(ALIAS) if runs_nowhere else [])
+
+
 def test_an_ignored_file_is_not_collected_for_that_command(tmp_path):
     # The second command would run the marked tests, but it ignores their file.
     other = "pytest -m '' --ignore-glob='tests/unit/test_m*.py' tests/unit"
