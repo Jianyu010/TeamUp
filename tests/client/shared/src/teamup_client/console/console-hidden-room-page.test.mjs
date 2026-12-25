@@ -297,6 +297,8 @@ test("a session whose binding is pending keeps the dialog; one that ended closes
     assert.equal(c.get("hidden-room-dialog").open, true);
     assert.equal(c.get("hidden-room-name").value, "Quiet work");
     assert.equal(c.get("hidden-room-create").disabled, true);
+    assert.match(c.get("hidden-room-connection").textContent,
+      others.length ? /^This session is not ready\. Your entries stay/ : /^TeamUp is not connected\. Your entries stay/);
     c.server.workspace.sessions = [{...session}, ...others];
     delete c.server.workspace.bindings_pending;
     await c.update();

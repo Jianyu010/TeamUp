@@ -125,10 +125,14 @@ export function hiddenRoomDialog({get, node, renderSessionChoices, request, refr
     const ended = !known && !busy && available() && workspace().bindings_pending !== true;
     if (changed || ended) return reset();
     const lost = !available() || !selected();
+    // Another session that is ready shows that only the chosen one is missing.
+    const connected = available() && workspace().sessions.some(({state}) => state === "ready");
+    const reason = !lost ? "" : connected
+      ? "This session is not ready. Your entries stay here, and you can go on when it is ready."
+      : "TeamUp is not connected. Your entries stay here, and you can go on when the connection is back.";
+    if (connection.textContent !== reason) connection.textContent = reason;
     if (lost === paused) return;
     paused = lost;
-    connection.textContent = paused
-      ? "TeamUp is not connected. Your entries stay here, and you can go on when the connection is back." : "";
     render();
   }
   const others = () => accounts.filter((account) => account !== creator?.owner_username);

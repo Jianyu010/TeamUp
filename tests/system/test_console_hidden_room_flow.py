@@ -414,6 +414,38 @@ def test_the_saved_pages_of_a_hidden_room_and_its_child_go_whoever_opened_them(w
             client.stop()
 
 
+@posix_only
+def test_a_room_that_no_list_names_is_answered_and_not_saved(ws):
+    """A closed child is in no list, so a Client that never saw it open has no mark for it."""
+    with room_sync_stack(ws, desktop=True, server_args=hidden_server_args(ws)) as stack:
+        root = stack.api.create_room(stack.writer, name="Root", visible_to=["reader"])
+        stack.api.read_and_ack_board(stack.writer, root)
+        child = stack.api.call(
+            "POST", f"/v1/rooms/{root}/children", stack.writer.token,
+            json={"name": "Closed child", "client_request_id": "child"},
+        )["room_id"]
+        ordinary = stack.create_room(name="Ordinary")
+        tasks = {}
+        for room in (child, ordinary):
+            if room == child:
+                stack.api.read_and_ack_board(stack.writer, room)
+                stack.api.join(stack.reader, room)
+                stack.api.read_and_ack_board(stack.reader, room)
+            tasks[room] = stack.api.call(
+                "POST", f"/v1/rooms/{room}/tasks", stack.writer.token,
+                json={"client_task_id": f"task-{room}", "title": "Quiet work"},
+            )["task_id"]
+        stack.api.call("POST", f"/v1/rooms/{child}/archive", stack.writer.token)
+        with console_listener(stack.first_reader, desktop=True) as (console, _):
+            grant = sign_in(console, stack)["offline_grant"]
+            assert child not in {room["id"] for room in live(console, grant)["rooms"]}
+            session = console_session_id(console, stack.reader)
+            for room, task in tasks.items():
+                answer = read(console, "/api/task-events", grant, session=session, room=room, task=task)
+                assert answer["state"] == "ready", room
+        assert saved_pages(stack.first_reader) == {("/api/task-events", ordinary)}
+
+
 def test_a_grant_on_the_parent_lets_an_account_back_into_a_child_room_but_never_the_own_account(ws):
     """The Server rules that the page's wording rests on (room-visibility.md#removal-and-the-rejoin-fence)."""
     with room_sync_stack(ws, server_args=hidden_server_args(ws)) as stack:
