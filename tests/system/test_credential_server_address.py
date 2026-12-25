@@ -214,13 +214,22 @@ def test_the_owner_keeps_the_members_of_a_server_that_moved(ws, relays):
         async with client.session(thread=agent) as call:
             await call("list_rooms", error="binding_unbound")
             # The Server still holds the session's earlier credential.
-            await call("register", name="Again", description="Again.", error="conflict")
+            refusal = await call("register", name="Again", description="Again.", error="conflict")
+            assert "server-moved" in refusal
+            await call("connect_binding", member_id=seen["member"], error="conflict")
+            assert "server-moved" in await call("list_rooms", error="binding_unbound")
+        row = json.loads(await client.owner("sessions"))["sessions"][0]
+        assert row["withheld"] == {
+            "reason": "other_server_address", "belongs_to": [server.url],
+        }
 
     async def move():
         listed = json.loads(await client.owner("server-moved"))
-        assert listed == {"server": relay.url, "other_addresses": [server.url]}
+        assert listed == {"server": relay.url, "other_addresses": [
+            {"address": server.url, "label": server.url},
+        ]}
         assert json.loads(await client.owner("server-moved", "--from", server.url + "/")) == {
-            "server": relay.url, "from": server.url, "sessions": 1,
+            "server": relay.url, "from": server.url, "sessions": 1, "set_aside": 1,
         }
 
     async def same_member():
@@ -248,4 +257,51 @@ def test_the_owner_keeps_the_members_of_a_server_that_moved(ws, relays):
     configure(client, server_url=server.url)
     client.start()
     run(same_member)
+    client.power_off()
+
+
+@pytest.mark.parametrize("released", [False, True])
+def test_a_move_keeps_a_member_that_joined_at_the_new_address(ws, relays, released):
+    """The earlier credential holds no member, so the newer one is the only way back."""
+    server, client, _ = account_stack(ws, "owner854n")
+    relay = relays(server)
+    agent, other = str(uuid4()), str(uuid4())
+    seen = {}
+
+    async def first():
+        async with client.session(thread=other) as call:
+            await call("register", name="Other", description="Works.")
+        async with client.session(thread=agent) as call:
+            if released:
+                await call("register", name="First", description="Is released.")
+                await call("release_binding")
+            else:
+                await call("list_rooms", error="not_registered")
+
+    async def join():
+        async with client.session(thread=agent) as call:
+            joined = await call("register", name="Joined", description="At the new address.")
+            seen["member"] = joined["member_id"]
+
+    async def move():
+        moved = json.loads(await client.owner("server-moved", "--from", server.url))
+        assert (moved["sessions"], moved["set_aside"]) == (1, 0)  # Only the other session.
+
+    async def works():
+        async with client.session(thread=agent) as call:
+            assert (await call("binding_status"))["bound_member"]["member_id"] == seen["member"]
+            assert (await call("list_rooms"))["rooms"] == []
+        async with client.session(thread=other) as call:
+            assert (await call("list_rooms"))["rooms"] == []
+
+    client.start()
+    run(first)
+    client.power_off()
+    configure(client, server_url=relay.url)
+    client.start()
+    run(join)
+    client.power_off()
+    run(move)
+    client.start()
+    run(works)
     client.power_off()

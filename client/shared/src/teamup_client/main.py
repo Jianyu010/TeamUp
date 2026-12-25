@@ -31,7 +31,7 @@ from teamup_harnesses.kimi import default_kimi_state
 from teamup_harnesses.zcode import default_zcode_state
 
 from . import _headless_renewal
-from ._bindings import BindingManager, move_server, server_addresses
+from ._bindings import BindingManager, server_moved
 from ._config import (
     ConfigError,
     append_install,
@@ -43,7 +43,6 @@ from ._config import (
     read_config,
     read_locked_profile,
     require_workspace_destination,
-    server_origin,
     write_dsh_pin,
 )
 from ._connection import Connection, SSHProvider, SSHSettings, TransportError
@@ -550,20 +549,9 @@ async def _manage_member(args):
 
 def _server_moved(args):
     with locked_config(args.config) as (config, _, _), open_store(config.socket_path) as notices:
-        current = server_addresses(config)[1]
-        known = sorted(notices.known_servers() - {current})
-        if args.source is None:
-            return {"server": current, "other_addresses": known}
-        source = args.source
-        if source not in known:
-            with suppress(ConfigError):
-                source = server_origin(source)
-        if source not in known:
-            raise ConfigError(
-                "This Client has no records of that Server address. "
-                "Run the command without --from to list the addresses it knows."
-            )
-        return {"server": current, "from": source, "sessions": move_server(notices, config, source)}
+        if args.restore:
+            return {"restored": notices.restore_set_aside()}
+        return server_moved(notices, config, args.source)
 
 
 def _storage_failure_detail(exc: OSError | sqlite3.Error) -> str:
@@ -689,7 +677,11 @@ def main(argv=None):
         help="Keep agent members when the same Server has a new address (stop the Client first)",
     )
     moved.add_argument("--config", required=True, type=Path)
-    moved.add_argument("--from", dest="source", metavar="ADDRESS", help="The Server's earlier address")
+    action = moved.add_mutually_exclusive_group()
+    action.add_argument("--from", dest="source", metavar="ADDRESS", help="The Server's earlier address")
+    action.add_argument(
+        "--restore", action="store_true", help="Swap back the bindings that the last move set aside",
+    )
     wake = commands.add_parser(
         "wake", help="Allow mentions to start turns in one session"
     )

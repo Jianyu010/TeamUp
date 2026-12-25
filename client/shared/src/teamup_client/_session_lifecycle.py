@@ -464,6 +464,8 @@ class SessionLifecycle:
                     ),
                 }
             )
+            if session is not None and session.withheld:
+                report[-1]["withheld"] = self.bindings.withheld_report(session)
             if identity in owing:
                 # The Server may still report this session's member as bound.
                 report[-1]["server_release"] = "pending"

@@ -27,7 +27,7 @@ from ._binding_types import (
     TransitionListener,
     WakeTarget,
 )
-from ._config import Binding, ConfigError, owner_key, ticket_grant
+from ._config import Binding, ConfigError, owner_key, server_origin, ticket_grant
 from ._console_data import ConsoleSession
 from ._notices import binding_scope
 from ._protocol import is_integer, is_string, is_uuid
@@ -127,32 +127,91 @@ class Session:
         return self.binding.harness_instance_id, self.binding.session_key
 
 
-def server_addresses(config) -> tuple[str, str, tuple[str, ...]]:
-    """The profile, the address credentials belong to, and other names of that address."""
+@dataclass(frozen=True)
+class ServerAddress:
+    """The address credentials belong to, and other names earlier Clients gave it."""
+
+    key: str
+    label: str
+    aliases: tuple[str, ...] = ()
+
+
+def server_address(config) -> ServerAddress:
     server_socket = getattr(config, "server_socket", None)
-    managed = getattr(config, "managed_ssh", None) is not None
-    profile = (
-        config.remember_scope
-        if managed
-        else hashlib.sha256(f"{config.server_url}\0{server_socket or ''}".encode()).hexdigest()
+    ssh = getattr(config, "managed_ssh", None)
+    if ssh is None:
+        if server_socket is None:
+            return ServerAddress(config.server_url, config.server_url)
+        profile = f"{config.server_url}\0{server_socket}"
+        return ServerAddress(
+            hashlib.sha256(profile.encode()).hexdigest(), f"{config.server_url} via {server_socket}"
+        )
+
+    def key(private, port, identity_file):
+        ssh_settings = replace(ssh, ssh_port=port, identity_file=identity_file)
+        return replace(config, secure_private=private, managed_ssh=ssh_settings).remember_scope
+
+    # Neither the key file, nor the default port written out, nor secure_private names
+    # a Server, but earlier Clients derived the address from all of them.
+    default = ssh.ssh_port in (None, 22)
+    main = key(True, None if default else ssh.ssh_port, None)
+    names = [
+        key(private, port, identity_file)
+        for identity_file in (ssh.identity_file, None)
+        for port in dict.fromkeys((ssh.ssh_port, *((None, 22) if default else ())))
+        for private in (config.secure_private, not config.secure_private)
+    ]
+    label = f"SSH {ssh.host.rpartition('@')[2]}" + ("" if default else f":{ssh.ssh_port}")
+    return ServerAddress(
+        main,
+        f"{label}, Server port {ssh.remote_port}, via {server_socket}",
+        tuple(name for name in dict.fromkeys(names) if name != main),
     )
-    # Managed SSH also derives its profile from secure_private, which names no Server.
-    aliases = (
-        (replace(config, secure_private=not config.secure_private).remember_scope,)
-        if managed
-        else ()
-    )
-    return profile, config.server_url if server_socket is None else profile, aliases
 
 
-def move_server(notices, config, source: str) -> int:
-    """Apply the owner's statement that ``source`` and the configured address are one Server."""
-    return notices.move_server(
-        source,
-        server_addresses(config)[1],
-        [BindingManager._session_binding(row) for row in notices.sessions()],
-        config.bindings,
-    )
+def _stored_credentials(notices):
+    """Every session's own credential that may have been used."""
+    return [
+        BindingManager._session_binding(row) for row in notices.sessions()
+        if row["state"] != "pending"
+    ]
+
+
+def server_moved(notices, config, source: str | None) -> dict:
+    """The owner's statement that ``source`` and the configured address are one Server."""
+    address = server_address(config)
+    others = notices.other_servers(address.key, address.aliases)
+    sessions = _stored_credentials(notices)
+    if source is None:
+        return {
+            "server": address.label,
+            "other_addresses": [
+                {"address": other, "label": notices.server_label(other)} for other in sorted(others)
+            ],
+        }
+    if source not in others:
+        named = [other for other in others if notices.server_label(other) == source]
+        if len(named) == 1:
+            source = named[0]
+        elif not named:
+            with suppress(ConfigError):
+                source = server_origin(source)
+            # An earlier Client may have used an address without naming it in the store.
+            if source == address.key or source not in others and not any(
+                notices.credential_belongs(binding, source)
+                for binding in (*sessions, *config.bindings)
+            ):
+                raise ConfigError(
+                    "This Client has no records of that Server address. "
+                    "Run the command without --from to list the addresses it knows."
+                )
+        else:
+            raise ConfigError("Several addresses have that label. Pass the address instead.")
+    moved, aside = notices.move_server(source, address.key, sessions, config.bindings)
+    return {
+        "server": address.label, "from": notices.server_label(source) or source,
+        "sessions": moved, "set_aside": aside,
+    }
 
 
 PreUnbindHook = Callable[[WakeTarget], Awaitable[None]]
@@ -185,7 +244,19 @@ class BindingManager:
         self.account_owner: str | None = None
         self.registration_token = config.account_token or config.enrollment_key
         self.owner_key = owner_key(config)
-        self.server_profile, self.state_profile, self._server_aliases = server_addresses(config)
+        address = server_address(config)
+        self.server_profile = (
+            config.remember_scope
+            if getattr(config, "managed_ssh", None) is not None
+            else hashlib.sha256(
+                f"{self.server_url}\0{getattr(config, 'server_socket', None) or ''}".encode()
+            ).hexdigest()
+        )
+        self.state_profile, self._server_aliases = address.key, address.aliases
+        notices.settle_address(
+            address.key, address.label, address.aliases,
+            _stored_credentials(notices), config.bindings,
+        )
         self._upstream = upstream
         self._notices = notices
         self._dsh_state = getattr(config, "dsh_state", None)
@@ -361,6 +432,13 @@ class BindingManager:
         """The session as the Client's records have it, without putting it in use."""
         withheld = False
         if saved is not None and saved.get("member_token"):
+            # A credential made to join this Server that no Server ever confirmed: the
+            # session is still withheld, and its next registration uses it again.
+            withheld = (
+                saved["state"] == "bound"
+                and not self._notices.binding_confirmed(saved)
+                and self._own_credential(binding) is None
+            )
             binding = Binding(
                 binding_key=binding.binding_key,
                 member_token=saved["member_token"],
@@ -389,7 +467,7 @@ class BindingManager:
         wake_connected = not withheld
         if saved is not None:
             epoch = int(saved.get("binding_epoch") or 1)
-            wake_connected = bool(saved.get("wake_connected", True))
+            wake_connected = not withheld and bool(saved.get("wake_connected", True))
             if saved["state"] == "unbound":
                 unbound = True
                 member = None
@@ -505,6 +583,15 @@ class BindingManager:
     def member_changed_error() -> ClientError:
         return ClientError(
             "member_identity_changed", "The approved TeamUp member has changed"
+        )
+
+    @staticmethod
+    def moved_error() -> ClientError:
+        return ClientError(
+            "conflict",
+            "This Server already has a member for this session under an earlier credential, so "
+            "it is probably the same Server at a new address. Stop and ask the owner to stop "
+            "the Client and run: teamup-client server-moved --config <path>",
         )
 
     @staticmethod
@@ -974,6 +1061,64 @@ class BindingManager:
             raise unavailable()
         return await self.verify_member(session, self._sync_retirement)
 
+    async def _enroll_withheld(self, session, params, check) -> dict:
+        """Join this Server anew, or stay withheld with the same new credential."""
+        self.reset_unbound_session_for_enroll(session)
+        try:
+            return await self._enroll(session, params, check)
+        except BaseException as exc:
+            if self._notices.binding_member(session.scope) is None:
+                session.unbound = session.withheld = True
+                session.wake_connected = False
+                session.identity_ready.clear()
+            if isinstance(exc, ClientError) and exc.code == "conflict":
+                raise self.moved_error() from None
+            raise
+
+    async def _enroll(self, session, params, check) -> dict:
+        self.require_approved(session)
+        if session.pending_bind is not None:
+            raise unavailable()
+        if not self.registration_token:
+            raise ClientError(
+                "unauthorized", "Sign in to register this binding"
+            )
+        binding = session.binding
+        owner_id = await self.verify_account()
+        self.require_approved(session)
+        body = {
+            **params,
+            "harness_instance_id": binding.harness_instance_id,
+            "session_key": binding.session_key,
+            "member_token": binding.member_token,
+        }
+        try:
+            profile = await self._upstream.request(
+                "POST",
+                "/members",
+                self.registration_token,
+                body={
+                    **body,
+                    "binding_pinned": self.is_static(session.identity),
+                },
+                member_auth=False,
+            )
+        except ClientError as err:
+            if err.code == "member_retired":
+                await check(session)
+            if err.code != "invalid_request":
+                raise
+            # Earlier Servers do not recognize the pin flag. They also
+            # have no takeover route. Upon upgrade they default to pinned.
+            profile = await self._upstream.request(
+                "POST",
+                "/members",
+                self.registration_token,
+                body=body,
+                member_auth=False,
+            )
+        return await self.confirm_member(session, profile, owner_id)
+
     async def register(
         self, session: Session, params: dict, *, passive: bool = False
     ) -> dict:
@@ -985,51 +1130,15 @@ class BindingManager:
                 profile = await self.read_member(session, check)
             except ClientError as exc:
                 if exc.code == "binding_unbound" and not passive:
-                    self.reset_unbound_session_for_enroll(session)
+                    if session.withheld:
+                        profile = await self._enroll_withheld(session, params, check)
+                    else:
+                        self.reset_unbound_session_for_enroll(session)
+                        profile = await self._enroll(session, params, check)
                 elif exc.code not in {"not_registered", "unauthorized"}:
                     raise
-                self.require_approved(session)
-                if session.pending_bind is not None:
-                    raise unavailable()
-                if not self.registration_token:
-                    raise ClientError(
-                        "unauthorized", "Sign in to register this binding"
-                    )
-                binding = session.binding
-                owner_id = await self.verify_account()
-                self.require_approved(session)
-                body = {
-                    **params,
-                    "harness_instance_id": binding.harness_instance_id,
-                    "session_key": binding.session_key,
-                    "member_token": binding.member_token,
-                }
-                try:
-                    profile = await self._upstream.request(
-                        "POST",
-                        "/members",
-                        self.registration_token,
-                        body={
-                            **body,
-                            "binding_pinned": self.is_static(session.identity),
-                        },
-                        member_auth=False,
-                    )
-                except ClientError as err:
-                    if err.code == "member_retired":
-                        await check(session)
-                    if err.code != "invalid_request":
-                        raise
-                    # Earlier Servers do not recognize the pin flag. They also
-                    # have no takeover route. Upon upgrade they default to pinned.
-                    profile = await self._upstream.request(
-                        "POST",
-                        "/members",
-                        self.registration_token,
-                        body=body,
-                        member_auth=False,
-                    )
-                profile = await self.confirm_member(session, profile, owner_id)
+                else:
+                    profile = await self._enroll(session, params, check)
             if (
                 self._watching
                 and not session.workers
@@ -1487,7 +1596,8 @@ class BindingManager:
             return
         if self.is_static(session.identity):
             raise self.unbound_error(session)
-        fresh_token = secrets.token_urlsafe(32)
+        joining = session.withheld
+        fresh_token = session.binding.member_token if joining else secrets.token_urlsafe(32)
         updated_binding = Binding(
             binding_key=session.binding.binding_key,
             member_token=fresh_token,
@@ -1514,7 +1624,10 @@ class BindingManager:
             wake_connected=True,
             state="bound",
         )
-        if self._watching and not session.workers and self._start_session is not None:
+        if (
+            self._watching and not joining and not session.workers
+            and self._start_session is not None
+        ):
             self._start_session(session)
 
     async def binding_status(
@@ -1982,6 +2095,8 @@ class BindingManager:
                     self._clear_intent(session, token)
                 if held is not None:
                     await self._restore_after_rejection(held, sync_retirement, exc)
+                if session.withheld and isinstance(exc, ClientError) and exc.code == "conflict":
+                    raise self.moved_error() from None
                 raise
             epoch = result.get("binding_epoch")
             if result.get("member_id") != target_id or not is_integer(epoch, 1):
@@ -2366,6 +2481,12 @@ class BindingManager:
             return "pending"
         if monotonic() - since < REJECTED_RELEASE_QUIET_SECONDS:
             return "pending"
+        if (
+            saved is not None
+            and not self._notices.binding_confirmed(saved)
+            and self._own_credential(self._session_binding(owed)) is None
+        ):
+            return "pending"  # Only the other address can settle what it holds.
         del self._refused_since[identity]
         self._notices.settle_session_release(profile, identity, token)
         return "none"
@@ -2492,6 +2613,21 @@ class BindingManager:
         if all_senders:
             return {"senders": [], "all_senders": True}
         return {"senders": senders}
+
+    def withheld_report(self, session: Session) -> dict:
+        """Why a session is withheld, for the owner's list. It holds no credential."""
+        static = self.is_static(session.identity)
+        if static:
+            binding = self._static_bindings[session.binding.binding_key]
+        else:
+            binding = self._session_binding(self._notices.session(*session.identity))
+        addresses = self._notices.credential_servers(binding, static) - {
+            self.state_profile, *self._server_aliases,
+        }
+        return {
+            "reason": "other_server_address",
+            "belongs_to": sorted(self._notices.server_label(a) or a for a in addresses),
+        }
 
     # Console Helpers -------------------------------------------------------
 

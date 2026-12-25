@@ -24,6 +24,9 @@ class Notices:
     def session_member_bindings(self, server_profile):
         return {}
 
+    def settle_address(self, *_args):
+        pass
+
     def use_credential(self, binding, _server_url, **_kwargs):
         return binding.member_token
 
