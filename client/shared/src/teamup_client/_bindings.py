@@ -2035,6 +2035,9 @@ class BindingManager:
             and self._on_invalidate_binding is not None
         ):
             self._on_invalidate_binding(session)
+        if state == "rejected":
+            # A session an older Client rejected may not have been looked at yet.
+            self._notices.resolve_upgraded_releases(self._may_hold_binding)
         if not self._notices.decide_session(*identity, state):
             raise ClientError("not_found", "Unknown session")
         # No wait separates this from the store's transaction above.
@@ -2133,12 +2136,10 @@ class BindingManager:
         saved = self._notices.session_member_binding(profile, identity)
         intent = self._notices.pending_bind(profile, identity)
         token = saved["member_token"] if saved is not None else owed["member_token"]
-        if self._holds_no_binding(identity):
-            self._notices.settle_session_release(profile, identity, token)
-            return "none"
         if self.account_token is None:
             return "pending"  # Only a signed-in account may release a binding.
         released = None
+        refused = []  # Credentials the Server refused: a request may still bind them.
         # An interrupted bind may have left its candidate credential bound.
         for credential in dict.fromkeys(
             ([intent[1]] if intent is not None else []) + [token]
@@ -2152,9 +2153,10 @@ class BindingManager:
                 )
             except ClientError as exc:
                 if exc.code == "not_registered" and stands():
+                    refused.append(credential)
                     continue  # Confirmed below before it counts as "nothing bound".
                 return "pending"
-            if not stands():
+            if not stands() or not isinstance(member, dict):
                 return "pending"  # Approved meanwhile: nothing is sent.
             self._refused_since.pop(identity, None)
             member_id, epoch = member.get("member_id"), member.get("binding_epoch")
@@ -2174,9 +2176,10 @@ class BindingManager:
                 # A cooldown, a changed epoch, a refused account token, a member of
                 # another account and an unknown outcome all leave the release owed.
                 return "pending"
-            new_epoch = receipt.get("binding_epoch")
+            new_epoch = receipt.get("binding_epoch") if isinstance(receipt, dict) else None
             if (
                 not stands()
+                or new_epoch is None
                 or receipt.get("member_id") != member_id
                 or receipt.get("released") is not True
                 or not is_integer(new_epoch, 1)
@@ -2197,22 +2200,31 @@ class BindingManager:
                     replace(self._session_binding(owed), member_token=credential),
                 ),
             )
+            # The release is recorded at once. While another credential of the
+            # session is refused, that credential stays on record and the release
+            # stays owed, so the quiet period below covers it too.
             if self._notices.settle_session_release(
-                profile, identity, credential, (member_id, scope, new_epoch)
+                profile,
+                identity,
+                token if token in refused else credential,
+                (member_id, scope, new_epoch, credential),
+                owed=bool(refused),
             ):
                 self._emit(
                     BindingTransition("released", member_id, scope, new_epoch, identity)
                 )
-            return "released"
-        try:
-            # A disabled account makes the Server refuse its members' credentials
-            # too. Asked after those refusals, an accepted account token shows they
-            # meant "no member is bound by this credential".
-            await console_account_owner(self._upstream.request, self.account_token)
-        except ClientError:
-            return "pending"
-        if not stands():
-            return "pending"
+            if not refused:
+                return "released"
+        else:
+            try:
+                # A disabled account makes the Server refuse its members' credentials
+                # too. Asked after those refusals, an accepted account token shows
+                # they meant "no member is bound by this credential".
+                await console_account_owner(self._upstream.request, self.account_token)
+            except ClientError:
+                return "pending"
+            if not stands():
+                return "pending"
         # An enrollment or bind this Client gave up on can still reach the Server
         # and bind a credential that is refused now, so one refusal settles nothing.
         since = self._refused_since.get(identity)
@@ -2227,7 +2239,14 @@ class BindingManager:
 
     async def release_rejected_sessions(self) -> None:
         """Retry every owed release until the Server has none left to make."""
+        def failed(error: Exception) -> None:
+            # The type only: an error text may quote a request.
+            logging.getLogger(__name__).error(
+                "Releasing rejected sessions failed (%s); retrying", type(error).__name__
+            )
+
         delay = REJECTED_RELEASE_RETRY_SECONDS
+        self._release_owed.set()  # A worker that starts always makes a first pass.
         while True:
             await self._release_owed.wait()
             self._release_owed.clear()
@@ -2244,11 +2263,11 @@ class BindingManager:
                         owed = await self.release_rejected(identity) == "pending" or owed
                     except (ClientError, OSError, sqlite3.Error):
                         owed = True
+                    except Exception as error:  # noqa: BLE001 - one session's defect must not starve the others
+                        failed(error)
+                        owed = True
             except Exception as error:  # noqa: BLE001 - the worker outlives a defect in one pass
-                # The type only: an error text may quote a request.
-                logging.getLogger(__name__).error(
-                    "Releasing rejected sessions failed (%s); retrying", type(error).__name__
-                )
+                failed(error)
                 owed = True
             if not owed:
                 delay = REJECTED_RELEASE_RETRY_SECONDS

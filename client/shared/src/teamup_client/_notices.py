@@ -1568,21 +1568,30 @@ class NoticeStore:
                     ),
                 )
 
-    def settle_session_release(self, server_url, identity, token, released=None):
-        """Clear the owed release if this rejection is still the current decision.
+    def settle_session_release(self, server_url, identity, token, released=None, *, owed=False):
+        """Record a release, and clear the owed flag unless ``owed``, for a session
+        whose rejection still owes it. Any other session is left untouched.
 
-        ``released`` is ``(member_id, scope, binding_epoch)`` from the Server's
-        receipt. It is stored as the session's unbound binding in the same
-        transaction, so a later approval cannot resume the released member.
+        ``released`` is ``(member_id, scope, binding_epoch, credential)`` from the
+        Server's receipt. It is stored as the session's unbound binding in the same
+        transaction, so a later approval cannot resume the released member. An
+        unresolved bind is dropped only when its own credential was the one released.
         """
         with self._db:
-            settled = self._db.execute(
-                "UPDATE sessions SET server_release = NULL WHERE harness_instance_id = ? "
-                "AND session_key = ? AND state = 'rejected' AND server_release = 'pending'",
-                identity,
-            ).rowcount == 1
+            condition = (
+                "WHERE harness_instance_id = ? AND session_key = ? "
+                "AND state = 'rejected' AND server_release = 'pending'"
+            )
+            if owed:
+                settled = self._db.execute(
+                    f"SELECT 1 FROM sessions {condition}", identity
+                ).fetchone() is not None
+            else:
+                settled = self._db.execute(
+                    f"UPDATE sessions SET server_release = NULL {condition}", identity
+                ).rowcount == 1
             if settled and released is not None:
-                member_id, scope, binding_epoch = released
+                member_id, scope, binding_epoch, credential = released
                 self._db.execute(
                     """
                     INSERT OR REPLACE INTO session_member_bindings (
@@ -1594,8 +1603,8 @@ class NoticeStore:
                 )
                 self._db.execute(
                     "DELETE FROM pending_member_binds WHERE server_url = ? AND "
-                    "harness_instance_id = ? AND session_key = ?",
-                    (server_url, *identity),
+                    "harness_instance_id = ? AND session_key = ? AND member_token = ?",
+                    (server_url, *identity, credential),
                 )
         return settled
 
