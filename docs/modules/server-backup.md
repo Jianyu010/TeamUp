@@ -419,6 +419,30 @@ Promotion is blocked (nonzero exit) if the ledger is missing, unreadable, corrup
 
 A private closure in the verified ledger takes precedence over a public room in an older snapshot with the same ID. Reconciliation applies private admission and the original closure and production expiry times, including the deadline in the closure notice. Replaying the decision cannot reopen the room or extend that deadline. Each private room has its own closure record. For recoverable closures the ledger stores the trusted account IDs at closure. If an older record omits them and the snapshot was still active, the restored room stays closed without revival authority.
 
+#### Which removals a restore replays
+
+A `membership_revoked` entry ends the one membership that its `membership_id` names. A member who joins again gets a new membership with a new ID, so an old entry says nothing about it (#825). For each entry the restore looks at the membership that the snapshot holds for that room and member:
+
+| The snapshot holds | What the restore does |
+|---|---|
+| no membership | Nothing. A join after the backup is not restored. |
+| the membership that the entry names | Ends it. This includes an entry whose own transaction failed, because the ledger is written first. |
+| another membership, and the entry is proven older than the snapshot | Keeps it. The member had joined again before the backup. |
+| another membership that has an entry of its own | Lets that entry decide. |
+| another membership, without such proof | Ends it and reports the member. The removal may be newer than the backup. |
+
+Proof comes only from the snapshot and the order of the ledger, never from a clock. An entry is older than the snapshot when the snapshot's room log names the ended membership, or when the snapshot already holds the result of that entry or of a later one: a membership that the room log records as ended, a finalized invitation, a hidden-room decision, or an earlier reconciliation. A decision is written to the ledger inside the database transaction that makes it, so everything before an applied entry was decided before it. The ledger format is unchanged, and ledgers written by earlier releases work the same way.
+
+Proof can be missing when the Server ran for a time without `--reconciliation-ledger`, or when the room log was pruned and nothing later was recorded. The output then lists the members in `members_to_check`:
+
+```json
+"members_to_check": [{"room_id": "…", "member_id": "…"}]
+```
+
+These members were removed from the restored room. Look at each one, and invite again those who belong there. The list is printed once: a second run has nothing left to remove, and neither it nor a restore from a later backup of this database removes a member who was invited again.
+
+Disabled accounts and finalized invitations need no such rule. A disabled account's name and ID are never used again, and a new invitation has a new ID.
+
 The backup and restore commands run outside TeamUp Server and Client. Deploy them independently of application releases.
 
 ### Hidden rooms need the ledger (#795)

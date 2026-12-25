@@ -11686,6 +11686,50 @@ class Collaboration:
         ).fetchone() is not None
 
     @staticmethod
+    def _membership_evidence(
+        connection: sqlite3.Connection, entries: list[LedgerEntry]
+    ) -> tuple[int, set[str]]:
+        """What this snapshot proves about the order of its memberships and the ledger.
+
+        Returns the last ledger entry that was certainly written before the snapshot, and
+        the memberships that the room log names. A decision is appended inside the write
+        transaction that makes it, so one entry this database applied puts every earlier
+        entry before the snapshot too. Clocks are not compared.
+        """
+        by_digest = {entry.digest: entry.seq for entry in entries}
+        applied = [
+            *connection.execute("SELECT digest FROM room_visible_to_decisions"),
+            *connection.execute("SELECT ledger_digest FROM reconciliation_attestations"),
+        ]
+        last = max((by_digest.get(row[0], 0) for row in applied), default=0)
+        # Two entries can name one decision: after a failed commit, or when a backup was
+        # served without reconciling it. The first is taken, so nothing newer than the
+        # snapshot counts as older.
+        revoked: dict[object, int] = {}
+        finalized: dict[tuple[object, ...], int] = {}
+        for entry in entries:
+            if entry.kind == "membership_revoked":
+                revoked.setdefault(entry.payload.get("membership_id"), entry.seq)
+            elif entry.kind == "invitation_finalized":
+                key = tuple(entry.payload.get(name) for name in ("invitation_id", "status", "resolved_at"))
+                finalized.setdefault(key, entry.seq)
+        for row in connection.execute(
+            "SELECT invitation_id, status, resolved_at FROM room_invitations WHERE status != 'pending'"
+        ):
+            last = max(last, finalized.get(tuple(row), 0))
+        named: set[str] = set()
+        for row in connection.execute(
+            """
+            SELECT kind, json_extract(detail, '$.membership_id') AS membership_id FROM room_log
+            WHERE kind IN ('member_joined', 'member_left') AND membership_id IS NOT NULL
+            """
+        ):
+            named.add(row["membership_id"])
+            if row["kind"] == "member_left":
+                last = max(last, revoked.get(row["membership_id"], 0))
+        return last, named
+
+    @staticmethod
     def _operator_hidden_mark(connection: sqlite3.Connection, room_id: str) -> dict:
         """Operators keep seeing hidden rooms; every such surface says the room is hidden."""
         return {"visible_to_enabled": True} if _visible_to_enabled(connection, room_id) else {}
@@ -11787,6 +11831,7 @@ class Collaboration:
         applied_closures = 0
         applied_account_disables = 0
         applied_membership_revocations = 0
+        members_to_check: list[dict[str, str]] = []
         applied_invitation_decisions = 0
         applied_credential_revocations = 0
         if not self._ensure_delete_indexes():
@@ -11818,6 +11863,11 @@ class Collaboration:
             # A backup cannot prove a share has not already been spent or revoked.
             connection.execute("UPDATE room_shares SET revoked = 1 WHERE claimed_by IS NULL")
             notified_reconcile: set[str] = set()
+            last_before, named_memberships = self._membership_evidence(connection, entries)
+            revoked_memberships = {
+                entry.payload.get("membership_id")
+                for entry in entries if entry.kind == "membership_revoked"
+            }
             for entry in entries:
                 payload = entry.payload
                 if entry.kind == "private_room_closed":
@@ -11874,6 +11924,25 @@ class Collaboration:
                 elif entry.kind == "membership_revoked":
                     rid = str(payload["room_id"])
                     mid = str(payload["member_id"])
+                    ended = payload.get("membership_id")
+                    held = connection.execute(
+                        "SELECT membership_id FROM room_members WHERE room_id = ? AND member_id = ?",
+                        (rid, mid),
+                    ).fetchone()
+                    if held is None:
+                        continue
+                    if held["membership_id"] != ended:
+                        # The member rejoined before the snapshot, if the recorded membership
+                        # ended before it. Without proof of that the removal may be newer
+                        # than the snapshot, so it is applied and the operator is told.
+                        if (
+                            entry.seq <= last_before
+                            or ended in named_memberships
+                            # This membership has its own entry, which decides about it.
+                            or held["membership_id"] in revoked_memberships
+                        ):
+                            continue
+                        members_to_check.append({"room_id": rid, "member_id": mid})
                     cur = connection.execute(
                         "DELETE FROM room_members WHERE room_id = ? AND member_id = ?",
                         (rid, mid),
@@ -12045,6 +12114,7 @@ class Collaboration:
             "applied_private_closures": applied_closures,
             "applied_account_disables": applied_account_disables,
             "applied_membership_revocations": applied_membership_revocations,
+            "members_to_check": members_to_check,
             "applied_invitation_decisions": applied_invitation_decisions,
             "applied_credential_revocations": applied_credential_revocations,
             "applied_visibility_revocations": applied_visibility_revocations,
