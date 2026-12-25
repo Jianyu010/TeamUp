@@ -418,7 +418,7 @@ If both give an answer, they must agree. If neither does, for example because th
 
 So set `ledger` for every source. `"none"` also ends the warning. The [sample](#install-the-source-command) shows both.
 
-`teamup_server` is the command of the installed release for the restore test. Without it the command of the running Server is used, if that is recognized. A command that was started by its bare name or a relative path is used only if it leads to the program that runs, in directories that no other user can change. Otherwise the test is `untested`. Each setting adds an argument to the capture command, so the exact sudo rule of the source must end with the same arguments in this order: `--timeout-seconds N`, `--ledger PATH`, `--teamup-server PATH`.
+`teamup_server` is the command of the installed release for the restore test. The capture runs no other program for this: what it finds in `/proc` only tells which ledger the running Server uses. A ledger without `teamup_server` is therefore `untested`, and the job fails. Each setting adds an argument to the capture command, so the exact sudo rule of the source must end with the same arguments in this order: `--timeout-seconds N`, `--ledger PATH`, `--teamup-server PATH`.
 
 **If the ledger fails.** The database copy is still published, because it is better than none. The `pull` service then fails, and so do both check services, until a later generation is complete. The manifest and the message name the problem:
 
@@ -429,9 +429,9 @@ So set `ledger` for every source. `"none"` also ends the warning. The [sample](#
 | `incomplete` | The last entry is cut off. The copy holds the whole lines before it. | The Server refuses new decisions in this state. Recover the ledger as described [below](#reconcile-surviving-decisions-before-promotion-316). |
 | `not_copied` | The copy failed, for example because the source's scratch directory or the receiver's disk is full. The receiver publishes the database if there is room for that and the small manifest. | Free space. |
 | `differs` | The setting and the running Server, or two running Servers, name different ledgers. The copy is the one that the running Server uses, if there is just one. | Correct `sources.json` or the service. |
-| `refused` | `reconcile-restore` did not accept the pair. | Restore the pair into a private directory as below. The command prints the reason. |
+| `refused` | `reconcile-restore` ran and said that the ledger is damaged, belongs to another deployment or lacks decisions of the database. | Restore the pair into a private directory as below. The command prints the reason. |
 | `needed` | It is not known which ledger the Server uses, and `reconcile-restore` does not accept the database with an empty one. | Set `ledger` for the source. |
-| `untested` | The restore test could not run or gave no verdict: no `teamup-server` command is known, the command cannot run or ended with an error of its own, or the time was used up. | Set `teamup_server`, or raise `timeout_seconds` together with the receiver's SSH deadline. |
+| `untested` | The restore test could not run or gave no verdict: `teamup_server` is not set, the command cannot run or failed for another reason, such as a full scratch directory, or the time was used up. | Set `teamup_server` for the source and check that the database owner can run it. Free space in the scratch directory, or raise `timeout_seconds` together with the receiver's SSH deadline. |
 | `not_sent` | Earlier generations had a ledger and the source sends none now. | Set `ledger` for the source: the path, or `"none"` if the option was removed. |
 
 The time limit of the source covers the snapshot, the transfer and the restore test together. Retention keeps an older generation of the same day if it has a complete ledger and the newer one does not.
@@ -453,7 +453,7 @@ teamup-server reconcile-restore \
   --ledger /path/to/private-restore/reconciliation.jsonl
 ```
 
-`restore_backup.py` checks both digests first and publishes the database last, so a restored database always has its ledger beside it. Start the Server only after `reconcile-restore` succeeded, with `--reconciliation-ledger` and the restored ledger. On Windows the ledger follows the same [storage privacy rules](#windows-host-492) as the database: both the stored copy and the destination directory must be private to your account.
+`restore_backup.py` checks both digests first and publishes the database last, so a restored database always has its ledger beside it. An interrupted run can leave the ledger alone, never the database alone. Start the Server only after `reconcile-restore` succeeded, with `--reconciliation-ledger` and the restored ledger. On Windows the ledger follows the same [storage privacy rules](#windows-host-492) as the database: both the stored copy and the destination directory must be private to your account.
 
 If the live ledger survived, use it instead: it is newer. Restore the database alone and reconcile with the live file. The command then reminds you that the backup holds a ledger. Decisions made after the ledger copy are lost with the disk, as are database writes made after the snapshot.
 

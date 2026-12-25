@@ -346,7 +346,7 @@ python3 "$HOME/.local/lib/teamup-backup/restore_backup.py" \
 
 因此，请为每个来源设置 `ledger`。设为 `"none"` 也会消除警告。[示例](#安装备份源命令)中两种写法都有。
 
-`teamup_server` 是已安装版本的命令，用于恢复测试。如果不设置，就使用正在运行的 Server 的命令（前提是能识别它）。如果 Server 是用不带路径的命令名或相对路径启动的，只有当它确实指向正在运行的程序，并且所在目录其他用户无法更改时，才会使用；否则测试结果为 `untested`。每项设置都会给采集命令增加一个参数，因此该来源的精确 sudo 规则必须以相同的参数、按此顺序结尾：`--timeout-seconds N`、`--ledger PATH`、`--teamup-server PATH`。
+`teamup_server` 是已安装版本的命令，用于恢复测试。采集命令不会为此运行其他程序：从 `/proc` 读到的内容只用来得知正在运行的 Server 使用哪个账本。因此，有账本而没有设置 `teamup_server` 时，结果为 `untested`，任务失败。每项设置都会给采集命令增加一个参数，因此该来源的精确 sudo 规则必须以相同的参数、按此顺序结尾：`--timeout-seconds N`、`--ledger PATH`、`--teamup-server PATH`。
 
 **账本失败时。** 数据库副本仍会发布，因为有总比没有好。随后 `pull` 服务会失败，两个检查服务也会失败，直到之后有一组完整的备份。清单和错误信息会指出问题：
 
@@ -357,9 +357,9 @@ python3 "$HOME/.local/lib/teamup-backup/restore_backup.py" \
 | `incomplete` | 最后一条记录不完整。副本包含它之前的完整行。 | 此时 Server 会拒绝新的决策。按[下文](#在提升上线前对账回滚后仍须保留的安全决策316)恢复账本。 |
 | `not_copied` | 复制失败，例如备份源的临时目录或接收端的磁盘已满。只要空间足够存放数据库和很小的清单，接收端就会发布数据库。 | 释放空间。 |
 | `differs` | 设置与正在运行的 Server 指向不同的账本，或者两个正在运行的 Server 指向不同的账本。如果正在使用的账本只有一个，副本就是它。 | 更正 `sources.json` 或服务。 |
-| `refused` | `reconcile-restore` 不接受这一对副本。 | 按下文把两者恢复到私有目录，命令会输出原因。 |
+| `refused` | `reconcile-restore` 已运行，并指出账本已损坏、属于另一个部署，或缺少数据库中的决策。 | 按下文把两者恢复到私有目录，命令会输出原因。 |
 | `needed` | 不知道 Server 使用哪个账本，而 `reconcile-restore` 不接受该数据库配空账本。 | 为该来源设置 `ledger`。 |
-| `untested` | 恢复测试无法运行或没有得出结论：不知道 `teamup-server` 命令，命令无法运行或自身出错退出，或者时间已用完。 | 设置 `teamup_server`，或同时调高 `timeout_seconds` 和接收端的 SSH 时限。 |
+| `untested` | 恢复测试无法运行或没有得出结论：没有设置 `teamup_server`，命令无法运行或因其他原因失败（例如临时目录已满），或者时间已用完。 | 为该来源设置 `teamup_server`，并确认数据库所有者能运行它。释放临时目录的空间，或同时调高 `timeout_seconds` 和接收端的 SSH 时限。 |
 | `not_sent` | 之前的备份有账本，而备份源现在没有发送。 | 为该来源设置 `ledger`：填写路径；如果已去掉该选项，则填写 `"none"`。 |
 
 备份源的时限同时涵盖快照、传输和恢复测试。如果同一天较新的一组备份账本不完整，而较旧的一组完整，保留策略会留下较旧的一组。
@@ -381,7 +381,7 @@ teamup-server reconcile-restore \
   --ledger /path/to/private-restore/reconciliation.jsonl
 ```
 
-`restore_backup.py` 先核对两个摘要，最后才发布数据库，因此恢复出的数据库旁边一定有它的账本。只有在 `reconcile-restore` 成功后才能启动 Server，并用 `--reconciliation-ledger` 指向恢复出的账本。在 Windows 上，账本与数据库遵守同样的[存储隐私规则](#windows-主机492)：保存的副本和目标目录都必须仅限你的账户访问。
+`restore_backup.py` 先核对两个摘要，最后才发布数据库，因此恢复出的数据库旁边一定有它的账本。中断的运行可能只留下账本，但绝不会只留下数据库。只有在 `reconcile-restore` 成功后才能启动 Server，并用 `--reconciliation-ledger` 指向恢复出的账本。在 Windows 上，账本与数据库遵守同样的[存储隐私规则](#windows-主机492)：保存的副本和目标目录都必须仅限你的账户访问。
 
 如果正在使用的账本仍然完好，请改用它，因为它更新。只恢复数据库，再用该账本对账。此时命令会提醒你备份中有一份账本。账本副本之后做出的决策会随磁盘丢失，快照之后的数据库写入也是如此。
 
