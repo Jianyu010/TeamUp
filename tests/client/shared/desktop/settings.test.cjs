@@ -784,15 +784,17 @@ test("alternatives names the other saved connections with the transport the Clie
   }
 });
 
-test("alternatives offers nothing when the Client cannot describe the saved connections", async t => {
+test("alternatives tells a helper that failed from one that offers nothing", async t => {
   const providers = [{id: "https", mode: "native", fields: [{id: "url"}]}];
-  for (const summary of [
-    () => ({error: "invalid_configuration"}),            // a helper that predates the operation
-    () => ({error: "unavailable"}),
-    () => { throw new Error("the helper could not be run"); },
-    () => ({destinations: []}),                            // not one answer per path
-    () => ({destinations: "ssh"}),
-    () => null,
+  const failed = {error: "unavailable"};
+  for (const [summary, expected] of [
+    [() => ({error: "invalid_configuration"}), {alternatives: []}],  // it predates the operation
+    [() => ({error: "unavailable"}), failed],
+    [() => ({error: "invalid_request"}), failed],
+    [() => { throw new Error("the helper could not be run"); }, failed],
+    [() => ({destinations: []}), failed],                            // not one answer per path
+    [() => ({destinations: "ssh"}), failed],
+    [() => null, failed],
   ]) {
     const {send, open} = await fixture(t, {
       invoke: async input => input.op === "describe" ? {providers}
@@ -800,7 +802,7 @@ test("alternatives offers nothing when the Client cannot describe the saved conn
     });
     assert.equal((await send({op: "save", name: "Work", provider: "https", fields: {url: "https://x.example"}})).state,
       "switching");
-    assert.deepEqual(await (await open()).send({op: "alternatives"}), {alternatives: []});
+    assert.deepEqual(await (await open()).send({op: "alternatives"}), expected);
   }
   // With nothing else saved, and on a host without connection types, the helper is not run.
   for (const overrides of [{}, {noConnectionTypes: true}]) {
@@ -808,6 +810,56 @@ test("alternatives offers nothing when the Client cannot describe the saved conn
     calls.length = 0;
     assert.deepEqual(await send({op: "alternatives"}), {alternatives: []});
     assert.deepEqual(calls, []);
+  }
+});
+
+test("a helper that fails once keeps the offer on the page, which asks again 30 seconds later", async t => {
+  // The page's own modules against this bridge; only the helper process is replaced.
+  const modules = "../../../../client/shared/src/teamup_client/console/";
+  const {destinationPanel} = await import(modules + "console-destination.mjs");
+  const {connectionAlternatives} = await import(modules + "console-settings.mjs");
+  let summary = "works", asked = 0;
+  const {send, open} = await fixture(t, {invoke: async input => {
+    if (input.op === "describe") return {providers: [{id: "https", mode: "native", fields: [{id: "url"}]}]};
+    if (input.op !== "summary") return {state: "ready"};
+    asked++;
+    if (summary === "cannot run") throw new Error("spawn failed");
+    if (summary === "fails") return {error: "unavailable"};
+    return {destinations: input.configs.map(() => sshOriginal)};
+  }});
+  await send({op: "save", name: "Work", provider: "https", fields: {url: "https://team.example.com"}});
+  const {settings} = await open();
+  t.mock.method(globalThis, "fetch", (url, options) => settings.handle(Object.assign(
+    new Request("teamup://console" + url, options), {initiatorOrigin: "teamup://console"})));
+  const element = () => ({textContent: "", children: [], setAttribute() {}, removeAttribute() {}, addEventListener() {},
+    append() {}, replaceChildren(...nodes) { this.children = nodes; }});
+  const actions = element();
+  let now = 0;
+  const failed = {destination: {transport: "https", origin: "https://team.example.com"}, failure: "connection_failed"};
+  const view = destinationPanel({
+    read: async () => failed, create: element, observe() {}, root: element(), group: element(), button: element(),
+    panel: element(), status: element(),
+    problem: {notice: element(), message: element(), actions, note: element(), result: element(), now: () => now,
+      alternatives: connectionAlternatives, select: async () => {}},
+  });
+  const settle = () => new Promise(resolve => setTimeout(resolve, 5));
+  const offered = () => actions.children.map(child => child.textContent);
+  const poll = async at => { now = at; await view.refresh(); await settle(); return asked; };
+  const offer = ["Switch this window to \u201cOriginal TeamUp profile\u201d (SSH)"];
+  await settle();
+  assert.deepEqual(offered(), offer);
+  for (const failure of ["cannot run", "fails"]) {
+    summary = failure;
+    const before = asked, start = now;
+    view.refreshOffers();
+    await settle();
+    assert.equal(asked, before + 1);
+    assert.deepEqual(offered(), offer, "one failure does not remove the offer");
+    assert.equal(await poll(start + 29_999), before + 1);
+    summary = "works";
+    assert.equal(await poll(start + 30_000), before + 2);
+    assert.deepEqual(offered(), offer);
+    assert.equal(await poll(start + 90_000), before + 2);
   }
 });
 

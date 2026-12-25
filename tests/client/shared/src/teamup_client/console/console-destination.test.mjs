@@ -657,11 +657,45 @@ test("a failed read of the saved connections is repeated by a later poll, not by
   const offer = ["Switch this window to \u201cOffice SSH\u201d (SSH)", "Open Settings"];
   assert.deepEqual(fx.labels(), offer);
   assert.equal(await poll(900_000), 3);
+  // An older read that fails after a newer one was answered asks for no repeat.
+  let refuse;
+  fails = false;
+  const answers = [new Promise((_, reject) => { refuse = reject; }), [OFFICE]];
+  const fy = noticeFixture({first: outage("connection_failed"), alternatives: () => answers.shift()});
+  await fy.settle();
+  fy.view.refreshOffers();
+  await fy.settle();
+  refuse(new Error("unavailable"));
+  await fy.settle();
+  fy.clock.now = 900_000;
+  await fy.answer(outage("connection_failed"));
+  assert.equal(fy.asked.length, 2);
+  assert.deepEqual(fy.labels(), offer);
   // An error after Settings closed keeps the offer that is on screen.
   fails = true;
   fx.view.refreshOffers();
   await fx.settle();
   assert.deepEqual(fx.labels(), offer);
+});
+
+test("reading the offers again clears the line about an earlier refused switch, not a running one", async () => {
+  const fx = noticeFixture({first: outage("connection_failed"), alternatives: [OFFICE]});
+  await fx.settle();
+  const refuse = fx.holdSelect();
+  await fx.click("Switch this window to \u201cOffice SSH\u201d (SSH)");
+  const running = fx.result.textContent;
+  assert.match(running, /^Opening /);
+  fx.view.refreshOffers();
+  await fx.settle();
+  assert.equal(fx.result.textContent, running);
+  refuse("unavailable");
+  await fx.settle();
+  assert.match(fx.result.textContent, /could not switch/);
+  await fx.answer(outage("connection_failed"));
+  assert.match(fx.result.textContent, /could not switch/, "a poll keeps it");
+  fx.view.refreshOffers();
+  await fx.settle();
+  assert.equal(fx.result.textContent, "");
 });
 
 test("a new offer keeps the keyboard focus in the notice", async () => {

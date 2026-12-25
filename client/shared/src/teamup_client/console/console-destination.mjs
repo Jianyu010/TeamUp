@@ -208,11 +208,14 @@ function problemNotice({
   async function ask() {
     const current = ++request;
     retryAt = Infinity;
+    // What an earlier click led to is old news now, unless it is still under way.
+    if (!busy) outcome = "";
+    draw();
     let saved;
     try {
       saved = await alternatives();
     } catch {
-      // Any error means no new offer.
+      // Nothing is known about the connections: what is on screen stays.
       if (current === request) retryAt = now() + RETRY_MS;
       return;
     }

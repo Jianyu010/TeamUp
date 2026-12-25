@@ -198,11 +198,12 @@ async function createSettings({base, directory, namespace = "", storage, invoke,
       const others = noConnectionTypes ? [] :
         [original, ...catalog.profiles].filter(p => p !== current && !unsupported(p) && typeof p.config === "string");
       if (!others.length) return {alternatives: []};
-      let destinations;
-      try {
-        ({destinations} = await invoke({op: "summary", configs: others.map(p => p.config)}));
-      } catch { /* A helper that cannot run offers nothing. */ }
-      if (!Array.isArray(destinations) || destinations.length !== others.length) return {alternatives: []};
+      // A helper that cannot run rejects, which `handle` answers as an error.
+      const result = await invoke({op: "summary", configs: others.map(p => p.config)});
+      // How a helper that predates the operation refuses it.
+      if (result?.error === "invalid_configuration") return {alternatives: []};
+      const destinations = result?.destinations;
+      if (!Array.isArray(destinations) || destinations.length !== others.length) return {error: "unavailable"};
       return {alternatives: others.flatMap(({id, name}, index) => {
         const transport = destinationView(destinations[index])?.transport;
         const shown = profileDisplayName(name);

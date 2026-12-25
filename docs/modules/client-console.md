@@ -1301,8 +1301,11 @@ they saw before. Which send failures count as `not_sent` or `outcome_unknown`
    the Server and that failed with a class: a sign-in attempt, the saved-account
    check, or the account check behind Workspace reads and writes. A later
    exchange of those kinds that succeeds, or that the Server answers with a
-   TeamUp refusal, removes it, provided that it was with the same destination
-   and began no earlier than the exchange that failed. After a profile edit the
+   TeamUp refusal, removes it. Exchanges with one destination can overlap, and
+   the one that started last counts, whichever ends last. An answer removes only
+   the class of an exchange that started before it. A failure is recorded only if
+   it started after both the newest answered exchange and the recorded failure
+   for that destination. After a profile edit the
    sign-in and the Workspace can use different Servers: an exchange with one
    never removes the class of the other, and never replaces the class of the
    destination now shown. The end of a sign-in removes the class. The refusal
@@ -1394,10 +1397,13 @@ and `transport`, with the name made safe for display as the destination
 route's `profile_name` is; an entry without a valid destination, or whose name
 has nothing to show, is left out. It never
 answers with catalog `fields`, a path, a host, a user or a credential. A helper
-that predates `summary` (it answers `invalid_configuration`), any other helper
-error, an answer that is not a list of the requested length, and a helper that
-cannot be run all give `{"alternatives": []}`. A host that offers no connection
-types (native Windows) gives the same without running the helper. `summary`
+that predates `summary` (it answers `invalid_configuration`) gives
+`{"alternatives": []}`: asking it again would change nothing. A host that offers
+no connection types (native Windows) gives the same without running the helper.
+Any other failure is an error, so that it is not mistaken for "no saved
+connections": HTTP 503 `unavailable` when the helper cannot be run or its answer
+not read, and HTTP 200 `{"error":"unavailable"}` for any other helper error or
+an answer that is not a list of the requested length. `summary`
 expands `~` in each path, as `create` and `setup` do, and answers null for a
 path that is then not absolute. The operation is matched before host actions
 and, like every operation, runs in the bridge's queue and answers `switching`
@@ -1405,9 +1411,10 @@ once a switch has committed. The renderer calls it once each time a failure
 appears and again when Settings closes while the failure is shown, because the
 file of a saved profile may have disappeared or come back. Adding or renaming a
 connection needs no such read: **Save & connect** relaunches the app, and the new
-page reads the list. The renderer never calls it per poll. Any error means no
-new offer: what is on screen stays, and a later poll asks again, 30 seconds
-after the error at the earliest. The transport
+page reads the list. The renderer never calls it per poll. After any error what
+is on screen stays, and a later poll asks again, 30 seconds after the error at
+the earliest. Reading the list again clears the line about an earlier refused
+switch. The transport
 comes from the profile file, not from the catalog's `provider`, because the
 original configuration has no provider in the catalog.
 
