@@ -2892,12 +2892,11 @@ def test_a_strict_root_that_cannot_be_read_gets_no_remedy():
     assert failure.value.describe() == "private_path_acl_unavailable: folder \\"
 
 
-@pytest.mark.parametrize("error", [1, 50, 87, 4390])
-def test_windows_saying_a_root_is_no_mount_point_is_an_answer(error):
-    assert private_paths._volume_answer(False, error) is False
+def test_windows_saying_a_root_is_no_mount_point_is_an_answer():
+    assert private_paths._volume_answer(False, 87) is False
 
 
-@pytest.mark.parametrize("error", [0, 2, 3, 5, 8, 21, 31, 123, 1117])
+@pytest.mark.parametrize("error", [0, 1, 2, 3, 5, 8, 21, 31, 50, 123, 1117, 4390])
 def test_any_other_error_leaves_the_volume_question_open(error):
     with pytest.raises(PrivatePathError) as failure:
         private_paths._volume_answer(False, error)
@@ -3034,11 +3033,24 @@ def test_the_real_roots_of_the_drives_in_use_are_inspected_and_pass(
     assert read == [tmp_path, *tmp_path.parents]
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows volumes")
+def test_a_real_letter_for_the_root_of_a_volume_is_that_root():
+    # Read only. The letter is another name for the system root, which cannot be
+    # renamed, so what ordinary users may add there is tolerated here too.
+    system = Path(Path(os.environ.get("SystemRoot", "C:\\Windows")).anchor)
+    root = _as_a_drive(system)
+    try:
+        assert private_paths._volume_query(root) == (True, 0)
+        private_paths._windows_ancestry(root / "TeamUp-Server")
+    finally:
+        _remove_drive(root)
+
+
 def _as_a_drive(folder):
     """Give ``folder`` a drive letter of its own with ``subst``; the new root.
 
     ``subst`` needs no privilege and lasts until it is removed. The letter is
-    not a volume: it is the folder under another name.
+    the folder under another name, so it is a volume only for the root of one.
     """
     for letter in "ZYXWVUTSRQPONMLKJIHG":
         if os.path.exists(f"{letter}:\\"):
@@ -3272,12 +3284,12 @@ def test_a_real_sidecar_being_deleted_is_retried_until_it_is_gone(
         storage.verify()
         denied = (private_paths._INVALID_HANDLE_VALUE, private_paths._ERROR_ACCESS_DENIED)
         assert opens[:2] == [denied, denied]
-        # Something else, a virus scanner for one, may hold the file a moment
-        # longer; every open until the last was refused in the same way.
-        assert len(opens) >= 3 and all(result == denied for result in opens[:-1])
-        assert opens[-1] == (
-            private_paths._INVALID_HANDLE_VALUE, private_paths._ERROR_FILE_NOT_FOUND,
-        )
+        # The name is looked up after each refusal, so when the close removes it
+        # at once there is no third open. Something else, a virus scanner for
+        # one, may hold the file longer; then the last open may not find it.
+        gone = (private_paths._INVALID_HANDLE_VALUE, private_paths._ERROR_FILE_NOT_FOUND)
+        assert all(result == denied for result in opens[2:-1])
+        assert opens[-1] in (denied, gone)
         assert not os.path.lexists(sidecar)
     finally:
         close()

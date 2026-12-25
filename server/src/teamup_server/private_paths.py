@@ -185,8 +185,8 @@ _DANGEROUS_ACCESS = 0x2 | 0x4 | 0x40 | 0x10000 | 0x40000 | 0x80000
 # a child, change the entries, take ownership. Windows gives ordinary users
 # the right to add to a default root, which cannot replace a folder that is
 # already there, and the root directory of a volume cannot itself be deleted
-# or renamed. Any other root a path starts from, such as a subst letter or a
-# share, is an ordinary folder and gets the full list.
+# or renamed. Any other root a path starts from, such as a subst of a folder or
+# a share, is an ordinary folder and gets the full list.
 _ROOT_DANGEROUS_ACCESS = 0x40 | 0x40000 | 0x80000
 # What Windows turns each generic right into when it checks access to a file
 # or folder: read, write, execute, all.
@@ -265,9 +265,9 @@ def _names_a_drive_letter(root: PurePath) -> bool:
     return len(drive) == 2 and drive[0].isascii() and drive[0].isalpha() and drive[1] == ":"
 
 
-# What Windows answers for a root that is not a mount point: invalid function,
-# not supported, invalid parameter, not a reparse point.
-_NOT_A_MOUNT_POINT = frozenset({1, 50, 87, 4390})
+# What Windows answers for a root that is not a mount point: a subst of a folder,
+# a mapped letter and a share, as seen on Windows Server 2025.
+_ERROR_INVALID_PARAMETER = 87
 
 
 def _volume_answer(found: bool, error: int) -> bool:
@@ -278,7 +278,7 @@ def _volume_answer(found: bool, error: int) -> bool:
     """
     if found:
         return True
-    if error in _NOT_A_MOUNT_POINT:
+    if error == _ERROR_INVALID_PARAMETER:
         return False
     refusal = PrivatePathError("private_path_acl_unavailable")
     refusal.add_note(f"winerror={error}")
