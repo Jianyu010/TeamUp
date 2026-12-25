@@ -1468,8 +1468,11 @@ HTTP 503 with state `unavailable` and retries every class alike.
   Server, an address that never answers, a non-TeamUp answer and a wrong
   password; the field clears after a success, expires, and is not shown for an
   edited profile's other Server; and a request log showing that signing in to
-  a second profile sends
-  nothing to the first profile's Server and never the first profile's token.
+  a second profile sends nothing to the first profile's Server and never the
+  first profile's token.
+- `tests/system/test_connection_offer_bridge.py`: the desktops' settings bridge
+  with a real settings helper process: a refused address, the offer, a saved
+  profile whose file is gone, and a switch that asks the helper for nothing.
 - `test_upstream_send_errors.py` is unchanged and still passes.
 - `settings.test.cjs`: `alternatives` for a named SSH entry and an SSH
   original, never fields; the offer's `select` leaves the HTTPS entry and file

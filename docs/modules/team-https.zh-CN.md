@@ -131,6 +131,7 @@ python3 -m scripts.ci.version --local --sha "$revision" > "$stage/TEAMUP-VERSION
 
 - 只切换当前窗口。通过 HTTPS 连接接入的 Agent 仍留在该连接上，HTTPS 恢复后会重新连上。
 - SSH 连接照常校验服务器的主机密钥，并使用它自己的 TeamUp 登录。除非你为该连接保存过登录信息，否则它会要求输入用户名和密码。为 HTTPS 连接保存的密码绝不会用于它。
+- TeamUp 无法检查该 SSH 连接是否通向同一个 TeamUp 服务器。如果你保存了多个团队的连接，切换前请先确认名称。
 - HTTPS 连接、它的登录状态和已保存的数据都保持不变。要切换回去，请打开 **Settings**，选中 HTTPS 连接后点击 **Connect**。
 
 没有已保存的 SSH 连接时，应用只显示失败提示和 **Open Settings**。这些提示对应的错误码见 [Local Client Console 契约](client-console.md#direct-connection-failures-and-the-saved-ssh-connection-572)。

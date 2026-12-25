@@ -129,6 +129,7 @@ If this computer already has an SSH connection saved in TeamUp, for example from
 
 - Only the window switches. Agents that are connected through the HTTPS connection stay on it and reconnect when it works again.
 - The SSH connection checks the Server's host key as usual and uses its own TeamUp sign-in. It asks for your username and password unless you saved a sign-in for that connection. A password saved for the HTTPS connection is never used for it.
+- TeamUp cannot check whether the SSH connection leads to the same TeamUp Server. If you have connections for more than one team, check the name before you switch.
 - The HTTPS connection, its sign-in and its saved data stay as they are. To go back, open **Settings**, choose the HTTPS connection and select **Connect**.
 
 Without a saved SSH connection the app shows the failure message and **Open Settings**. The [Local Client Console contract](client-console.md#direct-connection-failures-and-the-saved-ssh-connection-572) defines the codes behind these messages.
