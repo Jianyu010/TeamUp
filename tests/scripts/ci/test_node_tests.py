@@ -85,6 +85,15 @@ def tree(tmp_path: Path) -> Path:
     return tmp_path
 
 
+def _node_tests(root: Path, *words: str, preload: Path | None = None):
+    before = ["--require", str(preload)] if preload else []
+    return subprocess.run(
+        [shutil.which("node"), *before, HELPER, *words], check=False, cwd=root,
+        env=minimal_env(), capture_output=True, text=True, encoding="utf-8",
+        timeout=allow(PROCESS_START_TIMEOUT),
+    )
+
+
 def _started(root: Path) -> bool:
     return (root / "results/windows-javascript.xml").exists()
 
@@ -147,3 +156,66 @@ def test_a_listing_that_fails_midway_stops_the_step(tree):
     assert result.returncode == 1
     assert "cannot read console" in result.stderr
     assert not _started(tree)
+
+
+@pytest.mark.parametrize(
+    ("result", "message"),
+    [
+        ('{ status: null, signal: "SIGKILL" }', "node --test ended with SIGKILL"),
+        ("{ status: 0x80000004, signal: null }", "node --test ended with 2147483652 (0x80000004)"),
+        ('{ status: null, signal: null, error: new Error("spawn EACCES") }',
+         "node_tests: spawn EACCES"),
+    ],
+    ids=["signal", "crash", "cannot-start"],
+)
+def test_a_node_that_a_signal_ends_or_that_cannot_start_fails_the_step(tree, result, message):
+    preload = tree / "ended.cjs"
+    preload.write_text(
+        f'require("node:child_process").spawnSync = () => ({result});\n'
+        'require("node:module").syncBuiltinESMExports();\n', encoding="utf-8",
+    )
+    done = _run(tree, preload)
+    assert done.returncode != 0
+    assert message in done.stderr
+
+
+@pytest.mark.parametrize("ending", ["cjs", "mjs", "js"])
+def test_each_ending_of_a_test_file_is_found_and_accepted_by_name(tree, ending):
+    file = tree / "more/below" / f"one.test.{ending}"
+    file.parent.mkdir(parents=True)
+    file.write_text("", encoding="utf-8")
+    for path in ("more", f"more/below/one.test.{ending}"):
+        result = _node_tests(tree, "--test", path)
+        assert result.returncode == 0, result.stderr
+        assert "Running 1 JavaScript test files" in result.stdout
+
+
+def test_the_command_needs_the_test_option(tree):
+    result = _node_tests(tree, FILES[0])
+    assert result.returncode == 1
+    assert "--test is required" in result.stderr
+    assert "Running" not in result.stdout
+
+
+@pytest.mark.parametrize("path", ["more", "more.cjs", "one.test.cjs.txt", "one.test.ts"])
+def test_a_file_that_is_no_test_file_stops_the_step(tree, path):
+    (tree / path).write_text(PASSING, encoding="utf-8")
+    result = _node_tests(tree, "--test", FILES[0], path)
+    assert result.returncode == 1
+    assert f"not a test file: {path}" in result.stderr
+    assert "Running" not in result.stdout
+
+
+def test_a_reporter_destination_is_split_at_the_first_equals_sign(tree):
+    result = _node_tests(tree, "--test", "--test-reporter=tap",
+                         "--test-reporter-destination=out/a=b/c=d.log", FILES[0])
+    assert result.returncode == 0, result.stderr
+    assert "pass 1" in (tree / "out/a=b/c=d.log").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("option", ["--test-reporter-destination", "--test-reporter-destination="])
+def test_a_reporter_destination_without_a_value_is_refused(tree, option):
+    result = _node_tests(tree, "--test", "--test-reporter=tap", option, FILES[0])
+    assert result.returncode == 1
+    assert "--test-reporter-destination needs a value" in result.stderr
+    assert "Running" not in result.stdout
