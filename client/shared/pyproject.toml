@@ -6,8 +6,9 @@ requires-python = ">=3.12"
 # each try searches the disk again, because Python does not remember a failed import.
 # _upstream.py subclasses httpcore's connection and pool and relies on when the pool calls
 # them, which a minor release may change: raise that bound only with
-# test_upstream_expired_connection.py passing.
-dependencies = ["teamup-core", "anyio>=4,<5", "httpcore>=1.0.9,<1.1", "httpx[socks]>=0.28,<1", "pydantic>=2.10,<3", "sniffio>=1.3,<2", "websockets>=15,<18"]
+# test_upstream_expired_connection.py passing. It ends requests with anyio's cancel scopes:
+# before 4.16.0 a scope could swallow a cancellation of the task itself (anyio #1214).
+dependencies = ["teamup-core", "anyio>=4.16,<5", "httpcore>=1.0.9,<1.1", "httpx[socks]>=0.28,<1", "pydantic>=2.10,<3", "sniffio>=1.3,<2", "websockets>=15,<18"]
 
 [tool.uv.sources]
 teamup-core = { workspace = true }

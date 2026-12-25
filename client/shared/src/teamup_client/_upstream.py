@@ -260,6 +260,20 @@ class NoTurn(ClientError):
         super().__init__("unavailable", "TeamUp Client is busy; try again")
 
 
+async def _to_the_end(operation):
+    """Finish a short operation even if the caller is cancelled, then let that take effect."""
+    task = asyncio.ensure_future(operation)
+    cancelled = None
+    while not task.done():
+        try:
+            await asyncio.wait({task})
+        except asyncio.CancelledError as error:
+            cancelled = error
+    if cancelled is not None:
+        raise cancelled
+    return task.result()
+
+
 class _Network(httpcore.AnyIOBackend):
     """Remembers the one stream it opened for its connection."""
 
@@ -274,29 +288,49 @@ class _Network(httpcore.AnyIOBackend):
         return self.stream
 
 
+# httpcore reports this step to a request's trace after it has marked the connection as
+# used and before it writes the first byte.
+_WRITING = "http11.send_request_headers.started"
+
+
 class _Connection(httpcore.AsyncHTTPConnection):
-    """A connection that is either closed for its idle limit or used, never both (#845).
+    """A connection that takes no request once it is to be closed (#845).
 
     httpcore gives a request its connection and starts to use it a few steps later. Until
-    then the connection still looks idle, so another request can decide to close it, and
-    the close then lands before, during or after the writing of the first request. Here,
-    what comes first holds: an expired connection, which stays expired, takes no request,
-    and one that a request has started to use does not expire.
+    then the connection still looks idle, so another request can find it expired, or
+    dropped by the Server, and decide to close it. That close would land before, during or
+    after the writing of the first request. So a request looks once more right before it
+    writes, and leaves a connection that is to be closed. The pool then gives it another.
     """
 
     def __init__(self, **options):
         self._network = _Network()
-        self._starting = 0
+        self._to_close = False
         super().__init__(network_backend=self._network, **options)
 
     def has_expired(self):
-        return not self._starting and super().has_expired()
+        # The pool closes every connection for which this is true.
+        self._to_close = self._to_close or super().has_expired()
+        return self._to_close
 
     async def handle_async_request(self, request):
         if self.has_expired():
-            # Nothing was written. The pool gives the request another connection.
             raise httpcore.ConnectionNotAvailable()
-        self._starting += 1
+        # Only a reused connection can be stale. A Server that drops every new one must
+        # cause an error, not an endless search for another.
+        reused = self._network.stream
+        extensions = request.extensions
+        outer = extensions.get("trace")
+
+        async def trace(event, info):
+            if event == _WRITING and (
+                self._to_close or (reused is not None and reused.get_extra_info("is_readable"))
+            ):
+                raise httpcore.ConnectionNotAvailable()
+            if outer is not None:
+                await outer(event, info)
+
+        request.extensions = {**extensions, "trace": trace}
         try:
             return await super().handle_async_request(request)
         except BaseException:
@@ -306,7 +340,7 @@ class _Connection(httpcore.AsyncHTTPConnection):
                     await self._network.stream.aclose()
             raise
         finally:
-            self._starting -= 1
+            request.extensions = extensions
 
 
 class _Pool(httpcore.AsyncConnectionPool):
@@ -373,7 +407,7 @@ class _Transport(httpx.AsyncBaseTransport):
         )
 
     async def aclose(self):
-        await self._pool.aclose()
+        await _to_the_end(self._pool.aclose())
 
 
 @asynccontextmanager
@@ -449,7 +483,7 @@ class Upstream:
         for scope in self._running:
             scope.cancel()
         if self._running:
-            await self._all_ended.wait()
+            await _to_the_end(self._all_ended.wait())
 
     async def _exchange(self, operation):
         with anyio.CancelScope() as scope:
@@ -538,7 +572,7 @@ class Upstream:
         if send:
             async def trace(event, _info):
                 nonlocal writing
-                writing = writing or event == "http11.send_request_headers.started"
+                writing = writing or event == _WRITING
 
             options["extensions"] = {"trace": trace}
         for attempt in range(2):

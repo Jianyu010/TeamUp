@@ -1,9 +1,11 @@
-"""A request never goes out on a connection whose idle limit has passed (#845).
+"""A request never goes out on a connection that is to be closed (#845).
 
 Contract: docs/modules/client-server-v1.md, "Idle connections".
 """
 
 import asyncio
+import select
+import socket
 import sys
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -25,9 +27,11 @@ class LocalServer:
         self.received = []
         self.partial = 0
         self.held = {}
+        self.sockets = []
 
     async def serve(self, reader, writer):
         self.opened += 1
+        self.sockets.append(writer.get_extra_info("socket"))
         try:
             while True:
                 head = await reader.readuntil(b"\r\n\r\n")
@@ -219,6 +223,147 @@ def test_a_request_that_stalls_past_the_idle_limit_takes_another_connection(cloc
             assert connection.is_closed()
             assert len(pool_of(upstream, "token").connections) == 1
         assert (local.opened, local.received) == (2, ["/one", MESSAGES])
+
+    asyncio.run(scenario())
+
+
+class Watched:
+    """A connection of the Client, with the number of writes to it and its Server's side."""
+
+    def __init__(self, local, connection):
+        self.stream = connection._connection._network_stream
+        port = self.stream.get_extra_info("client_addr")[1]
+        [self._server] = [s for s in local.sockets if s.getpeername()[1] == port]
+        self.writes = 0
+        write = self.stream.write
+
+        async def counted(*args, **options):
+            self.writes += 1
+            await write(*args, **options)
+
+        self.stream.write = counted
+
+    def drop(self):
+        """The Server closes the connection, and the Client's machine knows it."""
+        self._server.shutdown(socket.SHUT_WR)
+        assert select.select([self.stream.get_extra_info("socket")], [], [], 20)[0]
+
+
+def check_dropped_before_the_write(dropped, writes_then, outcomes):
+    """A send that had not begun to write went elsewhere. One that had cannot know."""
+    for connection, then, outcome in zip(dropped, writes_then, outcomes, strict=True):
+        if then == 0:
+            assert (outcome, connection.writes) == ({"ok": True}, 0)
+
+
+async def outcome_of(operation):
+    try:
+        return await operation
+    except ClientError as error:
+        return error.code
+
+
+@pytest.mark.parametrize("cleanup", [False, True], ids=["alone", "beside-another-request"])
+@pytest.mark.parametrize("steps", range(10))
+def test_a_send_leaves_a_connection_the_server_drops_after_its_answer(monkeypatch, steps, cleanup):
+    """The send waits for the connection, gets it with the answer to the request before,
+    and the Server, which closes after some answers, drops it that many steps later."""
+    monkeypatch.setattr(_upstream, "POOL_CONNECTIONS", 1)
+
+    async def scenario():
+        async with connected() as (local, upstream):
+            await upstream.request("GET", "/one", "token")
+            [connection] = pool_of(upstream, "token").connections
+            watched = Watched(local, connection)
+            local.held["/busy"] = asyncio.Event()
+            busy = asyncio.create_task(upstream.request("GET", "/busy", "token"))
+            await until(lambda: "/busy" in local.received)
+            watched.writes = 0
+            send = asyncio.create_task(
+                outcome_of(upstream.request("POST", MESSAGES, "token", body={"text": "x"}))
+            )
+            await asyncio.sleep(0)
+            local.held["/busy"].set()
+            await until(connection.is_idle)
+            for _ in range(steps):
+                await asyncio.sleep(0)
+            writes = watched.writes
+            watched.drop()
+            async with asyncio.timeout(20):
+                if cleanup:
+                    await upstream.request("GET", "/other", "token")
+                await busy
+                check_dropped_before_the_write([watched], [writes], [await send])
+        assert local.received.count(MESSAGES) == 1
+        return writes
+
+    writes = asyncio.run(scenario())
+    assert steps or not writes, "The drop came too late to show anything"
+
+
+@pytest.mark.parametrize("steps", range(6))
+def test_sends_leave_the_connections_of_a_server_that_restarts(steps):
+    """The Server closes all its idle connections while a burst of sends begins."""
+    count = 8
+
+    async def scenario():
+        async with connected() as (local, upstream):
+            local.held["/warm"] = asyncio.Event()
+            warm = [
+                asyncio.create_task(upstream.request("GET", "/warm", "token"))
+                for _ in range(count)
+            ]
+            await until(lambda: len(local.received) == count)
+            local.held["/warm"].set()
+            await asyncio.gather(*warm)
+            watched = [
+                Watched(local, connection) for connection in pool_of(upstream, "token").connections
+            ]
+            assert len(watched) == count
+            sends = [
+                asyncio.create_task(
+                    outcome_of(upstream.request("POST", MESSAGES, "token", body={"text": "x"}))
+                )
+                for _ in range(count)
+            ]
+            for _ in range(steps):
+                await asyncio.sleep(0)
+            began = sum(connection.writes > 0 for connection in watched)
+            for connection in watched:
+                connection.drop()
+            async with asyncio.timeout(20):
+                outcomes = await asyncio.gather(*sends)
+            # Only a send that had begun to write may be unknown.
+            assert outcomes.count({"ok": True}) >= count - began
+            assert sum(connection.writes > 0 for connection in watched) == began
+            assert steps or not began, "The drop came too late to show anything"
+
+    asyncio.run(scenario())
+
+
+def test_a_server_that_drops_every_new_connection_causes_an_error():
+    """The Client does not go on looking for a connection that stays open."""
+
+    async def scenario():
+        opened = 0
+
+        async def drop(_reader, writer):
+            nonlocal opened
+            opened += 1
+            writer.close()
+
+        server = await asyncio.start_server(drop, "127.0.0.1", 0)
+        async with server:
+            config = SimpleNamespace(
+                managed_ssh=None, server_socket=None, tls=True,
+                server_url=f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}",
+            )
+            async with _upstream.connect(config) as upstream, asyncio.timeout(20):
+                assert await outcome_of(
+                    upstream.request("POST", MESSAGES, "token", body={"text": "x"})
+                ) == "outcome_unknown"
+                assert await outcome_of(upstream.request("GET", "/rooms", "token")) == "unavailable"
+        assert opened == 3  # One for the send, and two because a GET is repeated once.
 
     asyncio.run(scenario())
 
