@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path, PureWindowsPath
+from types import SimpleNamespace
 
 import pytest
 from teamup_server import private_paths
@@ -29,6 +30,7 @@ UNSAFE = [
 ]
 KINDS = [*((error, True) for error in UNANSWERED), *((error, False) for error in UNSAFE)]
 INVALID = -1
+FULL_RETRY = 16
 
 
 @pytest.mark.parametrize("error,unanswered", KINDS)
@@ -77,13 +79,40 @@ def _os_error(winerror):
     return failure
 
 
+@pytest.fixture
+def clock(monkeypatch):
+    """The time as ``private_paths`` sees it: only its own pauses pass it.
+
+    So the number of tries does not depend on the machine. A retry that lasts
+    for the whole bound pauses ``FULL_RETRY`` times. One that never ends fails.
+    """
+    clock = SimpleNamespace(now=0.0, pauses=0, calls=0)
+
+    def monotonic():
+        clock.calls += 1
+        if clock.calls > 1000:
+            pytest.fail("the retry does not end")
+        return clock.now
+
+    def sleep(seconds):
+        clock.pauses += 1
+        clock.now += seconds
+        monotonic()
+
+    monkeypatch.setattr(
+        private_paths, "time", SimpleNamespace(monotonic=monotonic, sleep=sleep)
+    )
+    # Powers of two, so that the pauses add up to the bound exactly.
+    monkeypatch.setattr(private_paths, "_SIDECAR_RETRY_PAUSE", 1 / 1024)
+    monkeypatch.setattr(private_paths, "SIDECAR_RETRY_SECONDS", FULL_RETRY / 1024)
+    return clock
+
+
 def _open(tmp_path, monkeypatch, open_errors, lookup=0):
     """Open a sidecar that stays; each open fails in turn and the last error repeats.
 
     ``lookup`` is what looking up the name raises, or 0 when it finds the name.
     """
-    monkeypatch.setattr(private_paths, "SIDECAR_RETRY_SECONDS", 0.02)
-    monkeypatch.setattr(private_paths, "_SIDECAR_RETRY_PAUSE", 0.001)
     sidecar = tmp_path / "teamup.sqlite3-wal"
     sidecar.write_bytes(b"wal")
     real = os.lstat
@@ -108,7 +137,7 @@ def _open(tmp_path, monkeypatch, open_errors, lookup=0):
 @pytest.mark.parametrize("lookup", [None, 5, 8, 15, 32, 53, 67, 161, 303, 1450, "value"])
 @pytest.mark.parametrize("open_error", [1450, 8, 1816, 5, 32, 303, 0])
 def test_a_sidecar_is_not_absent_because_its_name_could_not_be_looked_up(
-    tmp_path, monkeypatch, open_error, lookup
+    tmp_path, monkeypatch, clock, open_error, lookup
 ):
     raised = ValueError("injected") if lookup == "value" else _os_error(lookup)
     outcome = _open(tmp_path, monkeypatch, [open_error], raised)
@@ -119,12 +148,12 @@ def test_a_sidecar_is_not_absent_because_its_name_could_not_be_looked_up(
     assert outcome.__notes__ == [f"winerror={open_error}"]
 
 
-@pytest.mark.parametrize("open_errors,unanswered", [
-    ([1450], True), ([5, 1450], False), ([5, 5, 8], False), ([5], False),
-    ([32], False), ([303], False),
+@pytest.mark.parametrize("open_errors,unanswered,pauses", [
+    ([1450], True, 0), ([5, 1450], False, 1), ([5, 5, 8], False, 2),
+    ([5], False, FULL_RETRY), ([32], False, 0), ([303], False, 0),
 ])
 def test_an_unsafe_answer_on_any_try_makes_the_refusal_unsafe(
-    tmp_path, monkeypatch, open_errors, unanswered
+    tmp_path, monkeypatch, clock, open_errors, unanswered, pauses
 ):
     # The name is there each time, so only the opens fail.
     outcome = _open(tmp_path, monkeypatch, open_errors)
@@ -132,13 +161,13 @@ def test_an_unsafe_answer_on_any_try_makes_the_refusal_unsafe(
     assert outcome.category == "private_path_type"
     assert outcome.unanswered is unanswered
     assert outcome.__notes__ == [f"winerror={open_errors[-1]}"]
+    assert clock.pauses == pauses
 
 
-def test_an_unsafe_lookup_on_an_earlier_try_is_not_forgotten(tmp_path, monkeypatch):
+def test_an_unsafe_lookup_on_an_earlier_try_is_not_forgotten(tmp_path, monkeypatch, clock):
     # Only the lookups differ: access denied is retried, so make it a resource error.
     monkeypatch.setattr(private_paths, "_ERROR_ACCESS_DENIED", 1450)
     lookups = [5, 1450]
-    monkeypatch.setattr(private_paths, "SIDECAR_RETRY_SECONDS", 0.02)
 
     def lstat(path):
         raise _os_error(lookups.pop(0) if len(lookups) > 1 else lookups[0])
@@ -148,13 +177,14 @@ def test_an_unsafe_lookup_on_an_earlier_try_is_not_forgotten(tmp_path, monkeypat
         with pytest.raises(PrivatePathError) as failure:
             private_paths._open_sidecar(tmp_path / "wal", lambda path: (INVALID, 1450), INVALID)
     assert lookups == [1450]
+    assert clock.pauses == FULL_RETRY
     assert failure.value.unanswered is False
 
 
 @pytest.mark.parametrize("lookup", [2, 3])
 @pytest.mark.parametrize("open_error", [5, 32, 1450])
 def test_a_sidecar_whose_name_is_not_found_is_absent(
-    tmp_path, monkeypatch, open_error, lookup
+    tmp_path, monkeypatch, clock, open_error, lookup
 ):
     outcome = _open(tmp_path, monkeypatch, [open_error], _os_error(lookup))
     assert outcome is private_paths._SIDECAR_ABSENT
