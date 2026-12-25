@@ -426,9 +426,8 @@ class NoticeStore:
                 CREATE TABLE IF NOT EXISTS credential_servers (
                     credential TEXT NOT NULL,
                     server_url TEXT NOT NULL,
-                    -- 0: no Server at this address can have accepted it yet.
-                    offered INTEGER NOT NULL DEFAULT 1,
-                    -- Since when the Server there refuses it, or NULL.
+                    -- Since when the Server there refuses it, or NULL. For the owner to read;
+                    -- an older Client can have used the credential since.
                     refused_since TEXT,
                     PRIMARY KEY (credential, server_url)
                 ) WITHOUT ROWID
@@ -1564,47 +1563,12 @@ class NoticeStore:
             "harness": row[2],
         }
 
-    def _assign_credential(self, member_token, server_url, *, new=False):
-        """Inside the caller's transaction. ``new``: generated here and never sent.
-
-        One from an earlier Client counts as sent to the first address that it is given.
-        """
+    def _assign_credential(self, member_token, server_url):
+        """Inside the caller's transaction."""
         self._db.execute(
-            "INSERT OR IGNORE INTO credential_servers (credential, server_url, offered) VALUES (?1, ?2, "
-            "?3 AND NOT EXISTS (SELECT 1 FROM credential_servers WHERE credential = ?1))",
-            (_credential_id(member_token), server_url, int(not new)),
-        )
-
-    def assign_new_credential(self, member_token, server_url):
-        with self._db:
-            self._assign_credential(member_token, server_url, new=True)
-
-    def may_be_held(self, member_token):
-        """Whether a Server can have accepted this credential, as far as this store knows."""
-        return self._db.execute(
-            "SELECT coalesce(max(offered), 1) FROM credential_servers WHERE credential = ?",
-            (_credential_id(member_token),),
-        ).fetchone()[0] == 1
-
-    def offer_credential(self, member_token, server_url, offered=True):
-        """Record, before it is sent, that a Server there can accept it; return what was recorded.
-
-        That value is recorded again if the Server did not accept it.
-        """
-        with self._db:
-            self._assign_credential(member_token, server_url)
-            before = self._offered_at(member_token, server_url)
-            self._db.execute(
-                "UPDATE credential_servers SET offered = ? WHERE credential = ? AND server_url = ?",
-                (int(offered), _credential_id(member_token), server_url),
-            )
-        return before
-
-    def _offered_at(self, member_token, server_url):
-        return self._db.execute(
-            "SELECT 1 FROM credential_servers WHERE credential = ? AND server_url = ? AND offered = 1",
+            "INSERT OR IGNORE INTO credential_servers (credential, server_url) VALUES (?, ?)",
             (_credential_id(member_token), server_url),
-        ).fetchone() is not None
+        )
 
     def refused_since(self, member_token, server_url):
         row = self._db.execute(
@@ -1742,7 +1706,6 @@ class NoticeStore:
                     identity in retired_here
                     or here is not None and here["state"] != "unbound"
                     or self.pending_bind(new, identity) is not None
-                    or self.binding_member(binding_scope(target, binding)) is not None
                     or here is None and any(
                         self._uses_own_credential(name, binding, static) for name in names
                     )
@@ -1760,17 +1723,16 @@ class NoticeStore:
         return moved
 
     def _uses_own_credential(self, address, binding, static):
-        """Whether the session has a member there with its own credential, or may have one."""
+        """Whether the session has a member there with its own credential, or may have one.
+
+        No record says that a credential was never sent: an older Client writes none.
+        """
         saved = self.session_member_binding(
             self._record(address, binding, static), (binding.harness_instance_id, binding.session_key)
         )
         return (
             saved is None or (saved["state"], saved["member_token"]) == ("bound", binding.member_token)
-        ) and (
-            self.binding_member(binding_scope(address, binding)) is not None
-            # The registration may have worked, although no answer came.
-            or self._offered_at(binding.member_token, address)
-        )
+        ) and self.credential_belongs(binding, address)
 
     def _binding_at(self, address, record, binding):
         """What a session is bound with at an address, or None."""
@@ -1876,7 +1838,7 @@ class NoticeStore:
                 (harness_instance_id, session_key, member_token, state, harness),
             )
             if server_url is not None and added.rowcount:
-                self._assign_credential(member_token, server_url, new=True)
+                self._assign_credential(member_token, server_url)
         return self.session(harness_instance_id, session_key)
 
     def set_session_harness(self, harness_instance_id, session_key, harness):
@@ -1900,7 +1862,7 @@ class NoticeStore:
                     "DELETE FROM credential_servers WHERE credential = ?",
                     (_credential_id(pending[0]),),
                 )
-                self._assign_credential(pending[0], server_url, new=True)
+                self._assign_credential(pending[0], server_url)
             # Rejecting an approved session owes the Server a release of its member
             # binding, and an approval cancels that, in the same transaction as the
             # decision (mcp-client-v1.md#session-attachment). A session that was

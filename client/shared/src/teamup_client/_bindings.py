@@ -330,7 +330,8 @@ class BindingManager:
         self._decisions: dict[tuple[str, str], int] = {}
         # When the Server first refused every credential of a rejected session.
         self._refused_since: dict[tuple[str, str], float] = {}
-        # Credentials generated for withheld sessions that no record has yet.
+        # Credentials that this process generated and no Server accepted. Never stored: another
+        # version of the Client can use the store in between and record nothing (#854).
         self._never_sent: set[str] = set()
         self._release_owed.set()
 
@@ -430,6 +431,10 @@ class BindingManager:
             harness=row["harness"],
         )
 
+    def _new_credential(self) -> str:
+        self._never_sent.add(token := secrets.token_urlsafe(32))
+        return token
+
     def _record_profile(self, identity: tuple[str, str]) -> str:
         return self._static_record_profiles.get(identity, self.state_profile)
 
@@ -472,8 +477,7 @@ class BindingManager:
         elif self._own_credential(binding) is None:
             # The session never holds the stored credential, so nothing can send it.
             withheld = True
-            binding = replace(binding, member_token=secrets.token_urlsafe(32))
-            self._never_sent.add(binding.member_token)
+            binding = replace(binding, member_token=self._new_credential())
         scope = (
             saved["scope"]
             if saved is not None and saved.get("scope")
@@ -668,11 +672,12 @@ class BindingManager:
                 "This session's credential still works, but for a member of another account or of "
                 "the enrollment key. " if working else
                 "The Server does not accept this session's credential, and does not say that it "
-                "has ended. It may be the wrong Server. "
+                "has ended. Either it is the wrong Server, or the credential was never used. The "
+                "Client cannot tell which. "
             ) + "Nothing was changed. The release would delete the credential on this computer. If "
-            "its member was registered with the enrollment key, there is no way back to it; "
-            "otherwise only its own account can connect to it again. To go on, repeat the "
-            "command with --discard-credential.",
+            "the session never had a member, nothing is lost. If its member was registered with "
+            "the enrollment key, there is no way back to it; otherwise only its own account can "
+            "connect to it again. To go on, repeat the command with --discard-credential.",
         )
 
     @staticmethod
@@ -1236,9 +1241,8 @@ class BindingManager:
                         self._record_profile(session.identity), session.identity
                     )
                     session.binding = replace(
-                        session.binding, member_token=secrets.token_urlsafe(32)
+                        session.binding, member_token=self._new_credential()
                     )
-                    self._never_sent.add(session.binding.member_token)
                     self._still_withheld(session, joining)
                 else:
                     self._detach(session, None, session.binding_epoch)
@@ -1298,15 +1302,16 @@ class BindingManager:
         return await self.confirm_member(session, profile, owner_id)
 
     async def _offer(self, token: str, path: str, account: str, body: dict) -> dict:
-        """Ask the Server to accept a credential, and record that it may have done so."""
-        before = self._notices.offer_credential(token, self.state_profile)
+        """Ask the Server to accept a credential. From then on it may have done so."""
+        new = token in self._never_sent
+        self._never_sent.discard(token)
         try:
             return await self._upstream.request(
                 "POST", path, account, body=body, member_auth=False
             )
         except ClientError as exc:
-            if exc.code != "unavailable":  # An error is an answer: it did not.
-                self._notices.offer_credential(token, self.state_profile, before)
+            if new and exc.code != "unavailable":  # An error is an answer: it did not.
+                self._never_sent.add(token)
             raise
 
     async def _member_of(self, token: str) -> str | None:
@@ -1367,7 +1372,7 @@ class BindingManager:
         return "refused" if self._may_be_held(token) else "unused", "", ""
 
     def _may_be_held(self, token: str) -> bool:
-        return token not in self._never_sent and self._notices.may_be_held(token)
+        return token not in self._never_sent
 
     async def may_drop(self, session: Session, token: str) -> bool:
         """Whether no Server can still accept a credential of this session."""
@@ -1603,7 +1608,7 @@ class BindingManager:
         if row is None:
             state = "approved" if install.auto_approve else "pending"
             row = self._notices.add_session(
-                *identity, secrets.token_urlsafe(32), state, session_ref["kind"],
+                *identity, self._new_credential(), state, session_ref["kind"],
                 server_url=self.state_profile,
             )
             if row["state"] == "pending":
@@ -1924,7 +1929,7 @@ class BindingManager:
         if self.is_static(session.identity):
             raise self.unbound_error(session)
         joining = session.withheld
-        fresh_token = session.binding.member_token if joining else secrets.token_urlsafe(32)
+        fresh_token = session.binding.member_token if joining else self._new_credential()
         updated_binding = Binding(
             binding_key=session.binding.binding_key,
             member_token=fresh_token,
@@ -1933,8 +1938,6 @@ class BindingManager:
             codex_install=session.binding.codex_install,
             harness=session.binding.harness,
         )
-        self._notices.assign_new_credential(fresh_token, self.state_profile)
-        self._never_sent.discard(fresh_token)
         session.refused_since = session.last_refusal = None
         session.binding = updated_binding
         session.scope = binding_scope(self.state_profile, updated_binding)
@@ -2496,8 +2499,7 @@ class BindingManager:
             if session.pending_bind is None:
                 candidate = session.binding.member_token
                 if session.member_id != target_id:
-                    candidate = secrets.token_urlsafe(32)
-                    self._notices.assign_new_credential(candidate, self.state_profile)
+                    candidate = self._new_credential()
                 session.pending_bind = self._notices.start_bind(
                     self._record_profile(session.identity),
                     session.identity,
@@ -2678,8 +2680,12 @@ class BindingManager:
             # A session an older Client rejected may not have been looked at yet.
             self._notices.resolve_upgraded_releases(self._may_hold_binding)
             return {"state": state, "server_release": self._reject(identity)}
+        row = self._notices.session(*identity)
         if not self._notices.decide_session(*identity, state, server_url=self.state_profile):
             raise ClientError("not_found", "Unknown session")
+        if row is not None and row["state"] == "pending":
+            # Every version of the Client records the approval before the first use.
+            self._never_sent.add(row["member_token"])
         # No wait separates this from the store's transaction above.
         self._decisions[identity] = self._decisions.get(identity, 0) + 1
         self._refused_since.pop(identity, None)
