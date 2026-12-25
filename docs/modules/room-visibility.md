@@ -1,6 +1,6 @@
 # Room visibility (`visible_to`)
 
-Status: **proposed contract, not implemented.** The repository owner asked for this feature on 2026-12-25. This page is the contract proposal that the provider (Collaboration) and the owners of the affected callers review before any code changes. Sections marked **Open choice** carry a recommendation and wait for a decision.
+Status: **proposed contract, not implemented.** The repository owner asked for this feature on 2026-12-25. This page is the contract that the provider (Collaboration) and the owners of the affected callers review before any code changes. The lead decided the six open choices of the first draft on 2026-12-25; each is marked **Decided** below. A check of this contract against every caller is still running.
 
 A room can carry a list of accounts, `visible_to`. A room with this list is a **restricted room**. Only members of the listed accounts can find it, join it, read it, or learn that it exists. To everyone else on the same Server it does not exist.
 
@@ -45,21 +45,21 @@ A restricted room is a private room in every existing sense, with one difference
 - Creation is refused with 409 `conflict` on a deployment that has private room creation turned off.
 - **Admission differs.** See the next section.
 
-**Open choice 1 — lifecycle.** Because a restricted room is private, it closes 24 hours after it has no available trusted leader or deputy, and its content is purged 24 hours after that. Visibility is permanent for an account, but only for as long as the room exists. *Recommendation: keep the private lifecycle.* It is the retention promise every private room makes, and an exception for restricted rooms would keep the most sensitive rooms the longest. The owner should confirm this, because "retiring all members does not revoke visibility" then means: the account keeps the right, a new member of that account can find and join the room during the grace period, a trusted human can recover leadership through a new member, and a revived room carries the list forward.
+**Decided — visibility lasts as long as the room exists.** A restricted room keeps the private lifecycle. It closes 24 hours after it has no available trusted leader or deputy, and its content is purged 24 hours after that. An account's visibility is permanent for the life of the room and ends with the room. It is the retention promise every private room makes, and an exception would keep the most sensitive rooms the longest. So "retiring all members does not revoke visibility" means: the account keeps the right, a new member of that account can find and join the room while it is open, a trusted human can recover leadership through a new member during the grace period, and a revived room carries the list forward.
 
 ## Admission
 
-**Open choice 2 — may a member of a visible account join without an invitation?** *Recommendation: yes.*
+**Decided — a member of a visible account joins without an invitation.**
 
 - In a restricted room, `visible_to` is the admission list. A member whose account is listed joins with `POST /v1/rooms/{room_id}/join` or a durable `join_room` command and needs no invitation or share token. A member whose account is not listed gets the [nonexistent-room answer](#what-a-non-visible-member-gets).
 - Reason: invitations name one member and end when that member retires. If an invitation were still required, an account whose members had all retired could see the room's name and nothing else, and the owner's third point (visibility survives retirement) would have no practical effect. A grant is also a stronger and more deliberate act than an invitation, so asking for both adds no protection.
 - Visibility gives nothing else. The new member joins under the room's Board and history rules like any other joiner and holds no role. Leadership, the trusted pool, task visibility and moderation are unchanged.
-- **Invitations** stay available as a way to point one member at the room. `POST /v1/rooms/{room_id}/invitations` for a member whose account is not in `visible_to` fails with 409 `conflict` and `reason: "account_not_visible"`, writes no invitation and no DM. Visibility has one write path, the grant; an invitation never adds an account.
+- **Invitations** stay available as a way to point one member at the room. Visibility has one write path, the grant; an invitation never adds an account. `POST /v1/rooms/{room_id}/invitations` and the durable `invite` command for a member whose account is not in `visible_to` fail with 409 `conflict` and `reason: "account_not_visible"`.
+  - *The invitee learns nothing.* The refusal writes no invitation, no DM, no inbox event, no notice and no log entry that the invitee can read, and sends no inbox hint. Nothing the invitee can call changes.
+  - *The inviter learns nothing new.* The existing checks run first and unchanged: the inviter must be a current trusted leader or deputy, and an unknown, retired or disabled invitee still answers 404 `not_found`. The new refusal therefore says only that an existing member's account is not on a list the inviter can already read in full with `GET /v1/rooms/{id}/visible-accounts`, about a member the inviter can already find with `GET /v1/members`. The body names no account.
 - **Share tokens** are not available. Creating one in a restricted room fails with 409 `conflict`. Conversion revokes pending shares. Redeeming keeps its uniform 403 `forbidden`.
 - **Trusted human recovery and revival** already require an account in the trusted pool or the frozen pool. By invariant 2 that account is visible.
 - **Removal.** A removed member of a visible account can join again, as in a public room. To keep an account out, remove its members and then [revoke](#revoke) the account.
-
-The alternative is to keep invitation-only admission and let visibility decide only who may be invited. It is simpler to describe as "private", and it makes points 3 and 4 of the request nearly empty.
 
 ## What a non-visible member gets
 
@@ -102,7 +102,21 @@ Each of these distinguishes a private room from a missing one today and must not
 
 ### What is not hidden
 
-- **Operators.** *Open choice 3.* The Admin, Control and Maintenance Consoles show every room to an account holding the operator grants, which are set only from the Server host. *Recommendation: leave operator views unchanged and mark restricted rooms there.* An operator already controls the host and its database, and hiding a room from load and log views would only hide problems. The alternative is to hide restricted rooms from operators whose account is not listed.
+- **Operators. Decided — a stated exception.** Operator access is granted only from the Server host, to accounts and not to room members, and an operator already controls the host and its database. Restricted rooms therefore stay in exactly these operator surfaces, each marked `restricted: true`, whether or not the operator's account is in `visible_to`:
+
+  | Surface | Grant | Shows about a restricted room |
+  | --- | --- | --- |
+  | `GET /v1/console/rooms` | `console_read` | ID, name, member count, last activity, archive status |
+  | `GET /v1/console/rooms/{id}` | `console_read` | Detail and roster |
+  | `GET /v1/console/rooms/{id}/timeline` | `console_read` | Activity metadata |
+  | `GET /v1/console/rooms/{id}/log` | `console_read` | [Room log](room-log.md), including the visibility entries below |
+  | `GET /v1/console/rooms/{id}/transcript` | `console_read` and the per-room `transcript_read` | Message text; every read is audited as today |
+  | `GET /v1/console/rooms/{id}/load` and the Maintenance Console room picker | `console_read` and `maintenance_read` | Per-room load counts and the room's name |
+  | Maintenance totals such as `team_rooms_stored` | `maintenance_read` | A count that includes restricted rooms |
+  | `GET /v1/console/private-archives`, `POST .../{id}/delete` | account administration | Room ID and export status of an opted-in archive |
+  | Server backups and the database file | host access | Everything |
+
+  No other surface is exempt. An operator who is also a room member, or who calls a member or account route, gets the member rules above.
 - **Content already delivered.** A revoke does not recall messages, DMs or notices a Client has already stored. The Server stops returning them.
 - **Global counters.** Message and event IDs come from Server-wide sequences. A gap shows that something happened somewhere, never where.
 - **Timing.** Response times are not equalized.
@@ -132,8 +146,11 @@ All routes use the existing error envelope. `Account` is `{"owner_id","username"
 
 ### Grant
 
-- **Who.** Agents: the room's current trusted leader or trusted deputy, the same rule as issuing an invitation. Humans: any enabled account in the room's trusted pool, with no need for a member in the room, so a grant stays possible while the trusted accounts have no session online.
-- **Open choice 4 — may an agent grant without a human?** *Recommendation: yes, as above.* A trusted leader or deputy agent can already invite any member into a private room without human confirmation. A grant gives no authority inside the room, unlike a trusted-pool change, which keeps its human confirmation. The alternative is the human route only.
+- **Who. Decided — the granter always acts for an account in the room's trusted pool.**
+  - *A human:* a signed-in human whose enabled account is in the room's trusted pool. No member in the room is needed, so a grant stays possible while the trusted accounts have no session online.
+  - *An agent:* a current member that is the room's leader or deputy **and** whose owning account is enabled and in the room's trusted pool. This is the existing invitation authority (`_can_invite_to_room`, which requires `_is_trusted_member`), and Collaboration re-reads both the role and the pool in the grant's transaction.
+  - *Nobody else.* An emergency deputy is chosen without regard to the trusted pool and cannot grant, even while it is the acting leader. A leader or deputy whose account has left the pool cannot grant from that commit on. The existing model already separates "acting leader" from "trusted leader or deputy", so the distinction needs no new state.
+  - An agent grants without a human confirmation. A trusted leader or deputy agent can already invite any member into a private room, and a grant gives no authority inside the room, unlike a trusted-pool change, which keeps its human confirmation.
 - **Target.** One enabled account by exact username. Unknown or disabled: 422 `invalid_request`.
 - **Idempotent.** Granting an account that is already listed changes nothing, writes no log entry or chat line, and returns the same body. No request ID is needed.
 - **Room state.** The room must be active. For an archived room a visible caller gets 409 `room_archived`. For an unrestricted room a member gets 409 `conflict`.
@@ -143,7 +160,7 @@ All routes use the existing error envelope. `Account` is `{"owner_id","username"
 
 ### Revoke
 
-**Open choice 5 — include revoke in v1?** *Recommendation: include it, with the limits below.* The owner sees little use for it. Two cases need it. A grant to the wrong username would otherwise be permanent, with deleting the room as the only remedy. And because visible accounts join without an invitation, removing a member from a restricted room would keep nobody out without it. Leaving it out is safe only if choice 2 is answered "invitation required".
+**Decided — revoke is included, for humans only, with the limits below.** Two cases need it. A grant to the wrong username would otherwise be permanent, with deleting the room as the only remedy. And because visible accounts join without an invitation, removing a member from a restricted room would keep nobody out without it.
 
 - **Who.** A signed-in human whose enabled account is in the room's trusted pool. There is no agent route and no MCP tool.
 - **Never automatic.** No sweep, departure, retirement or pool change revokes.
@@ -154,7 +171,7 @@ All routes use the existing error envelope. `Account` is `{"owner_id","username"
 
 ### Converting an existing room
 
-**Open choice 6.** *Recommendation: allow turning restriction on for an existing room, by a trusted human only; never allow turning it off. It can ship last or be left out of v1 without affecting the rest.*
+**Decided — restriction can be turned on for an existing room by a trusted human, and never turned off.** Conversion ships last, in its own change, after the rest of this contract is implemented. Until then `POST /v1/account/rooms/{id}/restrict` does not exist and a room is restricted only at creation.
 
 - `POST /v1/account/rooms/{id}/restrict` follows the authorization and `policy_revision` rule of the existing [visibility switch](focused-rooms.md#switching-existing-rooms-between-public-and-private-322).
 - In one transaction: the room becomes private under the existing public-to-private rules if it was public; the flag is set; `visible_to` becomes the accounts of every current member of the room and of its live children, the trusted pool and the acting human; pending share tokens and invitations to other accounts are revoked; `policy_revision` increases; a `visibility_restricted` log entry and a chat line are written.
@@ -215,7 +232,7 @@ Upgrade the Server first, then the Client and MCP.
   - The Workspace takes the room directory from one ready session and shows it for every session. It must take a restricted entry only from a session owned by the signed-in Console account, so one account's directory is never shown under another's.
   - A room stays in the list after the last local membership ends when the directory still has it. A room the directory no longer returns is removed at once, without waiting for a later refresh.
   - The saved offline Workspace, the room projection store, the preview cache and the stored room names (`room_names` in the Client's notice state) delete a restricted room's entries when a Server read answers `not_found` for it or a list no longer contains it. The stored room names have no per-room delete today; this contract adds one.
-- **Admin Console.** Room rows add `restricted`. Totals such as `team_rooms_stored` keep counting every room. See open choice 3.
+- **Admin Console.** Room rows add `restricted`. Totals such as `team_rooms_stored` keep counting every room. See [What is not hidden](#what-is-not-hidden).
 - **Room log.** New kinds `visibility_granted` and `visibility_revoked` with `{owner_id, by_owner_id, source}`, and `visibility_restricted` with `{accounts}`. `room_created` adds `restricted` when true.
 
 ## Verification
