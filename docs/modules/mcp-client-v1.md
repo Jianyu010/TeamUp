@@ -23,7 +23,7 @@ For multiple Claude Code sessions, the standard setup uses one secret for the lo
 
 - `server_url` is the TeamUp base URL for loopback HTTP or HTTPS, without a trailing path.
 - Optional `server_socket` connects the Client to the Server over loopback HTTP through the current user's private Unix socket. See [local SSH forwarding](team-pilot.md#connect-and-install-the-client) for an example.
-- `socket_path` is an absolute path in a directory private to the user. On POSIX platforms it is a Unix domain socket; on native Windows it is a private JSON endpoint descriptor (`{"version":1,"port":...,"token":"..."}`) for a loopback `127.0.0.1` listener protected by a per-start 256-bit local IPC token. The Client stores its notification state in that directory.
+- `socket_path` is an absolute path in a directory private to the user. On POSIX platforms it is a Unix domain socket; on native Windows it is a private JSON endpoint descriptor (`{"version":1,"port":...,"token":"..."}`) for a loopback `127.0.0.1` listener protected by a per-start 256-bit local IPC token. The Client stores its notification state in that directory. See [socket path length](#socket-path-length) for the limit on macOS and Linux.
 - `enrollment_key` is the enrollment key the administrator gives to the developer using this machine.
 - `bindings` lists approved local sessions. Each entry contains `binding_key`, `member_token`, `harness_instance_id`, and `session_key`. Each secret and stable identifier pair must be unique within the configuration. Optional `harness` declares the endpoint kind (`claude-code`, `codex`, `kimi`, `antigravity`, `dsh`, or `zcode`) for a static binding. It is required before an offline static session can be granted wake; without it, a live session reference can identify the harness for the current Client run. An existing binding whose `session_key` is a Codex thread UUID can specify `codex_install` as the `harness_instance_id` of the installation that will take over the session.
 - Optional `ca_file` is the path to a private CA certificate for HTTPS verification.
@@ -70,14 +70,27 @@ The MCP initialization instructions and bundled collaboration skill tell Agents 
 
 The Client provides the additive IPC method `list_joinable_rooms` to the MCP adapter and forwards it through the caller's current registered binding to the [team-public Server directory](client-server-v1.md#team-public-room-directory-56). Each read is authorized independently. A page contains room IDs, names, and history policies in UUID order, with no membership or Board side effects. The default page size is 50, the maximum is 100, and `next_after` is null on the last page. Old MCP clients retain the joined-room workflow. A new adapter with an older Client reports the existing invalid-method error. An older Server without the directory returns the existing not-found error. Agents can use a known room ID or an invitation in those mixed-version deployments.
 
+## Socket path length
+
+A Unix domain socket has a short path limit. It counts the encoded bytes of `socket_path` as written, not its characters, plus a final NUL: 104 bytes on macOS and 108 on Linux, so the path itself can take 103 or 107 bytes. Native Windows has no such socket and no such limit.
+
+The Client refuses a longer path with `Use a shorter Client directory`, the size of the path and the limit ([#776](https://github.com/Jianyu010/TeamUp/issues/776)). The refusal applies where the socket is needed:
+
+- creating a profile, before anything is written;
+- `teamup-client serve`, before it creates the socket directory or contacts the Server;
+- every IPC call, as a `ClientError` with the code `unavailable`. The session hooks still end quietly, as they do when no Client runs.
+
+A command that only reads or changes the profile, or that talks to the Server directly, needs no socket and accepts such a profile: `login`, `members`, `init-install` and the saved-destination summary. A person can therefore still inspect the profile and correct `socket_path`.
+
 ## Unix socket protocol
 
 Each call uses one connection and sends one newline-terminated UTF-8 JSON request. The request is `{"version":1,"binding_key":"...","method":"...","params":{}}`, with an optional `session` object `{"id":"...","kind":"claude-code"|"codex"|"kimi"|"antigravity"|"dsh"|"zcode"}`. On native Windows loopback IPC, the transport additionally authenticates each connection with a per-start `ipc_token` read from the private endpoint file at `socket_path` before dispatching the request. The `id` must be nonempty and at most 128 characters long. The response is `{"result":{}}` or `{"error":{"code":"...","message":"..."}}`, with an optional `reason` on a typed refusal such as a handoff conflict, terminated by a newline. The Client then closes the connection. A request can be at most 128 KiB, and the receiving client accepts responses up to 16 MiB each. IPC accepts no fields that can override the binding identity. The Python wrapper in `teamup_client.ipc` exposes the async function `call(socket_path, binding_key, method, params, session=None)`, the async context manager `attach(socket_path, binding_key, session, address, token)`, and the `ClientError` exception with `code`, `message` and an optional `reason`.
 
-When a call gets no valid reply, `teamup_client.ipc` raises `ClientError` with the code `unavailable`. The message tells two cases apart:
+When a call gets no valid reply, `teamup_client.ipc` raises `ClientError` with the code `unavailable`. The message tells three cases apart:
 
 - `TeamUp Client did not answer in time; the request may still have taken effect`: the call reached its time limit. The Client may have carried out the request already, or may still do so.
 - `TeamUp Client is unavailable`: the connection failed, or the reply was missing or invalid. This message doesn't prove that nothing happened either.
+- `Use a shorter Client directory`, followed by the sizes: the [socket path is too long](#socket-path-length). Nothing was sent.
 
 The message is for people and logs. Callers branch on the code only. To retry a write safely, repeat the same call with the same `client_message_id`, `client_task_id` or `client_request_id`, or follow the operation's own [retry rules](room-sync.md).
 

@@ -1,5 +1,6 @@
 const { app, BrowserWindow, dialog, protocol, safeStorage, session } = require("electron");
 const { join } = require("node:path");
+const { performance } = require("node:perf_hooks");
 const { CONSOLE_URL, createConsoleHandler, parseLaunch } = require("./console-protocol.cjs");
 const { launchConsole, runtimePath } = require("./launcher-command.cjs");
 
@@ -19,6 +20,16 @@ const sshProvider = app.isPackaged ? join(process.resourcesPath, "ssh.py") : joi
 const base = process.env.TEAMUP_DESKTOP_CONFIG || "~/.config/teamup/client.json";
 let settings;
 let endpointPromise;
+// A profile can be created outside this window while the setup screen is shown
+// (#831), so a setup answer, like a failed launch, only serves the requests that
+// belong to the same attempt.
+const attemptReuse = 1000;
+// The renderer waits 6.5 seconds. The answer of a launch this slow may have come
+// too late for it, and is kept beyond the renderer's 5 second poll.
+const slowLaunch = 6000;
+const lateAnswerReuse = 10000;
+let answerExpires = Infinity;
+let failedLaunch;
 let mainWindow;
 let opening;
 let consoleSession;
@@ -39,14 +50,24 @@ async function prepareConsole() {
 }
 
 function resetEndpoint(stale) {
-  if (endpointPromise === stale) endpointPromise = null;
+  if (endpointPromise === stale && stale !== failedLaunch) endpointPromise = null;
 }
 
 function getEndpoint() {
-  if (!endpointPromise) {
+  if (!endpointPromise || performance.now() >= answerExpires) {
+    const started = performance.now();
     const pending = prepareConsole();
     endpointPromise = pending;
-    pending.catch(() => resetEndpoint(pending));
+    answerExpires = Infinity;
+    pending.then(endpoint => {
+      if (!endpoint.setupStatus || endpointPromise !== pending) return;
+      const now = performance.now();
+      answerExpires = now + (now - started < slowLaunch ? attemptReuse : lateAnswerReuse);
+    }, () => {
+      if (endpointPromise !== pending) return;
+      failedLaunch = pending;
+      answerExpires = performance.now() + attemptReuse;
+    });
   }
   return endpointPromise;
 }
@@ -114,7 +135,8 @@ if (!app.requestSingleInstanceLock()) {
         launcher, windowsLauncher, sshProvider, settingsCommand: true,
       }), input),
       restart: () => { app.relaunch(); app.quit(); },
-      // First run published the selected profile: ask the launcher again.
+      // The selected profile exists now, published by first run or found
+      // there: ask the launcher again.
       reopen: () => { endpointPromise = null; },
     });
 

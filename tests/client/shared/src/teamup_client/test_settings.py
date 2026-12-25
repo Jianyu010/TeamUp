@@ -3,7 +3,9 @@ import builtins
 import io
 import json
 import os
+import signal
 import ssl
+import subprocess
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -17,7 +19,17 @@ from teamup_client._config import ConfigError, private_socket_directory, read_co
 from teamup_client._connection import SSHProvider, SSHSettings
 from teamup_client.communication import ProviderError
 
-from tests._env import short_socket_dir
+from tests._env import PROCESS_START_TIMEOUT, minimal_env, short_socket_dir
+from tests._source import CLIENT_PYTHONPATH
+
+
+@pytest.fixture(autouse=True)
+def restored_umask():
+    """``settings.main`` narrows the umask of its process, which here runs later tests too."""
+    mask = os.umask(0o077)
+    os.umask(mask)
+    yield
+    os.umask(mask)
 
 
 def call(op, provider=None, **kwargs):
@@ -674,6 +686,51 @@ def test_summary_reports_saved_destinations_and_never_a_path_or_a_user(monkeypat
         assert sorted(str(path) for path in root.rglob("*")) == listing
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="native Windows has no interval timer signal, and its desktop runs no summary helper",
+)
+def test_a_summary_that_hangs_ends_its_own_process():
+    # From Windows the desktop can end wsl.exe but not the helper inside WSL.
+    # A read that never returns stands for a file system that does not answer.
+    assert settings.SUMMARY_SECONDS == 10
+    script = (
+        "import os\n"
+        "from teamup_client import settings\n"
+        "settings.SUMMARY_SECONDS = 0.05\n"
+        "kept = os.pipe()\n"
+        "settings._summary = lambda config: os.read(kept[0], 1)\n"
+        "settings.main()\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", script, "/trusted/ssh.py"],
+        input=b'{"op": "summary", "configs": ["/profile"]}\n',
+        env=minimal_env({"PYTHONPATH": CLIENT_PYTHONPATH}),
+        stdout=subprocess.PIPE,
+        timeout=PROCESS_START_TIMEOUT,
+        check=False,
+    )
+    assert (done.returncode, done.stdout) == (-signal.SIGALRM, b"")
+
+
+def test_only_a_summary_runs_under_the_time_limit(monkeypatch, capsys):
+    # The others may wait for a Server for longer, and `setup` and `create` publish a file.
+    armed = {}
+
+    async def handle(request, _ssh_program):
+        armed[request["op"]] = sys.platform != "win32" and signal.getitimer(signal.ITIMER_REAL)[0] > 0
+        return {}
+
+    monkeypatch.setattr(settings, "handle", handle)
+    monkeypatch.setattr(sys, "argv", ["settings", "/trusted/ssh.py"])
+    for op in ("summary", "describe", "test", "create", "setup"):
+        monkeypatch.setattr(sys, "stdin", type("In", (), {"buffer": io.BytesIO(json.dumps({"op": op}).encode())})())
+        settings.main()
+    assert armed == {
+        "summary": sys.platform != "win32", "describe": False, "test": False, "create": False, "setup": False,
+    }
+
+
 def test_summary_needs_no_provider_and_refuses_a_malformed_request(monkeypatch, capsys):
     import io
     import json
@@ -686,6 +743,9 @@ def test_summary_needs_no_provider_and_refuses_a_malformed_request(monkeypatch, 
         monkeypatch.setattr(sys, "stdin", type("In", (), {"buffer": io.BytesIO(json.dumps(request).encode())})())
         settings.main()
         assert json.loads(capsys.readouterr().out) == {"error": "invalid_configuration"}
+        if sys.platform != "win32":
+            # A refused request leaves no limit running.
+            assert signal.getitimer(signal.ITIMER_REAL)[0] == 0
 
 
 @pytest.mark.parametrize(

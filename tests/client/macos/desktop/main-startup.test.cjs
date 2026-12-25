@@ -31,12 +31,13 @@ test("packaged Console opens with a failed launcher and can retry without losing
   const launchFailure = new Error("fixture launcher could not start");
   launchFailure.code = 1;
   launchFailure.stderr = "Local log path: /private/profile/client.log";
-  let launchFails = true;
+  let launchFails = true, launches = 0, now = 0;
   let handle;
   let shown = false;
   let liveWindow;
   let quit = false;
   let errorBox;
+  let message;
   let loaded;
   const app = Object.assign(new EventEmitter(), {
     isPackaged: true,
@@ -64,7 +65,7 @@ test("packaged Console opens with a failed launcher and can retry without losing
       }
     },
     Menu: {buildFromTemplate() {}, setApplicationMenu() {}, getApplicationMenu: () => null},
-    dialog: {async showOpenDialog(parent) { assert.equal(parent, liveWindow); return {filePaths:["/fixture/key"]}; }, showErrorBox(_title, detail) { errorBox = detail; }},
+    dialog: {async showOpenDialog(parent) { assert.equal(parent, liveWindow); return {filePaths:["/fixture/key"]}; }, showErrorBox(_title, detail) { errorBox = detail; }, async showMessageBox(options) { message = options.message; }},
     ipcMain: {handle() {}},
     protocol: {registerSchemesAsPrivileged() {}},
     safeStorage: {},
@@ -85,8 +86,10 @@ test("packaged Console opens with a failed launcher and can retry without losing
     electron,
     "./settings.cjs": localRequire("../../shared/desktop/settings.cjs"),
     "./package.json": {teamupVersion: "0.3.0"},
+    "node:perf_hooks": {performance: {now: () => now}},
     "node:child_process": {
       execFile(_command, _args, _options, callback) {
+        launches++;
         if (launchFails) callback(launchFailure);
         else callback(null, {stdout: "http://127.0.0.1:" + client.address().port + "/#" + token});
       },
@@ -119,7 +122,17 @@ test("packaged Console opens with a failed launcher and can retry without losing
   })).json(), {state: "opened"});
   assert.deepEqual(opened, [download]);
 
+  assert.equal(launches, 1);  // One attempt, however many requests asked.
+
+  // A failed launch leaves no Client this window could stop for an update.
+  await send("/api/settings", {
+    method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({op: "update"}),
+  });
+  assert.match(message, /cannot stop this Client/);
+  assert.equal(quit, false);
+
   launchFails = false;
+  now += 1000;
   const reconnected = await send("/api/connection");
   assert.deepEqual(await reconnected.json(), {state: "unmanaged"});
   const recovered = await send("/api/workspace");

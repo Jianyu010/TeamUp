@@ -27,6 +27,7 @@ from tests._private import private_data_dir
 # after 5 s and Clients released before it reuse one for 5 s. Both stay in service.
 OLDER_SERVER_IDLE_SECONDS = 5
 OLDER_CLIENT_REUSE_SECONDS = 5
+CLIENT_REUSE_SECONDS = 2
 MARGIN_SECONDS = 3
 
 UDS_ONLY = pytest.mark.skipif(
@@ -120,7 +121,8 @@ def test_the_client_stops_reusing_a_connection_well_before_the_server_closes_it(
     assert len(expiries) == _upstream.REQUEST_POOL_COUNT
     for expiry in expiries:
         assert expiry is not None, "The Client would reuse an idle connection forever"
-        assert 0 < expiry <= min(server, OLDER_SERVER_IDLE_SECONDS) - MARGIN_SECONDS
+        assert expiry == CLIENT_REUSE_SECONDS, "The contract sets 2 s"
+        assert expiry <= min(server, OLDER_SERVER_IDLE_SECONDS) - MARGIN_SECONDS
 
 
 # --- The failure itself ----------------------------------------------------------------

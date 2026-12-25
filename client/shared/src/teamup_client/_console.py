@@ -198,7 +198,8 @@ class ConsoleSession:
         An edited profile gives the sign-in form and the Workspace different
         Servers. What one of them answers says nothing about the other. Exchanges
         with one Server can overlap: the one that started last counts, whichever
-        ends last.
+        ends last. Returns whether the exchange failed with a class and the Server has
+        not answered a newer one, so that its caller may report the class.
         """
         last = self._failure
         same = last is None or last[2] == about
@@ -208,6 +209,7 @@ class ConsoleSession:
         if failure in FAILURES and direct(about):
             if began > max(newest, self._answered.get(server, -1)) and (same or last[2] != self.destination):
                 self._failure = failure, self._now(), about, began
+            return began > self._answered.get(server, -1)
         elif not timed_out and (
             error is None or error.code != "unavailable" or getattr(error, "answered", False)
         ):
@@ -217,6 +219,7 @@ class ConsoleSession:
                 del self._answered[min(self._answered, key=self._answered.__getitem__)]
             if same and began > newest:
                 self._failure = None
+        return False
 
     def destination_status(self):
         """The destination shown now, with a failure class only when it was about that one."""
@@ -390,7 +393,9 @@ class ConsoleSession:
                         {"workspace_destination": (self._workspace_destination(),)}
                         if self._current_destination is not None and self._holds_workspace() else {}
                     )
-                    began = next(self._exchanges)  # After the account check above, which may have failed.
+                    # After the account check above, which may have failed, and during
+                    # which the profile may have been edited: the sign-in reads it now.
+                    about, began = self.destination, next(self._exchanges)
                     exchange_step.set(None)
                     authenticated = await self._sign_in(username, password, remember_scope, **pinned)
                     if self.cache is None:
@@ -398,21 +403,19 @@ class ConsoleSession:
                     else:
                         reader, authenticated_scope, profile_credential, owner = authenticated
             except ClientError as error:
-                self._note_exchange(about, began, error)
+                reportable = self._note_exchange(about, began, error)
                 if error.code == "session_revoked" and self.cache:
                     self._end_session("session_revoked")
                     return self._signed_out()
-                if self.destination != about:
-                    # The profile was edited during the attempt: the class belongs to
-                    # a Server that is no longer the one shown.
-                    about = None
                 if error.code in {"unauthorized", "invalid_request"}:
                     return {"state": "wrong_credentials"}
                 if error.code == "rate_limited":
                     return {"state": "rate_limited"}
-                failure = getattr(error, "failure", None)
-                if failure in FAILURES and direct(about):
-                    return {"state": "unavailable", "failure": failure}
+                # Without the class when the profile was edited during the attempt, since
+                # it belongs to a Server that is no longer the one shown, or when a
+                # newer exchange with that Server was already answered.
+                if reportable and self.destination == about:
+                    return {"state": "unavailable", "failure": error.failure}
                 return {"state": "unavailable"}
             except TimeoutError:
                 # The limit of the whole sign-in, or a local error of the same type. Only
@@ -420,8 +423,8 @@ class ConsoleSession:
                 # the Server has answered, and before the first request it was not asked.
                 step = exchange_step.get() if limit.expired() else None
                 if step == "waiting":
-                    self._note_exchange(about, began, timed_out=True)
-                    if direct(about) and self.destination == about:
+                    reportable = self._note_exchange(about, began, timed_out=True)
+                    if reportable and self.destination == about:
                         return {"state": "unavailable", "failure": CONNECTION_FAILED}
                 elif step == "answered":
                     self._note_exchange(about, began)
