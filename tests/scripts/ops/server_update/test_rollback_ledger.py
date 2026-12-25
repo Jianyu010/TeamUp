@@ -8,6 +8,7 @@ import shlex
 import shutil
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import time
@@ -113,16 +114,17 @@ class Installation:
         )
         stop = folder / "stop.py"
         stop.write_text(
-            "import os, signal, socket, time\nfrom pathlib import Path\n"
+            "import os, signal, time\nfrom pathlib import Path\n"
             f"pid = Path({str(self.pid)!r})\n"
             "if pid.exists():\n"
-            "    os.kill(int(pid.read_text()), signal.SIGTERM)\n"
-            f"    Path({str(self.processes)!r}, pid.read_text(), 'cmdline').unlink()\n"
+            "    number = int(pid.read_text())\n"
+            "    asked = signal.SIGTERM\n"
+            "    while True:\n"  # stopped when the process is gone, whatever its port answers
+            "        try:\n            os.kill(number, asked)\n"
+            "        except ProcessLookupError:\n            break\n"
+            "        asked = 0\n        time.sleep(0.05)\n"
+            f"    Path({str(self.processes)!r}, str(number), 'cmdline').unlink()\n"
             "    pid.unlink()\n"
-            "while True:\n    try:\n"
-            f"        socket.create_connection(('127.0.0.1', {port}), 0.5).close()\n"
-            "    except ConnectionRefusedError:\n        break\n    time.sleep(0.05)\n"
-            "time.sleep(0.5)\n"
         )
         self.config = UpdateConfig(
             socket=self.state / "worker.sock", state_dir=self.state, install_root=root,
@@ -418,6 +420,45 @@ def test_a_ledger_that_was_emptied_does_not_let_a_removed_account_in(every_case,
     every_case(
         check, count=3, when=("before the stop", "after the stop", "before the replay"),
     )
+
+
+def test_a_reader_during_the_replay_does_not_stop_a_rollback(every_case, monkeypatch):
+    """Real Servers, the real replay, and real readers of the live database."""
+
+    def check(folder, reader):
+        site = Installation(folder, ledger=True)
+        site.start()
+        readers = []
+        try:
+            worker = site.worker(monkeypatch)
+            replay = reconciliation.replay
+
+            def replayed(*arguments):
+                summary = replay(*arguments)
+                if reader == "backup command":
+                    command = Path(host_module.__file__).parents[1] / "snapshot_sqlite.py"
+                    subprocess.run(
+                        [sys.executable, command, site.live, site.state / "backup.sqlite3"],
+                        check=True, timeout=PROCESS_START_TIMEOUT, env=minimal_env(),
+                    )
+                else:
+                    readers.append(sqlite3.connect(site.live))
+                    readers[0].execute("SELECT count(*) FROM sqlite_master").fetchall()
+                assert Path(f"{site.live}-shm").exists(), "it left nothing"
+                return summary
+
+            with monkeypatch.context() as patch:
+                patch.setattr(reconciliation, "replay", replayed)
+                worker.run_pending()
+            assert worker.jobs.load()["state"] == "rolled_back"
+            assert site.login("operator") == 200
+            assert site.login("removed") == 401, "a removed account is let in"
+        finally:
+            for connection in readers:
+                connection.close()
+            site.stop()
+
+    every_case(check, count=2, reader=("backup command", "open"))
 
 
 def _held(content):

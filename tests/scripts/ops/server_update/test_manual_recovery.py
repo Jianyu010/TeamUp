@@ -1814,6 +1814,138 @@ def test_a_write_in_the_last_moment_is_noticed(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="changed during recovery"):
         host.restore_recovery_snapshot({**site.job, "restore_database": True})
     assert _records(site.displaced) == ["before", "candidate"]
+    wal = Path(f"{site.live}-wal")
+    content = wal.read_bytes()
+    site.worker().jobs.save({
+        **site.job, "state": "rollback_failed", "phase": "recovering", "restore_database": True,
+    })
+    for _ in range(2):
+        output = site.recover()
+        assert "Done." not in output
+        assert f"Do not start the application service: it can use or delete {wal}," in output
+        assert wal.read_bytes() == content
+    kept = site.directory / "late"
+    kept.mkdir()
+    os.replace(wal, kept / "late.db-wal")
+    output = site.recover()
+    assert "Not finished: check" in output and "--files-checked" in output
+
+
+@pytest.mark.parametrize("by", ["worker", "command"])
+def test_a_reader_during_the_preparation_does_not_stop_a_restore(every_case, by):
+    """Real readers of a real database, before, during and after the copy."""
+
+    def check(folder, reader, mode):
+        site = Site(folder, mode)
+        site.worker().jobs.save({
+            **site.job, "state": "rollback_failed", "phase": "recovering", "restore_database": True,
+        })
+        other = site.worker() if by == "worker" else site.command()
+        prepare, readers = other.host._run, []
+
+        def run(*arguments, **options):
+            prepare(*arguments, **options)
+            if mode == "journal" and reader in ("backup command", "read only"):
+                # Only a connection that may write can roll a hot journal back.
+                with pytest.raises((subprocess.CalledProcessError, sqlite3.OperationalError)):
+                    read()
+            else:
+                read()
+
+        def read():
+            if reader == "backup command":
+                command = Path(host_module.__file__).parents[1] / "snapshot_sqlite.py"
+                subprocess.run(
+                    [sys.executable, command, site.live, site.state / "backup.sqlite3"], check=True,
+                    timeout=PROCESS_START_TIMEOUT, env=minimal_env(),
+                )
+                return
+            uri = site.live.as_uri() + ("?mode=ro" if reader == "read only" else "")
+            connection = sqlite3.connect(uri, uri=True)
+            rows = [value for (value,) in connection.execute("SELECT value FROM records")]
+            assert rows == ["before", "candidate"]
+            if reader == "open":
+                readers.append(connection)
+            else:
+                connection.close()
+
+        other.host._run = run
+        try:
+            if by == "worker":
+                other.host.restore_recovery_snapshot(site.job)
+            else:
+                other.run(apply=True)
+                assert site.lines[-1].startswith("Done.")
+            assert _records(site.live) == ["before"]
+            assert _records(site.displaced) == ["before", "candidate"]
+            assert not Path(f"{site.live}-wal").exists()
+        finally:
+            for connection in readers:
+                connection.close()
+
+    every_case(
+        check, count=12, reader=("backup command", "read only", "closed", "open"),
+        mode=("wal", "closed", "journal"),
+    )
+
+
+def test_a_reader_that_closes_during_the_changes_does_not_stop_a_restore(every_case, monkeypatch):
+    """Its empty files are gone when they are to be moved. A WAL with content must not be."""
+
+    def check(folder, mode):
+        site = Site(folder, mode)
+        host, linked = site.worker().host, os.link
+        wal = Path(f"{site.live}-wal")
+        if mode == "closed":
+            reader = sqlite3.connect(site.live)
+            reader.execute("SELECT value FROM records").fetchall()
+            assert wal.stat().st_size == 0
+
+        def link(source, target):
+            linked(source, target)
+            if mode == "closed":
+                reader.close()
+                assert not wal.exists()
+            else:
+                wal.unlink()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "link", link)
+            if mode == "closed":
+                host.restore_recovery_snapshot(site.job)
+                assert _records(site.live) == ["before"]
+                assert _records(site.displaced) == ["before", "candidate"]
+            else:
+                with pytest.raises(FileNotFoundError):
+                    host.restore_recovery_snapshot(site.job)
+                assert site.live.samefile(site.displaced)
+
+    every_case(check, count=2, mode=("closed", "wal"))
+
+
+def test_files_that_never_settle_are_refused(tmp_path, monkeypatch):
+    """The main file changes between all looks, without a sidecar."""
+    site = Site(tmp_path, "closed")
+    host, looks = site.worker().host, []
+    monkeypatch.setattr(host_module, "sleep", looks.append)
+    real = host.file_states
+
+    def states(job):
+        os.utime(site.live, ns=(1, len(looks) + 1))
+        return real(job)
+
+    monkeypatch.setattr(host, "file_states", states)
+    prepare = host._run
+
+    def run(*arguments, **options):
+        prepare(*arguments, **options)
+        looks.append(None)
+
+    host._run = run
+    with pytest.raises(ValueError, match="changed during recovery"):
+        host.restore_recovery_snapshot(site.job)
+    assert looks == [None, *[host_module.LOOK_AGAIN_SECONDS] * host_module.LOOKS]
+    assert not site.displaced.exists()
 
 
 def _is_restored(site):
