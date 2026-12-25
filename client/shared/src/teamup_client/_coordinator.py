@@ -644,7 +644,8 @@ class Coordinator:
     def _erase_unwatched_rooms(self):
         """Take the hidden rooms of accounts without a session out of the saved Workspace.
 
-        No session is left that could ask the Server whether the account still sees them.
+        No session is left that could ask the Server whether the account still sees them. A
+        room that a live session remembers stays, because that session looks after it.
         """
         if self._forget_saved_room is None:
             return
@@ -652,9 +653,14 @@ class Coordinator:
         scopes = {session.scope for session in live}
         watched = {session.owner_id for session in live} - {None}
         try:
+            remembered = set().union(*map(self._notices.hidden_rooms, scopes))
             for owner in self._notices.hidden_room_owners() - watched:
-                for room_id in self._notices.ended_hidden_rooms(scopes, owner):
+                for room_id, ended in self._notices.ended_hidden_rooms(scopes, owner).items():
+                    if room_id in remembered:
+                        continue
                     self._forget_saved_room(room_id)
+                    for scope, _member_id in ended:
+                        self._notices.forget_idle_room_kind(scope, room_id)
         except (OSError, ValueError, sqlite3.Error):
             logging.getLogger(__name__).warning("The saved Console Workspace could not be cleaned; the next start tries again")
 

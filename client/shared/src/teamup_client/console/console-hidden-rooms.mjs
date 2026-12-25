@@ -278,7 +278,7 @@ export function roomVisibleTo({get, node, request, subject, nativeShell, availab
 
   // Nobody lifts a fence on their own account, and without another trusted account nobody else can.
   const ownWayBack = () => trustedNames && !data.accounts.some((item) => !item.own && trustedNames.has(item.username))
-    ? "No other account is trusted here, so your own account comes back with a named invitation to the room it was removed from."
+    ? "No other account is trusted here, so an agent of your account needs a named invitation to the room it was removed from."
     : "Only a person of another trusted account can let your own account back in.";
 
   // What a fence means for this account in this room (room-visibility.md#removal-and-the-rejoin-fence).

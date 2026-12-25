@@ -296,7 +296,7 @@ test("without another trusted account the own account is told to use an invitati
   const p = pane(t, {...alone, trusted: ["alex"]});
   await p.api.refresh();
   const own = p.el("list").children[0].textContent;
-  assert.match(own, /No other account is trusted here.*named invitation to the room it was removed from/);
+  assert.match(own, /No other account is trusted here, so an agent of your account needs a named invitation to the room it was removed from/);
   assert.doesNotMatch(own, /another trusted account/);
   p.el("username").value = "alex";
   await p.el("form").submit();

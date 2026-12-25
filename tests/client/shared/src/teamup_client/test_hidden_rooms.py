@@ -836,10 +836,11 @@ def end(app, session, way):
                    "retired_at": "2026-01-01T10:00:00Z"}
         app.client.bindings.archive_session(session, receipt)
     else:
-        app.client.bindings._detach(session, session.member_id, 2)
+        displaced = {"member_id": session.member_id, "message": "moved"} if way == "displaced" else None
+        app.client.bindings._detach(session, session.member_id, 2, displaced)
 
 
-ENDINGS = pytest.mark.parametrize("way", ["retired", "binding removed"])
+ENDINGS = pytest.mark.parametrize("way", ["retired", "released", "displaced"])
 
 
 @ENDINGS
@@ -885,6 +886,41 @@ def test_the_end_of_an_accounts_last_session_erases_its_hidden_rooms_from_the_sa
             end(app, app.session, way)
             assert not app.shown() and app.upstream.calls == []
             assert any("lunch" in view for view in saved(tmp_path / "c.sock"))  # bobby still has a session
+
+    asyncio.run(scenario())
+
+
+def test_a_room_that_another_accounts_session_remembers_stays_saved(tmp_path):
+    async def scenario():
+        async with two_sessions(tmp_path, ("alice", "bobby")) as app:
+            app.notices.remember_hidden_rooms(app.second.scope, {ROOM})
+            end(app, app.session, "retired")
+            assert app.shown()
+            async with app.client.watching_inboxes():  # the next start of the Client
+                assert app.shown()
+            end(app, app.second, "retired")
+            assert not app.shown()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("kept", ["nothing", "a name", "a catch-up"])
+def test_a_mark_goes_with_the_saved_entry_unless_something_stored_still_needs_it(tmp_path, kept):
+    async def scenario():
+        async with two_sessions(tmp_path) as app:
+            if kept == "a name":
+                app.notices.remember_room(app.scope, ROOM, "Launch plan")
+            elif kept == "a catch-up":
+                app.notices.record_local_notice(app.scope, {
+                    "event_id": 9, "kind": "catch_up", "rooms": [{"room_id": ROOM.upper(), "name": "Launch plan"}]})
+            for session in (app.session, app.second):
+                end(app, session, "released")
+            assert not app.shown()
+            assert app.notices.hidden_rooms(app.scope) == (set() if kept == "nothing" else {ROOM})
+            # An entry that came back meanwhile is erased again only for a mark that is left.
+            save_pages(tmp_path / "c.sock")
+            async with app.client.watching_inboxes():
+                assert app.shown() is (kept == "nothing")
 
     asyncio.run(scenario())
 

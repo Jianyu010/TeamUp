@@ -399,7 +399,7 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
   .dm-panel { left: 53%; width: 47%; }
   .dm-panel[data-transcript] { left: 0; width: 100%; }
   .stage[data-page="room"] .room-panel { left: 0; width: 100%; height: 43px; padding-block: 5px; }
-  .stage[data-page="room"] .room-panel .scroll-frame { display: none; }
+  .stage[data-page="room"] .room-panel :is(.scroll-frame, .room-actions) { display: none; }
   .stage[data-page="room"] .detail { top: 43px; grid-template-columns: minmax(0,1fr) minmax(75px, 23%); gap: 5px; }
   #roster .member-details { padding-inline: 4px; }
   .team-directory :is(th, td) { padding-inline: 4px; }

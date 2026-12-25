@@ -81,6 +81,13 @@ def _decode_manifest(text: str | None) -> BatchManifest | None:
     return tuple(events), digest
 
 
+# The rooms that something is stored about for one member.
+_ROOMS_STORED = " UNION ".join(
+    f"SELECT lower(room_id) AS room_id FROM {table} WHERE binding_scope = :scope"
+    for table in ("notices", "room_control_notices", "room_arrival_notices", "room_names")
+)
+
+
 class DispatchSlot(NamedTuple):
     scope: str
     epoch: int
@@ -1909,14 +1916,24 @@ class NoticeStore:
 
         An older Client did not keep which are hidden, and an event can arrive before any answer.
         """
-        tables = ("notices", "room_control_notices", "room_arrival_notices", "room_names")
-        stored = " UNION ".join(
-            f"SELECT lower(room_id) AS room_id FROM {table} WHERE binding_scope = :scope" for table in tables
-        )
         return {room_id for (room_id,) in self._db.execute(
-            f"SELECT room_id FROM ({stored}) WHERE room_id IS NOT NULL AND room_id NOT IN"
+            f"SELECT room_id FROM ({_ROOMS_STORED}) WHERE room_id IS NOT NULL AND room_id NOT IN"
             " (SELECT room_id FROM room_kinds WHERE binding_scope = :scope)", {"scope": scope}
         )}
+
+    def forget_idle_room_kind(self, scope, room_id):
+        """Drop the mark of an ended session's room, unless something stored still needs it.
+
+        What is stored about a hidden room can only be deleted later while it is marked.
+        """
+        with self._db:
+            self._db.execute(
+                "DELETE FROM room_kinds WHERE binding_scope = :scope AND room_id = :room"
+                f" AND room_id NOT IN (SELECT room_id FROM ({_ROOMS_STORED}) WHERE room_id IS NOT NULL)"
+                " AND NOT EXISTS (SELECT 1 FROM local_notices WHERE binding_scope = :scope"
+                " AND instr(lower(payload), :room) > 0)",
+                {"scope": scope, "room": room_id},
+            )
 
     def forget_room_kind(self, scope, room_id):
         with self._db:
