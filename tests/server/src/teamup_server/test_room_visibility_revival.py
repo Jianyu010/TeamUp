@@ -848,3 +848,125 @@ def test_an_account_revoked_in_the_revived_root_is_refused_by_the_list_alone(wor
     )
     assert _error(refused) == (403, "forbidden", None)
     assert world.ok(family.carol, "GET", f"/v1/rooms/{family.child}/revive")["revivable"] is False
+
+
+# --- A removed account that is still trusted in the closed child --------------------------
+
+
+def _trust_carol_in_the_child(world: World):
+    return lambda family: _trust(world, family.bob, family.child, family.carol)
+
+
+def _readmit(world: World, family: Family, member: Member) -> None:
+    """The leader's agent lets one member of a removed account back in by name."""
+    invitation = world.ok(family.lead, "POST", f"/v1/rooms/{family.root}/invitations", {
+        "member_id": member.member_id, "client_request_id": str(uuid4()),
+    })
+    world.ok(
+        member, "POST", f"/v1/rooms/{family.root}/join", {"invitation_id": invitation["invitation_id"]}
+    )
+
+
+def _assert_the_root_is_rid_of_carol(world: World, family: Family, inside: Member) -> None:
+    """Nothing about the revived room keeps alice from removing, revoking and closing."""
+    world.remove(family.lead, family.root, inside)
+    world.ok(
+        family.lead.account, "POST", f"/v1/account/rooms/{family.root}/visible-to/revoke", {"username": "carol"}
+    )
+    _assert_absent(world, inside, family.root)
+    world.ok(family.lead, "POST", f"/v1/rooms/{family.root}/archive")
+
+
+@pytest.mark.parametrize("way_in", ["named invitation", "another member stayed"])
+def test_a_removed_account_revives_a_child_only_as_a_room_of_its_own(world: World, way_in: str) -> None:
+    extra: list[Member] = []
+
+    def set_up(family: Family) -> None:
+        _trust(world, family.bob, family.child, family.carol)
+        if way_in == "another member stayed":
+            extra.append(world.member(family.carol.account, "Carol Two"))
+            world.join(extra[0], family.root)
+
+    family = _family(world, before_closure=set_up)
+    world.remove(family.lead, family.root, family.carol)
+    if way_in == "named invitation":
+        _readmit(world, family, family.carol)
+    reviver = extra[0] if extra else family.carol
+    about_root = (
+        "SELECT * FROM room_log WHERE room_id = ?", "SELECT * FROM messages WHERE room_id = ?",
+        "SELECT * FROM room_control_notices WHERE room_id = ?", "SELECT * FROM child_rooms WHERE parent_room_id = ?",
+        "SELECT * FROM room_activity WHERE room_id = ?",
+    )
+    before = [world.rows(sql, family.root) for sql in about_root]
+    outsider = world.member(world.account("erin"), "Erin")
+    seen = _seen(world, outsider)
+
+    revived = _revive_room(world, family.child, reviver)
+
+    successor = revived["successor_room_id"]
+    assert revived["parent_room_id"] is None
+    assert _listed(world, successor) == {"alice", "bobby", "carol", "dave"}
+    assert _stored(world, "room_visible_to_fences", successor) == {"carol"}
+    assert _stored(world, "room_trusted_pool", successor) == {"bobby", "carol"}
+    # The room carol was removed from is told nothing, and an account outside sees nothing.
+    assert [world.rows(sql, family.root) for sql in about_root] == before
+    children = world.ok(family.lead, "GET", f"/v1/rooms/{family.root}/children")["rooms"]
+    assert successor not in {child["room_id"] for child in children}
+    assert _seen(world, outsider) == seen
+    _assert_absent(world, outsider, successor)
+    # A repeated request gives the same placement, and no reason.
+    again = _revive_room(world, family.child, reviver)
+    assert again == {**revived, "invited_member_ids": [], "already_revived": True}
+    # Who may see the successor is told of it as after any revival.
+    assert world.ok(family.bob, "GET", f"/v1/rooms/{family.child}/revive")["revived_into_room_id"] == successor
+
+    _assert_the_root_is_rid_of_carol(world, family, reviver)
+    # Her own room goes on, and later decisions in the old family do not reach it.
+    assert _listed(world, successor) == {"alice", "bobby", "carol", "dave"}
+    assert unlisted_trusted_accounts(world) == []
+
+
+def test_a_lifted_fence_restores_the_normal_placement(world: World) -> None:
+    second: list[str] = []
+
+    def another_child(family: Family) -> None:
+        _trust(world, family.bob, family.child, family.carol)
+        second.append(world.ok(
+            family.bob, "POST", f"/v1/rooms/{family.root}/children",
+            {"name": "Second child", "client_request_id": str(uuid4())},
+        )["room_id"])
+        world.ack(family.bob, second[0])
+        world.join(family.carol, second[0])
+        _trust(world, family.bob, second[0], family.carol)
+
+    family = _family(world, before_closure=another_child)
+    world.remove(family.lead, family.root, family.carol)
+    _readmit(world, family, family.carol)
+    assert _revive_room(world, family.child, family.carol)["parent_room_id"] is None
+
+    _grant(world, family.lead, family.root, family.carol)  # an agent lifts nothing
+    assert _stored(world, "room_visible_to_fences", family.root) == {"carol"}
+    _grant(world, family.lead.account, family.root, family.carol)
+    assert _stored(world, "room_visible_to_fences", family.root) == set()
+
+    assert _revive_room(world, second[0], family.carol)["parent_room_id"] == family.root
+
+
+def test_a_fence_on_the_parent_also_counts_when_the_child_is_revived_again(world: World) -> None:
+    family = _family(world, before_closure=_trust_carol_in_the_child(world))
+    world.remove(family.lead, family.root, family.carol)
+    # Somebody else revives the child first: it stays under the parent, without carol's trust.
+    revived = _revive_room(world, family.child, family.bob)
+    first = revived["successor_room_id"]
+    assert revived["parent_room_id"] == family.root
+    assert _stored(world, "room_trusted_pool", first) == {"bobby"}
+    world.ack(family.bob, first)
+    _trust(world, family.bob, first, family.carol)  # a trusted human trusts her anew
+    _readmit(world, family, family.carol)
+    _close(world, first, family.bob, family.lead)
+
+    revived = _revive_room(world, first, family.carol)
+
+    assert revived["parent_room_id"] is None
+    assert _stored(world, "room_visible_to_fences", revived["successor_room_id"]) == {"carol"}
+    _assert_the_root_is_rid_of_carol(world, family, family.carol)
