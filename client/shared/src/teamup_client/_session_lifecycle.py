@@ -93,6 +93,8 @@ class SessionLifecycle:
         if pending is None:
             try:
                 receipt = await self._lookup_retirement(session)
+                if not await self._holds_nothing_else(session):
+                    return False
             except ClientError as error:
                 if expected_actor.get() is not None and error.code == "member_identity_changed":
                     raise
@@ -104,11 +106,6 @@ class SessionLifecycle:
                 or receipt["member_id"].lower() != session.member_id
             ):
                 raise ClientError("member_identity_changed", "Local actor changed")
-            try:
-                if not await self._holds_nothing_else(session):
-                    return False
-            except ClientError:
-                return False
         self._require_expected_actor(session)
         try:
             self.bindings.archive_session(session, receipt)

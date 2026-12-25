@@ -464,7 +464,7 @@ def test_retirement_sync_does_not_archive_replacement_after_lookup():
     from teamup_client.ipc import ClientError
 
     async def scenario():
-        session = SimpleNamespace(identity=('codex', 'actor'), member_id=OLD, revision=1,
+        session = SimpleNamespace(identity=('codex', 'actor'), member_id=OLD, revision=1, pending_bind=None,
                                   binding=SimpleNamespace(member_token='old-token'))
         archived = []
         lifecycle = SessionLifecycle.__new__(SessionLifecycle)

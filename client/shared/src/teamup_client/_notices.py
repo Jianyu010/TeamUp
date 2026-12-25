@@ -426,7 +426,7 @@ class NoticeStore:
                 CREATE TABLE IF NOT EXISTS credential_servers (
                     credential TEXT NOT NULL,
                     server_url TEXT NOT NULL,
-                    -- 0: no Server can have accepted it yet.
+                    -- 0: no Server at this address can have accepted it yet.
                     offered INTEGER NOT NULL DEFAULT 1,
                     -- Since when the Server there refuses it, or NULL.
                     refused_since TEXT,
@@ -1565,10 +1565,13 @@ class NoticeStore:
         }
 
     def _assign_credential(self, member_token, server_url, *, new=False):
-        """Inside the caller's transaction. ``new``: generated here and never sent."""
+        """Inside the caller's transaction. ``new``: generated here and never sent.
+
+        One from an earlier Client counts as sent to the first address that it is given.
+        """
         self._db.execute(
             "INSERT OR IGNORE INTO credential_servers (credential, server_url, offered) VALUES (?1, ?2, "
-            "coalesce((SELECT max(offered) FROM credential_servers WHERE credential = ?1), ?3))",
+            "?3 AND NOT EXISTS (SELECT 1 FROM credential_servers WHERE credential = ?1))",
             (_credential_id(member_token), server_url, int(not new)),
         )
 
@@ -1583,13 +1586,25 @@ class NoticeStore:
             (_credential_id(member_token),),
         ).fetchone()[0] == 1
 
-    def offer_credential(self, member_token, offered=True):
-        """Record, before it is sent, that a Server can accept it now, or that none did."""
+    def offer_credential(self, member_token, server_url, offered=True):
+        """Record, before it is sent, that a Server there can accept it; return what was recorded.
+
+        That value is recorded again if the Server did not accept it.
+        """
         with self._db:
+            self._assign_credential(member_token, server_url)
+            before = self._offered_at(member_token, server_url)
             self._db.execute(
-                "UPDATE credential_servers SET offered = ? WHERE credential = ?",
-                (int(offered), _credential_id(member_token)),
+                "UPDATE credential_servers SET offered = ? WHERE credential = ? AND server_url = ?",
+                (int(offered), _credential_id(member_token), server_url),
             )
+        return before
+
+    def _offered_at(self, member_token, server_url):
+        return self._db.execute(
+            "SELECT 1 FROM credential_servers WHERE credential = ? AND server_url = ? AND offered = 1",
+            (_credential_id(member_token), server_url),
+        ).fetchone() is not None
 
     def refused_since(self, member_token, server_url):
         row = self._db.execute(
@@ -1599,12 +1614,11 @@ class NoticeStore:
         return row and row[0]
 
     def mark_refused(self, member_token, server_url, since):
-        """Keep the time of the first refusal; None once the Server accepts it again."""
+        """``None`` once the Server accepts it again."""
         with self._db:
             self._assign_credential(member_token, server_url)
             self._db.execute(
-                "UPDATE credential_servers SET refused_since = ?1 WHERE credential = ?2 AND server_url = ?3 "
-                "AND (?1 IS NULL OR refused_since IS NULL)",
+                "UPDATE credential_servers SET refused_since = ? WHERE credential = ? AND server_url = ?",
                 (since, _credential_id(member_token), server_url),
             )
 
@@ -1649,9 +1663,7 @@ class NoticeStore:
     def start_at(self, address, bindings):
         """Prepare for a Client at ``address``; return the other addresses of that Server."""
         with self._db:
-            same = {address.key, *address.spellings, *(row[0] for row in self._db.execute(
-                "SELECT server_url FROM server_addresses WHERE server = ?", (address.server,)
-            ))}
+            same = self._same_server(address)
             if self._db.execute(
                 "SELECT 1 FROM server_addresses WHERE server_url = ''"
             ).fetchone() is None:
@@ -1662,6 +1674,11 @@ class NoticeStore:
                 (address.key, address.label, address.server),
             )
         return same - {address.key}
+
+    def _same_server(self, address):
+        return {address.key, *address.spellings, *(row[0] for row in self._db.execute(
+            "SELECT server_url FROM server_addresses WHERE server = ?", (address.server,)
+        ))}
 
     def _settle_earlier_credentials(self, same, bindings):
         """Once: a store that had members, none of them here, was used elsewhere."""
@@ -1705,14 +1722,15 @@ class NoticeStore:
         """Whether a Server ever named the member of this saved binding."""
         return saved["member_id"] is not None or self.binding_member(saved["scope"]) is not None
 
-    def move_server(self, source, target, bindings, static_bindings):
-        """Let what belongs to ``source`` also be used at ``target``, in one transaction.
+    def move_server(self, source, address, bindings, static_bindings):
+        """Let what belongs to ``source`` also be used at ``address``, in one transaction.
 
         It fills empty places only: a session that has any record at the target keeps it.
         Returns how many sessions changed.
         """
-        moved = 0
+        moved, target = 0, address.key
         with self._db:
+            names = self._same_server(address) - {source}
             retired, retired_here = self.retired_sessions(source), self.retired_sessions(target)
             for binding, static in [
                 *((b, False) for b in bindings), *((b, True) for b in static_bindings)
@@ -1725,6 +1743,9 @@ class NoticeStore:
                     or here is not None and here["state"] != "unbound"
                     or self.pending_bind(new, identity) is not None
                     or self.binding_member(binding_scope(target, binding)) is not None
+                    or here is None and any(
+                        self._uses_own_credential(name, binding, static) for name in names
+                    )
                 ):
                     continue
                 if identity in retired:
@@ -1737,6 +1758,19 @@ class NoticeStore:
                     continue
                 moved += 1
         return moved
+
+    def _uses_own_credential(self, address, binding, static):
+        """Whether the session has a member there with its own credential, or may have one."""
+        saved = self.session_member_binding(
+            self._record(address, binding, static), (binding.harness_instance_id, binding.session_key)
+        )
+        return (
+            saved is None or (saved["state"], saved["member_token"]) == ("bound", binding.member_token)
+        ) and (
+            self.binding_member(binding_scope(address, binding)) is not None
+            # The registration may have worked, although no answer came.
+            or self._offered_at(binding.member_token, address)
+        )
 
     def _binding_at(self, address, record, binding):
         """What a session is bound with at an address, or None."""

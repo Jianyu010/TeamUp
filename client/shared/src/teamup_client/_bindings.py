@@ -219,7 +219,7 @@ def server_moved(notices, config, source: str | None) -> dict:
                 )
         else:
             raise ConfigError("Several addresses have that label. Pass the address instead.")
-    moved = notices.move_server(source, address.key, sessions, config.bindings)
+    moved = notices.move_server(source, address, sessions, config.bindings)
     return {
         "server": address.label, "from": notices.server_label(source) or source,
         "sessions": moved,
@@ -1299,16 +1299,14 @@ class BindingManager:
 
     async def _offer(self, token: str, path: str, account: str, body: dict) -> dict:
         """Ask the Server to accept a credential, and record that it may have done so."""
-        first = not self._may_be_held(token)
-        if first:
-            self._notices.offer_credential(token)
+        before = self._notices.offer_credential(token, self.state_profile)
         try:
             return await self._upstream.request(
                 "POST", path, account, body=body, member_auth=False
             )
         except ClientError as exc:
-            if first and exc.code != "unavailable":
-                self._notices.offer_credential(token, False)  # An error is an answer: it did not.
+            if exc.code != "unavailable":  # An error is an answer: it did not.
+                self._notices.offer_credential(token, self.state_profile, before)
             raise
 
     async def _member_of(self, token: str) -> str | None:
