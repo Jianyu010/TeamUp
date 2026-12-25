@@ -10,15 +10,38 @@ import sqlite3
 from pathlib import Path
 
 
+def _size(path: Path) -> int | None:
+    """The size of a file, or None only when Windows says it is not found (#844).
+
+    A link is there even if its target is not; then the size is an error.
+    ``private_paths.name_is_absent`` holds the rule; the release that runs this
+    check may not have it. Windows raises ``FileNotFoundError`` for further
+    errors too, so there the number decides.
+    """
+    try:
+        path.lstat()
+    except FileNotFoundError as failure:
+        if getattr(failure, "winerror", 2) in (2, 3):
+            return None
+        raise
+    return path.stat().st_size
+
+
 def check(database: Path) -> dict:
     database = database.resolve()
     if database.stat().st_size == 0:
         return {"status": "database_uninitialized"}
     journal = Path(str(database) + "-journal")
-    if journal.exists():
+    try:
+        if _size(journal) is not None:
+            return {"status": "inconclusive_journal"}
+    except OSError:
         return {"status": "inconclusive_journal"}
     wal = Path(str(database) + "-wal")
-    if wal.exists() and wal.stat().st_size:
+    try:
+        if _size(wal):
+            return {"status": "inconclusive_wal"}
+    except OSError:
         return {"status": "inconclusive_wal"}
     uri = database.as_uri() + "?mode=ro"
     with sqlite3.connect(uri, uri=True) as connection:

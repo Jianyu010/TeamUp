@@ -1,21 +1,28 @@
 import hashlib
 import json
+import os
 import socket
 import sqlite3
+import subprocess
+import sys
 import tarfile
 import threading
+import traceback
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from io import BytesIO
+from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import pytest
 
 from scripts.ops.server_update import artifact, worker
+from scripts.ops.server_update import host as host_module
 from scripts.ops.server_update.host import UpdateConfig
 from scripts.ops.snapshot_sqlite import snapshot_database
-from tests._env import PROCESS_START_TIMEOUT
+from tests._env import PROCESS_START_TIMEOUT, minimal_env
 
 VERSION = "1.2.3.dev4"
 PREVIOUS_VERSION = "1.2.3.dev3"
@@ -27,6 +34,10 @@ WHEEL = f"teamup_server-{VERSION}-py3-none-any.whl"
 
 @pytest.fixture
 def configuration(tmp_path):
+    return _configuration(tmp_path)
+
+
+def _configuration(tmp_path):
     root = tmp_path / "install"
     previous = root / "releases" / "prior"
     previous.mkdir(parents=True)
@@ -877,3 +888,468 @@ def test_supported_package_module_entry_point(tmp_path):
         timeout=PROCESS_START_TIMEOUT,
     )
     assert (tmp_path / artifact.asset_name(VERSION, ARCH)).is_file()
+
+
+# A failed look is not "absent" (#844). Path.exists() and its like read ELOOP as
+# "no" on every Python version, and every other error from Python 3.14.
+FAILED_LOOKS = ("ELOOP", "EACCES", "EIO")
+
+
+class Interrupted(BaseException):
+    """The worker dies here."""
+
+
+@pytest.fixture
+def every_case(tmp_path, monkeypatch):
+    """Run a check for every combination of values, and report each one that fails.
+
+    Each case has its own directory, and its patches are undone after it. These
+    are loops, not parameters, because the Windows policy lists every test ID.
+    """
+
+    def run(check, *, count, **values):
+        ran, failures = 0, []
+        for case in product(*values.values()):
+            arguments = dict(zip(values, case, strict=True))
+            folder = tmp_path / f"case-{ran}"
+            folder.mkdir()
+            try:
+                check(folder, **arguments)
+            except (Exception, Interrupted, pytest.fail.Exception):  # noqa: BLE001 - reported below
+                name = ", ".join(f"{key}={value!r}" for key, value in arguments.items())
+                failures.append((name, traceback.format_exc()))
+            finally:
+                monkeypatch.undo()
+            ran += 1
+        if failures:
+            names = "; ".join(name for name, _ in failures)
+            details = "\n".join(f"--- {name}\n{error}" for name, error in failures)
+            pytest.fail(f"{len(failures)} of {ran} cases failed: {names}\n{details}", pytrace=False)
+        assert ran == count
+
+    return run
+
+
+def test_a_guard_that_cannot_be_looked_at_is_not_taken_over(every_case, failed_look):
+    def check(folder, error):
+        settings, _, _ = _configuration(folder)
+        host = worker.Worker(settings, architecture=ARCH).host
+        host.recovery_guard.write_text("another job\n")
+        failed_look(host.recovery_guard, error)
+        for operation in (host.arm_recovery_guard, host.release_recovery_guard):
+            with pytest.raises(OSError, match="injected"):
+                operation({"job_id": "this job", "previous_release": host.current_release()})
+        assert host.recovery_guard.read_text() == "another job\n"
+
+    every_case(check, count=3, error=FAILED_LOOKS)
+
+
+def test_a_database_link_that_cannot_be_looked_at_is_refused(every_case, failed_look):
+    def check(folder, error):
+        settings, _, _ = _configuration(folder)
+        host = worker.Worker(settings, architecture=ARCH).host
+        job = {"previous_release": host.current_release()}
+        host.ensure_paths()
+        host.check_prepared_recovery(job)
+        elsewhere = settings.database.with_name("elsewhere.db")
+        settings.database.rename(elsewhere)
+        host.ensure_paths(recovering_database=True)
+        with pytest.raises(ValueError, match="existing regular file"):
+            host.ensure_paths()
+        with pytest.raises(ValueError, match="unavailable"):
+            host.check_prepared_recovery(job)
+        settings.database.symlink_to(elsewhere)
+        with pytest.raises(ValueError, match="existing regular file"):
+            host.ensure_paths(recovering_database=True)
+        with pytest.raises(ValueError, match="unavailable"):
+            host.check_prepared_recovery(job)
+        failed_look(settings.database, error, calls=("lstat",))
+        for operation in (
+            lambda: host.ensure_paths(recovering_database=True),
+            lambda: host.check_prepared_recovery(job),
+        ):
+            with pytest.raises(OSError, match="injected"):
+                operation()
+
+    every_case(check, count=3, error=FAILED_LOOKS)
+
+
+DATABASE_FILES = ("", "-wal", "-shm")
+
+
+@pytest.fixture
+def recovery(tmp_path):
+    return _recovery(tmp_path)
+
+
+def _recovery(folder):
+    """A candidate's database with real writes in its WAL, and the job to undo it."""
+    settings, _, _ = _configuration(folder)
+    host = worker.Worker(settings, architecture=ARCH).host
+    job = {"job_id": "job"}
+    job["snapshot_digest"] = host.take_recovery_snapshot(job)
+    crashed = settings.database.with_name("crashed.db")
+    writer = sqlite3.connect(settings.database)
+    try:
+        assert writer.execute("PRAGMA journal_mode = WAL").fetchone() == ("wal",)
+        writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        writer.execute("PRAGMA wal_autocheckpoint = 0")
+        writer.execute("INSERT INTO records VALUES ('candidate')")
+        writer.commit()
+        # Closing would merge the WAL, so take the files as a crash leaves them.
+        for suffix in DATABASE_FILES:
+            Path(f"{crashed}{suffix}").write_bytes(
+                Path(f"{settings.database}{suffix}").read_bytes()
+            )
+    finally:
+        writer.close()
+    for suffix in DATABASE_FILES:
+        Path(f"{crashed}{suffix}").replace(f"{settings.database}{suffix}")
+    displaced = settings.state_dir / "job" / "displaced.sqlite3"
+    return host, job, settings.database, displaced
+
+
+def _records(database):
+    """The rows, read from a copy so that the files stay as they are."""
+    with TemporaryDirectory(dir=database.parent) as folder:
+        copy = Path(folder) / "copy.db"
+        for suffix in (*DATABASE_FILES, "-journal"):
+            if Path(f"{database}{suffix}").exists():
+                Path(f"{copy}{suffix}").write_bytes(Path(f"{database}{suffix}").read_bytes())
+        with sqlite3.connect(copy) as connection:
+            rows = connection.execute("SELECT value FROM records").fetchall()
+        connection.close()
+    return [value for (value,) in rows]
+
+
+def _files(*databases):
+    return {
+        path: path.read_bytes()
+        for database in databases
+        for path in database.parent.glob(f"{database.name}*")
+    }
+
+
+def _assert_restored(live, displaced):
+    assert _records(live) == ["before"]
+    assert not any(Path(f"{live}{suffix}").exists() for suffix in ("-wal", "-shm", "-journal"))
+    assert _records(displaced) == ["before", "candidate"]
+
+
+def test_a_failed_look_leaves_the_live_database_together(every_case, monkeypatch, failed_look):
+    def check(folder, place, suffix, error):
+        host, job, live, displaced = _recovery(folder)
+        before = _files(live, displaced)
+        blocked = Path(f"{live if place == 'live' else displaced}{suffix}")
+        if (place, suffix) == ("displaced", "-journal"):
+            # Asked about only when the live one exists.
+            Path(f"{live}-journal").touch()
+            before = _files(live, displaced)
+        failed_look(blocked, error)
+        with pytest.raises(OSError, match="injected"):
+            host.restore_recovery_snapshot(job)
+        monkeypatch.undo()
+        assert _files(live, displaced) == before
+        assert _records(live) == ["before", "candidate"]
+        host.restore_recovery_snapshot(job)
+        _assert_restored(live, displaced)
+
+    every_case(
+        check,
+        count=24,
+        place=("live", "displaced"),
+        suffix=("-wal", "-shm", "-journal", ""),
+        error=FAILED_LOOKS,
+    )
+
+
+def test_a_failed_look_does_not_decide_that_the_restore_was_published(
+    every_case, monkeypatch, failed_look
+):
+    def check(folder, blocked, error):
+        host, job, live, displaced = _recovery(folder)
+        prepared = displaced.with_name("restore.sqlite3")
+        displaced.hardlink_to(live)
+        if blocked == "prepared":
+            prepared.write_bytes(b"prepared")
+        monkeypatch.setattr(host, "_run", lambda *_, **__: pytest.fail("restored again"))
+        before = _files(live, displaced, prepared)
+        failed_look({"displaced": displaced, "prepared": prepared, "live": live}[blocked], error)
+        with pytest.raises(OSError, match="injected"):
+            host.restore_recovery_snapshot(job)
+        assert _files(live, displaced, prepared) == before
+
+    every_case(check, count=9, blocked=("displaced", "prepared", "live"), error=FAILED_LOOKS)
+
+
+def _interrupt(monkeypatch, step, *, after):
+    """Die at one of the changes that a restore makes; None counts them."""
+    count = [0]
+
+    def patched(real):
+        def change(*arguments, **options):
+            count[0] += 1
+            if count[0] == step and not after:
+                raise Interrupted
+            result = real(*arguments, **options)
+            if count[0] == step:
+                raise Interrupted
+            return result
+
+        return change
+
+    monkeypatch.setattr(host_module.os, "replace", patched(os.replace))
+    monkeypatch.setattr(host_module.os, "link", patched(os.link))
+    monkeypatch.setattr(host_module.os, "unlink", patched(os.unlink))
+    monkeypatch.setattr(host_module, "fsync_directory", patched(host_module.fsync_directory))
+    return count
+
+
+RESTORE_STEPS = 8  # the main file, -wal, -shm, two syncs, publish, two syncs
+
+
+def test_a_restore_has_the_steps_that_are_interrupted_below(recovery, monkeypatch):
+    host, job, live, displaced = recovery
+    count = _interrupt(monkeypatch, None, after=False)
+    host.restore_recovery_snapshot(job)
+    assert count == [RESTORE_STEPS]
+    _assert_restored(live, displaced)
+
+
+def test_a_restore_interrupted_anywhere_is_finished(every_case, monkeypatch):
+    def check(folder, step, after):
+        host, job, live, displaced = _recovery(folder)
+        with monkeypatch.context() as patch:
+            _interrupt(patch, step, after=after)
+            with pytest.raises(Interrupted):
+                host.restore_recovery_snapshot(job)
+        host.restore_recovery_snapshot(job)
+        _assert_restored(live, displaced)
+        host.restore_recovery_snapshot(job)
+        _assert_restored(live, displaced)
+
+    every_case(check, count=16, step=range(1, RESTORE_STEPS + 1), after=(False, True))
+
+
+def _crash(host, job, step, *, after=True):
+    """Restore until the given change; a restore with fewer changes finishes."""
+    with pytest.MonkeyPatch.context() as patch, suppress(Interrupted):
+        _interrupt(patch, step, after=after)
+        host.restore_recovery_snapshot(job)
+
+
+def _assert_nothing_lost(live, displaced):
+    """One set has the candidate's writes, and no sidecar is displaced alone."""
+    assert any(
+        path.exists() and _records(path) == ["before", "candidate"]
+        for path in (live, displaced)
+    )
+    assert displaced.exists() or not list(displaced.parent.glob("displaced.sqlite3-*"))
+
+
+def test_a_backup_after_an_interrupted_restore_does_not_stop_it(every_case):
+    """The snapshot command leaves an empty WAL and a -shm behind."""
+
+    def check(folder, step):
+        host, job, live, displaced = _recovery(folder)
+        _crash(host, job, step)
+        _assert_nothing_lost(live, displaced)
+        command = Path(host_module.__file__).parents[1] / "snapshot_sqlite.py"
+        subprocess.run(
+            [sys.executable, command, live, displaced.with_name("backup.sqlite3")],
+            check=True, timeout=PROCESS_START_TIMEOUT, env=minimal_env(),
+        )
+        if 2 <= step <= 5:
+            assert Path(f"{live}-wal").read_bytes() == b""
+            assert Path(f"{live}-shm").exists()
+        _assert_nothing_lost(live, displaced)
+        host.restore_recovery_snapshot(job)
+        _assert_restored(live, displaced)
+
+    every_case(check, count=8, step=range(1, RESTORE_STEPS + 1))
+
+
+def test_a_backup_after_each_of_two_crashes_does_not_stop_a_restore(every_case):
+    def check(folder, first, second):
+        host, job, live, displaced = _recovery(folder)
+        for number, step in enumerate((first, second)):
+            _crash(host, job, step)
+            _assert_nothing_lost(live, displaced)
+            snapshot_database(live, displaced.with_name(f"backup-{number}.sqlite3"))
+            _assert_nothing_lost(live, displaced)
+        host.restore_recovery_snapshot(job)
+        _assert_restored(live, displaced)
+
+    every_case(
+        check,
+        count=64,
+        first=range(1, RESTORE_STEPS + 1),
+        second=range(1, RESTORE_STEPS + 1),
+    )
+
+
+def _write_outside(live):
+    outside = sqlite3.connect(live)
+    outside.execute("PRAGMA wal_autocheckpoint = 0")
+    outside.execute("INSERT INTO records VALUES ('outside')")
+    outside.commit()
+    assert Path(f"{live}-wal").stat().st_size
+    return outside
+
+
+def test_a_database_written_to_during_the_recovery_is_refused(every_case):
+    """Another program uses the live database after an interrupted restore."""
+
+    def check(folder, step):
+        host, job, live, displaced = _recovery(folder)
+        _crash(host, job, step)
+        outside = _write_outside(live)
+        try:
+            before = _files(live, displaced)
+            with pytest.raises(ValueError, match="changed during recovery"):
+                host.restore_recovery_snapshot(job)
+            assert _files(live, displaced) == before
+            assert "outside" in _records(live)
+        finally:
+            outside.close()
+
+    every_case(check, count=4, step=(2, 3, 4, 5))
+
+
+def test_a_writer_that_closed_cleanly_does_not_change_what_is_restored(every_case):
+    def check(folder, step):
+        host, job, live, displaced = _recovery(folder)
+        _crash(host, job, step)
+        _write_outside(live).close()
+        host.restore_recovery_snapshot(job)
+        assert _records(live) == ["before"]
+        if step == 1:  # its writes went into the set that is displaced afterwards
+            assert _records(displaced) == ["before", "candidate", "outside"]
+
+    every_case(check, count=5, step=(1, 2, 3, 4, 5))
+
+
+def test_a_displaced_sidecar_is_never_overwritten(every_case):
+    def check(folder, suffix):
+        host, job, live, displaced = _recovery(folder)
+        _crash(host, job, 5)
+        kept = Path(f"{displaced}{suffix}")
+        if suffix == "-journal":
+            kept.write_bytes(b"displaced")
+        content = kept.read_bytes()
+        left = Path(f"{live}{suffix}")
+        left.write_bytes(b"new content")
+        before = _files(live, displaced)
+        with pytest.raises(ValueError, match="changed during recovery"):
+            host.restore_recovery_snapshot(job)
+        assert _files(live, displaced) == before
+        left.write_bytes(b"")
+        host.restore_recovery_snapshot(job)
+        assert kept.read_bytes() == content
+        assert _files(live) == {live: live.read_bytes()}
+        assert _records(live) == ["before"]
+
+    every_case(check, count=2, suffix=("-wal", "-journal"))
+
+
+def test_a_published_restore_is_cleaned_but_not_repeated(recovery, monkeypatch):
+    host, job, live, displaced = recovery
+    host.restore_recovery_snapshot(job)
+    monkeypatch.setattr(host, "_run", lambda *_, **__: pytest.fail("restored again"))
+    for suffix in ("-wal", "-shm"):
+        Path(f"{live}{suffix}").touch()
+    host.restore_recovery_snapshot(job)
+    _assert_restored(live, displaced)
+    for suffix in ("-wal", "-journal"):
+        left = Path(f"{live}{suffix}")
+        left.write_bytes(b"new content")
+        before = _files(live, displaced)
+        with pytest.raises(ValueError, match="changed during recovery"):
+            host.restore_recovery_snapshot(job)
+        assert _files(live, displaced) == before
+        left.unlink()
+
+
+def test_a_linked_database_alone_does_not_count_as_restored(recovery):
+    host, job, live, displaced = recovery
+    displaced.hardlink_to(live)
+    host.restore_recovery_snapshot(job)
+    _assert_restored(live, displaced)
+
+
+def test_a_failed_link_changes_nothing(recovery, monkeypatch):
+    host, job, live, displaced = recovery
+    before = _files(live, displaced)
+
+    def link(*_):
+        raise PermissionError("no hard links here")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(host_module.os, "link", link)
+        with pytest.raises(PermissionError):
+            host.restore_recovery_snapshot(job)
+    assert _files(live, displaced) == before
+    host.restore_recovery_snapshot(job)
+    _assert_restored(live, displaced)
+
+
+def test_another_main_file_in_place_of_the_live_one_is_refused(recovery):
+    host, job, live, displaced = recovery
+    displaced.with_name("restore.sqlite3").touch()
+    displaced.write_bytes(live.read_bytes())
+    for suffix in ("", "-wal", "-shm"):
+        if suffix:  # the main files alone must be enough to refuse
+            Path(f"{live}{suffix}").unlink()
+        before = _files(live, displaced)
+        with pytest.raises(ValueError, match="changed during recovery"):
+            host.restore_recovery_snapshot(job)
+        assert _files(live, displaced) == before
+
+
+def test_release_metadata_that_cannot_be_looked_at_is_kept(every_case, failed_look):
+    def check(folder, blocked, error):
+        settings, _, _ = _configuration(folder)
+        host = worker.Worker(settings, architecture=ARCH).host
+        candidate = host.releases / "candidate"
+        candidate.mkdir()
+        alias = settings.install_root / "REVISION"
+        saved = host.current_release() / "REVISION"
+        alias.write_text("alias")
+        if blocked == "saved":
+            saved.write_text("saved")
+        failed_look(alias if blocked == "alias" else saved, error)
+        with pytest.raises(OSError, match="injected"):
+            host.prepare_release_metadata(
+                {"previous_release": host.current_release(), "candidate": candidate}
+            )
+        with pytest.raises(OSError):
+            os.readlink(alias)
+        assert alias.read_text() == "alias"
+        if blocked == "saved":
+            assert saved.read_text() == "saved"
+
+    every_case(check, count=6, blocked=("alias", "saved"), error=FAILED_LOOKS)
+
+
+def test_staging_keeps_the_current_release_after_one_failed_look(
+    every_case, monkeypatch, failed_look
+):
+    from types import SimpleNamespace
+
+    def check(folder, error):
+        settings, _, entry = _configuration(folder)
+        host = worker.Worker(settings, architecture=ARCH).host
+        job = {"job_id": str(uuid.uuid4()), "asset": entry}
+        release = host.releases.resolve() / f"{entry['commit'][:12]}-{job['job_id']}"
+        release.mkdir()
+        (release / "keep").touch()
+        host.switch(release)
+        monkeypatch.setattr(artifact, "verify_and_unpack", lambda *_: release / WHEEL)
+        monkeypatch.setattr(host, "_run", lambda *_, **__: SimpleNamespace(stdout=PYTHON))
+        monkeypatch.setattr(host, "_smoke", lambda *_: None)
+        failed_look(release, error, times=1)
+        with pytest.raises(OSError, match="injected"):
+            host.stage(job)
+        assert (release / "keep").is_file()
+
+    every_case(check, count=3, error=FAILED_LOOKS)

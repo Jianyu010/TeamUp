@@ -19,7 +19,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
 
-from scripts.ops.snapshot_sqlite import snapshot_database
+from scripts.ops.snapshot_sqlite import entry_mode, snapshot_database
 
 from . import artifact
 
@@ -186,9 +186,12 @@ class Host:
     def ensure_paths(self, *, recovering_database: bool = False) -> None:
         check_private(self.config.state_dir)
         check_private(self.config.socket.parent)
-        if self.config.database.is_symlink() or (
-            not recovering_database and not self.config.database.is_file()
-        ):
+        mode = entry_mode(self.config.database)
+        if mode is None:
+            valid = recovering_database
+        else:
+            valid = stat.S_ISREG(mode)
+        if not valid:
             raise ValueError("database must be an existing regular file")
         self.ensure_recovery_filesystem()
 
@@ -277,9 +280,9 @@ class Host:
             wheel = artifact.verify_and_unpack(
                 asset, config.artifact_dir, staging, runtime
             )
-            if release.exists() and release.resolve() == self.current_release():
-                raise HostFailure("stage_failed")
-            if release.exists():
+            if entry_mode(release) is not None:
+                if release.resolve() == self.current_release():
+                    raise HostFailure("stage_failed")
                 # A retry re-installs from the verified artifact after an interrupted stage.
                 shutil.rmtree(release)
             release.mkdir()
@@ -421,16 +424,14 @@ class Host:
 
     def _check_guard_owner(self, job: dict) -> None:
         if (
-            self.recovery_guard.exists()
+            entry_mode(self.recovery_guard) is not None
             and self.recovery_guard.read_text().strip() != job["job_id"]
         ):
             raise ValueError("recovery guard belongs to a different deployment")
 
     def check_prepared_recovery(self, job: dict) -> None:
-        if (
-            self.current_release() != Path(job["previous_release"])
-            or not self.config.database.is_file()
-            or self.config.database.is_symlink()
+        if self.current_release() != Path(job["previous_release"]) or not stat.S_ISREG(
+            entry_mode(self.config.database) or 0
         ):
             raise ValueError("previous release or recovered database is unavailable")
 
@@ -455,10 +456,13 @@ class Host:
         database = self.config.database
         displaced = job_dir / "displaced.sqlite3"
         restore = job_dir / "restore.sqlite3"
-        if displaced.exists() and not restore.exists() and database.exists():
-            # The previous attempt already published the restored database.
-            return
-        if not restore.exists():
+        prepared = entry_mode(restore) is not None
+        live = entry_mode(database) is not None
+        linked = entry_mode(displaced) is not None
+        same = live and linked and os.path.samestat(database.lstat(), displaced.lstat())
+        # A previous attempt may already have published the restored database.
+        published = live and linked and not same and not prepared
+        if not prepared and not published:
             self._run(
                 [
                     sys.executable,
@@ -474,19 +478,41 @@ class Host:
                 ],
                 code="snapshot_failed",
             )
-        for suffix in ("-wal", "-shm", "-journal", ""):
+        # Every look comes before the first change, so that a refusal changes
+        # nothing. The main file is linked before a sidecar moves, so that either
+        # the live or the displaced set is complete at any time (#844).
+        changes = []
+        if live and not linked:
+            changes.append((os.link, database, displaced))
+        elif live and not same and not published:
+            self._refuse_live("")
+        for suffix in ("-wal", "-journal", "-shm"):
             source = Path(f"{database}{suffix}")
             target = Path(f"{displaced}{suffix}")
-            if source.exists() and not target.exists():
-                if suffix:
-                    os.replace(source, target)
-                else:
-                    os.link(source, target)
-        fsync_directory(job_dir)
+            if entry_mode(source) is None:
+                continue
+            if entry_mode(target) is None and not published:
+                changes.append((os.replace, source, target))
+            elif suffix == "-shm" or source.lstat().st_size == 0:
+                # A reader such as the backup leaves these; they hold no writes.
+                changes.append((os.unlink, source))
+            else:
+                self._refuse_live(suffix)
+        for change, *paths in changes:
+            change(*paths)
+        if not published:
+            fsync_directory(job_dir)
+            fsync_directory(database.parent)
+            os.replace(restore, database)
         fsync_directory(database.parent)
-        os.replace(restore, database)
-        fsync_directory(database.parent)
         fsync_directory(job_dir)
+
+    @staticmethod
+    def _refuse_live(suffix: str) -> None:
+        LOGGER.error(
+            "Live database%s was written after an earlier attempt displaced it", suffix
+        )
+        raise ValueError("live database changed during recovery")
 
     def prepare_release_metadata(self, job: dict) -> None:
         previous = Path(job["previous_release"])
@@ -495,11 +521,16 @@ class Host:
         for name in ("REVISION", "previous-release"):
             alias = self.config.install_root / name
             target = Path("current") / name
-            if alias.is_symlink() and alias.readlink() == target:
+            if stat.S_ISLNK(entry_mode(alias) or 0) and alias.readlink() == target:
                 continue
             saved = previous / name
-            if alias.is_file() and not saved.exists():
-                _write_text(saved, alias.read_text())
+            if entry_mode(saved) is None:
+                try:
+                    content = alias.read_text()
+                except FileNotFoundError:
+                    pass
+                else:
+                    _write_text(saved, content)
             _publish_symlink(alias, target)
 
 
