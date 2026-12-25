@@ -25,14 +25,18 @@
   根目录的所有者必须是上述账户之一，并且其他任何账户都不能在根目录上拥有“删除子文件夹及文件”、
   “更改权限”或“取得所有权”。其他账户可以在盘符根目录下新建文件夹，这是 Windows 的默认设置。
   这条规则只适用于指向本地卷的盘符；`subst` 盘符、映射的网络驱动器或 `\\server\share` 路径
-  按父目录的更严格规则检查。
+  按父目录的更严格规则检查。不带盘符的路径（如 `\TeamUp`）和 `\\?\` 形式的路径也是如此，
+  因此请写出以盘符开头的完整路径。
   **升级说明：**早期版本从不检查盘符根目录。如果 Server 的目录所在磁盘的根目录不符合这条规则
   （例如根目录归 `NETWORK SERVICE` 所有），Server 现在会拒绝启动并报告 `private_path_acl_unsafe`；
   不会删除或修改任何数据。对 Server 的目录运行 `verify`，查看是哪个目录和哪个账户被拒绝，
-  并用 `icacls D:\` 和 `(Get-Acl D:\).Owner` 查看盘符根目录。然后二选一：把 Server 的目录移到符合条件的位置，
-  例如 `%LOCALAPPDATA%\TeamUp-Server`；或者在提升权限的命令行中修正根目录：
+  并用 `icacls D:\` 和 `(Get-Acl D:\).Owner` 查看盘符根目录；
+  `icacls` 把这三种权限显示为 `DC`、`WDAC` 和 `WO`，把包含它们的完全控制显示为 `F`。
+  然后二选一：按下文“已有部署”的步骤把 Server 的目录移到符合条件的位置，
+  例如 `%LOCALAPPDATA%\TeamUp-Server`（数据库中记录过 `artifact_path` 时暂不能移动）；或者在提升权限的命令行中修正根目录：
   所有者不受信任时运行 `icacls D:\ /setowner Administrators`，
   某个条目给了其他账户上述三种权限之一时运行 `icacls D:\ /remove:g <account>`。
+  后一条命令会删除该账户在根目录上的全部授权，而不只是被拒绝的那种权限。
   父目录上直接出现 Domain Admins 或其他具名账户时会被拒绝。用 `icacls <parent>` 查看权限条目，
   用 PowerShell 的 `(Get-Acl <parent>).Owner` 查看所有者；`icacls` 不显示所有者。
   `provision` 或 `verify` 拒绝某个父目录时，错误信息会指出该目录和账户。如果 Server 拒绝启动且只打印

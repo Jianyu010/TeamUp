@@ -32,18 +32,24 @@ This section states only how backup, restore and migration fit that policy.
   it. Other accounts may add folders to a drive root, as Windows allows by
   default. This applies to a drive letter that names a local volume; a
   `subst` letter, a mapped network drive or a `\\server\share` path is held to
-  the stricter rule for a parent folder.
+  the stricter rule for a parent folder. So is a path without a drive letter,
+  such as `\TeamUp`, or in the `\\?\` form: write the path in full, starting
+  with the drive letter.
   **Upgrade note:** earlier versions never looked at the drive root. A Server
   whose folder is on a drive that fails this rule, for example a root owned
   by `NETWORK SERVICE`, now refuses to start with `private_path_acl_unsafe`;
   nothing is deleted or changed. Run `verify` on the Server's folder to see
   the folder and the account that refuse, and inspect the drive root with
-  `icacls D:\` and `(Get-Acl D:\).Owner`. Then either move the Server's folder
-  to a location that passes, such as `%LOCALAPPDATA%\TeamUp-Server`, or put
+  `icacls D:\` and `(Get-Acl D:\).Owner`; `icacls` shows the three rights as
+  `DC`, `WDAC` and `WO`, and full control, which includes them, as `F`. Then
+  either move the Server's folder to a location that passes, such as
+  `%LOCALAPPDATA%\TeamUp-Server`, by the steps under "Existing deployment"
+  below (not possible yet with a recorded `artifact_path`), or put
   the drive root right from an elevated prompt:
   `icacls D:\ /setowner Administrators` for the owner, and
   `icacls D:\ /remove:g <account>` for an entry that gives another account
-  one of the three rights.
+  one of the three rights. The second command removes every grant that account
+  has on the root, not only the refused right.
   A parent that names Domain Admins or another account directly is refused.
   Inspect the entries with `icacls <parent>` and the owner with
   `(Get-Acl <parent>).Owner` in PowerShell; `icacls` does not show the owner.

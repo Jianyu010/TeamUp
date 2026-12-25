@@ -249,15 +249,26 @@ by `provision`, `verify`, snapshot and restore alike, as
 owned by `NETWORK SERVICE` (`S-1-5-20`), an account that many unrelated
 services share: its owner can give itself the right to rename the first
 folder on the path. `teamup-server verify --path <root>` names the root and
-the account, for example
+the account, and its line then begins, for example,
 `private_path_acl_unsafe: folder D:\ is owned by S-1-5-20 (NT AUTHORITY\NETWORK SERVICE)`.
 The operator has two remedies. Either move the storage to a location whose
-ancestors all pass, such as `%LOCALAPPDATA%\TeamUp-Server`. Or put the root
+ancestors all pass, such as `%LOCALAPPDATA%\TeamUp-Server`, by the migration
+steps in the [operator guide](../modules/server-backup.md); a deployment with
+a recorded `artifact_path` cannot be moved yet and has to use the other
+remedy. Or put the root
 right from an elevated prompt: `icacls D:\ /setowner Administrators` for an
 untrusted owner, and `icacls D:\ /remove:g <account>` for an entry that gives
 an untrusted account one of the refused rights, after checking with
 `icacls D:\` and `(Get-Acl D:\).Owner` what the root carries. TeamUp never
 changes the owner or the entries itself.
+
+The same change reaches a Server whose path starts from a root that is not a
+volume: a `subst` or mapped letter, a share, the `\\?\` form, or no drive
+letter at all. That root was not inspected either, and is now refused when it
+gives an untrusted account any right to change a folder. For
+`\TeamUp\teamup.sqlite3` on a default system drive this is always so. The
+remedy is to write the path with the drive letter of its volume, as in
+`C:\TeamUp\teamup.sqlite3`, not to change the entries of the system drive.
 
 Limits that remain. A root that is not a volume is judged as an ordinary
 folder, but the folder behind a `subst` letter or a share, and that folder's
