@@ -4,12 +4,14 @@ import json
 import logging
 import threading
 import time
+from collections import deque
 from contextlib import contextmanager
 from shutil import copyfile
 from uuid import uuid4
 
 import pytest
 import teamup_core.collaboration as core_module
+from teamup_core._write_turns import WriteTurns
 from teamup_server.collaboration import Collaboration, CollaborationError
 from visibility_world import PASSWORD, World
 
@@ -67,33 +69,87 @@ def usernames(core):
 
 
 def test_a_write_gives_up_after_its_time_and_never_happens(core, monkeypatch):
-    now, waiting = [1000.0], threading.Event()
-
-    class Lock:
-        def __init__(self, lock):
-            self.lock = lock
-
-        def acquire(self, blocking=True, timeout=-1):
-            if timeout > 0:
-                waiting.set()  # So the writer has already read the clock.
-            return self.lock.acquire(blocking, timeout)
-
-        def release(self):
-            self.lock.release()
-
-    monkeypatch.setattr(core_module, "monotonic", lambda: now[0])
-    monkeypatch.setattr(core_module, "_STOP_CHECK_SECONDS", 0.001)
-    core._write_lock = Lock(core._write_lock)
+    assert core_module._WRITE_WAIT_SECONDS == 4.0
+    monkeypatch.setattr(core_module, "_WRITE_WAIT_SECONDS", 0.3)
+    started = time.monotonic()
     with held_turn(core), in_thread(lambda: core.create_account("late", PASSWORD)) as (out, ended):
-        assert waiting.wait(WAIT)
-        now[0] += 3.9
-        assert not ended.wait(0.2)
-        now[0] += 0.2
         assert ended.wait(WAIT)
+        assert time.monotonic() - started >= 0.29
     (error,) = out
     assert isinstance(error, CollaborationError) and error.code == "unavailable"
     assert 2 <= error.retry_after <= 8
     assert usernames(core) == []
+
+
+def test_turns_are_handed_on_first_come_first_served():
+    asked, order, threads = [], [], []
+
+    class Queue(deque):
+        def append(self, waiting):
+            super().append(waiting)
+            asked.append(waiting)
+
+    turns = WriteTurns()
+    turns._queue = Queue()
+    assert turns.acquire()
+
+    def writer(number, timeout):
+        if turns.acquire(timeout):
+            order.append(number)
+            turns.release()
+
+    for number in range(20):
+        # Every fourth gives up, from the middle of the queue.
+        timeout = 0.05 if number % 4 == 3 else WAIT
+        threads.append(threading.Thread(target=writer, args=(number, timeout)))
+        threads[-1].start()
+        while len(asked) == number:
+            time.sleep(0.001)
+    for number in range(3, 20, 4):
+        threads[number].join(WAIT)
+    turns.release()
+    for thread in threads:
+        thread.join(WAIT)
+    assert order == [n for n in range(20) if n % 4 != 3]
+    assert not turns.locked() and not turns._queue
+
+
+def test_a_turn_that_arrives_with_the_time_limit_is_not_lost():
+    turns = WriteTurns()
+    for _ in range(300):
+        assert turns.acquire()
+        got = []
+        waiting = threading.Thread(target=lambda got=got: got.append(turns.acquire(0.0005)))
+        waiting.start()
+        time.sleep(0.0005)
+        turns.release()
+        waiting.join(WAIT)
+        assert turns.locked() == got[0]
+        if got[0]:
+            turns.release()
+
+
+def test_a_healthy_server_under_load_refuses_no_write(core, monkeypatch):
+    """The queue is long, but it moves: nobody is passed over until the limit is reached."""
+    monkeypatch.setattr(core_module, "_WRITE_WAIT_SECONDS", 1.0)
+    end, refused, done = time.monotonic() + 4, [], []
+
+    def write():
+        while time.monotonic() < end:
+            try:
+                with core._transaction(write=True):
+                    time.sleep(0.01)
+                done.append(1)
+            except CollaborationError as error:
+                refused.append(error.code)
+
+    threads = [threading.Thread(target=write) for _ in range(20)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(WAIT)
+    assert len(done) > 40
+    assert refused == []
 
 
 def test_a_write_that_gets_its_turn_in_time_goes_on(core):
@@ -180,6 +236,72 @@ def test_a_stop_interrupts_only_work_that_allows_it(core):
     with pytest.raises(CollaborationError, match="storage_closed"):  # Nor may new work begin.
         endless(True)
     assert core._interruptible is None
+
+
+def test_closing_interrupts_a_statement_that_began_after_the_stop(core):
+    running = threading.Event()
+
+    def endless():
+        with (
+            core._transaction(write=True) as connection,
+            core._interruptible_work(connection),
+        ):
+            core.begin_stop()  # Too early: there is no statement to interrupt yet.
+            connection.set_progress_handler(running.set, 1000)
+            work.append(connection)
+            connection.execute(ENDLESS).fetchone()
+
+    work = []
+    with in_thread(endless) as (out, ended):
+        assert running.wait(WAIT)
+        try:
+            assert core.close(timeout=5)
+        finally:
+            if not ended.is_set():
+                work[0].interrupt()
+    assert out[0].code == "storage_closed"
+
+
+@pytest.mark.parametrize("change", [False, True])
+def test_a_refused_sign_in_is_not_a_failed_one(core, monkeypatch, change):
+    core.create_account("alice", PASSWORD)
+    token = core.login("alice", PASSWORD)["access_token"]
+    before = len(core._login_checks)
+
+    def attempt():
+        if change:
+            return core.change_password(token, PASSWORD, "another long password")
+        return core.login("alice", PASSWORD)
+
+    monkeypatch.setattr(core_module, "_WRITE_WAIT_SECONDS", 0.01)
+    with held_turn(core):
+        for _ in range(8):  # More than the five failures that are allowed.
+            with pytest.raises(CollaborationError, match="unavailable"):
+                attempt()
+    assert len(core._login_checks) == before  # Nor do they use up the limit for everyone.
+    # Wrong passwords count as before, and a right one still gets in until there are five.
+    for _ in range(4):
+        with pytest.raises(CollaborationError, match="unauthorized"):
+            core.login("alice", "a wrong long password")
+    attempt()
+    with pytest.raises(CollaborationError, match="unauthorized"):
+        core.login("alice", "a wrong long password")
+    with pytest.raises(CollaborationError, match="rate_limited"):
+        core.login("alice", PASSWORD)
+
+
+def test_a_read_that_fails_during_sign_in_is_not_a_wrong_password(core, monkeypatch):
+    core.create_account("alice", PASSWORD)
+
+    def refuse(self):
+        raise CollaborationError("storage_closed")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(Collaboration, "_connect", refuse)
+        for _ in range(6):
+            with pytest.raises(CollaborationError, match="storage_closed"):
+                core.login("alice", PASSWORD)
+    assert core.login("alice", PASSWORD)["access_token"]
 
 
 class LosesCommit(Collaboration):

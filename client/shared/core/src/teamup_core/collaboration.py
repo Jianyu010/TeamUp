@@ -56,6 +56,7 @@ from ._room_changes import (
     server_generation as _server_generation,
 )
 from ._wal_header import wal_header_problem
+from ._write_turns import WriteTurns
 from .liveness import Liveness, LivenessError, LivenessHost, LivenessPolicy
 from .ops_metrics import ObservationSource, SourceSnapshot
 from .reconciliation_ledger import (
@@ -172,7 +173,6 @@ _LOG_RESULT_LIMIT = 500
 _SLOW_CHECKPOINT_MS = 1000
 _SLOW_WRITE_TURN_SECONDS = 10.0  # Fixed by docs/modules/server-health.md.
 _WRITE_WAIT_SECONDS = 4.0  # So is this.
-_STOP_CHECK_SECONDS = 0.25  # How often a waiting writer looks whether the Server stops.
 # Maintenance waits for its turn as long as it takes.
 _PATIENT: ContextVar[bool] = ContextVar("teamup_patient_writer", default=False)
 # A maintenance backlog postpones checkpoints by at most this long.
@@ -1263,7 +1263,7 @@ class RetentionPass:
     more_due: bool
 
 
-@dataclass
+@dataclass(eq=False)
 class _LoginCheck:
     username: str
     started: float
@@ -2805,7 +2805,7 @@ class Collaboration:
         )
         self._reconciliation_ledger: ReconciliationLedger | None = None
         self._deployment_id: str = ""
-        self._write_lock = Lock()
+        self._write_lock = WriteTurns()
         # The running write turn: its method's name and its monotonic start.
         self._write_turn: tuple[str, float] | None = None
         self._stopping = False
@@ -4335,17 +4335,8 @@ class Collaboration:
 
     def _wait_for_write_turn(self) -> None:
         """Take the write lock, or refuse while nothing has been written yet."""
-        if self._write_lock.acquire(blocking=False):
+        if self._write_lock.acquire(timeout=None if _PATIENT.get() else _WRITE_WAIT_SECONDS):
             return
-        deadline = None if _PATIENT.get() else monotonic() + _WRITE_WAIT_SECONDS
-        while not self._stopping:
-            wait = _STOP_CHECK_SECONDS
-            if deadline is not None:
-                wait = min(wait, deadline - monotonic())
-            if wait <= 0:
-                break
-            if self._write_lock.acquire(timeout=wait):
-                return
         # Spread, so that the refused do not all come back in the same second.
         raise CollaborationError("unavailable", retry_after=randint(2, 8))
 
@@ -4356,6 +4347,7 @@ class Collaboration:
         waits for the operations that already have the storage.
         """
         self._stopping = True
+        self._write_lock.stop()
         with self._interruptible_lock:
             if self._interruptible is not None:
                 self._interruptible.interrupt()
@@ -4526,14 +4518,18 @@ class Collaboration:
             ).fetchone()["password_digest"]
 
         # Keep Argon2 work outside the database write transaction.
-        check = self._start_password_check(session["username"])
-        with self._password_checks:
-            try:
-                _PASSWORD_HASHER.verify(digest, current_password)
-            except VerifyMismatchError:
-                raise CollaborationError("unauthorized") from None
-        with self._login_checks_lock:
-            check.succeeded = True
+        with self._password_attempt(session["username"]) as check:
+            with self._password_checks:
+                try:
+                    _PASSWORD_HASHER.verify(digest, current_password)
+                except VerifyMismatchError:
+                    raise CollaborationError("unauthorized") from None
+            self._password_was_right(check)
+            self._replace_password(token_digest, owner, digest, new_password)
+
+    def _replace_password(
+        self, token_digest: bytes | None, owner: str, digest: str, new_password: str
+    ) -> None:
         replacement = self._new_password_digest(new_password, None)
         with self._transaction(write=True) as connection:
             live = self._enrollment_session(connection, token_digest, include_session_status=True)
@@ -4970,6 +4966,23 @@ class Collaboration:
             checks.append(check)
             return check
 
+    @contextmanager
+    def _password_attempt(self, username: str) -> Iterator[_LoginCheck]:
+        """Count an attempt while it runs, and keep it only if the Server answered it."""
+        check = self._start_password_check(username)
+        try:
+            yield check
+        except BaseException as error:
+            # Refused or broken off: this says nothing about the password.
+            if getattr(error, "code", None) != "unauthorized":
+                with self._login_checks_lock, suppress(ValueError):
+                    self._login_checks.remove(check)
+            raise
+
+    def _password_was_right(self, check: _LoginCheck) -> None:
+        with self._login_checks_lock:
+            check.succeeded = True
+
     def login(
         self, username: str, password: str, purpose: str = "enrollment", *,
         renewal_secret: str | None = None,
@@ -4984,28 +4997,29 @@ class Collaboration:
             if purpose != "enrollment" or renewal_digest is None:
                 raise CollaborationError("invalid_request")
         try:
-            check = self._start_password_check(username)
-            with self._transaction() as connection:
-                account = connection.execute(
-                    """
-                    SELECT owner_id, password_digest FROM accounts
-                    WHERE username = ? AND disabled = 0 AND password_digest <> ''
-                    """,
-                    (username,),
-                ).fetchone()
-            digest = (
-                account["password_digest"] if account else self._unknown_password_digest
-            )
-            with self._password_checks:
-                try:
-                    _PASSWORD_HASHER.verify(digest, password)
-                except VerifyMismatchError:
-                    raise CollaborationError("unauthorized") from None
-            if account is None:
-                raise CollaborationError("unauthorized")
-            session = self._issue_account_session(
-                account["owner_id"], digest, purpose, renewal_digest
-            )
+            with self._password_attempt(username) as check:
+                with self._transaction() as connection:
+                    account = connection.execute(
+                        """
+                        SELECT owner_id, password_digest FROM accounts
+                        WHERE username = ? AND disabled = 0 AND password_digest <> ''
+                        """,
+                        (username,),
+                    ).fetchone()
+                digest = (
+                    account["password_digest"] if account else self._unknown_password_digest
+                )
+                with self._password_checks:
+                    try:
+                        _PASSWORD_HASHER.verify(digest, password)
+                    except VerifyMismatchError:
+                        raise CollaborationError("unauthorized") from None
+                if account is None:
+                    raise CollaborationError("unauthorized")
+                self._password_was_right(check)
+                return self._issue_account_session(
+                    account["owner_id"], digest, purpose, renewal_digest
+                )
         except CollaborationError as error:
             with self._metrics_lock:
                 if error.code == "rate_limited":
@@ -5013,9 +5027,6 @@ class Collaboration:
                 elif error.code == "unauthorized":
                     self._login_failures_total += 1
             raise
-        with self._login_checks_lock:
-            check.succeeded = True
-        return session
 
     def _issue_account_session(
         self, owner_id: str, password_digest: str, purpose: str, renewal_digest: bytes | None
@@ -5123,6 +5134,29 @@ class Collaboration:
                 if compare_digest(digest, expected):
                     owner = candidate
         return owner
+
+    def signed_in(self, tokens: Iterable[str]) -> set[str]:
+        """Return the credentials of members who are not retired and of valid account sessions.
+
+        Only for deciding which requests to take up first. It authorizes nothing.
+        """
+        found = set()
+        with self._transaction() as connection:
+            now = _session_now()
+            for token in tokens:
+                digest = _credential_digest(token)
+                if digest is not None and connection.execute(
+                    """
+                    SELECT 1 FROM members AS m LEFT JOIN accounts AS a USING (owner_id)
+                    WHERE m.token_digest = ? AND NOT m.retired AND NOT COALESCE(a.disabled, 0)
+                    UNION ALL
+                    SELECT 1 FROM account_sessions AS s JOIN accounts AS a USING (owner_id)
+                    WHERE s.token_digest = ? AND s.expires_at > ? AND NOT a.disabled
+                    """,
+                    (digest, digest, now),
+                ).fetchone():
+                    found.add(token)
+        return found
 
     def _enrollment_session(
         self,

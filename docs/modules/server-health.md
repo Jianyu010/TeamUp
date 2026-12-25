@@ -56,14 +56,23 @@ Rules:
 
 One slow write must not collect requests without end. Tracked in [#829](https://github.com/Jianyu010/TeamUp/issues/829).
 
-**The write turn.** A write waits at most 4 seconds for its turn. If it does not get one, it is refused with `unavailable` and changes nothing: neither the database nor the reconciliation ledger was touched. Collaboration enforces this for every caller. The sweeps of a maintenance pass are the exception. They wait as long as it takes, because giving up would only log errors, and the report above already names the turn they wait for.
+**The write turn.** Writes get their turn in the order in which they asked for it. A write waits at most 4 seconds. If it does not get its turn by then, it is refused with `unavailable` and changes nothing: neither the database nor the reconciliation ledger was touched. Collaboration enforces this for every caller. The sweeps of a maintenance pass are the exception to the limit, not to the order. They wait as long as it takes, because giving up would only log errors, and the report above already names the turn they wait for.
 
-**Request slots.** The Gateway works on at most 40 requests at once. A request holds its slot from the time its body has arrived until its response starts, so an event stream holds one only while it opens.
+A sign-in or password change that is refused this way does not count as a failed attempt ([account login](account-login-v1.md)). Only a password that was checked and found wrong does.
 
-- Requests that may need a write turn and requests that only read are counted apart. Each kind gets at most 30 of the 40 slots, so 10 always remain for the other kind. A stuck write can therefore turn away writes, never reads.
+**Request slots.** The Gateway works on at most 38 requests at once. A request holds its slot from the time its body has arrived until its response starts, so an event stream holds one only while it opens.
+
+| Requests | Slots | Of these at most for writes, and at most for reads | Queue, for writes and for reads each |
+| --- | --- | --- | --- |
+| Signed in | 32 | 24 | 200 |
+| All others | 6 | 4 | 100 |
+
+- **Signed in** means that the bearer credential belongs to a member who is not retired or to an account session that is still valid. All others are requests without a credential, with an unknown, expired or displaced one, or with an enrollment key. Among them are sign-in, the version and the Console's own files. They have slots of their own, so however many there are, they never take the place of a signed-in request.
+- Finding out whether a credential is signed in costs a read, so the Gateway does it only when it matters. While one of the 6 other slots is free, any request takes it without being asked. Once none is, the Gateway asks Collaboration about the credential, on a thread of its own and for all such requests together, and remembers a positive answer for 30 seconds. A signed-in request therefore never waits behind the others. This only chooses the slot. Every request is still authorized as before, so a credential revoked a moment ago gains nothing from it.
+- Requests that may need a write turn and requests that only read are counted apart, so some slots always remain for the other kind. A stuck write can therefore turn away writes, never reads.
 - `GET` requests only read, except those that record something: reading the current Board (`GET /v1/rooms/{room_id}/board`), the operator's transcript and the operator's log. Every other method counts as a write.
-- A request that finds no slot waits in the queue of its kind for at most 4 seconds, in order of arrival. The queue holds at most 200 requests. A request that finds the queue full, or waits too long, is refused. It never reaches a handler.
-- Together the two waits stay below the 10 seconds after which the Client gives up, so an answer still finds its caller, and a write that nobody waits for any more is not carried out later.
+- A request that finds no slot waits in its queue, in order of arrival. The check of its credential and this wait together take at most 4 seconds. A request that finds the queue full, or waits too long, is refused. It never reaches a handler.
+- Together with the wait for the write turn this stays below the 10 seconds after which the Client gives up, so an answer still finds its caller, and a write that nobody waits for any more is not carried out later.
 
 **The answer** is HTTP 503 `unavailable` with `Retry-After`. What a Client may conclude from it is in [Client-Server v1](client-server-v1.md#a-busy-or-stopping-server-829).
 

@@ -3,16 +3,29 @@
 import asyncio
 import re
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Collection
+from hashlib import sha256
 from random import randint
+from typing import NamedTuple
 
+from anyio import CapacityLimiter
+from anyio.to_thread import run_sync
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-SLOTS = 40
-KIND_SLOTS = 30  # Leaves 10 for the other kind, so stuck writes never stop reads.
-QUEUE_LENGTH = 200
+
+class Limits(NamedTuple):
+    slots: int
+    kind_slots: int  # For writes, and for reads: stuck writes never stop reads.
+    queue: int
+
+
+# Two worker threads remain for event streams that are already open.
+SIGNED_IN = Limits(slots=32, kind_slots=24, queue=200)
+OTHERS = Limits(slots=6, kind_slots=4, queue=100)
 QUEUE_SECONDS = 4.0
+REMEMBER_SECONDS = 30.0
+_REMEMBER_AT_MOST = 10_000
 
 _READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 # GET routes that record something, and so need a write turn.
@@ -30,58 +43,138 @@ def _path(scope: Scope) -> str:
     return path[len(root):] if root and path.startswith(root + "/") else path
 
 
+def _credential(scope: Scope) -> str | None:
+    """The bearer credential, read as the routes read it."""
+    for name, value in scope["headers"]:
+        if name == b"authorization":
+            parts = value.decode("latin-1").split()
+            if len(parts) == 2 and parts[0].lower() == "bearer":
+                return parts[1]
+            return None
+    return None
+
+
+class SignedIn:
+    """Knows which credentials are signed in. Only chooses the slot; it authorizes nothing."""
+
+    def __init__(self, check: Callable[[Collection[str]], set[str]]) -> None:
+        self._check = check
+        self._known: dict[bytes, float] = {}  # Digest, and until when.
+        self._asked: dict[str, asyncio.Future[bool]] = {}
+        self._asking: asyncio.Task[None] | None = None
+
+    def remembers(self, credential: str) -> bool:
+        until = self._known.get(sha256(credential.encode("latin-1")).digest(), 0.0)
+        return until > asyncio.get_running_loop().time()
+
+    def remember(self, credential: str) -> None:
+        if len(self._known) >= _REMEMBER_AT_MOST:
+            self._known.clear()
+        digest = sha256(credential.encode("latin-1")).digest()
+        self._known[digest] = asyncio.get_running_loop().time() + REMEMBER_SECONDS
+
+    async def includes(self, credential: str, seconds: float) -> bool:
+        loop = asyncio.get_running_loop()
+        answer = self._asked.get(credential)
+        if answer is None:
+            answer = self._asked[credential] = loop.create_future()
+        if self._asking is None:
+            self._asking = asyncio.create_task(self._ask())
+        await asyncio.wait({answer}, timeout=seconds)
+        if not (answer.done() and answer.result()):
+            return False
+        self.remember(credential)
+        return True
+
+    async def _ask(self) -> None:
+        """Ask for all that wait at once, on a thread that no request can take."""
+        limiter = CapacityLimiter(1)
+        try:
+            while self._asked:
+                asked, self._asked = self._asked, {}
+                found: set[str] = set()
+                try:
+                    found = await run_sync(self._check, list(asked), limiter=limiter)
+                except Exception:  # noqa: BLE001, S110 - the request itself meets and reports it.
+                    pass
+                finally:
+                    for credential, answer in asked.items():
+                        answer.set_result(credential in found)
+        finally:
+            self._asking = None
+
+
+class _Lane:
+    """The slots and queues of one group of requests."""
+
+    def __init__(self, limits: Limits) -> None:
+        self.limits = limits
+        self.active = {True: 0, False: 0}  # By whether the request may write.
+        self.queues: dict[bool, deque[asyncio.Future[bool]]] = {True: deque(), False: deque()}
+
+    def free(self, writes: bool) -> bool:
+        """Whether there is a slot, not counting the requests that wait for one."""
+        return (
+            self.active[writes] < self.limits.kind_slots
+            and sum(self.active.values()) < self.limits.slots
+        )
+
+
 class RequestSlots:
     """Hands out request slots, on the event loop only."""
 
     def __init__(self) -> None:
-        self._active = {True: 0, False: 0}  # By whether the request may write.
-        self._queues: dict[bool, deque[asyncio.Future[bool]]] = {True: deque(), False: deque()}
+        self.lanes = {True: _Lane(SIGNED_IN), False: _Lane(OTHERS)}  # By whether signed in.
         self.stopping = False
         self.refused = 0
         self.cancelled = 0
 
-    def _free(self, writes: bool) -> bool:
-        return self._active[writes] < KIND_SLOTS and sum(self._active.values()) < SLOTS
+    def at_once(self, signed_in: bool, writes: bool) -> bool:
+        lane = self.lanes[signed_in]
+        return lane.free(writes) and not lane.queues[writes]
 
-    async def take(self, writes: bool) -> bool:
+    async def take(self, signed_in: bool, writes: bool, seconds: float) -> bool:
         """Take a slot, waiting for a limited time; return whether there was one."""
-        queue = self._queues[writes]
+        lane = self.lanes[signed_in]
+        queue = lane.queues[writes]
         if self.stopping:
             return False
-        if self._free(writes) and not queue:
-            self._active[writes] += 1
+        if self.at_once(signed_in, writes):
+            lane.active[writes] += 1
             return True
-        if len(queue) >= QUEUE_LENGTH:
+        if len(queue) >= lane.limits.queue:
             return False
         turn = asyncio.get_running_loop().create_future()
         queue.append(turn)
         try:
-            await asyncio.wait({turn}, timeout=QUEUE_SECONDS)
+            await asyncio.wait({turn}, timeout=max(seconds, 0))
         except asyncio.CancelledError:
             if turn.done() and turn.result():
-                self.release(writes)  # It was handed over in the same moment.
+                self.release(signed_in, writes)  # It was handed over in the same moment.
             raise
         finally:
             if not turn.done():
                 queue.remove(turn)
         return turn.done() and turn.result()
 
-    def release(self, writes: bool) -> None:
-        self._active[writes] -= 1
+    def release(self, signed_in: bool, writes: bool) -> None:
+        lane = self.lanes[signed_in]
+        lane.active[writes] -= 1
         # At most one kind can be waiting for a slot of its own; the other kind may
         # have waited only for the total.
         for kind in (writes, not writes):
-            queue = self._queues[kind]
-            while queue and self._free(kind):
-                self._active[kind] += 1
+            queue = lane.queues[kind]
+            while queue and lane.free(kind):
+                lane.active[kind] += 1
                 queue.popleft().set_result(True)
 
     def stop(self) -> None:
         """Refuse everything that waits, now and from now on."""
         self.stopping = True
-        for queue in self._queues.values():
-            while queue:
-                queue.popleft().set_result(False)
+        for lane in self.lanes.values():
+            for queue in lane.queues.values():
+                while queue:
+                    queue.popleft().set_result(False)
 
     def summary(self) -> str | None:
         """Say what the stop did to the requests it met, if there were any."""
@@ -104,11 +197,13 @@ class SlotGate:
         self,
         app: ASGIApp,
         slots: RequestSlots,
+        signed_in: Callable[[Collection[str]], set[str]],
         unavailable: Callable[[], JSONResponse],
         error_key: str,
     ) -> None:
         self._app = app
         self._slots = slots
+        self._signed_in = SignedIn(signed_in)
         self._unavailable = unavailable
         self._error_key = error_key
 
@@ -136,7 +231,19 @@ class SlotGate:
 
         slots = self._slots
         writes = may_write(scope["method"], _path(scope))
-        if not await slots.take(writes):
+        clock = asyncio.get_running_loop().time
+        latest = clock() + QUEUE_SECONDS
+        credential = _credential(scope)
+        signed_in = credential is not None and self._signed_in.remembers(credential)
+        # Asking costs a read, so ask only when the request would have to wait otherwise.
+        if (
+            credential is not None
+            and not signed_in
+            and not slots.stopping
+            and not slots.at_once(False, writes)
+        ):
+            signed_in = await self._signed_in.includes(credential, QUEUE_SECONDS)
+        if not await slots.take(signed_in, writes, latest - clock()):
             slots.refused += slots.stopping
             await self._refuse(scope, receive, send, retry=True)
             return
@@ -146,7 +253,7 @@ class SlotGate:
             nonlocal holding
             if holding:
                 holding = False
-                slots.release(writes)
+                slots.release(signed_in, writes)
 
         async def replay() -> Message:
             return arrived.popleft() if arrived else await receive()

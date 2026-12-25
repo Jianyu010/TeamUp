@@ -877,6 +877,7 @@ class Gateway:
         app.add_middleware(
             SlotGate,
             slots=self._slots,
+            signed_in=collaboration.signed_in,
             unavailable=partial(_error, "unavailable"),
             error_key=ERROR_CODE_KEY,
         )

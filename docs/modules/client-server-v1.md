@@ -197,7 +197,18 @@ A Server that cannot take up a request in time answers 503 `unavailable` instead
 
 - **With `Retry-After`** the request was refused before any of it was carried out. Nothing was written, neither to the database nor to the reconciliation ledger. The value is a whole number of seconds from 2 to 8, chosen at random for each answer, so that Clients which obey it do not all come back in the same second.
 - **Without `Retry-After`** the answer says nothing about the outcome. The write may have been applied, and a decision may already be in the reconciliation ledger although the database did not commit it.
-- **Repeating is safe in both cases** with the same request: the same `client_message_id`, `client_task_id` or `operation_id` where the route has one. If the first attempt was applied, the original result comes back. If it was not, the repeat applies it once. A decision that was recorded in the ledger without a commit is recorded a second time by the repeat, and a restore that replays both reaches the same state.
+- **Repeating after `Retry-After`** is always safe, because nothing was applied.
+- **Repeating without `Retry-After`** is safe for a request that carries an ID of its own, if the ID and the content stay the same. If the first attempt was applied, the original result comes back. If it was not, the repeat applies it once. These calls carry one:
+
+  | ID | Calls |
+  | --- | --- |
+  | `operation_id` | Every room command (`POST /v1/room-commands`), including `create_room` |
+  | `client_message_id` | Sending a room message or a direct message |
+  | `client_task_id`, `client_progress_id` | Creating a task, reporting progress |
+  | `client_request_id` | Creating a linked room, inviting, creating a share token, reviving a private room (optional there) |
+
+  Other calls carry none. **`POST /v1/rooms` creates a second room** if the first attempt was applied, so look at `GET /v1/rooms` before you repeat it, or use the room command. No released Client repeats it by itself: after a failed connection a Client tries only `GET` requests again. For the remaining calls, look at the current state first. Calls that set a state, such as removing a member, taking back sight of a room or acknowledging an inbox event, reach the same state when repeated, but may answer with an error such as `not_found` or `conflict`.
+- **The reconciliation ledger.** A decision that was recorded there without a commit is recorded a second time by the repeat, and a restore that replays both reaches the same state.
 - **Reads** are not refused because writes are stuck. A Client can open its event stream, check its member and read while the Server cannot write.
 
 Clients released before this rule need no change. No Client reads `Retry-After` yet. A Client treats any 5xx as it treats a request that timed out, which is what the same requests met before this rule:
