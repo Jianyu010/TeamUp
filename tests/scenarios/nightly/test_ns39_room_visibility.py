@@ -526,11 +526,18 @@ class _ServedWorld(World):
         return self.http.request(method, path, headers=_auth(token), json=body)
 
 
-@pytest.mark.scenario(
-    "NS-40",
-    "Random histories with restarts: a member sees a hidden room exactly when its account is listed",
+@pytest.mark.parametrize(
+    "history",
+    [
+        # One ID for each history: the nightly report refuses an ID that appears twice.
+        pytest.param(history, id=str(history), marks=pytest.mark.scenario(
+            f"NS-40.{number}",
+            "Histories with restarts: a member sees a hidden room exactly when its account is listed"
+            f" ({history})",
+        ))
+        for number, history in enumerate([102, 121, 137, *REVIVAL_HISTORIES], start=1)
+    ],
 )
-@pytest.mark.parametrize("history", [102, 121, 137, *REVIVAL_HISTORIES], ids=str)
 def test_hidden_room_invariant_holds_through_random_histories(ws, history):
     async def scenario() -> None:
         clock = RoomClock()
