@@ -51,7 +51,7 @@ async def handle(request: dict, ssh_program: Path) -> dict:
         raise ProviderError("invalid_provider")
     values = request["values"]
     validate(form, values)
-    if op == "test" and request.get("first_run"):
+    if op == "test" and request.get("first_run") is True:
         # A first-run test (#571) reports what `setup` would refuse at the
         # profile path. It publishes nothing. `config` alone is not enough:
         # desktops up to v0.4.15 send it to re-save an existing profile (#814).

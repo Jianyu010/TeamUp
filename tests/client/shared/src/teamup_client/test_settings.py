@@ -390,6 +390,9 @@ def test_a_first_run_test_reports_an_existing_profile_and_an_ordinary_test_does_
         # A test from Settings names no profile path and only probes.
         assert call("test", "http", values=values) == {"state": "ready"}
         probe.assert_called_once()
+        # Only the literal true marks a first-run test.
+        for marker in (1, "true", False, None):
+            assert call("test", "http", values=values, config=str(target), first_run=marker) == {"state": "ready"}
         assert target.read_bytes() == b'{"mine": true}'
 
 
