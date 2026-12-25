@@ -3,11 +3,13 @@
 Contract: docs/modules/client-console.md, "Hidden rooms".
 """
 
+from concurrent.futures import ThreadPoolExecutor
+
 import pytest
 
-from tests.scenarios._room_sync import console_session_id, room_sync_stack
+from tests.scenarios._room_sync import COMMANDS, console_session_id, room_sync_stack
 from tests.scenarios._scenario_browser import account_cli
-from tests.scenarios._stack import new_secret, wait_for
+from tests.scenarios._stack import allow, new_secret, wait_for
 from tests.system.test_console_reads_after_leaving import (
     loopback_console,
     posix_only,
@@ -132,3 +134,22 @@ def test_without_its_ledger_the_server_offers_nothing_but_the_list_stays_readabl
                 assert page.change(action, room_id, "writer") == (409, {"state": "unsupported"})
             assert page.visible_to(room_id)["visible_to"] == ["reader"]
             assert {room["id"] for room in page.workspace()["rooms"]} == before
+
+
+def test_a_creation_whose_answer_was_lost_is_repeated_and_not_doubled(ws):
+    with (
+        room_sync_stack(ws, server_args=hidden_server_args(ws)) as stack,
+        stack.console(stack.first_reader) as console,
+    ):
+        page = Page(console, console_session_id(console, stack.reader))
+        entries = {"name": "Quiet work", "visible_to": ["writer"]}
+        with stack.relay.pause_exchange(COMMANDS, "POST", drop=True) as lost, ThreadPoolExecutor(1) as pool:
+            first = pool.submit(page.create, **entries)
+            assert lost.reached.wait(allow(8)), "The Server never committed the creation"
+            lost.release.set()
+            assert first.result(timeout=allow(30)) == (503, {"state": "command_outcome_unknown"})
+        status, again = page.create(**entries)
+        (room,) = stack.api.call("GET", "/v1/rooms", stack.reader.token)["rooms"]
+        assert (status, again["room_id"]) == (200, room["room_id"]), again
+        # Once it is confirmed, the same entries are a new wish and make a new room.
+        assert page.create(**entries)[1]["room_id"] != room["room_id"]
