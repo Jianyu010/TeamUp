@@ -5,6 +5,7 @@ import json
 import os
 import signal
 import sqlite3
+import stat
 import sys
 from pathlib import Path
 
@@ -18,13 +19,16 @@ from ._config import (
     require_profile_location,
 )
 from ._connection import TransportError
+from ._local import LocalError, endpoint_in_use
 from .communication import ProviderError
 from .ipc import _expand_home
 
 FORMS = _server_settings.FORMS
-# The desktop ends a `summary` helper after this long, but from Windows it can
-# end only wsl.exe, not this process inside WSL. So the helper has the same limit.
+# The desktop ends a helper that only looks at files after this long, but from
+# Windows it can end only wsl.exe, not this process inside WSL. So the helper has
+# the same limit.
 SUMMARY_SECONDS = 10
+READ_ONLY = {"summary", "missing"}
 
 
 def validate(form: dict, values: dict) -> None:
@@ -48,6 +52,8 @@ async def handle(request: dict, ssh_program: Path) -> dict:
         return {"providers": FORMS}
     if op == "summary":
         return {"destinations": [_summary(path) for path in request["configs"]]}
+    if op == "missing":
+        return _missing(request["config"])
     kind = request["provider"]
     form = next((row for row in FORMS if row["id"] == kind), None)
     if not form:
@@ -91,6 +97,67 @@ def _summary(config) -> dict | None:
         return None
 
 
+def _missing(config) -> dict:
+    """Whether the profile file of a named connection is proven to be gone (#763).
+
+    Read-only. "Not found" is no proof by itself: a disk that is not connected
+    gives the same answer, so the `profiles` folder must answer with content.
+    """
+    try:
+        path = _profile_path(config)
+        # The folder first: looking at the file would follow a linked folder,
+        # which the Client refuses. Links higher up are followed.
+        folder, client = _lstat(path.parent), "none"
+        if folder is None:
+            if not _has_folders(path.parent.parent):
+                return {"state": "undecided"}
+        else:
+            # The lstat of a Windows junction says that it is a folder.
+            if not stat.S_ISDIR(folder.st_mode) or path.parent.is_junction():
+                return {"state": "blocked"}
+            entry = _lstat(path)
+            if entry is not None:
+                return {"state": "present" if stat.S_ISREG(entry.st_mode) else "blocked"}
+            try:
+                # create_connection_profile puts the socket beside the profile file.
+                client = "running" if endpoint_in_use(path.parent / "client.sock") else "none"
+            except LocalError:
+                client = "not_private"
+        # A disk that went away or came back between the looks proves nothing.
+        again = _lstat(path.parent)
+        if (folder and (folder.st_dev, folder.st_ino)) != (again and (again.st_dev, again.st_ino)):
+            return {"state": "undecided"}
+        return {"state": "missing", "client": client}
+    except NotADirectoryError:
+        return {"state": "blocked"}
+    except (ProviderError, OSError, ValueError, TypeError):
+        raise ProviderError("profile_unconfirmed") from None
+
+
+def _has_folders(profiles: Path) -> bool:
+    """Whether ``profiles`` holds the folder of any connection.
+
+    Files do not count: the system leaves its own, such as .DS_Store, in the
+    place where a disk was mounted.
+    """
+    try:
+        with os.scandir(profiles) as entries:
+            return any(entry.is_dir(follow_symlinks=False) and not entry.is_junction() for entry in entries)
+    except FileNotFoundError:
+        return False
+
+
+def _lstat(path: Path):
+    """The entry at ``path``, or None when the system says that there is none.
+
+    Every other failure to look raises.
+    """
+    try:
+        return path.lstat()
+    except FileNotFoundError:
+        return None
+
+
 def _profile_path(config: str) -> Path:
     path = _expand_home(config)
     if not path.is_absolute():
@@ -126,7 +193,7 @@ def main():
         if len(raw) > 65536:
             raise ValueError
         request = json.loads(raw)
-        limited = request["op"] == "summary" and sys.platform != "win32"
+        limited = request["op"] in READ_ONLY and sys.platform != "win32"
         if limited:
             # The default action ends the process even inside a blocked read.
             signal.signal(signal.SIGALRM, signal.SIG_DFL)

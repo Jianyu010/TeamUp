@@ -100,7 +100,7 @@ async function destinationBody(response) {
 
 // Operations share one queue, so a read that the page repeats on its own must
 // not hold up what a person clicks for as long as a connection test may take.
-const helperTimeouts = {summary: 10000, other: 115000};
+const helperTimeouts = {summary: 10000, missing: 10000, other: 115000};
 
 function runHelper(command, request, environment, timeouts = helperTimeouts) {
   return new Promise((resolve, reject) => {
@@ -180,6 +180,39 @@ async function createSettings({base, directory, namespace = "", storage, invoke,
     return record.credential;
   }
 
+  // Whether the profile file of a named connection is gone (#763). The Client's
+  // own helper decides. Returns "gone" or the code that refuses a removal, and
+  // "failed" when there is no answer. An answer this bridge does not know is
+  // no proof of anything.
+  async function presence(profile) {
+    let result;
+    try { result = await invoke({op: "missing", config: profile.config}); }
+    catch { return "failed"; }
+    if (result?.error !== undefined) {
+      switch (result.error) {
+        // The helper ran into a failure of its own.
+        case "unavailable": return "failed";
+        // A helper that predates the question: it misses the provider in it.
+        case "invalid_configuration": return "update_required";
+        default: return "profile_unconfirmed";
+      }
+    }
+    if (result?.state === "missing") {
+      switch (result.client) {
+        case "none": return "gone";
+        case "running": return "profile_in_use";
+        case "not_private": return "profile_not_private";
+        default: return "profile_unconfirmed";
+      }
+    }
+    switch (result?.state) {
+      case "present": return "profile_present";
+      case "blocked": return "profile_blocked";
+      case "undecided": return "profile_undecided";
+      default: return "profile_unconfirmed";
+    }
+  }
+
   async function apply(input) {
     if (switching) return {error: "switching"};
     const {op, id} = input;
@@ -222,12 +255,24 @@ async function createSettings({base, directory, namespace = "", storage, invoke,
     let selected = find(id);
     let profiles = catalog.profiles;
     if (op === "remove") {
-      if (!selected || selected === original || !unsupported(selected)) return {error: "invalid_request"};
+      if (!selected || selected === original || (noConnectionTypes && !unsupported(selected))) return {error: "invalid_request"};
+      if (!unsupported(selected)) {
+        const found = await presence(selected);
+        // The person may decide what the helper cannot, and nothing else.
+        const decided = found === "profile_undecided" && input.confirm_undecided === true;
+        if (found !== "gone" && !decided) return {error: found === "failed" ? "profile_unconfirmed" : found};
+      }
       // Removing the selected record must not leave the catalog pointing at
       // it: the app already runs the original profile in its place. Removing
       // any other record leaves the running profile exactly as it is.
       const active = catalog.active === selected.id ? original.id : catalog.active;
       await persist({...catalog, profiles: profiles.filter(p => p.id !== selected.id), active});
+      if (selected === current) {
+        // The running profile is gone from the list: open the original one.
+        switching = true;
+        setImmediate(restart);
+        return {state: "switching"};
+      }
       return {state: "removed"};
     }
     if (op === "test" || op === "save") {
@@ -287,16 +332,23 @@ async function createSettings({base, directory, namespace = "", storage, invoke,
           id: entry.id, provider: form.id, credential: secret,
         })).toString("base64");
       }
+      // A profile that is gone is created again in a folder of its own, like
+      // that of a new connection, and leaves no "(previous)" record (#763).
+      const found = selected ? await presence(selected) : undefined;
+      if (same && ["profile_blocked", "profile_undecided", "profile_unconfirmed"].includes(found)) return {error: found};
+      // Neither its Client nor its folder's permissions matter to the new one.
+      const gone = ["gone", "profile_in_use", "profile_not_private"].includes(found);
+      const keep = same && !gone;
       if (form.mode === "native") {
-        entry.config = same ? selected.config :
+        entry.config = keep ? selected.config :
           posix.join(posix.dirname(base), "profiles", entry.id.replaceAll("-", "").slice(0, 16), "client.json");
       }
       // Unchanged fields keep the existing profile, so they are only probed (#814).
-      const result = await invoke(same ? {op: "test", provider: form.id, values}
+      const result = await invoke(keep ? {op: "test", provider: form.id, values}
         : {op: "create", provider: form.id, values, config: entry.config});
       if (result.state !== "ready") return result;
       // Preserve the old login, socket and bindings if an edit changes a native destination.
-      if (selected?.mode === "native" && !same) {
+      if (selected?.mode === "native" && !same && !gone) {
         const taken = new Set([...profiles.map(p => p.name), name].map(value => value.toLowerCase()));
         const backup = {...selected};
         for (let i = 1; ; i++) {

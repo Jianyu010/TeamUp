@@ -1,5 +1,6 @@
 """Hidden rooms on a command-journal host (docs/modules/room-visibility.md)."""
 
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -20,10 +21,10 @@ def test_a_command_journal_host_does_not_offer_hidden_rooms(tmp_path: Path) -> N
     journal = CommandJournal(first.deployment_id, 1, "key1", lambda data: b"s", lambda data, sig: True)
     first.close()
 
-    host = Collaboration(db_path, {}, command_journal=journal)
-    assert "room_visibility" not in host.sync_capabilities(token)
-    assert "room_visibility" not in host.account_capabilities(session)
-    with pytest.raises(CollaborationError) as refused:
-        host.create_room(token, "Plan", None, None, visibility="private", visible_to=[])
-    assert refused.value.code == "invalid_request"
-    assert host.create_room(token, "Plan", None, None, visibility="private")["visibility"] == "private"
+    with closing(Collaboration(db_path, {}, command_journal=journal)) as host:
+        assert "room_visibility" not in host.sync_capabilities(token)
+        assert "room_visibility" not in host.account_capabilities(session)
+        with pytest.raises(CollaborationError) as refused:
+            host.create_room(token, "Plan", None, None, visibility="private", visible_to=[])
+        assert refused.value.code == "invalid_request"
+        assert host.create_room(token, "Plan", None, None, visibility="private")["visibility"] == "private"
