@@ -140,6 +140,17 @@ def test_hidden_rooms_stay_hidden_and_closed_to_change_when_the_ledger_is_missin
     assert world.rows(
         "SELECT COUNT(*) FROM room_members WHERE room_id = ? AND member_id = ?", room_id, bob.member_id
     ) == [(1,)]
+    # Trusting an account would list it, so that is refused too, by either route.
+    pool = world.ok(lead, "GET", f"/v1/rooms/{room_id}/trusted-pool")
+    assert _error(world.post(
+        lead.account, f"/v1/account/rooms/{room_id}/trusted-pool",
+        {"policy_revision": pool["policy_revision"], "add_owner_ids": [carol.account.owner_id]},
+    )) == LEDGER_REQUIRED
+    assert world.rows("SELECT COUNT(*) FROM room_trusted_pool WHERE room_id = ?", room_id) == [(1,)]
+    # A room that is not hidden is unaffected.
+    plain = world.ok(lead, "POST", "/v1/rooms", {"name": "Plain", "visibility": "private"})["room_id"]
+    world.ack(lead, plain)
+    _trust(world, lead, plain, carol.account)
     assert world.rows("SELECT room_id, owner_id FROM room_visible_to ORDER BY 2") == stored
     assert _fences(world) == set()
 
@@ -292,3 +303,4 @@ def test_revoke_deletes_the_accounts_closed_room_notices_in_the_family(world: Wo
     )}
     assert carol.member_id in left and bob.member_id not in left
     assert world.ok(bob, "GET", "/v1/room-notices")["notices"] == []
+

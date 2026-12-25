@@ -431,11 +431,22 @@ def test_a_fence_lifted_before_the_snapshot_is_not_put_back(tmp_path: Path) -> N
             world.lead["token"], room_id, member["member_id"],
             _membership(world.live_db, room_id, member),
         )
-    world.clock.advance(minutes=1)
+    # The clock never moves: every decision carries the same time, so only the ledger
+    # sequence numbers recorded with them can tell which came first.
     world.svc.grant_room_visibility_as_account(world.sessions["alice"], room_id, "bobby")
     world.svc.revoke_room_visibility(world.sessions["alice"], room_id, "carol")
-    world.clock.advance(minutes=1)
     world.svc.grant_room_visibility(world.lead["token"], room_id, "carol")
+    times = {entry["recorded_at"] for entry in world.ledger_entries("visible_to_fenced")}
+    times |= {entry["recorded_at"] for entry in world.ledger_entries("visible_to_revoked")}
+    assert len(times) == 1
+    assert _query(
+        world.live_db,
+        "SELECT json_extract(detail, '$.ledger_seq') FROM room_log "
+        "WHERE kind IN ('visible_to_fenced', 'visible_to_revoked') ORDER BY 1",
+    ) == [(entry["seq"],) for entry in sorted(
+        world.ledger_entries("visible_to_fenced") + world.ledger_entries("visible_to_revoked"),
+        key=lambda entry: entry["seq"],
+    )]
     assert _fenced(world.live_db) == set()
     backup = world.backup()
 

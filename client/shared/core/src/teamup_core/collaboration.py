@@ -3040,9 +3040,13 @@ class Collaboration:
         if not self._hidden_rooms_supported():
             raise CollaborationError("conflict", reason="reconciliation_ledger_required")
 
-    def _record_ledger(self, kind: str, payload: dict[str, object], recorded_at: str) -> None:
-        if self._reconciliation_ledger is not None:
-            self._reconciliation_ledger.append(kind, payload, recorded_at)
+    def _record_ledger(
+        self, kind: str, payload: dict[str, object], recorded_at: str
+    ) -> int | None:
+        """Append one decision; return its ledger sequence number, if a ledger is kept."""
+        if self._reconciliation_ledger is None:
+            return None
+        return self._reconciliation_ledger.append(kind, payload, recorded_at).seq
 
     def _migrate_room_leadership(self, connection: sqlite3.Connection) -> None:
         connection.execute(
@@ -9215,14 +9219,16 @@ class Collaboration:
             self._revoke_pending_grants(
                 connection, pending["room_id"], pending["invitee_member_id"], actor
             )
-        self._log_room_event(
-            connection, room_id, "visible_to_fenced", actor=actor, subject=member_id,
-            detail={"owner_id": owner_id},
-        )
-        self._record_ledger(
+        # The log entry carries the ledger sequence number, so a restore can tell a
+        # decision the snapshot already holds from one made after it.
+        ledger_seq = self._record_ledger(
             "visible_to_fenced",
             {"room_id": room_id, "owner_id": owner_id, "fenced_at": _rfc3339(now)},
             _rfc3339(now),
+        )
+        self._log_room_event(
+            connection, room_id, "visible_to_fenced", actor=actor, subject=member_id,
+            detail={"owner_id": owner_id, "ledger_seq": ledger_seq},
         )
 
     @staticmethod
@@ -9253,6 +9259,8 @@ class Collaboration:
         self._check_child_pool_additions(connection, room_id, add_ids)
         if _visible_root(connection, room_id) != room_id:
             return
+        # Without the ledger nothing changes who can see a hidden room.
+        self._require_visibility_ledger()
         for owner_id in add_ids:
             inserted = connection.execute(
                 """
@@ -9518,9 +9526,17 @@ class Collaboration:
             (target_owner, room_id),
         )
         now_text = self._now()
+        ledger_seq = self._record_ledger(
+            "visible_to_revoked",
+            {"room_id": room_id, "owner_id": target_owner, "revoked_at": now_text},
+            now_text,
+        )
         self._log_room_event(
             connection, room_id, "visible_to_revoked",
-            detail={"owner_id": target_owner, "by_owner_id": by_owner_id, "source": "revoke"},
+            detail={
+                "owner_id": target_owner, "by_owner_id": by_owner_id, "source": "revoke",
+                "ledger_seq": ledger_seq,
+            },
         )
         by = connection.execute(
             "SELECT username FROM accounts WHERE owner_id = ?", (by_owner_id,)
@@ -9531,11 +9547,6 @@ class Collaboration:
             f"(removed by account {by['username'] if by is not None else 'unknown'}).",
             {"change": "revoked", "owner_id": target_owner},
         ))
-        self._record_ledger(
-            "visible_to_revoked",
-            {"room_id": room_id, "owner_id": target_owner, "revoked_at": now_text},
-            now_text,
-        )
         return notified
 
     def _revoke_pending_grants(
@@ -11216,6 +11227,19 @@ class Collaboration:
         return {"visible_to_enabled": True} if _visible_to_enabled(connection, room_id) else {}
 
     @staticmethod
+    def _decision_in_snapshot(
+        connection: sqlite3.Connection, room_id: str, kind: str, ledger_seq: int
+    ) -> bool:
+        """Whether this database committed the ledger decision with this sequence number."""
+        return connection.execute(
+            """
+            SELECT 1 FROM room_log
+            WHERE room_id = ? AND kind = ? AND json_extract(detail, '$.ledger_seq') = ?
+            """,
+            (room_id, kind, ledger_seq),
+        ).fetchone() is not None
+
+    @staticmethod
     def _operator_hidden_mark(connection: sqlite3.Connection, room_id: str) -> dict:
         """Operators keep seeing hidden rooms; every such surface says the room is hidden."""
         return {"visible_to_enabled": True} if _visible_to_enabled(connection, room_id) else {}
@@ -11409,33 +11433,18 @@ class Collaboration:
                     fenced_at = str(payload["fenced_at"])
                     listed = connection.execute(
                         """
-                        SELECT v.granted_at FROM room_visible_to AS v JOIN rooms AS r ON r.room_id = ?1
+                        SELECT 1 FROM room_visible_to AS v JOIN rooms AS r ON r.room_id = ?1
                         WHERE v.owner_id = ?2 AND r.archived_at IS NULL AND v.room_id = COALESCE(
                             (SELECT parent_room_id FROM child_rooms WHERE room_id = ?1), ?1
                         )
                         """,
                         (rid, oid),
                     ).fetchone()
-                    # The snapshot may already hold a later lift, or a later revoke and
-                    # new grant. Only then is the fence not put back.
-                    lifted_later = listed is not None and (
-                        _parse_rfc3339(listed["granted_at"]) > _parse_rfc3339(fenced_at)
-                        or any(
-                            json.loads(row["detail"]).get("owner_id") == oid
-                            and json.loads(row["detail"]).get("fence_lifted")
-                            and _parse_rfc3339(row["at"]) >= _parse_rfc3339(fenced_at)
-                            for row in connection.execute(
-                                """
-                                SELECT at, detail FROM room_log
-                                WHERE kind = 'visible_to_granted' AND room_id = COALESCE(
-                                    (SELECT parent_room_id FROM child_rooms WHERE room_id = ?1), ?1
-                                )
-                                """,
-                                (rid,),
-                            )
-                        )
-                    )
-                    if listed is not None and not lifted_later:
+                    # A fence the snapshot already recorded is not applied again: whatever
+                    # the snapshot shows after it, a lift included, is the later decision.
+                    if listed is not None and not self._decision_in_snapshot(
+                        connection, rid, "visible_to_fenced", entry.seq
+                    ):
                         cur = connection.execute(
                             """
                             INSERT OR IGNORE INTO room_visible_to_fences (room_id, owner_id, fenced_at_us)
@@ -11453,20 +11462,21 @@ class Collaboration:
                             UPDATE room_invitations SET status = 'revoked', resolved_at = ?
                             WHERE status = 'pending' AND room_id IN ({",".join("?" for _ in covered)})
                                 AND invitee_member_id IN (SELECT member_id FROM members WHERE owner_id = ?)
-                                AND created_at <= ?
                             """,
-                            (now_text, *covered, oid, fenced_at),
+                            (now_text, *covered, oid),
                         )
                 elif entry.kind == "visible_to_revoked":
                     rid = str(payload["room_id"])
                     oid = str(payload["owner_id"])
-                    # A grant the snapshot holds from after this revoke is a later decision.
+                    # A revoke the snapshot already recorded is not applied again: a grant
+                    # the snapshot holds after it is the later decision. The ledger sequence
+                    # number decides, never a clock.
                     cur = connection.execute(
-                        "SELECT granted_at FROM room_visible_to WHERE room_id = ? AND owner_id = ?",
+                        "SELECT 1 FROM room_visible_to WHERE room_id = ? AND owner_id = ?",
                         (rid, oid),
                     ).fetchone()
-                    if cur is not None and (
-                        _parse_rfc3339(cur["granted_at"]) <= _parse_rfc3339(str(payload["revoked_at"]))
+                    if cur is not None and not self._decision_in_snapshot(
+                        connection, rid, "visible_to_revoked", entry.seq
                     ):
                         connection.execute(
                             "DELETE FROM room_visible_to WHERE room_id = ? AND owner_id = ?", (rid, oid)
