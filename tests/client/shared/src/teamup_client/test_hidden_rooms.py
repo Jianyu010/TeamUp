@@ -442,6 +442,8 @@ def test_a_refused_read_of_a_remembered_room_asks_for_a_check(tmp_path):
         with open_store(tmp_path / "c.sock") as notices:
             client = build_coordinator(configuration(tmp_path / "c.sock"), upstream, notices, None, None, {})
             session = client._sessions[IDENTITY]
+            await client._verify_member(session)
+            assert session.member_id == MEMBER
             notices.remember_hidden_rooms(session.scope, {ROOM})
             check = client._hidden_checks[IDENTITY] = asyncio.Event()
             for room, asked in ((OTHER, False), (ROOM, True)):
@@ -634,6 +636,35 @@ def test_the_check_runs_with_the_open_stream_and_again_after_the_interval(tmp_pa
             await app.client._drain_with_hints(app.session.binding, app.session, None, request)
             assert twice.is_set()
             assert IDENTITY not in app.client._hidden_checks  # and it stops with the stream
+
+    asyncio.run(scenario())
+
+
+def test_a_stream_that_ends_late_leaves_the_newer_streams_event(tmp_path, monkeypatch):
+    async def scenario():
+        async with running(tmp_path, {("GET", "/rooms"): {"rooms": []}}) as app:
+            ends = [asyncio.Event(), asyncio.Event()]
+            opened = asyncio.Queue()
+
+            async def drain(*arguments, **_options):
+                opened.put_nowait(None)
+                await arguments[2].wait()  # the stream's signals
+
+            monkeypatch.setattr(app.client.inbox, "drain_with_hints", drain)
+            monkeypatch.setattr(app.client, "_inbox_reader", lambda *_arguments: None)
+            streams = []
+            for end in ends:
+                streams.append(asyncio.create_task(app.client._drain_with_hints(
+                    app.session.binding, app.session, end, app.upstream.request
+                )))
+                await opened.get()
+            newer = app.client._hidden_checks[IDENTITY]
+            ends[0].set()
+            await streams[0]
+            assert app.client._hidden_checks[IDENTITY] is newer
+            ends[1].set()
+            await streams[1]
+            assert IDENTITY not in app.client._hidden_checks
 
     asyncio.run(scenario())
 

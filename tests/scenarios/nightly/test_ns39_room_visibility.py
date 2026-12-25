@@ -797,6 +797,7 @@ def test_the_command_line_manages_a_hidden_room_and_a_revoked_client_forgets_it(
                 kept = {"notices", "room_names", "room_kinds", "member_wake_permissions"}
                 await _until(lambda: kept <= _stored(desks["friend"], room_id))
                 assert _stored(desks["friend"], "Launch plan")
+                await _until(lambda: _stored(desks["friend"], SECRET_TEXT))
                 # What the macOS Console had saved for offline use, with no Console open now.
                 with open_console_cache(desks["friend"].socket_path) as cache:
                     cache.issue("scope", names["friend"])

@@ -1024,7 +1024,9 @@ class Coordinator:
                 inbox=self._inbox_reader(request, binding.member_token),
             )
         finally:
-            self._hidden_checks.pop(session.identity, None)
+            # A stream that has replaced this one keeps its own event.
+            if self._hidden_checks.get(session.identity) is wake:
+                del self._hidden_checks[session.identity]
             hidden_rooms.cancel()
             await asyncio.gather(hidden_rooms, return_exceptions=True)
 
