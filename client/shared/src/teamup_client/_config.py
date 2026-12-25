@@ -5,6 +5,7 @@ import ipaddress
 import json
 import os
 import ssl
+import stat
 import sys
 import unicodedata
 from contextlib import contextmanager
@@ -24,6 +25,10 @@ from .wake_driver import HARNESS_KINDS
 
 class ConfigError(Exception):
     """Invalid TeamUp Client configuration."""
+
+
+class ProfileLocationError(ConfigError):
+    """The original profile cannot be created where it belongs."""
 
 
 class ProfileDestinationChanged(ConfigError):
@@ -432,6 +437,37 @@ def private_socket_directory(path):
     return directory
 
 
+def require_profile_location(path):
+    """Refuse a place where the original profile could not be created. Creates nothing.
+
+    The profile's directory, or the nearest existing one above it when it is
+    missing, must be a directory this user can create entries in, and so must a
+    private socket directory that is already there.
+
+    ``os.access`` is advice, not a promise: it does not see a full disk or a
+    quota, and on Windows it reads only the read-only attribute, not the access
+    list. ``create_original_profile`` therefore reports a failed write with the
+    same error.
+    """
+    directory = private_socket_directory(path)
+    try:
+        folder = path.parent
+        while not os.path.lexists(folder) and folder != folder.parent:
+            folder = folder.parent
+        usable = _can_create_in(folder)
+        if folder == path.parent and os.path.lexists(directory):
+            usable = usable and _can_create_in(directory)
+    except OSError:
+        usable = False
+    if not usable:
+        raise ProfileLocationError("The TeamUp profile cannot be created at this location")
+
+
+def _can_create_in(folder):
+    # stat follows a link and raises for a dangling one, which mkdir cannot pass.
+    return stat.S_ISDIR(os.stat(folder).st_mode) and os.access(folder, os.W_OK | os.X_OK)
+
+
 def managed_profile(path, host, port):
     try:
         settings = SSHSettings.parse({"host": host, "remote_port": port})
@@ -486,8 +522,16 @@ def create_original_profile(path: Path, origin: str, ssh: dict | None = None, ca
     if ca_file:
         data["ca_file"] = ca_file
     _parse(path, data)
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    _write_config(path, data, create=True)
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    except OSError:
+        # FileExistsError included: here it means that a directory's place is
+        # taken by something else, not that the profile exists.
+        raise ProfileLocationError("The TeamUp profile directory cannot be created") from None
+    try:
+        _write_config(path, data, create=True)
+    except ConfigError as error:
+        raise ProfileLocationError(str(error)) from None
 
 
 def _argv(data, name):

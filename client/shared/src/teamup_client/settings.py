@@ -10,7 +10,7 @@ from pathlib import Path
 import httpx
 
 from . import _server_settings
-from ._config import ConfigError, private_socket_directory
+from ._config import ConfigError, ProfileLocationError, private_socket_directory, require_profile_location
 from ._connection import TransportError
 from ._local import LocalError, endpoint_in_use
 from .communication import ProviderError
@@ -48,7 +48,7 @@ async def handle(request: dict, ssh_program: Path) -> dict:
         # `setup` would refuse there. It publishes nothing.
         _refuse_setup(request["config"])
     if op in ("test", "create"):
-        path = Path(request["config"]).expanduser() if op == "create" else None
+        path = _profile_path(request["config"]) if op == "create" else None
         await _server_settings.prepare(kind, values, ssh_program, path)
         return {"state": "ready"}
     if op == "setup":
@@ -59,27 +59,42 @@ async def handle(request: dict, ssh_program: Path) -> dict:
             await _server_settings.prepare(kind, values, ssh_program, path, original=True)
         except FileExistsError:
             raise ProviderError("profile_exists") from None
+        except ProfileLocationError:
+            # The place changed since the check above, or refused the write in
+            # a way that the check cannot see.
+            raise ProviderError("profile_location_unusable") from None
         return {"state": "ready"}
     raise ProviderError("invalid_request")
+
+
+def _profile_path(config: str) -> Path:
+    try:
+        return Path(config).expanduser()
+    except RuntimeError:
+        # A `~name` that names no user on this computer.
+        raise ProviderError("invalid_configuration") from None
 
 
 def _refuse_setup(config: str) -> Path:
     """Refuse what first-run setup cannot publish at ``config``; return the path.
 
     In order: a path that is not absolute, a profile that exists, a location
-    that cannot hold the profile's private sockets, and an earlier Client that
+    where the profile or its private sockets cannot be created, and an earlier Client that
     still holds the lock of the Client socket this profile would name.
     """
-    path = Path(config).expanduser()
+    path = _profile_path(config)
     if not path.is_absolute():
         raise ProviderError("invalid_configuration")
     if os.path.lexists(path):
         raise ProviderError("profile_exists")
     try:
+        require_profile_location(path)
         running = endpoint_in_use(private_socket_directory(path) / "client.sock")
-    except (ConfigError, LocalError, OSError):
-        # Too long for a socket path, a colon in the path, or a leftover socket
-        # directory or lock file that is not private to this user.
+    except (ConfigError, LocalError, OSError, RuntimeError):
+        # Too long for a socket path, a colon in the path, a directory that
+        # cannot be created or written, a loop of links (RuntimeError before
+        # Python 3.13), or a leftover socket directory or lock file that is not
+        # private to this user.
         raise ProviderError("profile_location_unusable") from None
     if running:
         raise ProviderError("client_running")

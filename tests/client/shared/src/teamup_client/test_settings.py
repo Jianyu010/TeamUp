@@ -264,6 +264,101 @@ def test_setup_refuses_a_path_that_cannot_hold_the_private_sockets_before_probin
         assert list(Path(directory).iterdir()) == []
 
 
+def test_first_run_refuses_a_place_where_the_profile_cannot_be_created_before_probing():
+    # Test and Connect give the same answer, ask no server and create nothing
+    # (#810). On native Windows every absolute path is already refused with this
+    # code for its colon, so the permission cases say something on POSIX only.
+    values = {"url": "http://127.0.0.1:8765"}
+    with short_socket_dir() as directory, patch("teamup_client._server_settings._probe") as probe:
+        locked = Path(directory) / "locked"
+        locked.mkdir()
+        (locked / "inside").mkdir()
+        unsearchable = Path(directory) / "unsearchable"
+        (unsearchable / "inside").mkdir(parents=True)
+        (Path(directory) / "file").write_bytes(b"mine")
+        targets = [
+            locked / "client.json",
+            locked / "missing" / "deeper" / "client.json",
+            unsearchable / "inside" / "client.json",
+            Path(directory) / "file" / "client.json",
+            Path(directory) / "file" / "missing" / "client.json",
+        ]
+        if sys.platform != "win32":
+            dangling = Path(directory) / "dangling"
+            dangling.symlink_to(Path(directory) / "nowhere")
+            targets.append(dangling / "client.json")
+        locked.chmod(0o500)
+        unsearchable.chmod(0o600)
+        try:
+            for target in targets:
+                for op in ("setup", "test"):
+                    with pytest.raises(ProviderError) as refusal:
+                        call(op, "http", values=values, config=str(target))
+                    assert (target, op, refusal.value.code) == (target, op, "profile_location_unusable")
+            probe.assert_not_called()
+        finally:
+            locked.chmod(0o700)
+            unsearchable.chmod(0o700)
+        assert [path.name for path in locked.iterdir()] == ["inside"]
+        assert (Path(directory) / "file").read_bytes() == b"mine"
+        assert not (Path(directory) / "nowhere").exists()
+        if sys.platform != "win32":
+            # The same place works once it is writable, missing folders included.
+            target = locked / "missing" / "deeper" / "client.json"
+            assert call("test", "http", values=values, config=str(target)) == {"state": "ready"}
+            assert not (locked / "missing").exists()
+            assert call("setup", "http", values=values, config=str(target)) == {"state": "ready"}
+            assert target.exists()
+
+
+def test_a_publication_that_the_system_refuses_is_an_unusable_location():
+    # What the permission check cannot foresee: the place changes during the
+    # probe, or the write itself fails, as on a full disk (#810).
+    values = {"url": "http://127.0.0.1:8765"}
+    with short_socket_dir() as directory:
+        parent = Path(directory) / "profile"
+        target = parent / "client.json"
+
+        async def taken(origin, ca):
+            parent.write_bytes(b"not a directory")
+
+        with patch("teamup_client._server_settings._probe", taken), pytest.raises(ProviderError) as refusal:
+            call("setup", "http", values=values, config=str(target))
+        assert refusal.value.code == "profile_location_unusable"
+        parent.unlink(missing_ok=True)
+        with (
+            patch("teamup_client._server_settings._probe"),
+            patch("teamup_client._config.NamedTemporaryFile", side_effect=OSError(28, "No space left on device")),
+            pytest.raises(ProviderError) as refusal,
+        ):
+            call("setup", "http", values=values, config=str(target))
+        assert refusal.value.code == "profile_location_unusable"
+        assert not target.exists()
+
+
+def test_an_unknown_home_in_the_profile_path_is_a_named_refusal(monkeypatch, capsys):
+    # expanduser raises RuntimeError for it, which used to end the helper with
+    # a traceback and no answer (#810).
+    import io
+    import json
+
+    monkeypatch.setattr(sys, "argv", ["settings", "/trusted/ssh.py"])
+    monkeypatch.setattr(settings.os, "umask", lambda mask: mask)
+
+    def unknown(self):
+        raise RuntimeError("Could not determine home directory.")
+
+    monkeypatch.setattr(Path, "expanduser", unknown)
+    with patch("teamup_client._server_settings._probe") as probe:
+        for op in ("test", "create", "setup"):
+            request = {"op": op, "provider": "http", "values": {"url": "http://127.0.0.1:8765"},
+                       "config": "~teamup-no-such-user/client.json"}
+            monkeypatch.setattr(sys, "stdin", type("Input", (), {"buffer": io.BytesIO(json.dumps(request).encode())})())
+            settings.main()
+            assert json.loads(capsys.readouterr().out) == {"error": "invalid_configuration"}
+        probe.assert_not_called()
+
+
 def test_a_first_run_test_reports_an_existing_profile_and_an_ordinary_test_does_not_look():
     with short_socket_dir() as directory, patch("teamup_client._server_settings._probe") as probe:
         target = Path(directory) / "client.json"
