@@ -3,6 +3,10 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
+from scripts.ops import check_windows_migration
+
 
 def test_archive_check_blocks_only_when_a_path_is_recorded(tmp_path):
     script = Path(__file__).parents[3] / "scripts" / "ops" / "check_windows_migration.py"
@@ -101,10 +105,26 @@ def test_symlinked_database_wal_is_still_inconclusive(tmp_path):
     try:
         link.symlink_to(target)
     except (OSError, NotImplementedError):
-        import pytest
-
         pytest.skip("symlink unavailable")
     Path(str(target) + "-wal").write_bytes(b"wal")
     result = _run(script, link)
     assert result.returncode == 2
     assert '"status": "inconclusive_wal"' in result.stdout
+
+
+@pytest.mark.parametrize("error", ["EACCES", "EIO", 5, 1450, 53, 21])
+@pytest.mark.parametrize("name", ["journal", "wal"])
+def test_a_file_that_cannot_be_looked_at_is_inconclusive(
+    tmp_path, failed_look, name, error
+):
+    database = tmp_path.resolve() / "teamup.sqlite3"
+    with sqlite3.connect(database) as connection:
+        connection.execute("CREATE TABLE rooms(room_id TEXT)")
+        connection.execute("CREATE TABLE members(member_id TEXT)")
+    connection.close()
+    assert check_windows_migration.check(database)["status"] == "ok"
+    sidecar = Path(f"{database}-{name}")
+    sidecar.write_bytes(b"left over")
+    failed_look(sidecar, error)
+    assert check_windows_migration.check(database) == {"status": f"inconclusive_{name}"}
+    assert sidecar.read_bytes() == b"left over"

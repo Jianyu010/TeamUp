@@ -14,6 +14,7 @@ from typing import Literal, Protocol, TypedDict, cast, get_args
 from ..private_paths import (
     PrivatePathError,
     WindowsStorageGuard,
+    name_is_absent,
     require_windows_private,
     require_windows_sidecar,
 )
@@ -143,9 +144,9 @@ class MaintenanceNotices:
                     sidecar = self._path.with_name(self._path.name + suffix)
                     # A dangling link is still storage: refuse it rather than
                     # letting SQLite open a path that may resolve outside.
-                    if os.path.lexists(sidecar):
-                        require_windows_sidecar(sidecar)
-                if os.path.lexists(self._path):
+                    # The check itself lets an absent sidecar pass (#844).
+                    require_windows_sidecar(sidecar)
+                if not name_is_absent(self._path):
                     require_windows_private(self._path, directory=False)
                     return self._path
                 if not create:
@@ -189,9 +190,9 @@ class MaintenanceNotices:
                 sidecar = self._path.with_name(self._path.name + suffix)
                 # A dangling link is still storage: refuse it rather than
                 # letting SQLite open a path that may resolve outside.
-                if os.path.lexists(sidecar):
-                    require_windows_sidecar(sidecar)
-            if os.path.lexists(self._path):
+                # The check itself lets an absent sidecar pass (#844).
+                require_windows_sidecar(sidecar)
+            if not name_is_absent(self._path):
                 guard = WindowsStorageGuard().acquire(self._path, create=False)
             elif not create:
                 yield None, None

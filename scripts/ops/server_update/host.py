@@ -19,7 +19,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
 
-from scripts.ops.snapshot_sqlite import snapshot_database
+from scripts.ops.snapshot_sqlite import entry_mode, snapshot_database
 
 from . import artifact
 
@@ -186,9 +186,12 @@ class Host:
     def ensure_paths(self, *, recovering_database: bool = False) -> None:
         check_private(self.config.state_dir)
         check_private(self.config.socket.parent)
-        if self.config.database.is_symlink() or (
-            not recovering_database and not self.config.database.is_file()
-        ):
+        mode = entry_mode(self.config.database)
+        if mode is None:
+            valid = recovering_database
+        else:
+            valid = stat.S_ISREG(mode)
+        if not valid:
             raise ValueError("database must be an existing regular file")
         self.ensure_recovery_filesystem()
 
@@ -277,9 +280,9 @@ class Host:
             wheel = artifact.verify_and_unpack(
                 asset, config.artifact_dir, staging, runtime
             )
-            if release.exists() and release.resolve() == self.current_release():
-                raise HostFailure("stage_failed")
-            if release.exists():
+            if entry_mode(release) is not None:
+                if release.resolve() == self.current_release():
+                    raise HostFailure("stage_failed")
                 # A retry re-installs from the verified artifact after an interrupted stage.
                 shutil.rmtree(release)
             release.mkdir()
@@ -421,16 +424,14 @@ class Host:
 
     def _check_guard_owner(self, job: dict) -> None:
         if (
-            self.recovery_guard.exists()
+            entry_mode(self.recovery_guard) is not None
             and self.recovery_guard.read_text().strip() != job["job_id"]
         ):
             raise ValueError("recovery guard belongs to a different deployment")
 
     def check_prepared_recovery(self, job: dict) -> None:
-        if (
-            self.current_release() != Path(job["previous_release"])
-            or not self.config.database.is_file()
-            or self.config.database.is_symlink()
+        if self.current_release() != Path(job["previous_release"]) or not stat.S_ISREG(
+            entry_mode(self.config.database) or 0
         ):
             raise ValueError("previous release or recovered database is unavailable")
 
@@ -455,10 +456,15 @@ class Host:
         database = self.config.database
         displaced = job_dir / "displaced.sqlite3"
         restore = job_dir / "restore.sqlite3"
-        if displaced.exists() and not restore.exists() and database.exists():
+        prepared = entry_mode(restore) is not None
+        if (
+            entry_mode(displaced) is not None
+            and not prepared
+            and entry_mode(database) is not None
+        ):
             # The previous attempt already published the restored database.
             return
-        if not restore.exists():
+        if not prepared:
             self._run(
                 [
                     sys.executable,
@@ -477,7 +483,7 @@ class Host:
         for suffix in ("-wal", "-shm", "-journal", ""):
             source = Path(f"{database}{suffix}")
             target = Path(f"{displaced}{suffix}")
-            if source.exists() and not target.exists():
+            if entry_mode(source) is not None and entry_mode(target) is None:
                 if suffix:
                     os.replace(source, target)
                 else:

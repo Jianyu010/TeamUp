@@ -877,3 +877,105 @@ def test_supported_package_module_entry_point(tmp_path):
         timeout=PROCESS_START_TIMEOUT,
     )
     assert (tmp_path / artifact.asset_name(VERSION, ARCH)).is_file()
+
+
+# A failed look is not "absent" (#844). Path.exists() and its like read ELOOP as
+# "no" on every Python version, and every other error from Python 3.14.
+FAILED_LOOKS = pytest.mark.parametrize("error", ["ELOOP", "EACCES", "EIO"])
+
+
+@FAILED_LOOKS
+def test_a_guard_that_cannot_be_looked_at_is_not_taken_over(
+    configuration, failed_look, error
+):
+    settings, _, _ = configuration
+    host = worker.Worker(settings, architecture=ARCH).host
+    host.recovery_guard.write_text("another job\n")
+    failed_look(host.recovery_guard, error)
+    for operation in (host.arm_recovery_guard, host.release_recovery_guard):
+        with pytest.raises(OSError, match="injected"):
+            operation({"job_id": "this job", "previous_release": host.current_release()})
+    assert host.recovery_guard.read_text() == "another job\n"
+
+
+@FAILED_LOOKS
+def test_a_database_link_that_cannot_be_looked_at_is_refused(
+    configuration, failed_look, error
+):
+    settings, _, _ = configuration
+    host = worker.Worker(settings, architecture=ARCH).host
+    job = {"previous_release": host.current_release()}
+    host.ensure_paths()
+    host.check_prepared_recovery(job)
+    elsewhere = settings.database.with_name("elsewhere.db")
+    settings.database.rename(elsewhere)
+    host.ensure_paths(recovering_database=True)
+    with pytest.raises(ValueError, match="existing regular file"):
+        host.ensure_paths()
+    with pytest.raises(ValueError, match="unavailable"):
+        host.check_prepared_recovery(job)
+    settings.database.symlink_to(elsewhere)
+    with pytest.raises(ValueError, match="existing regular file"):
+        host.ensure_paths(recovering_database=True)
+    with pytest.raises(ValueError, match="unavailable"):
+        host.check_prepared_recovery(job)
+    failed_look(settings.database, error, calls=("lstat",))
+    for operation in (
+        lambda: host.ensure_paths(recovering_database=True),
+        lambda: host.check_prepared_recovery(job),
+    ):
+        with pytest.raises(OSError, match="injected"):
+            operation()
+
+
+@FAILED_LOOKS
+@pytest.mark.parametrize(
+    "blocked", ["displaced", "prepared", "live", "live-wal", "displaced-wal"]
+)
+def test_a_restore_stops_at_a_file_it_cannot_look_at(
+    configuration, monkeypatch, failed_look, blocked, error
+):
+    settings, _, _ = configuration
+    host = worker.Worker(settings, architecture=ARCH).host
+    folder = settings.state_dir / "job"
+    folder.mkdir()
+    files = {
+        "displaced": folder / "displaced.sqlite3",
+        "displaced-wal": folder / "displaced.sqlite3-wal",
+        "prepared": folder / "restore.sqlite3",
+        "live": settings.database,
+        "live-wal": Path(f"{settings.database}-wal"),
+    }
+    if blocked in ("displaced", "live"):
+        del files["prepared"]  # these two only decide something without it
+    for name, path in files.items():
+        path.write_text(name)
+    monkeypatch.setattr(host, "_run", lambda *_, **__: pytest.fail("restored again"))
+    failed_look(files[blocked], error)
+    with pytest.raises(OSError, match="injected"):
+        host.restore_recovery_snapshot({"job_id": "job", "snapshot_digest": "0" * 64})
+    assert {name: path.read_text() for name, path in files.items()} == {
+        name: name for name in files
+    }
+
+
+@FAILED_LOOKS
+def test_staging_keeps_the_current_release_after_one_failed_look(
+    configuration, monkeypatch, failed_look, error
+):
+    from types import SimpleNamespace
+
+    settings, _, entry = configuration
+    host = worker.Worker(settings, architecture=ARCH).host
+    job = {"job_id": str(uuid.uuid4()), "asset": entry}
+    release = host.releases.resolve() / f"{entry['commit'][:12]}-{job['job_id']}"
+    release.mkdir()
+    (release / "keep").touch()
+    host.switch(release)
+    monkeypatch.setattr(artifact, "verify_and_unpack", lambda *_: release / WHEEL)
+    monkeypatch.setattr(host, "_run", lambda *_, **__: SimpleNamespace(stdout=PYTHON))
+    monkeypatch.setattr(host, "_smoke", lambda *_: None)
+    failed_look(release, error, times=1)
+    with pytest.raises(OSError, match="injected"):
+        host.stage(job)
+    assert (release / "keep").is_file()

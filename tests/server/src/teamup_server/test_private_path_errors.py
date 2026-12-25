@@ -160,6 +160,31 @@ def test_a_sidecar_whose_name_is_not_found_is_absent(
     assert outcome is private_paths._SIDECAR_ABSENT
 
 
+def test_a_name_is_absent_only_when_nothing_has_it(tmp_path):
+    present = tmp_path / "file"
+    present.write_bytes(b"")
+    link = tmp_path / "link"
+    link.symlink_to(tmp_path / "missing")
+    assert not private_paths.name_is_absent(present)
+    assert not private_paths.name_is_absent(str(link))
+    assert not private_paths.name_is_absent(tmp_path)
+    assert private_paths.name_is_absent(tmp_path / "missing")
+    assert private_paths.name_is_absent(str(tmp_path / "no-folder" / "missing"))
+
+
+@pytest.mark.parametrize("error", [None, 5, 8, 15, 21, 53, 67, 123, 161, 1450, 1921])
+def test_a_failed_look_does_not_make_a_name_absent(tmp_path, monkeypatch, error):
+    def lstat(path):
+        raise _os_error(error)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "lstat", lstat)
+        with pytest.raises(PrivatePathError) as failure:
+            private_paths.name_is_absent(tmp_path / "file")
+    assert failure.value.category == "private_path_type"
+    assert failure.value.unanswered is (error in UNANSWERED)
+
+
 def _refuse(category, error=None):
     def ask():
         raise PrivatePathError(category, windows_error=error)
@@ -529,7 +554,7 @@ def test_the_errors_windows_really_gives_for_a_missing_sidecar(tmp_path):
     invalid = private_paths._INVALID_HANDLE_VALUE
     for path, error in ((tmp_path / "gone", 2), (tmp_path / "no-folder" / "gone", 3)):
         assert private_paths._windows_open_sidecar(path) == (invalid, error)
-        assert private_paths._name_is_gone(path)
+        assert private_paths.name_is_absent(path)
         private_paths.require_windows_sidecar(path)
 
 

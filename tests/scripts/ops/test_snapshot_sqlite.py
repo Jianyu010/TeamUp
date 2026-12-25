@@ -5,11 +5,13 @@ import subprocess
 import sys
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from teamup_server import private_paths
 
 from scripts.ops import snapshot_sqlite
-from tests._env import PROCESS_START_TIMEOUT
+from tests._env import PROCESS_START_TIMEOUT, minimal_env
 
 SCRIPT = Path(__file__).resolve().parents[3] / "scripts/ops/snapshot_sqlite.py"
 
@@ -215,3 +217,205 @@ def test_timeout_with_retained_staging_warns_without_paths(monkeypatch, capsys):
     assert "Private staging was retained" in captured.err
     assert "source" not in captured.err
     assert "destination" not in captured.err
+
+
+# From here on: only a definite "not found" means that a file is absent (#844).
+
+SUFFIXES = ["-journal", "-wal", "-shm"]
+# Access denied, no system resources, and two that Path.exists() reads as "no" on
+# every Python version: network path not found and device not ready.
+WINDOWS_ERRORS = [5, 1450, 53, 21]
+
+
+def make_source(folder: Path) -> Path:
+    source = folder / "live.db"
+    with closing(sqlite3.connect(source)) as db:
+        db.execute("CREATE TABLE messages (body TEXT)")
+    source.chmod(0o600)
+    return source
+
+
+def make_unsafe(path: Path) -> None:
+    """Let another account read the file, for real."""
+    if WINDOWS:
+        subprocess.run(
+            ["icacls", str(path), "/grant", "*S-1-1-0:(R)"],
+            check=True, capture_output=True, env=minimal_env(),
+        )
+    else:
+        path.chmod(0o644)
+
+
+def contents(folder: Path) -> dict[str, bytes]:
+    return {path.name: path.read_bytes() for path in folder.iterdir()}
+
+
+@pytest.fixture
+def windows_branch(monkeypatch):
+    """The Windows branch: the real one on Windows, elsewhere with stand-ins.
+
+    The stand-in for the owner-only check is the POSIX one, and publication is a
+    link that never replaces a name. What decides about absence is not replaced.
+    """
+    if WINDOWS:
+        return
+
+    class Held:
+        def acquire(self, path, *, create):
+            return self
+
+        def verify(self):
+            pass
+
+        def close(self):
+            pass
+
+    class Publish(Held):
+        def __init__(self, path, identity):
+            self.path = path
+
+        def rename_into(self, parent, name):
+            os.link(self.path, self.path.with_name(name))
+            os.unlink(self.path)
+
+    monkeypatch.setattr(
+        snapshot_sqlite, "sys", SimpleNamespace(platform="win32", stderr=sys.stderr)
+    )
+    monkeypatch.setattr(
+        private_paths, "require_windows_private", private_paths.require_private
+    )
+    monkeypatch.setattr(private_paths, "WindowsStorageGuard", Held)
+    monkeypatch.setattr(
+        private_paths, "open_windows_parent", lambda path: Held(), raising=False
+    )
+    monkeypatch.setattr(private_paths, "open_windows_publish_file", Publish, raising=False)
+
+
+@pytest.mark.parametrize("error", ["EACCES", "EIO"])
+@pytest.mark.parametrize("suffix", ["", *SUFFIXES])
+def test_a_target_that_cannot_be_looked_at_stops_the_command(
+    tmp_path, monkeypatch, capsys, failed_look, suffix, error
+):
+    source = make_source(tmp_path)
+    destination = tmp_path / "snapshot.sqlite3"
+    blocked = Path(f"{destination}{suffix}")
+    blocked.write_bytes(b"old")
+    before = contents(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["snapshot_sqlite.py", str(source), str(destination)])
+    # Only the POSIX branch resolves the folder.
+    failed_look(blocked if WINDOWS else blocked.resolve(), error)
+    assert snapshot_sqlite.main() == 1
+    message = capsys.readouterr().err
+    assert "Snapshot failed" in message
+    assert ("private_path_type" if WINDOWS else "injected") in message
+    assert contents(tmp_path) == before
+
+
+@pytest.mark.parametrize("error", WINDOWS_ERRORS)
+def test_windows_checks_a_source_after_one_failed_look(
+    tmp_path, windows_branch, failed_look, error
+):
+    source = make_source(tmp_path)
+    make_unsafe(source)
+    before = contents(tmp_path)
+    failed_look(source, error, times=1)
+    with pytest.raises(ValueError, match="^private_path_type$"):
+        snapshot_sqlite.snapshot_database(source, tmp_path / "snapshot.sqlite3")
+    assert contents(tmp_path) == before
+
+
+@pytest.mark.parametrize("error", WINDOWS_ERRORS)
+@pytest.mark.parametrize("suffix", ["", *SUFFIXES])
+def test_windows_does_not_publish_next_to_a_file_it_cannot_look_at(
+    tmp_path, windows_branch, failed_look, suffix, error
+):
+    source = make_source(tmp_path)
+    destination = tmp_path / "snapshot.sqlite3"
+    blocked = Path(f"{destination}{suffix}")
+    blocked.write_bytes(b"old")
+    before = contents(tmp_path)
+    failed_look(blocked, error)
+    with pytest.raises(ValueError, match="^private_path_type$"):
+        snapshot_sqlite.snapshot_database(source, destination)
+    assert contents(tmp_path) == before
+
+
+def test_windows_normal_use_is_unchanged(tmp_path, windows_branch):
+    source = tmp_path / "live.db"
+    destination = tmp_path / "snapshot.sqlite3"
+    with pytest.raises(ValueError, match="source database must be an existing regular file"):
+        snapshot_sqlite.snapshot_database(source, destination)
+    assert contents(tmp_path) == {}
+
+    make_source(tmp_path)
+    snapshot_sqlite.snapshot_database(source, destination)
+    assert set(contents(tmp_path)) == {source.name, destination.name}
+    published = destination.read_bytes()
+    with pytest.raises(FileExistsError, match="destination already exists"):
+        snapshot_sqlite.snapshot_database(source, destination)
+    assert destination.read_bytes() == published
+
+    for suffix in SUFFIXES:
+        destination = tmp_path / f"next{suffix}.sqlite3"
+        sidecar = Path(f"{destination}{suffix}")
+        sidecar.write_bytes(b"old")
+        with pytest.raises(FileExistsError, match="existing SQLite sidecar"):
+            snapshot_sqlite.snapshot_database(source, destination)
+        assert not destination.exists() and sidecar.read_bytes() == b"old"
+
+    make_unsafe(source)
+    with pytest.raises(ValueError, match="^private_path_acl_unsafe$"):
+        snapshot_sqlite.snapshot_database(source, tmp_path / "unsafe.sqlite3")
+
+
+@pytest.mark.parametrize("error", WINDOWS_ERRORS)
+@pytest.mark.parametrize("after_removal", [False, True])
+def test_windows_reports_a_copy_it_cannot_confirm_as_removed(
+    tmp_path, monkeypatch, windows_branch, failed_look, after_removal, error
+):
+    source = make_source(tmp_path)
+
+    def stop():
+        (staging,) = tmp_path.glob(".teamup-snapshot-*.sqlite3")
+        if after_removal:
+            monkeypatch.setattr(Path, "unlink", lambda self: failed_look(self, error))
+        else:
+            failed_look(staging, error)
+        raise ValueError("stopped before publication")
+
+    with pytest.raises(ValueError, match="stopped") as failure:
+        snapshot_sqlite.snapshot_database(
+            source, tmp_path / "snapshot.sqlite3", before_publish=stop
+        )
+    assert getattr(failure.value, "__notes__", []) == ["private_path_staging_retained"]
+    assert not (tmp_path / "snapshot.sqlite3").exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows ACL")
+def test_a_source_that_windows_really_refuses_to_look_at_is_not_absent(tmp_path):
+    folder = private_paths.create_private_directory(tmp_path / "hidden")
+    source = make_source(folder)
+    account = f"*{private_paths._current_sid_string()}"
+
+    def icacls(path, *arguments):
+        subprocess.run(
+            ["icacls", str(path), *arguments],
+            check=True, capture_output=True, env=minimal_env(),
+        )
+
+    # Windows answers from the folder's list when the file refuses, so deny both.
+    icacls(source, "/deny", f"{account}:(RA)")
+    try:
+        icacls(folder, "/deny", f"{account}:(RD)")
+        try:
+            assert not os.path.lexists(source)
+            with pytest.raises(OSError) as look:
+                os.lstat(source)
+            assert look.value.winerror == 5
+            with pytest.raises(ValueError, match="^private_path_type$"):
+                snapshot_sqlite.snapshot_database(source, tmp_path / "snapshot.sqlite3")
+        finally:
+            icacls(folder, "/remove:d", account)
+    finally:
+        icacls(source, "/remove:d", account)
+    assert list(tmp_path.iterdir()) == [folder]
