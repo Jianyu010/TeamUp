@@ -135,7 +135,11 @@ nothing.
   (`S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464`), which
   owns the operating system's folders; and the placeholders `CREATOR OWNER`
   (`S-1-3-0`) and `OWNER RIGHTS` (`S-1-3-4`). `CREATOR OWNER` names whoever
-  creates a child, and only a trusted account may create one. `OWNER RIGHTS`
+  creates a child. Below the root of a volume only a trusted account may
+  create one. At the root of a volume others may add a folder, and such an
+  entry then gives them rights to what they create, not to a folder that is
+  already there; every folder on the path is judged by its own owner and
+  entries. `OWNER RIGHTS`
   names the folder's owner, who may rewrite the entries with or without it.
 - **Owner.** The owner of each ancestor must be the account the process runs
   as, `SYSTEM`, `Administrators` or `TrustedInstaller`. An owner may rewrite
@@ -221,16 +225,28 @@ protection.
   rename the root directory of a volume.
 - **Which roots these are.** Only a root that Windows itself reports as the
   mount point of a volume: the root is written with a drive letter, as in
-  `D:\`, and `GetVolumeNameForVolumeMountPointW` returns a volume for it. Every
-  other root a path can start from is an ordinary folder under another name,
-  which a holder of delete can rename and whose parent Windows does consult,
-  so it is held to the full ancestor rule, add and delete rights included:
-  a letter made with `subst`, a letter mapped to a network share, a share
-  root such as `\\server\share\`, a root written in the `\\?\` form, and the
-  root of a path with no drive letter, such as `\TeamUp\teamup.sqlite3`. When
-  Windows cannot say whether a root is a volume, it is not treated as one.
-  The stricter rule refuses the default entries of a system drive, so a path
-  must name its drive letter in the plain form to be accepted there.
+  `D:\`, and `GetVolumeNameForVolumeMountPointW` returns a volume for it. Any
+  other root is not known to be one that cannot be renamed, so it is held to
+  the full ancestor rule, add and delete rights included. Some of these are an
+  ordinary folder under another name, which a holder of delete can rename: a
+  letter made with `subst`, a letter mapped to a network share, and a share
+  root such as `\\server\share\`. Others may be a volume written in a form
+  that is not looked up: a root in the `\\?\` form, and the root of a path with
+  no drive letter, such as `\TeamUp\teamup.sqlite3`. And a local volume that is
+  not registered with the Windows Mount Manager, as some disk drivers create,
+  has a letter but no volume name, and gets the stricter rule too: this is a
+  known limit. The stricter rule refuses the default entries of a system
+  drive, so a path must name its drive letter in the plain form to be accepted
+  there.
+- **When Windows cannot answer.** The errors `ERROR_INVALID_FUNCTION` (1),
+  `ERROR_NOT_SUPPORTED` (50), `ERROR_INVALID_PARAMETER` (87) and
+  `ERROR_NOT_A_REPARSE_POINT` (4390) mean that the root is not a mount point,
+  and the full ancestor rule applies. Any other error means that the question
+  was not answered. The path is then refused as `private_path_acl_unavailable`
+  for that root, as when its DACL cannot be read, and no account is blamed.
+  The effect is also the same as for an unreadable DACL: a command or a start
+  is refused, and a serving Server treats it as a failed storage check, which
+  stays final until restart.
 - **Everything else is as for an ancestor.** The same trusted accounts, each
   entry judged alone, a conditional grant counted as a grant, deny entries
   ignored, an unknown entry type refused, and an inherit-only entry counted
@@ -248,18 +264,33 @@ by `provision`, `verify`, snapshot and restore alike, as
 `private_path_acl_unsafe`. The data is not touched. One real case is a root
 owned by `NETWORK SERVICE` (`S-1-5-20`), an account that many unrelated
 services share: its owner can give itself the right to rename the first
-folder on the path. `teamup-server verify --path <root>` names the root and
-the account, and its line then begins, for example,
+folder on the path. `teamup-server verify --path <storage root>` names the
+drive root and the account, and its line then begins, for example,
 `private_path_acl_unsafe: folder D:\ is owned by S-1-5-20 (NT AUTHORITY\NETWORK SERVICE)`.
-The operator has two remedies. Either move the storage to a location whose
-ancestors all pass, such as `%LOCALAPPDATA%\TeamUp-Server`, by the migration
-steps in the [operator guide](../modules/server-backup.md); a deployment with
-a recorded `artifact_path` cannot be moved yet and has to use the other
-remedy. Or put the root
-right from an elevated prompt: `icacls D:\ /setowner Administrators` for an
-untrusted owner, and `icacls D:\ /remove:g <account>` for an entry that gives
-an untrusted account one of the refused rights, after checking with
-`icacls D:\` and `(Get-Acl D:\).Owner` what the root carries. TeamUp never
+`icacls D:\` shows the entries, and `(Get-Acl D:\).Owner`, in PowerShell only,
+the owner. The operator's remedies, safest first:
+
+1. Move the storage to a location whose ancestors all pass, such as
+   `%LOCALAPPDATA%\TeamUp-Server`, by the migration steps in the
+   [operator guide](../modules/server-backup.md). This changes nothing for
+   other programs. A deployment with a recorded `artifact_path` cannot be
+   moved yet.
+2. For an untrusted owner, give the root to Administrators from an elevated
+   prompt: `icacls D:\ /setowner *S-1-5-32-544`, or `takeown /F D:\ /A` when
+   that is denied. Both change the root alone, and no entry.
+3. For an entry that gives an untrusted account a refused right, remove the
+   entry, last and with care. `icacls D:\ /remove:g *<SID>` takes away every
+   grant of that account on the root, and the change reaches existing files
+   and folders that inherit from it, so other programs on the drive can lose
+   access. When it was the only entry, as with `Everyone` full control, an
+   empty DACL is left and nobody can open the drive. So trusted access is
+   granted first: full control for `SYSTEM` and `Administrators`, and read and
+   execute for the account the Server runs as, which has to read the owner and
+   entries of the root and does not hold the rights of `Administrators` when it
+   runs unelevated. The guide gives the commands.
+
+Accounts are given as SIDs, because their names differ between language
+editions of Windows; `icacls` takes a SID with a leading `*`. TeamUp never
 changes the owner or the entries itself.
 
 The same change reaches a Server whose path starts from a root that is not a
@@ -304,16 +335,20 @@ line carries. `provision` and `verify` add the cause to the category on their
 own standard error when an ancestor is refused: the ancestor folder, and for
 an owner or an entry the account's SID, with its name when
 `LookupAccountSidW` returns one, followed by one sentence that gives the
-remedy: a trusted owner or the removal of the account's right, or another
-location for the storage. That call may ask a domain controller about a
+remedy: another location for the storage first, then a trusted owner, or the
+guide's steps for removing the account's right. When the folder is a root that
+was held to the full ancestor rule because it is not known to be a volume, the
+sentence differs: it says so, asks for a path with the drive letter of a local
+volume, and says not to change the permissions of that root. The entry it
+names may be one that Windows itself puts on every system drive. That call may ask a domain controller about a
 domain account, so it is made only while one of these two commands builds its
 error line, never while the Server checks storage. For example
-`private_path_acl_unsafe: folder C:\Data can be changed by S-1-5-4 (NT AUTHORITY\INTERACTIVE). Remove that account's right to change the folder (inspect it with icacls), or move the storage to a folder whose parents all pass.`
+`private_path_acl_unsafe: folder C:\Data can be changed by S-1-5-4 (NT AUTHORITY\INTERACTIVE). Move the storage to a folder whose parents all pass. Removing that account's right instead can lock others out of the folder; read docs/modules/server-backup.md first.`
 These two commands are run by the operator, at a terminal, on a path the
 operator typed; the folder is a parent of that path, an entry's SID is already
-readable with `icacls <parent>` and the owner with `(Get-Acl <parent>).Owner`,
+readable with `icacls <parent>` and the owner with `(Get-Acl <parent>).Owner` in PowerShell,
 so nothing is disclosed that the operator cannot see. When the Server refuses
-to start with the bare category, `teamup-server verify --path <root>` prints
+to start with the bare category, `teamup-server verify --path <storage root>` prints
 the cause. An untrusted owner is put right with
 `icacls <parent> /setowner <account>`.
 The cause is never stored and never sent to a client. A caller that matches a
