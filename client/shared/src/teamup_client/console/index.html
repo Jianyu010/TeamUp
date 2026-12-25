@@ -24,7 +24,11 @@
         <a id="admin-entry" target="_blank" rel="noopener noreferrer" hidden>Admin</a>
         <button id="connection-disconnect" type="button" hidden>Disconnect</button>
         <button id="connection-reconnect" type="button" hidden>Reconnect</button>
-        <span id="connection" role="status">Connecting</span>
+        <span id="connection-group" class="connection-group">
+          <span id="connection" role="status">Connecting</span>
+          <button type="button" id="connection-details" aria-label="Connection details" aria-describedby="connection-destination" hidden>i</button>
+          <div id="connection-destination" class="connection-destination" role="tooltip" hidden></div>
+        </span>
       </div>
     </header>
 
