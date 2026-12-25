@@ -2124,7 +2124,11 @@ get("client-startup-retry").addEventListener("click", () => void refresh());
 
 let workspaceRequest = 0;
 let workspaceTimer;
-let startupRetries = 3;
+// A failed launch is repeated quickly a few times, then slowly: what the
+// profile needs, such as an SSH forward, may come up later.
+const quickStartupRetries = 3;
+const slowStartupInterval = 60000;
+let startupRetries = quickStartupRetries;
 
 function scheduleWorkspacePoll(delay) {
   clearTimeout(workspaceTimer);
@@ -2252,7 +2256,13 @@ get("connection-reconnect").addEventListener("click", () => changeConnection("co
 
 async function refresh({poll = false} = {}) {
   clearTimeout(workspaceTimer);
-  if (changingConnection || (!clientStartup.hidden && document.hidden)) return;
+  if (changingConnection) return;
+  if (!clientStartup.hidden && document.hidden) {
+    scheduleWorkspacePoll(slowStartupInterval);
+    return;
+  }
+  // The person came back or chose Try again after the quick repeats.
+  if (!poll && startupRetries === 0) startupRetries = quickStartupRetries;
   const request = ++workspaceRequest;
   let expire = false;
   try {
@@ -2363,14 +2373,15 @@ async function refresh({poll = false} = {}) {
     state.room = null;
     show("workspace");
   } finally {
-    // The setup screen is not polled: each read there can start the launcher. A
-    // launch that failed is repeated a few times, then only on focus or Try again.
-    if (!expire && !signOutReason && request === workspaceRequest
-        && managedConnection?.state !== "setup_required") {
-      if (clientStartup.hidden) startupRetries = 3;
-      if (clientStartup.hidden || startupRetries-- > 0) {
-        scheduleWorkspacePoll(clientStartup.hidden && readOnly() ? 1000 : refreshInterval);
-      }
+    if (!expire && !signOutReason && request === workspaceRequest) {
+      if (clientStartup.hidden) startupRetries = quickStartupRetries;
+      // The setup screen is not polled: each read there can start the launcher.
+      if (managedConnection?.state === "setup_required") clearTimeout(workspaceTimer);
+      else if (clientStartup.hidden) scheduleWorkspacePoll(readOnly() ? 1000 : refreshInterval);
+      else if (startupRetries > 0) {
+        startupRetries--;
+        scheduleWorkspacePoll(refreshInterval);
+      } else scheduleWorkspacePoll(slowStartupInterval);
     }
   }
 }

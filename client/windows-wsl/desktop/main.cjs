@@ -24,7 +24,10 @@ let endpointPromise;
 // (#831), so the launcher's setup answer is reused only this long. It outlasts
 // the renderer's 5 second poll: a late answer still serves the next read.
 const setupReuse = 10000;
-let setupExpires = Infinity;
+let answerExpires = Infinity;
+// A failed launch answers the requests that belong to the same attempt.
+const failureReuse = 1000;
+let failedLaunch;
 let mainWindow;
 let opening;
 let consoleSession;
@@ -45,17 +48,21 @@ async function prepareConsole() {
 }
 
 function resetEndpoint(stale) {
-  if (endpointPromise === stale) endpointPromise = null;
+  if (endpointPromise === stale && stale !== failedLaunch) endpointPromise = null;
 }
 
 function getEndpoint() {
-  if (!endpointPromise || performance.now() >= setupExpires) {
+  if (!endpointPromise || performance.now() >= answerExpires) {
     const pending = prepareConsole();
     endpointPromise = pending;
-    setupExpires = Infinity;
+    answerExpires = Infinity;
     pending.then(endpoint => {
-      if (endpoint.setupStatus && endpointPromise === pending) setupExpires = performance.now() + setupReuse;
-    }, () => resetEndpoint(pending));
+      if (endpoint.setupStatus && endpointPromise === pending) answerExpires = performance.now() + setupReuse;
+    }, () => {
+      if (endpointPromise !== pending) return;
+      failedLaunch = pending;
+      answerExpires = performance.now() + failureReuse;
+    });
   }
   return endpointPromise;
 }

@@ -31,7 +31,7 @@ test("packaged Console opens with a failed launcher and can retry without losing
   const launchFailure = new Error("fixture launcher could not start");
   launchFailure.code = 1;
   launchFailure.stderr = "Local log path: /private/profile/client.log";
-  let launchFails = true;
+  let launchFails = true, launches = 0, now = 0;
   let handle;
   let shown = false;
   let liveWindow;
@@ -85,8 +85,10 @@ test("packaged Console opens with a failed launcher and can retry without losing
     electron,
     "./settings.cjs": localRequire("../../shared/desktop/settings.cjs"),
     "./package.json": {teamupVersion: "0.3.0"},
+    "node:perf_hooks": {performance: {now: () => now}},
     "node:child_process": {
       execFile(_command, _args, _options, callback) {
+        launches++;
         if (launchFails) callback(launchFailure);
         else callback(null, {stdout: "http://127.0.0.1:" + client.address().port + "/#" + token});
       },
@@ -119,7 +121,10 @@ test("packaged Console opens with a failed launcher and can retry without losing
   })).json(), {state: "opened"});
   assert.deepEqual(opened, [download]);
 
+  assert.equal(launches, 1);  // One attempt, however many requests asked.
+
   launchFails = false;
+  now += 1000;
   const reconnected = await send("/api/connection");
   assert.deepEqual(await reconnected.json(), {state: "unmanaged"});
   const recovered = await send("/api/workspace");

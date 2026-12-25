@@ -98,24 +98,31 @@ async function prepareConsole(settings) {
 }
 
 function resetEndpoint(stale) {
-  if (endpointPromise === stale) endpointPromise = null;
+  if (endpointPromise === stale && stale !== failedLaunch) endpointPromise = null;
 }
 
 // A profile can be created outside this window while the setup screen is shown
 // (#831), so the launcher's setup answer is reused only this long. It outlasts
 // the renderer's 5 second poll: a late answer still serves the next read.
 const setupReuse = 10000;
-let setupExpires = Infinity;
+let answerExpires = Infinity;
+// A failed launch answers the requests that belong to the same attempt.
+const failureReuse = 1000;
+let failedLaunch;
 
 function getEndpoint() {
   if (preparingUpdate || unconfirmedUpdate) return Promise.resolve(null);
-  if (!endpointPromise || performance.now() >= setupExpires) {
+  if (!endpointPromise || performance.now() >= answerExpires) {
     const pending = prepareConsole();
     endpointPromise = pending;
-    setupExpires = Infinity;
+    answerExpires = Infinity;
     pending.then(endpoint => {
-      if (endpoint.setupStatus && endpointPromise === pending) setupExpires = performance.now() + setupReuse;
-    }, () => resetEndpoint(pending));
+      if (endpoint.setupStatus && endpointPromise === pending) answerExpires = performance.now() + setupReuse;
+    }, () => {
+      if (endpointPromise !== pending) return;
+      failedLaunch = pending;
+      answerExpires = performance.now() + failureReuse;
+    });
   }
   return endpointPromise;
 }
@@ -135,7 +142,7 @@ function setupConnection(settings) {
     if (!before.setupStatus) return readConnection(before);
     const endpoint = await prepareConsole(settings);
     endpointPromise = Promise.resolve(endpoint);
-    setupExpires = Infinity;
+    answerExpires = Infinity;
     return readConnection(endpoint);
   })().finally(() => { setupPending = null; });
   return setupPending;
@@ -304,7 +311,7 @@ async function prepareForUpdate() {
   let endpoint;
   try {
     if (setupPending) await setupPending;
-    cached = endpointPromise;
+    cached = endpointPromise === failedLaunch ? null : endpointPromise;
     endpoint = unconfirmedUpdate ?? await cached ?? lastEndpoint;
     const ready = endpoint?.setupStatus ||
       await requestUpdateStop(endpoint, {retry: Boolean(unconfirmedUpdate)});

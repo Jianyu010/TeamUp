@@ -370,7 +370,7 @@ function consoleOn(host) {
   for (const id of ["connection-setup", "setup-retry"]) nodes.set(id, fx.node(id));
   const node = id => nodes.get(id) ?? nodes.set(id, Object.assign(element("div"), {id})).get(id);
   const answer = (path, limit) => { reads.push(path === "/api/connection" ? `${path} ${limit}` : path); return host(path); };
-  let focus;
+  let focus, timer;
   const body = element("body");
   const context = {
     URL, location: {href: "teamup://console/"}, AbortSignal: {timeout: limit => limit},
@@ -380,17 +380,19 @@ function consoleOn(host) {
     desktop: true, connectionUnsupported: false, managedConnection: undefined, connectionMessages: {},
     signOutReason: "", state: {workspace: {}}, stage: {hidden: true}, signIn: {hidden: true},
     refreshInterval: 5000, readOnly: () => true, shouldRefreshOnFocus: startupHidden => !startupHidden,
-    connectionSetup: fx.setup, setTimeout: (_run, delay) => { polls.push(delay); },
+    connectionSetup: fx.setup, setTimeout: (run, delay) => { polls.push(delay); timer = run; },
     read: async path => {
-      const {state} = await (await answer(path)).json();
+      const response = await answer(path);
+      const {state, ...snapshot} = await response.json();
+      if (response.ok) return snapshot;
       throw new Error(state === "client_startup_failed" ? state : "connection");
     },
     destination: {recheck() {}}, showAdminEntry() {}, showConnection() {}, setConnection() {},
-    clearCachedViews() {}, show() {}, currentAuthority: null, lastAuthorizedAt: null, noGrantMaxViewAgeMs: 0,
+    clearCachedViews() {}, show() {}, displayWorkspace() {}, applyWorkspace() {}, currentAuthority: null, lastAuthorizedAt: null, noGrantMaxViewAgeMs: 0,
     get: node, window: {addEventListener: (_type, listener) => { focus = listener; }},
   };
   context.clientStartup.hidden = true;
-  vm.runInNewContext(cut("let workspaceRequest = 0;", "const adminEntry =") +
+  vm.runInNewContext(cut('get("client-startup-retry").addEventListener', "const adminEntry =") +
     cut("async function connectionRequest(", "async function changeConnection(") +
     cut("async function refresh(", "let copyFeedback;") +
     cut('window.addEventListener("focus"', 'window.addEventListener("blur"'), context);
@@ -400,7 +402,8 @@ function consoleOn(host) {
     await fx.settle();
     return [[...reads], [...polls]];
   };
-  return {fx, node, step, context, focus: () => step(() => focus()),
+  return {fx, node, step, context, tick: () => step(() => timer()),
+    retry: () => step(() => node("client-startup-retry").fire("click")), focus: () => step(() => focus()),
     refresh: () => step(() => context.refresh()), again: () => step(() => fx.node("setup-retry").fire("click"))};
 }
 const SETUP = () => Response.json({state: "setup_required", intent: "disconnected"});
@@ -449,14 +452,6 @@ for (const [label, failed] of hosts) {
     assert.equal(startup.hidden, false);
     assert.equal(focused, page.node("client-startup-retry"));
 
-    // A launch that keeps failing is repeated three times, not for ever.
-    const polls = [];
-    for (let i = 0; i < 6; i++) polls.push((await page.refresh())[1].length);
-    assert.deepEqual(polls, [1, 1, 0, 0, 0, 0]);
-    assert.equal(startup.hidden, false);
-    // The focus still asks.
-    assert.notEqual((await page.focus())[0].length, 0);
-
     // The broken profile was removed: back to the form.
     host = SETUP;
     await page.refresh();
@@ -493,6 +488,94 @@ for (const [label, failed] of hosts) {
     }
   });
 }
+
+// The delays until the slow interval, following the timers alone.
+async function delays(page, first) {
+  const seen = [...first];
+  while (seen.at(-1) !== 60000 && seen.length < 9) seen.push(...(await page.tick())[1]);
+  return seen;
+}
+const FAILED = path => Response.json({state: path === "/api/workspace" ? "client_startup_failed" : "unavailable"}, {status: 503});
+const READY = path => Response.json(path === "/api/workspace" ? {connection: "connecting"} : {state: "ready", intent: "connected"});
+const quick = [5000, 5000, 5000, 60000];
+
+test("a launch that succeeds later is picked up without a focus or a click", async () => {
+  let attempts = 0;
+  const page = consoleOn(path => {
+    if (path === "/api/connection") attempts++;
+    return (attempts < 5 ? FAILED : READY)(path);
+  });
+  const startup = page.node("client-startup");
+  assert.deepEqual(await delays(page, (await page.refresh())[1]), quick);
+  assert.equal(attempts, 4);
+  assert.equal(startup.hidden, false);
+  await page.tick();
+  assert.equal(attempts, 5);
+  assert.equal(startup.hidden, true);
+});
+
+test("a failed launch keeps being repeated slowly, and only while the window is visible", async () => {
+  const page = consoleOn(FAILED);
+  await delays(page, (await page.refresh())[1]);
+  for (let i = 0; i < 3; i++) assert.deepEqual((await page.tick())[1], [60000]);
+  page.context.document.hidden = true;
+  for (let i = 0; i < 3; i++) assert.deepEqual(await page.tick(), [[], [60000]]);
+  page.context.document.hidden = false;
+  assert.deepEqual(await page.tick(), [["/api/connection 6500", "/api/workspace"], [60000]]);
+});
+
+test("the quick repeats are available again after a success, after setup, and when the person asks", async () => {
+  let host = FAILED;
+  const page = consoleOn(path => host(path));
+  const startup = page.node("client-startup");
+  // After a success, although only some were used.
+  await page.refresh();
+  await page.tick();
+  host = READY;
+  await page.tick();
+  assert.equal(startup.hidden, true);
+  host = FAILED;
+  assert.deepEqual(await delays(page, (await page.tick())[1]), quick);
+  // When the person asks after they were used up.
+  for (const ask of [page.focus, page.retry]) assert.deepEqual(await delays(page, (await ask())[1]), quick);
+  // Asking before that adds none.
+  await page.retry();
+  await page.focus();
+  assert.deepEqual((await page.focus())[1], [5000]);
+  assert.deepEqual((await page.tick())[1], [60000]);
+  // After the setup screen was shown, although only some were used.
+  await page.retry();
+  await page.tick();
+  host = SETUP;
+  await page.tick();
+  assert.equal(page.fx.node("connection-setup").hidden, false);
+  host = FAILED;
+  assert.deepEqual(await delays(page, (await page.focus())[1]), quick);
+});
+
+test("outside setup a slow or failed connection read changes nothing", async () => {
+  for (const answer of [noAnswer, FAILED]) {
+    const page = consoleOn(path => (path === "/api/connection" ? answer : READY)(path));
+    assert.deepEqual((await page.refresh())[0], ["/api/connection 6500", "/api/workspace"]);
+    assert.equal(page.node("client-startup").hidden, true);
+    assert.equal(page.fx.node("setup-status").textContent, "");
+  }
+});
+
+test("a longer read that a newer read overtook changes nothing", async () => {
+  let release, host = SETUP;
+  const held = new Promise(resolve => { release = resolve; });
+  const page = consoleOn(path => host(path));
+  await page.refresh();
+  const answers = [noAnswer, async path => { await held; return FAILED(path); }, SETUP];
+  host = path => answers.shift()(path);
+  assert.deepEqual((await page.focus())[0], ["/api/connection 6500", "/api/connection 60000"]);
+  assert.deepEqual((await page.focus())[0], ["/api/connection 6500"]);
+  release();
+  await page.fx.settle();
+  assert.equal(page.fx.node("connection-setup").hidden, false);
+  assert.equal(page.node("client-startup").hidden, true);
+});
 
 test("a slow read while Connect runs does not replace what Connect says", async () => {
   let release;

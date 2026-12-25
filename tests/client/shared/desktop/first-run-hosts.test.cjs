@@ -36,7 +36,7 @@ async function start(t, name, platform, replacements) {
   const directory = await mkdtemp(join(tmpdir(), "teamup-first-run-host-"));
   t.after(() => rm(directory, {recursive: true, force: true}));
   const run = {directory, launches: 0, published: false, now: 1_000_000, helper: [], restarts: 0, errors: []};
-  const launch = () => { run.launches++; if (run.hold) return new Promise(done => run.hold.push(done)); return {stdout: run.published ? address : setupAnswer}; };
+  const launch = () => { run.launches++; if (run.fails) throw new Error("the launcher failed"); if (run.hold) return new Promise(done => run.hold.push(done)); return {stdout: run.published ? address : setupAnswer}; };
   const helper = async input => {
     run.helper.push(input.op);
     if (input.op === "describe") return {providers};
@@ -177,6 +177,24 @@ async function lateSetupAnswerIsIgnored(t, name, platform, replacements) {
   assert.equal(run.launches, 3);
 }
 
+// The requests of one attempt share a failed launch; the next attempt does not.
+async function failedLaunchIsShared(t, name, platform, replacements) {
+  const run = await start(t, name, platform, replacements);
+  await run.send("/api/connection");
+  run.now += 10000;
+  run.fails = run.published = true;
+  for (const attempt of [2, 3]) {
+    assert.equal((await run.send("/api/connection")).status, 503);
+    assert.deepEqual(await (await run.send("/api/workspace")).json(), {state: "client_startup_failed"});
+    assert.equal((await (await run.send("/api/destination")).json()).reason, "client_unavailable");
+    assert.equal(run.launches, attempt);
+    run.now += 1000;
+  }
+  run.fails = false;
+  assert.notEqual((await run.send("/api/connection")).status, 503);
+  assert.equal(run.launches, 4);
+}
+
 // Connect learned that the profile exists: the next read does not wait.
 async function profileExistsAsksAgain(t, name, platform, replacements) {
   const run = await start(t, name, platform, replacements);
@@ -218,6 +236,8 @@ for (const [label, ...host] of [["WSL", "windows-wsl", "win32", wsl], ["macOS", 
     t => findsAProfileCreatedElsewhere(t, ...host));
   test(`the ${label} host asks the launcher at once after profile_exists`,
     t => profileExistsAsksAgain(t, ...host));
+  test(`the ${label} host starts the launcher once for the requests of a failed attempt`,
+    t => failedLaunchIsShared(t, ...host));
   test(`the ${label} host ignores a late setup answer from a launch it replaced`,
     t => lateSetupAnswerIsIgnored(t, ...host));
 }
