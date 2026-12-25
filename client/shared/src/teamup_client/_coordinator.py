@@ -737,6 +737,9 @@ class Coordinator:
         self.bindings.set_watching(True)
         for session in self._sessions.values():
             self.start_session(session)
+        releases = asyncio.create_task(self.bindings.release_rejected_sessions())
+        self._workers.add(releases)
+        releases.add_done_callback(self._workers.discard)
         try:
             yield
         finally:

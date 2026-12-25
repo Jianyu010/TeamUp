@@ -334,10 +334,11 @@ class _Room(_Body):
     visibility: Literal["public", "private"] = "public"
     retention_choice: Literal["ordinary_backups", "indefinite_archive"] | None = None
     retention_approval_id: _Identifier | None = None
-    # Present, even empty, makes a hidden room (docs/modules/room-visibility.md#create).
+    # A list, even empty, makes a hidden room; null is the same as leaving it out
+    # (docs/modules/room-visibility.md#create).
     visible_to: Annotated[
         list[_AccountName], Field(max_length=50, json_schema_extra={"uniqueItems": True})
-    ] | SkipJsonSchema[None] = Field(default_factory=lambda: None)
+    ] | None = None
 
     @field_validator("rules", "protocol")
     @classmethod
@@ -348,10 +349,8 @@ class _Room(_Body):
 
     @model_validator(mode="after")
     def hidden_room_is_private(self) -> "_Room":
-        if "visible_to" not in self.model_fields_set:
-            return self
         if self.visible_to is None:
-            raise ValueError("visible_to must be a list when provided")
+            return self
         if len(set(self.visible_to)) != len(self.visible_to):
             raise ValueError("List each account at most once")
         if self.visibility == "public":
@@ -679,7 +678,7 @@ class _RoomCommand(_SyncRetirement):
             for optional in ("mention_member_ids", "wake_event_id"):
                 if optional not in validated.model_fields_set:
                     self.parameters.pop(optional)
-        if self.kind == "create_room" and "visible_to" not in validated.model_fields_set:
+        if self.kind == "create_room" and self.parameters["visible_to"] is None:
             # An ordinary creation keeps the fingerprint it had before hidden rooms existed.
             self.parameters.pop("visible_to")
         if self.kind == "finish_task":

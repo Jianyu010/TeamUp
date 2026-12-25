@@ -356,6 +356,8 @@ TOOLS = [
         "It gives no role in the room and invites nobody: tell the account's members, or "
         "invite one with teamup_invite_to_room. Do it only when your human asks. It cannot "
         "be undone from here: only a trusted human can remove an account, in the Console. "
+        "It does not let an account back in after one of its members was removed from the "
+        "room: that takes a new grant by a trusted human or a new named invitation. "
         "Repeating it for a listed account changes nothing.",
         ROOM | {"username": USERNAME},
     ),

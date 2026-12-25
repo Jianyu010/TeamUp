@@ -15,7 +15,12 @@ from secrets import token_urlsafe
 
 import pytest
 from teamup_server.collaboration import Collaboration, CollaborationError
-from teamup_server.reconciliation_ledger import ReconciliationLedgerError
+from teamup_server.reconciliation_ledger import (
+    ReconciliationLedger,
+    ReconciliationLedgerError,
+)
+
+from tests.server.src.teamup_server.visibility_world import prepared_database
 
 _PASSWORD = "a sufficiently long password"
 
@@ -44,17 +49,13 @@ class _Deployment:
         self.clock = _Clock()
         self.live_db = root / "live.db"
         self.ledger = root / "reconciliation.jsonl"
+        database, accounts = prepared_database()
+        self.live_db.write_bytes(database)
         self.svc = Collaboration(
             self.live_db, {}, clock=self.clock, reconciliation_ledger_path=self.ledger
         )
-        self.sessions: dict[str, str] = {}
-        self.owners: dict[str, str] = {}
-        for user in ("alice", "bobby", "carol"):
-            self.svc.create_account(user, _PASSWORD)
-            self.sessions[user] = self.svc.login(user, _PASSWORD, purpose="enrollment")[
-                "access_token"
-            ]
-        self.owners = {row["username"]: row["owner_id"] for row in self.svc.list_accounts()}
+        self.sessions = {user: account.session for user, account in accounts.items()}
+        self.owners = {user: account.owner_id for user, account in accounts.items()}
         self.lead = self.enroll("alice", "Lead")
 
     def enroll(self, user: str, name: str) -> dict[str, str]:
@@ -417,7 +418,7 @@ def test_a_removal_fence_set_after_the_snapshot_is_put_back(tmp_path: Path) -> N
     assert again["applied_visibility_fences"] == 0
 
 
-def test_a_fence_lifted_before_the_snapshot_is_not_put_back(tmp_path: Path) -> None:
+def test_a_fence_lifted_before_the_snapshot_is_not_put_back_and_a_revoke_lifts_none(tmp_path: Path) -> None:
     world = _Deployment(tmp_path)
     room_id = world.hidden_room("bobby", "carol")
     bob = world.enroll("bobby", "Bob")
@@ -425,7 +426,8 @@ def test_a_fence_lifted_before_the_snapshot_is_not_put_back(tmp_path: Path) -> N
     for member in (bob, carol):
         world.svc.join_room(member["token"], room_id)
         world.ack(member, room_id)
-    # Bobby: fenced, then lifted. Carol: fenced, then revoked and granted again.
+    # Bobby: fenced, then lifted by a human. Carol: fenced, then revoked and granted
+    # again by the leader agent, which lists her account and leaves the fence.
     for member in (bob, carol):
         world.svc.remove_room_member(
             world.lead["token"], room_id, member["member_id"],
@@ -447,7 +449,7 @@ def test_a_fence_lifted_before_the_snapshot_is_not_put_back(tmp_path: Path) -> N
         world.ledger_entries("visible_to_fenced") + world.ledger_entries("visible_to_revoked"),
         key=lambda entry: entry["seq"],
     )]
-    assert _fenced(world.live_db) == set()
+    assert _fenced(world.live_db) == {"carol"}
     backup = world.backup()
 
     restored, restored_db = world.restore(backup)
@@ -455,10 +457,42 @@ def test_a_fence_lifted_before_the_snapshot_is_not_put_back(tmp_path: Path) -> N
 
     assert summary["applied_visibility_fences"] == 0
     assert summary["applied_visibility_revocations"] == 0
-    assert _fenced(restored_db) == set()
+    assert _fenced(restored_db) == {"carol"}
     assert _listed(restored_db, room_id) == {"alice", "bobby", "carol"}
     restored.join_room(bob["token"], room_id)
-    restored.join_room(carol["token"], room_id)
+    assert _code(lambda: restored.join_room(carol["token"], room_id)) == "forbidden"
+
+
+def test_a_fence_and_a_revoke_after_the_snapshot_are_both_put_back(tmp_path: Path) -> None:
+    """Replaying a revoke does not undo the fence replayed before it."""
+    world = _Deployment(tmp_path)
+    room_id = world.hidden_room("bobby")
+    bob = world.enroll("bobby", "Bob")
+    bob_two = world.enroll("bobby", "Bob Two")
+    world.svc.join_room(bob["token"], room_id)
+    world.ack(bob, room_id)
+    backup = world.backup()
+
+    world.svc.remove_room_member(
+        world.lead["token"], room_id, bob["member_id"], _membership(world.live_db, room_id, bob)
+    )
+    world.svc.revoke_room_visibility(world.sessions["alice"], room_id, "bobby")
+    assert _fenced(world.live_db) == {"bobby"}
+
+    restored, restored_db = world.restore(backup)
+    summary = restored.reconcile_restored_database(ledger_path=world.ledger, require_ledger=True)
+
+    assert (summary["applied_visibility_fences"], summary["applied_visibility_revocations"]) == (1, 1)
+    assert _listed(restored_db, room_id) == {"alice"}
+    assert _fenced(restored_db) == {"bobby"}
+    again = restored.reconcile_restored_database(ledger_path=world.ledger, require_ledger=True)
+    assert (again["applied_visibility_fences"], again["applied_visibility_revocations"]) == (0, 0)
+    # The leader agent lists the account again on the restored Server: still held out.
+    restored = Collaboration(restored_db, {}, reconciliation_ledger_path=world.ledger)
+    restored.grant_room_visibility(world.lead["token"], room_id, "bobby")
+    assert _listed(restored_db, room_id) == {"alice", "bobby"}
+    for member in (bob, bob_two):
+        assert _code(lambda member=member: restored.join_room(member["token"], room_id)) == "forbidden"
 
 
 def test_an_archive_export_says_a_room_was_hidden_and_names_no_account(tmp_path: Path) -> None:
@@ -500,3 +534,243 @@ def test_an_archive_export_says_a_room_was_hidden_and_names_no_account(tmp_path:
     assert not any(owner in exported for owner in owners)
     # An ordinary private room's export gains nothing.
     assert "visible_to" not in ordinary_text
+
+
+# --- The record of applied decisions: digest, never pruned, written on replay -------------
+
+
+def _reopen(world: _Deployment, db_path: Path, ledger: Path | None = None) -> Collaboration:
+    return Collaboration(
+        db_path, {}, clock=world.clock, reconciliation_ledger_path=ledger or world.ledger
+    )
+
+
+def test_a_replayed_revoke_is_recorded_so_a_later_restore_keeps_a_later_grant(tmp_path: Path) -> None:
+    world = _Deployment(tmp_path)
+    room_id = world.hidden_room("bobby", "carol")
+    first_backup = world.backup("first.db")
+    world.svc.revoke_room_visibility(world.sessions["alice"], room_id, "carol")
+
+    # First restore: the revoke is replayed. The restored Server then runs on.
+    restored, restored_db = world.restore(first_backup, "restored-1.db")
+    assert restored.reconcile_restored_database(
+        ledger_path=world.ledger, require_ledger=True
+    )["applied_visibility_revocations"] == 1
+    running = _reopen(world, restored_db)
+    running.grant_room_visibility_as_account(world.sessions["alice"], room_id, "carol")
+    assert _listed(restored_db, room_id) == {"alice", "bobby", "carol"}
+
+    # Second restore, from a backup of that Server: the old revoke is not applied again.
+    second_backup = tmp_path / "second.db"
+    _snapshot(restored_db, second_backup)
+    again, again_db = world.restore(second_backup, "restored-2.db")
+    summary = again.reconcile_restored_database(ledger_path=world.ledger, require_ledger=True)
+
+    assert summary["applied_visibility_revocations"] == 0
+    assert _listed(again_db, room_id) == {"alice", "bobby", "carol"}
+
+
+def test_a_replayed_fence_is_recorded_so_a_later_restore_keeps_a_later_lift(tmp_path: Path) -> None:
+    world = _Deployment(tmp_path)
+    room_id = world.hidden_room("bobby")
+    bob = world.enroll("bobby", "Bob")
+    world.svc.join_room(bob["token"], room_id)
+    world.ack(bob, room_id)
+    first_backup = world.backup("first.db")
+    world.svc.remove_room_member(
+        world.lead["token"], room_id, bob["member_id"], _membership(world.live_db, room_id, bob)
+    )
+
+    restored, restored_db = world.restore(first_backup, "restored-1.db")
+    assert restored.reconcile_restored_database(
+        ledger_path=world.ledger, require_ledger=True
+    )["applied_visibility_fences"] == 1
+    running = _reopen(world, restored_db)
+    running.grant_room_visibility_as_account(world.sessions["alice"], room_id, "bobby")
+    assert _fenced(restored_db) == set()
+
+    second_backup = tmp_path / "second.db"
+    _snapshot(restored_db, second_backup)
+    again, again_db = world.restore(second_backup, "restored-2.db")
+    summary = again.reconcile_restored_database(ledger_path=world.ledger, require_ledger=True)
+
+    assert summary["applied_visibility_fences"] == 0
+    assert _fenced(again_db) == set()
+    again.join_room(bob["token"], room_id)
+
+
+def test_pruning_the_room_log_does_not_make_a_restore_apply_an_old_revoke_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import teamup_core.collaboration as core
+
+    world = _Deployment(tmp_path)
+    room_id = world.hidden_room("bobby")
+    bob = world.enroll("bobby", "Bob")
+    # Revoked, then granted again by a human, joined and trusted: all before the backup.
+    world.svc.revoke_room_visibility(world.sessions["alice"], room_id, "bobby")
+    world.svc.grant_room_visibility_as_account(world.sessions["alice"], room_id, "bobby")
+    world.svc.join_room(bob["token"], room_id)
+    world.ack(bob, room_id)
+    # The room log is pruned down to its newest entries; the revoke's entry goes.
+    monkeypatch.setattr(core, "_ROOM_LOG_KEEP", 1)
+    while world.svc.prune_room_log():
+        pass
+    assert _query(
+        world.live_db, "SELECT COUNT(*) FROM room_log WHERE room_id = ? AND kind = 'visible_to_revoked'",
+        room_id,
+    ) == [(0,)]
+    backup = world.backup()
+
+    restored, restored_db = world.restore(backup)
+    summary = restored.reconcile_restored_database(ledger_path=world.ledger, require_ledger=True)
+
+    assert summary["applied_visibility_revocations"] == 0
+    assert _listed(restored_db, room_id) == {"alice", "bobby"}
+    assert _query(
+        restored_db, "SELECT COUNT(*) FROM room_members WHERE room_id = ? AND member_id = ?",
+        room_id, bob["member_id"],
+    ) == [(1,)]
+
+
+def test_a_replaced_ledger_file_is_refused_at_start_and_at_restore(tmp_path: Path) -> None:
+    world = _Deployment(tmp_path)
+    room_id = world.hidden_room("bobby", "carol")
+    untouched = world.backup("untouched.db")  # the same deployment, before any decision
+    world.svc.revoke_room_visibility(world.sessions["alice"], room_id, "bobby")  # ledger line 1
+    world.svc.grant_room_visibility_as_account(world.sessions["alice"], room_id, "bobby")
+    original = world.ledger.read_bytes()
+    backup = world.backup()
+    needs_original = "holds hidden-room decisions .* that the reconciliation ledger does not contain"
+
+    # A fresh file in its place, and a file cut back to nothing: the Server will not start.
+    for replacement in (None, b""):
+        world.ledger.unlink()
+        if replacement is not None:
+            world.ledger.write_bytes(replacement)
+        with pytest.raises(ReconciliationLedgerError, match=needs_original):
+            _reopen(world, world.live_db)
+        world.ledger.write_bytes(original)
+
+    # Another ledger of the same deployment whose line 1 is a different decision: the
+    # sequence number matches, the entry does not. The restore refuses instead of
+    # taking carol's revoke for the one it already applied.
+    fork_db, fork_ledger = tmp_path / "fork.db", tmp_path / "fork.jsonl"
+    shutil.copy2(untouched, fork_db)
+    fork = _reopen(world, fork_db, fork_ledger)
+    fork.revoke_room_visibility(world.sessions["alice"], room_id, "carol")
+    assert json.loads(fork_ledger.read_text().splitlines()[0])["seq"] == 1
+    restored, restored_db = world.restore(backup)
+    before = restored_db.read_bytes()
+    for wrong in (fork_ledger, tmp_path / "empty.jsonl"):
+        wrong.touch()
+        with pytest.raises(ReconciliationLedgerError):
+            restored.reconcile_restored_database(ledger_path=wrong, require_ledger=True)
+    assert _listed(restored_db, room_id) == {"alice", "bobby", "carol"}
+    assert restored_db.read_bytes() == before
+
+    # With the right file everything works as before.
+    _reopen(world, world.live_db)
+    assert restored.reconcile_restored_database(
+        ledger_path=world.ledger, require_ledger=True
+    )["applied_visibility_revocations"] == 0
+
+
+def test_a_database_without_hidden_room_decisions_starts_with_any_ledger_state(tmp_path: Path) -> None:
+    """The start-up check concerns only databases that recorded a revoke or a fence."""
+    world = _Deployment(tmp_path)
+    world.hidden_room("bobby")  # a hidden room, but no revoke and no fence yet
+    assert not world.ledger.exists() or world.ledger_entries("visible_to_revoked") == []
+    world.ledger.unlink(missing_ok=True)
+    _reopen(world, world.live_db)
+
+
+def test_of_two_revokes_only_the_one_made_after_the_snapshot_is_applied(tmp_path: Path) -> None:
+    world = _Deployment(tmp_path)
+    room_id = world.hidden_room("bobby", "carol")
+    # Inside the snapshot: bobby revoked and granted again. After it: carol revoked.
+    world.svc.revoke_room_visibility(world.sessions["alice"], room_id, "bobby")
+    world.svc.grant_room_visibility_as_account(world.sessions["alice"], room_id, "bobby")
+    backup = world.backup()
+    world.svc.revoke_room_visibility(world.sessions["alice"], room_id, "carol")
+    assert len(world.ledger_entries("visible_to_revoked")) == 2
+
+    restored, restored_db = world.restore(backup)
+    summary = restored.reconcile_restored_database(ledger_path=world.ledger, require_ledger=True)
+
+    assert summary["applied_visibility_revocations"] == 1
+    assert _listed(restored_db, room_id) == {"alice", "bobby"}
+
+
+def test_of_two_fences_only_the_one_set_after_the_snapshot_is_applied(tmp_path: Path) -> None:
+    world = _Deployment(tmp_path)
+    room_id = world.hidden_room("bobby", "carol")
+    bob, carol = world.enroll("bobby", "Bob"), world.enroll("carol", "Carol")
+    for member in (bob, carol):
+        world.svc.join_room(member["token"], room_id)
+        world.ack(member, room_id)
+
+    def remove(member: dict[str, str]) -> None:
+        world.svc.remove_room_member(
+            world.lead["token"], room_id, member["member_id"],
+            _membership(world.live_db, room_id, member),
+        )
+
+    # Inside the snapshot: bobby fenced, and the fence lifted. After it: carol fenced.
+    remove(bob)
+    world.svc.grant_room_visibility_as_account(world.sessions["alice"], room_id, "bobby")
+    backup = world.backup()
+    remove(carol)
+    assert len(world.ledger_entries("visible_to_fenced")) == 2
+
+    restored, restored_db = world.restore(backup)
+    summary = restored.reconcile_restored_database(ledger_path=world.ledger, require_ledger=True)
+
+    assert summary["applied_visibility_fences"] == 1
+    assert _fenced(restored_db) == {"carol"}
+
+
+def test_a_replayed_revoke_ends_the_memberships_and_the_trust_the_snapshot_still_holds(
+    tmp_path: Path,
+) -> None:
+    world = _Deployment(tmp_path)
+    room_id = world.hidden_room("bobby")
+    bob = world.enroll("bobby", "Bob")
+    world.svc.join_room(bob["token"], room_id)
+    world.ack(bob, room_id)
+    pool = world.svc.room_trusted_pool(world.lead["token"], room_id)
+    world.svc.update_trusted_pool_directly(
+        world.sessions["alice"], room_id, pool["policy_revision"], [world.owners["bobby"]], [],
+    )
+    child_id = world.svc.create_linked_room(
+        world.lead["token"], room_id, "Side room", "R", "P", "since_joining", "side-1",
+    )["room_id"]
+    world.ack(world.lead, child_id)
+    world.svc.join_room(bob["token"], child_id)
+    backup = world.backup()
+
+    # A ledger that holds the revoke alone: on a live Server the member leaves first and
+    # that departure has an entry of its own, which would end the membership before the
+    # revoke is replayed. The revoke must be enough by itself.
+    alone = tmp_path / "revoke-only.jsonl"
+    with closing(sqlite3.connect(world.live_db)) as connection:
+        ((deployment_id,),) = connection.execute(
+            "SELECT deployment_id FROM deployment_identity"
+        ).fetchall()
+    revoked_at = "2026-12-12T12:00:00Z"
+    ReconciliationLedger(alone, deployment_id).append(
+        "visible_to_revoked",
+        {"room_id": room_id, "owner_id": world.owners["bobby"], "revoked_at": revoked_at}, revoked_at,
+    )
+
+    restored, restored_db = world.restore(backup)
+    trusted = "SELECT COUNT(*) FROM room_trusted_pool WHERE room_id = ? AND owner_id = ?"
+    inside = "SELECT COUNT(*) FROM room_members WHERE member_id = ? AND room_id IN (?, ?)"
+    assert _query(restored_db, trusted, room_id, world.owners["bobby"]) == [(1,)]
+    assert _query(restored_db, inside, bob["member_id"], room_id, child_id) == [(2,)]
+    summary = restored.reconcile_restored_database(ledger_path=alone, require_ledger=True)
+
+    assert summary["applied_visibility_revocations"] == 1
+    assert _listed(restored_db, room_id) == {"alice"}
+    assert _query(restored_db, inside, bob["member_id"], room_id, child_id) == [(0,)]
+    assert _query(restored_db, trusted, room_id, world.owners["bobby"]) == [(0,)]
