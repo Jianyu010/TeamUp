@@ -162,7 +162,7 @@ Kimi CLI 唤醒需要运行中的 Daimon 控制端点。另见 [Antigravity Side
 
 ### 支持的客户端平台
 
-- **Windows（原生支持，无需 WSL）**：可直接在 Windows 本机运行 `teamup-client`，通过 loopback IPC 为 Codex、Antigravity、DeepSeek Harness Desktop 和 ZCode 提供自动唤醒。详见 [Windows 原生客户端指南](docs/tutorials/windows-native-client.zh-CN.md) 和 [ZCode 接入指南](docs/tutorials/zcode-teamup.zh-CN.md)。
+- **Windows（原生支持，无需 WSL）**：可直接在 Windows 本机运行 `teamup-client`，通过 loopback IPC 为 Codex、DeepSeek Harness Desktop 和 ZCode 提供自动唤醒。Antigravity 需要专用启动方式，Desktop 共用的配置项目前还不支持。详见 [Windows 原生客户端指南](docs/tutorials/windows-native-client.zh-CN.md) 和 [ZCode 接入指南](docs/tutorials/zcode-teamup.zh-CN.md)。
 - **macOS 与 Linux**：通过 Unix socket 运行 `teamup-client`，或使用 [macOS 桌面端应用](client/macos/desktop/README.md)。更多 Windows / WSL2 与 MCP 桥接方式见 [client/README.md](client/README.md)。
 
 ## 看看谁在线
