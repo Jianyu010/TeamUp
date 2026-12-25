@@ -1,6 +1,7 @@
 """Hidden rooms in the Console reader (docs/modules/client-console.md#hidden-rooms-795)."""
 
 import asyncio
+import sqlite3
 from types import SimpleNamespace
 
 import pytest
@@ -49,11 +50,16 @@ class Server:
         return [token for called, token in self.calls if called == path]
 
 
-def console(server, *, own=(), sessions=(OTHER, OWN), secure=True):
+def console(server, *, own=(), sessions=(OTHER, OWN), secure=True, owner=None, saw=lambda *_: None):
     async def account_sessions():
         if isinstance(own, Exception):
             raise own
         return frozenset(own)
+
+    async def account_owner():
+        if isinstance(owner, Exception):
+            raise owner
+        return owner
 
     listed = tuple(
         ConsoleSession(name, "fixture", name[0], f"token-{name[0]}", 1, f"member-token-{name[0]}")
@@ -61,7 +67,7 @@ def console(server, *, own=(), sessions=(OTHER, OWN), secure=True):
     )
     lifecycle = SimpleNamespace(
         secure_private=secure, console_retired_sessions=list, console_inactive_read_errors=set,
-        console_account_sessions=account_sessions,
+        console_account_sessions=account_sessions, console_account_owner=account_owner, console_saw_hidden_rooms=saw,
     )
     return ConsoleReader(lambda: listed, server, lifecycle, secure_private=lambda _: secure)
 
@@ -95,6 +101,41 @@ def test_a_hidden_room_that_another_accounts_session_joined_stays_visible():
     shown = rooms(asyncio.run(console(Server(joined={"token-b"}), own={OWN}, sessions=(OTHER,)).workspace()))
     assert shown[ROOM]["name"] == "Joined by token-b"
     assert [item["session"] for item in shown[ROOM]["memberships"]] == [OTHER]
+
+
+def test_a_listed_hidden_room_is_remembered_for_the_session_that_read_it_before_it_is_shown():
+    seen = []
+    shown = rooms(asyncio.run(console(Server(), own={OWN}, saw=lambda *told: seen.append(told)).workspace()))
+    assert seen == [(OWN, {ROOM})] and ROOM in shown
+    seen.clear()
+    asyncio.run(console(Server(), saw=lambda *told: seen.append(told)).workspace())
+    assert seen == []  # Another account's hidden room is not shown, so nothing is kept about it.
+
+
+@pytest.mark.parametrize("failure", [sqlite3.OperationalError("locked"), ClientError("not_found", "Session ended")])
+def test_a_hidden_room_that_cannot_be_remembered_is_not_shown(failure):
+    def fail(*_):
+        raise failure
+
+    workspace = asyncio.run(console(Server(), own={OWN}, saw=fail).workspace())
+    assert set(rooms(workspace)) == {OPEN} and workspace["directory_available"] is True
+
+
+@pytest.mark.parametrize(("owner", "own"), [
+    ("owner-a", [True, None]), ("owner-c", [None, None]), (None, [None, None]),
+    (ClientError("unavailable", "No answer"), [None, None]),
+])
+def test_the_list_marks_the_account_that_this_console_acts_as(owner, own):
+    class Listed(Server):
+        async def __call__(self, method, path, token, **request):
+            if path == f"/rooms/{ROOM}/visible-to":
+                return {"accounts": [{"owner_id": "owner-a", "username": "alex"},
+                                     {"owner_id": "owner-b", "username": "dana"}]}
+            return await super().__call__(method, path, token, **request)
+
+    answer = asyncio.run(console(Listed(), owner=owner).focused_room_read(OWN, ROOM, "visible-to", None))
+    assert answer["state"] == "ready"
+    assert [account.get("own") for account in answer["accounts"]] == own
 
 
 def flags(workspace):

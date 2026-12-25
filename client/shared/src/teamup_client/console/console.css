@@ -406,7 +406,10 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
   :is(.team-directory, #sessions) .member-name,
   :is(.team-directory, #sessions) .member-name > * { display: block; }
   :is(.team-directory, #sessions) .member-name small { max-width: 100%; }
-  #compact-room { display: inline; color: var(--accent); padding-left: 4px; }
+  #back:not([hidden]) { display: flex; align-items: center; min-width: 0; white-space: nowrap; }
+  #compact-room { display: flex; align-items: center; min-width: 0; color: var(--accent); padding-left: 4px; }
+  #compact-room > span { overflow: hidden; text-overflow: ellipsis; }
+  #compact-room .room-hidden-label { flex: none; }
 }
 @media (max-width: 390px) {
   .chrome { gap: 7px; padding-inline: 8px; }
@@ -828,7 +831,10 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
 .hidden-room-add { display: flex; gap: 8px; margin-bottom: 8px; }
 .hidden-room-add input { flex: 1; }
 .hidden-room-add button { flex: none; }
-#hidden-room-status:empty, #visible-to-status:empty, #visible-to-hint:empty { display: none; }
+/* Out of the layout but never display: none, so a screen reader announces the first text. */
+:is(#hidden-room-connection, #hidden-room-status, #visible-to-status):empty { position: absolute; }
+#visible-to-hint:empty { display: none; }
+#hidden-room-dialog :is(button, input, select, textarea):disabled { cursor: default; opacity: .55; }
 #hidden-room-dialog summary { margin-top: 12px; cursor: pointer; }
 .visible-to-item { flex-wrap: wrap; }
 .visible-to-account { flex: 1 1 12rem; min-width: 0; overflow-wrap: anywhere; }

@@ -250,6 +250,7 @@ function supports(capability) {
 function renderCapabilities() {
   roomShare.observe();
   hiddenRooms.observe();
+  visibleTo.observe();
   for (const [id, capability] of [
     ["tasks-tab", "tasks"], ["focus-tab", "focused_rooms"], ["room-settings-btn", "room_settings"],
     ["open-retention", "retention"], ["open-room-archive", "archive"], ["board-toggle", "board"],
@@ -685,7 +686,12 @@ const hiddenRooms = hiddenRoomDialog({
 });
 
 const visibleTo = roomVisibleTo({
-  get, node, request: read, changed: refresh, openRoom,
+  get, node, request: read, changed: refresh,
+  available: () => !readOnly(),
+  openParent: (id) => {
+    openRoom(id);
+    openRoomSettingsDrawer("visible-to");
+  },
   subject: () => {
     const room = activeRoom();
     const session = sessionFor(state.focusActor);
@@ -1208,6 +1214,7 @@ function show(page) {
     boardPanel.setRoom(null, [], null);
     members.reset();
     renderChat();
+    clearRoomHeader();
   }
   if (page !== "team") {
     state.teamNumber++;
@@ -1239,13 +1246,19 @@ function show(page) {
   if (page === "workspace") setTimeout(drawWires, 450);
 }
 
+// A room that was left can be one this account no longer sees: its name and ID go at once.
+function clearRoomHeader() {
+  for (const id of ["compact-room", "room-heading", "room-preview"]) get(id).replaceChildren();
+  get("room-id").value = "";
+  get("detail").setAttribute("aria-label", "Room details");
+}
+
 function renderRoomHeader() {
   const room = activeRoom();
   if (!room) return;
   const isPrivate = room.visibility === "private";
   const displayName = isPrivate ? room.name + " 🔒" : room.name;
-  get("compact-room").textContent = displayName;
-  if (isHidden(room)) get("compact-room").append(hiddenLabel(node));
+  get("compact-room").replaceChildren(node("span", displayName), ...(isHidden(room) ? [hiddenLabel(node)] : []));
   get("room-id").value = room.id;
   get("detail").setAttribute("aria-label", room.name);
   const chooser = get("task-actor");
@@ -1697,17 +1710,21 @@ function setConnection(message, live) {
   get("connection").dataset.live = String(live);
 }
 
-function changeAuthority() {
+// A lost connection is not another account: what was typed for a hidden room stays, disabled.
+const connectionLost = (snapshot) => !snapshot || (snapshot.authority === undefined &&
+  snapshotAuthority(snapshot) !== "authorized");
+
+function changeAuthority({keepEntries = false} = {}) {
   roomShare.reset();
-  hiddenRooms.reset();
+  if (!keepEntries) hiddenRooms.reset();
   creationRetention.close();
   roomDenials.clear();
   authorityEpoch++;
   dms.reset();
 }
 
-function clearCachedViews() {
-  changeAuthority();
+function clearCachedViews({keepEntries = false} = {}) {
+  changeAuthority({keepEntries});
   visibleTo.reset();
   clearRoomViews();
   state.requestNumber++;
@@ -1732,7 +1749,7 @@ function showConnection(snapshot, {clear = true} = {}) {
   const authority = snapshot ? snapshotAuthority(snapshot) : "denied";
   const wasReadOnly = readOnly();
   if (currentAuthority !== null && currentAuthority !== authority) {
-    changeAuthority();
+    changeAuthority({keepEntries: authority === "authorized" || connectionLost(snapshot)});
     visibleTo.reset();
   }
   currentAuthority = snapshot ? authority : null;
@@ -1786,7 +1803,7 @@ function showConnection(snapshot, {clear = true} = {}) {
   }
   if (clear) {
     if (authority !== "authorized") {
-      clearCachedViews();
+      clearCachedViews({keepEntries: connectionLost(snapshot)});
     } else if (readOnly() && !wasReadOnly) {
       members.markStale({preservePresence: warmRooms()});
       state.teamNumber++;
@@ -1863,7 +1880,7 @@ function applyWorkspace(snapshot, {revalidate = false, background = false} = {})
   state.workspace ??= {sessions: [], rooms: []};
   let taskRead;
   if (snapshotAuthority(snapshot) !== "authorized") {
-    clearCachedViews();
+    clearCachedViews({keepEntries: connectionLost(snapshot)});
     state.workspace = {sessions: [], rooms: []};
     if (state.page === "room") show("workspace");
     else renderWorkspace();
@@ -2413,11 +2430,12 @@ async function refresh({poll = false} = {}) {
       showConnection(null);
       setConnection(expire ? "Open a fresh console link" : "Reconnecting…", false);
     }
-    clearCachedViews();
+    clearCachedViews({keepEntries: !expire && !desktop});
     state.workspace = {sessions:[], rooms:[]};
     state.chat = null;
     state.room = null;
     show("workspace");
+    hiddenRooms.observe();
   } finally {
     if (!expire && !signOutReason && request === workspaceRequest) {
       if (clientStartup.hidden) startupRetries = quickStartupRetries;

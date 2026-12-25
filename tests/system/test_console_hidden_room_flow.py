@@ -3,13 +3,31 @@
 Contract: docs/modules/client-console.md, "Hidden rooms".
 """
 
+import json
+import sqlite3
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
 
+import httpx
 import pytest
 
-from tests.scenarios._room_sync import COMMANDS, console_session_id, room_sync_stack
-from tests.scenarios._scenario_browser import account_cli
-from tests.scenarios._stack import allow, new_secret, wait_for
+from tests.scenarios._desktop_offline import live, read, sign_in
+from tests.scenarios._room_sync import (
+    COMMANDS,
+    console_session_id,
+    membership_id,
+    room_sync_stack,
+)
+from tests.scenarios._scenario_browser import account_cli, console_listener
+from tests.scenarios._stack import (
+    Developer,
+    allow,
+    clean_env,
+    command,
+    new_secret,
+    wait_for,
+)
 from tests.system.test_console_reads_after_leaving import (
     loopback_console,
     posix_only,
@@ -48,6 +66,30 @@ class Page:
 
     def visible_to(self, room_id):
         return self.console.get(LIST, params={"session": self.session, "room": room_id}).json()
+
+
+def saved_rooms(developer):
+    """The rooms of the Workspace that this profile saved for offline use."""
+    path = developer.socket_path.with_name(f"{developer.socket_path.name}.console.sqlite3")
+    with closing(sqlite3.connect(path)) as db:
+        rows = db.execute("SELECT content FROM views WHERE path = '/api/workspace'").fetchall()
+    return {room["id"] for (content,) in rows for room in json.loads(content)["rooms"]}
+
+
+@contextmanager
+def attached_console(developer):
+    """The Console of a running headless Client, opened as a desktop does: no one signs in to it."""
+    argv, env = command("client", developer.bin_dir)
+    endpoint = subprocess.run(
+        [*argv, "console-endpoint", "--config", str(developer.config_path)],
+        capture_output=True, text=True, env=clean_env() | env, timeout=allow(30), check=True,
+    ).stdout.split()
+    origin, bearer = endpoint[0].split("/#")
+    with httpx.Client(
+        base_url=origin, headers={"Authorization": f"Bearer {bearer}"}, timeout=21, trust_env=False,
+        transport=httpx.HTTPTransport(uds=endpoint[1]) if len(endpoint) > 1 else None,
+    ) as console:
+        yield console
 
 
 def account_token(stack, username, password):
@@ -115,6 +157,120 @@ def test_the_directory_shows_a_hidden_room_only_while_the_account_can_see_it(ws)
             )
             wait_for(lambda: page.room(listed) is None, timeout=8, what="the room to leave the Workspace")
             assert page.workspace()["directory_available"] is True
+
+
+def test_one_headless_client_keeps_the_directories_of_two_accounts_apart(ws):
+    """The saved account decides whose rooms can be found; what a session joined stays in view."""
+    with room_sync_stack(ws, server_args=hidden_server_args(ws)) as stack:
+        accounts = {
+            stack.writer_account: account_token(stack, stack.writer_account, stack.writer_password),
+            stack.account: account_token(stack, stack.account, stack.password),
+        }
+        both = Developer(
+            ws, "both", stack.relay, bindings=2, bin_dir=stack.bin_dir, credentials=False, notify=False,
+        )
+        # The other account's session comes first, so the wrong rule would read its directory.
+        members = [
+            stack.api.enroll(
+                accounts[account], f"Agent of {account}", harness=binding["harness_instance_id"],
+                session=binding["session_key"], token=binding["member_token"],
+            )
+            for account, binding in zip(accounts, both.bindings, strict=True)
+        ]
+        writers = stack.api.create_room(stack.writer, name="Only the writer", visible_to=[])
+        shared = stack.api.create_room(stack.reader, name="Only the reader", visible_to=[])
+        joined = stack.api.create_room(stack.writer, name="Joined by the writer's agent", visible_to=[])
+        stack.api.join(members[0], joined)
+        for account, found, kept_away in (
+            (stack.account, shared, writers), (stack.writer_account, writers, shared),
+        ):
+            config = json.loads(both.config_path.read_text())
+            both.config_path.write_text(json.dumps({**config, "account_token": accounts[account]}))
+            both.start()
+            try:
+                with attached_console(both) as console:
+                    for member in members:
+                        console_session_id(console, member)
+                    workspace = console.get("/api/workspace")
+                    assert {room["id"] for room in workspace.json()["rooms"]} == {found, joined}, account
+                    assert kept_away not in workspace.text
+            finally:
+                both.stop()
+
+
+@posix_only
+def test_a_revoked_account_keeps_no_saved_entry_of_a_room_it_only_listed(ws):
+    """The Console is closed, so the Client in service has to clean up the saved Workspace alone."""
+    with room_sync_stack(ws, desktop=True, server_args=hidden_server_args(ws)) as stack:
+        writer = account_token(stack, stack.writer_account, stack.writer_password)
+        listed, joined = (
+            stack.api.create_room(stack.writer, name=name, visible_to=["reader"]) for name in ("Listed", "Joined")
+        )
+        ordinary = stack.create_room(name="Ordinary")
+        stack.api.join(stack.reader, joined)
+
+        def saved(grant):
+            with console_listener(stack.first_reader, desktop=True) as (console, _):
+                return {room["id"] for room in read(console, "/api/workspace", grant)["rooms"]}
+
+        with console_listener(stack.first_reader, desktop=True) as (console, _):
+            grant = sign_in(console, stack)["offline_grant"]
+            assert {room["id"] for room in live(console, grant)["rooms"]} == {listed, joined, ordinary}
+        stack.relay.online.clear()
+        assert saved(grant) == {listed, joined, ordinary}
+        stack.api.call("POST", f"/v1/rooms/{joined}/leave", stack.reader.token)
+        for room in (listed, joined):
+            stack.api.call(
+                "POST", f"/v1/account/rooms/{room}/visible-to/revoke", writer, json={"username": "reader"}
+            )
+        stack.relay.online.set()
+        client = stack.first_reader.start()
+        try:
+            wait_for(lambda: saved_rooms(client) == {ordinary}, timeout=12, what="the saved Workspace to lose both rooms")
+        finally:
+            client.stop()
+        stack.relay.online.clear()
+        assert saved(grant) == {ordinary}
+
+
+def test_a_grant_on_the_parent_lets_an_account_back_into_a_child_room_but_never_the_own_account(ws):
+    """The Server rules that the page's wording rests on (room-visibility.md#removal-and-the-rejoin-fence)."""
+    with room_sync_stack(ws, server_args=hidden_server_args(ws)) as stack:
+        parent = stack.api.create_room(stack.reader, name="Parent", visible_to=["writer"])
+        stack.api.read_and_ack_board(stack.reader, parent)
+        child = stack.api.call(
+            "POST", f"/v1/rooms/{parent}/children", stack.reader.token,
+            json={"name": "Child", "client_request_id": "child-1"},
+        )["room_id"]
+        stack.api.read_and_ack_board(stack.reader, child)
+        second = stack.api.enroll(
+            account_token(stack, stack.account, stack.password), "Second", harness="other", session="second"
+        )
+        for member, room in ((stack.writer, child), (second, parent)):
+            stack.api.join(member, room)
+            stack.api.call(
+                "POST", f"/v1/rooms/{room}/members/{member.member_id}/remove", stack.reader.token,
+                json={"membership_id": membership_id(stack.api, member, room)},
+            )
+        with stack.console(stack.first_reader) as console:
+            page = Page(console, console_session_id(console, stack.reader))
+
+            def fenced(room):
+                return {item["username"]: item["fenced"] for item in page.visible_to(room)["accounts"]}
+
+            assert [item["username"] for item in page.visible_to(parent)["accounts"] if item.get("own")] == ["reader"]
+            # Only the child's list shows its fence, and only the parent takes the grant that lifts it.
+            assert fenced(parent) == {"reader": True, "writer": False}
+            assert fenced(child)["writer"] is True
+            assert page.change("grant", child, "writer")[1]["state"] == "conflict"
+            stack.api.call("POST", f"/v1/rooms/{child}/join", stack.writer.token, error="forbidden")
+            assert page.change("grant", parent, "writer")[1]["state"] == "ready"
+            assert fenced(child)["writer"] is False
+            stack.api.join(stack.writer, child)
+            # Accepted and without effect on one's own account, which is trusted and not held out anyway.
+            assert page.change("grant", parent, "reader")[1]["state"] == "ready"
+            assert fenced(parent)["reader"] is True
+            stack.api.join(second, parent)
 
 
 def test_without_its_ledger_the_server_offers_nothing_but_the_list_stays_readable(ws):

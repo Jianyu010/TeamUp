@@ -2,10 +2,12 @@
 // see a room; this page shows its answers and sends what a person asks for.
 const listPath = "/api/room-visible-to";
 const createPath = "/api/hidden-rooms";
+const poolPath = "/api/room-trusted-pool";
 const accountLimit = 50;
 
 const reasons = {
-  account_not_visible: "This account cannot see the hidden parent room. Let it see the parent room first.",
+  account_not_visible: "The account cannot see this hidden room, so it cannot be invited or trusted here. " +
+    "Let the account see the room first. For a child room, that is done in its parent room.",
   reconciliation_ledger_required: "This TeamUp Server runs without its ledger, so it cannot change who sees a " +
     "hidden room. Nothing was changed. Ask the person who runs the Server.",
   creator: "This account created the room, so it always stays on the list.",
@@ -89,17 +91,22 @@ export function hiddenRoomDialog({get, node, renderSessionChoices, request, refr
   const protocol = get("hidden-room-protocol");
   const status = get("hidden-room-status");
   const create = get("hidden-room-create");
+  const connection = get("hidden-room-connection");
   let epoch = 0;
   let busy = false;
-  let accounts = [];
+  let paused = false;  // The connection is lost: the entries stay, and nothing can be sent.
+  let accounts = [];  // Every name that was typed, even the one that owns the chosen session.
+  let creator = null;  // The chosen session as it was when it was chosen.
   const sessions = () => workspace().sessions
     .filter((session) => session.state === "ready" && session.member_id && session.hidden_rooms === true);
   const selected = () => sessions().find(({id}) => id === chooser.value);
 
   function clear() {
     epoch++;
-    busy = false;
+    busy = paused = false;
     accounts = [];
+    creator = null;
+    connection.textContent = "";
     for (const field of [name, username, rules, protocol]) field.value = "";
     status.textContent = "";
     list.replaceChildren();
@@ -111,11 +118,24 @@ export function hiddenRoomDialog({get, node, renderSessionChoices, request, refr
   }
   function observe() {
     trigger.hidden = !available() || !sessions().length;
-    if (dialog.open && !busy && (trigger.hidden || !selected())) reset();
+    if (!dialog.open) return;
+    const known = workspace().sessions.find(({id}) => id === chooser.value);
+    const changed = known?.member_id && (known.member_id !== creator?.member_id ||
+      known.owner_username !== creator?.owner_username);
+    const ended = !known && !busy && available() && sessions().length > 0;
+    if (changed || ended) return reset();
+    const lost = !available() || !selected();
+    if (lost === paused) return;
+    paused = lost;
+    connection.textContent = paused
+      ? "TeamUp is not connected. Your entries stay here, and you can go on when the connection is back." : "";
+    render();
   }
+  const others = () => accounts.filter((account) => account !== creator?.owner_username);
   function render() {
-    for (const field of [chooser, name, username, add, rules, protocol, create]) field.disabled = busy;
-    list.replaceChildren(...accounts.map((account) => {
+    const idle = !busy && !paused;
+    for (const field of [chooser, name, username, add, rules, protocol, create]) field.disabled = !idle;
+    list.replaceChildren(...others().map((account) => {
       const item = node("li", undefined, "focus-pool-item");
       const remove = control(node, "Remove", "Remove " + account, () => {
         accounts = accounts.filter((other) => other !== account);
@@ -123,7 +143,7 @@ export function hiddenRoomDialog({get, node, renderSessionChoices, request, refr
         render();
         username.focus();
       });
-      remove.disabled = busy;
+      remove.disabled = !idle;
       item.append(node("span", account), remove);
       return item;
     }));
@@ -132,29 +152,35 @@ export function hiddenRoomDialog({get, node, renderSessionChoices, request, refr
   function take() {
     const value = username.value.trim();
     if (!value) return true;
-    if (value !== selected()?.owner_username && !accounts.includes(value)) {
-      if (accounts.length >= accountLimit) {
+    const own = value === creator?.owner_username;
+    if (!accounts.includes(value)) {
+      if (!own && others().length >= accountLimit) {
         status.textContent = "A new hidden room can name at most " + accountLimit + " other accounts. Add more after creating it.";
         return false;
       }
       accounts.push(value);
     }
     username.value = "";
-    status.textContent = value === selected()?.owner_username
-      ? "This is your own account. It is always included." : value + " added to this list.";
+    status.textContent = value + (own ? " owns the chosen session, so it is always included." : " added to this list.");
     render();
     return true;
   }
   async function select() {
     const scope = ++epoch;
     const session = selected();
+    // A name that was typed for another session's account can become someone else's, and back.
+    const before = creator?.owner_username;
+    creator = session ?? null;
+    render();
+    status.textContent = accounts.includes(before) && before !== creator?.owner_username
+      ? before + " added to this list, because another account owns the chosen session." : "";
     included.textContent = session?.owner_username
       ? session.owner_username + " owns this session, so this account always sees the room."
       : "The account of this session always sees the room.";
     suggestions.replaceChildren();
     let result;
     try { result = await request("/api/team", {session: session.id}); } catch {}
-    if (epoch === scope && dialog.open) {
+    if (epoch === scope && dialog.open && session) {
       suggest(node, suggestions, usernames(result).filter((item) => item !== session.owner_username));
     }
   }
@@ -172,25 +198,25 @@ export function hiddenRoomDialog({get, node, renderSessionChoices, request, refr
   dialog.addEventListener("close", () => { if (!dialog.open) clear(); });
   chooser.addEventListener("change", select);
   add.addEventListener("click", () => {
-    if (!busy && take()) username.focus();
+    if (!busy && !paused && take()) username.focus();
   });
   username.addEventListener("keydown", (event) => {
     // Enter adds the typed account; it never creates the room by surprise.
     if (event.key !== "Enter" || event.isComposing) return;
     event.preventDefault();
-    if (!busy) take();
+    if (!busy && !paused) take();
   });
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
     const session = selected();
-    if (busy || !dialog.open || !available() || !session) return;
+    if (busy || paused || !dialog.open || !available() || !session) return;
     if (!name.value.trim()) {
       status.textContent = "Give the room a name.";
       name.focus();
       return;
     }
     if (!take()) return;
-    const body = {name: name.value.trim(), visible_to: accounts.filter((account) => account !== session.owner_username)};
+    const body = {name: name.value.trim(), visible_to: others()};
     if (rules.value.trim()) body.rules = rules.value.trim();
     if (protocol.value.trim()) body.protocol = protocol.value.trim();
     busy = true;
@@ -215,7 +241,7 @@ export function hiddenRoomDialog({get, node, renderSessionChoices, request, refr
   return {reset, observe};
 }
 
-export function roomVisibleTo({get, node, request, subject, nativeShell, changed, openRoom, canOpen}) {
+export function roomVisibleTo({get, node, request, subject, nativeShell, available, changed, openParent, canOpen}) {
   const status = get("visible-to-status");
   const intro = get("visible-to-intro");
   const list = get("visible-to-list");
@@ -230,15 +256,17 @@ export function roomVisibleTo({get, node, request, subject, nativeShell, changed
   let data = null;
   let confirming = null;
   let busy = false;
+  let paused = false;  // The connection is lost: the list and the typed name stay.
   let suggested = false;
+  let trustedNames = null;  // Read only while a fence is shown; null means unknown.
   let drawn = null;
   const key = (value) => value && [value.room.id, value.session, value.member].join("\n");
   const live = () => scope !== null && key(subject()) === key(scope);
 
   function reset() {
     epoch++;
-    scope = data = confirming = drawn = null;
-    busy = suggested = false;
+    scope = data = confirming = drawn = trustedNames = null;
+    busy = paused = suggested = false;
     username.value = status.textContent = intro.textContent = hint.textContent = "";
     list.replaceChildren();
     suggestions.replaceChildren();
@@ -248,12 +276,27 @@ export function roomVisibleTo({get, node, request, subject, nativeShell, changed
   const trusted = () => data.accounts.length > 0 && data.accounts.every((item) => typeof item.fenced === "boolean");
   const manageable = () => trusted() && !scope.room.parent_room_id && !scope.room.archived_at && !nativeShell();
 
+  // What a fence means for this account in this room (room-visibility.md#removal-and-the-rejoin-fence).
+  function fenceText(account, manage) {
+    const child = Boolean(scope.room.parent_room_id);
+    const removed = child ? "A member was removed from this child room or its parent room. " : "A member was removed. ";
+    const lift = account.own ? " Only a person of another trusted account can let your own account back in."
+      : child ? " To let it back in, add the account again in the parent room’s list." : "";
+    if (trustedNames?.has(account.username)) {
+      return removed + "This account is trusted here, so its members can still join this room." +
+        (child ? "" : " An open child room can still hold them out." + lift);
+    }
+    return removed + (trustedNames ? "Its" : "Unless this account is trusted here, its") +
+      " members return only with a named invitation" +
+      (manage && !account.own ? ", or when you let the account back in." : ".") + lift;
+  }
+
   function row(account, manage) {
     const item = node("li", undefined, "focus-pool-item visible-to-item");
     const text = node("span", undefined, "visible-to-account");
     text.append(node("strong", account.username));
     if (account.source === "creator") text.append(node("small", "Created this room"));
-    if (account.fenced) text.append(node("small", "Removed from the room. Returns only with a named invitation, or when you let it back in."));
+    if (account.fenced) text.append(node("small", fenceText(account, manage)));
     item.append(text);
     if (!manage) return item;
     const actions = node("span", undefined, "visible-to-actions");
@@ -265,19 +308,19 @@ export function roomVisibleTo({get, node, request, subject, nativeShell, changed
       const no = control(node, "Keep", "Keep " + account.username, () => ask(null, account.username));
       yes.className = "retire-action";
       no.dataset.visibleTo = "keep";
-      yes.disabled = no.disabled = busy;
+      yes.disabled = no.disabled = busy || paused;
       actions.append(yes, no);
     } else {
-      if (account.fenced) {
+      if (account.fenced && !account.own) {
         const back = control(node, "Let back in", "Let " + account.username + " back in",
           () => change(account.username, "grant", true));
-        back.disabled = busy;
+        back.disabled = busy || paused;
         actions.append(back);
       }
       if (account.source !== "creator") {
         const remove = control(node, "Remove", "Remove " + account.username, () => ask(account.username));
         remove.dataset.visibleTo = account.username;
-        remove.disabled = busy;
+        remove.disabled = busy || paused;
         actions.append(remove);
       }
     }
@@ -290,7 +333,7 @@ export function roomVisibleTo({get, node, request, subject, nativeShell, changed
       .find((item) => item.dataset?.visibleTo === name)?.focus();
   }
   function ask(name, back) {
-    if (busy) return;
+    if (busy || paused) return;
     confirming = name;
     status.textContent = "";
     render();
@@ -305,11 +348,12 @@ export function roomVisibleTo({get, node, request, subject, nativeShell, changed
       : "Only these accounts can find this room and join it. No other account can find it.";
     hint.textContent = !manage && trusted() && nativeShell()
       ? "To change this list, use teamup-client rooms in a terminal."
-      : manage || child ? "" : "Ask a trusted account of this room, or its leader, to let another account see it.";
+      : manage ? "Adding an account that is already on the list lets its members join again, here and in the open child rooms."
+      : child ? "" : "Ask a trusted account of this room, or its leader, to let another account see it.";
     parent.hidden = !child || !canOpen(scope.room.parent_room_id);
     form.hidden = !manage;
-    username.disabled = add.disabled = busy;
-    const next = JSON.stringify([data.accounts, manage, confirming, busy]);
+    username.disabled = add.disabled = busy || paused;
+    const next = JSON.stringify([data.accounts, manage, confirming, busy, paused, trustedNames && [...trustedNames]]);
     if (next === drawn) return;
     drawn = next;
     const active = globalThis.document?.activeElement;
@@ -342,7 +386,12 @@ export function roomVisibleTo({get, node, request, subject, nativeShell, changed
         : "TeamUp could not read who can see this room.";
       return;
     }
+    const pool = result.accounts.some((item) => item.fenced)
+      ? await request(poolPath, {room: now.room.id, session: now.session}).catch(() => null) : null;
+    if (started !== epoch || !live()) return;
     data = result;
+    trustedNames = pool?.state === "ready" && Array.isArray(pool.accounts)
+      ? new Set(pool.accounts.map((item) => item.username)) : null;
     if (!data.accounts.some((item) => item.username === confirming)) confirming = null;
     if (first) status.textContent = "";
     render();
@@ -354,8 +403,15 @@ export function roomVisibleTo({get, node, request, subject, nativeShell, changed
     const listed = new Set(data.accounts.map((item) => item.username));
     suggest(node, suggestions, usernames(team).filter((item) => !listed.has(item)));
   }
-  async function change(name, action, fenced = false) {
-    if (busy || !live() || !data || !manageable()) return;
+  function observe() {
+    if (!data || paused === !available()) return;
+    paused = !available();
+    render();
+  }
+  // Whether the list that was just read says that nothing holds the account out of this room.
+  const free = (name) => data.accounts.find((item) => item.username === name)?.fenced === false;
+  async function change(name, action, known = false) {
+    if (busy || paused || !live() || !data || !manageable()) return;
     const current = scope;
     busy = true;
     const ticket = ++epoch;
@@ -374,7 +430,9 @@ export function roomVisibleTo({get, node, request, subject, nativeShell, changed
     render();
     status.textContent = done
       ? action === "revoke" ? name + " can no longer see this room."
-        : fenced ? name + " can see this room and join it again." : name + " can now see this room."
+        : !free(name) ? "TeamUp could not confirm that " + name + " can join. Check the list before trying again."
+        : known ? name + " can see this room. Its members can join again, here and in the open child rooms."
+          : name + " can now see this room."
       : refusalReason(result) ?? refusals[result?.state] ?? unconfirmed + "Check the list before trying again.";
     if (action === "revoke" && !done) focusOn(name);
     else username.focus();
@@ -389,14 +447,15 @@ export function roomVisibleTo({get, node, request, subject, nativeShell, changed
       return;
     }
     const known = data?.accounts.find((item) => item.username === name);
-    if (known && !known.fenced) {
-      status.textContent = name + " can already see this room.";
+    if (known?.own) {
+      status.textContent = known.fenced ? "Only a person of another trusted account can let your own account back in."
+        : "This is your own account. It can already see this room.";
       username.focus();
       return;
     }
     return change(name, "grant", Boolean(known));
   });
-  parent.addEventListener("click", () => openRoom(scope.room.parent_room_id));
+  parent.addEventListener("click", () => openParent(scope.room.parent_room_id));
   reset();
-  return {refresh: refreshList, reset};
+  return {refresh: refreshList, reset, observe};
 }

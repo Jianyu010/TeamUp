@@ -1,0 +1,272 @@
+// What the page around the hidden-room panes does (docs/modules/client-console.md#hidden-rooms-795):
+// the real console.js with its real imports, a small DOM and a Server of stubbed answers.
+import assert from "node:assert/strict";
+import {mkdtemp, readFile, rm, writeFile} from "node:fs/promises";
+import {tmpdir} from "node:os";
+import {join} from "node:path";
+import {test} from "node:test";
+import {fileURLToPath, pathToFileURL} from "node:url";
+
+const consoleDir = fileURLToPath(
+  new URL("../../../../../../client/shared/src/teamup_client/console/", import.meta.url));
+const [HIDDEN, CHILD, PRIVATE, FOUND] = [1, 2, 3, 4].map((digit) => `247629c4-8e54-4d0e-8b25-7a8c43bf85b${digit}`);
+const box = {top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0};
+
+class Element {
+  dataset = {};
+  style = {};
+  attributes = {};
+  listeners = {};
+  children = [];
+  value = "";
+  text = "";
+  hidden = false;
+  disabled = false;
+  open = false;
+  classList = {add() {}, remove() {}, toggle() {}, contains: () => false};
+  constructor(tag = "div", linked = true) {
+    this.tag = tag;
+    if (linked) this.parentElement = this.nextElementSibling = this.section = new Element("div", false);
+  }
+  get textContent() { return this.text + this.children.map((child) => child.textContent).join(" "); }
+  set textContent(value) { this.children = []; this.text = String(value); }
+  get firstElementChild() { return this.children[0] ?? null; }
+  get lastElementChild() { return this.children.at(-1) ?? null; }
+  get options() { return this.children; }
+  get selectedOptions() { return this.children.filter(({value}) => value === this.value); }
+  setAttribute(name, value) { this.attributes[name] = String(value); }
+  getAttribute(name) { return this.attributes[name] ?? null; }
+  removeAttribute(name) { delete this.attributes[name]; }
+  toggleAttribute(name, on) { if (on) this.setAttribute(name, ""); else this.removeAttribute(name); }
+  append(...items) { this.children.push(...items.map((item) => typeof item === "string" ? {textContent: item} : item)); }
+  prepend(...items) { this.children.unshift(...items); }
+  insertBefore(item) { this.children.push(item); return item; }
+  replaceChildren(...items) { this.text = ""; this.children = items; }
+  addEventListener(type, handler) { (this.listeners[type] ??= []).push(handler); }
+  async fire(type, event = {}) {
+    for (const handler of this.listeners[type] ?? []) {
+      await handler({target: this, preventDefault() {}, stopPropagation() {}, ...event});
+    }
+    await settle();
+  }
+  closest() { return this.section; }
+  contains(item) { return item === this || this.children.some((child) => child.contains?.(item)); }
+  matches() { return false; }
+  querySelector() { return null; }
+  querySelectorAll() { return []; }
+  getBoundingClientRect() { return box; }
+  animate() { return {finished: Promise.resolve(), cancel() {}}; }
+  focus() { globalThis.document.activeElement = this; }
+  showModal() { this.open = true; }
+  close() { this.open = false; for (const handler of this.listeners.close ?? []) handler({}); }
+  remove() {}
+  removeEventListener() {}
+  scrollIntoView() {}
+  reset() {}
+  blur() {}
+}
+
+const nextTurn = globalThis.setImmediate;
+async function settle() { for (let turn = 0; turn < 20; turn++) await new Promise(nextTurn); }
+
+const session = {id: "a", label: "Planner", harness: "codex", state: "ready", member_id: "m", owner_username: "alex", hidden_rooms: true};
+const joined = [{session: "a", membership_id: "j", acknowledged: 1, current: 1}];
+const workspace = () => ({
+  sessions: [{...session}],
+  rooms: [
+    {id: HIDDEN, name: "Launch plan", visibility: "private", visible_to_enabled: true, memberships: joined},
+    {id: CHILD, name: "Launch side room", visibility: "private", visible_to_enabled: true, parent_room_id: HIDDEN, memberships: joined},
+    {id: PRIVATE, name: "Private room", visibility: "private", memberships: joined},
+    {id: FOUND, name: "Found", visibility: "private", visible_to_enabled: true, memberships: []},
+  ],
+  directory_available: true,
+  capabilities: ["archive", "board", "focused_rooms", "retention", "retirement", "room_settings", "server_version", "tasks"],
+});
+
+async function openConsole(t) {
+  const ids = new Map();
+  const get = (id) => ids.get(id) ?? ids.set(id, new Element()).get(id);
+  const saved = Object.fromEntries(["setTimeout", "clearTimeout", "setInterval", "clearInterval", "fetch"].map((name) => [name, globalThis[name]]));
+  const idle = {addEventListener() {}, removeEventListener() {}};
+  const location = {protocol: "http:", href: "http://127.0.0.1:9/#k", hash: "#k", pathname: "/", host: "127.0.0.1:9", search: ""};
+  class Observer { observe() {} unobserve() {} disconnect() {} }
+  const fakes = {
+    document: {
+      ...idle, getElementById: get, createElement: (tag) => new Element(tag), createElementNS: (_space, tag) => new Element(tag),
+      documentElement: new Element(), body: new Element(), activeElement: null, hidden: false, execCommand: () => true,
+      querySelector: () => null, querySelectorAll: () => [],
+    },
+    location, window: {...idle, location, confirm: () => true, innerWidth: 1280, innerHeight: 800},
+    sessionStorage: {getItem: () => null, setItem() {}, removeItem() {}}, history: {replaceState() {}},
+    matchMedia: () => ({...idle, matches: true}), requestAnimationFrame: () => 0, cancelAnimationFrame() {},
+    MutationObserver: Observer, ResizeObserver: Observer, CSS: {escape: String, supports: () => false},
+    Option: function Option(label, value) { return Object.assign(new Element("option"), {textContent: label ?? "", value: value ?? ""}); },
+    // Nothing runs in the background: the test drives every change.
+    setTimeout: () => 0, clearTimeout() {}, setInterval: () => 0, clearInterval() {},
+  };
+  Object.assign(globalThis, fakes);
+  const html = await readFile(join(consoleDir, "index.html"), "utf8");
+  for (const [tag] of html.matchAll(/<[a-zA-Z][^>]*>/g)) {
+    const id = /\sid="([^"]+)"/.exec(tag);
+    if (id && /\shidden(\s|=|>)/.test(tag)) get(id[1]).hidden = true;
+  }
+  const server = {workspace: workspace(), signedOut: false, down: false, requests: []};
+  globalThis.fetch = async (url) => {
+    const {pathname, searchParams} = new URL(url);
+    if (server.down) throw new TypeError("connection refused");
+    server.requests.push(pathname + (searchParams.get("room") ? "?" + searchParams.get("room") : ""));
+    const refused = {state: "sign_in_required", reason: "session_revoked"};
+    const answer = server.signedOut ? refused : {
+      "/api/login": {state: "ready"},
+      "/api/workspace": server.workspace,
+      "/api/room-visible-to": server.lists ?? {state: "ready", accounts: [
+        {username: "alex", source: "creator", fenced: false}, {username: "dana", source: "grant", fenced: false}]},
+      "/api/room-archive": {state: "ready", next_after: null, members: [], messages: [], rooms: [
+        {room_id: HIDDEN, name: "Old plan", archived_at: "2026-12-01T10:00:00Z", visible_to_enabled: true},
+        {room_id: PRIVATE, name: "Old talk", archived_at: "2026-12-01T10:00:00Z"}]},
+    }[pathname] ?? {state: "unavailable"};
+    return {ok: !server.signedOut, status: server.signedOut ? 409 : 200,
+      headers: {get: () => "application/json"}, json: async () => structuredClone(answer)};
+  };
+  const directory = await mkdtemp(join(tmpdir(), "teamup-hidden-page-"));
+  t.after(async () => {
+    for (const name of Object.keys(fakes)) delete globalThis[name];
+    Object.assign(globalThis, saved);
+    await rm(directory, {recursive: true, force: true});
+  });
+  const source = (await readFile(join(consoleDir, "console.js"), "utf8"))
+    .replace(/from "\/([^"]+)"/g, (_match, name) => `from "${pathToFileURL(join(consoleDir, name)).href}"`);
+  const file = join(directory, "console.mjs");
+  await writeFile(file, source + "\nexport const page = {state, openRoom, openRoomSettingsDrawer, refresh, show};\n");
+  const {page} = await import(pathToFileURL(file).href);
+  await page.refresh();
+  await settle();
+  return {...page, get, server, async open(room, pane) {
+    page.openRoom(room);
+    await settle();
+    if (pane) page.openRoomSettingsDrawer(pane);
+    await settle();
+  }, async update() {
+    await page.refresh();
+    await settle();
+  }};
+}
+
+test("a hidden room has its list where another room has the public/private switch", async (t) => {
+  const c = await openConsole(t);
+  await c.open(HIDDEN);
+  assert.equal(c.get("settings-open-visibility").hidden, true);
+  assert.equal(c.get("settings-open-visible-to").hidden, false);
+  await c.open(PRIVATE);
+  assert.equal(c.get("settings-open-visibility").hidden, false);
+  assert.equal(c.get("settings-open-visible-to").hidden, true);
+});
+
+test("the Hidden label is on the card, in the room header and in Archived rooms", async (t) => {
+  const c = await openConsole(t);
+  const cards = Object.fromEntries(c.get("rooms").children.map((card) => [card.dataset.room, card.textContent]));
+  assert.match(cards[HIDDEN], /Launch plan.*Hidden/);
+  assert.doesNotMatch(cards[PRIVATE], /Hidden/);
+  // The account can find this room, and no session here is in it.
+  assert.match(cards[FOUND], /Visible to your account.*Hidden/);
+  assert.doesNotMatch(cards[FOUND], /Invitation required/);
+  await c.open(HIDDEN);
+  for (const id of ["compact-room", "room-heading"]) assert.match(c.get(id).textContent, /Launch plan.*Hidden/, id);
+  await c.open(PRIVATE);
+  for (const id of ["compact-room", "room-heading"]) assert.doesNotMatch(c.get(id).textContent, /Hidden/, id);
+  await c.get("open-room-archive").fire("click");
+  c.get("room-archive-session").value = "a";
+  await c.get("room-archive-session").fire("change");
+  assert.deepEqual(c.get("room-archive-room").children.map(({textContent}) => /· Hidden ·/.test(textContent)), [true, false]);
+});
+
+test("leaving a room takes its name and ID out of the page", async (t) => {
+  const c = await openConsole(t);
+  await c.open(HIDDEN);
+  assert.equal(c.get("room-id").value, HIDDEN);
+  assert.equal(c.get("detail").attributes["aria-label"], "Launch plan");
+  c.server.workspace.rooms = c.server.workspace.rooms.slice(2);  // The account was taken off the list.
+  await c.update();
+  assert.equal(c.state.page, "workspace");
+  for (const id of ["compact-room", "room-heading"]) assert.equal(c.get(id).textContent, "", id);
+  assert.equal(c.get("room-id").value, "");
+  assert.equal(c.get("detail").attributes["aria-label"], "Room details");
+});
+
+test("a child room leads to its parent's list", async (t) => {
+  const c = await openConsole(t);
+  await c.open(CHILD, "visible-to");
+  assert.equal(c.get("visible-to-parent").hidden, false);
+  await c.get("visible-to-parent").fire("click");
+  assert.equal(c.state.room, HIDDEN);
+  assert.equal(c.get("settings-pane-visible-to").hidden, false);
+  assert.equal(c.server.requests.filter((path) => path === "/api/room-visible-to?" + HIDDEN).length, 1);
+  assert.match(c.get("visible-to-list").textContent, /dana/);
+});
+
+test("another account and a sign-out clear the list of accounts and what was typed", async (t) => {
+  const c = await openConsole(t);
+  await c.open(HIDDEN, "visible-to");
+  assert.match(c.get("visible-to-list").textContent, /dana/);
+  c.get("visible-to-username").value = "bo";
+  // Another account in the same room: nothing of the first one stays while the list is read again.
+  c.server.workspace.room_history_epoch = "another";
+  c.server.lists = {state: "unavailable"};
+  await c.update();
+  assert.equal(c.state.page, "room");
+  assert.equal(c.get("visible-to-list").textContent, "");
+  assert.equal(c.get("visible-to-username").value, "");
+  delete c.server.lists;
+  await c.update();
+  assert.match(c.get("visible-to-list").textContent, /dana/);
+  c.get("visible-to-username").value = "bo";
+  c.server.signedOut = true;
+  await c.update();
+  assert.equal(c.get("visible-to-list").textContent, "");
+  assert.equal(c.get("visible-to-username").value, "");
+  assert.equal(c.get("room-id").value, "");
+});
+
+async function typed(c) {
+  await c.get("open-hidden-room").fire("click");
+  c.get("hidden-room-session").value = "a";
+  await c.get("hidden-room-session").fire("change");
+  c.get("hidden-room-name").value = "Quiet work";
+  assert.equal(c.get("hidden-room-dialog").open, true);
+}
+
+test("a sign-out and another account close the creation dialog and discard its entries", async (t) => {
+  const c = await openConsole(t);
+  for (const change of [
+    () => { c.server.workspace.sessions = [{...session, member_id: "n", owner_username: "sam"}]; },
+    () => { c.server.workspace.room_history_epoch = "another"; },
+    () => { c.server.signedOut = true; },
+  ]) {
+    c.server.workspace = workspace();
+    await c.update();
+    await typed(c);
+    change();
+    await c.update();
+    assert.equal(c.get("hidden-room-dialog").open, false, String(change));
+    assert.equal(c.get("hidden-room-name").value, "", String(change));
+  }
+});
+
+test("a lost connection keeps the creation dialog and its entries", async (t) => {
+  const c = await openConsole(t);
+  await typed(c);
+  for (const [lose, restore] of [
+    [() => { c.server.down = true; }, () => { c.server.down = false; }],
+    [() => { c.server.workspace.connection = "connecting"; }, () => { delete c.server.workspace.connection; }],
+    [() => { c.server.workspace.sessions[0].state = "unavailable"; }, () => { c.server.workspace.sessions[0].state = "ready"; }],
+  ]) {
+    lose();
+    await c.update();
+    assert.equal(c.get("hidden-room-dialog").open, true, String(lose));
+    assert.equal(c.get("hidden-room-name").value, "Quiet work", String(lose));
+    assert.equal(c.get("hidden-room-create").disabled, true, String(lose));
+    restore();
+    await c.update();
+    assert.equal(c.get("hidden-room-create").disabled, false, String(restore));
+  }
+});

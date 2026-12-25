@@ -83,11 +83,21 @@ class Coordinator:
 
     async def console_account_sessions(self) -> frozenset[str]:
         """The Console sessions whose members belong to the Console's own account."""
-        owner = await self.bindings.console_account_owner()
+        owner = await self.console_account_owner()
         return frozenset(
             self._console_id(identity) for identity, session in self._sessions.items()
             if owner is not None and session.owner_id == owner
         )
+
+    async def console_account_owner(self) -> str | None:
+        return await self.bindings.console_account_owner()
+
+    def console_saw_hidden_rooms(self, session_id: str, room_ids: set[str]) -> None:
+        """The Console was told of these hidden rooms, so the check has to look after them too."""
+        session = self.bindings.console_session(session_id)
+        if session is None:
+            raise ClientError("not_found", "Unknown or unapproved session")
+        self._notices.remember_hidden_rooms(session.scope, room_ids)
 
     async def console_create_hidden_room(self, session_id: str, params: dict) -> dict:
         """Create a hidden root room as one approved session's member (client-console.md)."""

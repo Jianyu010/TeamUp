@@ -83,11 +83,86 @@ test("creation is offered only while a session can create a hidden room", (t) =>
   assert.equal(d.trigger.hidden, false);
   d.trigger.click();
   assert.equal(d.el("dialog").open, true);
-  live = false;  // Offline: the dialog closes and its entries are gone.
-  d.el("name").value = "Quiet work";
+  live = false;
   d.api.observe();
-  assert.equal(d.el("dialog").open, false);
-  assert.equal(d.el("name").value, "");
+  assert.equal(d.trigger.hidden, true);
+});
+
+test("a lost connection keeps the dialog and its entries, disabled until the session is back", async (t) => {
+  let live = true;
+  const sessions = [{...session}];
+  const d = dialog(t, {sessions, available: () => live, respond: () => ({state: "command_outcome_unknown"})});
+  await d.open();
+  d.el("name").value = "Quiet work";
+  d.el("username").value = "dana";
+  d.el("add").click();
+  await d.el("form").submit();
+  const instruction = d.el("status").textContent;
+  assert.match(instruction, /Create it again with the same entries/);
+  // The two ways a page sees it: the page is read-only, or its session has no answer.
+  for (const [lose, restore] of [
+    [() => { live = false; }, () => { live = true; }],
+    [() => { sessions[0] = {id: "a", state: "unavailable"}; }, () => { sessions[0] = {...session}; }],
+    [() => { sessions.length = 0; }, () => { sessions.push({...session}); }],
+  ]) {
+    lose();
+    d.api.observe();
+    assert.equal(d.el("dialog").open, true);
+    assert.equal(d.el("name").value, "Quiet work");
+    assert.equal(d.el("status").textContent, instruction);
+    assert.match(d.el("connection").textContent, /Your entries stay here/);
+    for (const name of ["session", "name", "username", "add", "rules", "protocol", "create"]) {
+      assert.equal(d.el(name).disabled, true, name);
+    }
+    assert.equal(d.el("accounts").find("Remove dana").disabled, true);
+    await d.el("form").submit();
+    assert.equal(d.writes.length, 1);
+    restore();
+    d.api.observe();
+    assert.equal(d.el("create").disabled, false);
+    assert.equal(d.el("connection").textContent, "");
+  }
+  await d.el("form").submit();
+  assert.deepEqual(d.writes[1], d.writes[0]);
+});
+
+for (const [what, change] of [
+  ["another member", (sessions) => { sessions[0] = {...session, member_id: "other"}; }],
+  ["another account", (sessions) => { sessions[0] = {...session, owner_username: "sam"}; }],
+  ["an ended session", (sessions) => { sessions[0] = {...session, id: "b"}; }],
+]) {
+  test(what + " closes the dialog and discards the entries", async (t) => {
+    const sessions = [{...session}];
+    const d = dialog(t, {sessions});
+    await d.open();
+    d.el("name").value = "Quiet work";
+    change(sessions);
+    d.api.observe();
+    assert.equal(d.el("dialog").open, false);
+    assert.equal(d.el("name").value, "");
+  });
+}
+
+test("the rule for the session's own account is applied again when another session is chosen", async (t) => {
+  const d = dialog(t, {sessions: [session, {...session, id: "b", member_id: "n", owner_username: "sam"}]});
+  await d.open();
+  d.el("name").value = "Quiet work";
+  for (const name of ["alex", "sam"]) {
+    d.el("username").value = name;
+    d.el("add").click();
+  }
+  const listed = () => d.el("accounts").children.map(({textContent}) => textContent);
+  assert.deepEqual(listed(), ["samRemove"]);
+  d.el("username").value = "alex";
+  d.el("add").click();
+  assert.match(d.el("status").textContent, /alex owns the chosen session, so it is always included/);
+  d.el("session").value = "b";
+  await d.el("session").listeners.change();
+  assert.match(d.el("status").textContent, /alex added to this list/);
+  assert.match(d.el("included").textContent, /^sam owns this session/);
+  assert.deepEqual(listed(), ["alexRemove"]);
+  await d.el("form").submit();
+  assert.deepEqual(d.writes, [["/api/hidden-rooms", {session: "b"}, {name: "Quiet work", visible_to: ["alex"]}]]);
 });
 
 test("one creation sends the typed accounts, without the creator's own, and opens the room", async (t) => {
@@ -147,15 +222,26 @@ const creator = {username: "alex", source: "creator", fenced: false};
 const dana = {username: "dana", source: "grant", fenced: false};
 const sam = {username: "sam", source: "grant", fenced: true};
 
+// What the Server does with a grant: it lists the account and lifts its fences.
+function lift(path, _params, {body: {username}}, state) {
+  if (path.endsWith("/grant")) {
+    state.accounts = [...state.accounts.filter((item) => item.username !== username),
+      {...state.accounts.find((item) => item.username === username), username, fenced: false}];
+  }
+  return {state: "ready"};
+}
+
 function pane(t, {accounts = [creator, dana, sam], subject = {room: {id: room}, session: "a", member: "m"},
-  answer = () => ({state: "ready"}), native = false} = {}) {
-  const state = {accounts, subject, read: null};
+  answer = lift, native = false, trusted = ["alex"]} = {}) {
+  const state = {accounts, subject, read: null, available: true};
   const p = page(t, (path, params, action) => action ? answer(path, params, action, state)
+    : path === "/api/room-trusted-pool"
+      ? trusted ? {state: "ready", accounts: trusted.map((username) => ({username}))} : {state: "unavailable"}
     : state.read?.() ?? {state: "ready", accounts: state.accounts});
   const opened = [];
   const api = roomVisibleTo({
     ...p, subject: () => state.subject, nativeShell: () => native, changed: async () => {},
-    openRoom: (id) => opened.push(id), canOpen: () => true,
+    available: () => state.available, openParent: (id) => opened.push(id), canOpen: () => true,
   });
   return {...p, api, state, opened, el: (name) => p.get("visible-to-" + name)};
 }
@@ -167,11 +253,77 @@ test("a trusted account adds, lets back in and removes; the creator stays", asyn
   assert.equal(p.el("list").find("Remove alex"), undefined);
   assert.equal(p.el("list").find("Let dana back in"), undefined);
   await p.el("list").find("Let sam back in").click();
-  assert.equal(p.el("status").textContent, "sam can see this room and join it again.");
+  assert.equal(p.el("status").textContent, "sam can see this room. Its members can join again, here and in the open child rooms.");
   p.el("username").value = "bo";
   await p.el("form").submit();
   assert.deepEqual(p.writes, ["sam", "bo"].map((username) => ["/api/room-visible-to/grant", {room}, {username}]));
   assert.equal(p.el("username").value, "");
+});
+
+test("a listed account is granted again, because a child room can still hold it out", async (t) => {
+  const p = pane(t);
+  await p.api.refresh();
+  assert.match(p.el("hint").textContent, /already on the list lets its members join again, here and in the open child rooms/);
+  p.el("username").value = "dana";
+  await p.el("form").submit();
+  assert.deepEqual(p.writes, [["/api/room-visible-to/grant", {room}, {username: "dana"}]]);
+  assert.match(p.el("status").textContent, /^dana can see this room\. Its members can join again/);
+});
+
+test("letting an account back in is claimed only when the list read back says so", async (t) => {
+  const p = pane(t, {answer: () => ({state: "ready"})});  // Accepted, and the fence stays.
+  await p.api.refresh();
+  await p.el("list").find("Let sam back in").click();
+  assert.match(p.el("status").textContent, /could not confirm that sam can join/);
+});
+
+test("nobody is offered to let their own account back in", async (t) => {
+  const p = pane(t, {accounts: [{...creator, own: true, fenced: true}, {...sam, own: true}]});
+  await p.api.refresh();
+  assert.equal(p.el("list").find("Let alex back in"), undefined);
+  assert.equal(p.el("list").find("Let sam back in"), undefined);
+  assert.match(p.el("list").textContent, /Only a person of another trusted account can let your own account back in/);
+  for (const name of ["alex", "sam"]) {
+    p.el("username").value = name;
+    await p.el("form").submit();
+    assert.match(p.el("status").textContent, /another trusted account/);
+  }
+  assert.deepEqual(p.writes, []);
+});
+
+test("a fence is described by what it does to this account", async (t) => {
+  const rowOf = async (options) => {
+    const p = pane(t, {accounts: [creator, sam], ...options});
+    await p.api.refresh();
+    return p.el("list").children[1].textContent;
+  };
+  assert.match(await rowOf(), /return only with a named invitation, or when you let the account back in/);
+  const trusted = await rowOf({trusted: ["alex", "sam"]});
+  assert.match(trusted, /trusted here, so its members can still join this room\. An open child room can still/);
+  assert.doesNotMatch(trusted, /invitation/);
+  assert.match(await rowOf({trusted: null}), /Unless this account is trusted here/);
+  const child = {room: {id: room, parent_room_id: parentRoom}, session: "a", member: "m"};
+  const held = await rowOf({subject: child});
+  assert.match(held, /add the account again in the parent room’s list/);
+  assert.doesNotMatch(held, /when you let/);
+});
+
+test("a lost connection keeps the list and the typed name, disabled", async (t) => {
+  const p = pane(t);
+  await p.api.refresh();
+  p.el("username").value = "bo";
+  p.state.available = false;
+  p.api.observe();
+  assert.equal(p.el("username").value, "bo");
+  assert.match(p.el("list").textContent, /dana/);
+  for (const control of [p.el("add"), p.el("username"), p.el("list").find("Remove dana"), p.el("list").find("Let sam back in")]) {
+    assert.equal(control.disabled, true);
+  }
+  await p.el("form").submit();
+  assert.deepEqual(p.writes, []);
+  p.state.available = true;
+  p.api.observe();
+  assert.equal(p.el("add").disabled, false);
 });
 
 test("a removal asks first and starts on the answer that changes nothing", async (t) => {
@@ -243,6 +395,7 @@ test("a refresh during a change does not leave the pane stuck", async (t) => {
   p.el("username").value = "bo";
   const change = p.el("form").submit();
   await p.api.refresh();
+  p.state.accounts = [...p.state.accounts, {username: "bo", source: "grant", fenced: false}];
   finish({state: "ready"});
   await change;
   assert.equal(p.el("add").disabled, false);

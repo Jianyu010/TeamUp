@@ -16,6 +16,7 @@ from tests.scenarios._scenario_browser import (
 from tests.scenarios._stack import new_secret
 
 LONG_NAME = "a-colleague-with-the-longest-username-that-a-server-will-accept"
+LONG_ROOM = "Launch plan for the ninth, with every step that the harbour team still has to take"[:80]
 NARROW = {"width": 390, "height": 800}
 OPEN, CREATE = "#open-hidden-room", "#hidden-room-create"
 SETTINGS, PANE = "#room-settings-btn", "#settings-pane-visible-to"
@@ -68,7 +69,10 @@ def test_a_hidden_room_is_managed_with_the_keyboard_and_in_a_narrow_window(ws):
                 )
                 assert shown.strip() == "Reader"  # the account is named in the line below it
                 expect(page.locator("#hidden-room-included")).to_contain_text("reader owns this session")
-                page.keyboard.type("Launch plan for the ninth")
+                # A status line that is out of the page while empty is one a screen reader misses.
+                for line in ("#hidden-room-status", "#hidden-room-connection"):
+                    assert page.locator(line).evaluate("item => getComputedStyle(item).display") != "none"
+                page.keyboard.type(LONG_ROOM)
                 tab_to(page, "#hidden-room-username")
                 page.keyboard.type(LONG_NAME)
                 page.keyboard.press("Enter")
@@ -79,6 +83,14 @@ def test_a_hidden_room_is_managed_with_the_keyboard_and_in_a_narrow_window(ws):
                 page.keyboard.press("Enter")
                 expect(page.locator("#hidden-room-dialog")).to_be_hidden()
                 expect(page.locator("#compact-room .room-hidden-label")).to_have_text("Hidden")
+                # The longest name is cut short, and the label stays in view beside it.
+                expect(page.locator("#compact-room")).to_contain_text(LONG_ROOM)
+                assert page.locator("#compact-room .room-hidden-label").evaluate(
+                    """label => { const {left, right, top, bottom} = label.getBoundingClientRect();
+                        const x = (left + right) / 2, y = (top + bottom) / 2;
+                        return [[left + 1, y], [right - 1, y], [x, top + 1], [x, bottom - 1]]
+                            .every(([x, y]) => label.contains(document.elementFromPoint(x, y))); }"""
+                )
 
                 # The list replaces the public/private switch, which a hidden room does not have.
                 tab_to(page, SETTINGS)

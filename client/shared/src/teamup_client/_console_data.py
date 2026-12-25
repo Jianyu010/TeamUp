@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import re
+import sqlite3
 import sys
 from collections import Counter, OrderedDict
 from collections.abc import Awaitable, Callable
@@ -339,6 +340,10 @@ class SessionLifecycle(Protocol):
     async def console_account_post(self, path: str, body: dict | None) -> dict: ...
 
     async def console_account_sessions(self) -> frozenset[str]: ...
+
+    async def console_account_owner(self) -> str | None: ...
+
+    def console_saw_hidden_rooms(self, session_id: str, room_ids: set[str]) -> None: ...
 
     async def console_create_hidden_room(self, session_id: str, params: dict) -> dict: ...
 
@@ -932,6 +937,20 @@ class ConsoleReader:
         except (ClientError, OSError):
             return frozenset()  # Unknown: no hidden room is shown from the directory.
 
+    def _remembered(self, session: ConsoleSession, directory: list[dict]) -> bool:
+        """Whether the Client will look after every hidden room of this answer.
+
+        A listed room can be saved for offline use without anyone joining it, so it is
+        remembered before it is shown (room-visibility.md#callers).
+        """
+        if hidden := _hidden_rooms.hidden_ids(directory):
+            assert self._lifecycle is not None  # without one, no session is the account's own
+            try:
+                self._lifecycle.console_saw_hidden_rooms(session.id, hidden)
+            except (ClientError, OSError, sqlite3.Error):
+                return False
+        return True
+
     async def _directory(
         self, candidates: list[ConsoleSession], deadline: float | None
     ) -> tuple[ConsoleSession | None, list[dict]]:
@@ -948,9 +967,10 @@ class ConsoleReader:
                 own = await self._account_sessions() if candidates else frozenset()
                 for session in sorted(candidates, key=lambda item: item.id not in own):
                     try:
+                        directory = await self._directory_pages(session)
+                        shown = session.id in own and self._remembered(session, directory)
                         return session, [
-                            room for room in await self._directory_pages(session)
-                            if session.id in own or room.get("visible_to_enabled") is not True
+                            room for room in directory if shown or room.get("visible_to_enabled") is not True
                         ]
                     except ClientError as exc:
                         # Another approved member can replace a lost credential.
@@ -1347,10 +1367,24 @@ class ConsoleReader:
         confirm = self._membership_fence(session, room_id)
         try:
             result = await self._read(session, f"/rooms/{room_id}/{operation}", query)
+            if operation == "visible-to":
+                result = await self._mark_own_account(result)
             confirm()
         except ClientError as exc:
             return {"state": exc.code}
         return {"state": "ready", **result}
+
+    async def _mark_own_account(self, result: dict) -> dict:
+        """Say which listed account this Console acts as (client-console.md#hidden-rooms-795)."""
+        try:
+            owner = await self._lifecycle.console_account_owner() if self._lifecycle is not None else None
+        except (ClientError, OSError):
+            owner = None
+        accounts = [
+            {**account, "own": True} if owner is not None and account.get("owner_id") == owner else account
+            for account in result.get("accounts", ())
+        ]
+        return {**result, "accounts": accounts}
 
     async def focused_room_write(
         self, identity: str, room_id: str, operation: str, body: dict

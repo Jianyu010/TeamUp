@@ -769,6 +769,55 @@ test("Private room can issue and revoke a share without any invitees or DMs", as
   assert.equal(view.get("focus-share-pending").hidden, true);
 });
 
+test("A hidden room offers no one-time token", async (t) => {
+  const view = sharePanel(t);
+  view.state.room = {...view.state.room, visible_to_enabled: true};
+  await view.api.refresh({forceSettings: true});
+  assert.equal(view.get("focus-share-section").hidden, true);
+  await view.get("focus-share-form").submit();
+  assert.deepEqual(view.writes(), []);
+});
+
+test("The invite and pool panes say why a hidden room refuses an account", async (t) => {
+  const refused = {state: "conflict", reason: "account_not_visible"};
+  const why = /The account cannot see this hidden room.* For a child room, that is done in its parent room\./;
+  const view = panel(t, {
+    room: {...root, visibility: "private", visible_to_enabled: true},
+    respond: (path, _params, action) => {
+      if (action) return refused;
+      if (path === "/api/team") return {state: "ready", members: [{id: "peer", role: "Peer", name: "Sam"}]};
+      if (path === "/api/room-trusted-pool") return {
+        state: "ready", policy_revision: 3, can_propose: true, can_invite: true, pending_proposals: [],
+        accounts: [{owner_id: "u1", username: "alice", enabled: true}],
+        candidate_accounts: [{owner_id: "u3", username: "carol", enabled: true}],
+      };
+      return empty;
+    },
+  });
+  await view.api.refresh({forceSettings: true});
+  await view.get("focus-invite-form").submit();
+  assert.match(view.text("focus-invite-status"), why);
+  view.get("pool-edit-toggle").click();
+  const box = view.get("pool-checklist").children.map((item) => item.children[0].children[0])
+    .find(({value}) => value === "u3");
+  box.checked = true;
+  box.listeners.get("change")();
+  await view.get("pool-checklist-form").submit();
+  assert.match(view.text("focus-pool-status"), why);
+  assert.doesNotMatch(view.text("focus-pool-status"), /hidden parent/);
+});
+
+test("A hidden child room carries its label in the list of child rooms", async (t) => {
+  const view = panel(t, {respond: (path) => path === "/api/child-rooms" ? {
+    state: "ready", next_after: null, rooms: [
+      {room_id: "one", name: "Quiet side", expires_at: future(30), visible_to_enabled: true},
+      {room_id: "two", name: "Open side", expires_at: future(30)},
+    ],
+  } : empty});
+  await view.api.refresh();
+  assert.deepEqual(view.get("focus-children").children.map((item) => /Hidden/.test(item.textContent)), [true, false]);
+});
+
 test("A restricted token requires an account and clears only after a successful copy", async (t) => {
   const view = sharePanel(t, ({username}) => ({state: "ready", ...share, username, share_token: "test-secret"}));
   await view.api.refresh({forceSettings: true});

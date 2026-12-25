@@ -406,6 +406,36 @@ def test_the_directory_is_asked_from_just_before_the_room(tmp_path):
     asyncio.run(scenario())
 
 
+def test_only_sessions_of_the_saved_account_are_the_consoles_own(tmp_path):
+    """A headless Client: the account comes from its saved token, and from the current one."""
+    async def scenario():
+        owners = {ACCOUNT_TOKEN: "owner-a", "second-token": "owner-b", "older-server": None}
+
+        class Accounts(Upstream):
+            async def request(self, verb, path, token=None, **request):
+                if path == "/auth/capabilities":
+                    owner = owners[token]
+                    return {} if owner is None else {"owner_id": owner}
+                return await super().request(verb, path, token, **request)
+
+        async with running(tmp_path) as app:
+            app.client._upstream.request = app.client.bindings._upstream.request = Accounts().request
+            own = app.client._console_id(IDENTITY)
+            app.session.owner_id = "owner-a"
+            assert await app.client.console_account_sessions() == {own}
+            app.session.owner_id = "owner-b"
+            assert await app.client.console_account_sessions() == frozenset()
+            app.client.bindings.account_token = "second-token"  # another person signed this Client in
+            assert await app.client.console_account_sessions() == {own}
+            # An account the Server does not name is nobody's, not everybody's.
+            app.client.bindings.account_token = "older-server"
+            for unknown in ("owner-b", None):
+                app.session.owner_id = unknown
+                assert await app.client.console_account_sessions() == frozenset()
+
+    asyncio.run(scenario())
+
+
 def test_a_refused_read_of_a_remembered_room_asks_for_a_check(tmp_path):
     async def scenario():
         upstream = Upstream({("GET", f"/rooms/{room}/members"): ClientError("not_found", "x") for room in (ROOM, OTHER)})
@@ -728,6 +758,25 @@ def test_the_check_erases_saved_pages_with_no_console_open_and_repairs_a_failure
             await one_check(app.client, app.session, app.upstream)
             assert attempts == [ROOM, ROOM] and app.notices.hidden_rooms(app.scope) == set()
             assert not any("launch plan" in view for view in saved(socket))
+
+    asyncio.run(scenario())
+
+
+def test_a_room_the_console_only_listed_is_forgotten_with_its_saved_entry(tmp_path):
+    async def scenario():
+        async with running(tmp_path, GONE) as app:
+            socket = tmp_path / "c.sock"
+            with open_console_cache(socket) as cache:
+                cache.issue("scope", "alice")
+                cache.save("/api/workspace", "", {"rooms": [{"id": ROOM, "name": "launch plan"}, {"id": OTHER}]})
+            app.client.set_saved_room_eraser(lambda room: forget_saved_room(socket, room))
+            app.client.console_saw_hidden_rooms(app.client._console_id(IDENTITY), {ROOM})
+            assert app.notices.hidden_rooms(app.scope) == {ROOM}
+            await one_check(app.client, app.session, app.upstream)
+            (view,) = saved(socket)
+            assert OTHER in view and "launch plan" not in view
+            with pytest.raises(ClientError):
+                app.client.console_saw_hidden_rooms("f" * 64, {ROOM})
 
     asyncio.run(scenario())
 

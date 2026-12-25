@@ -526,7 +526,7 @@
         <section class="settings-section" aria-labelledby="visible-to-title">
           <h3 id="visible-to-title" class="sr-only">Who can see this room</h3>
           <p id="visible-to-intro" class="muted"></p>
-          <button type="button" id="visible-to-parent" hidden>Open the parent room</button>
+          <button type="button" id="visible-to-parent" hidden>Open the parent room’s list</button>
           <ul id="visible-to-list" class="pool-list" aria-labelledby="visible-to-title"></ul>
           <form id="visible-to-form" hidden>
             <label>Account username
@@ -646,6 +646,7 @@
         <label>Room rules <textarea id="hidden-room-rules" rows="3" maxlength="8000"></textarea></label>
         <label>Room protocol <textarea id="hidden-room-protocol" rows="3" maxlength="8000"></textarea></label>
       </details>
+      <p id="hidden-room-connection" role="status" class="muted"></p>
       <p id="hidden-room-status" role="status" class="muted"></p>
       <div class="session-dialog-actions">
         <button type="submit" id="hidden-room-create" class="settings-primary-btn">Create hidden room</button>
