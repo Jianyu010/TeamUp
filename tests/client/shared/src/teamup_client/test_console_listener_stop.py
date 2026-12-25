@@ -1,13 +1,17 @@
 """A Console listener stops at once, but not before a running request has its answer."""
 
 import asyncio
+import errno
 import json
 import selectors
 import socket
 import sys
 import threading
+from types import SimpleNamespace
 
+import pytest
 from teamup_client import _console
+from teamup_client.ipc import ClientError
 
 LISTENERS = ["browser"] + (["desktop"] if sys.platform != "win32" else [])
 
@@ -156,3 +160,113 @@ def test_a_stop_outlasts_an_accept_but_not_a_connection_that_vanished(monkeypatc
 
     asyncio.run(asyncio.wait_for(scenario(), 40))
     assert closed_during_accept == [False]
+
+
+def test_running_requests_share_one_stop_limit(monkeypatch):
+    now = 0
+    limits = []
+
+    class Handler:
+        """Runs for 3 more seconds on the test's clock."""
+
+        def join(self, timeout):
+            nonlocal now
+            limits.append(timeout)
+            now += min(timeout, 3)
+
+    monkeypatch.setattr(_console, "monotonic", lambda: now)
+    monkeypatch.setattr(_console, "LISTENER_STOP_SECONDS", 4)
+    server = SimpleNamespace(handlers=[Handler() for _ in range(5)], server_close=lambda: None)
+    _console._finish_listener(server, SimpleNamespace(join=lambda: None))
+    assert limits == [4, 1, 0, 0, 0]
+
+
+def test_a_stop_waits_for_an_older_request_after_a_newer_one_has_ended(monkeypatch):
+    monkeypatch.setattr(_console, "LISTENER_STOP_SECONDS", 60)
+
+    async def scenario():
+        running = asyncio.Queue()
+
+        class Held(Reader):
+            async def access(self, **_):
+                release = asyncio.Event()
+                running.put_nowait(release)
+                await release.wait()
+                return {"state": "ready"}
+
+        serving = console(Held())
+        endpoint = await serving.__aenter__()
+        with request(endpoint, "browser") as older:
+            release_older = await running.get()
+            with request(endpoint, "browser") as newer:
+                release_newer = await running.get()
+                stopping = asyncio.create_task(serving.__aexit__(None, None, None))
+                release_newer.set()
+                assert (await asyncio.to_thread(newer.recv, 4096)).startswith(b"HTTP/1.0 200 ")
+            # Time for a stop that forgot the older request to finish.
+            await asyncio.wait({stopping}, timeout=0.2)
+            assert not stopping.done()
+            release_older.set()
+            await stopping
+            assert older.recv(4096).startswith(b"HTTP/1.0 200 ")
+
+    asyncio.run(asyncio.wait_for(scenario(), 40))
+
+
+def test_finished_requests_are_forgotten():
+    class Listener(_console._TrackedHandlers):
+        def process_request_thread(self, request, client_address):
+            pass
+
+    listener = Listener()
+    for _ in range(5):
+        listener.process_request(None, None)
+        assert len(listener.handlers) == 1
+        listener.handlers[0].join()
+
+
+def test_a_copy_of_the_wake_socket_in_a_child_does_not_delay_the_stop(monkeypatch):
+    pairs, copies = [], []
+    pair = socket.socketpair
+
+    def copied():
+        pairs.append(pair())
+        copies.append(pairs[-1][1].dup())  # What a forked child would still hold.
+        return pairs[-1]
+
+    async def scenario():
+        with monkeypatch.context() as patch:
+            patch.setattr(socket, "socketpair", copied)
+            serving = console(Reader())
+            await serving.__aenter__()
+        stopping = asyncio.create_task(serving.__aexit__(None, None, None))
+        try:
+            done, _ = await asyncio.wait({stopping}, timeout=30)
+        finally:
+            for copy in copies:
+                copy.close()
+        await stopping
+        assert done
+        assert len(pairs) == len(LISTENERS)
+        assert {end.fileno() for ends in pairs for end in ends} == {-1}
+
+    asyncio.run(scenario())
+
+
+def test_a_listener_that_cannot_wait_for_connections_does_not_start(monkeypatch):
+    """Running out of descriptors is a start error, not a Console that never answers."""
+    def exhausted():
+        raise OSError(errno.EMFILE, "Too many open files")
+
+    async def scenario():
+        async with _console.desktop_console("fixture") as open_console:
+            before = set(threading.enumerate())
+            with monkeypatch.context() as patch:
+                patch.setattr(selectors, "DefaultSelector", exhausted)
+                with pytest.raises(ClientError) as refused:
+                    await open_console("fixture", Reader())
+            assert refused.value.code == "unavailable"
+            assert set(threading.enumerate()) == before
+            assert (await open_console("fixture", Reader())).startswith("http://127.0.0.1:")
+
+    asyncio.run(asyncio.wait_for(scenario(), 40))

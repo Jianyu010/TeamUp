@@ -12,7 +12,7 @@ import socketserver
 import sqlite3
 import sys
 import threading
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, suppress
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
@@ -2292,12 +2292,10 @@ class Handler(BaseHTTPRequestHandler):
         return limit
 
 
-def _accept_until(server, stopping):
-    """Accept connections until the other end of ``stopping`` closes, with no timed wake-ups."""
+def _accept_until(server, stopping, selector):
+    """Accept connections until the other end of ``stopping`` ends, with no timed wake-ups."""
     server.timeout = 0  # handle_request() returns if the connection went away before the accept.
-    with stopping, selectors.DefaultSelector() as selector:
-        selector.register(server, selectors.EVENT_READ)
-        selector.register(stopping, selectors.EVENT_READ)
+    with stopping, selector:
         while all(key.fileobj is not stopping for key, _ in selector.select()):
             server.handle_request()
 
@@ -2313,15 +2311,25 @@ def _finish_listener(server, accepting):
 
 @asynccontextmanager
 async def _running_listener(server):
-    with server:
+    with server, ExitStack() as unstarted:
+        # Everything that needs a descriptor comes first, so that a shortage is a start error.
+        selector = unstarted.enter_context(selectors.DefaultSelector())
         stopping, stop = socket.socketpair()
+        unstarted.enter_context(stopping)
         with stop:
-            accepting = threading.Thread(target=_accept_until, args=(server, stopping), daemon=True)
+            selector.register(server, selectors.EVENT_READ)
+            selector.register(stopping, selectors.EVENT_READ)
+            accepting = threading.Thread(
+                target=_accept_until, args=(server, stopping, selector), daemon=True
+            )
             accepting.start()
+            unstarted.pop_all()  # The accept thread closes them now.
             try:
                 yield
             finally:
-                stop.close()
+                # Unlike close(), this also wakes the thread when a forked child holds a copy.
+                with suppress(OSError):
+                    stop.shutdown(socket.SHUT_RDWR)
                 await asyncio.to_thread(_finish_listener, server, accepting)
 
 
