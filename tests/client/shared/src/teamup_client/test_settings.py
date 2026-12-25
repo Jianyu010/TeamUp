@@ -20,15 +20,17 @@ import pytest
 from teamup_client import settings
 from teamup_client._config import (
     ConfigError,
+    create_connection_profile,
     create_managed_profile,
     locked_config,
     read_config,
 )
 from teamup_client._connection import SSHProvider, SSHSettings
-from teamup_client._local import endpoint_in_use
+from teamup_client._local import endpoint_in_use, lock_endpoint
 from teamup_client.communication import ProviderError
 
 from tests._env import PROCESS_START_TIMEOUT, minimal_env, short_socket_dir
+from tests._private import private_data_dir
 from tests._source import CLIENT_PYTHONPATH
 
 
@@ -711,11 +713,205 @@ def test_the_helper_reports_fixed_codes_for_setup_refusals(monkeypatch, capsys):
         assert json.loads(capsys.readouterr().out) == {"error": "profile_location_unusable"}
 
 
+# A named connection whose profile file is gone (#763): `missing` decides it.
+def missing(profile):
+    try:
+        return call("missing", config=str(profile) if isinstance(profile, Path) else profile)
+    except ProviderError as error:
+        return {"error": error.code}
+
+
+GONE = {"state": "missing", "client": "none"}
+BLOCKED, UNDECIDED = {"state": "blocked"}, {"state": "undecided"}
+UNCONFIRMED = {"error": "profile_unconfirmed"}
+
+
+@pytest.fixture
+def connection():
+    """The profile path of a published named connection."""
+    with short_socket_dir() as directory:
+        profile = private_data_dir(directory) / "profiles" / "0123456789abcdef" / "client.json"
+        create_connection_profile(profile, "http://127.0.0.1:8765")
+        yield profile
+
+
+def test_a_profile_file_counts_as_gone_only_in_a_place_that_holds_connections(connection):
+    folder, profiles = connection.parent, connection.parent.parent
+    assert missing(connection) == {"state": "present"}
+    connection.write_bytes(b"not a profile")
+    assert missing(connection) == {"state": "present"}
+    connection.unlink()
+    left = folder / "client.sock.rooms.sqlite3"
+    left.write_bytes(b"old messages")
+    assert missing(connection) == GONE
+    assert [path.name for path in folder.iterdir()] == [left.name]
+    left.unlink()
+    folder.rmdir()
+    other = profiles / "fedcba9876543210"
+    other.mkdir()
+    assert missing(connection) == GONE
+    # An empty folder can be the place of a disk that is not connected, also
+    # with a file that the system left there and beside an original profile.
+    other.rmdir()
+    (profiles.parent / "client.json").write_text("{}", encoding="utf-8")
+    assert list(profiles.iterdir()) == []
+    assert missing(connection) == UNDECIDED
+    (profiles / ".DS_Store").write_bytes(b"")
+    assert missing(connection) == UNDECIDED
+    (profiles / ".DS_Store").unlink()
+    profiles.rmdir()
+    # On Windows the fixture's private root holds a marker of its own.
+    before = snapshot(profiles.parent)
+    assert missing(connection) == UNDECIDED
+    assert snapshot(profiles.parent) == before
+
+
+def test_something_else_in_the_place_of_a_profile_is_named_as_that(connection):
+    connection.unlink()
+    connection.mkdir()
+    assert missing(connection) == BLOCKED
+    connection.rmdir()
+    for taken in (connection.parent, connection.parent.parent):
+        taken.rmdir()
+        taken.write_bytes(b"a file")
+        assert missing(connection) == BLOCKED
+        taken.unlink()
+    for config in ("relative/client.json", "~teamup-no-such-user/x/y/client.json", 7, None):
+        assert missing(config) == UNCONFIRMED
+
+
+def test_a_link_to_nothing_is_no_proof(connection):
+    folder, profiles, nowhere = connection.parent, connection.parent.parent, connection.parents[2] / "unmounted"
+    connection.unlink()
+    connection.symlink_to(nowhere)
+    assert missing(connection) == BLOCKED
+    connection.unlink()
+    folder.rmdir()
+    folder.symlink_to(nowhere, target_is_directory=True)
+    assert missing(connection) == BLOCKED
+    # On Windows a link to a folder is removed like a folder.
+    remove = os.rmdir if sys.platform == "win32" else os.unlink
+    remove(folder)
+    (profiles / "fedcba9876543210").symlink_to(nowhere, target_is_directory=True)
+    assert missing(connection) == UNDECIDED
+    remove(profiles / "fedcba9876543210")
+    profiles.rmdir()
+    profiles.symlink_to(nowhere, target_is_directory=True)
+    assert missing(connection) == UNDECIDED
+
+
+def folder_link(link, target):
+    """A link to a folder: on Windows a junction, which its lstat reports as a folder."""
+    if sys.platform == "win32":
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], check=True, capture_output=True,
+                       env=minimal_env(), timeout=PROCESS_START_TIMEOUT)
+        assert link.is_junction()
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
+def test_a_linked_connection_folder_is_blocked_and_a_link_higher_up_is_followed(connection):
+    folder, profiles = connection.parent, connection.parent.parent
+    remove = os.rmdir if sys.platform == "win32" else os.unlink
+    elsewhere = profiles.parent / "elsewhere"
+    # The Client refuses a linked folder, so a good file behind it is no profile.
+    folder.rename(elsewhere)
+    folder_link(folder, elsewhere)
+    assert missing(connection) == BLOCKED
+    (elsewhere / "client.json").unlink()
+    assert missing(connection) == BLOCKED
+    # Nor does a link show that the place holds connections.
+    assert missing(profiles / "fedcba9876543210" / "client.json") == UNDECIDED
+    remove(folder)
+    elsewhere.rmdir()
+
+    # A data folder, or its `profiles`, kept on another disk behind a link.
+    create_connection_profile(connection, "http://127.0.0.1:8765")
+    data = profiles.parent
+    folder_link(data / "linked", data)
+    profiles.rename(elsewhere)
+    folder_link(profiles, elsewhere)
+    for path in (connection, data / "linked" / connection.relative_to(data)):
+        assert missing(path) == {"state": "present"}
+        content = connection.read_bytes()
+        connection.unlink()
+        assert missing(path) == GONE
+        connection.write_bytes(content)
+    remove(data / "linked")
+    remove(profiles)
+
+
+def test_a_place_that_changes_during_the_look_is_undecided(connection, monkeypatch):
+    # The disk goes away, or comes back, between two looks. The file is there all along.
+    folder, profiles = connection.parent, connection.parent.parent
+    away = profiles.parent / "away"
+    (profiles / "fedcba9876543210").mkdir()
+    real = Path.lstat
+
+    def look(at, source, target, *, before):
+        """`missing`, with ``source`` renamed just before or after its first look ``at``."""
+        moved = []
+
+        def lstat(path):
+            if path != at or moved:
+                return real(path)
+            moved.append(path)
+            if before:
+                source.rename(target)
+                return real(path)
+            try:
+                return real(path)
+            finally:
+                source.rename(target)
+
+        monkeypatch.setattr(Path, "lstat", lstat)
+        try:
+            return missing(connection)
+        finally:
+            monkeypatch.undo()
+            assert moved
+
+    assert look(connection, profiles, away, before=True) == UNDECIDED
+    away.rename(profiles)
+    folder.rename(away)
+    assert look(folder, away, folder, before=False) == UNDECIDED
+    assert missing(connection) == {"state": "present"}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
+def test_a_closed_or_shared_folder_is_named_as_that(connection):
+    folder, profiles = connection.parent, connection.parent.parent
+    connection.unlink()
+    for closed in (folder, profiles):
+        closed.chmod(0o600)
+        try:
+            assert missing(connection) == UNCONFIRMED
+        finally:
+            closed.chmod(0o700)
+    shared = {"state": "missing", "client": "not_private"}
+    folder.chmod(0o755)
+    assert missing(connection) == shared
+    folder.chmod(0o700)
+    lock = folder / "client.sock.lock"
+    lock.touch(mode=0o600)
+    assert missing(connection) == GONE
+    lock.chmod(0o644)
+    assert missing(connection) == shared
+
+
+def test_a_client_that_still_runs_for_a_missing_profile_is_reported(connection):
+    endpoint = read_config(connection).socket_path
+    connection.unlink()
+    with lock_endpoint(endpoint, remove_stale_socket=False):
+        assert missing(connection) == {"state": "missing", "client": "running"}
+    # The lock file that an exited Client leaves is not a running Client.
+    assert endpoint.with_name(endpoint.name + ".lock").exists()
+    assert missing(connection) == GONE
+
+
 # Saved connections for the SSH offer (#572): `summary` reports each profile's
 # display-safe destination and nothing else.
 def test_summary_reports_saved_destinations_and_never_a_path_or_a_user(monkeypatch):
-    from teamup_client._config import create_connection_profile
-
     from tests._tls import Authority
 
     with short_socket_dir() as directory:
@@ -807,7 +1003,7 @@ def test_a_summary_that_hangs_ends_its_own_process():
     assert (done.returncode, done.stdout) == (-signal.SIGALRM, b"")
 
 
-def test_only_a_summary_runs_under_the_time_limit(monkeypatch, capsys):
+def test_only_an_operation_that_just_looks_runs_under_the_time_limit(monkeypatch, capsys):
     # The others may wait for a Server for longer, and `setup` and `create` publish a file.
     armed = {}
 
@@ -817,11 +1013,11 @@ def test_only_a_summary_runs_under_the_time_limit(monkeypatch, capsys):
 
     monkeypatch.setattr(settings, "handle", handle)
     monkeypatch.setattr(sys, "argv", ["settings", "/trusted/ssh.py"])
-    for op in ("summary", "describe", "test", "create", "setup"):
+    for op in ("summary", "missing", "describe", "test", "create", "setup"):
         monkeypatch.setattr(sys, "stdin", type("In", (), {"buffer": io.BytesIO(json.dumps({"op": op}).encode())})())
         settings.main()
     assert armed == {
-        "summary": sys.platform != "win32", "describe": False, "test": False, "create": False, "setup": False,
+        "summary": sys.platform != "win32", "missing": sys.platform != "win32", "describe": False, "test": False, "create": False, "setup": False,
     }
 
 

@@ -12,6 +12,7 @@ test fails until it is given a request here.
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from uuid import uuid4
 
@@ -20,6 +21,7 @@ import pytest
 
 from tests.server.src.teamup_server.visibility_sweep import (
     OTHER_ROUTES,
+    Unused,
     _same,
     furnish,
     lists,
@@ -28,6 +30,7 @@ from tests.server.src.teamup_server.visibility_sweep import (
     published_routes,
     sweep,
     sweep_through_own_room,
+    sweep_wrong_tokens,
 )
 from tests.server.src.teamup_server.visibility_world import (
     Account,
@@ -109,6 +112,37 @@ def test_a_real_difference_for_a_short_id_is_found(reply) -> None:
         _same(_Answers(reply), "t", "GET", lambda v: f"/x/{v}", None, (str(2**40), "1"))
 
 
+def test_an_unused_id_whose_answer_changes_in_between_is_noticed() -> None:
+    """The matrix asks for each unused-ID answer once, and again at the end."""
+    replies = ["gone"]
+    unused = Unused(_Answers(lambda sent: (replies[0], {})))
+    request = ("t", "GET", f"/x/{unused.room_id}", None)
+    first = unused.observed(*request)
+    assert unused.recheck() == 0  # compared once, so there is nothing to ask again
+    assert unused.observed(*request) == first
+    assert unused.recheck() == 1
+    assert unused.observed("other", *request[1:]) == first  # asked for each sender
+    replies[0] = "found"
+    with pytest.raises(AssertionError):
+        unused.recheck()
+
+
+@pytest.mark.parametrize("composed", [False, True])
+def test_a_sweep_makes_no_event_loop_for_each_request(tmp_path, monkeypatch, composed) -> None:
+    """On Windows each loop costs a TCP connection, whose set-up waits without a limit.
+
+    The nightly matrix sends some 30,000 requests, so all of them share one loop.
+    """
+    world = World(tmp_path, composed=composed)
+    member = world.member(world.account("alice"), "Lead")
+    world.ok(member, "GET", "/v1/rooms")
+    made = []
+    init = asyncio.BaseEventLoop.__init__
+    monkeypatch.setattr(asyncio.BaseEventLoop, "__init__", lambda loop: made.append(loop) or init(loop))
+    lists(world, member)
+    assert made == []
+
+
 def test_never_listed_account_cannot_tell_a_hidden_room_from_a_missing_one(cast) -> None:
     world, who = cast
     outsider = who["outsider"]
@@ -144,6 +178,13 @@ def test_never_listed_account_cannot_tell_a_hidden_room_from_a_missing_one(cast)
         for value in (ids["room_id"], ids["child_id"]):
             for answer in lists(world, outsider).values():
                 assert value.encode() not in answer[1]
+
+
+def test_the_wrong_kind_of_token_is_refused_for_the_token(cast) -> None:
+    """Not as a missing room: that answer would also come from a Server that takes the token."""
+    world, who = cast
+    target = furnish(world, who["lead"], who["friend"], who["friend_two"], "Launch plan")
+    assert sweep_wrong_tokens(world, who["outsider"], target["room_id"], target) > 40
 
 
 def test_revoked_account_gets_no_further_access_and_no_new_data(cast) -> None:
@@ -202,9 +243,8 @@ def test_revoked_account_gets_no_further_access_and_no_new_data(cast) -> None:
 
 def _unknown(world: World, who, method: str, path: str, value: object, unused: object) -> bool:
     """Whether ``value`` in the path is answered 404 exactly as ``unused`` is, and writes nothing."""
-    world.written()
-    ours, theirs = (world.request(who, method, path.format(item)) for item in (value, unused))
-    return ours.status_code == 404 and ours.content == theirs.content and not world.written()
+    status, _, _, wrote = _same(world, who.token, method, path.format, None, (str(unused), str(value)))
+    return status == 404 and not wrote
 
 
 def test_a_departure_from_a_hidden_room_is_not_acknowledged_after_the_revoke(cast) -> None:
