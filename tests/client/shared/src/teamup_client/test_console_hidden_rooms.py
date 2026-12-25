@@ -16,8 +16,9 @@ CAPABILITIES = "/sync/capabilities"
 class Server:
     """Two members of two accounts; each sees its own account's hidden room."""
 
-    def __init__(self, offered=True):
+    def __init__(self, offered=True, joined=()):
         self.offered = offered
+        self.joined = joined
         self.calls = []
 
     async def __call__(self, method, path, token, *, query=None, body=None):
@@ -25,13 +26,19 @@ class Server:
         if path == "/members/me":
             return {"member_id": f"member-{token}", "role_description": token}
         if path == "/rooms":
-            return {"rooms": []}
+            return {"rooms": [{
+                "room_id": ROOM, "name": f"Joined by {token}", "archived_at": None, "visibility": "private",
+                "history_policy": "since_joining", "visible_to_enabled": True, "membership_id": "joined",
+                "latest_message_id": None, "acked_board_version": None, "current_board_version": None,
+            }] if token in self.joined else []}
         if path == "/room-directory":
             return {"rooms": [
                 {"room_id": ROOM, "name": f"Hidden from others by {token}", "visibility": "private",
                  "history_policy": "since_joining", "visible_to_enabled": True},
                 {"room_id": OPEN, "name": "Open", "history_policy": "since_joining"},
             ], "next_after": None}
+        if path == f"/rooms/{ROOM}/tasks":
+            return {"tasks": [], "next_after": None}
         if path == CAPABILITIES:
             if isinstance(self.offered, Exception):
                 raise self.offered
@@ -81,6 +88,13 @@ def test_without_a_session_of_the_account_only_other_rooms_are_shown(own):
     workspace = asyncio.run(console(Server(), own=own).workspace())
     assert set(rooms(workspace)) == {OPEN}
     assert workspace["directory_available"] is True
+
+
+def test_a_hidden_room_that_another_accounts_session_joined_stays_visible():
+    """The person at this computer runs that session and already sees its work."""
+    shown = rooms(asyncio.run(console(Server(joined={"token-b"}), own={OWN}, sessions=(OTHER,)).workspace()))
+    assert shown[ROOM]["name"] == "Joined by token-b"
+    assert [item["session"] for item in shown[ROOM]["memberships"]] == [OTHER]
 
 
 def flags(workspace):
