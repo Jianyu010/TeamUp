@@ -298,6 +298,7 @@ class _Drive:
 def github_env(tmp_path, monkeypatch):
     # A drive that no test path is on, on any platform.
     monkeypatch.setenv("SystemDrive", "Q:")
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
     env = tmp_path / "env"
     monkeypatch.setenv("GITHUB_ENV", str(env))
     return env
@@ -363,6 +364,35 @@ def test_a_drive_whose_owner_cannot_be_put_right_stops_the_job(
     assert len(errors) == 1 and message in errors[0]
     # Nothing is provisioned, and no later step is pointed at another place.
     assert drive.calls == calls and list(root.iterdir()) == [] and not github_env.exists()
+
+
+@pytest.mark.parametrize(("variable", "value"), [
+    ("GITHUB_ACTIONS", None), ("GITHUB_ACTIONS", ""), ("GITHUB_ACTIONS", "false"),
+    ("GITHUB_ENV", None), ("GITHUB_ENV", ""),
+])
+def test_outside_github_actions_the_drive_is_left_alone(
+    root, monkeypatch, github_env, capsys, variable, value
+):
+    drive = _Drive(monkeypatch, root)
+    if value is None:
+        monkeypatch.delenv(variable)
+    else:
+        monkeypatch.setenv(variable, value)
+    assert windows_pytest.main(["use-fast-drive"]) == 1
+    out = capsys.readouterr().out
+    assert out.startswith("::error::") and "only in GitHub Actions" in out
+    assert drive.calls == [] and drive.owner == NETWORK_SERVICE
+    assert list(root.iterdir()) == [] and not github_env.exists()
+
+
+def test_a_folder_that_cannot_be_provisioned_stops_the_job(root, monkeypatch, github_env):
+    drive = _Drive(monkeypatch, root)
+    (root / "tu-ci-tests").write_text("in the way", encoding="utf-8")
+    # Nothing catches this, so the command exits with an error.
+    with pytest.raises(subprocess.CalledProcessError) as failed:
+        windows_pytest.main(["use-fast-drive"])
+    assert failed.value.returncode != 0 and drive.calls[-1] == "provision"
+    assert not github_env.exists()
 
 
 @pytest.mark.parametrize("system", ["D:", "d:", None])

@@ -49,7 +49,8 @@ class PrivatePathError(Exception):
     A refused Windows parent folder also records its cause: ``folder``, and for
     an owner or an entry the binary SID in ``account``. ``strict_root`` marks a
     root that is not known to be a volume, and ``volume_error`` is the Windows
-    error of an unanswered volume query. Only ``describe`` puts them into text, and only ``provision`` and ``verify`` print that.
+    error of an unanswered volume query. Only ``describe`` puts them into text,
+    and only ``provision`` and ``verify`` print that.
     """
 
     def __init__(self, category: str, *, account: bytes = b"", owner: bool = False):

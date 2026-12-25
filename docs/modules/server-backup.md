@@ -71,7 +71,7 @@ This section states only how backup, restore and migration fit that policy.
 
   Steps 2 and 3 are written for a drive root only. When another parent folder
   is refused, move the Server's folder, or change that folder's owner as
-  described below; an entry it inherits cannot be removed on the folder itself.
+  described below; an entry it inherits cannot be removed there while the folder inherits.
   Accounts are written as SIDs because their names differ between language
   editions of Windows. `icacls` needs a `*` in front of a SID, also in front of
   one that `verify` printed.

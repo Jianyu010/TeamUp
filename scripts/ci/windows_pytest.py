@@ -10,8 +10,9 @@
 ``run-excluded`` runs the listed IDs that fall under PATH (and not under an ignored glob),
 writing their outcome file; it writes an empty file when none do. ``coverage`` applies the
 shared ``results.windows_coverage`` rule to the outcome files. ``use-fast-drive`` points the
-job's later steps at a private temporary folder on ``D:``, after giving that drive's root a
-owner the Server trusts; ``--env`` names further variables to point there. Standard library only.
+job's later steps at a private temporary folder on ``D:``, after giving that drive's root an
+owner the Server trusts; ``--env`` names further variables to point there. It runs only in
+GitHub Actions. Standard library only.
 """
 
 from __future__ import annotations
@@ -286,6 +287,12 @@ def _use_fast_drive(args: argparse.Namespace) -> int:
     Run it from a bash step. In a pwsh step of the elevated runner a new folder belongs to
     Administrators, not to the runner's account, and ``provision`` refuses it.
     """
+    github_env = os.environ.get("GITHUB_ENV")
+    if os.environ.get("GITHUB_ACTIONS") != "true" or not github_env:
+        # The new owner stays: elsewhere this would change someone's data drive for good.
+        print("::error::use-fast-drive changes the owner of a drive, so it runs only in GitHub "
+              "Actions (GITHUB_ACTIONS=true and GITHUB_ENV set). Nothing was changed.")
+        return 1
     system = os.environ.get("SystemDrive", "")
     if not system or PureWindowsPath(FAST_DRIVE).drive.upper() == system.upper():
         print(f"::error::{FAST_DRIVE} is or may be the system drive; its owner is not changed.")
@@ -303,7 +310,7 @@ def _use_fast_drive(args: argparse.Namespace) -> int:
         [sys.executable, "-m", "teamup_server.main", "provision", "--path", str(folder)],
         check=True,
     )
-    with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+    with open(github_env, "a", encoding="utf-8") as env:
         env.writelines(f"{name}={folder}\n" for name in ("TEMP", "TMP", *args.env))
     return 0
 
