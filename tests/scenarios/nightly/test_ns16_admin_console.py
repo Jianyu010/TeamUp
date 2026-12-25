@@ -183,7 +183,8 @@ def test_admin_account_creation_and_permissions(admin_workspace):
     )
     assert api.call("POST", ACCOUNTS, admin, json=create, error="conflict") == 409
     assert api.call("GET", ENTRY, sign_in(api, "new-user", create["password"])) == {
-        "admin": False
+        "admin": False,
+        "room_visibility": True,
     }
     assert (
         api.call(

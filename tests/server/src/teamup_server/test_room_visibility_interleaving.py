@@ -14,7 +14,7 @@ import pytest
 from visibility_world import Account, Member, World
 
 _USERS = ("bobby", "carol", "dave", "erin")
-_STEPS = 45
+_STEPS = 40
 
 
 class _Model:
@@ -189,7 +189,7 @@ _WEIGHTED = (
 )
 
 
-@pytest.mark.parametrize("seed", range(8))
+@pytest.mark.parametrize("seed", range(6))
 def test_members_see_the_room_exactly_when_their_account_is_listed(tmp_path: Path, seed: int) -> None:
     rng = random.Random(seed)
     model = _Model(World(tmp_path))

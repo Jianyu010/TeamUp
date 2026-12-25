@@ -6749,7 +6749,7 @@ class Collaboration:
         if initial_leader is not None:
             self._record_leadership_change(connection, room_id, None, initial_leader, "created", 1, member_id)
         self._add_room_joined_notice(connection, member_id, room_id, None)
-        result = {
+        result: dict[str, object] = {
             "room_id": room_id,
             "name": name,
             "history_policy": history_policy,
