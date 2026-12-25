@@ -32,6 +32,7 @@ from tests.scenarios._stack import (
     Member,
     Server,
     allow,
+    clean_env,
     command,
     run_process,
     wait_for,
@@ -105,7 +106,7 @@ class _Deployment:
         argv, env = command("server")
         done = run_process(
             [*argv, "reconcile-restore", "--db", str(self.db), "--ledger", str(ledger)],
-            capture_output=True, text=True, env=env, timeout=allow(60),
+            capture_output=True, text=True, env=clean_env() | env, timeout=allow(60),
         )
         assert done.returncode == 0, done.stderr[-1500:]
         return json.loads(done.stdout)

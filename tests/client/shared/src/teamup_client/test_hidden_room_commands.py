@@ -109,7 +109,9 @@ async def running(tmp_path, server=None):
         async def reconnect():
             await commands.retry_pending(client.bindings.binding_snapshot(client._sessions[IDENTITY]))
 
-        yield SimpleNamespace(client=client, server=server, create=create, reconnect=reconnect)
+        yield SimpleNamespace(
+            client=client, server=server, commands=commands, create=create, reconnect=reconnect
+        )
 
 
 async def refused(call) -> ClientError:
@@ -338,6 +340,39 @@ def test_a_creation_that_was_never_sent_ends_when_the_server_stops_offering(tmp_
             assert app.server.sent == []
             await app.create(name="Open")  # it no longer holds up other creations
             assert [body["parameters"]["name"] for body in app.server.sent] == ["Open"]
+
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("sent", ["before the reconnection", "while it reads the capabilities"])
+def test_reconnection_never_takes_a_creation_that_was_already_sent(tmp_path, sent):
+    """Its outcome is unknown. Asking for it again settles it, not the reconnection."""
+    async def go():
+        async with running(tmp_path) as app:
+            if sent == "before the reconnection":
+                await lose_the_answer(app, committed=True)
+                await app.reconnect()
+            else:
+                app.server.failure = "not_sent"
+                await refused(app.create(**HIDDEN))
+                ask, reading, answer = app.commands._capabilities, asyncio.Event(), asyncio.Event()
+
+                async def capabilities(binding):
+                    app.commands._capabilities = ask  # only the reconnection waits
+                    reading.set()
+                    await answer.wait()
+                    return await ask(binding)
+
+                app.commands._capabilities = capabilities
+                reconnecting = asyncio.create_task(app.reconnect())
+                await reading.wait()  # it has already chosen what to send
+                app.server.sent.clear()
+                await lose_the_answer(app, committed=True)
+                answer.set()
+                await reconnecting
+            assert len(app.server.sent) == 1  # the attempt whose answer was lost
+            assert (await app.create(**HIDDEN))["room_id"] == ROOM
+            assert len(set(operations(app))) == len(app.server.rooms) == 1
 
     asyncio.run(go())
 
