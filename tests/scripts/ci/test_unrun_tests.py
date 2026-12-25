@@ -991,3 +991,40 @@ def test_a_comment_after_any_yaml_key_is_not_part_of_it(tmp_path):
         _file(root, file, "def test_a(): pass\n")
     _file(root, "tests/server/test_mac.py", marked)
     assert unrun_tests.problems(root) == _unrun([*unrun, "tests/server/test_mac.py"])
+
+
+@pytest.mark.parametrize(
+    ("line", "bare"),
+    [
+        ("  # a whole line", ""),
+        ("jobs:  # after blanks", "jobs:"),
+        ("jobs:\t# after a tab", "jobs:"),
+        ('test "${#files[@]}" -gt 0', 'test "${#files[@]}" -gt 0'),
+        ("test ${#files[@]} -gt 0; pytest tests/x", "test ${#files[@]} -gt 0; pytest tests/x"),
+        ("pytest tests/x --ignore=tests/x/a#b", "pytest tests/x --ignore=tests/x/a#b"),
+        ("echo $# args#here", "echo $# args#here"),
+        ("name: 'a # b'  # c", "name: 'a # b'"),
+        ('echo "a \\" # b" # c', 'echo "a \\" # b"'),
+        ("echo 'a \\' # c", "echo 'a \\'"),
+        ("echo don't # kept, the quote stays open", "echo don't # kept, the quote stays open"),
+    ],
+)
+def test_a_comment_starts_at_a_hash_after_a_blank_outside_quotes(line, bare):
+    assert unrun_tests._bare(line) == bare
+
+
+def test_a_hash_inside_a_word_is_not_a_comment(tmp_path):
+    files = ["tests/x/test_a.py", "tests/y/test_b.py", "tests/x/a#b/test_c.py"]
+    workflow = _job(
+        "test ${#files[@]} -gt 0; pytest tests/x --ignore=tests/x/a#b\n"
+        "echo $#; pytest tests/y\n"
+    )
+    assert _problems(tmp_path, files, workflow) == _unrun(files[2:])
+
+
+def test_a_module_marker_is_kept_beside_the_markers_of_each_test(tmp_path):
+    text = "import pytest\npytestmark = pytest.mark.slow\n@pytest.mark.macos\ndef test_a(): pass\n"
+    _file(tmp_path, "test_both.py", text)
+    assert unrun_tests.file_marks(tmp_path / "test_both.py") == {"slow", "macos"}
+    _file(tmp_path, "test_plain.py", "import pytest\n@pytest.mark.macos\ndef test_a(): pass\n")
+    assert unrun_tests.file_marks(tmp_path / "test_plain.py") == {"macos"}

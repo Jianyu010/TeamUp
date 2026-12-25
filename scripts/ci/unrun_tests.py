@@ -660,9 +660,8 @@ def file_marks(path: Path) -> set[str]:
 
     module = _pytestmark(tree.body, understood)
     visit(tree.body, set())
-    if "pytestmark" not in text:
-        return set.intersection(*tests) if tests else set()
-    for node in ast.walk(tree):
+    # No other binding can exist in a file that never names it.
+    for node in ast.walk(tree) if "pytestmark" in text else ():
         if isinstance(node, ast.ClassDef):
             _pytestmark(node.body, understood)
         named = (
