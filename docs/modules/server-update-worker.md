@@ -112,7 +112,7 @@ Set `TEAMUP_SERVER_UPDATE_SOCKET` in the application unit to the worker's config
    - **Known defect.** A removed member may still be recorded as the leader of a room ([#836](https://github.com/Jianyu010/TeamUp/issues/836); not reproduced).
 
    Then start the application service and check that it reports the previous version.
-5. Acknowledge the recovery, then start the worker. The acknowledgment checks that the `current` symlink and the live version match the job's prior release, and it preserves the original receipt. It refuses while there are database files that may belong together; `restore-by-hand` names them, and **What the worker refuses and this command does** below describes the check.
+5. Acknowledge the recovery, then start the worker. The acknowledgment checks that the `current` symlink and the live version match the job's prior release, and it preserves the original receipt. It refuses while a `-wal` or `-journal` file with content has no main file beside it, also if you restored the database without `restore-by-hand`. It names these files; **Sidecars without their main file** below describes the check.
 
    ```sh
    python3 -m scripts.ops.server_update acknowledge-recovery --config /absolute/config.json
@@ -135,7 +135,11 @@ Live sidecars with content but without a live main file are set aside in the sam
 
 Sidecars that were displaced without a main file stay under their displaced name, and no main file is put next to them. A live main file found then goes to `set-aside-<n>`. It can be a new database of another program. It can also be the candidate's, if a worker from before [#844](https://github.com/Jianyu010/TeamUp/issues/844) stopped during its restore, because that worker moved the sidecars first. Nothing in the files shows which.
 
-While a main file is or will be set aside and sidecars have no main file, every run of the command names these files with their full paths, also a dry run and a run after the recovery is prepared. Do not delete any of them, and do not open one alone: the main file alone can look complete without the last writes. For each pair the command prints a check to copy into a shell. The check copies the main file twice, once alone and once together with the sidecars, into a new private directory `check.<random>` in the job directory. It needs free space for these copies. It prints whether each copy passes SQLite's integrity check, the tables in which the number of rows differs, and the time of the last message in each copy.
+**Sidecars without their main file.** Every `-wal` or `-journal` file with content whose main database file is not beside it is unresolved, wherever it lies: at the live place, displaced, in `set-aside-<n>`, or in a directory that you made in the job directory. It can hold the last writes of the candidate. Every run of the command names these files with their full paths, also a dry run and a run after the recovery is prepared. It then does not say where the candidate's writes are, because nothing shows it. An ordinary recovery leaves no such file.
+
+Every main file in another place can be the one that they belong to: the displaced one, one that was set aside, any other `.sqlite3` file in the job directory, and the live one unless `restored-file` records that this job restored it. The snapshot and the copies made from it are not. A main file outside the job directory is not found; the command says when it found none.
+
+Do not delete any of these files, and do not open one alone: the main file alone can look complete without the last writes. For each pair the command prints a check to copy into a shell. The check copies the main file twice, once alone and once together with the sidecars, into a new private directory `check.<random>` in the job directory. It needs free space for these copies. It prints whether each copy passes SQLite's integrity check, the tables in which the number of rows differs, and the time of the last message in each copy. A missing or empty copy is reported and never created.
 
 The check cannot prove that the files belong together. Files that do not can also give `ok` and more rows, while other rows are lost. Compare `alone.sqlite3` and `together.sqlite3` yourself: look for rows that you know, and at the times of the last messages in each. Open only copies, and keep all the original files. A damaged copy is a sign that the files do not belong together.
 
@@ -150,7 +154,7 @@ A `restore.sqlite3` that is not the verified snapshot is replaced by a new one.
 - twice the size of the snapshot, if no usable `restore.sqlite3` exists. The restore tool verifies one copy and publishes another; one of them stays, as the restored database. A replay of the ledger works in that copy after the other one is gone. It changes few pages as a rule; if the disk is full, it fails and no live file has changed.
 - the size of the live `-wal` and `-journal`, if they must be set aside together with a live main file, plus one snapshot if `restore.sqlite3` had to be made first. Without a live main file they are only moved.
 
-A stopped run can leave an unfinished copy: `restore.partial.sqlite3` with its sidecars, or an `aside.partial` without a main file. The command names it, removes it before it copies anything, and counts its size as free.
+A stopped run can leave an unfinished copy: `restore.partial.sqlite3` with its sidecars, or an `aside.partial` without a main file. The command names it, removes it before it copies anything, and counts its size as free. If the live sidecar has other content by now, or is gone, the copy is kept in `set-aside-<n>` instead.
 
 If a copy fails, the command removes it. A preparation that was killed can leave a `.teamup-*` directory in the job directory; the command names it, and it can be removed when no preparation is running.
 

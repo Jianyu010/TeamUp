@@ -497,10 +497,6 @@ class Host:
                     " replayed. To go on, use restore-by-hand"
                 )
                 raise ValueError("the restored database was used without the ledger's decisions")
-            if not published and not self.is_prepared(job):
-                self.prepare_reconciled_database(job, ledger)
-        elif not prepared and not published:
-            self.prepare_restored_database(job, restore)
         settled = published or stale
         # Every look comes before the first change, so that a refusal changes
         # nothing. The main file is linked before a sidecar moves, so that either
@@ -535,6 +531,11 @@ class Host:
                 changes.append((os.unlink, source))
             else:
                 self._refuse_live(suffix)
+        if ledger is not None:
+            if not published and not self.is_prepared(job):
+                self.prepare_reconciled_database(job, ledger)
+        elif not prepared and not published:
+            self.prepare_restored_database(job, restore)
         for change, *paths in changes:
             change(*paths)
         if not published:
@@ -746,6 +747,16 @@ class Host:
         alone = f"{number} {_DISPLACED_NOTHING}\n"
         return recorded == alone or (not displaced_nothing and recorded == f"{number}\n")
 
+    def has_restored_database(self, job: dict) -> bool:
+        """Whether the live database is recorded as restored, and no other file contradicts it."""
+        job_dir = self.config.state_dir / job["job_id"]
+        displaced = job_dir / "displaced.sqlite3"
+        return (
+            self.is_restored_file(job)
+            and entry_mode(job_dir / "restore.sqlite3") is None
+            and not (entry_mode(displaced) is not None and self.config.database.samefile(displaced))
+        )
+
     @staticmethod
     def _refuse_live(suffix: str) -> None:
         LOGGER.error(
@@ -784,8 +795,8 @@ def _publish_symlink(path: Path, target: Path) -> None:
 
 
 def remove_database(path: Path) -> None:
-    """Also the sidecars, which must not stay for the next file of that name."""
-    for suffix in ("", "-wal", "-journal", "-shm"):
+    """Its sidecars go first, so that a stop leaves none of them without it."""
+    for suffix in ("-wal", "-journal", "-shm", ""):
         Path(f"{path}{suffix}").unlink(missing_ok=True)
 
 

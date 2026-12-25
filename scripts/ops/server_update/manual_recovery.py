@@ -21,7 +21,15 @@ from .host import (
     has_content,
     is_snapshot,
 )
-from .split_sets import MAIN, PARTIAL, WRITES, describe_split, split_sets
+from .split_sets import (
+    MAIN,
+    PARTIAL,
+    WRITES,
+    Split,
+    describe_split,
+    is_beginning,
+    split_sets,
+)
 from .worker import Jobs
 
 LOGGER = logging.getLogger(__name__)
@@ -133,10 +141,10 @@ class ManualRecovery:
         self.host.ensure_paths(recovering_database=True)
         self._choose_ledger(ledger, no_ledger)
         files = self._look()
-        split = self._split_sets(files)
+        split = self._split_sets()
         # Without a live database there is still something to restore.
         ready = job["phase"] == "recovery_ready" and files.live
-        self._describe(files)
+        self._describe(files, split)
         describe_split(split, self.directory, self.report)
         described = self._describe_checks()
         if not self.host.is_down():
@@ -154,7 +162,7 @@ class ManualRecovery:
         if self.ledger is not None and not self.host.is_reconciled(job):
             ready = False
         kept = self._keeps_newer_writes(files, keep_live) if restore else False
-        self._describe_plan(files, restore=restore, kept=kept, ready=ready)
+        self._describe_plan(files, split, restore=restore, kept=kept, ready=ready)
         if not apply:
             self.report("Nothing was changed. Run the command again with --apply to do this.")
             return
@@ -177,7 +185,7 @@ class ManualRecovery:
             self._save(phase="recovery_ready")
         self.host.release_recovery_guard(job)
         LOGGER.info("Recovery of server update %s is prepared", job["job_id"])
-        if (left := self._split_sets(self._look())) != split:
+        if (left := self._split_sets()) != split:
             describe_split(left, self.directory, self.report)  # the files have other paths now
         if kept:
             change = "got the ledger's decisions" if replayed else "was not changed"
@@ -315,16 +323,20 @@ class ManualRecovery:
         finished = files.displaced or self.job["phase"] == "recovery_ready"
         return self.host.is_restored_file(self.job, displaced_nothing=not finished)
 
-    def _describe(self, files: _Files) -> None:
+    def _describe(self, files: _Files, split: Split) -> None:
         if files.displaced and (
             not files.same or _has_writes(self.displaced) or files.in_place
         ):
             holder = self.displaced
         else:
             holder = self.live
-        if not files.displaced and _has_writes(self.displaced):
-            self.report(f"Displaced without a main database: {self._names(self.displaced)}")
-            self.report("They can hold the candidate's writes. They stay there.")
+        if split.alone:
+            places = [str(path) for path in split.mains]
+            places += [str(path) for sidecars in split.alone for path in sidecars]
+            self.report(
+                "It is not known which of these files hold the candidate's writes:"
+                f" {', '.join(places)}"
+            )
         elif files.in_place and not files.displaced and self.job.get("restore_database"):
             self.report("The displaced database with the candidate's writes is missing.")
         elif entry_mode(holder) is None:
@@ -341,11 +353,11 @@ class ManualRecovery:
         for left in sorted(self.directory.glob(".teamup-*")):
             self.report(f"Left by a stopped preparation, remove it if none is running: {left}")
 
-    def _split_sets(self, files: _Files) -> list[tuple[Path, list[Path]]]:
-        apart = files.live and files.foreign
-        return split_sets(self.directory, live=self.live, live_apart=apart)
+    def _split_sets(self) -> Split:
+        restored = self.host.has_restored_database(self.job)
+        return split_sets(self.directory, self.live, restored=restored)
 
-    def _describe_plan(self, files: _Files, *, restore: bool, kept: bool, ready: bool) -> None:
+    def _describe_plan(self, files: _Files, split: Split, *, restore: bool, kept: bool, ready: bool) -> None:
         if not restore:
             self.report("The candidate never ran on the database. The database stays as it is.")
         elif kept and not self._is_recorded(files):
@@ -370,7 +382,7 @@ class ManualRecovery:
             self.report("To do: put the verified snapshot in place of the live database.")
             if files.stale:
                 self.report("The live database is that snapshot, but the ledger was not replayed.")
-            elif files.displaced or not files.foreign:
+            elif (files.displaced or files.live and not files.foreign) and not split.alone:
                 self.report(
                     f"The candidate's writes will then be in {self.displaced}, with its sidecars."
                 )
@@ -420,9 +432,17 @@ class ManualRecovery:
     def _temporaries(self) -> list[Path]:
         """What stopped runs left and nobody needs: copies whose original is in place."""
         copies = [_sidecar(self.fresh, suffix) for suffix in ("", *WRITES, "-shm")]
-        if entry_mode(self.partial / MAIN) is None:
+        if entry_mode(self.partial / MAIN) is None and not self._holds_more():
             copies.append(self.partial)
         return [path for path in copies if entry_mode(path) is not None]
+
+    def _holds_more(self) -> bool:
+        """Whether a sidecar in the unfinished copy is not, or no longer, a live one's."""
+        return any(
+            has_content(copy := _sidecar(self.partial / MAIN, suffix))
+            and not is_beginning(copy, _sidecar(self.live, suffix))
+            for suffix in WRITES
+        )
 
     def _unused_name(self) -> Path:
         paths = (self.directory / f"set-aside-{number}" for number in count(1))
@@ -439,6 +459,9 @@ class ManualRecovery:
             # so there is a verified one before the live files change.
             for path in self._temporaries():  # first, because the space check counts on it
                 shutil.rmtree(path) if path == self.partial else os.unlink(path)
+            if entry_mode(self.partial) is not None:  # its originals have changed or are gone
+                os.rename(self.partial, self._unused_name())
+                fsync_directory(self.directory)
             self._prepare()
             if files.foreign:
                 LOGGER.warning("Live database is not known to belong to the displaced files; setting it aside")
