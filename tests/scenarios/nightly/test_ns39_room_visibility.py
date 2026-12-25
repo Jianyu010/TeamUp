@@ -740,6 +740,9 @@ def test_hidden_rooms_in_every_state_leak_nothing_to_any_outsider(ws):
     for member in (lead, m.friend):
         seen = {row["member_id"] for row in world.ok(member, "GET", "/v1/presence")["members"]}
         assert former.member_id not in seen, member.name
+        assert member.member_id in seen
+    own = world.ok(former, "GET", "/v1/presence")["members"]
+    assert {row["member_id"] for row in own} == {former.member_id}
 
     # 3. Every room, for every outsider: the answer for an ID that was never used.
     hidden = [

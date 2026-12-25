@@ -887,7 +887,7 @@ _ROOT_DECIDES = (
 )
 REVIVAL_HISTORIES = {
     "child as a root": (
-        *_CHILD_WITH_EVERYBODY, ("lose_child", ""), *_ROOT_DECIDES,
+        *_CHILD_WITH_EVERYBODY, ("remove_from_child", "erin"), ("lose_child", ""), *_ROOT_DECIDES,
         ("revive_lost_child_as_root", ""), ("grant_by_agent", "carol"),
     ),
     "child under its parent, twice": (
