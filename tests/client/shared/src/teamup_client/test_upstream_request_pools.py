@@ -107,7 +107,7 @@ async def burst(local, upstream, path, count):
     """
     async with asyncio.TaskGroup() as group:
         tasks = [group.create_task(upstream.request("GET", path, "token")) for _ in range(count)]
-        await until(local, lambda: all(task.done() for task in tasks))
+        await all_done(local, tasks)
     return [task.result() for task in tasks]
 
 
@@ -127,6 +127,11 @@ async def until(local, ready):
         assert stuck < 20, f"No new request after {arrived}, and the test still waits"
 
 
+async def all_done(local, tasks):
+    """Wait for the tasks before their group does: with the clock held, no timeout ends them."""
+    await until(local, lambda: all(task.done() for task in tasks))
+
+
 def test_a_stuck_pool_answers_before_the_shortest_caller_gives_up():
     assert _upstream.POOL_WAIT_SECONDS < min(CALL_SECONDS, CONSOLE_REQUEST_SECONDS)
 
@@ -137,13 +142,16 @@ def test_a_moving_queue_is_not_cut_off_at_the_wait_limit():
     async def scenario():
         async with connected() as (local, upstream), asyncio.TaskGroup() as group:
             clock = HeldClock(local)
-            for _ in range(8 * LIMIT):
+            tasks = [
                 group.create_task(upstream.request("GET", "/rooms", "token"))
+                for _ in range(8 * LIMIT)
+            ]
             # The last requests wait through seven turns, 2.8 times the limit in total.
             for turn in range(1, 9):
                 await until(local, lambda turn=turn: len(local.paths) >= turn * LIMIT)
                 await clock.advance(0.4 * _upstream.POOL_WAIT_SECONDS)
                 local.answer_held()
+            await all_done(local, tasks)
         assert len(local.paths) == 8 * LIMIT
 
     asyncio.run(scenario())
@@ -181,13 +189,15 @@ def test_a_request_that_never_gets_a_connection_was_not_sent(
     async def scenario():
         async with connected() as (local, upstream), asyncio.TaskGroup() as group:
             clock = HeldClock(local)
-            for _ in range(LIMIT):
-                group.create_task(upstream.request("GET", "/held", "token"))
+            held = [
+                group.create_task(upstream.request("GET", "/held", "token")) for _ in range(LIMIT)
+            ]
             await until(local, lambda: len(local.paths) == LIMIT)
             late = group.create_task(refused(upstream))
             await clock.advance(_upstream.POOL_WAIT_SECONDS)
             assert late.done(), "The request still waits after the limit"
             local.release.set()
+            await all_done(local, held)
         assert late.result().code == code
         assert isinstance(late.result(), _upstream.NoTurn) == (method == "GET")
         assert local.paths == ["/v1/held"] * LIMIT
@@ -207,6 +217,7 @@ def test_cancelled_requests_free_their_connections():
                 await until(local, lambda: len(local.paths) == LIMIT)
                 for task in tasks:
                     task.cancel()
+                await all_done(local, tasks)
             local.release.set()
             await burst(local, upstream, "/after", 2 * LIMIT)
         assert local.paths.count("/v1/after") == 2 * LIMIT
