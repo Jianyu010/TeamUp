@@ -7,6 +7,7 @@ passes, so that each order of a rejection, a call and the release is made, not m
 """
 
 import asyncio
+import io
 import json
 import select
 import socket
@@ -30,6 +31,49 @@ class Hold:
         self.arrived, self.go = threading.Event(), threading.Event()
         self.taken = False
         self.delivered = None  # Whether the Client got the answer, once that is known.
+
+
+class Wire(io.RawIOBase):
+    """One open connection, whose reads and writes end soon after ``end``.
+
+    Shutting a socket down does not wake another thread's ``recv`` everywhere: on Windows
+    it can wait on. So no wait here is longer than a moment, and then looks at ``ended``.
+    """
+
+    def __init__(self, connection):
+        self.connection = connection
+        self.ended = False
+        connection.settimeout(0.1)
+
+    def __repr__(self):
+        return repr(self.connection)
+
+    def end(self):
+        self.ended = True
+        with suppress(OSError):
+            self.connection.shutdown(socket.SHUT_RDWR)
+
+    def _soon(self, act, data):
+        while not self.ended:
+            with suppress(TimeoutError):
+                return act(data)
+        raise ConnectionError("the door ended this connection")
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        return self._soon(self.connection.recv_into, buffer)
+
+    def sendall(self, data):
+        rest = memoryview(data)
+        while rest:
+            rest = rest[self._soon(self.connection.send, rest):]
+
+    def gone(self):
+        """Whether the other end has closed the connection, as far as it is known now."""
+        ready = select.select([self.connection], [], [], 0)[0]
+        return bool(ready) and not self.connection.recv(1, socket.MSG_PEEK)
 
 
 class Door:
@@ -57,8 +101,7 @@ class Door:
         with self.lock:
             self.closed = True
             for connection in self.sockets:
-                with suppress(OSError):
-                    connection.shutdown(socket.SHUT_RDWR)
+                connection.end()
         for hold in self.holds:
             hold.go.set()
         deadline = time.monotonic() + allow(10)
@@ -72,15 +115,16 @@ class Door:
     def _open(self, connection):
         """Keep a connection where ``close`` finds it; a closed door takes no new one."""
         with connection:
+            wire = Wire(connection)
             with self.lock:
                 if self.closed:
                     raise ConnectionError("the door is closed")
-                self.sockets.add(connection)
+                self.sockets.add(wire)
             try:
-                yield connection
+                yield wire, io.BufferedReader(wire)
             finally:
                 with self.lock:
-                    self.sockets.remove(connection)
+                    self.sockets.remove(wire)
 
     def note(self, event):
         self.events.append(f"{time.monotonic() - self.began:8.3f} s  {event}")
@@ -121,8 +165,8 @@ class Door:
                     )
                     self.threads[-1].start()
 
-    def _serve(self, client):
-        with suppress(OSError), self._open(client), client.makefile("rb") as requests:
+    def _serve(self, connection):
+        with suppress(OSError), self._open(connection) as (client, requests):
             while self._exchange(client, requests):
                 pass
 
@@ -158,7 +202,7 @@ class Door:
         # Only now: the Server closes a connection that stays idle while a request is held.
         # One that is down refuses this, and the Client's connection just ends.
         connection = socket.create_connection(("127.0.0.1", self.port))
-        with self._open(connection) as server, server.makefile("rb") as answers:
+        with self._open(connection) as (server, answers):
             server.sendall(request)
             head, first, headers = self._head(answers)
             if not head:
@@ -173,8 +217,7 @@ class Door:
         delivered = False
         # A Client that gave up on the answer has closed or reset its connection by now.
         with suppress(OSError):
-            gone = select.select([client], [], [], 0)[0] and not client.recv(1, socket.MSG_PEEK)
-            if not gone and (hold is None or not hold.drop):
+            if not client.gone() and (hold is None or not hold.drop):
                 client.sendall(head + body)
                 delivered = True
         self.passed.append((method, path, token, status, delivered))
@@ -239,16 +282,14 @@ class Door:
                 client.sendall(head)
                 while data := answers.read1(65536):
                     client.sendall(data)
-            with suppress(OSError):
-                client.shutdown(socket.SHUT_RDWR)
+            client.end()
 
         copying = threading.Thread(target=copy, daemon=True)
         copying.start()
         with suppress(OSError):
-            while client.recv(65536):
+            while client.read(65536):
                 pass
-        with suppress(OSError):
-            server.shutdown(socket.SHUT_RDWR)
+        server.end()
         copying.join()
 
 
