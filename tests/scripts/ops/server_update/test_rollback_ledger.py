@@ -1218,10 +1218,67 @@ def test_a_copy_of_a_lost_ledger_can_be_named(tmp_path):
     copy = tmp_path / "copy.jsonl"
     shutil.copyfile(site.ledger, copy)
     site.ledger.write_bytes(b"")
-    with pytest.raises(ValueError, match="no longer begins"):
-        site.recover()
+    for apply in (False, True):
+        with pytest.raises(ValueError, match="no longer begins"):
+            site.recover(apply=apply)
     site.recover(ledger=copy)
     assert LEDGER in site.site.live.read_bytes()
+
+
+def test_decisions_of_the_candidate_are_part_of_what_the_ledger_held(every_case, monkeypatch):
+    """The ledger was empty before the update, and is empty again after the stop."""
+
+    def check(folder, by, decided):
+        site = Replay(folder)
+        monkeypatch.setattr(reconciliation, "PROCESSES", site.processes)
+        site.build(_state(wal=False, phase="switching"))
+        site.ledger.write_bytes(b"")
+        empty = reconciliation.describe(site.ledger.resolve())
+        none = {"path": None, "found": False}
+        known = {"ledger": empty} if by == "recorded" else {"ledger": none, "ledgers_seen": [empty]}
+        worker = site.worker()
+        if decided == "before the stop":
+            site.ledger.write_bytes(LEDGER)
+        stop = worker.host.stop
+
+        def stopped():
+            site.ledger.write_bytes(LEDGER)  # at the latest now
+            stop()
+
+        restore = worker.host.restore_recovery_snapshot
+
+        def restored(job):
+            site.ledger.write_bytes(b"")
+            restore(job)
+
+        worker.host.stop, worker.host.restore_recovery_snapshot = stopped, restored
+        worker.host.start = lambda: pytest.fail("started")
+        worker.jobs.save({**worker.jobs.load(), **known, "state": "restarting"})
+        worker.run_pending()
+        assert worker.jobs.load()["state"] == "rollback_failed"
+        assert site.site.guard.exists()
+
+    every_case(
+        check, count=4, by=("recorded", "seen"), decided=("before the stop", "while it stops"),
+    )
+
+
+def test_a_ledger_emptied_before_a_replay_in_a_used_database_is_noticed(tmp_path, monkeypatch):
+    site = Replay(tmp_path)
+    site.build(_state(live="used", displaced=True, restored=True, wal=False))
+    job = {**site.site.saved(), "ledger": reconciliation.describe(site.ledger.resolve())}
+    site.site.worker().jobs.save(job)
+    real = host_module.Host.reconcile_in_place
+
+    def emptied(*arguments):
+        site.ledger.write_bytes(b"")
+        real(*arguments)
+
+    monkeypatch.setattr(host_module.Host, "reconcile_in_place", emptied)
+    with pytest.raises(ValueError, match="no longer begins"):
+        site.recover()
+    assert site.site.guard.exists()
+    assert not site.record.exists()
 
 
 def _state(**changes):

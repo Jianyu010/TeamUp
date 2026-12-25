@@ -184,6 +184,7 @@ If a copy fails, the command removes it. A preparation that was killed can leave
 - the snapshot does not match its recorded digest
 - the state of a file cannot be determined; a failed look is not "absent"
 - the job does not record whether the Server uses a ledger, or records two different ones, and neither `--ledger` nor `--no-ledger` is given
+- the ledger no longer begins with what it held during the update
 - the live database is a used one without a matching record, or the record does not fit the other files
 - there is not enough free space
 
