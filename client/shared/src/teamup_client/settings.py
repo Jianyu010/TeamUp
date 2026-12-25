@@ -5,6 +5,7 @@ import json
 import os
 import signal
 import sqlite3
+import stat
 import sys
 from pathlib import Path
 
@@ -18,13 +19,16 @@ from ._config import (
     require_profile_location,
 )
 from ._connection import TransportError
+from ._local import LocalError, endpoint_in_use
 from .communication import ProviderError
 from .ipc import _expand_home
 
 FORMS = _server_settings.FORMS
-# The desktop ends a `summary` helper after this long, but from Windows it can
-# end only wsl.exe, not this process inside WSL. So the helper has the same limit.
+# The desktop ends a helper that only looks at files after this long, but from
+# Windows it can end only wsl.exe, not this process inside WSL. So the helper has
+# the same limit.
 SUMMARY_SECONDS = 10
+READ_ONLY = {"summary", "missing"}
 
 
 def validate(form: dict, values: dict) -> None:
@@ -48,6 +52,8 @@ async def handle(request: dict, ssh_program: Path) -> dict:
         return {"providers": FORMS}
     if op == "summary":
         return {"destinations": [_summary(path) for path in request["configs"]]}
+    if op == "missing":
+        return _missing(request["config"], request["original"])
     kind = request["provider"]
     form = next((row for row in FORMS if row["id"] == kind), None)
     if not form:
@@ -91,6 +97,43 @@ def _summary(config) -> dict | None:
         return None
 
 
+def _missing(config, original) -> dict:
+    """Whether the profile file of a named connection is proven to be gone (#763).
+
+    Read-only. "Not found" is no proof by itself: a disk that is not connected
+    gives the same answer. The folder that held the profile must answer too.
+    """
+    try:
+        path = _profile_path(config)
+        if _lstat(path) is not None:
+            return {"state": "present"}
+        folder, profiles = path.parent, path.parent.parent
+        # stat follows a link, and raises where it leads to nothing.
+        if _lstat(profiles) is not None:
+            answers = stat.S_ISDIR(os.stat(profiles).st_mode)
+        else:
+            answers = stat.S_ISREG(os.stat(_profile_path(original)).st_mode)
+        if not answers:
+            raise ProviderError("profile_unconfirmed")
+        # create_connection_profile puts the socket beside the profile file. The
+        # lock owner also refuses a folder that is a link or not a folder.
+        running = _lstat(folder) is not None and endpoint_in_use(folder / "client.sock")
+    except (ProviderError, LocalError, OSError, ValueError, TypeError):
+        raise ProviderError("profile_unconfirmed") from None
+    return {"state": "missing", "client_running": running}
+
+
+def _lstat(path: Path):
+    """The entry at ``path``, or None when the system says that there is none.
+
+    Every other failure to look raises.
+    """
+    try:
+        return path.lstat()
+    except FileNotFoundError:
+        return None
+
+
 def _profile_path(config: str) -> Path:
     path = _expand_home(config)
     if not path.is_absolute():
@@ -126,7 +169,7 @@ def main():
         if len(raw) > 65536:
             raise ValueError
         request = json.loads(raw)
-        limited = request["op"] == "summary" and sys.platform != "win32"
+        limited = request["op"] in READ_ONLY and sys.platform != "win32"
         if limited:
             # The default action ends the process even inside a blocked read.
             signal.signal(signal.SIGALRM, signal.SIG_DFL)

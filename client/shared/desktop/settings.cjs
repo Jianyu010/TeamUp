@@ -100,7 +100,7 @@ async function destinationBody(response) {
 
 // Operations share one queue, so a read that the page repeats on its own must
 // not hold up what a person clicks for as long as a connection test may take.
-const helperTimeouts = {summary: 10000, other: 115000};
+const helperTimeouts = {summary: 10000, missing: 10000, other: 115000};
 
 function runHelper(command, request, environment, timeouts = helperTimeouts) {
   return new Promise((resolve, reject) => {
@@ -180,6 +180,17 @@ async function createSettings({base, directory, namespace = "", storage, invoke,
     return record.credential;
   }
 
+  // Whether the profile file of a named connection is gone (#763). The Client's
+  // own helper decides: "present", "missing", "in_use" (gone, but its Client
+  // still runs), "unconfirmed", or "unknown" from a helper that predates the question.
+  async function presence(profile) {
+    const result = await invoke({op: "missing", config: profile.config, original: base});
+    if (result?.state === "present") return "present";
+    if (result?.state === "missing" && typeof result.client_running === "boolean")
+      return result.client_running ? "in_use" : "missing";
+    return result?.error === "invalid_configuration" ? "unknown" : "unconfirmed";
+  }
+
   async function apply(input) {
     if (switching) return {error: "switching"};
     const {op, id} = input;
@@ -222,12 +233,23 @@ async function createSettings({base, directory, namespace = "", storage, invoke,
     let selected = find(id);
     let profiles = catalog.profiles;
     if (op === "remove") {
-      if (!selected || selected === original || !unsupported(selected)) return {error: "invalid_request"};
+      if (!selected || selected === original || (noConnectionTypes && !unsupported(selected))) return {error: "invalid_request"};
+      if (!unsupported(selected)) {
+        const refusal = {present: "profile_present", in_use: "profile_in_use", unconfirmed: "profile_unconfirmed",
+          unknown: "update_required"}[await presence(selected)];
+        if (refusal) return {error: refusal};
+      }
       // Removing the selected record must not leave the catalog pointing at
       // it: the app already runs the original profile in its place. Removing
       // any other record leaves the running profile exactly as it is.
       const active = catalog.active === selected.id ? original.id : catalog.active;
       await persist({...catalog, profiles: profiles.filter(p => p.id !== selected.id), active});
+      if (selected === current) {
+        // The running profile is gone from the list: open the original one.
+        switching = true;
+        setImmediate(restart);
+        return {state: "switching"};
+      }
       return {state: "removed"};
     }
     if (op === "test" || op === "save") {
@@ -287,16 +309,22 @@ async function createSettings({base, directory, namespace = "", storage, invoke,
           id: entry.id, provider: form.id, credential: secret,
         })).toString("base64");
       }
+      // A profile that is gone is created again in a folder of its own, like
+      // that of a new connection, and leaves no "(previous)" record (#763).
+      const found = selected ? await presence(selected) : undefined;
+      if (same && found === "unconfirmed") return {error: "profile_unconfirmed"};
+      const gone = found === "missing" || found === "in_use";
+      const keep = same && !gone;
       if (form.mode === "native") {
-        entry.config = same ? selected.config :
+        entry.config = keep ? selected.config :
           posix.join(posix.dirname(base), "profiles", entry.id.replaceAll("-", "").slice(0, 16), "client.json");
       }
       // Unchanged fields keep the existing profile, so they are only probed (#814).
-      const result = await invoke(same ? {op: "test", provider: form.id, values}
+      const result = await invoke(keep ? {op: "test", provider: form.id, values}
         : {op: "create", provider: form.id, values, config: entry.config});
       if (result.state !== "ready") return result;
       // Preserve the old login, socket and bindings if an edit changes a native destination.
-      if (selected?.mode === "native" && !same) {
+      if (selected?.mode === "native" && !same && !gone) {
         const taken = new Set([...profiles.map(p => p.name), name].map(value => value.toLowerCase()));
         const backup = {...selected};
         for (let i = 1; ; i++) {

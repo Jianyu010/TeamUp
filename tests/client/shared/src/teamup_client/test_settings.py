@@ -20,15 +20,17 @@ import pytest
 from teamup_client import settings
 from teamup_client._config import (
     ConfigError,
+    create_connection_profile,
     create_managed_profile,
     locked_config,
     read_config,
 )
 from teamup_client._connection import SSHProvider, SSHSettings
-from teamup_client._local import endpoint_in_use
+from teamup_client._local import endpoint_in_use, lock_endpoint
 from teamup_client.communication import ProviderError
 
 from tests._env import PROCESS_START_TIMEOUT, minimal_env, short_socket_dir
+from tests._private import private_data_dir
 from tests._source import CLIENT_PYTHONPATH
 
 
@@ -711,11 +713,112 @@ def test_the_helper_reports_fixed_codes_for_setup_refusals(monkeypatch, capsys):
         assert json.loads(capsys.readouterr().out) == {"error": "profile_location_unusable"}
 
 
+# A named connection whose profile file is gone (#763): `missing` decides it.
+def missing(profile, original):
+    try:
+        return call("missing", config=str(profile), original=str(original))
+    except ProviderError as error:
+        return {"error": error.code}
+
+
+GONE = {"state": "missing", "client_running": False}
+UNCONFIRMED = {"error": "profile_unconfirmed"}
+
+
+@pytest.fixture
+def saved_connection():
+    """The paths of a named connection and of the original profile, both published."""
+    with short_socket_dir() as directory:
+        root = private_data_dir(directory)
+        original, profile = root / "client.json", root / "profiles" / "0123456789abcdef" / "client.json"
+        original.write_text("{}", encoding="utf-8")
+        create_connection_profile(profile, "http://127.0.0.1:8765")
+        yield profile, original
+
+
+def test_a_profile_file_counts_as_gone_only_beside_a_folder_that_answers(saved_connection):
+    profile, original = saved_connection
+    folder, profiles = profile.parent, profile.parent.parent
+    assert missing(profile, original) == {"state": "present"}
+    profile.write_bytes(b"not a profile")
+    assert missing(profile, original) == {"state": "present"}
+    profile.unlink()
+    left = folder / "client.sock.rooms.sqlite3"
+    left.write_bytes(b"old messages")
+    assert missing(profile, original) == GONE
+    assert [path.name for path in folder.iterdir()] == [left.name]
+    left.unlink()
+    folder.rmdir()
+    assert missing(profile, original) == GONE
+    # The `profiles` folder is enough without the original profile.
+    original.unlink()
+    assert missing(profile, original) == GONE
+    # Without either, an empty folder can be the place of a disk that is not connected.
+    profiles.rmdir()
+    assert missing(profile, original) == UNCONFIRMED
+    original.mkdir()
+    assert missing(profile, original) == UNCONFIRMED
+    original.rmdir()
+    original.write_text("{}", encoding="utf-8")
+    assert missing(profile, original) == GONE
+    assert sorted(path.name for path in original.parent.iterdir()) == ["client.json"]
+
+
+def test_a_path_that_is_not_a_folder_or_not_absolute_proves_nothing(saved_connection):
+    profile, original = saved_connection
+    profile.unlink()
+    for taken in (profile.parent, profile.parent.parent):
+        taken.rmdir()
+        taken.write_bytes(b"a file")
+        assert missing(profile, original) == UNCONFIRMED
+        taken.unlink()
+    assert missing(profile, original) == GONE
+    assert missing(profile, "relative/client.json") == UNCONFIRMED
+    for config in ("relative/client.json", "~teamup-no-such-user/x/y/client.json", 7, None):
+        assert missing(config, original) == UNCONFIRMED
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX links and permission bits")
+def test_a_link_to_nothing_or_a_closed_folder_proves_nothing(saved_connection):
+    profile, original = saved_connection
+    folder, profiles, nowhere = profile.parent, profile.parent.parent, original.parent / "unmounted"
+    profile.unlink()
+    profile.symlink_to(nowhere)
+    assert missing(profile, original) == {"state": "present"}
+    profile.unlink()
+    for closed in (folder, profiles):
+        closed.chmod(0o600)
+        try:
+            assert missing(profile, original) == UNCONFIRMED
+        finally:
+            closed.chmod(0o700)
+    for link in (folder, profiles):
+        link.rmdir()
+        link.symlink_to(nowhere)
+        assert missing(profile, original) == UNCONFIRMED
+        link.unlink()
+    original.unlink()
+    original.symlink_to(nowhere)
+    assert missing(profile, original) == UNCONFIRMED
+
+
+def test_a_client_that_still_runs_for_a_missing_profile_is_reported(saved_connection):
+    profile, original = saved_connection
+    endpoint = read_config(profile).socket_path
+    profile.unlink()
+    with lock_endpoint(endpoint, remove_stale_socket=False):
+        assert missing(profile, original) == {"state": "missing", "client_running": True}
+    # The lock file that an exited Client leaves is not a running Client.
+    assert endpoint.with_name(endpoint.name + ".lock").exists()
+    assert missing(profile, original) == GONE
+    if sys.platform != "win32":
+        endpoint.with_name(endpoint.name + ".lock").chmod(0o644)
+        assert missing(profile, original) == UNCONFIRMED
+
+
 # Saved connections for the SSH offer (#572): `summary` reports each profile's
 # display-safe destination and nothing else.
 def test_summary_reports_saved_destinations_and_never_a_path_or_a_user(monkeypatch):
-    from teamup_client._config import create_connection_profile
-
     from tests._tls import Authority
 
     with short_socket_dir() as directory:
@@ -807,7 +910,7 @@ def test_a_summary_that_hangs_ends_its_own_process():
     assert (done.returncode, done.stdout) == (-signal.SIGALRM, b"")
 
 
-def test_only_a_summary_runs_under_the_time_limit(monkeypatch, capsys):
+def test_only_an_operation_that_just_looks_runs_under_the_time_limit(monkeypatch, capsys):
     # The others may wait for a Server for longer, and `setup` and `create` publish a file.
     armed = {}
 
@@ -817,11 +920,11 @@ def test_only_a_summary_runs_under_the_time_limit(monkeypatch, capsys):
 
     monkeypatch.setattr(settings, "handle", handle)
     monkeypatch.setattr(sys, "argv", ["settings", "/trusted/ssh.py"])
-    for op in ("summary", "describe", "test", "create", "setup"):
+    for op in ("summary", "missing", "describe", "test", "create", "setup"):
         monkeypatch.setattr(sys, "stdin", type("In", (), {"buffer": io.BytesIO(json.dumps({"op": op}).encode())})())
         settings.main()
     assert armed == {
-        "summary": sys.platform != "win32", "describe": False, "test": False, "create": False, "setup": False,
+        "summary": sys.platform != "win32", "missing": sys.platform != "win32", "describe": False, "test": False, "create": False, "setup": False,
     }
 
 

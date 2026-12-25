@@ -178,3 +178,96 @@ test("a refused select reloads the dialog into the unsupported view", async () =
     await fx.restore();
   }
 });
+
+const FORM = {id: "ssh", mode: "native", label: "SSH", fields: [], help: "Help."};
+const NATIVE = {id: "native-record", name: "Work", provider: "ssh", mode: "native", fields: {}, remembered: false};
+
+// Opens Settings on one saved connection. `answers` gives the host's answer to `remove`.
+async function savedConnection(active, answer) {
+  const fx = documentFixture();
+  fx.controls = fx.nodes.get("profile-inputs");
+  let present = true;
+  globalThis.fetch = async (_path, options) => {
+    const body = JSON.parse(options.body);
+    fx.requests.push(body);
+    if (body.op === "remove") {
+      if (!answer.error) present = false;
+      return Response.json(answer);
+    }
+    return Response.json({providers: [FORM], profiles: present ? [ORIGINAL, NATIVE] : [ORIGINAL],
+      active: present ? active : "default", actions: []});
+  };
+  globalThis.window.confirm = question => { fx.question = question; return fx.confirmed ?? true; };
+  // fieldInput wraps its box in a label; the select gets its value from the form.
+  const {startSettings} = await import(
+    "../../../../../../client/shared/src/teamup_client/console/console-settings.mjs");
+  globalThis.document.createElement = tag => {
+    const el = element(tag);
+    if (tag === "select") el.value = "ssh";
+    return el;
+  };
+  startSettings();
+  fx.nodes.get("open-settings").fire("click");
+  await flush();
+  fx.nodes.get("profile-list").children[1].fire("click");
+  fx.labels = () => fx.nodes.get("profile-actions").children.map(child => child.textContent);
+  fx.remove = async () => {
+    fx.nodes.get("profile-actions").children.find(child => child.textContent === "Remove").fire("click");
+    await flush();
+    await flush();
+    return fx.nodes.get("profile-status");
+  };
+  return fx;
+}
+
+test("a saved connection offers removal and says what stays on the computer", async () => {
+  const fx = await savedConnection("default", {state: "removed"});
+  try {
+    assert.deepEqual(fx.labels(), ["Connect", "Remove", "Test connection", "Save & connect"]);
+    fx.confirmed = false;
+    await fx.remove();
+    assert.equal(fx.requests.some(body => body.op === "remove"), false);
+    assert.match(fx.question, /only if its profile file is gone.*old messages, are not deleted/);
+    fx.confirmed = true;
+    const status = await fx.remove();
+    assert.deepEqual(fx.requests.filter(body => body.op === "remove"), [{id: "native-record", op: "remove"}]);
+    assert.equal(fx.nodes.get("profile-list").children.length, 1);
+    assert.equal(status.textContent, "Connection removed. Other files it left on this computer were not deleted.");
+    assert.equal(status.dataset.error, "false");
+    // The original profile and a new connection have nothing to remove.
+    assert.equal(fx.labels().includes("Remove"), false);
+    fx.nodes.get("add-profile").fire("click");
+    assert.deepEqual(fx.labels(), ["Test connection", "Save & connect"]);
+  } finally {
+    await fx.restore();
+  }
+});
+
+test("each refused removal says what to do and keeps the connection", async () => {
+  for (const [error, words] of [
+    ["profile_present", /still on this computer/], ["profile_unconfirmed", /Connect the disk/],
+    ["profile_in_use", /Restart this computer, then remove/], ["update_required", /Update the TeamUp Client runtime/],
+  ]) {
+    const fx = await savedConnection("native-record", {error});
+    try {
+      const status = await fx.remove();
+      assert.match(status.textContent, words);
+      assert.equal(status.dataset.error, "true");
+      assert.equal(fx.nodes.get("profile-list").children.length, 2);
+    } finally {
+      await fx.restore();
+    }
+  }
+});
+
+test("removing the current connection waits for the original profile to open", async () => {
+  const fx = await savedConnection("native-record", {state: "switching"});
+  try {
+    const lists = () => fx.requests.filter(body => body.op === "list").length;
+    const before = lists();
+    assert.equal((await fx.remove()).textContent, "Connection removed. Opening the original profile…");
+    assert.equal(lists(), before);
+  } finally {
+    await fx.restore();
+  }
+});

@@ -16,6 +16,9 @@ const messages = {
   profile_exists: "A TeamUp profile already exists on this computer. Choose Try again to use it.",
   client_running: "TeamUp is still running in the background from an earlier setup, so it cannot connect yet. Restart this computer, then open TeamUp and connect again.",
   profile_location_unusable: "TeamUp cannot use the place where it keeps its profile on this computer. Ask the person who set up TeamUp here to check that folder, then try again.",
+  profile_present: "This connection's profile is still on this computer, so it stays in the list. Remove is only for a connection whose profile file is gone.",
+  profile_unconfirmed: "TeamUp cannot tell whether this connection's profile is gone. Connect the disk that holds it, or restore access to its folder, then try again.",
+  profile_in_use: "The profile is gone, but its TeamUp Client is still running in the background. Restart this computer, then remove the connection again.",
   update_required: "Update the TeamUp Client runtime, then try again.",
   switching: "TeamUp is already opening a connection.",
 };
@@ -352,6 +355,22 @@ export function startSettings() {
     });
   }
 
+  // A saved connection can go only when its profile file is gone (#763). The
+  // host decides that when asked, so the list needs no look at every file.
+  function removeMissingButton(profile) {
+    return button("Remove", () => {
+      if (!window.confirm("Remove this connection from the list? This works only if its profile file is gone. " +
+          "Other files it left on this computer, which can include old messages, are not deleted.")) return;
+      void run(async () => {
+        const result = await request("remove", {id: profile.id});
+        if (result.state === "switching") return showStatus("Connection removed. Opening the original profile…");
+        data = undefined;
+        await reload();
+        showStatus("Connection removed. Other files it left on this computer were not deleted.");
+      }, "Removing connection…");
+    });
+  }
+
   async function reload() {
     data = await request("list");
     populate(false);
@@ -416,6 +435,7 @@ export function startSettings() {
     provider.onchange = render;
     render();
     if (profile && !active) actions.append(switchButton(profile));
+    if (profile) actions.append(removeMissingButton(profile));
     actions.append(button("Test connection", () => submit("test")));
     const save = button("Save & connect", () => {}, true);
     save.type = "submit";
