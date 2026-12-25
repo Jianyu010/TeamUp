@@ -1,6 +1,9 @@
 import asyncio
+import builtins
 import io
 import json
+import os
+import ssl
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -10,7 +13,7 @@ from unittest.mock import patch
 import httpx
 import pytest
 from teamup_client import settings
-from teamup_client._config import ConfigError, read_config
+from teamup_client._config import ConfigError, private_socket_directory, read_config
 from teamup_client._connection import SSHProvider, SSHSettings
 from teamup_client.communication import ProviderError
 
@@ -266,6 +269,120 @@ def test_setup_refuses_a_path_that_cannot_hold_the_private_sockets_before_probin
         assert list(Path(directory).iterdir()) == []
 
 
+def test_first_run_refuses_a_place_where_the_profile_cannot_be_created_before_probing():
+    # Test and Connect give the same answer, ask no server and create nothing
+    # (#810). On native Windows every absolute path is already refused with this
+    # code for its colon, so the permission cases say something on POSIX only.
+    values = {"url": "http://127.0.0.1:8765"}
+    with short_socket_dir() as directory, patch("teamup_client._server_settings._probe") as probe:
+        locked = Path(directory) / "locked"
+        locked.mkdir()
+        (locked / "inside").mkdir()
+        unsearchable = Path(directory) / "unsearchable"
+        (unsearchable / "inside").mkdir(parents=True)
+        (Path(directory) / "file").write_bytes(b"mine")
+        targets = [
+            locked / "client.json",
+            locked / "missing" / "deeper" / "client.json",
+            unsearchable / "inside" / "client.json",
+            Path(directory) / "file" / "client.json",
+            Path(directory) / "file" / "missing" / "client.json",
+        ]
+        if sys.platform != "win32":
+            dangling = Path(directory) / "dangling"
+            dangling.symlink_to(Path(directory) / "nowhere")
+            targets.append(dangling / "client.json")
+        locked.chmod(0o500)
+        unsearchable.chmod(0o600)
+        try:
+            for target in targets:
+                for op in ("setup", "test"):
+                    with pytest.raises(ProviderError) as refusal:
+                        call(op, "http", values=values, config=str(target), first_run=True)
+                    assert (target, op, refusal.value.code) == (target, op, "profile_location_unusable")
+            probe.assert_not_called()
+        finally:
+            locked.chmod(0o700)
+            unsearchable.chmod(0o700)
+        if sys.platform != "win32":
+            # The folder is fine, but the socket directory left there by an
+            # earlier profile is not writable.
+            target = Path(directory) / "client.json"
+            sockets = private_socket_directory(target)
+            sockets.mkdir(mode=0o500)
+            for op in ("setup", "test"):
+                with pytest.raises(ProviderError, match="profile_location_unusable"):
+                    call(op, "http", values=values, config=str(target), first_run=True)
+            probe.assert_not_called()
+            assert not target.exists()
+        assert [path.name for path in locked.iterdir()] == ["inside"]
+        assert (Path(directory) / "file").read_bytes() == b"mine"
+        assert not (Path(directory) / "nowhere").exists()
+        if sys.platform != "win32":
+            # The same place works once it is writable, missing folders included.
+            target = locked / "missing" / "deeper" / "client.json"
+            assert call("test", "http", values=values, config=str(target), first_run=True) == {"state": "ready"}
+            assert not (locked / "missing").exists()
+            assert call("setup", "http", values=values, config=str(target)) == {"state": "ready"}
+            assert target.exists()
+
+
+def test_a_publication_that_the_system_refuses_is_an_unusable_location():
+    # What the permission check cannot foresee: the place changes during the
+    # probe, or the write itself fails, as on a full disk (#810).
+    values = {"url": "http://127.0.0.1:8765"}
+    with short_socket_dir() as directory:
+        parent = Path(directory) / "profile"
+        target = parent / "client.json"
+
+        async def taken(origin, ca):
+            parent.write_bytes(b"not a directory")
+
+        with patch("teamup_client._server_settings._probe", taken), pytest.raises(ProviderError) as refusal:
+            call("setup", "http", values=values, config=str(target))
+        assert refusal.value.code == "profile_location_unusable"
+        parent.unlink(missing_ok=True)
+        with (
+            patch("teamup_client._server_settings._probe"),
+            patch("teamup_client._config.NamedTemporaryFile", side_effect=OSError(28, "No space left on device")),
+            pytest.raises(ProviderError) as refusal,
+        ):
+            call("setup", "http", values=values, config=str(target))
+        assert refusal.value.code == "profile_location_unusable"
+        assert not target.exists()
+
+
+def test_a_profile_path_that_is_not_absolute_is_refused_and_writes_nothing(monkeypatch, capsys):
+    # A `~name` that names nobody stays as typed, so it is not absolute. It used
+    # to end the helper with a traceback, and `create` used to publish a relative
+    # path below the helper's working directory (#810).
+    import io
+    import json
+
+    monkeypatch.setattr(sys, "argv", ["settings", "/trusted/ssh.py"])
+    monkeypatch.setattr(settings.os, "umask", lambda mask: mask)
+    # Windows guesses the home of another name from these.
+    monkeypatch.delenv("USERPROFILE", raising=False)
+    monkeypatch.delenv("HOMEPATH", raising=False)
+    with short_socket_dir() as directory, patch("teamup_client._server_settings._probe") as probe:
+        monkeypatch.chdir(directory)
+        try:
+            # The last name cannot be encoded, so looking it up fails with a ValueError.
+            for config in ("~teamup-no-such-user/client.json", "relative/client.json", "~\ud800/client.json"):
+                for op in ("test", "create", "setup"):
+                    request = {"op": op, "provider": "http", "values": {"url": "http://127.0.0.1:8765"},
+                               "config": config, "first_run": True}
+                    raw = json.dumps(request).encode()
+                    monkeypatch.setattr(sys, "stdin", type("Input", (), {"buffer": io.BytesIO(raw)})())
+                    settings.main()
+                    assert json.loads(capsys.readouterr().out) == {"error": "invalid_configuration"}, (config, op)
+            assert list(Path(directory).iterdir()) == []
+        finally:
+            # Windows cannot remove the directory a process works in.
+            monkeypatch.undo()
+        probe.assert_not_called()
+
+
 def test_a_first_run_test_reports_an_existing_profile_and_an_ordinary_test_does_not_look():
     with short_socket_dir() as directory, patch("teamup_client._server_settings._probe") as probe:
         target = Path(directory) / "client.json"
@@ -279,6 +396,9 @@ def test_a_first_run_test_reports_an_existing_profile_and_an_ordinary_test_does_
         # A test from Settings names no profile path and only probes.
         assert call("test", "http", values=values) == {"state": "ready"}
         probe.assert_called_once()
+        # Only the literal true marks a first-run test.
+        for marker in (1, "true", False, None):
+            assert call("test", "http", values=values, config=str(target), first_run=marker) == {"state": "ready"}
         assert target.read_bytes() == b'{"mine": true}'
 
 
@@ -327,7 +447,6 @@ def test_setup_refuses_a_relative_path_a_shared_socket_directory_and_a_running_c
     import socket
     import subprocess
 
-    from teamup_client._config import private_socket_directory
 
     with short_socket_dir() as directory, patch("teamup_client._server_settings._probe") as probe:
         target = Path(directory) / "client.json"
@@ -484,6 +603,112 @@ def test_the_helper_reports_fixed_codes_for_setup_refusals(monkeypatch, capsys):
         monkeypatch.setattr(sys, "stdin", type("Input", (), {"buffer": io.BytesIO(json.dumps(request).encode())})())
         settings.main()
         assert json.loads(capsys.readouterr().out) == {"error": "profile_location_unusable"}
+
+
+# Saved connections for the SSH offer (#572): `summary` reports each profile's
+# display-safe destination and nothing else.
+def test_summary_reports_saved_destinations_and_never_a_path_or_a_user(monkeypatch):
+    from teamup_client._config import create_connection_profile
+
+    from tests._tls import Authority
+
+    with short_socket_dir() as directory:
+        root = Path(directory).resolve()
+        key = root / "id_test"
+        key.write_text("not a real key\n", encoding="utf-8")
+        ca = Authority(root, "ca").ca_file
+
+        def saved(name, *arguments):
+            path = root / name / "client.json"
+            create_connection_profile(path, *arguments)
+            return path
+
+        https = saved("a", "https://team.example.com:8443", None, str(ca))
+        local = saved("b", "http://127.0.0.1:8765", None, None)
+        broken = root / "broken.json"
+        broken.write_text("{", encoding="utf-8")
+        broken.chmod(0o600)
+        profiles = {https: {"transport": "https", "origin": "https://team.example.com:8443"},
+                    local: {"transport": "http", "origin": "http://127.0.0.1:8765"}, broken: None}
+        if sys.platform != "win32":
+            # A managed SSH profile forwards to a Unix socket, which native Windows does not offer.
+            ssh = saved(
+                "s", "http://127.0.0.1:8765",
+                {"host": "deploy@team-server", "remote_port": 8765, "ssh_port": 2222, "identity_file": str(key)}, None,
+            )
+            profiles[ssh] = {"transport": "ssh", "host": "team-server", "port": 8765}
+        before = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in profiles}
+        listing = sorted(str(path) for path in root.rglob("*"))
+        # The certificate and key files are never opened, by Python or by OpenSSL.
+        opened = []
+
+        def guard(owner, name):
+            real = getattr(owner, name)
+
+            def guarded(*arguments, **options):
+                for value in (*arguments, *options.values()):
+                    if isinstance(value, (str, os.PathLike)) and Path(value).name in {ca.name, key.name}:
+                        opened.append(name)
+                        raise PermissionError(name)
+                return real(*arguments, **options)
+
+            monkeypatch.setattr(owner, name, guarded)
+
+        for owner, name in (
+            (builtins, "open"), (io, "open"), (os, "open"), (ssl.SSLContext, "load_verify_locations"),
+        ):
+            guard(owner, name)
+        for name in ("HOME", "USERPROFILE"):
+            monkeypatch.setenv(name, str(root))
+
+        answer = call("summary", configs=[
+            *map(str, profiles), str(root / "absent.json"), "relative/client.json", "~/b/client.json", 7,
+        ])
+        assert opened == []
+        assert answer == {"destinations": [*profiles.values(), None, None, profiles[local], None]}
+        text = str(answer)
+        for private in (str(root), "deploy", "2222", "id_test", "ca.pem", "client.sock"):
+            assert private not in text
+        # Read-only: no file is changed, created or removed.
+        assert {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in before} == before
+        assert sorted(str(path) for path in root.rglob("*")) == listing
+
+
+def test_summary_needs_no_provider_and_refuses_a_malformed_request(monkeypatch, capsys):
+    import io
+    import json
+
+    assert asyncio.run(settings.handle({"op": "summary", "configs": []}, Path("/trusted/ssh.py"))) == {
+        "destinations": [],
+    }
+    for request in ({"op": "summary"}, {"op": "summary", "configs": 3}):
+        monkeypatch.setattr(sys, "argv", ["settings", "/trusted/ssh.py"])
+        monkeypatch.setattr(sys, "stdin", type("In", (), {"buffer": io.BytesIO(json.dumps(request).encode())})())
+        settings.main()
+        assert json.loads(capsys.readouterr().out) == {"error": "invalid_configuration"}
+
+
+@pytest.mark.parametrize(
+    "problem,code",
+    [
+        (httpx.ConnectError("refused"), "connection_failed"),
+        (httpx.ConnectTimeout("timed out"), "connection_failed"),
+        (httpx.ReadTimeout("timed out"), "connection_failed"),
+        (OSError("unreachable"), "connection_failed"),
+        (ValueError("not JSON"), "server_unavailable"),
+    ],
+)
+def test_a_direct_probe_that_gets_no_answer_reports_its_class(problem, code):
+    with (
+        patch.object(httpx.AsyncClient, "get", side_effect=problem),
+        pytest.raises(ProviderError, match=code),
+    ):
+        call("test", "https", values={"url": "https://test.example"})
+    with (
+        patch.object(httpx.AsyncClient, "get", side_effect=problem),
+        pytest.raises(ProviderError, match=code),
+    ):
+        call("test", "http", values={"url": "http://127.0.0.1:8765"})
 
 
 FILE_FIELDS = {

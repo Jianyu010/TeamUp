@@ -112,6 +112,28 @@ TeamUp account login is the only entry point for members using direct HTTPS. Mem
 
 Follow the same `login`, `serve`, and local MCP setup steps afterward.
 
+## When the connection fails
+
+The desktop app says which check failed and keeps showing the HTTPS address it tried. The full message appears under the Live status; Settings and the sign-in form show a shorter line for the same check.
+
+| What the app says | What it means | What to do |
+| --- | --- | --- |
+| TeamUp could not reach the address | TeamUp could not complete the connection: the name did not resolve, the connection was refused, timed out or broke off, or the port does not speak TLS. | Check your network or VPN and try again. If it keeps failing, ask the administrator whether the address and port are still right. |
+| TeamUp could not confirm that the address is your team's Server | The Server's certificate could not be verified, so TeamUp sent nothing. This happens when your team uses a private CA and the connection has no CA file or the wrong one, when the certificate has expired or was issued for another name, and also on a guest network, behind a network sign-in page, or behind a security proxy that intercepts TLS. | Try another network. If it still fails, ask the administrator. Use only the CA certificate file the administrator gave you, in the connection's **Custom CA certificate path**. Do not install or trust a certificate that a network or a web page offers you. |
+| The address did not give a usable TeamUp answer | The connection worked and the certificate was verified, but the answer was not one TeamUp can use: the Server is down, restarting or has a problem, or the address belongs to another service. | Try again later, or ask the administrator. |
+| Wrong username or password | The TeamUp Server was reached and refused the sign-in. | Check your TeamUp username and password. This is not a network problem. |
+
+### Switching to a saved SSH connection
+
+If this computer already has an SSH connection saved in TeamUp, for example from before your team moved to HTTPS, the app offers **Switch this window to "{name}" (SSH)** next to the failure message. Nothing switches on its own.
+
+- Only the window switches. Agents that are connected through the HTTPS connection stay on it and reconnect when it works again.
+- The SSH connection checks the Server's host key as usual and uses its own TeamUp sign-in. It asks for your username and password unless you saved a sign-in for that connection. A password saved for the HTTPS connection is never used for it.
+- TeamUp cannot check whether the SSH connection leads to the same TeamUp Server. If you have connections for more than one team, check the name before you switch.
+- The HTTPS connection, its sign-in and its saved data stay as they are. To go back, open **Settings**, choose the HTTPS connection and select **Connect**.
+
+Without a saved SSH connection the app shows the failure message and **Open Settings**. The [Local Client Console contract](client-console.md#direct-connection-failures-and-the-saved-ssh-connection-572) defines the codes behind these messages.
+
 ## Verification and remaining work
 
 Automated acceptance testing runs Caddy on loopback with a temporary private CA and a `localhost` certificate. Supply the Caddy binary through `TEAMUP_CADDY_BIN` or `PATH`, then run `uv run --no-sync pytest tests/integration/test_https_proxy.py`. The suite covers the following behavior.

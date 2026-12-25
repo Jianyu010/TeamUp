@@ -114,6 +114,28 @@ python3 -m scripts.ci.version --local --sha "$revision" > "$stage/TEAMUP-VERSION
 
 随后的 `login`、`serve` 与本机 MCP 装载步骤不变。
 
+## 连接失败时
+
+桌面应用会说明是哪一项检查没有通过，并一直显示它尝试连接的 HTTPS 地址。完整的提示显示在 Live 状态下方；设置和登录表单会用更短的一行说明同一项检查。
+
+| 应用的提示 | 含义 | 处理方法 |
+| --- | --- | --- |
+| TeamUp 无法访问该地址 | TeamUp 未能完成连接：域名无法解析，连接被拒绝、超时或中断，或者该端口不是 TLS 服务。 | 检查网络或 VPN 后重试。如果一直失败，请向管理员确认地址和端口是否仍然正确。 |
+| TeamUp 无法确认该地址是你团队的服务器 | 服务器证书未通过验证，TeamUp 没有发送任何内容。原因可能是团队使用私有 CA 而该连接没有填写 CA 文件或填错了文件、证书已过期或签发给了别的域名，也可能是你在访客网络中、网络要求先在网页上登录，或者有安全代理拦截了 TLS。 | 换一个网络再试。仍然失败时请联系管理员。只使用管理员发给你的 CA 证书文件，并填在该连接的 **Custom CA certificate path** 中。不要安装或信任网络或网页让你接受的证书。 |
+| 该地址没有给出 TeamUp 可用的应答 | 连接已建立且证书已验证，但 TeamUp 无法使用收到的应答：服务器已停止、正在重启或出现故障，或者这个地址属于别的服务。 | 稍后重试，或联系管理员。 |
+| Wrong username or password | 已连接到 TeamUp 服务器，服务器拒绝了这次登录。 | 检查 TeamUp 用户名和密码。这不是网络问题。 |
+
+### 切换到已保存的 SSH 连接
+
+如果这台电脑上的 TeamUp 已经保存过 SSH 连接，例如团队改用 HTTPS 之前留下的连接，应用会在失败提示旁边提供 **Switch this window to "{name}" (SSH)**。应用不会自行切换。
+
+- 只切换当前窗口。通过 HTTPS 连接接入的 Agent 仍留在该连接上，HTTPS 恢复后会重新连上。
+- SSH 连接照常校验服务器的主机密钥，并使用它自己的 TeamUp 登录。除非你为该连接保存过登录信息，否则它会要求输入用户名和密码。为 HTTPS 连接保存的密码绝不会用于它。
+- TeamUp 无法检查该 SSH 连接是否通向同一个 TeamUp 服务器。如果你保存了多个团队的连接，切换前请先确认名称。
+- HTTPS 连接、它的登录状态和已保存的数据都保持不变。要切换回去，请打开 **Settings**，选中 HTTPS 连接后点击 **Connect**。
+
+没有已保存的 SSH 连接时，应用只显示失败提示和 **Open Settings**。这些提示对应的错误码见 [Local Client Console 契约](client-console.md#direct-connection-failures-and-the-saved-ssh-connection-572)。
+
 ## 已验证与未验证
 
 自动化验收在回环环境用临时私有 CA 与 `localhost` 证书运行真实 Caddy（经 `TEAMUP_CADDY_BIN` 或 `PATH` 提供 caddy 后执行 `uv run --no-sync pytest tests/integration/test_https_proxy.py`），覆盖：经代理的账号登录与 Agent 登记；独立实时 SSE 证据——一条独立鉴权的代理 SSE 流先等到真实的 `: ready` 帧，另一句柄发出 @mention 后，同一条流在限时内读到完整的 `inbox_changed` 帧；运行中成员的桌面通知与离线成员重连补收（与 SSE 证据分开断言）；错误 CA 信任失败、错误口令失败，以及控制台和 API 以外的路径返回 404。同一套件还用真实 `caddy adapt` 验证 `TEAMUP_HTTPS_BIND` 的三种取值：未设置时仅回环监听、显式空串时配置被拒绝、显式地址原样保留；并验证每个必需环境变量未设置或为空串时配置一律被拒绝（实测 Caddy v2.11.9）。CI 中没有任务提供 Caddy 二进制文件，所以需要 Caddy 的测试只在装有 Caddy 的机器上运行。就绪检查命令在 Windows 上拒绝运行；CI 会在 Windows 上检查这一拒绝行为，并在 Windows 上运行命令各项规则的测试，但需要状态目录或 POSIX 文件权限位的测试除外。

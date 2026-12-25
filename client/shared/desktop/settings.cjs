@@ -16,6 +16,8 @@ const destinationReasons = new Set(["setup_required", "client_unavailable", "una
 const sshHost = /^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,254}$/;
 const originShape = /^(https?):\/\/(\[[0-9a-fA-F:.]+\]|[^\s/?#\\@:[\]]+)(?::([1-9][0-9]{0,4}))?$/;
 const loopbackHost = /^(localhost|127(?:\.(?:25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])){3}|\[::1\])$/;
+// Why a direct HTTPS or loopback HTTP origin could not be used (#572).
+const directFailures = new Set(["connection_failed", "certificate_untrusted", "server_unavailable"]);
 
 function displayText(value) {
   return typeof value === "string" && value.length > 0 && value.length <= 300 &&
@@ -74,7 +76,11 @@ async function destinationAnswer(name, read) {
       if (answer.status === 200 && answer.unreadable) reason = "invalid";
       else if (answer.status === 200 && body && typeof body === "object" && Object.hasOwn(body, "destination")) {
         const destination = destinationView(body.destination);
-        if (destination) return {profile_name: profileName, destination};
+        if (destination) {
+          const direct = destination.transport !== "ssh" && !destination.private_socket;
+          return {profile_name: profileName, destination,
+            ...(direct && directFailures.has(body.failure) ? {failure: body.failure} : {})};
+        }
         reason = "invalid";
       } else reason = "unsupported";
     } else if ([401, 403].includes(answer?.status)) reason = "unauthorized";
@@ -92,10 +98,15 @@ async function destinationBody(response) {
   return {status: response.status, unreadable: true};
 }
 
-function runHelper(command, request, environment) {
+// Operations share one queue, so a read that the page repeats on its own must
+// not hold up what a person clicks for as long as a connection test may take.
+const helperTimeouts = {summary: 10000, other: 115000};
+
+function runHelper(command, request, environment, timeouts = helperTimeouts) {
   return new Promise((resolve, reject) => {
     const child = spawn(command[0], command.slice(1), {
-      windowsHide: true, stdio: ["pipe", "pipe", "ignore"], timeout: 115000,
+      windowsHide: true, stdio: ["pipe", "pipe", "ignore"],
+      timeout: timeouts[request.op] ?? timeouts.other,
       env: environment ?? {...process.env, PATH: [join(homedir(), ".local/bin"), process.env.PATH].join(delimiter)},
     });
     let result = "";
@@ -184,6 +195,28 @@ async function createSettings({base, directory, namespace = "", storage, invoke,
       const supported = (providers ?? []).filter(p => p.mode === "native");
       return {providers: supported, profiles: [original, ...catalog.profiles].map(publicProfile),
         active: current.id, actions: Object.keys(actions), noConnectionTypes};
+    }
+    if (op === "alternatives") {
+      // Saved connections other than the running one, for the SSH offer
+      // (#572). The Client's own summary says what each profile file is; the
+      // answer carries a name and a transport, never fields or a path.
+      // The helper reads at most 65536 bytes, so entries beyond that are not offered.
+      let room = 60000;
+      const others = noConnectionTypes ? [] :
+        [original, ...catalog.profiles].filter(p => p !== current && !unsupported(p) && typeof p.config === "string" &&
+          (room -= Buffer.byteLength(JSON.stringify(p.config)) + 1) >= 0);
+      if (!others.length) return {alternatives: []};
+      // A helper that cannot run rejects, which `handle` answers as an error.
+      const result = await invoke({op: "summary", configs: others.map(p => p.config)});
+      // How a helper that predates the operation refuses it.
+      if (result?.error === "invalid_configuration") return {alternatives: []};
+      const destinations = result?.destinations;
+      if (!Array.isArray(destinations) || destinations.length !== others.length) return {error: "unavailable"};
+      return {alternatives: others.flatMap(({id, name}, index) => {
+        const transport = destinationView(destinations[index])?.transport;
+        const shown = profileDisplayName(name);
+        return transport && shown ? [{id, name: shown, transport}] : [];
+      })};
     }
     if (Object.hasOwn(actions, op)) return (await actions[op]()) ?? {state: "done"};
     let selected = find(id);
@@ -304,4 +337,4 @@ async function createSettings({base, directory, namespace = "", storage, invoke,
   };
 }
 
-module.exports = {createSettings, runHelper, destinationView, destinationAnswer};
+module.exports = {createSettings, runHelper, helperTimeouts, destinationView, destinationAnswer};

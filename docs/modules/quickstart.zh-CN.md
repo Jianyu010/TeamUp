@@ -27,7 +27,7 @@ uv run --no-sync pytest -q tests/integration/test_loop.py
 uv run --no-sync teamup-server --db /private/path/teamup.db
 ```
 
-LAN 上用 `--host` 绑定内网地址，并提供 `--tls-cert` 和 `--tls-key`，或让同机反向代理终止 TLS。向开发者分发 HTTPS 地址及各自的登记密钥。自建 CA 通过 Client 的 `ca_file` 配置。
+LAN 上用 `--host` 绑定内网地址，并提供 `--tls-cert` 和 `--tls-key`，或让同机反向代理终止 TLS。反向代理与 Server 之间的连接空闲最多 2 秒后就不能再复用，与 Client 之间的空闲连接则至少要保持 5 秒；`deploy/Caddyfile` 已经满足，使用其他代理时请按[空闲连接规则](client-server-v1.md#idle-connections-724)自行设置这两个限制。向开发者分发 HTTPS 地址及各自的登记密钥。自建 CA 通过 Client 的 `ca_file` 配置。
 
 ## 启动 Client
 
