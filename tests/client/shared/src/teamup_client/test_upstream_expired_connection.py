@@ -4,6 +4,7 @@ Contract: docs/modules/client-server-v1.md, "Idle connections".
 """
 
 import asyncio
+import sys
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
@@ -231,3 +232,37 @@ def test_a_connection_within_the_idle_limit_is_still_reused(clock):
         assert (local.opened, len(local.received)) == (1, 5)
 
     asyncio.run(scenario())
+
+
+def test_httpcore_still_calls_the_methods_the_client_overrides(monkeypatch):
+    """A later httpcore that stops calling one would silently undo #845 or #846."""
+    called = set()
+    overrides = [
+        (_upstream._Pool, "create_connection"),
+        (_upstream._Connection, "has_expired"),
+        (_upstream._Connection, "handle_async_request"),
+        (_upstream._Network, "connect_tcp"),
+    ]
+
+    def record(owner, name):
+        original = getattr(owner, name)
+
+        def recorded(self, *args, **options):
+            # The Client's own call of has_expired says nothing about httpcore.
+            if sys._getframe(1).f_globals["__name__"].startswith("httpcore."):
+                called.add(name)
+            return original(self, *args, **options)
+
+        monkeypatch.setattr(owner, name, recorded)
+
+    for owner, name in overrides:
+        record(owner, name)
+
+    async def scenario():
+        async with connected() as (_, upstream):
+            for _ in range(2):
+                await upstream.request("GET", "/rooms", "token")
+
+    asyncio.run(scenario())
+    missing = [name for _, name in overrides if name not in called]
+    assert not missing, f"httpcore no longer calls {missing}; review teamup_client._upstream"
