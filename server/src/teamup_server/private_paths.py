@@ -157,6 +157,11 @@ def _acl_entries(raw: bytes) -> list[tuple[int, int, int, bytes]]:
 # Rights that let their holder replace a folder or what it holds: add a file,
 # add a subfolder, delete a child, delete, change the entries, take ownership.
 _DANGEROUS_ACCESS = 0x2 | 0x4 | 0x40 | 0x10000 | 0x40000 | 0x80000
+# The root of a drive is held to fewer of them (#767): delete a child, change
+# the entries, take ownership. Windows gives ordinary users the right to add
+# to a default root, which cannot replace a folder that is already there, and
+# the root of a volume cannot itself be deleted or renamed.
+_ROOT_DANGEROUS_ACCESS = 0x40 | 0x40000 | 0x80000
 # What Windows turns each generic right into when it checks access to a file
 # or folder: read, write, execute, all.
 _GENERIC_FILE_RIGHTS = (
@@ -193,11 +198,14 @@ def _file_rights(mask: int) -> int:
 
 
 def _require_parent_acl(
-    entries: list[tuple[int, int, int, bytes]], account: bytes = b""
+    entries: list[tuple[int, int, int, bytes]],
+    account: bytes = b"",
+    refused: int = _DANGEROUS_ACCESS,
 ) -> None:
     """Refuse a parent folder that an account outside the trusted ones may change.
 
-    ``account`` is the SID the process runs as. Each entry is judged alone. A
+    ``account`` is the SID the process runs as, and ``refused`` the rights that
+    count as changing the folder. Each entry is judged alone. A
     condition is not evaluated, so a conditional grant counts as a grant, and a
     deny entry never excuses one. An inherit-only entry counts too: it applies
     to folders created here later. An entry of a type this module does not know
@@ -208,7 +216,7 @@ def _require_parent_acl(
             if (
                 sid != account
                 and sid not in _TRUSTED_SIDS
-                and _file_rights(mask) & _DANGEROUS_ACCESS
+                and _file_rights(mask) & refused
             ):
                 raise PrivatePathError("private_path_acl_unsafe", account=sid)
         elif kind not in _NOT_GRANTING_ACE_TYPES:
@@ -230,16 +238,27 @@ def _check_ancestry(path: PurePath, security, account: bytes) -> None:
 
     ``security`` gives the owner and the entries of a folder, and ``account``
     is the SID the process runs as. A refusal records the folder it is about.
+
+    The walk ends with the root of the drive, which is inspected too, by the
+    rule for a root (#767). A path that is not absolute ends at a folder that
+    is not a root, and that folder is not inspected.
     """
     parent = path.parent
-    while parent != parent.parent:
+    while True:
+        is_root = parent == parent.parent
+        if is_root and not parent.root:
+            return
         try:
             owner, entries = security(parent)
-            _require_parent_acl(entries, account)
+            _require_parent_acl(
+                entries, account, _ROOT_DANGEROUS_ACCESS if is_root else _DANGEROUS_ACCESS
+            )
             _require_parent_owner(owner, account)
         except PrivatePathError as failure:
             failure.folder = str(parent)
             raise
+        if is_root:
+            return
         parent = parent.parent
 
 

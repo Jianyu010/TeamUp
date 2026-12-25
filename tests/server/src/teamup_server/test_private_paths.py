@@ -6,7 +6,7 @@ import struct
 import subprocess
 import sys
 from contextlib import closing
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from uuid import uuid4
 
 import pytest
@@ -2464,4 +2464,614 @@ def test_open_storage_refuses_a_dangling_sidecar_link(tmp_path):
             storage.verify()
         assert failure.value.category == "private_path_reparse"
     finally:
+        storage.close()
+
+
+# The rule for the root of a drive (#767). The walk over the folders above a
+# path is the same on every platform, so these run with folders made up here.
+# Delete a child, change the entries, take ownership, and what includes them.
+ROOT_REFUSED = {
+    "delete-child": 0x40, "write-dac": 0x40000, "write-owner": 0x80000,
+    "generic-all": GENERIC_ALL, "full": FULL,
+}
+# What Windows gives ordinary users on a default root, and delete, which means
+# nothing on the root of a volume.
+ROOT_TOLERATED = {
+    "add-file": 0x2, "add-subfolder": 0x4, "delete": 0x10000,
+    "generic-write": GENERIC_WRITE, "modify": 0x1301BF,
+}
+SAFE_FOLDER = (ADMINISTRATORS, (_ace(0, 0x3, FULL, ADMINISTRATORS),))
+
+
+def _walk(path, folders=None, account=ACCOUNT):
+    """Walk the folders above a Windows path; the folders read, and the refusal.
+
+    ``folders`` gives the owner and entries of the folders that matter; any
+    other folder belongs to Administrators and grants nothing to anyone else.
+    """
+    read = []
+
+    def security(folder):
+        read.append(str(folder))
+        owner, aces = (folders or {}).get(str(folder), SAFE_FOLDER)
+        return owner, private_paths._acl_entries(_acl(*aces))
+
+    try:
+        private_paths._check_ancestry(PureWindowsPath(path), security, account)
+    except PrivatePathError as failure:
+        return read, failure
+    return read, None
+
+
+def _root(*aces, owner=ADMINISTRATORS):
+    return {"D:\\": (owner, (_ace(0, 0x3, FULL, ADMINISTRATORS), *aces))}
+
+
+@pytest.mark.parametrize(("path", "read"), [
+    ("D:\\TeamUp", ["D:\\"]),
+    ("D:\\TeamUp\\teamup.sqlite3", ["D:\\TeamUp", "D:\\"]),
+    (
+        "C:\\Users\\me\\AppData\\Local\\TeamUp-Server",
+        ["C:\\Users\\me\\AppData\\Local", "C:\\Users\\me\\AppData", "C:\\Users\\me",
+         "C:\\Users", "C:\\"],
+    ),
+    ("\\\\host\\share\\TeamUp", ["\\\\host\\share\\"]),
+], ids=["under-the-root", "one-folder", "profile", "share"])
+def test_every_folder_above_a_path_is_read_and_the_root_last(path, read):
+    assert _walk(path) == (read, None)
+
+
+@pytest.mark.parametrize(("path", "read"), [
+    ("TeamUp\\teamup.sqlite3", ["TeamUp"]),
+    ("data\\TeamUp\\teamup.sqlite3", ["data\\TeamUp", "data"]),
+    ("D:TeamUp\\teamup.sqlite3", ["D:TeamUp"]),
+    ("teamup.sqlite3", []),
+], ids=["relative", "relative-deeper", "drive-relative", "bare-name"])
+def test_a_path_that_is_not_absolute_has_no_root_to_read(path, read):
+    # As before #767. The folder such a path starts from is not looked up, and
+    # is never judged by the root's rule, which is the looser one.
+    unsafe = (USERS, (_ace(0, 0, FULL, USERS),))
+    assert _walk(path, {".": unsafe, "D:": unsafe}) == (read, None)
+
+
+@pytest.mark.parametrize("right", ROOT_REFUSED)
+@pytest.mark.parametrize("flags", [*INHERITANCE, 0x3 | INHERIT_ONLY])
+@pytest.mark.parametrize(
+    "path", ["D:\\TeamUp", "D:\\Data\\TeamUp\\teamup.sqlite3"],
+    ids=["under-the-root", "deeper"],
+)
+def test_a_root_is_refused_for_each_right_to_move_what_is_in_it(right, flags, path):
+    everyone = _sid("S-1-1-0")
+    read, failure = _walk(path, _root(_ace(0, flags, ROOT_REFUSED[right], everyone)))
+    assert read[-1] == "D:\\"
+    assert failure is not None and failure.category == "private_path_acl_unsafe"
+    assert (failure.folder, failure.account, failure.owner) == ("D:\\", everyone, False)
+    assert failure.describe().startswith(
+        "private_path_acl_unsafe: folder D:\\ can be changed by S-1-1-0"
+    )
+
+
+@pytest.mark.parametrize("right", ROOT_TOLERATED)
+@pytest.mark.parametrize("flags", [*INHERITANCE, 0x3 | INHERIT_ONLY])
+def test_a_root_may_let_others_add_to_it_and_no_other_folder_may(right, flags):
+    grant = _ace(0, flags, ROOT_TOLERATED[right], _sid("S-1-5-11"))
+    assert _walk("D:\\Data\\TeamUp", _root(grant)) == (["D:\\Data", "D:\\"], None)
+    # The same entry one folder down is refused, as it always was.
+    read, failure = _walk(
+        "D:\\Data\\TeamUp", {"D:\\Data": (ADMINISTRATORS, (grant,))}
+    )
+    assert read == ["D:\\Data"]
+    assert failure is not None and failure.category == "private_path_acl_unsafe"
+    assert failure.folder == "D:\\Data"
+
+
+def test_every_right_a_root_tolerates_is_tolerated_together():
+    tolerated = 0x1F01FF & ~private_paths._ROOT_DANGEROUS_ACCESS
+    tolerated |= GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE
+    assert _walk("D:\\TeamUp", _root(_ace(0, 0x3, tolerated, _sid("S-1-1-0")))) == (
+        ["D:\\"], None,
+    )
+    assert private_paths._ROOT_DANGEROUS_ACCESS == 0x40 | 0x40000 | 0x80000
+    # Nothing is refused at a root that an ordinary folder is allowed.
+    assert not private_paths._ROOT_DANGEROUS_ACCESS & ~private_paths._DANGEROUS_ACCESS
+
+
+@pytest.mark.parametrize("name", UNTRUSTED)
+def test_each_account_that_is_not_trusted_is_refused_at_a_root(name):
+    sid = _sid(UNTRUSTED[name])
+    _, failure = _walk("D:\\TeamUp", _root(_ace(0, 0x3, FULL, sid)))
+    assert failure is not None and failure.category == "private_path_acl_unsafe"
+    assert (failure.folder, failure.account) == ("D:\\", sid)
+    assert _walk("D:\\TeamUp", _root(_ace(0, 0x3, READ, sid)))[1] is None
+
+
+@pytest.mark.parametrize("name", TRUSTED)
+def test_each_trusted_account_may_change_a_root(name):
+    assert _walk("D:\\TeamUp", _root(_ace(0, 0x3, FULL, _sid(TRUSTED[name]))))[1] is None
+
+
+def test_the_account_the_process_runs_as_may_change_a_root():
+    root = _root(_ace(0, 0x3, FULL, ACCOUNT))
+    assert _walk("D:\\TeamUp", root)[1] is None
+    _, failure = _walk("D:\\TeamUp", root, account=_sid("S-1-5-21-11-22-33-1002"))
+    assert failure is not None and failure.account == ACCOUNT
+
+
+@pytest.mark.parametrize("name", OWNERS)
+def test_each_trusted_owner_of_a_root_is_accepted(name):
+    assert _walk("D:\\TeamUp", _root(owner=_sid(TRUSTED[name])))[1] is None
+    assert _walk("D:\\TeamUp", _root(owner=ACCOUNT))[1] is None
+
+
+@pytest.mark.parametrize("name", [*UNTRUSTED, "creator-owner", "owner-rights"])
+def test_each_owner_of_a_root_that_is_not_trusted_is_refused(name):
+    owner = _sid({**TRUSTED, **UNTRUSTED}[name])
+    read, failure = _walk("D:\\Data\\TeamUp", _root(owner=owner))
+    assert read == ["D:\\Data", "D:\\"]
+    assert failure is not None and failure.category == "private_path_acl_unsafe"
+    assert (failure.folder, failure.account, failure.owner) == ("D:\\", owner, True)
+    # With no entry at all the owner still decides.
+    _, failure = _walk("D:\\TeamUp", {"D:\\": (owner, ())})
+    assert failure is not None and failure.owner
+
+
+@pytest.mark.parametrize("name", GRANTING_NAMES)
+def test_a_root_is_refused_for_any_kind_of_grant(name):
+    _, failure = _walk("D:\\TeamUp", _root(_granting_aces(0x40, USERS)[name]))
+    assert failure is not None and failure.category == "private_path_acl_unsafe"
+    assert (failure.folder, failure.account) == ("D:\\", USERS)
+    assert _walk("D:\\TeamUp", _root(_granting_aces(0x4, USERS)[name]))[1] is None
+
+
+@pytest.mark.parametrize("kind", [4, 17, 255])
+def test_a_root_with_an_entry_of_an_unknown_kind_is_refused(kind):
+    _, failure = _walk("D:\\TeamUp", _root(struct.pack("<BBHI", kind, 0, 8, 0)))
+    assert failure is not None and failure.category == "private_path_acl_unsafe"
+    assert (failure.folder, failure.account) == ("D:\\", b"")
+
+
+@pytest.mark.parametrize("kind", [1, 6, 10, 12])
+def test_a_deny_entry_on_a_root_never_excuses_a_grant(kind):
+    deny, grant = _ace(kind, 0, FULL, USERS), _ace(0, 0, 0x40, USERS)
+    for aces in ((deny, grant), (grant, deny)):
+        _, failure = _walk("D:\\TeamUp", _root(*aces))
+        assert failure is not None and failure.category == "private_path_acl_unsafe"
+    assert _walk("D:\\TeamUp", _root(deny))[1] is None
+
+
+def test_the_nearest_unsafe_folder_is_the_one_reported():
+    grant = _ace(0, 0, FULL, USERS)
+    folders = {"D:\\Data": (ADMINISTRATORS, (grant,)), **_root(grant)}
+    read, failure = _walk("D:\\Data\\TeamUp", folders)
+    assert read == ["D:\\Data"] and failure.folder == "D:\\Data"
+    read, failure = _walk("D:\\Other\\TeamUp", folders)
+    assert read == ["D:\\Other", "D:\\"] and failure.folder == "D:\\"
+
+
+def test_a_root_that_cannot_be_read_is_refused_as_any_folder_is():
+    def security(folder):
+        if str(folder) == "D:\\":
+            raise PrivatePathError("private_path_acl_unavailable")
+        return ADMINISTRATORS, []
+
+    for path in ("D:\\TeamUp", "D:\\Data\\TeamUp"):
+        with pytest.raises(PrivatePathError) as failure:
+            private_paths._check_ancestry(PureWindowsPath(path), security, ACCOUNT)
+        assert failure.value.category == "private_path_acl_unavailable"
+        assert failure.value.folder == "D:\\"
+
+
+def test_the_entries_windows_gives_the_root_of_a_drive():
+    system, installer = _sid("S-1-5-18"), _sid(TRUSTED["trusted-installer"])
+    authenticated, everyone = _sid("S-1-5-11"), _sid("S-1-1-0")
+    # The root of the system drive: Authenticated Users may add a subfolder,
+    # and may modify what is created there.
+    system_drive = (
+        _ace(0, 0x3, FULL, ADMINISTRATORS), _ace(0, 0x3, FULL, system),
+        _ace(0, 0x3, READ, USERS), _ace(0, 0, 0x4, authenticated),
+        _ace(0, 0x3 | INHERIT_ONLY, 0xE0010000, authenticated),
+    )
+    folders = {"C:\\": (installer, system_drive)}
+    assert _walk("C:\\TeamUp", folders) == (["C:\\"], None)
+    # The ordinary rule refuses those same entries, which is why a root has
+    # a rule of its own.
+    assert _parent_refused(*system_drive)
+    # A data volume whose root lets Authenticated Users modify it.
+    data = (*system_drive[:3], _ace(0, 0x3, 0x1301BF, authenticated))
+    assert _walk("D:\\TeamUp", {"D:\\": (ADMINISTRATORS, data)}) == (["D:\\"], None)
+    # A root opened to everyone: anyone may rename D:\TeamUp.
+    opened = {"D:\\": (ADMINISTRATORS, (_ace(0, 0x3, FULL, everyone),))}
+    for path in ("D:\\TeamUp", "D:\\Data\\TeamUp\\teamup.sqlite3"):
+        _, failure = _walk(path, opened)
+        assert failure is not None and failure.category == "private_path_acl_unsafe"
+        assert (failure.folder, failure.account) == ("D:\\", everyone)
+
+
+# The bounded retry of a sidecar that refuses to open (#630, #634), with an
+# opener made up here: it runs on every platform.
+INVALID = -1
+
+
+def _open_with(tmp_path, monkeypatch, errors, *, on_call=None, bound=5.0):
+    """Open a sidecar that fails with each of ``errors`` in turn, then opens.
+
+    The outcome and the number of opens.
+    """
+    monkeypatch.setattr(private_paths, "SIDECAR_RETRY_SECONDS", bound)
+    monkeypatch.setattr(private_paths, "_SIDECAR_RETRY_PAUSE", 0.001)
+    sidecar = tmp_path / "teamup.sqlite3-journal"
+    sidecar.write_bytes(b"journal")
+    calls = []
+
+    def open_sidecar(path):
+        assert path == sidecar
+        calls.append(path)
+        if on_call is not None:
+            on_call(sidecar)
+        if len(calls) <= len(errors):
+            return INVALID, errors[len(calls) - 1]
+        return 1234, 0
+
+    try:
+        outcome = private_paths._open_sidecar(sidecar, open_sidecar, INVALID)
+    except PrivatePathError as failure:
+        outcome = failure
+    return outcome, len(calls)
+
+
+def test_a_sidecar_that_opens_is_opened_once(tmp_path, monkeypatch):
+    assert _open_with(tmp_path, monkeypatch, []) == (1234, 1)
+
+
+@pytest.mark.parametrize("denials", [1, 2, 7])
+def test_a_sidecar_that_is_denied_is_opened_again_until_it_opens(
+    tmp_path, monkeypatch, denials
+):
+    assert _open_with(tmp_path, monkeypatch, [5] * denials) == (1234, denials + 1)
+
+
+@pytest.mark.parametrize("error", [2, 3])
+def test_a_sidecar_that_windows_cannot_find_is_absent(tmp_path, monkeypatch, error):
+    # The name is still there for lexists, and the error alone decides.
+    outcome, calls = _open_with(tmp_path, monkeypatch, [5, 5, error])
+    assert outcome is private_paths._SIDECAR_ABSENT and calls == 3
+
+
+@pytest.mark.parametrize("error", [5, 32])
+def test_a_sidecar_whose_name_is_gone_after_a_failed_open_is_absent(
+    tmp_path, monkeypatch, error
+):
+    outcome, calls = _open_with(
+        tmp_path, monkeypatch, [error] * 9, on_call=lambda sidecar: sidecar.unlink()
+    )
+    assert outcome is private_paths._SIDECAR_ABSENT and calls == 1
+
+
+def test_a_sidecar_denied_for_longer_than_the_bound_is_refused(tmp_path, monkeypatch):
+    outcome, calls = _open_with(tmp_path, monkeypatch, [5] * 1_000_000, bound=0.05)
+    assert isinstance(outcome, PrivatePathError)
+    assert outcome.category == "private_path_type"
+    assert outcome.__notes__ == ["winerror=5"]
+    assert 1 < calls < 1_000_000
+
+
+def test_a_sidecar_is_not_opened_again_once_the_bound_has_passed(tmp_path, monkeypatch):
+    outcome, calls = _open_with(tmp_path, monkeypatch, [5] * 9, bound=0.0)
+    assert isinstance(outcome, PrivatePathError) and calls == 1
+    assert outcome.__notes__ == ["winerror=5"]
+
+
+@pytest.mark.parametrize("error", [1, 4, 6, 32, 33, 87, 1920])
+def test_only_access_denied_is_tried_again(tmp_path, monkeypatch, error):
+    # 32 is a sharing violation, which a sidecar opened with full sharing never
+    # gets from SQLite; it and every other error refuse at once.
+    outcome, calls = _open_with(tmp_path, monkeypatch, [error] * 9)
+    assert isinstance(outcome, PrivatePathError) and calls == 1
+    assert outcome.category == "private_path_type"
+    assert outcome.__notes__ == [f"winerror={error}"]
+
+
+def _security_text(folder):
+    """The owner and every entry of a real folder, for the test log."""
+    owner, entries = private_paths._parent_security(folder)
+    listed = " ".join(
+        f"({kind};{flags:#x};{mask:#x};{private_paths._sid_text(sid) if sid else '-'})"
+        for kind, flags, mask, sid in entries
+    )
+    return f"owner {private_paths._sid_text(owner)}; entries {listed}"
+
+
+def _root_rule(folder):
+    """Judge a real folder by the rule for the root of a drive."""
+    owner, entries = private_paths._parent_security(folder)
+    account = private_paths._current_sid()
+    private_paths._require_parent_acl(
+        entries, account, private_paths._ROOT_DANGEROUS_ACCESS
+    )
+    private_paths._require_parent_owner(owner, account)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows ACL")
+def test_the_real_roots_of_the_drives_in_use_are_inspected_and_pass(tmp_path, request):
+    # Nothing is created or changed in a root; they are only read.
+    system = Path(Path(os.environ.get("SystemRoot", "C:\\Windows")).anchor)
+    temporary = Path(tmp_path.anchor)
+    assert system.is_dir() and system == system.parent
+    assert temporary.is_dir() and temporary == temporary.parent
+    for root in map(Path, os.listdrives()):
+        # What each drive of this machine carries, and how both rules judge it.
+        try:
+            text = _security_text(root)
+            verdicts = []
+            for name, refused in (
+                ("root rule", private_paths._ROOT_DANGEROUS_ACCESS),
+                ("ancestor rule", private_paths._DANGEROUS_ACCESS),
+            ):
+                try:
+                    private_paths._require_parent_acl(
+                        private_paths._parent_security(root)[1],
+                        private_paths._current_sid(), refused,
+                    )
+                    verdicts.append(f"{name} accepts the entries")
+                except PrivatePathError as failure:
+                    verdicts.append(
+                        f"{name} refuses {private_paths._sid_text(failure.account)}"
+                        if failure.account else f"{name} refuses"
+                    )
+            _report(request, str(root), f"{text}; {'; '.join(verdicts)}")
+        except PrivatePathError as failure:
+            _report(request, str(root), f"not readable: {failure.category}")
+    # The system drive, and the drive these tests keep their files on, pass.
+    for root in {system, temporary}:
+        _root_rule(root)
+        # A private root directly under the drive root has the root as its
+        # only ancestor.
+        private_paths._windows_ancestry(root / "TeamUp-Server")
+    # The whole chain above a folder of this test, the root included.
+    read = []
+    real = private_paths._parent_security
+
+    def security(folder):
+        read.append(folder)
+        return real(folder)
+
+    private_paths._check_ancestry(
+        tmp_path / "private", security, private_paths._current_sid()
+    )
+    assert read[0] == tmp_path and read[-1] == temporary
+    assert read == [tmp_path, *tmp_path.parents]
+
+
+def _as_a_drive(folder):
+    """Give ``folder`` a drive letter of its own, so that it is read as a root.
+
+    ``subst`` needs no privilege and lasts until it is removed. Returns the
+    root of the new drive.
+    """
+    for letter in "ZYXWVUTSRQPONMLKJIHG":
+        if os.path.exists(f"{letter}:\\"):
+            continue
+        made = subprocess.run(
+            ["subst", f"{letter}:", str(folder)],
+            check=False, capture_output=True, env=minimal_env(), text=True,
+        )
+        # Another test process may have taken the letter in the meantime.
+        if made.returncode == 0:
+            return Path(f"{letter}:\\")
+    raise AssertionError("no spare drive letter for subst")
+
+
+def _remove_drive(root):
+    subprocess.run(
+        ["subst", root.drive, "/D"],
+        check=False, capture_output=True, env=minimal_env(), text=True,
+    )
+
+
+@pytest.fixture
+def drive(tmp_path):
+    """A folder of this test that is also the root of a drive, and that root."""
+    folder = tmp_path / "volume"
+    folder.mkdir()
+    safe = f"D:P(A;OICI;FA;;;{private_paths._current_sid_string()})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+    _set_dacl(folder, safe)
+    root = _as_a_drive(folder)
+    try:
+        assert root == root.parent and root.is_dir()
+        assert (root / "private").parent == root
+        yield folder, root, safe
+    finally:
+        _remove_drive(root)
+        _set_dacl(folder, safe)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows ACL")
+@pytest.mark.parametrize(
+    "mask", [0x40, 0x40000, 0x80000, FULL],
+    ids=["delete-child", "write-dac", "write-owner", "full"],
+)
+@pytest.mark.parametrize("group", ["S-1-1-0", "S-1-5-11", "S-1-5-32-545"])
+def test_a_real_drive_root_is_refused_for_each_right_to_move_what_is_in_it(
+    drive, mask, group
+):
+    folder, root, safe = drive
+    private = root / "private"
+    # The folder is the root of its drive: it is the only folder read.
+    assert not _ancestry_refused(private)
+    _set_dacl(folder, f"{safe}(A;;{mask:#x};;;{group})")
+    assert _stored(folder, group) == [(0, mask)], "the entry was not stored"
+    with pytest.raises(PrivatePathError) as failure:
+        private_paths._windows_ancestry(private)
+    assert failure.value.category == "private_path_acl_unsafe"
+    assert (failure.value.folder, failure.value.account, failure.value.owner) == (
+        str(root), private_paths._sid_bytes(group), False,
+    )
+    # Every entry point that takes a path refuses it for the same reason.
+    with pytest.raises(PrivatePathError) as failure:
+        create_private_directory(private)
+    assert failure.value.category == "private_path_acl_unsafe"
+    assert not private.exists()
+    _set_dacl(folder, safe)
+    assert not _ancestry_refused(private)
+    require_private(create_private_directory(private))
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows ACL")
+@pytest.mark.parametrize("entries", [
+    "(A;;0x4;;;AU)(A;OICIIO;GRGWGXSD;;;AU)(A;OICI;0x1200a9;;;BU)",
+    "(A;OICI;0x1301bf;;;AU)(A;OICI;0x1200a9;;;BU)",
+    "(A;;0x2;;;BU)(A;;0x4;;;BU)(A;;0x10000;;;BU)(A;;0x1200a9;;;WD)",
+], ids=["system-drive", "data-volume", "each-tolerated-right"])
+def test_a_real_drive_root_may_let_others_add_to_it_and_no_other_folder_may(
+    drive, entries
+):
+    folder, root, safe = drive
+    _set_dacl(folder, f"{safe}{entries}")
+    # Some of these entries hold a right that an ordinary parent is refused for.
+    stored = _dacl_entries(folder)
+    assert len(stored) > 3
+    assert any(
+        private_paths._file_rights(mask) & private_paths._DANGEROUS_ACCESS
+        and sid not in (private_paths._current_sid(), _sid("S-1-5-18"), ADMINISTRATORS)
+        for _, _, mask, sid in stored
+    )
+    # As the root of a drive the folder is accepted, and storage works in it.
+    private = create_private_directory(root / "private")
+    require_private(private)
+    database = private / "teamup.sqlite3"
+    storage = private_paths.WindowsStorageGuard().acquire(database, create=True)
+    try:
+        storage.verify()
+    finally:
+        storage.close()
+    # Reached by its own path the same folder is an ordinary parent, and is
+    # refused as before.
+    with pytest.raises(PrivatePathError) as failure:
+        private_paths._windows_ancestry(folder / "private")
+    assert failure.value.category == "private_path_acl_unsafe"
+    assert failure.value.folder == str(folder)
+
+
+def _hold_delete_pending(path):
+    """Mark a file for deletion on a handle that stays open; the handle and its closer.
+
+    This is the deletion Windows did before POSIX deletes: the name stays
+    visible, and cannot be opened, until the last handle closes (#634).
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.SetFileInformationByHandle.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+    ]
+    kernel32.SetFileInformationByHandle.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    # DELETE and read-attributes access, shared for reading, writing and deleting.
+    handle = kernel32.CreateFileW(str(path), 0x00010000 | 0x80, 0x7, None, 3, 0, None)
+    assert handle != private_paths._INVALID_HANDLE_VALUE, (
+        f"winerror={ctypes.get_last_error()}"
+    )
+    # FileDispositionInfo (4) with DeleteFile set; not the POSIX form.
+    delete = wintypes.BOOLEAN(True)
+    assert kernel32.SetFileInformationByHandle(
+        handle, 4, ctypes.byref(delete), ctypes.sizeof(delete)
+    ), f"winerror={ctypes.get_last_error()}"
+    closed = []
+
+    def close():
+        if not closed:
+            closed.append(True)
+            assert kernel32.CloseHandle(handle)
+
+    return handle, close
+
+
+def _require_delete_pending(sidecar, handle):
+    """The state #634 asks to be confirmed before anything is concluded from it."""
+    assert os.path.lexists(sidecar), "the name is gone, so nothing would be retried"
+    assert private_paths._windows_delete_pending(handle)
+    assert private_paths._windows_open_sidecar(sidecar) == (
+        private_paths._INVALID_HANDLE_VALUE, private_paths._ERROR_ACCESS_DENIED,
+    )
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows sharing semantics")
+def test_a_real_sidecar_being_deleted_is_retried_until_it_is_gone(
+    tmp_path, monkeypatch, request
+):
+    """No open is faked: the sidecar really is delete-pending (#634)."""
+    # What a plain delete of an open file leaves on this volume, for the record.
+    probe = tmp_path / "probe"
+    probe.write_bytes(b"probe")
+    shared, _ = private_paths._windows_open_sidecar(probe)
+    assert shared != private_paths._INVALID_HANDLE_VALUE
+    try:
+        probe.unlink()
+        _report(request, "name visible after a plain delete of an open file",
+                os.path.lexists(probe))
+    except OSError as error:
+        _report(request, "a plain delete of an open file", f"winerror={error.winerror}")
+    finally:
+        private_paths._kernel32.CloseHandle(shared)
+
+    storage, sidecar = _sidecar_storage(tmp_path)
+    handle, close = _hold_delete_pending(sidecar)
+    try:
+        _require_delete_pending(sidecar, handle)
+        real = private_paths._windows_open_sidecar
+        opens = []
+
+        def counted(path):
+            result = real(path)
+            if str(path) == str(sidecar):
+                opens.append(result)
+                # After two real refusals the other handle closes, as SQLite's does.
+                if len(opens) == 2:
+                    close()
+            return result
+
+        monkeypatch.setattr(private_paths, "_windows_open_sidecar", counted)
+        storage.verify()
+        denied = (private_paths._INVALID_HANDLE_VALUE, private_paths._ERROR_ACCESS_DENIED)
+        assert opens[:2] == [denied, denied]
+        # Something else, a virus scanner for one, may hold the file a moment
+        # longer; every open until the last was refused in the same way.
+        assert len(opens) >= 3 and all(result == denied for result in opens[:-1])
+        assert opens[-1] == (
+            private_paths._INVALID_HANDLE_VALUE, private_paths._ERROR_FILE_NOT_FOUND,
+        )
+        assert not os.path.lexists(sidecar)
+    finally:
+        close()
+        storage.close()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows sharing semantics")
+def test_a_real_sidecar_that_stays_delete_pending_past_the_bound_refuses(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(private_paths, "SIDECAR_RETRY_SECONDS", 0.2)
+    storage, sidecar = _sidecar_storage(tmp_path)
+    handle, close = _hold_delete_pending(sidecar)
+    try:
+        _require_delete_pending(sidecar, handle)
+        with pytest.raises(PrivatePathError) as failure:
+            storage.verify()
+        assert failure.value.category == "private_path_type"
+        assert failure.value.__notes__ == ["winerror=5"]
+        # Still pending: the refusal was not a deletion that finished late.
+        _require_delete_pending(sidecar, handle)
+        close()
+        storage.verify()
+        assert not os.path.lexists(sidecar)
+    finally:
+        close()
         storage.close()
