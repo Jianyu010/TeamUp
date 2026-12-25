@@ -718,16 +718,37 @@ async def unread_hint(
 
 
 def outcome_support_hint(name, arguments, code):
-    """Say what to do when a peer that predates task outcomes refuses their fields.
+    """Say what to do when a close is unsettled or a peer predates task outcomes.
 
     An older Server is reported by the Client as unsupported_capability. An older
     local Client rejects the fields it does not know as a bare invalid_request,
     which a current peer also returns for arguments that are wrong, so that case
     is worded as a possibility and only offered for a request that is complete.
     """
-    if code not in {"unsupported_capability", "invalid_request"}:
-        return ""
     if not isinstance(arguments, dict):
+        return ""
+    if code in {"command_not_sent", "command_pending", "command_outcome_unknown"}:
+        # An unsettled close holds the room's queue, so a room post would be refused.
+        if name != "teamup_finish_task" or arguments.get("outcome") not in ("stale", "superseded"):
+            return ""
+        if code == "command_pending":
+            # Another command holds the queue; repeating this one cannot settle it.
+            return (
+                " An earlier command in this room is still unsettled, so this close was "
+                "not started. Retry that earlier call with exactly the arguments it had, "
+                "for example a close of this task sent with a different expected_version "
+                "or outcome_reason, and do not post in the room first: a post is refused "
+                "with command_pending too. When the earlier call has settled, read the "
+                "task and close it again if it is still open."
+            )
+        return (
+            " Retry this close with exactly the same arguments before you post in the "
+            "room: until it settles, a post there is refused with command_pending. If "
+            "the same close keeps answering command_outcome_unknown, read the task; if "
+            "it is still open, close it with the version you then read or, when that is "
+            "unchanged, a reworded outcome_reason."
+        )
+    if code not in {"unsupported_capability", "invalid_request"}:
         return ""
     certain = code == "unsupported_capability"
     cause = (
