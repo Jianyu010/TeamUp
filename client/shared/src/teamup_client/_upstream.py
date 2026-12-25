@@ -390,6 +390,11 @@ class Upstream:
                     **options,
                 )
                 break
+            except asyncio.CancelledError as exc:
+                # A caller whose own time limit ends this wait can tell that it was
+                # waiting for the Server, and not for something local (#572).
+                exc.failure = transport_failure(exc)  # type: ignore[attr-defined]
+                raise
             except (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError, httpx.ConnectError) as exc:
                 if send:
                     raise (not_sent() if isinstance(exc, httpx.ConnectError)

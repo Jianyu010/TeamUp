@@ -3,6 +3,7 @@
 import asyncio
 import sys
 from itertools import count
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -11,6 +12,8 @@ from teamup_client._console import ConsoleSession, serve_console
 from teamup_client._console_cache import open_console_cache
 from teamup_client._console_data import ConsoleReader
 from teamup_client.ipc import ClientError
+
+from tests._private import private_data_dir
 
 HTTPS = {"transport": "https", "origin": "https://team.example.com:8765"}
 LOCAL = {"transport": "http", "origin": "http://127.0.0.1:8765"}
@@ -280,6 +283,77 @@ def test_of_two_overlapping_exchanges_the_one_that_started_last_counts(older, ne
 
     async def fail(failure):
         result(failure)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("waiting_for", ["server", "local work"])
+@pytest.mark.parametrize("ended_by", ["time limit", "time limit after an edit", "cancellation"])
+def test_only_a_wait_for_the_server_that_reaches_the_limit_is_a_connection_failure(monkeypatch, waiting_for, ended_by):
+    limit = ended_by != "cancellation"
+    monkeypatch.setattr(_console, "CONSOLE_LOGIN_SECONDS", 0.05 if limit else 10)
+    other = {"transport": "https", "origin": "https://other.example.com"}
+    current = [HTTPS]
+
+    async def scenario():
+        started = asyncio.Event()
+
+        async def never(*_arguments, **_options):
+            started.set()
+            if ended_by == "time limit after an edit":
+                current[0] = other
+            await asyncio.Event().wait()
+
+        upstream = _upstream.Upstream([SimpleNamespace(request=never)], None)
+
+        async def sign_in(username, password, remember_scope, **_options):
+            await (upstream.login(username, password) if waiting_for == "server" else never())
+
+        session = ConsoleSession(None, sign_in, None, destination=lambda: current[0])
+        attempt = asyncio.create_task(session.login("alice", "a password"))
+        await started.wait()
+        failed = {"failure": "connection_failed"} if (waiting_for, ended_by) == ("server", "time limit") else {}
+        if limit:
+            assert await attempt == {"state": "unavailable", **failed}
+        else:
+            attempt.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await attempt
+        assert session.destination_status() == {"destination": current[0], **failed}
+        # Recorded for the Server it was about, or not at all.
+        current[0] = HTTPS
+        recorded = waiting_for == "server" and limit
+        assert ("failure" in session.destination_status()) is recorded
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("code", ["session_revoked", "session_expired"])
+def test_a_refused_sign_in_ends_no_saved_account(tmp_path, code):
+    # The desktop offers a sign-in beside a saved Workspace while it reconnects.
+    reader = ConsoleReader(lambda: (), _unreachable)
+
+    async def refuse(*_arguments, **_options):
+        return httpx.Response(401, json={"error": {"code": code}})
+
+    upstream = _upstream.Upstream([SimpleNamespace(request=refuse)], None)
+
+    async def scenario():
+        async def sign_in(username, password, remember_scope, **_options):
+            if password != "wrong":
+                return reader, "scope", "credential", "owner"
+            await upstream.login(username, password)
+
+        with open_console_cache(private_data_dir(tmp_path) / "client.sock") as cache:
+            session = ConsoleSession(None, sign_in, "scope", cache, destination=HTTPS)
+            answer = await session.login("alice", "right", private=True, remember_offline=True)
+            assert answer["state"] == "ready" and answer["offline_grant"]
+            session.connection = "connecting"
+            assert await session.login("alice", "wrong") == {"state": "unavailable"}
+            assert session.reader is reader
+            assert session.loopback_status()["state"] == "ready"
+            assert cache.sign_out_reason("scope") is None
+            assert cache.holds("scope")
 
     asyncio.run(scenario())
 

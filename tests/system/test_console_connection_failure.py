@@ -8,9 +8,11 @@ import asyncio
 import json
 import secrets
 import sys
+import threading
 from contextlib import asynccontextmanager, contextmanager, suppress
 
 import httpx
+from teamup_client import _console
 from teamup_client import main as client_main
 
 from tests._env import isolated_client_config, short_socket_dir
@@ -89,20 +91,55 @@ def test_a_running_https_client_tells_the_three_failures_from_a_rejected_passwor
             with listener(lambda _h: (502, b"<html>Bad gateway</html>"), tls=trusted.server_context(), port=port):
                 assert await attempt() == failed("server_unavailable")
             # A Server that refuses the sign-in with a code about sessions has answered, so
-            # the failure before it is over. A sign-in names no session: none is ended.
+            # the failure before it is over. That it ends no saved account is pinned in
+            # test_console_failure.py: this Console offers a sign-in only without one.
             for code in ("session_revoked", "session_expired"):
                 assert await attempt() == failed("connection_failed")
-                before = (await console.get("/api/login")).json()
                 with listener(
                     lambda _h, code=code: (401, {"error": {"code": code}}), tls=trusted.server_context(), port=port,
                 ):
                     assert await attempt() == (503, {"state": "unavailable"}, {"destination": destination})
-                assert (await console.get("/api/login")).json() == before
             # 4. The same address again as a TeamUp Server that refuses the password: a retry
             # needs no restart, and a rejection is not a connection problem.
             with listener(tls=trusted.server_context(), port=port) as (_port, seen):
                 assert await attempt() == (401, {"state": "wrong_credentials"}, {"destination": destination})
                 assert {(row["method"], row["path"]) for row in seen} == {("POST", "/v1/auth/login")}
+
+    with private_root(tmp_path) as root:
+        asyncio.run(scenario(root))
+
+
+def test_a_sign_in_whose_answer_trickles_in_until_the_time_limit_is_a_connection_failure(tmp_path, monkeypatch):
+    # Every byte restarts the limit for one read, so only the limit of the whole sign-in ends it.
+    monkeypatch.setattr(_console, "CONSOLE_LOGIN_SECONDS", 1)
+    finished = threading.Event()
+
+    def trickle(handler):
+        handler.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 400\r\n\r\n")
+        with suppress(OSError):
+            while not finished.wait(0.1):
+                handler.wfile.write(b" ")
+        return 503, b""
+
+    async def scenario(root):
+        authority = Authority(root)
+        with listener(trickle, tls=authority.server_context()) as (port, seen):
+            origin = f"https://127.0.0.1:{port}"
+            write_profile(root / "client.json", {
+                "server_url": origin, "socket_path": str(root / "client.sock"), "ca_file": str(authority.ca_file),
+            })
+            try:
+                async with client(monkeypatch, root / "client.json") as console:
+                    answer = await console.post("/api/login", json=CREDENTIALS)
+                    assert (answer.status_code, answer.json()) == (
+                        503, {"state": "unavailable", "failure": "connection_failed"},
+                    )
+                    assert (await console.get("/api/destination")).json() == {
+                        "destination": {"transport": "https", "origin": origin}, "failure": "connection_failed",
+                    }
+            finally:
+                finished.set()
+            assert [row["path"] for row in seen] == ["/v1/auth/login"]
 
     with private_root(tmp_path) as root:
         asyncio.run(scenario(root))

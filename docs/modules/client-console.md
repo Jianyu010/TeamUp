@@ -1219,8 +1219,8 @@ the five SSH rows and `server_unavailable`:
 **Settings**, in the `error` of a settings result: `invalid_request`,
 `invalid_configuration`, `invalid_provider`, `invalid_name`,
 `file_unavailable`, `unsupported_connection`, `secure_storage_unavailable`,
-`profile_exists`, `client_running`, `update_required` and `switching`, all
-with HTTP 200. `unavailable` comes in two forms: HTTP 200 when the helper ran
+`profile_exists`, `profile_location_unusable`, `client_running`,
+`update_required` and `switching`, all with HTTP 200. `unavailable` comes in two forms: HTTP 200 when the helper ran
 and met a local I/O failure, and HTTP 503 when the bridge could not complete
 the operation (the helper could not be run or its answer not read, or the
 catalog could not be written). A request the bridge cannot parse answers
@@ -1261,9 +1261,10 @@ never get a class from this rule; their codes and states are unchanged.
 | `ssl.SSLCertVerificationError` anywhere in the exception's cause or context chain | `certificate_untrusted` |
 | Any other transport exception: name lookup failure, refused or reset connection, connect or read timeout, a response that breaks off or cannot be decoded as HTTP, a TLS handshake that fails for another reason (for example plain HTTP on the port) | `connection_failed` |
 | One of the Console's account checks (4 seconds) reaches its time limit before any answer | `connection_failed` |
+| A whole sign-in (15 seconds) reaches its time limit while it waits for the Server, for example because an answer trickles in | `connection_failed` |
 | An HTTP answer that TeamUp cannot use: a 5xx or 3xx status, an error body that is not TeamUp's, a body that is not a JSON object, a sign-in answer without the expected fields, or a TeamUp code that sign-in does not define with a status other than 401 or 403 | `server_unavailable` |
 | A TeamUp refusal (`unauthorized`, `invalid_request`, `rate_limited` and the other Server codes), including any TeamUp error body with 401 or 403 on a sign-in, such as `forbidden` | no class; its own code. `POST /api/login` answers state `unavailable` without `failure` for a code it has no state for. `session_expired` and `session_revoked` on a sign-in become `unavailable`: a sign-in names no session, so they must not end a saved one |
-| A local failure: profile lock, local storage, a request that waited too long inside the Client for a connection slot, the sign-in time limit | no class |
+| A local failure: profile lock, local storage, a request that waited too long inside the Client for a connection slot, the sign-in time limit during local work, a sign-in that is cancelled | no class |
 
 A certificate failure is tested first, so it can never be reported as
 `connection_failed`. The class is computed where the transport exception is

@@ -406,6 +406,14 @@ class ConsoleSession:
                 if failure in FAILURES and direct(about):
                     return {"state": "unavailable", "failure": failure}
                 return {"state": "unavailable"}
+            except TimeoutError as error:
+                # The limit of the whole sign-in. Only a wait for the Server is a
+                # connection failure; a wait for local work says nothing about it.
+                if getattr(error.__cause__, "failure", None) in FAILURES:
+                    self._note_exchange(about, began, timed_out=True)
+                    if direct(about) and self.destination == about:
+                        return {"state": "unavailable", "failure": CONNECTION_FAILED}
+                return {"state": "unavailable"}
             except ProfileDestinationChanged:
                 # Nothing was sent and nothing is forgotten: the Workspace stays, and
                 # the same sign-in works once the profile names its Server again.
