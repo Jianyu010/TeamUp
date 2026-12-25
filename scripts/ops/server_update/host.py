@@ -27,6 +27,7 @@ LOGGER = logging.getLogger(__name__)
 _RESTORE_BACKUP = Path(__file__).resolve().parents[1] / "restore_backup.py"
 RESTORED_FILE = "restored-file"
 FRESH = "restore.partial.sqlite3"
+NO_LEDGER = "none"
 _DISPLACED_NOTHING = "displaced-nothing"
 _STARTED = "reconciliation.started"
 _CHUNK = 1024 * 1024
@@ -69,6 +70,7 @@ class UpdateConfig:
     stop_command: tuple[str, ...]
     notice_command: tuple[str, ...]
     artifact_dir: Path | None = None
+    reconciliation_ledger: str | None = None
     smoke_args: tuple[str, ...] = ()
     notice_lead_seconds: int = 30
     notice_window_seconds: int = 900
@@ -89,6 +91,9 @@ class UpdateConfig:
             if not _absolute(raw.get(key)):
                 raise ValueError(f"{key} requires an absolute path")
             raw[key] = Path(raw[key])
+        ledger = raw.get("reconciliation_ledger")
+        if ledger not in (None, NO_LEDGER) and not _absolute(ledger):
+            raise ValueError('reconciliation_ledger requires an absolute path or "none"')
         for key in ("start_command", "stop_command", "notice_command", "smoke_args"):
             if key == "smoke_args" and key not in raw:
                 continue
@@ -100,6 +105,12 @@ class UpdateConfig:
             ):
                 raise ValueError(f"{key} requires a fixed argument list")
             raw[key] = tuple(argv)
+        if any(
+            len(name := arg.partition("=")[0]) > 2 and "--reconciliation-ledger".startswith(name)
+            for arg in raw.get("smoke_args", ())
+        ):
+            # The smoke check runs on a disposable copy and must not write decisions.
+            raise ValueError("smoke_args must not name the reconciliation ledger")
         if raw.get("catalog") != artifact.FEED_URL and not _absolute(
             raw.get("catalog")
         ):
@@ -647,19 +658,80 @@ class Host:
             and is_snapshot(database, job_dir / "quiesced.sqlite3")
         )
 
+    def service_definition(self) -> reconciliation.Service | None:
+        """The effective start command of the unit; None if it cannot be determined."""
+        command = reconciliation.definition_command(self.config.start_command)
+        if command is None:
+            return None
+        try:
+            output = self._run(command, code="service_definition", output=True).stdout
+        except (HostFailure, ValueError):  # it says so in the log; or no text
+            return None
+        return reconciliation.read_definition(
+            output, self.config.database, user_unit="--user" in command
+        )
+
+    def ledgers_in_use(self, job: dict) -> set[Path | None]:
+        """What the running Server uses, or for a job without a record, what it would use."""
+        running = set(reconciliation.running_ledgers(self.config.database))
+        if running or "ledger" in job:
+            return running
+        if (service := self.service_definition()) is not None:
+            return {service.ledger}
+        return self._configured_ledger()
+
+    def _configured_ledger(self) -> set[Path | None]:
+        value = self.config.reconciliation_ledger
+        if value is None:
+            return set()
+        return {None if value == NO_LEDGER else Path(os.path.realpath(value))}
+
     def find_ledger(self, job: dict) -> dict:
-        """Look at the running Server before an update, while a refusal costs nothing."""
+        """Learn the ledger before an update, while a refusal costs nothing.
+
+        The running process counts first, then the service definition, then what the
+        operator configured. They may be unknown, but not contradict each other.
+        """
         running = reconciliation.running_ledgers(self.config.database)
-        if len(running) != 1:
-            LOGGER.error("Found %s different command lines of the running Server", len(running))
+        service = self.service_definition()
+        sources = {
+            "running Server": set(running),
+            "service definition": set() if service is None else {service.ledger},
+            "worker configuration": self._configured_ledger(),
+        }
+        ledgers = set().union(*sources.values())
+        if not ledgers:
+            LOGGER.error(
+                "It cannot be determined whether the Server uses a reconciliation ledger: no"
+                " running Server process of the database was found, and the service definition"
+                " could not be read. Set reconciliation_ledger in the worker configuration to the"
+                ' path of the ledger, or to "none" if the Server has no such option'
+            )
             raise HostFailure("ledger_unknown")
-        [(ledger, owners)] = running.items()
+        if len(ledgers) > 1:
+            LOGGER.error(
+                "The reconciliation ledgers differ: %s. If the service definition was changed,"
+                " restart the application service first",
+                "; ".join(
+                    f"{name}: {', '.join(sorted(str(path or 'no ledger') for path in paths))}"
+                    for name, paths in sources.items() if paths
+                ),
+            )
+            raise HostFailure("ledger_unknown")
+        source = next(name for name, paths in sources.items() if paths)
+        [ledger] = ledgers
         if ledger is None:
-            return {"path": None, "found": False}
-        if not reconciliation.is_usable(job, ledger, owners):
-            LOGGER.error("This worker cannot replay the reconciliation ledger of the Server")
+            return {"path": None, "found": False, "source": source}
+        if running:
+            users = {reconciliation.user_name(owner) for owner in running[ledger]}
+        elif service is not None:
+            users = {service.user}
+        else:  # the restored database belongs to whom the live one belongs to now
+            users = {reconciliation.user_name(self.config.database.stat().st_uid)}
+        if (obstacle := reconciliation.obstacle(job, ledger, users)) is not None:
+            LOGGER.error("The reconciliation ledger could not be replayed: %s", obstacle)
             raise HostFailure("ledger_unusable")
-        return reconciliation.describe(ledger)
+        return {**reconciliation.describe(ledger), "source": source}
 
     def is_restored_file(self, job: dict, *, displaced_nothing: bool = False) -> bool:
         """Whether the live database is the file that this job put in place.

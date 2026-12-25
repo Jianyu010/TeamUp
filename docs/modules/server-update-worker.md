@@ -36,7 +36,7 @@ If recovery cannot be confirmed, the receipt reports `rollback_failed` and the w
 
 ### Rollback and the reconciliation ledger
 
-The candidate serves on the live listener before it is verified. It can accept a revoke, a removal or an account disable that is not in the snapshot. If the Server runs with [`--reconciliation-ledger`](server-backup.md#reconcile-surviving-decisions-before-promotion-316), the worker therefore runs `reconcile-restore` before the previous release starts. Without that option nothing of this section applies, except that the worker looks at the running Server before an update.
+The candidate serves on the live listener before it is verified. It can accept a revoke, a removal or an account disable that is not in the snapshot. If the Server runs with [`--reconciliation-ledger`](server-backup.md#reconcile-surviving-decisions-before-promotion-316), the worker therefore runs `reconcile-restore` before the previous release starts. Without that option the restore is as before, and the worker only looks before an update whether the option is there.
 
 **Order.** The worker makes a new copy of the snapshot in the job directory, replays the ledger in that copy, records the result, and only then puts the copy in place of the live database. So the live location never holds a snapshot without the ledger's decisions. A run that was stopped before that starts again from the snapshot. The previous release starts only when the recorded result belongs to the live database.
 
@@ -44,18 +44,31 @@ The candidate serves on the live listener before it is verified. It can accept a
 
 **If it fails.** The result is `rollback_failed`, `recovery.pending` stays, and the previous release does not start. The live database is as the candidate left it, and the unfinished copy is removed. Causes are a damaged or missing ledger, a full disk, a timeout, and a ledger that the previous release refuses (see the rollback floor below). `failure` in the receipt keeps the reason of the failed update; the journal shows the message of the command. Go on with [`restore-by-hand`](#recover-by-hand-after-rollback_failed).
 
-**Which ledger.** There is no setting for it, because a second setting could differ from the service. The worker reads the arguments of the running Server process for the configured `database` from `/proc`. It does this before staging, again just before it stops the Server, and once more for the candidate before it stops that. The path is stored in the job. The worker needs a Linux `/proc` in which it sees the processes of its own user; where it does not, it refuses updates with `ledger_unknown`.
+**Which ledger.** The worker looks before staging and again just before it stops the Server, and records the result and its source in the job. It uses the first source that gives an answer:
+
+1. The arguments of the running Server process for the configured `database`, from `/proc`. Only a serving process counts: not `accounts`, `maintenance-notice` or another command of `teamup-server`, not a wrapper such as `sudo`, and not a Server of another database. Links and relative paths are followed. Processes that the worker cannot read are reported in the journal if no Server was found.
+2. The service definition, if `start_command` is `systemctl start UNIT`, with or without `sudo -n` or `--user`. The worker asks `systemctl show` for the effective `ExecStart` of the unit, with every drop-in applied. This needs no additional rights. A definition does not count if it is not certain: a wrapper script, variables, quotes, a relative path, more than one command, another database, or a unit that is not loaded.
+3. `reconciliation_ledger` in the worker configuration: the absolute path of the ledger, or `"none"` if the Server runs without the option. It is needed only if the first two give no answer.
+
+Sources that give an answer must agree. The worker never decides silently that there is no ledger.
 
 | What the worker finds before the update | Result |
 | --- | --- |
-| One command line without the option | The update goes on as before |
-| One command line with the option, and a usable ledger | The update goes on |
-| No Server process for this database, or several with different ledgers | `failed` with `ledger_unknown` |
-| A Server of another OS user, a ledger that the worker cannot read, or no executable in the previous release | `failed` with `ledger_unusable` |
+| No ledger | The update goes on as before, whoever the users are |
+| A ledger that the worker can replay | The update goes on |
+| No source gives an answer | `failed` with `ledger_unknown` |
+| Sources, or two running Servers, name different ledgers, or only one of them has none | `failed` with `ledger_unknown` |
+| The Server runs as another OS user than the worker, the ledger file is missing or unreadable, or the previous release has no executable | `failed` with `ledger_unusable` |
 
-These refusals come while the Server still runs, and it keeps running. The Server creates the ledger file with the first decision. If the file did not exist before the update and still does not, there is nothing to replay. If it existed and is gone, the rollback fails. If the previous release and the candidate used different ledgers, or a job of an older worker does not record one and no Server process shows it, the rollback fails as well: the worker does not guess. Change the option of the service only between updates.
+These refusals come while the Server still runs, and it keeps running. The journal names the ledgers or the users, and says what to do. After a change of the service definition, restart the application service before an update.
 
-**Rights.** The replay reads the ledger and never writes to it. The restored database belongs to the worker's user. Both work only with the same OS identity for the worker and the Server, as [the contract requires](#local-contract), so a worker that runs as root for a Server of another user refuses the update when there is a ledger.
+**A new ledger.** The Server creates the ledger file only with the first decision, and a missing file stops an update. When you turn the option on, create an empty file first, as the Server's user and with mode 0600. The Server and `reconcile-restore` accept it. Do not do this when a ledger that had decisions is missing: find that file.
+
+**During the recovery.** The worker looks at the running candidate once more before it stops it. If the previous release and the candidate used different ledgers, the rollback fails. For a job of an older worker, which does not record a ledger, it uses the same three sources, and the rollback fails if none gives an answer. If a recorded ledger is gone, the rollback fails. Change the option of the service only between updates.
+
+**Smoke check.** The candidate's smoke check runs on a disposable database and never gets the ledger. The worker does not start with a configuration whose `smoke_args` name it.
+
+**Rights.** The replay reads the ledger and never writes to it. The restored database belongs to the worker's user. Both work only with the same OS identity for the worker and the Server, as [the contract requires](#local-contract). So a worker that runs as root for a Server of another user refuses the update when there is a ledger.
 
 **What to check afterwards.** `reconciliation.json` in the job directory holds the whole result of the command in `result`, and in `to_check` every field of it whose name ends in `_to_check` and that is not empty, for example `members_to_check`. The receipt does not contain it, and the worker prints no identifiers. Look at the file after every rollback:
 
@@ -77,7 +90,7 @@ The example [systemd unit](../../deploy/server-update/teamup-server-update.servi
 
 The example [configuration](../../deploy/server-update/example.json) contains host-local values. Set `User` and `Group` in the worker unit to the Server's OS identity and keep the worker configuration and notice helper root-owned. An existing root-owned installation can stay in place while an operator bootstraps a separate service-owned deployment root. Build and install the bootstrapped Server into its final release directory before starting it so its virtual environment entry point uses the correct path. The application service, including its drop-ins, must start `current/.venv/bin/teamup-server`. Install the [recovery guard drop-in](../../deploy/server-update/10-recovery-guard.conf) for the application service and adjust its marker path to `state_dir/recovery.pending`. Verify that all automatic application starts use this condition. Keep the worker's state directory and live database on the same filesystem to support atomic recovery publication.
 
-The configured commands must refer to the same application unit and must wait for the requested action to finish. For a system unit, give the service identity only the exact two systemctl invocations needed for that unit, with `NOPASSWD` and `NOSETENV`. Validate local sudoers configuration with `visudo`. For a user-managed application unit the same OS identity can use exact `systemctl --user` invocations. Set `smoke_args` to the applicable application flags such as `--liveness`. The worker supplies a separate loopback address and disposable database for each smoke check. The application unit retains its production arguments. Protect the fixed command configuration, the installed worker and the notice helper from writes by the application account.
+The configured commands must refer to the same application unit and must wait for the requested action to finish. For a system unit, give the service identity only the exact two systemctl invocations needed for that unit, with `NOPASSWD` and `NOSETENV`. Validate local sudoers configuration with `visudo`. For a user-managed application unit the same OS identity can use exact `systemctl --user` invocations. Set `smoke_args` to the applicable application flags such as `--liveness`, but never to `--reconciliation-ledger`. The optional `reconciliation_ledger` is described under [Rollback and the reconciliation ledger](#rollback-and-the-reconciliation-ledger). The worker supplies a separate loopback address and disposable database for each smoke check. The application unit retains its production arguments. Protect the fixed command configuration, the installed worker and the notice helper from writes by the application account.
 
 Set `TEAMUP_SERVER_UPDATE_SOCKET` in the application unit to the worker's configured `socket`. Before granting deploy permission, verify that the existing Server can publish maintenance notices, the worker can read the approved feed through the host's network path and the correct Server assets are listed. A local catalog or mirror is useful for offline hosts. Keep any copied catalog and mirror operator-controlled and update them together. Leave the worker enabled independently of application restarts.
 

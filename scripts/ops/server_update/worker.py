@@ -371,7 +371,7 @@ class Worker:
                 self._terminal(job, "completed")
                 return
             # The candidate may use another ledger than the release before it.
-            running = reconciliation.running_ledgers(self.config.database)
+            running = self.host.ledgers_in_use(job)
             if job["phase"] != "recovery_ready" or not self._is_reconciled(job, running):
                 if current not in (previous, candidate):
                     raise ValueError("current moved outside the interrupted job")
@@ -411,7 +411,7 @@ class Worker:
         else:
             self._terminal(job, "rolled_back", job["failure"])
 
-    def _is_reconciled(self, job: dict, running: dict) -> bool:
+    def _is_reconciled(self, job: dict, running: set) -> bool:
         """Whether the previous release may start on the database that is in place."""
         if not job.get("restore_database", False):
             return True

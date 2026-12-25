@@ -2,29 +2,62 @@
 
 import argparse
 import json
+import logging
 import os
+import pwd
+import re
 import stat
-from collections.abc import Callable
+from collections.abc import Callable, Collection
+from dataclasses import dataclass
 from pathlib import Path
 
 from scripts.ops.snapshot_sqlite import entry_mode
 
+LOGGER = logging.getLogger(__name__)
 PROCESSES = Path("/proc")
 RECORD = "reconciliation.json"
 _ENVIRONMENT = {"PATH": os.defpath}
 
 
-def _options(argv: list[str]) -> argparse.Namespace | None:
-    """The options of a serving ``teamup-server`` command line; None for anything else."""
-    for index, token in enumerate(argv):
-        module = token == "teamup_server.main" and argv[index - 1] == "-m"
-        if module or Path(token).name == "teamup-server":
-            break
+@dataclass(frozen=True)
+class Service:
+    """What the service manager would start, with every drop-in applied."""
+
+    ledger: Path | None
+    user: str
+
+
+def _serving_options(argv: list[str]) -> list[str] | None:
+    """The arguments of a Server's own process; None for any other program.
+
+    A wrapper such as sudo has the same words in its command line, so only the
+    program itself counts, or the script or module that a Python interpreter runs.
+    """
+    if not argv:
+        return None
+    if Path(argv[0]).name == "teamup-server":
+        options = argv[1:]
+    elif re.fullmatch(r"python[0-9.]*t?", Path(argv[0]).name):
+        rest = iter(argv[1:])
+        for token in rest:
+            if token in ("-X", "-W"):
+                next(rest, None)
+            elif token == "-m":
+                if next(rest, None) != "teamup_server.main":
+                    return None
+                break
+            elif not token.startswith("-"):
+                if Path(token).name != "teamup-server":
+                    return None
+                break
+        options = list(rest)
     else:
         return None
-    options = argv[index + 1:]
-    if not options or not options[0].startswith("-"):
-        return None  # a subcommand such as maintenance-notice does not serve
+    # The first word of accounts, maintenance-notice and the other commands is their name.
+    return options if options and options[0].startswith("-") else None
+
+
+def _paths(options: list[str]) -> argparse.Namespace | None:
     # Like the Server's own parser: "--name value", "--name=value", and the last one counts.
     parser = argparse.ArgumentParser(add_help=False, exit_on_error=False)
     parser.add_argument("--db")
@@ -35,43 +68,139 @@ def _options(argv: list[str]) -> argparse.Namespace | None:
         return None
 
 
+def _same_file(path: Path, database: Path) -> bool:
+    if os.path.realpath(path) == os.path.realpath(database):
+        return True
+    try:
+        return path.samefile(database)
+    except FileNotFoundError:
+        return False
+
+
 def running_ledgers(database: Path) -> dict[Path | None, set[int]]:
     """The ledger of each running Server of this database, with the owners of the processes.
 
-    The command line of the process is what the service really started, whatever
-    unit, drop-in or wrapper it came from. ``None`` stands for no ledger.
+    The command line of the process is what the service really started. ``None``
+    stands for no ledger.
     """
     found: dict[Path | None, set[int]] = {}
     try:
         processes = list(PROCESSES.iterdir())
     except OSError:
         return found
+    hidden = 0
     for process in processes:
         if not process.name.isdecimal():
             continue
         try:
             argv = os.fsdecode((process / "cmdline").read_bytes()).split("\0")[:-1]
-            options = _options(argv)
+            serving = _serving_options(argv)
+            options = None if serving is None else _paths(serving)
             if options is None or options.db is None:
                 continue
 
             def absolute(value: str, process: Path = process) -> Path:
                 path = Path(value)
-                if not path.is_absolute():
-                    path = Path(os.readlink(process / "cwd")) / path
-                return Path(os.path.realpath(path))
+                return path if path.is_absolute() else Path(os.readlink(process / "cwd")) / path
 
-            if absolute(options.db) != Path(os.path.realpath(database)):
+            if not _same_file(absolute(options.db), database):
                 continue
             ledger = options.reconciliation_ledger
-            owner = process.stat().st_uid
-            found.setdefault(None if ledger is None else absolute(ledger), set()).add(owner)
+            path = None if ledger is None else Path(os.path.realpath(absolute(ledger)))
+            found.setdefault(path, set()).add(process.stat().st_uid)
+        except PermissionError:
+            hidden += 1  # another user's; it may be a Server of this database or not
         except OSError:
-            continue  # it has ended, or it belongs to somebody else
+            continue  # it has ended
+    if hidden and not found:
+        LOGGER.warning(
+            "No running Server of this database was found; %s processes of other users"
+            " could not be read", hidden,
+        )
     return found
 
 
-def settle(job: dict, running: dict[Path | None, set[int]]) -> dict:
+def definition_command(start_command: tuple[str, ...]) -> list[str] | None:
+    """Ask the service manager about the unit that the worker starts; None if it is no unit."""
+    words = list(start_command)
+    elevated = Path(words[0]).name == "sudo"
+    if elevated:
+        words = words[1:]
+        while words and words[0] in ("-n", "--non-interactive", "--"):
+            words = words[1:]
+    if not words or Path(words[0]).name != "systemctl":
+        return None
+    flags = {word for word in words[1:] if word.startswith("-")}
+    rest = [word for word in words[1:] if not word.startswith("-")]
+    if (
+        flags - {"--user", "--system", "--no-block", "--quiet", "-q", "--no-ask-password"}
+        or elevated and "--user" in flags
+        or len(rest) != 2
+        or rest[0] not in ("start", "restart")
+    ):
+        return None
+    scope = ["--user"] if "--user" in flags else []
+    # Reading a unit needs no rights, so sudo is left out.
+    properties = ["-p", "LoadState", "-p", "ExecStart", "-p", "User"]
+    return [words[0], *scope, "show", "--no-pager", *properties, "--", rest[1]]
+
+
+def read_definition(output: str, database: Path, *, user_unit: bool) -> Service | None:
+    """Read what ``systemctl show`` prints; None for anything that is not certain."""
+    values: dict[str, list[str]] = {}
+    for line in output.splitlines():
+        name, _, value = line.partition("=")
+        values.setdefault(name, []).append(value)
+    if values.get("LoadState") != ["loaded"] or len(values.get("ExecStart", [])) != 1:
+        return None
+    command = re.fullmatch(
+        r"\{ path=(.*?) ; argv\[\]=(.*) ; ignore_errors=.*\}", values["ExecStart"][0]
+    )
+    # Variables are not expanded there, and quotes are not told from the words themselves.
+    if command is None or re.search(r"[$\"'\\]", command[2]):
+        return None
+    # The words are joined with spaces. All that a Server gets are "--name" options,
+    # so a value with spaces goes on until the next one.
+    program, *words = re.split(r" (?=--)", command[2])
+    if program == command[1]:
+        head = [program]
+    elif program.startswith(f"{command[1]} "):
+        script = program[len(command[1]) + 1:]
+        head = [command[1], *(["-m", script[3:]] if script.startswith("-m ") else [script])]
+    else:
+        return None
+    options = [part for word in words for part in _name_and_value(word)]
+    serving = _serving_options([*head, *options])
+    paths = None if serving is None else _paths(serving)
+    if paths is None or paths.db is None or not Path(paths.db).is_absolute():
+        return None
+    ledger = paths.reconciliation_ledger
+    if ledger is not None and not Path(ledger).is_absolute():
+        return None
+    try:
+        if not _same_file(Path(paths.db), database):
+            return None
+    except OSError:
+        return None
+    user = user_name(os.geteuid()) if user_unit else (values.get("User") or [""])[0] or "root"
+    if user.isdecimal():
+        user = user_name(int(user))
+    return Service(None if ledger is None else Path(os.path.realpath(ledger)), user)
+
+
+def _name_and_value(word: str) -> list[str]:
+    name, space, value = word.partition(" ")
+    return [name, value] if space and "=" not in name else [word]
+
+
+def user_name(number: int) -> str:
+    try:
+        return pwd.getpwuid(number).pw_name
+    except KeyError:
+        return str(number)
+
+
+def settle(job: dict, running: Collection[Path | None]) -> dict:
     """What is known about the ledger: recorded before the stop, or seen in use since."""
     known = job.get("ledger")
     paths = set(running) if known is None else {known["path"] and Path(known["path"]), *running}
@@ -109,14 +238,26 @@ def server_command(job: dict) -> Path:
     return Path(job["previous_release"]) / ".venv/bin/teamup-server"
 
 
-def is_usable(job: dict, ledger: Path, owners: set[int]) -> bool:
-    """Whether this worker can replay it; asked while the Server still runs."""
+def obstacle(job: dict, ledger: Path, users: set[str]) -> str | None:
+    """Why this worker could not replay it, and what to do; asked before anything stops."""
+    own = user_name(os.geteuid())
+    if users != {own}:
+        return (
+            f"the Server runs as {', '.join(sorted(users))} and this worker as {own}."
+            " Run both as the same user: set User= and Group= of the worker's unit to the Server's"
+        )
     mode = entry_mode(ledger)
-    return (
-        owners == {os.geteuid()}
-        and os.access(server_command(job), os.X_OK)
-        and (mode is None or stat.S_ISREG(ledger.stat().st_mode) and os.access(ledger, os.R_OK))
-    )
+    if mode is None:
+        return (
+            f"the ledger file {ledger} does not exist. Correct the path in the start command, or"
+            " put the file back. If the ledger is new and has no decision yet, create it as an"
+            " empty file that belongs to the Server's user, with mode 0600"
+        )
+    if not stat.S_ISREG(ledger.stat().st_mode) or not os.access(ledger, os.R_OK):
+        return f"the ledger {ledger} is not a file that {own} can read"
+    if not os.access(server_command(job), os.X_OK):
+        return f"the installed release has no executable {server_command(job)}"
+    return None
 
 
 def replay(job: dict, ledger: Path, database: Path, run: Callable) -> dict:

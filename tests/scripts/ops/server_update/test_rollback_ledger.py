@@ -5,11 +5,13 @@ import os
 import random
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
 import time
 from contextlib import closing
+from dataclasses import replace
 from importlib.metadata import version
 from itertools import product
 from pathlib import Path
@@ -70,6 +72,8 @@ class Installation:
         self.live = folder / "live.db"
         self.ledger = folder / "with space" / "ledger.jsonl"
         self.ledger.parent.mkdir()
+        if ledger:
+            self.ledger.touch(mode=0o600)
         self.guard = self.state / "recovery.pending"
         self.pid = folder / "server.pid"
         with closing(socket.socket()) as listener:
@@ -206,7 +210,7 @@ def test_an_account_disabled_by_the_failed_candidate_stays_disabled(every_case, 
 
                 def damage():
                     stop()
-                    if site.ledger.exists():
+                    if site.ledger.read_text():
                         with site.ledger.open("a") as file:
                             file.write('{"torn')
 
@@ -251,100 +255,330 @@ def _process(folder, number, argv, *, cwd=None):
         (process / "cwd").symlink_to(cwd)
 
 
-def test_the_ledger_is_read_from_the_running_server(every_case, monkeypatch):
-    """From the arguments of the process, in every form that the Server accepts."""
+OPTION = "--reconciliation-ledger"
+
+
+def test_only_a_server_of_this_database_counts(every_case, monkeypatch):
+    """Real processes, and on Linux the real /proc; elsewhere their arguments in a tree."""
 
     def check(folder, case):
         live, ledger = folder / "live.db", folder / "a ledger.jsonl"
+        live.touch()
         (folder / "link.db").symlink_to(live)
-        server = ["/usr/bin/python3", "/srv/current/.venv/bin/teamup-server"]
-        option = "--reconciliation-ledger"
+        script = folder / "bin" / "teamup-server"
+        package = folder / "teamup_server"
+        script.parent.mkdir()
+        package.mkdir()
+        (package / "__init__.py").touch()
+        for program in (script, package / "main.py"):
+            program.write_text("import time\nprint('up', flush=True)\ntime.sleep(600)\n")
+        server = [sys.executable, script]
+        module = [sys.executable, "-m", "teamup_server.main"]
+        shell = ["/bin/sh", "-c", "echo up; sleep 600; :", "sudo"]
+        with_ledger = ["--db", live, OPTION, ledger]
         cases = {
-            "separate": ([*server, "--db", live, option, ledger], {ledger}),
-            "joined": ([*server, f"--db={live}", f"{option}={ledger}"], {ledger}),
+            "separate": ([*server, *with_ledger], {ledger}),
+            "joined": ([*server, f"--db={live}", f"{OPTION}={ledger}"], {ledger}),
             "short": ([*server, "--db", live, "--reconc", ledger], {ledger}),
-            "last": ([*server, option, "/other", "--db", live, option, ledger], {ledger}),
-            "module": (["python", "-m", "teamup_server.main", "--db", live, option, ledger], {ledger}),
-            "relative": ([*server, "--db", "live.db", option, ledger.name], {ledger}),
-            "link": ([*server, "--db", folder / "link.db", option, ledger], {ledger}),
+            "last": ([*server, OPTION, "/other", *with_ledger], {ledger}),
+            "module": ([*module, *with_ledger], {ledger}),
+            "interpreter options": ([sys.executable, "-X", "utf8", "-u", script, *with_ledger], {ledger}),
+            "relative": ([*server, "--db", "live.db", OPTION, ledger.name], {ledger}),
+            "link": ([*server, "--db", folder / "link.db", OPTION, ledger], {ledger}),
             "none": ([*server, "--liveness", "--db", live], {None}),
-            "other database": ([*server, "--db", folder / "smoke.db", option, ledger], set()),
-            "subcommand": ([*server, "maintenance-notice", "--db", live], set()),
-            "other program": (["/usr/bin/sqlite3", "--db", live], set()),
+            "other database": ([*server, "--db", folder / "smoke.db", OPTION, ledger], set()),
+            "notice": ([*server, "maintenance-notice", "--db", live], set()),
+            "accounts": ([*module, "accounts", "disable", "--db", live], set()),
+            "reconcile": ([*server, "reconcile-restore", "--db", live, "--ledger", ledger], set()),
+            "wrapper": ([*shell, script, *with_ledger], set()),
+            "other script": ([sys.executable, "-c", script.read_text(), script, *with_ledger], set()),
             "broken": ([*server, "--db"], set()),
         }
         argv, expected = cases[case]
-        monkeypatch.setattr(reconciliation, "PROCESSES", folder / "proc")
-        _process(folder / "proc", 12, argv, cwd=folder)
-        (folder / "proc" / "13").mkdir()  # it has ended
-        (folder / "proc" / "self").mkdir()
-        found = reconciliation.running_ledgers(live)
+        process = subprocess.Popen(
+            argv, cwd=folder, stdout=subprocess.PIPE, start_new_session=True,
+            env={**minimal_env(), "PYTHONPATH": str(folder)},
+        )
+        try:
+            assert process.stdout.readline() == b"up\n"
+            if not Path("/proc").exists():
+                monkeypatch.setattr(reconciliation, "PROCESSES", folder / "proc")
+                _process(folder / "proc", process.pid, argv, cwd=folder)
+                (folder / "proc" / "13").mkdir()  # it has ended
+                (folder / "proc" / "self").mkdir()
+            found = reconciliation.running_ledgers(live)
+        finally:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+            process.stdout.close()
         assert set(found) == {p and Path(os.path.realpath(p)) for p in expected}
         assert all(owners == {os.geteuid()} for owners in found.values())
 
     names = (
-        "separate", "joined", "short", "last", "module", "relative", "link", "none",
-        "other database", "subcommand", "other program", "broken",
+        "separate", "joined", "short", "last", "module", "interpreter options", "relative",
+        "link", "none", "other database", "notice", "accounts", "reconcile", "wrapper",
+        "other script", "broken",
     )
-    every_case(check, count=12, case=names)
+    every_case(check, count=16, case=names)
 
 
-def test_an_update_does_not_start_when_its_rollback_could_not_be_safe(every_case, monkeypatch):
+def test_a_process_that_cannot_be_read_is_reported(tmp_path, monkeypatch, caplog):
+    """Another user's directory. It does not hide a Server that can be read."""
+    live = tmp_path / "live.db"
+    live.touch()
+    tree = tmp_path / "proc"
+    monkeypatch.setattr(reconciliation, "PROCESSES", tree)
+    _process(tree, 1, ["teamup-server", "--db", "live.db", OPTION, "/ledger"], cwd=tmp_path)
+
+    def refuse(_):
+        raise PermissionError
+
+    monkeypatch.setattr(os, "readlink", refuse)
+    assert reconciliation.running_ledgers(live) == {}
+    assert "1 processes of other users could not be read" in caplog.text
+    caplog.clear()
+    _process(tree, 2, ["teamup-server", "--db", live])
+    assert set(reconciliation.running_ledgers(live)) == {None}
+    assert not caplog.text
+
+
+def _shown(command, *, user="", state="loaded"):
+    """What systemctl show prints for one unit, as systemd formats it."""
+    start = "".join(
+        f"ExecStart={{ path={path} ; argv[]={argv} ; ignore_errors=no ; start_time=[n/a] ;"
+        " stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }\n"
+        for path, argv in command
+    )
+    return f"{start}User={user}\nLoadState={state}\n"
+
+
+def test_the_effective_command_of_the_unit_is_read(every_case):
+    """Paths may have spaces. What is not certain is not known, and never "no ledger"."""
+
+    def check(folder, case):
+        live, ledger = folder / "live data" / "live.db", folder / "my ledgers" / "ledger one.jsonl"
+        live.parent.mkdir()
+        live.touch()
+        program = folder / "my install" / "teamup-server"
+        base = f"{program} --db {live} --port 8765"
+        python = "/usr/bin/python3"
+        one, unknown = {ledger}, None
+        cases = {
+            "base unit": ([(program, base)], {None}),
+            "drop-in": ([(program, f"{base} {OPTION} {ledger}")], one),
+            "ledger first": ([(program, f"{program} {OPTION} {ledger} --db {live} --liveness")], one),
+            "joined": ([(program, f"{program} {OPTION}={ledger} --db={live}")], one),
+            "module": ([(python, f"{python} -m teamup_server.main --db {live} {OPTION} {ledger}")], one),
+            "script": ([(python, f"{python} {program} --db {live} {OPTION} {ledger}")], one),
+            "variable": ([(program, f"{base} {OPTION} ${{LEDGER}}")], unknown),
+            "more options": ([(program, f"{base} $OPTIONS")], unknown),
+            "quoted": ([(program, f'{base} {OPTION} "{ledger}"')], unknown),
+            "wrapper": ([("/bin/sh", f"/bin/sh -c exec {program} --db {live}")], unknown),
+            "subcommand": ([(program, f"{program} accounts --db {live}")], unknown),
+            "two commands": ([(program, base), (program, base)], unknown),
+            "no command": ([], unknown),
+            "other database": ([(program, f"{program} --db {folder / 'other.db'}")], unknown),
+            "relative": ([(program, f"{base} {OPTION} ledger.jsonl")], unknown),
+            "not loaded": ([(program, base)], unknown),
+        }
+        command, expected = cases[case]
+        output = _shown(command, user="svc", state="not-found" if case == "not loaded" else "loaded")
+        service = reconciliation.read_definition(output, live, user_unit=False)
+        if expected is None:
+            assert service is None
+        else:
+            assert {service.ledger} == {p and Path(os.path.realpath(p)) for p in expected}
+            assert service.user == "svc"
+        root = reconciliation.read_definition(_shown(command), live, user_unit=False)
+        assert root is None or root.user == "root"
+
+    names = (
+        "base unit", "drop-in", "ledger first", "joined", "module", "script", "variable",
+        "more options", "quoted", "wrapper", "subcommand", "two commands", "no command",
+        "other database", "relative", "not loaded",
+    )
+    every_case(check, count=16, case=names)
+
+
+def test_the_unit_is_asked_for_without_more_rights(every_case):
+    def check(folder, case):
+        control = "/usr/bin/systemctl"
+        properties = ["-p", "LoadState", "-p", "ExecStart", "-p", "User", "--", "x.service"]
+        commands = {
+            "sudo": (["/usr/bin/sudo", "-n", control, "start", "x.service"], []),
+            "user": ([control, "--user", "start", "x.service"], ["--user"]),
+            "restart": ([control, "restart", "--no-block", "x.service"], []),
+            "other user": (["/usr/bin/sudo", "-u", "x", control, "start", "x.service"], None),
+            "root's manager": (["/usr/bin/sudo", control, "--user", "start", "x.service"], None),
+            "other host": ([control, "--host=h", "start", "x.service"], None),
+            "two units": ([control, "start", "x.service", "y.service"], None),
+            "script": (["/usr/local/bin/start-server"], None),
+        }
+        command, scope = commands[case]
+        assert reconciliation.definition_command(tuple(command)) == (
+            None if scope is None else [control, *scope, "show", "--no-pager", *properties]
+        )
+
+    names = (
+        "sudo", "user", "restart", "other user", "root's manager", "other host", "two units",
+        "script",
+    )
+    every_case(check, count=8, case=names)
+
+
+def test_an_update_does_not_start_when_its_rollback_could_not_be_safe(every_case, monkeypatch, caplog):
     """The Server is not stopped. Without a ledger, nothing more is asked for."""
 
     def check(folder, case):
         site = Site(folder, "unused")
         monkeypatch.setattr(reconciliation, "PROCESSES", folder / "proc")
-        ledger = folder / "ledger.jsonl"
+        own = reconciliation.user_name(os.geteuid())
+        ledger = Path(os.path.realpath(folder)) / "a ledger.jsonl"
         ledger.touch()
         executable = site.previous / ".venv/bin/teamup-server"
         executable.parent.mkdir(parents=True)
         executable.touch(mode=0o755)
         argv = ["teamup-server", "--db", site.live]
-        with_ledger = [*argv, "--reconciliation-ledger", ledger]
-        job = {"previous_release": str(site.previous)}
-        if case != "no process":
-            _process(folder / "proc", 1, argv if case == "no ledger" else with_ledger)
-        if case == "two ledgers":
-            _process(folder / "proc", 2, argv)
-        elif case in ("no executable", "no ledger"):
+        with_ledger = [*argv, OPTION, ledger]
+        # case: running Servers, the unit (or a failure), the configuration, the result
+        process, unit, record, unknown, unusable = (
+            "running Server", "service definition", "worker configuration",
+            "ledger_unknown", "ledger_unusable",
+        )
+        cases = {
+            "process only": ([with_ledger], None, None, process),
+            "process and unit": ([with_ledger], (ledger, own), None, process),
+            "unit only": ([], (ledger, own), None, unit),
+            "configured": ([], None, str(ledger), record),
+            "configured, no systemctl": ([], "missing", str(ledger), record),
+            "no ledger": ([argv], None, None, process),
+            "no ledger, unit": ([], (None, "somebody"), None, unit),
+            "no ledger, configured": ([], "fails", "none", record),
+            "nothing known": ([], None, None, unknown),
+            "systemctl fails": ([], "fails", None, unknown),
+            "systemctl is missing": ([], "missing", None, unknown),
+            "two ledgers": ([with_ledger, argv], None, None, unknown),
+            "drop-in without restart": ([argv], (ledger, own), None, unknown),
+            "drop-in removed": ([with_ledger], (None, own), None, unknown),
+            "configuration is old": ([with_ledger], None, "none", unknown),
+            "unit of another user": ([], (ledger, "somebody"), None, unusable),
+            "another user": ([with_ledger], None, None, unusable),
+            "no executable": ([with_ledger], None, None, unusable),
+            "directory": ([with_ledger], None, None, unusable),
+            "missing": ([with_ledger], None, None, unusable),
+            "unreadable": ([with_ledger], None, None, unusable),
+        }
+        servers, definition, configured, expected = cases[case]
+        for number, server in enumerate(servers, 1):
+            _process(folder / "proc", number, server)
+        control = folder / "systemctl"
+        if definition is not None and definition != "missing":
+            text = "exit 1"
+            if definition != "fails":
+                path, user = definition
+                option = f" {OPTION} {path}" if path else ""
+                command = f"/srv/teamup-server --db {site.live}{option}"
+                text = f"cat <<'E'\n{_shown([('/srv/teamup-server', command)], user=user)}E"
+            control.write_text(f"#!/bin/sh\n{text}\n")
+            control.chmod(0o755)
+        if definition is not None:
+            command = (str(control), "start", "x.service")
+            site.config = replace(site.config, start_command=command)
+        site.config = replace(site.config, reconciliation_ledger=configured)
+        if case in ("no executable", "no ledger"):
             executable.unlink()
         elif case == "unreadable":
             ledger.chmod(0)
-        elif case == "directory":
+        elif case in ("directory", "missing"):
             ledger.unlink()
-            ledger.mkdir()
-        elif case == "other owner":
-            monkeypatch.setattr(reconciliation.os, "geteuid", lambda: -1)
-        elif case == "no decision yet":
-            ledger.unlink()
-        host = site.worker().host
-        real = Path(os.path.realpath(ledger))
-        good = {
-            "ledger": {"path": str(real), "found": True},
-            "no decision yet": {"path": str(real), "found": False},
-            "no ledger": {"path": None, "found": False},
-        }
-        if case in good:
-            assert host.find_ledger(job) == good[case]
-            return
-        code = "ledger_unknown" if case in ("no process", "two ledgers") else "ledger_unusable"
-        with pytest.raises(HostFailure, match=code):
-            host.find_ledger(job)
-        worker = site.worker()
-        worker.host.stop = worker.host.stage = lambda *_: pytest.fail("went on")
-        monkeypatch.setattr(worker, "_check_prior_version", lambda _: None)
-        site.worker().host.switch(site.previous.resolve())
-        worker.jobs.save({**site.job, "state": "queued"})
-        worker.run_pending()
+            if case == "directory":
+                ledger.mkdir()
+        job = {"previous_release": str(site.previous)}
+        with monkeypatch.context() as patch:
+            if case in ("another user", "no ledger"):  # it matters only with a ledger
+                real = reconciliation.running_ledgers
+                patch.setattr(
+                    reconciliation, "running_ledgers",
+                    lambda database: {path: {4000000001} for path in real(database)},
+                )
+            worker = site.worker()
+            del worker.host._run  # the test's own; this one runs the systemctl above
+            host = worker.host
+            if not expected.startswith("ledger_"):
+                without = "no ledger" in case
+                assert host.find_ledger(job) == {
+                    "path": None if without else str(ledger), "found": not without,
+                    "source": expected,
+                }
+                return
+            worker.host.stop = worker.host.stage = lambda *_: pytest.fail("went on")
+            patch.setattr(worker, "_check_prior_version", lambda _: None)
+            worker.host.switch(site.previous.resolve())
+            worker.jobs.save({**site.job, "state": "queued"})
+            caplog.clear()
+            worker.run_pending()
         saved = worker.jobs.load()
-        assert (saved["state"], saved["failure"]) == ("failed", code)
+        assert (saved["state"], saved["failure"]) == ("failed", expected)
+        assert not site.guard.exists()
+        named = {
+            "nothing known": ["reconciliation_ledger in the worker configuration", '"none"'],
+            "drop-in without restart": [f"definition: {ledger}", "Server: no ledger", "restart"],
+            "drop-in removed": [f"Server: {ledger}", "definition: no ledger", "restart"],
+            "unit of another user": ["runs as somebody", f"worker as {own}", "User="],
+            "another user": ["runs as 4000000001", f"worker as {own}", "User="],
+            "missing": [f"{ledger} does not exist", "empty file"],
+        }.get(case, [])
+        assert [text for text in named if text not in caplog.text] == []
 
     names = (
-        "ledger", "no decision yet", "no ledger", "no process", "two ledgers", "no executable",
-        "directory", "other owner", *(["unreadable"] if os.geteuid() else []),
+        "process only", "process and unit", "unit only", "configured", "configured, no systemctl",
+        "no ledger", "no ledger, unit", "no ledger, configured", "nothing known",
+        "systemctl fails", "systemctl is missing", "two ledgers", "drop-in without restart",
+        "drop-in removed", "configuration is old", "unit of another user", "another user",
+        "no executable", "directory", "missing", *(["unreadable"] if os.geteuid() else []),
     )
     every_case(check, count=len(names), case=names)
+
+
+def test_a_new_ledger_can_start_as_an_empty_file(tmp_path):
+    """What the refusal for a missing file advises, with the real command and Server."""
+    site = Installation(tmp_path, ledger=True)
+    site.ledger.touch(mode=0o600)
+    command = [str(site.next / ".venv/bin/teamup-server"), "reconcile-restore", "--db", site.live,
+               "--ledger", site.ledger]
+    result = subprocess.run(command, check=True, capture_output=True, text=True)
+    assert json.loads(result.stdout)["reconciled_seq"] == 0
+    site.start()
+    try:
+        site.disable_removed()
+        assert site.ledger.stat().st_size > 0
+    finally:
+        site.stop()
+
+
+def test_the_worker_configuration_and_the_ledger(every_case):
+    def check(folder, case):
+        settings = {**json.loads((ROOT / "deploy/server-update/example.json").read_text())}
+        values = {
+            "path": ("reconciliation_ledger", "/a ledger", True),
+            "none": ("reconciliation_ledger", "none", True),
+            "relative": ("reconciliation_ledger", "ledger", False),
+            "number": ("reconciliation_ledger", 1, False),
+            "smoke": ("smoke_args", ["--liveness"], True),
+            "smoke with ledger": ("smoke_args", [OPTION, "/ledger"], False),
+            "smoke with short": ("smoke_args", ["--reconc=/ledger"], False),
+        }
+        key, value, valid = values[case]
+        file = folder / "worker.json"
+        file.write_text(json.dumps({**settings, key: value}))
+        if valid:
+            UpdateConfig.read(file)
+        else:
+            with pytest.raises(ValueError, match="ledger"):
+                UpdateConfig.read(file)
+
+    names = ("path", "none", "relative", "number", "smoke", "smoke with ledger", "smoke with short")
+    every_case(check, count=7, case=names)
 
 
 LEDGER = b"+ledger"
@@ -699,6 +933,8 @@ def test_which_ledger_a_recovery_uses(every_case, monkeypatch):
             displaced=phase != "recovering",
         ))
         monkeypatch.setattr(reconciliation, "PROCESSES", folder / "proc")
+        configured = {"configured": str(site.ledger), "configured none": "none"}.get(case)
+        site.site.config = replace(site.site.config, reconciliation_ledger=configured)
         worker = site.worker()
         started = []
         worker.host.start = lambda: started.append(True)
@@ -709,6 +945,7 @@ def test_which_ledger_a_recovery_uses(every_case, monkeypatch):
         none = {"path": None, "found": False}
         known = {
             "recorded": {"path": str(ledger), "found": True}, "seen": None, "unknown": None,
+            "configured": None, "configured none": None,
             "none": none, "seen none": None, "new in the candidate": none,
             "two": {"path": str(folder / "other"), "found": True},
             "gone": {"path": str(folder / "gone"), "found": True},
@@ -732,14 +969,14 @@ def test_which_ledger_a_recovery_uses(every_case, monkeypatch):
             assert LEDGER not in site.site.live.read_bytes()
         else:
             assert (state, started, site.site.guard.exists()) == ("rolled_back", [True], False)
-            replayed = case in ("recorded", "seen", "new in the candidate")
+            replayed = case in ("recorded", "seen", "new in the candidate", "configured")
             assert (LEDGER in site.site.live.read_bytes()) == replayed
 
     names = (
         "recorded", "seen", "new in the candidate", "none", "seen none", "no decision",
-        "unknown", "two", "gone",
+        "unknown", "two", "gone", "configured", "configured none",
     )
-    every_case(check, count=18, case=names, phase=("recovering", "recovery_ready"))
+    every_case(check, count=22, case=names, phase=("recovering", "recovery_ready"))
 
 
 def test_a_database_that_was_not_restored_is_not_replayed(tmp_path, monkeypatch):
