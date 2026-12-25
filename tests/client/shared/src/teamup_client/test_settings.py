@@ -1,4 +1,6 @@
 import asyncio
+import io
+import json
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -256,9 +258,9 @@ def test_setup_refuses_a_path_that_cannot_hold_the_private_sockets_before_probin
         too_long = Path(directory) / ("d" * 120) / "client.json"
         for target in (folder / "client.json", too_long):
             # A first-run test reports the same refusal as the save it precedes.
-            for op in ("setup", "test"):
+            for op in ({"op": "setup"}, {"op": "test", "first_run": True}):
                 with pytest.raises(ProviderError) as refusal:
-                    call(op, "http", values={"url": "http://127.0.0.1:8765"}, config=str(target))
+                    call(**op, provider="http", values={"url": "http://127.0.0.1:8765"}, config=str(target))
                 assert refusal.value.code == "profile_location_unusable"
         probe.assert_not_called()
         assert list(Path(directory).iterdir()) == []
@@ -270,13 +272,25 @@ def test_a_first_run_test_reports_an_existing_profile_and_an_ordinary_test_does_
         target.write_bytes(b'{"mine": true}')
         values = {"url": "http://127.0.0.1:8765"}
         with pytest.raises(ProviderError, match="profile_exists"):
-            call("test", "http", values=values, config=str(target))
+            call("test", "http", values=values, config=str(target), first_run=True)
         with pytest.raises(ProviderError, match="invalid_configuration"):
-            call("test", "http", values=values, config="relative/client.json")
+            call("test", "http", values=values, config="relative/client.json", first_run=True)
         probe.assert_not_called()
         # A test from Settings names no profile path and only probes.
         assert call("test", "http", values=values) == {"state": "ready"}
         probe.assert_called_once()
+        assert target.read_bytes() == b'{"mine": true}'
+
+
+def test_a_released_desktop_re_saves_a_connection_with_its_profile_path():
+    # Desktops up to v0.4.15 name the existing profile on the test that
+    # precedes a rename or a re-save (#814). It must only probe.
+    with short_socket_dir() as directory, patch("teamup_client._server_settings._probe") as probe:
+        target = Path(directory) / "client.json"
+        target.write_bytes(b'{"mine": true}')
+        url = "http://127.0.0.1:8765"
+        assert call("test", "http", values={"url": url}, config=str(target)) == {"state": "ready"}
+        probe.assert_awaited_once_with(url, None)
         assert target.read_bytes() == b'{"mine": true}'
 
 
@@ -321,9 +335,9 @@ def test_setup_refuses_a_relative_path_a_shared_socket_directory_and_a_running_c
 
         def refused(code, config=target):
             # The first-run test sees every refusal that the save would give.
-            for op in ("setup", "test"):
+            for op in ({"op": "setup"}, {"op": "test", "first_run": True}):
                 with pytest.raises(ProviderError) as refusal:
-                    call(op, "http", values=values, config=str(config))
+                    call(**op, provider="http", values=values, config=str(config))
                 assert refusal.value.code == code
             probe.assert_not_called()
             # Nothing was written at the refused path, through a link either,
@@ -389,7 +403,7 @@ def test_setup_refuses_a_relative_path_a_shared_socket_directory_and_a_running_c
         # What a Client that has exited leaves behind (its lock file, a socket
         # file nobody listens on, its cache) is not a running Client.
         assert lock.exists() and client_socket.exists()
-        assert call("test", "http", values=values, config=str(target)) == {"state": "ready"}
+        assert call("test", "http", values=values, config=str(target), first_run=True) == {"state": "ready"}
         assert not target.exists()
         assert call("setup", "http", values=values, config=str(target)) == {"state": "ready"}
         assert read_config(target).socket_path == client_socket
@@ -470,3 +484,74 @@ def test_the_helper_reports_fixed_codes_for_setup_refusals(monkeypatch, capsys):
         monkeypatch.setattr(sys, "stdin", type("Input", (), {"buffer": io.BytesIO(json.dumps(request).encode())})())
         settings.main()
         assert json.loads(capsys.readouterr().out) == {"error": "profile_location_unusable"}
+
+
+FILE_FIELDS = {
+    "identity_file": ("ssh", {"host": "office", "remote_port": "8765"}),
+    "ca_file": ("https", {"url": "https://team.example"}),
+}
+
+
+def assert_file_unavailable(field, path, monkeypatch, capsys):
+    """The helper answers the fixed code for ``path`` and never probes."""
+    provider, values = FILE_FIELDS[field]
+    request = {"op": "test", "provider": provider, "values": {**values, field: str(path)}}
+    monkeypatch.setattr(sys, "argv", ["settings", "/trusted/ssh.py"])
+    monkeypatch.setattr(settings.os, "umask", lambda mask: mask)
+    monkeypatch.setattr(sys, "stdin", type("Input", (), {"buffer": io.BytesIO(json.dumps(request).encode())})())
+    with (
+        patch("teamup_client._server_settings._probe") as probe,
+        patch.object(SSHProvider, "open") as forward,
+    ):
+        settings.main()
+    assert json.loads(capsys.readouterr().out) == {"error": "file_unavailable"}
+    probe.assert_not_called()
+    forward.assert_not_called()
+
+
+@pytest.mark.parametrize("field", FILE_FIELDS)
+def test_the_helper_answers_file_unavailable_for_a_path_without_a_known_home(
+    field, unresolved_home, tmp_path, monkeypatch, capsys
+):
+    # A file that really has the typed name, below the working directory, is
+    # not what the person meant and is never used (#808).
+    typed = Path(unresolved_home + "/key")
+    monkeypatch.chdir(tmp_path)
+    typed.parent.mkdir()
+    typed.touch()
+    assert_file_unavailable(field, typed, monkeypatch, capsys)
+
+
+@pytest.mark.parametrize("field", FILE_FIELDS)
+def test_the_helper_answers_file_unavailable_for_a_home_name_that_cannot_be_encoded(field, monkeypatch, capsys):
+    # JSON can carry half a surrogate pair. POSIX raises UnicodeEncodeError
+    # while it looks this user up (#808).
+    assert_file_unavailable(field, "~\ud800/key", monkeypatch, capsys)
+
+
+@pytest.mark.parametrize("field", FILE_FIELDS)
+def test_the_helper_answers_file_unavailable_for_a_name_that_is_too_long(field, tmp_path, monkeypatch, capsys):
+    assert_file_unavailable(field, tmp_path / ("k" * 1000), monkeypatch, capsys)
+
+
+@pytest.mark.parametrize("field", FILE_FIELDS)
+def test_the_helper_answers_file_unavailable_below_a_folder_it_cannot_search(field, tmp_path, monkeypatch, capsys):
+    # The file does not exist, so the answer is also right where mode 0 stops
+    # nobody (Windows, root). Elsewhere the check itself is refused.
+    folder = tmp_path / "locked"
+    folder.mkdir()
+    folder.chmod(0)
+    try:
+        assert_file_unavailable(field, folder / "key", monkeypatch, capsys)
+    finally:
+        folder.chmod(0o700)
+
+
+def test_a_key_or_certificate_path_still_expands_the_home_directory(tmp_path, monkeypatch):
+    for name in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(name, str(tmp_path))
+    (tmp_path / "ca.pem").touch()
+    values = {"url": "https://team.example", "ca_file": "~/ca.pem"}
+    with patch("teamup_client._server_settings._probe") as probe:
+        assert call("test", "https", values=values) == {"state": "ready"}
+    probe.assert_awaited_once_with("https://team.example", str(tmp_path / "ca.pem"))
