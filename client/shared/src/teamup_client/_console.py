@@ -179,18 +179,27 @@ class ConsoleSession:
             offline_cache is not None and not self._sign_out_reason and offline_cache.holds(remember_scope)
         )
         # This Console's last failed Server exchange as (class, time, destination it
-        # was about), or None (#572). Listener threads read it, so it is replaced whole.
+        # was about, start of the exchange), or None (#572). Listener threads read it,
+        # so it is replaced whole.
         self._failure = None
 
-    def _note_exchange(self, about, error=None, *, timed_out=False):
-        """Record how an exchange with the Server at ``about`` ended, for a direct profile only."""
+    def _note_exchange(self, about, began, error=None, *, timed_out=False):
+        """Record how an exchange with the Server at ``about`` ended, for a direct profile only.
+
+        An edited profile gives the sign-in form and the Workspace different
+        Servers. What one of them answers says nothing about the other.
+        """
+        last = self._failure
+        same = last is None or last[2] == about
         failure = CONNECTION_FAILED if timed_out else getattr(error, "failure", None)
         if failure in FAILURES and direct(about):
-            self._failure = failure, self._now(), about
-        elif not timed_out and (
+            if same or last[2] != self.destination:
+                self._failure = failure, self._now(), about, began
+        elif last is not None and same and began >= last[3] and not timed_out and (
             error is None or error.code != "unavailable" or getattr(error, "answered", False)
         ):
-            # An answer from the Server, a TeamUp refusal included.
+            # An answer from the Server, a TeamUp refusal included. It ends no failure
+            # of another Server, and none of an exchange that began after this one.
             self._failure = None
 
     def destination_status(self):
@@ -350,7 +359,7 @@ class ConsoleSession:
                 return {"state": "wrong_credentials"}
             self._login_task = asyncio.current_task()
             # The Server this attempt goes to, as the panel names it (#572).
-            about = self.destination
+            about, began = self.destination, self._now()
             try:
                 async with asyncio.timeout(CONSOLE_LOGIN_SECONDS):
                     if remember_scope is not None and self.reader is None and self._verify_saved_account:
@@ -364,6 +373,7 @@ class ConsoleSession:
                         {"workspace_destination": (self._workspace_destination(),)}
                         if self._current_destination is not None and self._holds_workspace() else {}
                     )
+                    began = self._now()  # After the account check above, which may have failed.
                     authenticated = await self._sign_in(username, password, remember_scope, **pinned)
                     if self.cache is None:
                         reader, authenticated_scope = authenticated
@@ -373,11 +383,11 @@ class ConsoleSession:
                 if error.code == "session_revoked" and self.cache:
                     self._end_session("session_revoked")
                     return self._signed_out()
+                self._note_exchange(about, began, error)
                 if self.destination != about:
                     # The profile was edited during the attempt: the class belongs to
                     # a Server that is no longer the one shown.
                     about = None
-                self._note_exchange(about, error)
                 if error.code in {"unauthorized", "invalid_request"}:
                     return {"state": "wrong_credentials"}
                 if error.code == "rate_limited":
@@ -407,7 +417,7 @@ class ConsoleSession:
             self.reader = reader
             self._needs_reauthentication = False
             self._sign_out_reason = None
-            self._failure = None
+            self._note_exchange(about, began)
             result = self.status()
             if self.cache:
                 if owner != previous_account:
@@ -519,7 +529,7 @@ class ConsoleSession:
     async def _check_saved_account(self):
         # The saved account belongs to the profile this Client loaded, not to an
         # edited one that the sign-in form already names.
-        about = self._workspace_destination()
+        about, began = self._workspace_destination(), self._now()
         try:
             async with asyncio.timeout(ACCOUNT_CHECK_SECONDS):
                 await self._verify_saved_account()
@@ -527,16 +537,16 @@ class ConsoleSession:
             if self.reader is None and self._sign_out_reason is None and error.code == "session_revoked":
                 self._end_session("session_revoked")
             elif self.reader is None:
-                self._note_exchange(about, error)
+                self._note_exchange(about, began, error)
         except OSError as error:
             if self.reader is None and isinstance(error, TimeoutError):
-                self._note_exchange(about, timed_out=True)
+                self._note_exchange(about, began, timed_out=True)
         else:
             if self.reader is None:
-                self._note_exchange(about)
+                self._note_exchange(about, began)
 
     async def _check_account(self, reader):
-        about = self._workspace_destination()
+        about, began = self._workspace_destination(), self._now()
         try:
             async with asyncio.timeout(ACCOUNT_CHECK_SECONDS):
                 owner = await reader.verify_console_account(include_session_status=True)
@@ -549,7 +559,7 @@ class ConsoleSession:
                 else:
                     if isinstance(error, (ClientError, TimeoutError)):
                         self._note_exchange(
-                            about, error if isinstance(error, ClientError) else None,
+                            about, began, error if isinstance(error, ClientError) else None,
                             timed_out=isinstance(error, TimeoutError),
                         )
                     self.connection = "connecting"
@@ -562,7 +572,7 @@ class ConsoleSession:
             return False
         if reader is not self.reader:
             return False
-        self._note_exchange(about)
+        self._note_exchange(about, began)
         if owner != self._account:
             self._end_session(None)
             return False
@@ -1118,7 +1128,7 @@ class ConsoleSession:
         True means the Server answered without reporting a revocation. Expiry and
         an older Server's generic denial leave the sign-in as it is.
         """
-        about = self._workspace_destination()
+        about, began = self._workspace_destination(), self._now()
         try:
             async with asyncio.timeout(ACCOUNT_CHECK_SECONDS):
                 await reader.verify_console_account(include_session_status=True)
@@ -1128,14 +1138,14 @@ class ConsoleSession:
                     self._end_session("session_revoked")
                 return False
             if reader is self.reader:
-                self._note_exchange(about, error)
+                self._note_exchange(about, began, error)
             return error.code in {"session_expired", "unauthorized"}
         except OSError as error:
             if reader is self.reader and isinstance(error, TimeoutError):
-                self._note_exchange(about, timed_out=True)
+                self._note_exchange(about, began, timed_out=True)
             return False
         if reader is self.reader:
-            self._note_exchange(about)
+            self._note_exchange(about, began)
         return True
 
     def _shared_read_check(self, reader):

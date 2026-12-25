@@ -3,6 +3,8 @@
 import datetime
 import ipaddress
 import json
+import random
+import socket
 import ssl
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -12,6 +14,24 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
+
+
+def closed_port():
+    """A loopback port where nothing listens, for a test that needs a refused connection.
+
+    It is below the range that Linux, macOS and Windows assign ports from, so no
+    listener that binds port 0 meanwhile can get it. Holding it bound without
+    listening is no alternative: macOS then drops the connection attempt instead of
+    refusing it, and the caller only times out.
+    """
+    for port in random.sample(range(20_000, 32_000), 50):
+        with socket.socket() as probe:
+            try:
+                probe.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+            return port
+    raise AssertionError("No free loopback port")
 
 
 def _name(common_name):

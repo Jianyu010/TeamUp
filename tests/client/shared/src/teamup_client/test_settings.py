@@ -1,6 +1,9 @@
 import asyncio
+import builtins
 import io
 import json
+import os
+import ssl
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -636,18 +639,32 @@ def test_summary_reports_saved_destinations_and_never_a_path_or_a_user(monkeypat
             profiles[ssh] = {"transport": "ssh", "host": "team-server", "port": 8765}
         before = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in profiles}
         listing = sorted(str(path) for path in root.rglob("*"))
-        # The certificate and key files are never opened.
-        ca.chmod(0)
-        key.chmod(0)
+        # The certificate and key files are never opened, by Python or by OpenSSL.
+        opened = []
+
+        def guard(owner, name):
+            real = getattr(owner, name)
+
+            def guarded(*arguments, **options):
+                for value in (*arguments, *options.values()):
+                    if isinstance(value, (str, os.PathLike)) and Path(value).name in {ca.name, key.name}:
+                        opened.append(name)
+                        raise PermissionError(name)
+                return real(*arguments, **options)
+
+            monkeypatch.setattr(owner, name, guarded)
+
+        for owner, name in (
+            (builtins, "open"), (io, "open"), (os, "open"), (ssl.SSLContext, "load_verify_locations"),
+        ):
+            guard(owner, name)
         for name in ("HOME", "USERPROFILE"):
             monkeypatch.setenv(name, str(root))
 
         answer = call("summary", configs=[
             *map(str, profiles), str(root / "absent.json"), "relative/client.json", "~/b/client.json", 7,
         ])
-        ca.chmod(0o600)
-        key.chmod(0o600)
-
+        assert opened == []
         assert answer == {"destinations": [*profiles.values(), None, None, profiles[local], None]}
         text = str(answer)
         for private in (str(root), "deploy", "2222", "id_test", "ca.pem", "client.sock"):

@@ -7,7 +7,6 @@ spawns the real helper from this environment.
 
 import json
 import shutil
-import socket
 import subprocess
 import sys
 import threading
@@ -18,7 +17,7 @@ from pathlib import Path
 import pytest
 
 from tests._env import PROCESS_START_TIMEOUT, allow, minimal_env, short_socket_dir
-from tests._tls import Authority, listener
+from tests._tls import Authority, closed_port, listener
 
 BRIDGE = Path(__file__).resolve().parents[2] / "client/shared/desktop/settings.cjs"
 
@@ -146,17 +145,13 @@ def test_only_a_first_run_test_is_refused_where_a_profile_exists():
 def test_a_failed_direct_check_names_what_failed(tmp_path):
     # #572: the class comes from the helper's own probe and passes the bridge unchanged.
     authority = Authority(tmp_path)
-    with socket.socket() as reserved:
-        # Nothing listens there once it is closed.
-        reserved.bind(("127.0.0.1", 0))
-        closed = reserved.getsockname()[1]
     with (
         desktop() as (profiles, launch),
         listener(tls=authority.server_context()) as (untrusted, _),
         listener(lambda _h: (502, b"<html>Bad gateway</html>")) as (other, _),
     ):
         for provider, url, failure in (
-            ("http", f"http://127.0.0.1:{closed}", "connection_failed"),
+            ("http", f"http://127.0.0.1:{closed_port()}", "connection_failed"),
             ("https", f"https://127.0.0.1:{untrusted}", "certificate_untrusted"),
             ("http", f"http://127.0.0.1:{other}", "server_unavailable"),
         ):

@@ -7,7 +7,6 @@ certificate cases here fail.
 """
 
 import asyncio
-import socket
 import ssl
 from types import SimpleNamespace
 
@@ -18,15 +17,9 @@ from teamup_client._failure import FAILURES, direct, transport_failure
 from teamup_client.communication import ProviderError
 from teamup_client.ipc import ClientError
 
-from tests._tls import Authority, listener
+from tests._tls import Authority, closed_port, listener
 
 ROOM = "00000000-0000-4000-8000-000000000001"
-
-
-def _free_port():
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        return probe.getsockname()[1]
 
 
 def _request(origin, ca_file, method="GET", path="/auth/capabilities", **options):
@@ -96,7 +89,7 @@ def test_a_verified_teamup_answer_has_no_failure(tmp_path, via):
 @pytest.mark.parametrize("via", [_request, _probe])
 def test_no_listener_and_a_listener_without_tls_are_connection_failures(tmp_path, via):
     authority = Authority(tmp_path)
-    assert _failed(lambda: via(f"https://127.0.0.1:{_free_port()}", authority.ca_file)) == "connection_failed"
+    assert _failed(lambda: via(f"https://127.0.0.1:{closed_port()}", authority.ca_file)) == "connection_failed"
     with listener() as (port, _seen):  # Plain HTTP where TLS is expected.
         assert _failed(lambda: via(f"https://127.0.0.1:{port}", authority.ca_file)) == "connection_failed"
     assert _failed(

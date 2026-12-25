@@ -7,7 +7,6 @@ reached over its loopback listener, which every platform has.
 import asyncio
 import json
 import secrets
-import socket
 import sys
 from contextlib import asynccontextmanager, contextmanager, suppress
 
@@ -16,7 +15,7 @@ from teamup_client import main as client_main
 
 from tests._env import isolated_client_config, short_socket_dir
 from tests._private import private_data_dir
-from tests._tls import Authority, listener
+from tests._tls import Authority, closed_port, listener
 
 CREDENTIALS = {"username": "alice", "password": "a password"}
 
@@ -59,9 +58,7 @@ async def client(monkeypatch, profile):
 def test_a_running_https_client_tells_the_three_failures_from_a_rejected_password(tmp_path, monkeypatch):
     async def scenario(root):
         trusted, unknown = Authority(root, "trusted"), Authority(root, "unknown")
-        with socket.socket() as reserved:
-            reserved.bind(("127.0.0.1", 0))
-            port = reserved.getsockname()[1]
+        port = closed_port()
         origin = f"https://127.0.0.1:{port}"
         destination = {"transport": "https", "origin": origin}
         profile = root / "client.json"

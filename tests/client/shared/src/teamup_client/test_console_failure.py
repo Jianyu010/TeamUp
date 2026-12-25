@@ -172,6 +172,84 @@ def test_the_saved_account_check_is_about_the_profile_the_client_loaded():
     asyncio.run(scenario())
 
 
+def test_an_exchange_with_another_server_or_an_older_one_leaves_the_class():
+    # An edited profile: the sign-in goes to the new Server while the Workspace and
+    # the saved account still belong to the Server this Client loaded.
+    other = {"transport": "https", "origin": "https://other.example.com"}
+    current, now, outcome = [other], [1000.0], []
+
+    async def attempt(*_arguments, **_options):
+        now[0] += 1
+        if outcome[0] is not None:
+            raise outcome[0]
+        return None, None
+
+    async def scenario():
+        session = ConsoleSession(
+            None, attempt, "scope", verify_saved_account=attempt, clock=lambda: now[0],
+            destination=lambda: HTTPS, current_destination=lambda: current[0],
+        )
+        failed = {"destination": other, "failure": "certificate_untrusted"}
+
+        async def fail():
+            outcome[:] = [_upstream.unavailable("certificate_untrusted")]
+            await session.login("alice", "a password")
+            assert session.destination_status() == failed
+
+        await fail()
+        # Neither an answer nor a failure of the first Server is about the one shown.
+        for result in (None, ClientError("unauthorized", "refused"), _upstream.unavailable("connection_failed")):
+            outcome[:] = [result]
+            await session._check_saved_account()
+            assert session.destination_status() == failed
+
+        # The same Server: an exchange that began before the failure ends late.
+        current[0] = HTTPS
+        failed["destination"] = HTTPS
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def slow():
+            started.set()
+            await release.wait()
+
+        session._verify_saved_account = slow
+        older = asyncio.create_task(session._check_saved_account())
+        await started.wait()
+        now[0] += 1
+        await fail()
+        release.set()
+        await older
+        assert session.destination_status() == failed
+        # The next one that the Server answers ends it.
+        outcome[:] = [None]
+        session._verify_saved_account = attempt
+        await session._check_saved_account()
+        assert session.destination_status() == {"destination": HTTPS}
+
+    asyncio.run(scenario())
+
+
+def test_a_sign_in_that_is_answered_ends_the_failure_of_the_check_before_it():
+    now = [1000.0]
+
+    async def verify():
+        now[0] += 1
+        raise _upstream.unavailable("connection_failed")
+
+    async def refuse(username, password, remember_scope):
+        now[0] += 1
+        raise ClientError("unauthorized", "Server rejected the credentials")
+
+    async def scenario():
+        session = ConsoleSession(
+            None, refuse, "scope", verify_saved_account=verify, destination=HTTPS, clock=lambda: now[0],
+        )
+        assert await session.login("alice", "a password", remember_scope="scope") == {"state": "wrong_credentials"}
+        assert session.destination_status() == {"destination": HTTPS}
+
+    asyncio.run(scenario())
+
+
 def test_the_end_of_a_sign_in_removes_the_class():
     outcome = [_upstream.unavailable("connection_failed"), ClientError("session_revoked", "revoked")]
 

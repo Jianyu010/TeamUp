@@ -240,6 +240,7 @@ const destination = destinationPanel({
     } : {}),
   },
 });
+get("app-settings").addEventListener("close", () => destination.refreshOffers());
 
 function supports(capability) {
   return !state.workspace.capabilities || state.workspace.capabilities.includes(capability);

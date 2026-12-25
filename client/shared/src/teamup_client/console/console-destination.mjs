@@ -119,7 +119,15 @@ export function destinationView(answer, status, last = null) {
 // `alternatives()` resolves the other saved connections as {id, name,
 // transport}; `select(id)` asks the host to open one; `settings()` returns a
 // function that opens Settings, or null. All three are optional.
-function problemNotice({notice, message, actions, note, result, create, alternatives, select, settings}) {
+//
+// The saved connections are read once each time a failure appears and again
+// when `refreshOffers` says that they may have changed. A read that failed is
+// repeated by a later poll, `RETRY_MS` after it at the earliest.
+const RETRY_MS = 30_000;
+
+function problemNotice({
+  notice, message, actions, note, result, create, alternatives, select, settings, now = Date.now,
+}) {
   let shown = "";
   let origin = "";
   let profile = "";
@@ -129,6 +137,9 @@ function problemNotice({notice, message, actions, note, result, create, alternat
   let outcome = "";
   let drawn = "";
   let buttons = [];
+  let https = false;
+  let request = 0;
+  let retryAt = Infinity;
 
   function noteText() {
     if (!offers.length) return "";
@@ -161,7 +172,11 @@ function problemNotice({notice, message, actions, note, result, create, alternat
         buttons.push(button);
       }
       for (const button of buttons) button.type = "button";
+      // A new list of connections replaces the buttons, for example just after
+      // Settings closed and gave the focus back to one of them.
+      const focused = [...actions.children].find(button => button === button.ownerDocument?.activeElement);
       actions.replaceChildren(...buttons);
+      if (focused) (buttons.find(button => button.textContent === focused.textContent) ?? buttons.at(-1))?.focus();
     }
     // aria-disabled, not disabled: a disabled button drops the focus too.
     for (const button of buttons) button.setAttribute("aria-disabled", String(busy));
@@ -190,8 +205,26 @@ function problemNotice({notice, message, actions, note, result, create, alternat
     }
   }
 
+  async function ask() {
+    const current = ++request;
+    retryAt = Infinity;
+    let saved;
+    try {
+      saved = await alternatives();
+    } catch {
+      // Any error means no new offer.
+      if (current === request) retryAt = now() + RETRY_MS;
+      return;
+    }
+    if (current !== request) return;
+    offers = (Array.isArray(saved) ? saved : []).filter(entry =>
+      entry && entry.transport === "ssh" && text(entry.id) && text(entry.name));
+    draw();
+  }
+
   return {
     get visible() { return Boolean(shown); },
+    refreshOffers() { if (shown && https && alternatives && select) void ask(); },
     update(answer) {
       const next = problemText(answer);
       const where = next ? answer.destination.origin : "";
@@ -203,6 +236,8 @@ function problemNotice({notice, message, actions, note, result, create, alternat
       shown = next;
       if (!shown || appeared) {
         episode++;
+        request++;
+        retryAt = Infinity;
         offers = [];
         outcome = "";
         busy = false;
@@ -216,17 +251,9 @@ function problemNotice({notice, message, actions, note, result, create, alternat
       }
       profile = text(answer.profile_name) ? "\u201c" + answer.profile_name + "\u201d" : "this connection";
       draw();
-      // Ask once each time a failure appears, never per poll, and only for HTTPS.
-      if (!appeared || answer.destination.transport !== "https" || !alternatives || !select) return;
-      const current = episode;
-      void (async () => {
-        let saved = [];
-        try { saved = await alternatives(); } catch { /* Any error means no offer. */ }
-        if (current !== episode) return;
-        offers = (Array.isArray(saved) ? saved : []).filter(entry =>
-          entry && entry.transport === "ssh" && text(entry.id) && text(entry.name));
-        draw();
-      })();
+      // Never per poll, and only for HTTPS.
+      https = answer.destination.transport === "https";
+      if (appeared || now() >= retryAt) this.refreshOffers();
     },
   };
 }
@@ -365,6 +392,8 @@ export function destinationPanel({read, group, button, panel, status, create, ob
     // After a sign-in answer or a Workspace poll (#572): the failure class can
     // change without the Live text changing. A host without the route is not asked again.
     recheck: () => answer === null ? Promise.resolve() : refresh(),
+    // The saved connections may have changed (#572).
+    refreshOffers: () => notice?.refreshOffers(),
     get problemShown() { return Boolean(notice?.visible); },
   };
 }

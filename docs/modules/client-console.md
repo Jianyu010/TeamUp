@@ -1301,7 +1301,11 @@ they saw before. Which send failures count as `not_sent` or `outcome_unknown`
    the Server and that failed with a class: a sign-in attempt, the saved-account
    check, or the account check behind Workspace reads and writes. A later
    exchange of those kinds that succeeds, or that the Server answers with a
-   TeamUp refusal, removes it; so does the end of a sign-in. The refusal
+   TeamUp refusal, removes it, provided that it was with the same destination
+   and began no earlier than the exchange that failed. After a profile edit the
+   sign-in and the Workspace can use different Servers: an exchange with one
+   never removes the class of the other, and never replaces the class of the
+   destination now shown. The end of a sign-in removes the class. The refusal
    counts whatever the state says: `session_expired` or `session_revoked` on a
    sign-in answers `unavailable`, but the Server answered. Any other failure
    without a class leaves it as it is. An account check started for an earlier sign-in
@@ -1398,7 +1402,10 @@ expands `~` in each path, as `create` and `setup` do, and answers null for a
 path that is then not absolute. The operation is matched before host actions
 and, like every operation, runs in the bridge's queue and answers `switching`
 once a switch has committed. The renderer calls it once each time a failure
-appears, never per poll, and treats any error as no offer. The transport
+appears and again when Settings closes while the failure is shown, because a
+connection may have been added, renamed or removed there. It never calls it per
+poll. Any error means no new offer: what is on screen stays, and a later poll
+asks again, 30 seconds after the error at the earliest. The transport
 comes from the profile file, not from the catalog's `provider`, because the
 original configuration has no provider in the catalog.
 
@@ -1501,7 +1508,8 @@ HTTP 503 with state `unavailable` and retries every class alike.
 - `console-destination.test.mjs` and `console-setup.test.mjs`: the notice and
   wording for each class, the offer with and without a saved SSH connection,
   what the button passes on, that the offer claims nothing about the Server it
-  leads to, that a poll keeps the focused button, answers without `failure`,
+  leads to, that it is read again after Settings closes and after an error but
+  not per poll, that a poll keeps the focused button, answers without `failure`,
   and the Settings and first-run messages.
 - The real unpackaged macOS app with a temporary profile against a loopback
   TLS Server: without the CA, with the Server stopped, with a wrong password,

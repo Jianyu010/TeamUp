@@ -450,6 +450,7 @@ function noticeFixture({first = https, alternatives, settings = true, withAction
   note.id = "connection-problem-note";
   result.id = "connection-problem-result";
   const asked = [], selected = [], opened = [];
+  const clock = {now: 0};
   let select = async () => {};
   const group = element(), button = element("button"), panel = element(), status = element("span");
   status.textContent = "Sign-in required";
@@ -458,7 +459,7 @@ function noticeFixture({first = https, alternatives, settings = true, withAction
     group, button, panel, status, root: element("document"), create: element, observe: () => {},
     read: async () => next,
     problem: {
-      notice, message, actions, note, result,
+      notice, message, actions, note, result, now: () => clock.now,
       ...(withActions ? {
         alternatives: async () => { asked.push(1); return typeof alternatives === "function" ? alternatives() : alternatives; },
         select: async id => { selected.push(id); return select(id); },
@@ -468,7 +469,7 @@ function noticeFixture({first = https, alternatives, settings = true, withAction
   });
   const labels = () => actions.children.map(child => child.textContent);
   return {
-    ...base, view, panel, notice, message, actions, note, result, asked, selected, opened, labels,
+    ...base, view, panel, notice, message, actions, note, result, asked, selected, opened, labels, clock,
     async answer(value) { next = value; await view.refresh(); await base.settle(); },
     click(label) { actions.children.find(child => child.textContent === label).fire("click"); return base.settle(); },
     // Leaves the next switch unanswered; the function returned refuses it.
@@ -597,6 +598,97 @@ test("the notice and the offer leave when the failure does, and are asked for ag
   assert.deepEqual(fx.labels(), ["Switch this window to \u201cOffice SSH\u201d (SSH)", "Open Settings"]);
   assert.deepEqual(fx.asked, [1, 1]);
   assert.deepEqual(fx.selected, []);
+});
+
+test("the offer follows the saved connections after Settings closes, and no poll reads them", async () => {
+  let saved = [];
+  const fx = noticeFixture({first: outage("connection_failed"), alternatives: () => saved});
+  await fx.settle();
+  const offered = (...names) => [...names.map(name => "Switch this window to \u201c" + name + "\u201d (SSH)"), "Open Settings"];
+  let reads = 1;
+  // Added, renamed, a second one, and all removed, while the same failure stays up.
+  for (const next of [[OFFICE], [{...OFFICE, name: "Lab SSH"}], [OFFICE, {id: "b", name: "B", transport: "ssh"}], []]) {
+    const before = fx.labels();
+    saved = next;
+    fx.clock.now += 3_600_000;
+    await fx.answer(outage("connection_failed"));
+    assert.equal(fx.asked.length, reads);
+    assert.deepEqual(fx.labels(), before);
+    fx.view.refreshOffers();
+    await fx.settle();
+    assert.equal(fx.asked.length, ++reads);
+    assert.deepEqual(fx.labels(), offered(...next.map(({name}) => name)));
+  }
+  assert.equal(fx.note.textContent, "");
+  // Of two reads only the later one counts.
+  const pending = [];
+  saved = new Promise(resolve => pending.push(resolve));
+  fx.view.refreshOffers();
+  saved = [OFFICE];
+  fx.view.refreshOffers();
+  await fx.settle();
+  pending[0]([]);
+  await fx.settle();
+  assert.deepEqual(fx.labels(), offered("Office SSH"));
+  // Without a failure, or for a Local one, Settings can close as often as it likes.
+  reads = fx.asked.length;
+  for (const answer of [https, outage("connection_failed", local)]) {
+    await fx.answer(answer);
+    fx.view.refreshOffers();
+  }
+  assert.equal(fx.asked.length, reads);
+  const script = await readFile(new URL("console.js", consoleDirectory), "utf8");
+  assert.match(script, /get\("app-settings"\)\.addEventListener\("close", \(\) => destination\.refreshOffers\(\)\);/);
+});
+
+test("a failed read of the saved connections is repeated by a later poll, not by every poll", async () => {
+  let fails = true;
+  const fx = noticeFixture({first: outage("connection_failed"), alternatives: () => {
+    if (fails) throw new Error("unavailable");
+    return [OFFICE];
+  }});
+  await fx.settle();
+  const poll = async at => { fx.clock.now = at; await fx.answer(outage("connection_failed")); return fx.asked.length; };
+  assert.equal(await poll(29_999), 1);
+  assert.equal(await poll(30_000), 2);
+  assert.equal(await poll(59_999), 2);
+  fails = false;
+  assert.equal(await poll(60_000), 3);
+  const offer = ["Switch this window to \u201cOffice SSH\u201d (SSH)", "Open Settings"];
+  assert.deepEqual(fx.labels(), offer);
+  assert.equal(await poll(900_000), 3);
+  // An error after Settings closed keeps the offer that is on screen.
+  fails = true;
+  fx.view.refreshOffers();
+  await fx.settle();
+  assert.deepEqual(fx.labels(), offer);
+});
+
+test("a new offer keeps the keyboard focus in the notice", async () => {
+  let saved = [OFFICE];
+  const fx = noticeFixture({first: outage("connection_failed"), alternatives: () => saved});
+  await fx.settle();
+  const document = {};
+  const focus = index => {
+    for (const button of fx.actions.children) button.ownerDocument = document;
+    document.activeElement = fx.actions.children[index];
+  };
+  const focused = [];
+  const {replaceChildren} = fx.actions;
+  fx.actions.replaceChildren = function(...nodes) {
+    for (const node of nodes) node.focus = () => focused.push(node.textContent);
+    replaceChildren.apply(this, nodes);
+  };
+  const update = async next => { saved = next; fx.view.refreshOffers(); await fx.settle(); };
+  focus(1);
+  await update([OFFICE, {id: "b", name: "B", transport: "ssh"}]);
+  assert.deepEqual(focused, ["Open Settings"]);
+  focus(1);  // The connection that is removed next.
+  await update([OFFICE]);
+  assert.deepEqual(focused, ["Open Settings", "Open Settings"]);
+  document.activeElement = null;
+  await update([]);
+  assert.equal(focused.length, 2, "focus elsewhere is left alone");
 });
 
 test("a refused switch is reported and leaves the offer usable", async () => {
