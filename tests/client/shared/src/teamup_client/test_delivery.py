@@ -2109,7 +2109,7 @@ _OLDER_NOTICE_COLUMNS = {
         "batch_revision", "batch_sealed", "candidate_writing", "control_digest",
         "unresolved_since", "confirmed", "candidate", "earlier",
     ),
-    "sessions": ("harness",),
+    "sessions": ("harness", "server_release"),
 }
 
 

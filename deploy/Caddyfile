@@ -63,7 +63,13 @@ https://{$TEAMUP_HTTPS_HOST}:{$TEAMUP_HTTPS_PORT:443} {
 
 	@teamup path /v1/* /console/ /dashboard/ /console/console.css /console/console.js /console/maintenance.js /console/accounts.js /console/server-updates.js
 	handle @teamup {
-		reverse_proxy 127.0.0.1:{$TEAMUP_UPSTREAM_PORT}
+		reverse_proxy 127.0.0.1:{$TEAMUP_UPSTREAM_PORT} {
+			transport http {
+				# Caddy's default is 2 minutes, and every TeamUp Server closes an idle
+				# connection sooner. docs/modules/client-server-v1.md, "Idle connections".
+				keepalive 2s
+			}
+		}
 	}
 
 	handle {

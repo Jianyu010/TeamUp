@@ -1,5 +1,4 @@
 import asyncio
-import datetime
 import ipaddress
 import json
 import os
@@ -15,10 +14,8 @@ from pathlib import Path
 
 import httpx
 import pytest
-from cryptography import x509
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import rsa
-from cryptography.x509.oid import NameOID
+from _ingress_fixtures import authority, leaf, tls_proxy, write_pair
+from cryptography.hazmat.primitives import serialization
 from test_account_pilot import login, password_command
 from test_loop import (
     ROOT,
@@ -36,66 +33,28 @@ from tests._source import SERVER_PYTHONPATH
 
 CADDY = os.environ.get("TEAMUP_CADDY_BIN") or shutil.which("caddy")
 
-pytestmark = pytest.mark.skipif(
+# Only the tests that start Caddy opt in on a binary. The certificate check at the
+# end of this file needs none and runs everywhere.
+requires_caddy = pytest.mark.skipif(
     CADDY is None, reason="set TEAMUP_CADDY_BIN or put caddy on PATH to opt in"
 )
 
 
-def generate_authority(common_name):
-    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common_name)])
-    now = datetime.datetime.now(datetime.UTC)
-    certificate = (
-        x509.CertificateBuilder()
-        .subject_name(name)
-        .issuer_name(name)
-        .public_key(key.public_key())
-        .serial_number(x509.random_serial_number())
-        .not_valid_before(now - datetime.timedelta(days=1))
-        .not_valid_after(now + datetime.timedelta(days=2))
-        .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
-        .sign(key, hashes.SHA256())
-    )
-    return key, certificate
+def write_chain(pki):
+    """Write the chain the Caddy fixture serves and trusts, and one unrelated CA.
 
-
-def generate_leaf(authority_key, authority_certificate):
-    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
-    now = datetime.datetime.now(datetime.UTC)
-    certificate = (
-        x509.CertificateBuilder()
-        .subject_name(name)
-        .issuer_name(authority_certificate.subject)
-        .public_key(key.public_key())
-        .serial_number(x509.random_serial_number())
-        .not_valid_before(now - datetime.timedelta(days=1))
-        .not_valid_after(now + datetime.timedelta(days=2))
-        .add_extension(
-            x509.SubjectAlternativeName(
-                [
-                    x509.DNSName("localhost"),
-                    x509.IPAddress(ipaddress.ip_address("127.0.0.1")),
-                    x509.IPAddress(ipaddress.ip_address("::1")),
-                ]
-            ),
-            critical=False,
-        )
-        .sign(authority_key, hashes.SHA256())
-    )
-    return key, certificate
-
-
-def write_key(path, key):
-    path.write_bytes(
-        key.private_bytes(
-            serialization.Encoding.PEM,
-            serialization.PrivateFormat.TraditionalOpenSSL,
-            serialization.NoEncryption(),
-        )
-    )
-    path.chmod(0o600)
-    return path
+    The certificates come from ``_ingress_fixtures``, which builds them to pass
+    strict X.509 checking. Python 3.13 turns that checking on by default.
+    """
+    ca = authority("TeamUp HTTPS acceptance CA")
+    _, untrusted_certificate = authority("TeamUp HTTPS untrusted CA")
+    certificate_path, key_path = write_pair(pki, "localhost", leaf(ca, names=("localhost",)))
+    return {
+        "ca": write_certificate(pki / "teamup-ca.pem", ca[1]),
+        "untrusted_ca": write_certificate(pki / "untrusted-ca.pem", untrusted_certificate),
+        "certificate": certificate_path,
+        "key": key_path,
+    }
 
 
 def write_certificate(path, certificate):
@@ -225,15 +184,11 @@ async def https_exchange(root):
 
         pki = root / "pki"
         pki.mkdir()
-        ca_key, ca_certificate = generate_authority("TeamUp HTTPS acceptance CA")
-        leaf_key, leaf_certificate = generate_leaf(ca_key, ca_certificate)
-        _, untrusted_certificate = generate_authority("TeamUp HTTPS untrusted CA")
-        ca_path = write_certificate(pki / "teamup-ca.pem", ca_certificate)
-        untrusted_path = write_certificate(
-            pki / "untrusted-ca.pem", untrusted_certificate
-        )
-        certificate_path = write_certificate(pki / "localhost.pem", leaf_certificate)
-        key_path = write_key(pki / "localhost.key", leaf_key)
+        chain = write_chain(pki)
+        ca_path = chain["ca"]
+        untrusted_path = chain["untrusted_ca"]
+        certificate_path = chain["certificate"]
+        key_path = chain["key"]
         trusted = ssl.create_default_context(cafile=str(ca_path))
         untrusted = ssl.create_default_context(cafile=str(untrusted_path))
 
@@ -432,6 +387,7 @@ async def https_exchange(root):
                                 ]
 
 
+@requires_caddy
 def test_caddy_https_proxy_login_sse_notice_and_reconnect():
     with tempfile.TemporaryDirectory(prefix="tu-https-", dir=None if sys.platform == "win32" else "/tmp") as directory:
 
@@ -442,6 +398,7 @@ def test_caddy_https_proxy_login_sse_notice_and_reconnect():
         asyncio.run(run())
 
 
+@requires_caddy
 def test_caddy_bind_fails_closed(tmp_path):
     base = {
         "TEAMUP_HTTPS_HOST": "localhost",
@@ -468,6 +425,7 @@ def test_caddy_bind_fails_closed(tmp_path):
     assert listen_addresses(json.loads(explicit.stdout)) == ["192.0.2.10:8443"]
 
 
+@requires_caddy
 def test_caddy_required_environment_fails_closed(tmp_path):
     base = {
         "TEAMUP_HTTPS_HOST": "localhost",
@@ -493,3 +451,25 @@ def test_caddy_required_environment_fails_closed(tmp_path):
         empty = adapt_caddyfile(base | {name: ""})
         assert empty.returncode != 0, empty.stdout
         assert empty.stderr
+
+
+def strict_handshake(port, ca_path):
+    """Connect as a client that checks certificates the way Python 3.13 does by default."""
+    context = ssl.create_default_context(cafile=str(ca_path))
+    context.verify_flags |= ssl.VERIFY_X509_STRICT
+    with (
+        socket.create_connection(("127.0.0.1", port), timeout=10) as connection,
+        context.wrap_socket(connection, server_hostname="localhost") as secured,
+    ):
+        return secured.version()
+
+
+def test_fixture_chain_passes_strict_verification_and_another_ca_is_rejected(tmp_path):
+    # No Caddy here: a Python TLS listener serves the same files Caddy is given.
+    chain = write_chain(tmp_path)
+    with tls_proxy(chain["certificate"], chain["key"], upstream_port=1) as port:
+        assert strict_handshake(port, chain["ca"])
+        with pytest.raises(ssl.SSLCertVerificationError) as rejected:
+            strict_handshake(port, chain["untrusted_ca"])
+        # Not found under the other CA, rather than refused for the chain's own shape.
+        assert rejected.value.verify_code == 20, rejected.value.verify_message
