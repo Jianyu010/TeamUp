@@ -5,8 +5,9 @@ from collections.abc import Awaitable
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from secrets import token_urlsafe
 from time import monotonic
-from typing import Protocol
+from typing import Any, Protocol
 
+import anyio
 import httpcore
 import httpx
 
@@ -259,6 +260,20 @@ class NoTurn(ClientError):
         super().__init__("unavailable", "TeamUp Client is busy; try again")
 
 
+class _Network(httpcore.AnyIOBackend):
+    """Remembers the one stream it opened for its connection."""
+
+    stream: httpcore.AsyncNetworkStream | None = None
+
+    async def connect_tcp(self, *args, **options):
+        self.stream = await super().connect_tcp(*args, **options)
+        return self.stream
+
+    async def connect_unix_socket(self, *args, **options):
+        self.stream = await super().connect_unix_socket(*args, **options)
+        return self.stream
+
+
 class _Connection(httpcore.AsyncHTTPConnection):
     """A connection that is either closed for its idle limit or used, never both (#845).
 
@@ -269,7 +284,10 @@ class _Connection(httpcore.AsyncHTTPConnection):
     and one that a request has started to use does not expire.
     """
 
-    _starting = 0
+    def __init__(self, **options):
+        self._network = _Network()
+        self._starting = 0
+        super().__init__(network_backend=self._network, **options)
 
     def has_expired(self):
         return not self._starting and super().has_expired()
@@ -281,6 +299,12 @@ class _Connection(httpcore.AsyncHTTPConnection):
         self._starting += 1
         try:
             return await super().handle_async_request(request)
+        except BaseException:
+            # httpcore drops a socket whose TLS handshake is cancelled without closing it.
+            if self.is_closed() and self._network.stream is not None:
+                with anyio.CancelScope(shield=True):
+                    await self._network.stream.aclose()
+            raise
         finally:
             self._starting -= 1
 
@@ -393,9 +417,16 @@ async def connect(config, *, transport_ready=None):
             for _ in range(REQUEST_POOL_COUNT)
         ]
         streams = await stack.enter_async_context(client(stream_limits))
-        yield Upstream(
+        upstream = Upstream(
             request_clients, streams, server_socket=server_socket, transport_ready=transport_ready,
         )
+        # Last in, so it runs before the pools close.
+        stack.push_async_callback(upstream.end_requests)
+        yield upstream
+
+
+class _Ended(Exception):
+    """The Client closed its connections while this request was running."""
 
 
 class Upstream:
@@ -404,9 +435,37 @@ class Upstream:
         self._streams = streams
         self.server_socket = server_socket
         self._transport_ready = transport_ready
+        self._closed = False
+        self._running: set[anyio.CancelScope] = set()
+        self._all_ended = asyncio.Event()
+
+    async def end_requests(self):
+        """End every running request and refuse new ones, so that the pools can close.
+
+        A pool only closes the connections it has. A request that is still connecting
+        would finish afterwards and leave its socket open (#846).
+        """
+        self._closed = True
+        for scope in self._running:
+            scope.cancel()
+        if self._running:
+            await self._all_ended.wait()
+
+    async def _exchange(self, operation):
+        with anyio.CancelScope() as scope:
+            self._running.add(scope)
+            try:
+                return await operation
+            finally:
+                self._running.discard(scope)
+                if self._closed and not self._running:
+                    self._all_ended.set()
+        raise _Ended
 
     def _require_transport(self, *, send=False):
-        if self._transport_ready is not None and not self._transport_ready():
+        if self._closed or (
+            self._transport_ready is not None and not self._transport_ready()
+        ):
             if send:
                 raise not_sent()
             raise unavailable()
@@ -469,22 +528,33 @@ class Upstream:
         if token is not None:
             headers["Authorization"] = f"Bearer {token}"
         client = self._request_clients[hash(token) % len(self._request_clients)]
-        options: dict[str, httpx.Timeout | bool] = (
+        options: dict[str, Any] = (
             {"timeout": httpx.Timeout(10, read=SERVER_READ_SECONDS, pool=POOL_WAIT_SECONDS)}
             if method == "GET" and SERVER_READ_SECONDS != 10 else {}
         )
         if required_renewal:
             options["follow_redirects"] = False
+        writing = False
+        if send:
+            async def trace(event, _info):
+                nonlocal writing
+                writing = writing or event == "http11.send_request_headers.started"
+
+            options["extensions"] = {"trace": trace}
         for attempt in range(2):
             self._require_transport(send=send)
             exchange_step.set("waiting")
             try:
-                response = await client.request(
+                response = await self._exchange(client.request(
                     method, f"/v1{path}", headers=headers, params=query, json=body,
                     **options,
-                )
+                ))
                 exchange_step.set("answered")
                 break
+            except _Ended:
+                if send:
+                    raise (outcome_unknown() if writing else not_sent()) from None
+                raise unavailable() from None
             except (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError, httpx.ConnectError) as exc:
                 if send:
                     raise (not_sent() if isinstance(exc, httpx.ConnectError)
@@ -524,15 +594,20 @@ class Upstream:
     async def events(self, token):
         self._require_transport()
         try:
-            async with self._streams.stream(
-                "GET",
-                "/v1/events",
-                headers={
-                    "Authorization": f"Bearer {token}",
-                    "Accept": "text/event-stream",
-                },
-                timeout=httpx.Timeout(10, read=45),
-            ) as response:
+            # An open stream ends when its pool closes; only the opening needs ending.
+            response = await self._exchange(self._streams.send(
+                self._streams.build_request(
+                    "GET",
+                    "/v1/events",
+                    headers={
+                        "Authorization": f"Bearer {token}",
+                        "Accept": "text/event-stream",
+                    },
+                    timeout=httpx.Timeout(10, read=45),
+                ),
+                stream=True,
+            ))
+            try:
                 if response.status_code != 200:
                     # The worker can retry all stream failures without accessing an error body.
                     raise unavailable()
@@ -542,5 +617,7 @@ class Upstream:
                 ):
                     raise unavailable()
                 yield response.aiter_lines()
-        except httpx.HTTPError:
+            finally:
+                await response.aclose()
+        except (httpx.HTTPError, _Ended):
             raise unavailable() from None
