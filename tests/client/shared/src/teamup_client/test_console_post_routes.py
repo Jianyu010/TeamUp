@@ -7,7 +7,7 @@ guard for that class of defect:
 * The routes are **discovered from the Console itself**. The handler has no route
   registry, so the candidates are every `/api/...` string held by the Console
   module's code and tables at run time, plus `/api/<word>`, `/api/<word>/<id>` and
-  `/api/<word>/<id>/<word>` for every word that module holds. A candidate counts
+  `/api/<word>/<id>/<action>` for every word that module holds. A candidate counts
   as a route only when a running Console answers an authenticated POST to it with
   anything but 404. Two Consoles are asked: one with every option on (offline
   cache, managed connection, update hook, private socket) and a signed-in one.
@@ -26,7 +26,13 @@ added by hand:
 * an identifier route that answers 404 to the probe's identifier (a UUID) because
   it wants another format;
 * a route that is only matched when the request carries a query;
-* a route decided in a helper module rather than in `teamup_client._console`;
+* a route decided in a helper module rather than in `teamup_client._console`, or
+  whose path is composed at run time and kept only in an object's attribute;
+* a new `/api/<word>/<id>/<action>` family that answers 404 to an unknown action
+  and does not test the action against a set of words in the function that names
+  the family (`action == "close"`, a tuple, a set in another function). Probed
+  there are the unknown action `probe` and one member of each such set; trying
+  every word is about 12,000 requests a listener, against a budget of seconds;
 * a route that stays 404 unless a Console option neither Console here turns on.
 
 Windows serves no private listener, so the private-only rows are only checked
@@ -265,14 +271,45 @@ class WatchedCache:
         return getattr(self._cache, name)
 
 
+def is_word(text):
+    return isinstance(text, str) and re.fullmatch(r"[a-z][a-z0-9-]*", text) is not None
+
+
+def action_families(code):
+    """Each word a function holds, with one member of each set of words that function tests.
+
+    A dispatcher for `/api/<word>/<id>/<action>` names the word and the set, either
+    written in place or as a module-level constant.
+    """
+    held, sets = set(), []
+    for value in code.co_consts:
+        if isinstance(value, (tuple, frozenset)):
+            held.update(value)
+        else:
+            held.add(value)
+        if isinstance(value, frozenset):
+            sets.append(value)
+    for name in code.co_names:
+        value = getattr(_console, name, None)
+        if isinstance(value, (tuple, list, set, frozenset, dict)):
+            sets.append(value)
+    actions = {min(group) for group in sets if group and all(map(is_word, group))}
+    return {(word, action) for word in filter(is_word, held) for action in actions}
+
+
 def console_constants():
-    """Every string, and every all-string collection, the Console module's code holds."""
-    texts, groups, seen = set(), set(), set()
+    """Every string, every all-string collection and every action family the Console module holds.
+
+    Walked: the module's compiled code (nested code included), its module-level
+    values, and the defaults and closure cells of its functions.
+    """
+    texts, groups, families, seen = set(), set(), set(), set()
 
     def walk(value):
         if isinstance(value, str):
             texts.add(value)
         elif isinstance(value, types.CodeType):
+            families.update(action_families(value))
             walk(value.co_consts)
         elif isinstance(value, dict):
             walk(tuple(value))
@@ -295,9 +332,17 @@ def console_constants():
             else:
                 walk(value.__code__)
                 walk(getattr(value, "__wrapped__", None))
+                walk(value.__defaults__)
+                walk(value.__kwdefaults__)
+                for cell in value.__closure__ or ():
+                    try:
+                        walk(cell.cell_contents)
+                    except ValueError:  # a cell that was never filled
+                        pass
 
+    walk(_console.__spec__.loader.get_code(_console.__name__))
     walk(tuple(value for name, value in vars(_console).items() if not name.startswith("__")))
-    return texts, groups
+    return texts, groups, families
 
 
 @dataclass
@@ -329,15 +374,19 @@ async def post(client, row, credentials):
         return None, f"no answer ({type(error).__name__})"
 
 
-async def discover(listeners, credentials, calls, observed, *, harmless=()):
-    """Ask a running Console which candidate paths it serves for POST."""
-    texts, observed.groups = console_constants()
-    words = sorted(text for text in texts if re.fullmatch(r"[a-z][a-z0-9-]*", text))
+async def discover(listeners, credentials, calls, observed, *, expected=()):
+    """Ask a running Console which candidate paths it serves for POST.
+
+    The probes may make exactly the `expected` calls and no other.
+    """
+    texts, observed.groups, families = console_constants()
     candidates = {}
-    for word in words:
+    for word in sorted(filter(is_word, texts)):
         candidates[f"/api/{word}"] = f"/api/{word}"
         candidates[f"/api/{word}/{TASK}"] = f"/api/{word}{ID}"
         candidates[f"/api/{word}/{TASK}/probe"] = f"/api/{word}{ID}{ID}"
+    for word, action in sorted(families):
+        candidates[f"/api/{word}/{TASK}/{action}"] = f"/api/{word}{ID}{ID}"
     candidates.update({text: text for text in texts if text.startswith("/api/")})
     limit = asyncio.Semaphore(16)
     routed = []
@@ -357,20 +406,23 @@ async def discover(listeners, credentials, calls, observed, *, harmless=()):
     await asyncio.gather(*(
         probe(name, client, path) for name, client in listeners.items() for path in candidates
     ))
-    reached = [name for name in names(calls) if name not in harmless]
+    made = sorted(calls, key=repr)
     calls.clear()
-    if reached:
-        # Ask again one at a time, so the failure names the path that made the call.
-        reached = []
+    culprits = []
+    if made != sorted(expected, key=repr):
+        # Ask again one at a time, so the failure names the paths that made a call.
         for name, client, path in sorted(routed, key=lambda item: (item[0], item[2])):
-            await client.post(path, json=[], headers=credentials)
-            made = [made for made in names(calls) if made not in harmless]
-            if made:
-                reached.append(f"POST {path} on the {name} listener made {made}")
+            try:
+                await client.post(path, json=[], headers=credentials)
+            except httpx.HTTPError:
+                pass
+            if calls:
+                culprits.append(f"POST {path} on the {name} listener made {calls[:]}")
             calls.clear()
     observed.expect(
-        "discovery", not reached,
-        "a discovery probe must be refused before any call, but " + "; ".join(reached or ["one was not"]),
+        "discovery", made == sorted(expected, key=repr),
+        f"the discovery probes made {made}; expected exactly {list(expected)}, because a probe is refused "
+        "before any call. " + "; ".join(culprits),
     )
 
 
@@ -432,8 +484,13 @@ async def drive_full_console(directory, observed):
                     base_url=base, transport=httpx.AsyncHTTPTransport(uds=socket), timeout=10,
                 )
             try:
-                # Forgetting the offline grant asks no reader and takes no body.
-                await discover(listeners, credentials, calls, observed, harmless=("cache.forget",))
+                observed.expect("discovery", not calls, f"starting the Console made {calls[:]}; expected no call")
+                calls.clear()
+                # One probe is not refused: forgetting the offline grant reads no
+                # body, so the private listener's probe of it forgets once, with
+                # no grant. Nothing else may be called.
+                forgets = [call("cache.forget", None)] if "private" in listeners else []
+                await discover(listeners, credentials, calls, observed, expected=forgets)
 
                 for name, client in listeners.items():
                     for row in ROUTES:
@@ -463,7 +520,7 @@ async def drive_full_console(directory, observed):
                         # The hook runs after the answer. A hook that never runs is
                         # reported below like any other missing call.
                         try:
-                            await asyncio.wait_for(updated.wait(), 1)
+                            await asyncio.wait_for(updated.wait(), 5)
                         except TimeoutError:
                             pass
                     observed.expect(
@@ -547,7 +604,11 @@ def observed(tmp_path_factory):
         await drive_full_console(tmp_path_factory.mktemp("console"), result)
         await drive_signed_in_console(result)
 
-    asyncio.run(scenario())
+    with pytest.MonkeyPatch.context() as patch:
+        # httpcore looks for the optional `sniffio` again on every request, which is
+        # half of this file's time. Without it httpcore runs on asyncio, as here.
+        patch.setitem(sys.modules, "sniffio", None)
+        asyncio.run(scenario())
     return result
 
 
@@ -575,13 +636,14 @@ def test_every_post_route_the_console_serves_has_a_row(observed):
             f"but has no row in ROUTES. Add Route({route!r}, <the call it must make>, <query>, <body>) to "
             f"{__name__} with the request docs/modules/client-console.md documents for it."
         )
+    everywhere = {"loopback", "signed-in loopback"} | ({"private"} if HAS_PRIVATE_LISTENER else set())
     for route, members in sorted(rows.items()):
-        private_only = observed.served[route] == {"private"}
         for row in members:
-            if HAS_PRIVATE_LISTENER and row.private_only != private_only:
+            listeners = {"private"} if row.private_only else everywhere
+            if observed.served[route] != listeners:
                 problems.append(
-                    f"POST {row.path} is served on the {', '.join(sorted(observed.served[route]))} listener(s), "
-                    f"but its row says private_only={row.private_only}."
+                    f"POST {row.path} is served on the listeners {sorted(observed.served[route])}, but its row "
+                    f"(private_only={row.private_only}) says {sorted(listeners)}."
                 )
         if route.endswith(ID + ID):
             # The last segment is an action the handler checks against its own set.
