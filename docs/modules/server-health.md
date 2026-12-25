@@ -1,6 +1,6 @@
 # Server health
 
-What the Server reports about itself when its own work is slow or stuck. Providers: the Server component for maintenance passes, Collaboration (`teamup_core`) for write turns. Reader: the operator, through the Server's log. Tracked in [#828](https://github.com/Jianyu010/TeamUp/issues/828).
+What the Server reports about itself when its own work is slow or stuck. Providers: the Server component for maintenance passes, Collaboration (`teamup_core`) for write turns. Readers: the operator, through the Server's log, and whatever watches the Server, through the [health check](#health-check). Tracked in [#828](https://github.com/Jianyu010/TeamUp/issues/828).
 
 ## Slow maintenance passes
 
@@ -98,6 +98,47 @@ The stop turned away 194 waiting requests and cancelled 1 running request
 
 A write that is stuck inside its turn cannot be interrupted if it belongs to a request. The storage then closes only when the write ends, and the stop waits up to 30 seconds for that, as before.
 
-## Planned, not implemented
+## Health check
 
-- A health check route ([#827](https://github.com/Jianyu010/TeamUp/issues/827)).
+`GET /v1/health` says whether the Server can still do its work. A running process proves little: in [#824](https://github.com/Jianyu010/TeamUp/issues/824) the service manager called the Server active while it answered nobody. Tracked in [#827](https://github.com/Jianyu010/TeamUp/issues/827).
+
+| Answer | Status | Meaning |
+| --- | --- | --- |
+| `{"status":"ok"}` | 200 | The last probe succeeded in less than 1 second. |
+| `{"status":"slow"}` | 200 | The probe took 1 second or longer, is still waiting, or failed, but the Server is not stuck. |
+| `{"status":"stuck"}` | 503 | Writes or requests have made no progress for 30 seconds. |
+
+The answer needs no sign-in, so it contains that one word and nothing else: no names of operations, rooms or members, no times and no counts. It carries `Cache-Control: no-store`. The log says what the Server is stuck on.
+
+**The probe** takes a worker thread like any request, reads from the database, and then takes an empty write turn. It changes no data.
+
+- There is at most one probe at a time, and all callers share it. A finished probe is used again for 5 seconds, so frequent calls cause no extra load.
+- The probe waits for its write turn as long as it takes, like maintenance.
+- The answer itself needs no worker thread, no database and no [request slot](#limits-on-waiting). It comes within about 1 second, also while the probe is stuck.
+
+**`stuck`** means one of these:
+
+- One write turn has been running for 30 seconds.
+- The probe has waited 30 seconds for a worker thread.
+- The probe has a thread but no result for 30 seconds, and in the last 30 seconds no other write turn ended. As long as writes finish, however slowly, the Server is `slow`, not `stuck`.
+
+A probe that fails, for example because the storage failed, counts as one without a result. The next call after the 5 seconds starts another, and the waiting time runs on until one succeeds.
+
+The limits are fixed and have no settings. A Server that is stopping answers 503 `unavailable`, like every other request.
+
+### Watching a Server
+
+Ask every 30 seconds with a time limit, and alert when two checks in a row fail:
+
+```bash
+curl --fail --silent --show-error --max-time 5 http://127.0.0.1:8765/v1/health
+```
+
+`curl` ends with an error for `stuck`, for a Server that does not run and for one that does not answer in time. All three need attention. The Server probes only when it is asked, so a check that runs rarely can see `slow` first and `stuck` only the next time. Through [Team HTTPS](team-https.md) the same path also checks the way in from outside.
+
+The check only reports. Do not let it restart the Server: a restart begins unfinished work again, which is what made #824 last. Look at the log first. TeamUp contains no watcher and restarts nothing by itself.
+
+## Interfaces of Collaboration
+
+- `probe_storage()` reads, then takes an empty write turn, and returns nothing. It raises when either fails. It can wait as long as another write holds the turn; a stop ends that wait.
+- `seconds_since_write_turn()` returns the seconds since a write turn last ended, or `None` if none has. Like `write_turn()`, it never waits.
