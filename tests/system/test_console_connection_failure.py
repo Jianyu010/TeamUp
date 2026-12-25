@@ -127,9 +127,9 @@ def test_a_sign_in_whose_answer_trickles_in_until_the_time_limit_is_a_connection
     monkeypatch.setattr(asyncio, "timeout", recorded)
 
     def trickle(handler):
-        handler.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 400\r\n\r\n")
         [(loop, limit)] = limits
         with suppress(OSError):
+            handler.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 400\r\n\r\n")
             handler.wfile.write(b" ")
             loop.call_soon_threadsafe(lambda: limit.reschedule(loop.time()))
             while not finished.wait(0.1):

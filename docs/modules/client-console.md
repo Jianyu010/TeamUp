@@ -1323,7 +1323,9 @@ they saw before. Which send failures count as `not_sent` or `outcome_unknown`
 2. **`POST /api/login`** keeps state `unavailable` and HTTP 503 and adds the
    optional field: `{"state":"unavailable","failure":"certificate_untrusted"}`.
    The field is absent for a local failure, for a profile that is not direct
-   and on a Console that cannot sign in. The macOS bridge, which rebuilds this
+   and on a Console that cannot sign in. It is also absent when the class was
+   not recorded because a newer exchange with that Server already counts
+   (see item 3). The macOS bridge, which rebuilds this
    answer, copies `failure` only when it is one of the three classes. The
    Windows (WSL2) bridge and the browser receive the Client's body as it is.
 3. **`GET /api/destination`** adds the same optional field beside
@@ -1349,8 +1351,9 @@ they saw before. Which send failures count as `not_sent` or `outcome_unknown`
    after it was recorded, and only while the route reports the destination the
    exchange was about: after a profile edit with no Workspace held, the route
    names the new Server at once and the old Server's class is not shown beside
-   it. A sign-in during which the profile was edited gets no class in either
-   answer. The Client outlives the window, and a class from an
+   it. A sign-in is about the Server of the profile it reads after the
+   saved-account check. If the profile is edited after that, the sign-in gets no
+   class in either answer. The Client outlives the window, and a class from an
    earlier evening must not greet the next launch. When there is no class the
    key is absent, never null. The route still makes no upstream request, is not
    session-checked, and carries no account or room data. A Console that has
