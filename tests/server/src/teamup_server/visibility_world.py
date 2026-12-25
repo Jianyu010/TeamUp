@@ -358,8 +358,7 @@ class HiddenRoomModel:
             expected = (409, "has_members")
         else:
             expected = (200, None)
-            self.listed.discard(username)
-            self.fenced.discard(username)
+            self.listed.discard(username)  # the fence stays: only a human's grant lifts it
         reason = response.json().get("error", {}).get("reason") if response.status_code != 200 else None
         assert (response.status_code, reason) == expected, (username, response.text)
         return f"revoke {username} -> {expected}"
@@ -438,6 +437,14 @@ class HiddenRoomModel:
         assert {a["username"] for a in listing["accounts"] if a["fenced"]} == self.fenced & self.listed, (
             self.history
         )
+        # The stored fences, listed or not: a revoke keeps one, only a human's grant lifts it.
+        stored = {
+            row[0] for row in world.rows(
+                "SELECT a.username FROM room_visible_to_fences AS f JOIN accounts AS a USING (owner_id) "
+                "WHERE f.room_id = ?", room_id,
+            )
+        }
+        assert stored == self.fenced, self.history
         roster = {m["member_id"] for m in world.ok(self.lead, "GET", f"/v1/rooms/{room_id}/members")["members"]}
         assert roster == self.inside, self.history
         for member in self.members:

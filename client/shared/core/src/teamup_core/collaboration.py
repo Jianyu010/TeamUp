@@ -9353,6 +9353,21 @@ class Collaboration:
             (room_id, account["owner_id"], now_text, by_owner_id, by_member_id),
         )
         detail = {"owner_id": account["owner_id"], "by_owner_id": by_owner_id, "source": "grant"}
+        lifted = 0
+        if lift_fence and account["owner_id"] != by_owner_id:
+            # Only a trusted human lifts a fence, and only on another account, never on
+            # their own. A revoke keeps the fence, so this also covers an account that
+            # is being listed again: an agent's grant lists it and leaves it held out.
+            family = self._visible_family(connection, room_id)
+            lifted = connection.execute(
+                f"""
+                DELETE FROM room_visible_to_fences
+                WHERE owner_id = ? AND room_id IN ({",".join("?" for _ in family)})
+                """,
+                (account["owner_id"], *family),
+            ).rowcount
+        if lifted:
+            detail = {**detail, "fence_lifted": True}
         if inserted.rowcount:
             self._log_room_event(
                 connection, room_id, "visible_to_granted", actor=by_member_id, detail=detail
@@ -9373,21 +9388,10 @@ class Collaboration:
                 f"(added by {granter_name}).",
                 {"change": "granted", "owner_id": account["owner_id"]},
             ))
-        elif lift_fence and account["owner_id"] != by_owner_id:
-            # A human lifts a fence only on another account, never on their own.
-            family = self._visible_family(connection, room_id)
-            lifted = connection.execute(
-                f"""
-                DELETE FROM room_visible_to_fences
-                WHERE owner_id = ? AND room_id IN ({",".join("?" for _ in family)})
-                """,
-                (account["owner_id"], *family),
+        elif lifted:
+            self._log_room_event(
+                connection, room_id, "visible_to_granted", actor=by_member_id, detail=detail
             )
-            if lifted.rowcount:
-                self._log_room_event(
-                    connection, room_id, "visible_to_granted", actor=by_member_id,
-                    detail={**detail, "fence_lifted": True},
-                )
         return notified
 
     def grant_room_visibility(self, token: _Actor, room_id: str, username: str) -> dict:
@@ -9497,10 +9501,8 @@ class Collaboration:
             "DELETE FROM room_visible_to WHERE room_id = ? AND owner_id = ?",
             (room_id, target_owner),
         )
-        connection.execute(
-            f"DELETE FROM room_visible_to_fences WHERE owner_id = ? AND room_id IN ({marks})",
-            (target_owner, *family),
-        )
+        # The account's rejoin fence stays: a revoke never lets a removed account back,
+        # whoever lists it again. Only a trusted human's grant lifts a fence.
         for pending in connection.execute(
             f"""
             SELECT DISTINCT i.room_id, i.invitee_member_id FROM room_invitations AS i
@@ -11431,18 +11433,18 @@ class Collaboration:
                     rid = str(payload["room_id"])
                     oid = str(payload["owner_id"])
                     fenced_at = str(payload["fenced_at"])
-                    listed = connection.execute(
+                    # A fence does not depend on the account being listed: a revoke keeps
+                    # it, so it is put back for an account the list no longer holds too.
+                    standing = connection.execute(
                         """
-                        SELECT 1 FROM room_visible_to AS v JOIN rooms AS r ON r.room_id = ?1
-                        WHERE v.owner_id = ?2 AND r.archived_at IS NULL AND v.room_id = COALESCE(
-                            (SELECT parent_room_id FROM child_rooms WHERE room_id = ?1), ?1
-                        )
+                        SELECT 1 FROM rooms AS r JOIN accounts AS a ON a.owner_id = ?2
+                        WHERE r.room_id = ?1 AND r.archived_at IS NULL
                         """,
                         (rid, oid),
                     ).fetchone()
                     # A fence the snapshot already recorded is not applied again: whatever
                     # the snapshot shows after it, a lift included, is the later decision.
-                    if listed is not None and not self._decision_in_snapshot(
+                    if standing is not None and not self._decision_in_snapshot(
                         connection, rid, "visible_to_fenced", entry.seq
                     ):
                         cur = connection.execute(
@@ -11484,10 +11486,7 @@ class Collaboration:
                         applied_visibility_revocations += 1
                         family = self._visible_family(connection, rid)
                         marks = ",".join("?" for _ in family)
-                        connection.execute(
-                            f"DELETE FROM room_visible_to_fences WHERE owner_id = ? AND room_id IN ({marks})",
-                            (oid, *family),
-                        )
+                        # A revoke keeps the account's fence, here as on the live Server.
                         # The snapshot may hold what the revoke had required to be gone.
                         connection.execute(
                             f"DELETE FROM room_trusted_pool WHERE owner_id = ? AND room_id IN ({marks})",

@@ -417,7 +417,7 @@ def test_a_removal_fence_set_after_the_snapshot_is_put_back(tmp_path: Path) -> N
     assert again["applied_visibility_fences"] == 0
 
 
-def test_a_fence_lifted_before_the_snapshot_is_not_put_back(tmp_path: Path) -> None:
+def test_a_fence_lifted_before_the_snapshot_is_not_put_back_and_a_revoke_lifts_none(tmp_path: Path) -> None:
     world = _Deployment(tmp_path)
     room_id = world.hidden_room("bobby", "carol")
     bob = world.enroll("bobby", "Bob")
@@ -425,7 +425,8 @@ def test_a_fence_lifted_before_the_snapshot_is_not_put_back(tmp_path: Path) -> N
     for member in (bob, carol):
         world.svc.join_room(member["token"], room_id)
         world.ack(member, room_id)
-    # Bobby: fenced, then lifted. Carol: fenced, then revoked and granted again.
+    # Bobby: fenced, then lifted by a human. Carol: fenced, then revoked and granted
+    # again by the leader agent, which lists her account and leaves the fence.
     for member in (bob, carol):
         world.svc.remove_room_member(
             world.lead["token"], room_id, member["member_id"],
@@ -447,7 +448,7 @@ def test_a_fence_lifted_before_the_snapshot_is_not_put_back(tmp_path: Path) -> N
         world.ledger_entries("visible_to_fenced") + world.ledger_entries("visible_to_revoked"),
         key=lambda entry: entry["seq"],
     )]
-    assert _fenced(world.live_db) == set()
+    assert _fenced(world.live_db) == {"carol"}
     backup = world.backup()
 
     restored, restored_db = world.restore(backup)
@@ -455,10 +456,42 @@ def test_a_fence_lifted_before_the_snapshot_is_not_put_back(tmp_path: Path) -> N
 
     assert summary["applied_visibility_fences"] == 0
     assert summary["applied_visibility_revocations"] == 0
-    assert _fenced(restored_db) == set()
+    assert _fenced(restored_db) == {"carol"}
     assert _listed(restored_db, room_id) == {"alice", "bobby", "carol"}
     restored.join_room(bob["token"], room_id)
-    restored.join_room(carol["token"], room_id)
+    assert _code(lambda: restored.join_room(carol["token"], room_id)) == "forbidden"
+
+
+def test_a_fence_and_a_revoke_after_the_snapshot_are_both_put_back(tmp_path: Path) -> None:
+    """Replaying a revoke does not undo the fence replayed before it."""
+    world = _Deployment(tmp_path)
+    room_id = world.hidden_room("bobby")
+    bob = world.enroll("bobby", "Bob")
+    bob_two = world.enroll("bobby", "Bob Two")
+    world.svc.join_room(bob["token"], room_id)
+    world.ack(bob, room_id)
+    backup = world.backup()
+
+    world.svc.remove_room_member(
+        world.lead["token"], room_id, bob["member_id"], _membership(world.live_db, room_id, bob)
+    )
+    world.svc.revoke_room_visibility(world.sessions["alice"], room_id, "bobby")
+    assert _fenced(world.live_db) == {"bobby"}
+
+    restored, restored_db = world.restore(backup)
+    summary = restored.reconcile_restored_database(ledger_path=world.ledger, require_ledger=True)
+
+    assert (summary["applied_visibility_fences"], summary["applied_visibility_revocations"]) == (1, 1)
+    assert _listed(restored_db, room_id) == {"alice"}
+    assert _fenced(restored_db) == {"bobby"}
+    again = restored.reconcile_restored_database(ledger_path=world.ledger, require_ledger=True)
+    assert (again["applied_visibility_fences"], again["applied_visibility_revocations"]) == (0, 0)
+    # The leader agent lists the account again on the restored Server: still held out.
+    restored = Collaboration(restored_db, {}, reconciliation_ledger_path=world.ledger)
+    restored.grant_room_visibility(world.lead["token"], room_id, "bobby")
+    assert _listed(restored_db, room_id) == {"alice", "bobby"}
+    for member in (bob, bob_two):
+        assert _code(lambda member=member: restored.join_room(member["token"], room_id)) == "forbidden"
 
 
 def test_an_archive_export_says_a_room_was_hidden_and_names_no_account(tmp_path: Path) -> None:

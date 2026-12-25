@@ -248,6 +248,70 @@ def test_a_fence_does_not_bind_a_trusted_account_and_is_not_lifted_by_its_own_hu
     assert _fences(world) == set()
 
 
+def test_a_revoke_keeps_the_fence_so_an_agent_grant_cannot_let_a_removed_account_back(
+    world: World,
+) -> None:
+    lead, bob, bob_two, _ = _cast(world)
+    room_id = world.hidden_room(lead, visible_to=["bobby"])
+    child_id = _child(world, lead, room_id).json()["room_id"]
+    world.ack(lead, child_id)
+    world.join(bob, room_id)
+    world.remove(lead, room_id, bob)
+    fence = {(room_id, bob.account.owner_id)}
+    assert _fences(world) == fence
+
+    # A trusted human removes the account from the list. The fence stays.
+    assert _revoke(world, lead.account, room_id, "bobby").status_code == 200
+    assert _fences(world) == fence
+    assert world.ok(lead, "GET", f"/v1/rooms/{room_id}/visible-to")["visible_to"] == ["alice"]
+
+    # The leader agent lists the account again. That is a grant, not a lift.
+    assert _grant(world, lead, room_id, "bobby").status_code == 200
+    assert _fences(world) == fence
+    listing = world.ok(lead, "GET", f"/v1/rooms/{room_id}/visible-to")
+    assert {a["username"]: a["fenced"] for a in listing["accounts"]} == {"alice": False, "bobby": True}
+    for member in (bob, bob_two):
+        for target in (room_id, child_id):
+            assert _error(world.post(member, f"/v1/rooms/{target}/join")) == (403, "forbidden", None)
+
+    # A second revoke and agent grant change nothing either.
+    assert _revoke(world, lead.account, room_id, "bobby").status_code == 200
+    assert _grant(world, lead, room_id, "bobby").status_code == 200
+    assert _fences(world) == fence
+    assert _error(world.post(bob_two, f"/v1/rooms/{room_id}/join")) == (403, "forbidden", None)
+
+    # Only a trusted human's grant lifts it.
+    assert _grant(world, lead.account, room_id, "bobby").status_code == 200
+    assert _fences(world) == set()
+    world.join(bob_two, room_id)
+
+
+def test_a_human_grant_of_a_revoked_fenced_account_lists_it_and_lifts_the_fence(world: World) -> None:
+    lead, bob, bob_two, _ = _cast(world)
+    room_id = world.hidden_room(lead, visible_to=["bobby"])
+    world.join(bob, room_id)
+    world.remove(lead, room_id, bob)
+    assert _revoke(world, lead.account, room_id, "bobby").status_code == 200
+    assert _fences(world) == {(room_id, bob.account.owner_id)}
+
+    granted = _grant(world, lead.account, room_id, "bobby")
+
+    assert granted.status_code == 200
+    assert {a["username"]: a["fenced"] for a in granted.json()["accounts"]} == {
+        "alice": False, "bobby": False
+    }
+    assert _fences(world) == set()
+    world.join(bob_two, room_id)
+    # One log entry for the grant, and it says the fence went with it.
+    details = [
+        json.loads(detail) for (detail,) in world.rows(
+            "SELECT detail FROM room_log WHERE room_id = ? AND kind = 'visible_to_granted' ORDER BY rowid",
+            room_id,
+        )
+    ]
+    assert [d.get("fence_lifted", False) for d in details if d["owner_id"] == bob.account.owner_id] == [True]
+
+
 def test_only_an_account_that_may_lift_a_fence_is_shown_it(world: World) -> None:
     lead, bob, _, carol = _cast(world)
     room_id = world.hidden_room(lead, visible_to=["bobby", "carol"])
