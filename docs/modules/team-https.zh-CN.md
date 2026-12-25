@@ -43,7 +43,7 @@
 - 必需环境变量 fail closed：`TEAMUP_HTTPS_HOST`、`TEAMUP_TLS_CERT`、`TEAMUP_TLS_KEY`、`TEAMUP_UPSTREAM_PORT` 各自镜像进站点内的 `vars` 守卫，未设置或显式空串都会让参数数量不足，`caddy adapt` 报错退出、配置整体被拒绝，不会静默降级（实测 Caddy v2.11.9，见下方已验证）。
 - `TEAMUP_HTTPS_PORT` 只有在未设置时才取默认值 443；显式空串同样会被拒绝。`TEAMUP_HTTPS_STATE_DIR` 为空串时也会被拒绝。
 - `TEAMUP_HTTPS_BIND` fail closed：Caddyfile 的 `{$TEAMUP_HTTPS_BIND:127.0.0.1}` 默认值只在环境变量未设置时生效；显式空串会展开为空参数，站点内的 `vars teamup_https_bind` 守卫因此参数数量不足，配置同样被拒绝，不会退化为全网卡监听。
-- Caddy 将 `/v1/*`、`/console/`、`/dashboard/` 和控制台的指定静态资源路径转发到回环地址 `127.0.0.1:$TEAMUP_UPSTREAM_PORT`。其他路径返回 404。
+- Caddy 将 `/v1/*`、`/console/`、`/dashboard/` 和控制台的指定静态资源路径转发到回环地址 `127.0.0.1:$TEAMUP_UPSTREAM_PORT`。其他路径返回 404。Caddy 与 Server 之间的连接空闲 2 秒后就不再复用（`keepalive 2s`，Caddy 的默认值是 2 分钟），这远早于 Server 在正常运行时关闭该连接的时间，是[空闲连接规则](client-server-v1.md#idle-connections-724)的要求，Server 停止或重启的情况不在这条规则之内；`tests/integration/test_https_proxy_idle.py` 在没有 Caddy 时检查这个取值，在有 Caddy 时检查实际行为。
 - `Authorization` 头原样透传，认证与授权完全由后端按契约执行。
 - 设置了 `TEAMUP_HTTPS_STATE_DIR` 后，每有一次 `POST /v1/auth/login`，Caddy 就在状态目录的 `sign-ins.log` 中写一行，其他请求一律不记录。日志会记录成员的地址和登录时间，所以这个目录只应由运维账号访问。这需要 Caddy v2.9.0 或更高版本：`log_skip` 自 v2.8.0 起提供（此前名为 `skip_log`），日志文件的 `mode` 选项自 v2.9.0 起提供。不设置该变量时，Caddyfile 只用到片段（snippet）和环境变量默认值，没有更新的语法。目前只测试过 v2.11.9。这一行包含时间、连接的来源地址、主机名、路径和状态码，不包含请求头和请求体。文件达到 1 MiB 时滚动，Caddy 保留两个旧文件，就绪检查命令也会读取它们。
 - SSE（`/v1/events`）由 Caddy 默认即时下发，不配置缓冲或跳转；SSE 只作提示，丢帧后仍由持久收件箱恢复，重连语义不变。

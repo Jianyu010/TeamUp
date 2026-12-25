@@ -40,6 +40,13 @@ symlinks = pytest.mark.skipif(
         "runner is not guaranteed to have"
     ),
 )
+descriptors = pytest.mark.skipif(
+    WINDOWS,
+    reason=(
+        "counts open descriptors in /dev/fd and checks the O_NOCTTY and O_NONBLOCK "
+        "open flags, none of which Windows has"
+    ),
+)
 private_key = pytest.mark.skipif(
     WINDOWS,
     reason=(
@@ -1506,54 +1513,102 @@ def test_only_sign_in_lines_for_the_advertised_origin_are_evidence(
 
 
 @symlinks
-def test_a_linked_current_log_is_read_and_a_linked_rolled_name_is_not(
+def test_a_linked_log_is_read_under_the_current_and_rolled_names_when_its_target_is_a_regular_file(
     deployment, tmp_path, monkeypatch
 ):
     own_address(monkeypatch)
     config = configured(deployment, tmp_path, TEAMUP_HTTPS_BIND="192.0.2.10")
     name = f"{HOST}:{config.public_port}"
+    directory = config.state_dir
+    current = directory / state.LOG_NAME
     elsewhere = tmp_path / "logs"
     elsewhere.mkdir()
-    (elsewhere / "current.log").write_bytes(log_line(OUTSIDE, 110.0, name).encode())
-    (elsewhere / "old.log").write_bytes(log_line("2001:db8::1", 120.0, name).encode())
-    # An operator may keep the log on another volume and link it into the directory.
-    (config.state_dir / state.LOG_NAME).symlink_to(elsewhere / "current.log")
-    (config.state_dir / "sign-ins-2026-12-01T00-00-00.000-size.log").symlink_to(
-        elsewhere / "old.log"
-    )
 
-    found = state.read_evidence(config, 100.0, 400.0, state.Locality(config))
+    def target(file_name, *lines):
+        (elsewhere / file_name).write_bytes("".join(lines).encode())
+        return elsewhere / file_name
 
-    assert found == ([(110.0, OUTSIDE)], 0)
-    # A link to nothing, or to a directory, is the same as no log.
-    (config.state_dir / state.LOG_NAME).unlink()
-    (config.state_dir / state.LOG_NAME).symlink_to(elsewhere / "absent.log")
-    assert state.read_evidence(config, 100.0, 400.0, state.Locality(config)) == ([], 0)
-    (config.state_dir / state.LOG_NAME).unlink()
-    (config.state_dir / state.LOG_NAME).symlink_to(elsewhere, target_is_directory=True)
-    assert state.read_evidence(config, 100.0, 400.0, state.Locality(config)) == ([], 0)
+    def rolled(day):
+        return directory / f"sign-ins-2026-12-{day:02}T00-00-00.000-size.log"
+
+    def read():
+        return state.read_evidence(config, 100.0, 400.0, state.Locality(config))
 
     # Only a regular file is read. A pipe would block the check while it holds the
     # lock, and a device would never end. Each read runs in a thread so that a
     # blocked one fails this test and not the whole run.
     def read_promptly():
-        import threading
-
         result = []
-        reader = threading.Thread(
-            target=lambda: result.append(
-                state.read_evidence(config, 100.0, 400.0, state.Locality(config))
-            ),
-            daemon=True,
-        )
+        reader = threading.Thread(target=lambda: result.append(read()), daemon=True)
         reader.start()
         reader.join(10)
         assert not reader.is_alive(), "reading the sign-in log did not return"
         return result[0]
 
-    current = config.state_dir / state.LOG_NAME
+    # A linked current log, and what Caddy makes of it: a roll renames the link itself
+    # to a rolled name and starts a new regular sign-ins.log beside it.
+    current.symlink_to(target("first.log", log_line(OUTSIDE, 110.0, name)))
+    assert read() == ([(110.0, OUTSIDE)], 0)
+    current.rename(rolled(2))
+    assert rolled(2).is_symlink()
+    current.write_bytes(log_line("127.0.0.1", 130.0, name).encode())
+    assert read() == ([(110.0, OUTSIDE)], 1)
+    report, data = command.assess(
+        config, {"baseline_at": 100.0}, local_stages(), "leaf", 400.0
+    )
+    assert report["stages"]["external"]["result"] == "verified"
+    assert data["verified_at"] == 110.0
+
+    # A linked rolled log is evidence under the same rules as any other log: only lines
+    # inside the window count, and only the two newest rolled names are read.
+    rolled(3).symlink_to(
+        target(
+            "second.log",
+            log_line(OUTSIDE, 100.0, name),
+            log_line("2001:db8::1", 120.0, name),
+            log_line(OUTSIDE, 400.0 + state.CLOCK_SLACK + 1, name),
+        )
+    )
+    rolled(1).symlink_to(target("oldest.log", log_line(OUTSIDE, 105.0, name)))
+    assert read() == ([(110.0, OUTSIDE), (120.0, "2001:db8::1")], 1)
+    assert state.read_evidence(config, 110.0, 400.0, state.Locality(config)) == (
+        [(120.0, "2001:db8::1")], 1,
+    )
+    rolled(4).write_bytes(log_line(OUTSIDE, 140.0, name).encode())
+    assert read() == ([(120.0, "2001:db8::1"), (140.0, OUTSIDE)], 1)
+    for day in (1, 3, 4):
+        rolled(day).unlink()
+
+    # Under a rolled name, anything but a regular file behind the link is no log. It
+    # is passed over without waiting, and the logs beside it are still read.
     pipe = elsewhere / "pipe"
     os.mkfifo(pipe)
+    newest = rolled(9)
+    expected = ([(110.0, OUTSIDE)], 1)
+    newest.symlink_to(pipe)
+    assert read_promptly() == expected, "a rolled link to a pipe"
+    newest.unlink()
+    newest.symlink_to("/dev/zero")
+    assert read_promptly() == expected, "a rolled link to a device"
+    newest.unlink()
+    newest.symlink_to(elsewhere, target_is_directory=True)
+    assert read_promptly() == expected, "a rolled link to a directory"
+    newest.unlink()
+    newest.symlink_to(elsewhere / "absent.log")
+    assert read_promptly() == expected, "a rolled link to nothing"
+    newest.unlink()
+    os.mkfifo(newest)
+    assert read_promptly() == expected, "a pipe as a rolled log"
+    newest.unlink()
+    rolled(2).unlink()
+
+    # The same holds under the current name.
+    current.unlink()
+    current.symlink_to(elsewhere / "absent.log")
+    assert read_promptly() == ([], 0), "a link to nothing"
+    current.unlink()
+    current.symlink_to(elsewhere, target_is_directory=True)
+    assert read_promptly() == ([], 0), "a link to a directory"
     current.unlink()
     os.mkfifo(current)
     assert read_promptly() == ([], 0), "a pipe as the log"
@@ -1563,6 +1618,42 @@ def test_a_linked_current_log_is_read_and_a_linked_rolled_name_is_not(
     current.unlink()
     current.symlink_to("/dev/zero")
     assert read_promptly() == ([], 0), "a link to a device"
+
+
+@descriptors
+def test_a_log_name_that_is_a_directory_leaves_no_descriptor_open_and_no_open_takes_a_terminal(
+    deployment, tmp_path, monkeypatch
+):
+    own_address(monkeypatch)
+    config = configured(deployment, tmp_path, TEAMUP_HTTPS_BIND="192.0.2.10")
+    name = f"{HOST}:{config.public_port}"
+    directory = config.state_dir
+    (directory / state.LOG_NAME).mkdir()
+    rolled = directory / "sign-ins-2026-12-01T00-00-00.000-size.log"
+    rolled.write_bytes(log_line(OUTSIDE, 110.0, name).encode())
+    locality = state.Locality(config)
+    flags = []
+    real_open = os.open
+
+    def recording_open(path, flag, *args, **kwargs):
+        flags.append(flag)
+        return real_open(path, flag, *args, **kwargs)
+
+    def open_descriptors():
+        return len(os.listdir("/dev/fd"))
+
+    before = open_descriptors()
+    monkeypatch.setattr(os, "open", recording_open)
+    for _ in range(50):
+        # The directory is opened and then found not to be a regular file.
+        assert state.read_evidence(config, 100.0, 400.0, locality) == ([(110.0, OUTSIDE)], 0)
+    monkeypatch.undo()
+
+    assert open_descriptors() == before
+    # Two opens a read: the rolled file and the directory under the current name. A
+    # terminal behind a link must not become the controlling terminal, and no open waits.
+    assert len(flags) == 100
+    assert all(flag & os.O_NOCTTY and flag & os.O_NONBLOCK for flag in flags)
 
 
 def test_sign_ins_in_rolled_logs_count_and_other_files_do_not(deployment, tmp_path, monkeypatch):
