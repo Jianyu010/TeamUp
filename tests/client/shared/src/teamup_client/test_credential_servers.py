@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+from teamup_client import _bindings
 from teamup_client import main as client_main
 from teamup_client._bindings import BindingManager, server_address, server_moved
 from teamup_client._config import (
@@ -263,46 +264,119 @@ def ssh_config(directory, *, private=True, **ssh):
     )
 
 
+SPELLINGS = (
+    {}, {"private": False}, {"ssh_port": 22}, {"identity_file": "/key"},
+    {"private": False, "ssh_port": 22, "identity_file": "/key"},
+)
+
+
 def test_what_names_a_managed_ssh_server(tmp_path):
     plain = server_address(ssh_config(tmp_path))
-    # The common profile keeps the address earlier Clients gave it.
-    assert plain.key == ssh_config(tmp_path).remember_scope
-    for same in (
-        {"private": False}, {"ssh_port": 22}, {"identity_file": "/key"},
-        {"private": False, "ssh_port": 22, "identity_file": "/key"},
-    ):
-        address = server_address(ssh_config(tmp_path, **same))
-        assert address.key == plain.key and address.label == plain.label
-        assert ssh_config(tmp_path, **same).remember_scope in address.aliases
+    for settings in SPELLINGS:
+        address = server_address(ssh_config(tmp_path, **settings))
+        # The records' key is the one earlier Clients use with the same settings.
+        assert address.key == ssh_config(tmp_path, **settings).remember_scope
+        assert (address.server, address.label) == (plain.server, plain.label)
+        assert {address.key, *address.spellings} >= {plain.key}
+        assert address.key not in address.spellings
     other = server_address(ssh_config(tmp_path, ssh_port=2222, identity_file="/key"))
-    assert other.key != plain.key and ":2222" in other.label
+    assert other.server != plain.server and ":2222" in other.label
     assert "host" in plain.label and "me@" not in plain.label and "/key" not in other.label
 
 
-@pytest.mark.parametrize("rotated", [False, True])
-def test_a_new_ssh_key_withholds_no_agent_of_an_existing_store(scenario, tmp_path, rotated):
+def bound_at(store, settings, token, grants, *, state="bound"):
+    """What an earlier Client records when it binds the session with these settings."""
+    key, own = settings.remember_scope, store.session(*IDENTITY)["member_token"]
+    scope = binding_scope(key, Binding("", own, *IDENTITY))
+    store.confirm_binding_member(scope, MEMBER, "owner")
+    store.canonical_member_scope(key, MEMBER, scope)
+    if token != own:
+        store.save_session_member_binding(
+            key, IDENTITY, member_id=MEMBER, member_token=token, scope=scope, state=state,
+        )
+    store.set_wake(*IDENTITY, grants, [], server_url=key, member_id=MEMBER)
+    store.mark_owner_wake_change(key, MEMBER, scope)
+    return scope
+
+
+def loaded(store, settings):
+    manager = BindingManager(settings, Server(), store, None, {})
+    session = manager.sessions[IDENTITY]
+    return (
+        session.binding.member_token, session.scope, session.withheld,
+        store.wake(*IDENTITY, server_url=manager.state_profile, member_id=MEMBER)["rooms"],
+    )
+
+
+@pytest.mark.parametrize("round_trip", [False, True])
+@pytest.mark.parametrize("revoked", [False, True])
+@pytest.mark.parametrize("rebound", ["no", "before", "after"])
+@pytest.mark.parametrize("after", SPELLINGS)
+@pytest.mark.parametrize("before", SPELLINGS)
+def test_records_under_the_settings_in_use_win(
+    scenario, tmp_path, before, after, rebound, revoked, round_trip
+):
+    """An earlier Client ran with both spellings; the new one loads what it would load."""
+
     async def body(path):
-        old = ssh_config(tmp_path, ssh_port=22, identity_file="/old").remember_scope
+        old, now = (ssh_config(tmp_path, **settings) for settings in (before, after))
         with open_store(path) as store:
-            token = "earlier"
-            store.add_session(*IDENTITY, token, "approved")
-            scope = binding_scope(old, Binding("", token, *IDENTITY))
-            store.confirm_binding_member(scope, MEMBER, "owner")
-            if rotated:
-                token = "rotated"
-                store.save_session_member_binding(
-                    old, IDENTITY, member_id=MEMBER, member_token=token, scope=scope
-                )
+            store.add_session(*IDENTITY, "own", "approved")
+            bound_at(store, old, "first" if rebound == "before" else "own", ["r1", "r2"])
+            token, grants = "second" if rebound == "after" else "own", ["r2"] if revoked else ["r1"]
+            if before == after and rebound == "before":
+                token = "first"
+            scope = bound_at(store, now, token, grants)
             forget_addresses(store)
-        for key in ("/old", "/new"):
-            with open_store(path) as store:
-                server = Server(**{token: MEMBER})
-                config = ssh_config(tmp_path, ssh_port=22, identity_file=key)
-                manager = BindingManager(config, server, store, None, {})
-                session = manager.sessions[IDENTITY]
-                assert not session.withheld and session.binding.member_token == token
-                assert session.member_id == MEMBER
-                assert server_moved(store, config, None)["other_addresses"] == []
+        with open_store(path) as store:
+            for _ in range(2):
+                assert loaded(store, now) == (token, scope, False, grants)
+            if round_trip:
+                bound_at(store, now, "third", ["r3"])
+                bound_at(store, now, "third", ["r3"])
+                assert loaded(store, now) == ("third", scope, False, ["r3"])
+
+    scenario(body)
+
+
+def test_a_session_without_records_takes_over_the_last_used_spelling(scenario, tmp_path):
+    async def body(path):
+        first, second, third = (
+            ssh_config(tmp_path, identity_file=f"/key-{number}") for number in range(3)
+        )
+        with open_store(path) as store:
+            store.add_session(*IDENTITY, "own", "approved")
+            scope = bound_at(store, first, "own", ["r1"])
+            store.start_bind(first.remember_scope, IDENTITY, MEMBER, "candidate")
+            forget_addresses(store)
+        with open_store(path) as store:
+            assert loaded(store, first) == ("own", scope, False, ["r1"])
+            # The key was changed: no agent is withheld, and one whole set of records moves.
+            assert loaded(store, second) == ("own", scope, False, ["r1"])
+            assert store.pending_bind(second.remember_scope, IDENTITY) == (MEMBER, "candidate")
+            assert store.canonical_member_scope(second.remember_scope, MEMBER, "x") == scope
+            store.save_session_member_binding(
+                second.remember_scope, IDENTITY, member_id=MEMBER, member_token="rebound",
+                scope=scope,
+            )
+            store.set_wake(
+                *IDENTITY, [], [], server_url=second.remember_scope, member_id=MEMBER
+            )
+            assert loaded(store, third) == ("rebound", scope, False, [])
+            # Back at the first settings their own records count, as in an earlier Client.
+            assert loaded(store, first) == ("own", scope, False, ["r1"])
+            # Once the Server refused that credential, the owner can bring the newer one.
+            store.save_session_member_binding(
+                first.remember_scope, IDENTITY, member_id=MEMBER, member_token="own",
+                scope=scope, state="displaced",
+            )
+            listed = {
+                row["address"] for row in server_moved(store, first, None)["other_addresses"]
+            }
+            assert {second.remember_scope, third.remember_scope} <= listed
+            assert server_moved(store, first, second.remember_scope)["set_aside"] == 1
+            # The grants at the first settings are a set of their own and stay.
+            assert loaded(store, first) == ("rebound", scope, False, ["r1"])
 
     scenario(body)
 
@@ -400,7 +474,7 @@ def test_the_owner_command_names_addresses_and_refuses_unknown_ones(capsys):
 
         code, output = command()
         assert code == 0 and json.loads(output.out) == {
-            "server": B, "other_addresses": [{"address": A, "label": A}],
+            "server": B, "other_addresses": [{"address": A, "label": A}], "set_aside": [],
         }
         code, output = command("--from", C)
         assert code == 1 and "no records of that Server address" in output.err
@@ -408,8 +482,6 @@ def test_the_owner_command_names_addresses_and_refuses_unknown_ones(capsys):
         code, output = command("--from", A + "/")
         assert code == 0 and json.loads(output.out)["sessions"] == 1
         assert not withheld()
-        code, output = command("--restore")
-        assert code == 0 and json.loads(output.out) == {"restored": 0}
         with closing(sqlite3.connect(directory / "client.sock.notices.sqlite3")) as db:
             token = db.execute("SELECT member_token FROM sessions").fetchone()[0]
         assert token not in output.out + output.err
@@ -471,21 +543,110 @@ def test_a_retirement_moves_unless_a_member_works_at_the_target(scenario, joined
     scenario(body)
 
 
-def test_a_released_binding_gives_way_and_can_be_restored(scenario):
+@pytest.mark.parametrize(("ours", "ours_known", "theirs", "theirs_known", "replaced"), [
+    # A binding that ended gives way to a member that works at the other address.
+    ("unbound", True, "bound", True, True),
+    ("displaced", True, "bound", True, True),
+    ("displaced", True, "bound", False, False),
+    ("displaced", True, "displaced", True, False),
+    # One that no Server confirmed gives way to any that has not ended.
+    ("bound", False, "bound", True, True),
+    ("bound", False, "bound", False, True),
+    ("bound", False, "unbound", True, False),
+    ("bound", True, "bound", True, False),
+])
+def test_what_a_move_replaces(scenario, ours, ours_known, theirs, theirs_known, replaced):
+    async def body(path):
+        with open_store(path) as store:
+            store.add_session(*IDENTITY, "own", "approved", server_url=A)
+            for address, token, state, known in (
+                (A, "theirs", theirs, theirs_known), (B, "ours", ours, ours_known),
+            ):
+                store.save_session_member_binding(
+                    address, IDENTITY, member_id=MEMBER if known else None, member_token=token,
+                    scope=token, state=state,
+                )
+            assert server_moved(store, config(B), A)["set_aside"] == replaced
+            token = store.session_member_binding(B, IDENTITY)["member_token"]
+            assert token == ("theirs" if replaced else "ours")
+            if replaced:
+                session = manager_for(store, Server(), B).sessions[IDENTITY]
+                assert not session.withheld and session.binding.member_token == "theirs"
+            answer = server_moved(store, config(B), None)
+            assert answer["set_aside"] == ([{
+                "harness_instance_id": IDENTITY[0], "session_id": IDENTITY[1],
+                "member_id": MEMBER if ours_known else None, "state": ours,
+            }] if replaced else [])
+            assert '"ours"' not in json.dumps(answer)
+            # A credential that was brought here and ended here does not come back.
+            store.save_session_member_binding(
+                B, IDENTITY, member_id=MEMBER, member_token=token, scope=token, state="displaced",
+            )
+            if replaced:
+                assert server_moved(store, config(B), A)["sessions"] == 0
+                store.save_session_member_binding(
+                    B, IDENTITY, member_id=None, member_token="joining", scope="joining",
+                )
+                assert server_moved(store, config(B), A)["sessions"] == 0
+
+    scenario(body)
+
+
+def test_a_move_keeps_the_grants_that_a_member_has_at_the_target(scenario):
+    async def body(path):
+        with open_store(path) as store:
+            await confirmed(store)
+            store.set_wake(*IDENTITY, ["a"], [], server_url=A, member_id=MEMBER)
+            store.mark_owner_wake_change(A, MEMBER, "scope")
+            store.set_wake(*IDENTITY, [], [], server_url=B, member_id=MEMBER)
+            server_moved(store, config(B), A)
+            assert store.wake(*IDENTITY, server_url=B, member_id=MEMBER)["rooms"] == []
+            marks = store._db.execute("SELECT server_url FROM member_wake_owner_marks").fetchall()
+            assert marks == [(A,)]  # Never a part of one set beside a part of the other.
+
+    scenario(body)
+
+
+def test_only_credentials_without_an_address_are_of_an_unknown_one(scenario):
+    async def body(path):
+        with open_store(path) as store:
+            await confirmed(store)
+            retired = str(uuid4()), str(uuid4())
+            store.retire_session(
+                A, retired, "retired", "codex", {"member_id": MEMBER, "role_description": "R"}
+            )
+            other = (IDENTITY[0], "other")
+            store.add_session(*other, "elsewhere", "approved")
+            store.confirm_binding_member(
+                binding_scope(C, Binding("", "elsewhere", *other)), MEMBER, "owner"
+            )
+            store._db.execute("DELETE FROM member_canonical_scopes")
+            forget_addresses(store)
+        with open_store(path) as store:
+            assert all(s.withheld for s in manager_for(store, Server(), B).sessions.values())
+            assert server_moved(store, config(B), "unknown")["sessions"] == 1
+            sessions = manager_for(store, Server(), B).sessions
+            assert sessions[IDENTITY].withheld and not sessions[other].withheld
+
+    scenario(body)
+
+
+def test_a_refused_new_credential_does_not_settle_what_another_address_holds(
+    scenario, monkeypatch
+):
+    monkeypatch.setattr(_bindings, "REJECTED_RELEASE_QUIET_SECONDS", 0)
+
     async def body(path):
         with open_store(path) as store:
             token = await confirmed(store)
-            store.save_session_member_binding(
-                B, IDENTITY, member_id=MEMBER, member_token="released", scope="b", state="unbound",
-            )
-
-            def current():
-                return manager_for(store, Server(), B).sessions[IDENTITY].binding.member_token
-
-            assert server_moved(store, config(B), A)["set_aside"] == 1
-            assert current() == token
-            assert store.restore_set_aside() == 1 and current() == "released"
-            assert store.restore_set_aside() == 1 and current() == token
+            server = Server()
+            manager = manager_for(store, server, B)
+            manager.reset_unbound_session_for_enroll(manager.sessions[IDENTITY])
+            manager.decide_session(IDENTITY, "rejected")
+            for _ in range(3):
+                assert await manager.release_rejected(IDENTITY) == "pending"
+            assert token not in server.seen
+            assert len(store.sessions_owing_release()) == 1
 
     scenario(body)
 
@@ -621,3 +782,99 @@ def test_a_profile_set_up_again_at_the_same_path_withholds_the_old_sessions():
                 assert "server-moved" in refused.value.message and server.seen == []
 
         asyncio.run(start())
+
+
+@pytest.mark.parametrize("moved", [False, True])
+@pytest.mark.parametrize("record", ["binding", "pending", "retired", "member"])
+def test_each_kind_of_record_at_the_target_stands_alone(scenario, tmp_path, record, moved):
+    """Under the settings in use, and at the target of a move, one record is enough."""
+
+    async def body(path):
+        elsewhere, here = ssh_config(tmp_path), ssh_config(tmp_path, identity_file="/key")
+        if moved:
+            elsewhere, here = config(A), config(B)
+        source, target = server_address(elsewhere).key, server_address(here).key
+        with open_store(path) as store:
+            store.add_session(*IDENTITY, "own", "approved")
+            store.save_session_member_binding(
+                source, IDENTITY, member_id=MEMBER, member_token="theirs", scope="theirs",
+            )
+            if record == "binding":
+                store.save_session_member_binding(
+                    target, IDENTITY, member_id=MEMBER, member_token="ours", scope="ours",
+                )
+            elif record == "pending":
+                store.start_bind(target, IDENTITY, MEMBER, "candidate")
+            elif record == "retired":
+                retire(store, target)
+            else:
+                store.confirm_binding_member(
+                    binding_scope(target, Binding("", "own", *IDENTITY)), MEMBER, "owner"
+                )
+            if moved:
+                assert server_moved(store, here, A)["sessions"] == 0
+            else:
+                BindingManager(here, Server(), store, None, {})
+            saved = store.session_member_binding(target, IDENTITY)
+            assert (saved and saved["member_token"]) == ("ours" if record == "binding" else None)
+
+    scenario(body)
+
+
+def test_a_session_that_never_registered_keeps_its_credential_with_a_new_key_file(
+    scenario, tmp_path
+):
+    async def body(path):
+        with open_store(path) as store:
+            store.add_session(*IDENTITY, "own", "approved")
+            store.set_wake(
+                *IDENTITY, [], [], server_url=ssh_config(tmp_path).remember_scope,
+                member_id=str(uuid4()),
+            )
+            manager = BindingManager(
+                ssh_config(tmp_path, identity_file="/key"), Server(), store, None, {}
+            )
+            session = manager.sessions[IDENTITY]
+            assert not session.withheld and session.binding.member_token == "own"
+
+    scenario(body)
+
+
+@pytest.mark.parametrize("ended", ["here", "there"])
+def test_a_move_does_not_bring_back_what_ended(scenario, ended):
+    async def body(path):
+        with open_store(path) as store:
+            store.add_session(*IDENTITY, "own", "approved", server_url=A)
+            store.save_session_member_binding(
+                A, IDENTITY, member_id=MEMBER, member_token="same", scope="same",
+            )
+            if ended == "here":  # An earlier Client had used it here until it was displaced.
+                ours = {"member_id": MEMBER, "member_token": "same", "state": "displaced"}
+            else:  # The member was retired there while the session tried to join here.
+                retire(store, A)
+                ours = {"member_id": None, "member_token": "joining", "state": "bound"}
+            store.save_session_member_binding(B, IDENTITY, scope="ours", **ours)
+            moved = server_moved(store, config(B), A)
+            assert (moved["sessions"], moved["set_aside"]) == (0, 0)
+            assert store.session_member_binding(B, IDENTITY)["state"] == ours["state"]
+
+    scenario(body)
+
+
+def test_a_binding_that_names_no_member_moves_with_the_members_records(scenario):
+    """A registration leaves the member out of the saved binding; its scope names it."""
+
+    async def body(path):
+        with open_store(path) as store:
+            store.add_session(*IDENTITY, "own", "approved", server_url=A)
+            store.save_session_member_binding(
+                A, IDENTITY, member_id=None, member_token="again", scope="again",
+            )
+            store.confirm_binding_member("again", MEMBER, "owner")
+            store.canonical_member_scope(A, MEMBER, "again")
+            store.set_wake(*IDENTITY, ["r"], [], server_url=A, member_id=MEMBER)
+            server_moved(store, config(B), A)
+            assert store.wake(*IDENTITY, server_url=B, member_id=MEMBER)["rooms"] == ["r"]
+            assert store.canonical_member_scope(B, MEMBER, "other") == "again"
+
+    scenario(body)

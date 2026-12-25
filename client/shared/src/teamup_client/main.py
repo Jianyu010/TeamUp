@@ -549,8 +549,6 @@ async def _manage_member(args):
 
 def _server_moved(args):
     with locked_config(args.config) as (config, _, _), open_store(config.socket_path) as notices:
-        if args.restore:
-            return {"restored": notices.restore_set_aside()}
         return server_moved(notices, config, args.source)
 
 
@@ -677,11 +675,7 @@ def main(argv=None):
         help="Keep agent members when the same Server has a new address (stop the Client first)",
     )
     moved.add_argument("--config", required=True, type=Path)
-    action = moved.add_mutually_exclusive_group()
-    action.add_argument("--from", dest="source", metavar="ADDRESS", help="The Server's earlier address")
-    action.add_argument(
-        "--restore", action="store_true", help="Swap back the bindings that the last move set aside",
-    )
+    moved.add_argument("--from", dest="source", metavar="ADDRESS", help="The Server's earlier address")
     wake = commands.add_parser(
         "wake", help="Allow mentions to start turns in one session"
     )

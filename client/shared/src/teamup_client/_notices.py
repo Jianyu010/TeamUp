@@ -3,6 +3,7 @@ import json
 import os
 import sqlite3
 from contextlib import contextmanager
+from dataclasses import replace
 from typing import NamedTuple
 
 from ._local import private_file
@@ -25,6 +26,13 @@ _SAVED_BINDING = (
     "harness_instance_id, session_key, member_id, member_token, scope, binding_epoch, "
     "wake_connected, state, displaced_by"
 )
+
+
+_OF_SESSION = "harness_instance_id = ? AND session_key = ?"
+
+
+def _each(bindings, static_bindings):
+    return [(b, False) for b in bindings] + [(b, True) for b in static_bindings]
 
 
 def _credential_id(member_token):
@@ -412,19 +420,20 @@ class NoticeStore:
                     PRIMARY KEY (credential, server_url)
                 ) WITHOUT ROWID
             """)
-            # A name the owner can read for each address. ``same_as`` marks another name of
-            # an address whose rows were taken over; the row '' that this ran once (#854).
+            # Each address this Client started with: a name the owner can read, the Server it
+            # names (one Server has several digests), and the order of use. The row ''
+            # says that _settle_earlier_credentials ran.
             db.execute("""
                 CREATE TABLE IF NOT EXISTS server_addresses (
                     server_url TEXT PRIMARY KEY,
                     label TEXT,
-                    same_as TEXT
+                    server TEXT,
+                    used INTEGER NOT NULL
                 ) WITHOUT ROWID
             """)
             # Session bindings that server-moved replaced. Never deleted.
             db.execute("""
                 CREATE TABLE IF NOT EXISTS set_aside_bindings (
-                    batch INTEGER NOT NULL,
                     server_url TEXT NOT NULL,
                     harness_instance_id TEXT NOT NULL,
                     session_key TEXT NOT NULL,
@@ -1602,26 +1611,36 @@ class NoticeStore:
             self._assign_credential(binding.member_token, server_url)
         return binding.member_token
 
-    def settle_address(self, server_url, label, aliases, bindings, static_bindings):
-        """Prepare the records for a Client that starts with this address."""
-        same = {server_url, *aliases}
+    def start_at(self, address, bindings, static_bindings):
+        """Prepare the records for a Client that starts with ``address``.
+
+        What is recorded under the configured address stands: earlier Clients use the
+        same key, so both load the same. A session without any record there takes over
+        what it has under another spelling of the same Server, the last used first.
+        Returns those other spellings.
+        """
         with self._db:
-            for alias in aliases:
-                if self._db.execute(
-                    "SELECT 1 FROM server_addresses WHERE server_url = ?", (alias,)
-                ).fetchone() is None:
-                    self._move(alias, server_url, bindings, static_bindings)
-                    self._db.execute(
-                        "INSERT INTO server_addresses VALUES (?, ?, ?)", (alias, label, server_url)
-                    )
+            used = self._db.execute(
+                "SELECT server_url FROM server_addresses WHERE server = ? AND server_url != ? "
+                "ORDER BY used DESC", (address.server, address.key),
+            )
+            spellings = tuple(dict.fromkeys([*(row[0] for row in used), *address.spellings]))
+            for binding, static in _each(bindings, static_bindings):
+                if not self._recorded(address.key, binding, static):
+                    any(self._bring(s, address.key, binding, static) for s in spellings)
             if self._db.execute(
                 "SELECT 1 FROM server_addresses WHERE server_url = ''"
             ).fetchone() is None:
-                self._settle_earlier_credentials(same, [*bindings, *static_bindings])
-                self._db.execute("INSERT INTO server_addresses VALUES ('', NULL, NULL)")
+                self._settle_earlier_credentials(
+                    {address.key, *spellings}, [*bindings, *static_bindings]
+                )
+                self._db.execute("INSERT INTO server_addresses VALUES ('', NULL, NULL, 0)")
             self._db.execute(
-                "INSERT OR REPLACE INTO server_addresses VALUES (?, ?, NULL)", (server_url, label)
+                "INSERT OR REPLACE INTO server_addresses "
+                "SELECT ?, ?, ?, max(used) + 1 FROM server_addresses",
+                (address.key, address.label, address.server),
             )
+        return spellings
 
     def _settle_earlier_credentials(self, same, bindings):
         """Once: a store that had members, none of them here, was used elsewhere."""
@@ -1646,15 +1665,6 @@ class NoticeStore:
             return row[0]
         return server_url if "://" in server_url else None
 
-    def other_servers(self, server_url, aliases=()):
-        """The other addresses, each once: a taken-over name is left out."""
-        hidden = {
-            row[0] for row in self._db.execute(
-                "SELECT server_url FROM server_addresses WHERE same_as IS NOT NULL"
-            )
-        }
-        return self.known_servers() - hidden - {server_url, *aliases}
-
     def credential_servers(self, binding, static=False):
         """The addresses that hold a credential of this session."""
         identity = (binding.harness_instance_id, binding.session_key)
@@ -1674,78 +1684,103 @@ class NoticeStore:
         """Whether a Server ever named the member of this saved binding."""
         return saved["member_id"] is not None or self.binding_member(saved["scope"]) is not None
 
+    def _recorded(self, address, binding, static):
+        """Whether this session was ever bound, or began to bind, at this address."""
+        identity = (binding.harness_instance_id, binding.session_key)
+        record = self._record(address, binding, static)
+        return (
+            self.session_member_binding(record, identity) is not None
+            or self.pending_bind(record, identity) is not None
+            or identity in self.retired_sessions(address)
+            or self.binding_member(binding_scope(address, binding)) is not None
+        )
+
     def move_server(self, source, target, bindings, static_bindings):
         """Let what belongs to ``source`` also be used at ``target``, in one transaction.
 
         Returns how many sessions changed and how many bindings were set aside.
         """
+        moved = aside = 0
         with self._db:
-            return self._move(source, target, bindings, static_bindings)
-
-    def _move(self, source, target, bindings, static_bindings):
-        moved, aside, live = 0, 0, set()
-        batch = self._next_batch()
-        retired = self.retired_sessions(source)
-        for binding, static in [(b, False) for b in bindings] + [(b, True) for b in static_bindings]:
-            identity = (binding.harness_instance_id, binding.session_key)
-            old, new = (self._record(address, binding, static) for address in (source, target))
-            theirs, ours = (self.session_member_binding(record, identity) for record in (old, new))
-            belongs = self.credential_belongs(binding, source)
-            if (
-                self.binding_member(binding_scope(target, binding)) is not None if ours is None
-                else ours["state"] == "bound" and self.binding_confirmed(ours)
-            ):
-                live.add(identity)  # A member works here: nothing replaces it.
-                continue
-            if identity in retired or not belongs and theirs is None:
-                continue  # A retirement is copied below, without a credential.
-            if theirs is None:
-                theirs = self._confirmed_binding(source, binding)
-            spent = theirs is not None and theirs["state"] != "bound"
-            if ours is not None:
-                confirmed = theirs is not None and self.binding_confirmed(theirs)
-                if spent or ours["state"] != "bound" and not confirmed:
+            for binding, static in _each(bindings, static_bindings):
+                identity = (binding.harness_instance_id, binding.session_key)
+                record = self._record(target, binding, static)
+                ours = self.session_member_binding(record, identity)
+                if ours is not None:
+                    if not self._gives_way(ours, source, target, binding, static):
+                        continue
+                    self._set_aside(record, identity)
+                    aside += 1
+                elif self._recorded(target, binding, static):
                     continue
-                self._set_aside(batch, new, identity)
-                aside += 1
-            if belongs:
-                self._assign_credential(binding.member_token, target)
-            if theirs is not None:
-                self._save_binding_row(new, identity, theirs)
-            self._db.execute(
-                "INSERT OR IGNORE INTO pending_member_binds "
-                "SELECT ?, harness_instance_id, session_key, member_id, member_token "
-                "FROM pending_member_binds "
-                "WHERE server_url = ? AND harness_instance_id = ? AND session_key = ?",
-                (new, old, *identity),
-            )
-            moved += 1
-        for identity in retired.keys() - live:
-            ours = self.session_member_binding(target, identity)
-            if ours is None or ours["state"] != "bound":
-                self._copy_server_rows("retired_sessions", source, target, identity)
-        for table in (
-            "member_canonical_scopes", "member_wake_permissions",
-            "member_wake_owner_marks", "member_wake_grant_events",
-        ):
-            self._copy_server_rows(table, source, target)
+                moved += self._bring(source, target, binding, static)
         return moved, aside
 
-    def _confirmed_binding(self, server_url, binding):
-        """The binding of a session's own credential, as the Server there confirmed it."""
-        scope = binding_scope(server_url, binding)
-        member = self.binding_member(scope)
+    def _gives_way(self, ours, source, target, binding, static):
+        """Whether a session's binding at the target is worth less than the source's."""
+        theirs = self._binding_at(source, binding, static)
+        if theirs is None or theirs["state"] != "bound":
+            return False
+        token = theirs["member_token"]
+        if token == ours["member_token"] or self.credential_belongs(
+            replace(binding, member_token=token), target
+        ):
+            return False  # It was here before, and ended here.
+        if ours["state"] == "bound":
+            return not self.binding_confirmed(ours)
+        return self.binding_confirmed(theirs)
+
+    def _bring(self, source, target, binding, static):
+        """Copy all that one session has at ``source``, inside the caller's transaction."""
+        identity = (binding.harness_instance_id, binding.session_key)
+        old, new = (self._record(address, binding, static) for address in (source, target))
+        if identity in self.retired_sessions(source):
+            self._copy_server_rows("retired_sessions", source, target, _OF_SESSION, identity)
+            return True
+        saved = self._binding_at(source, binding, static)
+        if saved is None:
+            return False
+        for token in {saved["member_token"], *(
+            [binding.member_token] if self.credential_belongs(binding, source) else []
+        )}:
+            self._assign_credential(token, target)
+        if saved["scope"] is not None:  # Else the session's own credential is all there is.
+            self._save_binding_row(new, identity, saved)
+        self._copy_server_rows("pending_member_binds", old, new, _OF_SESSION, identity)
+        member = saved["member_id"] or (self.binding_member(saved["scope"]) or (None,))[0]
         if member is None:
+            return True
+        member = (member.lower(),)
+        self._copy_server_rows("member_canonical_scopes", source, target, "member_id = ?", member)
+        grants = (
+            "member_wake_permissions", "member_wake_owner_marks", "member_wake_grant_events",
+        )
+        if not any(
+            self._db.execute(
+                f"SELECT 1 FROM {table} WHERE server_url = ? AND member_id = ?", (target, *member)
+            ).fetchone()
+            for table in grants
+        ):
+            for table in grants:
+                self._copy_server_rows(table, source, target, "member_id = ?", member)
+        return True
+
+    def _binding_at(self, address, binding, static):
+        """What this session is bound with at an address, or None."""
+        identity = (binding.harness_instance_id, binding.session_key)
+        if identity in self.retired_sessions(address):
             return None
-        canonical = self._db.execute(
-            "SELECT canonical_scope FROM member_canonical_scopes "
-            "WHERE server_url = ? AND member_id = ?", (server_url, member[0]),
-        ).fetchone()
-        return {
-            "member_id": member[0], "member_token": binding.member_token,
-            "scope": canonical[0] if canonical else scope, "binding_epoch": 1,
-            "wake_connected": True, "state": "bound", "displaced_by": None,
+        saved = self.session_member_binding(self._record(address, binding, static), identity)
+        if saved is not None or not self.credential_belongs(binding, address):
+            return saved
+        own = {
+            "member_id": None, "member_token": binding.member_token, "scope": None,
+            "binding_epoch": 1, "wake_connected": True, "state": "bound", "displaced_by": None,
         }
+        scope = binding_scope(address, binding)
+        if (member := self.binding_member(scope)) is None:
+            return own  # No Server confirmed it.
+        return own | {"member_id": member[0], "scope": scope}
 
     def _save_binding_row(self, record, identity, row):
         """Inside the caller's transaction."""
@@ -1758,48 +1793,37 @@ class NoticeStore:
             ))),
         )
 
-    def _next_batch(self):
-        return self._db.execute(
-            "SELECT coalesce(max(batch), 0) + 1 FROM set_aside_bindings"
-        ).fetchone()[0]
+    def _set_aside(self, record, identity):
+        for statement in (
+            (
+                f"INSERT INTO set_aside_bindings (server_url, {_SAVED_BINDING}) "
+                f"SELECT server_url, {_SAVED_BINDING} FROM"
+            ),
+            "DELETE FROM",
+        ):
+            self._db.execute(
+                f"{statement} session_member_bindings WHERE server_url = ? AND {_OF_SESSION}",
+                (record, *identity),
+            )
 
-    def _set_aside(self, batch, record, identity):
-        where = "WHERE server_url = ? AND harness_instance_id = ? AND session_key = ?"
-        self._db.execute(
-            f"INSERT INTO set_aside_bindings (batch, server_url, {_SAVED_BINDING}) "
-            f"SELECT ?, server_url, {_SAVED_BINDING} FROM session_member_bindings {where}",
-            (batch, record, *identity),
+    def set_aside_bindings(self):
+        """The sessions and members of bindings that a move replaced, without credentials."""
+        rows = self._db.execute(
+            "SELECT harness_instance_id, session_key, member_id, state FROM set_aside_bindings "
+            "ORDER BY rowid"
         )
-        self._db.execute(f"DELETE FROM session_member_bindings {where}", (record, *identity))
+        fields = ("harness_instance_id", "session_id", "member_id", "state")
+        return [dict(zip(fields, row, strict=True)) for row in rows]
 
-    def restore_set_aside(self):
-        """Swap the bindings last set aside with the ones that replaced them."""
-        with self._db:
-            batch = self._next_batch()
-            rows = self._db.execute(
-                "SELECT server_url, harness_instance_id, session_key FROM set_aside_bindings "
-                "WHERE batch = ?", (batch - 1,),
-            ).fetchall()
-            for record, *identity in rows:
-                self._set_aside(batch, record, identity)
-                self._db.execute(
-                    f"INSERT INTO session_member_bindings (server_url, {_SAVED_BINDING}) "
-                    f"SELECT server_url, {_SAVED_BINDING} FROM set_aside_bindings WHERE batch = ? "
-                    "AND server_url = ? AND harness_instance_id = ? AND session_key = ?",
-                    (batch - 1, record, *identity),
-                )
-        return len(rows)
-
-    def _copy_server_rows(self, table, source, target, identity=None):
+    def _copy_server_rows(self, table, source, target, condition, values):
         columns = ", ".join(
             row[1] for row in self._db.execute(f"PRAGMA table_info({table})")
             if row[1] != "server_url"
         )
-        condition = " AND harness_instance_id = ? AND session_key = ?" if identity else ""
         self._db.execute(
             f"INSERT OR IGNORE INTO {table} (server_url, {columns}) "
-            f"SELECT ?, {columns} FROM {table} WHERE server_url = ?{condition}",
-            (target, source, *(identity or ())),
+            f"SELECT ?, {columns} FROM {table} WHERE server_url = ? AND {condition}",
+            (target, source, *values),
         )
 
     def add_session(

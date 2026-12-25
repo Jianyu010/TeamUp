@@ -129,58 +129,52 @@ class Session:
 
 @dataclass(frozen=True)
 class ServerAddress:
-    """The address credentials belong to, and other names earlier Clients gave it."""
+    """The address that credentials belong to."""
 
-    key: str
+    key: str  # The records' key, the same as in earlier Clients.
     label: str
-    aliases: tuple[str, ...] = ()
+    server: str  # What the Client's settings say about which Server this is.
+    spellings: tuple[str, ...] = ()  # Other keys that these settings can have had.
 
 
 def server_address(config) -> ServerAddress:
-    server_socket = getattr(config, "server_socket", None)
+    url, server_socket = config.server_url, getattr(config, "server_socket", None)
     ssh = getattr(config, "managed_ssh", None)
+    if server_socket is None:
+        return ServerAddress(url, url, url)
     if ssh is None:
-        if server_socket is None:
-            return ServerAddress(config.server_url, config.server_url)
-        profile = f"{config.server_url}\0{server_socket}"
-        return ServerAddress(
-            hashlib.sha256(profile.encode()).hexdigest(), f"{config.server_url} via {server_socket}"
-        )
+        key = hashlib.sha256(f"{url}\0{server_socket}".encode()).hexdigest()
+        return ServerAddress(key, f"{url} via {server_socket}", key)
 
-    def key(private, port, identity_file):
-        ssh_settings = replace(ssh, ssh_port=port, identity_file=identity_file)
-        return replace(config, secure_private=private, managed_ssh=ssh_settings).remember_scope
+    def spelled(identity_file, port, private):
+        settings = replace(ssh, ssh_port=port, identity_file=identity_file)
+        return replace(config, secure_private=private, managed_ssh=settings).remember_scope
 
-    # Neither the key file, nor the default port written out, nor secure_private names
-    # a Server, but earlier Clients derived the address from all of them.
+    # The key depends on the identity file, on port 22 written out and on secure_private,
+    # and none of them says which Server this is.
     default = ssh.ssh_port in (None, 22)
-    main = key(True, None if default else ssh.ssh_port, None)
-    names = [
-        key(private, port, identity_file)
-        for identity_file in (ssh.identity_file, None)
-        for port in dict.fromkeys((ssh.ssh_port, *((None, 22) if default else ())))
-        for private in (config.secure_private, not config.secure_private)
-    ]
+    ports = (None, 22) if default else (ssh.ssh_port,)
     label = f"SSH {ssh.host.rpartition('@')[2]}" + ("" if default else f":{ssh.ssh_port}")
     return ServerAddress(
-        main,
+        config.remember_scope,
         f"{label}, Server port {ssh.remote_port}, via {server_socket}",
-        tuple(name for name in dict.fromkeys(names) if name != main),
+        spelled(None, ports[0], True),
+        tuple(
+            key for identity_file in dict.fromkeys((ssh.identity_file, None))
+            for port in ports for private in (True, False)
+            if (key := spelled(identity_file, port, private)) != config.remember_scope
+        ),
     )
 
 
 def _stored_credentials(notices):
-    """Every session's own credential that may have been used."""
-    return [
-        BindingManager._session_binding(row) for row in notices.sessions()
-        if row["state"] != "pending"
-    ]
+    return [BindingManager._session_binding(row) for row in notices.sessions()]
 
 
 def server_moved(notices, config, source: str | None) -> dict:
     """The owner's statement that ``source`` and the configured address are one Server."""
     address = server_address(config)
-    others = notices.other_servers(address.key, address.aliases)
+    others = notices.known_servers() - {address.key}
     sessions = _stored_credentials(notices)
     if source is None:
         return {
@@ -188,6 +182,7 @@ def server_moved(notices, config, source: str | None) -> dict:
             "other_addresses": [
                 {"address": other, "label": notices.server_label(other)} for other in sorted(others)
             ],
+            "set_aside": notices.set_aside_bindings(),
         }
     if source not in others:
         named = [other for other in others if notices.server_label(other) == source]
@@ -252,10 +247,9 @@ class BindingManager:
                 f"{self.server_url}\0{getattr(config, 'server_socket', None) or ''}".encode()
             ).hexdigest()
         )
-        self.state_profile, self._server_aliases = address.key, address.aliases
-        notices.settle_address(
-            address.key, address.label, address.aliases,
-            _stored_credentials(notices), config.bindings,
+        self.state_profile = address.key
+        self._server_aliases = notices.start_at(
+            address, _stored_credentials(notices), config.bindings
         )
         self._upstream = upstream
         self._notices = notices
