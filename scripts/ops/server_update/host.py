@@ -177,6 +177,28 @@ def _wait_for_version(url: str, expected: str, timeout: int, process=None) -> No
     raise HostFailure("health_failed")
 
 
+@dataclass(frozen=True)
+class _Sets:
+    """What a restore found, and the changes that follow from it."""
+
+    live: bool
+    linked: bool
+    published: bool
+    together: bool
+    changes: tuple[tuple, ...]
+    files: tuple[tuple[int, int, int] | None, ...]
+
+
+def _state(path: Path) -> tuple[int, int, int] | None:
+    if entry_mode(path) is None:
+        return None
+    entry = path.lstat()
+    # A new link changes no content; reading the live database changes only -shm.
+    if path.name.endswith("-shm"):
+        return entry.st_ino, 0, 0
+    return entry.st_ino, entry.st_size, entry.st_mtime_ns
+
+
 class Host:
     def __init__(self, config: UpdateConfig):
         self.config = config
@@ -459,6 +481,59 @@ class Host:
         displaced = job_dir / "displaced.sqlite3"
         restore = job_dir / "restore.sqlite3"
         prepared = entry_mode(restore) is not None
+        before = self._look_at_sets(job, prepared=prepared)
+        if not prepared and not before.published:
+            self.prepare_restored_database(job, restore)
+            # The copy takes time, and what was found may not be there any more.
+            if self._look_at_sets(job, prepared=prepared) != before:
+                self._refuse_live("")
+        moved = [
+            source.name.removeprefix(database.name)
+            for change, source, *_ in before.changes if change is os.replace
+        ]
+        if before.together and moved:
+            record_set(displaced, moved, database)
+        for change, *paths in before.changes:
+            change(*paths)
+        if not before.published:
+            _record_file(
+                job_dir / RESTORED_FILE, restore,
+                displaced_nothing=not (before.live or before.linked),
+            )
+            fsync_directory(job_dir)
+            fsync_directory(database.parent)
+            if self.file_states(job)[0] != before.files[0]:  # it is about to be replaced
+                self._refuse_live("")
+            self._refuse_sidecars()
+            os.replace(restore, database)
+            self._refuse_sidecars()
+        fsync_directory(database.parent)
+        fsync_directory(job_dir)
+
+    def _refuse_sidecars(self) -> None:
+        """The restored database must not get the writes of another one."""
+        for suffix in ("-wal", "-journal"):
+            if has_content(Path(f"{self.config.database}{suffix}")):
+                self._refuse_live(suffix)
+
+    def file_states(self, job: dict) -> tuple[tuple[int, int, int] | None, ...]:
+        """What tells whether the live or the displaced files changed between two looks."""
+        displaced = self.config.state_dir / job["job_id"] / "displaced.sqlite3"
+        return tuple(
+            _state(Path(f"{main}{suffix}"))
+            for main in (self.config.database, displaced)
+            for suffix in ("", "-wal", "-journal", "-shm")
+        )
+
+    def _look_at_sets(self, job: dict, *, prepared: bool) -> "_Sets":
+        """Decide every change before the first one, so that a refusal changes nothing.
+
+        The main file is linked before a sidecar moves, so that either the live or the
+        displaced set is complete at any time (#844).
+        """
+        database = self.config.database
+        displaced = self.config.state_dir / job["job_id"] / "displaced.sqlite3"
+        files = self.file_states(job)
         live = entry_mode(database) is not None
         linked = entry_mode(displaced) is not None
         same = live and linked and os.path.samestat(database.lstat(), displaced.lstat())
@@ -466,9 +541,6 @@ class Host:
         published = live and not prepared and not same and (
             linked or self.is_restored_file(job, displaced_nothing=True)
         )
-        # Every look comes before the first change, so that a refusal changes
-        # nothing. The main file is linked before a sidecar moves, so that either
-        # the live or the displaced set is complete at any time (#844).
         changes = []
         orphans = not linked and any(
             has_content(Path(f"{displaced}{suffix}")) for suffix in ("-wal", "-journal")
@@ -499,19 +571,7 @@ class Host:
                 changes.append((os.unlink, source))
             else:
                 self._refuse_live(suffix)
-        if not prepared and not published:
-            self.prepare_restored_database(job, restore)
-        for change, *paths in changes:
-            change(*paths)
-        if not published:
-            _record_file(
-                job_dir / RESTORED_FILE, restore, displaced_nothing=not (live or linked)
-            )
-            fsync_directory(job_dir)
-            fsync_directory(database.parent)
-            os.replace(restore, database)
-        fsync_directory(database.parent)
-        fsync_directory(job_dir)
+        return _Sets(live, linked, published, live and not published, tuple(changes), files)
 
     def prepare_restored_database(self, job: dict, destination: Path) -> None:
         """Copy the verified snapshot to a new file."""
@@ -589,6 +649,34 @@ def _publish_symlink(path: Path, target: Path) -> None:
         pending.symlink_to(target)
         os.replace(pending, path)
     fsync_directory(path.parent)
+
+
+def _set_record(main: Path) -> Path:
+    return main.with_suffix(".set")
+
+
+def _set_line(main: Path, suffix: str, beside: Path) -> str:
+    return f"{main.lstat().st_ino} {suffix} {Path(f'{beside}{suffix}').lstat().st_ino}"
+
+
+def record_set(main: Path, suffixes: list[str], beside: Path) -> None:
+    """Write down, by inode number, which sidecars stand ``beside`` before they become main's.
+
+    Lines are only added, and a torn one matches no file.
+    """
+    with _set_record(main).open("a") as file:
+        for suffix in suffixes:
+            file.write(f"\n{_set_line(beside, suffix, beside)}\n")
+        file.flush()
+        os.fsync(file.fileno())
+
+
+def is_recorded_set(main: Path, suffix: str) -> bool:
+    """Whether this sidecar stood beside this main file when a recovery moved them."""
+    record = _set_record(main)
+    if entry_mode(record) is None:
+        return False
+    return f"{_set_line(main, suffix, main)}\n" in record.read_text().splitlines(keepends=True)
 
 
 def has_content(path: Path) -> bool:

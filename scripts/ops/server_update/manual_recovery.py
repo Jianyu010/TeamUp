@@ -10,7 +10,14 @@ from pathlib import Path
 
 from scripts.ops.snapshot_sqlite import entry_mode
 
-from .host import Host, UpdateConfig, file_digest, fsync_directory, has_content
+from .host import (
+    Host,
+    UpdateConfig,
+    file_digest,
+    fsync_directory,
+    has_content,
+    record_set,
+)
 from .split_sets import (
     MAIN,
     PARTIAL,
@@ -143,7 +150,7 @@ class ManualRecovery:
         # Without a live database there is still something to restore.
         ready = job["phase"] == "recovery_ready" and files.live
         self._describe(files, split)
-        describe_split(split, self.directory, self.report)
+        describe_split(split, self.directory, self.live, self.report)
         if not self.host.is_down():
             raise ValueError("the application service is listening. Stop it first")
         self.host.check_guard_owner(job)
@@ -167,7 +174,8 @@ class ManualRecovery:
         self.host.release_recovery_guard(job)
         LOGGER.info("Recovery of server update %s is prepared", job["job_id"])
         if (left := self._split_sets()) != split:
-            describe_split(left, self.directory, self.report)  # the files have other paths now
+            # The files have other paths now.
+            describe_split(left, self.directory, self.live, self.report)
         if kept:
             self.report("The live database was not changed. It keeps its newer writes.")
         self.report(
@@ -377,6 +385,7 @@ class ManualRecovery:
     def _restore(self, keep_live: bool) -> bool:
         if entry_mode(self.partial / MAIN) is not None:
             self._finish_set(stopped=True)
+        found = self.host.file_states(self.job)
         files = self._look()
         if self._keeps_newer_writes(files, keep_live):
             return True
@@ -389,6 +398,8 @@ class ManualRecovery:
                 os.rename(self.partial, self._unused_name())
                 fsync_directory(self.directory)
             self._prepare()
+            if self.host.file_states(self.job) != found:  # the copy takes time
+                raise ValueError("another program is writing to the live database. Stop it")
             if files.foreign:
                 LOGGER.warning("Live database is not known to belong to the displaced files; setting it aside")
                 self._set_aside(files)
@@ -458,6 +469,8 @@ class ManualRecovery:
                         os.replace(source, copy)
                     else:
                         os.unlink(copy)
+        moved = self.partial / MAIN
+        record_set(moved, _present(moved, WRITES), moved)
         fsync_directory(self.partial)
         fsync_directory(self.live.parent)
         os.rename(self.partial, self._unused_name())

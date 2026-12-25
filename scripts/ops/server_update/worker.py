@@ -451,11 +451,13 @@ class Worker:
             raise ValueError("the previous Server release has not been recovered")
         directory = self.config.state_dir / job["job_id"]
         restored = self.host.has_restored_database(job)
-        split = split_sets(directory, self.config.database, restored=restored)
+        # Somebody else may have put this database beside sidecars of the candidate.
+        known = restored or job.get("restore_database") is False
+        split = split_sets(directory, self.config.database, restored=restored, live_known=known)
         if split.alone and not files_checked:
-            describe_split(split, directory, report)
+            describe_split(split, directory, self.config.database, report)
             raise ValueError(
-                "there are database files apart from their main file. The recovery is not"
+                "there are database files not known to be with their main file. The recovery is not"
                 " acknowledged. After the check, run this again with --files-checked"
             )
         self._save(job, operator_recovered=True)

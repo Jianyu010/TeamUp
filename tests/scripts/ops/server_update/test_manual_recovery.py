@@ -30,8 +30,8 @@ from tests._env import PROCESS_START_TIMEOUT, minimal_env
 
 SUFFIXES = ("", "-wal", "-shm", "-journal")
 JOB = "6f1c7a52-5f0e-4b7e-9d55-1c1f0b8f6a01"
-STOPS = {"wal": 174, "journal": 167}  # over all end states; each stop follows another change
-LATE_STOPS = (224, 34)  # with a file of its own at the live path, and with a shared one
+STOPS = {"wal": 181, "journal": 174}  # over all end states; each stop follows another change
+LATE_STOPS = (232, 34)  # with a file of its own at the live path, and with a shared one
 FOREIGN_JOURNAL = b"journal of another program"
 
 
@@ -112,9 +112,11 @@ class Site:
             for suffix in SUFFIXES
             if Path(f"{self.live}{suffix}").exists()
         }
+        written = self.live.stat()
         connection.close()
         for suffix, content in contents.items():
             Path(f"{self.live}{suffix}").write_bytes(content)
+        os.utime(self.live, ns=(written.st_atime_ns, written.st_mtime_ns))
 
     def _crash_with_wal(self):
         connection = sqlite3.connect(self.live)
@@ -387,9 +389,9 @@ def test_a_stop_after_any_change_can_be_repeated(every_case, monkeypatch, failed
                 assert ["before", "candidate"] in site.sets().values()
                 site.recover()
                 _assert_recovered(site, state)
-                assert "Without a main database file" not in "\n".join(site.lines), "a needless hint"
+                assert "Not known to belong to a main" not in "\n".join(site.lines), "a needless hint"
                 before = site.everything()
-                assert "Without a main database file" not in site.recover()
+                assert "Not known to belong to a main" not in site.recover()
                 assert site.everything() == before
             except BaseException as error:
                 error.add_note(f"stop after change {step} of {total}")
@@ -1079,7 +1081,7 @@ def _a_new_database_beside_displaced_sidecars(folder, monkeypatch, failed_look):
         host.restore_recovery_snapshot(site.saved())
     assert site.everything() == before
     plan = site.recover(apply=False)
-    assert f"Without a main database file beside them: {wal}" in plan
+    assert f"Not known to belong to a main database file beside them: {wal}" in plan
     assert "candidate's writes, if" not in plan and "writes will then be in" not in plan
     site.recover()
     assert _records(site.directory / "set-aside-1" / "database.sqlite3") == rows
@@ -1422,6 +1424,12 @@ def test_log_entries_name_no_path_and_no_content(tmp_path, monkeypatch, failed_l
     site.close()
 
 
+def _main(name):
+    """A main file in WAL mode, as far as its header goes."""
+    header = b"SQLite format 3\0" + (4096).to_bytes(2, "big") + b"\2\2"
+    return header.ljust(100, b"\0") + name
+
+
 class Files:
     """Any combination of files in the live location and in the job directory."""
 
@@ -1438,11 +1446,11 @@ class Files:
             elif path.name != "quiesced.sqlite3":
                 path.unlink(missing_ok=True)
         if case["displaced"]:
-            site.displaced.write_bytes(b"displaced main")
+            site.displaced.write_bytes(b"" if case["displaced"] == "empty" else _main(b"displaced"))
         if case["live"] == "displaced":
             os.link(site.displaced, site.live)
         elif case["live"]:
-            site.live.write_bytes({"own": b"live main", "restored": self.snapshot}[case["live"]])
+            site.live.write_bytes({"own": _main(b"live"), "restored": self.snapshot}[case["live"]])
         for database, where in ((site.live, "live"), (site.displaced, "displaced")):
             for suffix in ("wal", "journal"):
                 if (size := case[f"{where} {suffix}"]) is not None:
@@ -1460,14 +1468,19 @@ class Files:
             if case.get("changed copy"):  # the original has other content now, or is gone
                 (partial / "database.sqlite3-wal").write_bytes(b"older wal")
             if case["partial"] == "moved":
-                (partial / "database.sqlite3").write_bytes(b"moved main")
+                (partial / "database.sqlite3").write_bytes(_main(b"moved"))
         for number, kept in enumerate(case.get("asides", ()), 1):
             aside = site.directory / f"set-aside-{number}"
             aside.mkdir()
             if kept != "wal":
-                (aside / "database.sqlite3").write_bytes(b"earlier main")
+                (aside / "database.sqlite3").write_bytes(_main(b"earlier"))
             if kept != "main":
                 (aside / "database.sqlite3-wal").write_bytes(b"earlier wal")
+        if case.get("noted"):  # the recovery that moved these sets wrote down what stood together
+            for main in [site.displaced, *site.directory.glob("set-aside-*/database.sqlite3")]:
+                if main.exists():
+                    beside = [s for s in ("-wal", "-journal") if Path(f"{main}{s}").exists()]
+                    host_module.record_set(main, beside, main)
         if case["record"]:
             number = site.live.stat().st_ino if case["record"] != "other" else 1
             note = " displaced-nothing" if case["record"] == "alone" else ""
@@ -1519,8 +1532,8 @@ class Files:
                 # that were displaced alone get no main file: nothing shows which is theirs.
                 shared = case["live"] == "displaced"
                 fits = {
-                    b"live": (b"live main", b"moved main", self.snapshot),
-                    b"displaced": (b"displaced main",),
+                    b"live": (_main(b"live"), _main(b"moved"), self.snapshot),
+                    b"displaced": (_main(b"displaced"),),
                 }
                 assert shared or database in fits[origins.pop()], f"foreign sidecars in {main}"
 
@@ -1648,6 +1661,179 @@ def test_no_combination_of_files_mixes_or_loses_a_set(every_case, monkeypatch):
     assert set(ended["worker"]) == {"done", "live database changed during recovery"}
 
 
+def _write_at(monkeypatch, host, moment, write, prepared):
+    """Another program writes after the given step; 0 only counts the steps."""
+    steps, prepare = [0], host._run
+
+    def patched(real):
+        def change(*arguments, **options):
+            result = real(*arguments, **options)
+            steps[0] += 1
+            if steps[0] == moment:
+                prepared.append(real is prepare)
+                with monkeypatch.context() as other:  # the program uses the real functions
+                    for name, function in functions.items():
+                        other.setattr(os, name, function)
+                    write()
+            return result
+
+        return change
+
+    functions = {name: getattr(os, name) for name in ("replace", "link", "unlink", "rename", "fsync")}
+    for name, function in functions.items():
+        monkeypatch.setattr(os, name, patched(function))
+    monkeypatch.setattr(host, "_run", patched(prepare))
+    monkeypatch.setattr(manual_recovery, "_copy", patched(manual_recovery._copy))
+    return steps
+
+
+def test_a_program_that_writes_and_crashes_between_two_steps(every_case, monkeypatch):
+    """The restored database never gets its writes, and they are not lost.
+
+    The preparation is one of the steps. When the program opened the restored
+    database itself, after it was put in place, the rows are in it on purpose.
+    """
+    ends = {"finished": 0, "refused": 0}
+
+    def check(folder, by, start, how):
+        moment, total = 0, 1
+        while moment <= total:
+            (folder / str(moment)).mkdir()
+            site = Site(folder / str(moment), "closed" if start == "closed" else "wal")
+            site.job.update(state="rollback_failed", phase="recovering", restore_database=True)
+            site.worker().jobs.save(site.job)
+            if start == "foreign":  # a stopped restore, and then another program
+                site.worker().host.prepare_restored_database(
+                    site.job, site.directory / "restore.sqlite3"
+                )
+                os.rename(site.live, site.displaced)
+                os.rename(f"{site.live}-wal", f"{site.displaced}-wal")
+                site.write_late(hot=True)
+            opened, prepared = [], []
+
+            def write(site=site, opened=opened):
+                opened.append(_is_restored(site))
+                if how == "main":
+                    other = site.live.with_name("other.db")
+                    with closing(sqlite3.connect(other)) as connection, connection:
+                        connection.execute("CREATE TABLE records (value)")
+                        connection.executemany("INSERT INTO records VALUES (?)", [("other",)] * 40)
+                    os.replace(other, site.live)
+                else:
+                    site.write_late(hot=True)
+
+            if by == "worker":
+                host = site.worker().host
+
+                def run(host=host, site=site):
+                    host.restore_recovery_snapshot(site.job)
+            else:
+                command = site.command()
+                host = command.host
+
+                def run(command=command):
+                    command.run(apply=True)
+
+            try:
+                with monkeypatch.context() as patch:
+                    steps = _write_at(patch, host, moment, write, prepared)
+                    try:
+                        run()
+                    except ValueError:
+                        ends["refused"] += 1
+                    else:
+                        ends["finished"] += 1
+                if prepared == [True] and start != "foreign":  # seen after the preparation
+                    assert not site.displaced.exists(), "changed, and then refused"
+                if moment == 0:
+                    total = steps[0]
+                elif not opened[0]:
+                    if _is_restored(site):
+                        assert _records(site.live) == ["before"], "in the restored database"
+                        assert not Path(f"{site.live}-wal").exists(), "beside the restored database"
+                    with suppress(ValueError):  # and the operator runs the command after it
+                        site.recover()
+                    row = b"other" if how == "main" else b"late"
+                    contents = [content for _, content in site.files().values()]
+                    written = 80 if start == "foreign" and how == "wal" else 40
+                    assert sum(content.count(row) for content in contents) >= written, "lost"
+                    assert _records(site.live) == ["before"], "not restored"
+            except BaseException as error:
+                error.add_note(f"written after step {moment} of {total}")
+                raise
+            moment += 1
+
+    every_case(
+        check, count=12, by=("worker", "command"), start=("wal", "closed", "foreign"),
+        how=("wal", "main"),
+    )
+    assert min(ends.values()) > 20, ends
+
+
+def test_a_write_in_the_last_moment_is_noticed(tmp_path, monkeypatch):
+    """After the last look, before the restored database is moved to the live place."""
+    site = Site(tmp_path)
+    host, replaced = site.worker().host, os.replace
+
+    def replace(source, target):
+        if Path(target) == site.live:
+            monkeypatch.setattr(os, "replace", replaced)
+            site.write_late(hot=True)
+        replaced(source, target)
+
+    monkeypatch.setattr(os, "replace", replace)
+    with pytest.raises(ValueError, match="changed during recovery"):
+        host.restore_recovery_snapshot({**site.job, "restore_database": True})
+    assert _records(site.displaced) == ["before", "candidate"]
+
+
+def _is_restored(site):
+    record = site.directory / "restored-file"
+    return (
+        record.exists() and site.live.exists()
+        and site.live.stat().st_ino == int(record.read_text().split()[0])
+    )
+
+
+def test_a_main_file_that_is_not_the_sidecars_own_does_not_hide_them(every_case, monkeypatch):
+    """With real files: beside the candidate's WAL lies an empty or another main file."""
+
+    def check(folder, beside, place):
+        site = Site(folder)
+        wal, kept = Path(f"{site.live}-wal"), site.directory / "kept.db"
+        content = {
+            "empty": b"", "text": b"not a database" * 20,
+            "snapshot": (site.directory / "quiesced.sqlite3").read_bytes(),
+        }[beside]
+        os.rename(site.live, kept)
+        if place == "displaced":
+            site.displaced.write_bytes(content)
+            os.rename(wal, wal := Path(f"{site.displaced}-wal"))
+            shutil.copyfile(site.directory / "quiesced.sqlite3", site.live)
+        else:
+            site.live.write_bytes(content)
+        site.worker().host.switch(site.previous.resolve())
+        site.worker().jobs.save({
+            **site.job, "state": "rollback_failed", "phase": "recovering", "restore_database": True,
+        })
+        worker, lines = site.worker(), []
+        monkeypatch.setattr(worker.host, "version", lambda: site.job["previous_version"])
+        with pytest.raises(ValueError, match="again with --files-checked"):
+            worker.acknowledge_recovery(report=lines.append)
+        assert f"These files may belong together: {kept}, {wal}" in lines  # not only *.sqlite3
+        kept.unlink()
+        lines.clear()
+        with pytest.raises(ValueError, match="again with --files-checked"):
+            worker.acknowledge_recovery(report=lines.append)
+        if beside == "empty" and place == "live":
+            text = next(line for line in lines if line.startswith("No main file was found"))
+            assert f"Looked at {site.live} and for files in {site.directory} that end in" in text
+
+    every_case(
+        check, count=6, beside=("empty", "text", "snapshot"), place=("live", "displaced"),
+    )
+
+
 def test_an_unfinished_copy_is_kept_when_its_original_is_not(every_case):
     """A stopped run copied it; then the live sidecar was written again, or removed."""
 
@@ -1662,12 +1848,12 @@ def test_an_unfinished_copy_is_kept_when_its_original_is_not(every_case):
         copy = site.directory / "aside.partial" / "database.sqlite3-wal"
         copy.write_bytes({"same": b"live wal", "written again": b"Live WAL"}.get(original, b"older"))
         content = copy.read_bytes()
-        named = f"Without a main database file beside them: {copy}"
+        named = f"Not known to belong to a main database file beside them: {copy}"
         assert (named in site.recover(apply=False)) == (original != "same")
         output = site.recover()
         kept = site.directory / "set-aside-1" / "database.sqlite3-wal"
         assert (kept.read_bytes(), copy.exists()) == (content, False)
-        named = f"Without a main database file beside them: {kept}"
+        named = f"Not known to belong to a main database file beside them: {kept}"
         assert (named in output) == (original != "same")
 
     every_case(check, count=3, original=("same", "written again", None))
@@ -1678,20 +1864,23 @@ def test_a_sidecar_without_its_main_file_is_always_named(tmp_path, monkeypatch):
 
     Found by the files alone, before and after every run, and after every stop. A
     recovery that begins with whole sets, as every ordinary one, never sees the hint.
+    A main file beside a sidecar counts only if it is not empty and a record shows that
+    they stood together.
     """
     names = ("live", "live wal", "live journal", "displaced", "displaced wal", "displaced journal")
     sizes = (None, 0, 1)
     found = [
         dict(zip(names, values, strict=True)) for values in product(
-            (None, "own", "displaced", "restored"), sizes, sizes, (False, True), sizes, sizes,
+            (None, "own", "displaced", "restored"), sizes, sizes, (False, True, "empty"), sizes, sizes,
         )
     ]
     others = [
         {
-            "shm": False, "prepared": prepared, "partial": partial, "record": record,
+            "shm": False, "noted": noted, "prepared": prepared, "partial": partial, "record": record,
             "changed copy": changed, "asides": asides,
         }
-        for prepared, partial, record, changed, asides in product(
+        for noted, prepared, partial, record, changed, asides in product(
+            (True, True, False),
             (None, "good"), (None, "copies", "moved"), (None, "matches", "alone"), (False, True),
             ((), ("main",), ("wal",), ("both",), ("wal", "main")),
         )
@@ -1710,31 +1899,35 @@ def test_a_sidecar_without_its_main_file_is_always_named(tmp_path, monkeypatch):
 
     def check(folder):
         site = Site(folder, "unused")
-        files = Files(site)
+        files, noted = Files(site), [True]
         monkeypatch.setattr(
             host_module.Host, "version", lambda _: site.job["previous_version"]
         )
 
         def apart():
-            """Sidecars with content and no main file, by place, and every other main file."""
+            """Sidecars with content and no main file of theirs, by place, and every other main file."""
             sets = files.sets()
             live = sets.get(site.live, (None, None, None))
             alone = {}
             copied = sets.get(site.directory / "aside.partial" / "database.sqlite3", (None,) * 3)
             for main, (database, wal, journal) in sets.items():
-                if main == site.live and copied[0]:  # copied beside the moved main file already
+                if main == site.live and copied[0] is not None:  # copied beside the moved main file already
                     wal = None if wal == copied[1] else wal
                     journal = None if journal == copied[2] else journal
                 if main.parent.name == "aside.partial":  # the originals are still there
                     wal = wal if not (live[1] or b"").startswith(wal or b"") else None
                     journal = None if journal == live[2] else journal
-                paths = [f"{main}{s}" for s, c in (("-wal", wal), ("-journal", journal)) if c]
-                if database is None and paths:
+                paths = [
+                    # What a run moves had stood beside its main file at the live place.
+                    f"{main}{s}" for s, c in (("-wal", wal), ("-journal", journal))
+                    if c and not (database and (noted[0] or c.startswith(b"live")))
+                ]
+                if paths:
                     alone[main] = paths
             restored = files.has_record() and site.live.exists()
             mains = {}
             for main, (database, *_) in sets.items():
-                if database is not None and not (main == site.live and restored):
+                if database and not (main == site.live and restored):
                     mains.setdefault(main.stat().st_ino, set()).add(str(main))
             return alone, list(mains.values())
 
@@ -1744,14 +1937,14 @@ def test_a_sidecar_without_its_main_file_is_always_named(tmp_path, monkeypatch):
             pairs = {line.partition(": ")[2] for line in lines if line.startswith("These files may")}
             for paths in alone.values():
                 text = ", ".join(paths)
-                assert f"Without a main database file beside them: {text}" in lines, "not named"
+                assert f"Not known to belong to a main database file beside them: {text}" in lines, "not named"
                 for same in mains:
                     assert any(f"{main}, {text}" in pairs for main in same), "no check"
             said = [line for line in lines if "writes, if it" in line or "will then be in" in line]
             if alone:
                 assert not said, "it is not known where the writes are"
             else:
-                assert "Without a main database file" not in output, "a hint for whole sets"
+                assert "Not known to belong to a main" not in output, "a hint for whole sets"
 
         def acknowledge():
             alone, _ = state = apart()
@@ -1766,6 +1959,7 @@ def test_a_sidecar_without_its_main_file_is_always_named(tmp_path, monkeypatch):
 
         def attempt(case, step):
             files.build(case)
+            noted[0] = case["noted"]
             before = apart()
             counts["apart" if before[0] else "whole"] += 1
             try:
@@ -1786,7 +1980,7 @@ def test_a_sidecar_without_its_main_file_is_always_named(tmp_path, monkeypatch):
             output = "\n".join(site.lines)
             if after[0]:  # of the places before and after, both are named
                 for paths in after[0].values():
-                    assert f"Without a main database file beside them: {', '.join(paths)}" in output
+                    assert f"Not known to belong to a main database file beside them: {', '.join(paths)}" in output
             if "will then be in" in output:
                 assert site.displaced.exists(), "it is not there"
             check_output(site.recover(apply=False), after)
