@@ -71,7 +71,7 @@ One slow write must not collect requests without end. Tracked in [#829](https://
 
 When the Server is told to stop:
 
-1. Requests that wait for a slot or for the write turn are answered with 503 at once, as are requests that still arrive on open connections.
+1. Requests that wait for a slot or for the write turn are answered with 503 at once, as are requests that still arrive on open connections. A write whose turn comes in that same moment is still carried out and answered as usual.
 2. Maintenance starts no further sweep. A running purge batch, the building of a purge index and the pruning of the room log are interrupted. The interrupted transaction is rolled back, and the next pass after the restart takes the work up again, because each of them starts from what it finds in the database. No other sweep is interrupted, because closing a room, for example, writes to the reconciliation ledger before it commits. Those are short, and the stop waits for them as before.
 3. Requests that are being worked on have 5 seconds to finish. After that they are cancelled and answered with 503 without `Retry-After`, because their write may still be applied.
 

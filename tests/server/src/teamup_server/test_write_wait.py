@@ -67,12 +67,25 @@ def usernames(core):
 
 
 def test_a_write_gives_up_after_its_time_and_never_happens(core, monkeypatch):
-    now = [1000.0]
+    now, waiting = [1000.0], threading.Event()
+
+    class Lock:
+        def __init__(self, lock):
+            self.lock = lock
+
+        def acquire(self, blocking=True, timeout=-1):
+            if timeout > 0:
+                waiting.set()  # So the writer has already read the clock.
+            return self.lock.acquire(blocking, timeout)
+
+        def release(self):
+            self.lock.release()
+
     monkeypatch.setattr(core_module, "monotonic", lambda: now[0])
     monkeypatch.setattr(core_module, "_STOP_CHECK_SECONDS", 0.001)
+    core._write_lock = Lock(core._write_lock)
     with held_turn(core), in_thread(lambda: core.create_account("late", PASSWORD)) as (out, ended):
-        while core._storage_active < 2:
-            time.sleep(0.001)
+        assert waiting.wait(WAIT)
         now[0] += 3.9
         assert not ended.wait(0.2)
         now[0] += 0.2
@@ -122,6 +135,20 @@ def test_a_stop_ends_every_wait_for_the_turn(core, monkeypatch, caplog, patient)
     else:
         assert out[0].code == "unavailable" and out[0].retry_after is not None
     assert usernames(core) == []
+
+
+def test_a_stop_lets_the_running_sweep_end_and_starts_no_other(core, monkeypatch):
+    ran = []
+
+    def sweep_private_rooms():
+        ran.append("private")
+        core.begin_stop()
+        return True
+
+    monkeypatch.setattr(core, "sweep_private_rooms", sweep_private_rooms)
+    monkeypatch.setattr(core, "sweep_child_rooms", lambda: ran.append("child"))
+    assert core.maintain_rooms() is False  # Not "more is due", or the loop would go on.
+    assert ran == ["private"]
 
 
 def test_a_stop_interrupts_only_work_that_allows_it(core):

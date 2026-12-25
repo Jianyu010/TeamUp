@@ -12,11 +12,14 @@ import httpx
 import pytest
 import teamup_core.collaboration as core_module
 import teamup_server.gateway as gateway_module
+import uvicorn
 from fastapi.routing import APIRoute
+from fastapi.testclient import TestClient
 from starlette.responses import JSONResponse
 from teamup_server import request_slots
-from teamup_server.collaboration import Collaboration
+from teamup_server.collaboration import Collaboration, CollaborationError
 from teamup_server.gateway import Gateway
+from teamup_server.main import _compose, _Server, _StorageClose
 from teamup_server.presence import Presence
 from teamup_server.request_slots import RequestSlots, SlotGate, may_write
 
@@ -56,8 +59,10 @@ class Bench:
 
     def start(self, method, count=1):
         tasks = [
-            asyncio.create_task(self.client.request(method, "/v1/x", content=b"hello"))
-            for _ in range(count)
+            asyncio.create_task(
+                self.client.request(method, "/v1/x", content=str(len(self.tasks) + n).encode())
+            )
+            for n in range(count)
         ]
         self.tasks += tasks
         return tasks
@@ -96,16 +101,16 @@ def test_one_kind_of_request_never_takes_the_last_slots_of_the_other(stuck, othe
     bench(test)
 
 
-def test_waiting_requests_go_on_in_order_and_reach_the_app_whole(monkeypatch):
+def test_waiting_requests_go_on_in_order_and_reach_the_app_whole():
     async def test(world):
-        first = world.start("POST", 30)
-        await until(lambda: len(world.reached) == 30)
-        world.start("POST", 5)
-        await until(lambda: world.waiting() == 5)
+        for number in range(35):
+            world.start("POST")
+            await until(lambda n=number: len(world.reached) + world.waiting() == n + 1)
+        assert world.waiting() == 5
         world.release.set()
-        for response in await asyncio.gather(*first, *world.tasks):
+        for response in await asyncio.gather(*world.tasks):
             assert response.status_code == 200
-        assert world.reached == [("POST", "/v1/x", b"hello")] * 35
+        assert world.reached == [("POST", "/v1/x", str(n).encode()) for n in range(35)]
 
     bench(test)
 
@@ -310,3 +315,93 @@ def test_reads_are_answered_while_a_write_is_stuck(tmp_path, monkeypatch):
     assert collaboration.close(timeout=WAIT)
 
 
+
+
+@pytest.mark.parametrize("stuck", [False, True])
+def test_the_http_server_stops_with_one_line_and_no_traceback(tmp_path, caplog, stuck):
+    """A real listener: one write holds the turn, others wait, then the Server is told to stop."""
+    key, storage_close = token_urlsafe(32), _StorageClose()
+    gateway = _compose(
+        tmp_path / "team.sqlite3", {"alice": key}, maintenance_cadence=None,
+        storage_close=storage_close,
+    )
+    core = gateway._collaboration
+    entered, release = threading.Event(), threading.Event()
+    real = core._now_datetime
+
+    def now():
+        # Inside the first write turn, whoever asks for the time.
+        if core.write_turn() is not None and not entered.is_set():
+            entered.set()
+            assert release.wait(WAIT)
+        return real()
+
+    core._now_datetime = now
+    close = core.close
+
+    def close_after_release(**options):
+        release.set()  # The stop itself never waits for the test.
+        return close(**options)
+
+    core.close = close_after_release
+    config = uvicorn.Config(
+        gateway.app, host="127.0.0.1", port=0, timeout_graceful_shutdown=1,
+        access_log=False, log_config=None,
+    )
+    server = _Server(config, gateway, storage_close=storage_close)
+
+    async def run():
+        serving = asyncio.create_task(server.serve())
+        await until(lambda: server.started)
+        port = server.servers[0].sockets[0].getsockname()[1]
+        async with httpx.AsyncClient(
+            base_url=f"http://127.0.0.1:{port}", timeout=WAIT,
+            headers={"Authorization": f"Bearer {key}"},
+        ) as client:
+
+            def enroll(number):
+                return asyncio.create_task(client.post("/v1/members", json={
+                    "harness_instance_id": "harness", "session_key": f"session-{number}",
+                    "name": f"Worker {number}", "description": "Works.",
+                    "member_token": token_urlsafe(32),
+                }))
+
+            first = enroll(0)
+            await until(entered.is_set)
+            waiting = [enroll(number) for number in range(1, 36)]
+            await until(lambda: len(gateway._slots._queues[True]) == 6)
+            server.should_exit = True
+            refused = await asyncio.gather(*waiting)
+            if not stuck:
+                release.set()
+            answer = await first
+            await serving
+        return answer, refused
+
+    answer, refused = asyncio.run(run())
+    assert {r.status_code for r in refused} == {503}
+    assert all("retry-after" in r.headers for r in refused)
+    assert answer.status_code == (503 if stuck else 200)
+    assert "retry-after" not in answer.headers  # Its write was still applied.
+    lines = [r.getMessage() for r in caplog.records if r.name == "teamup_server.gateway"]
+    running = "1 running request" if stuck else "0 running requests"
+    assert lines == [f"The stop turned away 35 waiting requests and cancelled {running}"]
+    assert not [r for r in caplog.records if r.exc_info]
+
+
+def test_a_refused_reminder_scan_logs_one_line_without_a_traceback(tmp_path, monkeypatch, caplog):
+    scanned = threading.Event()
+
+    def scan(self):
+        scanned.set()
+        raise CollaborationError("unavailable")
+
+    monkeypatch.setattr(Collaboration, "scan_task_reminders", scan)
+    collaboration = Collaboration(tmp_path / "team.sqlite3", {})
+    gateway = Gateway(collaboration, Presence(collaboration), task_tracer_period=1000)
+    with TestClient(gateway.app):
+        assert scanned.wait(WAIT)
+    assert [(r.getMessage(), r.exc_info) for r in caplog.records if r.name == "teamup_server.gateway"] == [
+        ("The task reminder scan was refused (unavailable)", None)
+    ]
+    assert collaboration.close()
