@@ -2,6 +2,7 @@
 
 import asyncio
 import sys
+from itertools import count
 
 import httpx
 import pytest
@@ -230,19 +231,17 @@ def test_an_exchange_with_another_server_or_an_older_one_leaves_the_class():
 
 
 def test_a_sign_in_that_is_answered_ends_the_failure_of_the_check_before_it():
-    now = [1000.0]
+    ticks = count()  # Every reading of the clock is later than the one before.
 
     async def verify():
-        now[0] += 1
         raise _upstream.unavailable("connection_failed")
 
     async def refuse(username, password, remember_scope):
-        now[0] += 1
         raise ClientError("unauthorized", "Server rejected the credentials")
 
     async def scenario():
         session = ConsoleSession(
-            None, refuse, "scope", verify_saved_account=verify, destination=HTTPS, clock=lambda: now[0],
+            None, refuse, "scope", verify_saved_account=verify, destination=HTTPS, clock=lambda: next(ticks),
         )
         assert await session.login("alice", "a password", remember_scope="scope") == {"state": "wrong_credentials"}
         assert session.destination_status() == {"destination": HTTPS}
