@@ -238,7 +238,17 @@ class BindingManager:
         pending_sessions = set()
         for row in notices.sessions():
             identity = (row["harness_instance_id"], row["session_key"])
-            if identity[0] not in self._install_harnesses or identity in self.retired:
+            if identity in self.retired:
+                continue
+            if identity[0] not in self._install_harnesses:
+                # Its installation was removed from the configuration, so no
+                # session can use the approval any more: it ends as a rejection
+                # does, and the member binding it holds is owed to the Server
+                # (mcp-client-v1.md#session-attachment). A row a static binding
+                # now names is left alone: the records under that identity are
+                # the static binding's.
+                if row["state"] == "approved" and not self.is_static(identity):
+                    self._reject(identity)
                 continue
             if row["state"] == "approved":
                 self._add_session(
@@ -2038,22 +2048,34 @@ class BindingManager:
         if state == "rejected":
             # A session an older Client rejected may not have been looked at yet.
             self._notices.resolve_upgraded_releases(self._may_hold_binding)
-        # A release owed from before this decision stays owed: its records may
-        # show the member unbound while a refused credential is still watched.
-        already_owed = self._owes_release(identity)
+            return {"state": state, "server_release": self._reject(identity)}
         if not self._notices.decide_session(*identity, state):
             raise ClientError("not_found", "Unknown session")
         # No wait separates this from the store's transaction above.
         self._decisions[identity] = self._decisions.get(identity, 0) + 1
         self._refused_since.pop(identity, None)
-        if state == "approved":
-            if session is None:
-                row = self._notices.session(*identity)
-                self._add_session(
-                    self._session_binding(row),
-                    self._notices.session_member_binding(self.state_profile, identity),
-                )
-            return {"state": state}
+        if session is None:
+            row = self._notices.session(*identity)
+            self._add_session(
+                self._session_binding(row),
+                self._notices.session_member_binding(self.state_profile, identity),
+            )
+        return {"state": state}
+
+    def _reject(self, identity: tuple[str, str]) -> str:
+        """Record a rejection and whether it owes the Server a release.
+
+        Local state only. Returns ``pending`` when a release is owed after it,
+        ``none`` when nothing is.
+        """
+        # A release owed from before this decision stays owed: its records may
+        # show the member unbound while a refused credential is still watched.
+        already_owed = self._owes_release(identity)
+        if not self._notices.decide_session(*identity, "rejected"):
+            raise ClientError("not_found", "Unknown session")
+        # No wait separates this from the store's transaction above.
+        self._decisions[identity] = self._decisions.get(identity, 0) + 1
+        self._refused_since.pop(identity, None)
         self.leases.pop(identity, None)
         self._notices.delete_session_lease(*identity)
         active = self.sessions.pop(identity, None)
@@ -2068,7 +2090,7 @@ class BindingManager:
                 )
                 release = "none"
         self._release_owed.set()
-        return {"state": state, "server_release": release}
+        return release
 
     def _owes_release(self, identity: tuple[str, str]) -> bool:
         return any(
@@ -2265,7 +2287,8 @@ class BindingManager:
                 self._notices.resolve_upgraded_releases(self._may_hold_binding)
                 for row in self._notices.sessions_owing_release():
                     identity = (row["harness_instance_id"], row["session_key"])
-                    if identity[0] not in self._install_harnesses:
+                    if self.is_static(identity):
+                        # The records under this identity are a static binding's.
                         continue
                     try:
                         owed = await self.release_rejected(identity) == "pending" or owed
