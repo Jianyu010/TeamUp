@@ -11,7 +11,7 @@ blocks in C while that thread holds the GIL: then nothing is written.
 import sys
 import threading
 import traceback
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 
 
 def stacks():
@@ -38,7 +38,8 @@ def log_stacks(label, interval, write):
 
     def watch():
         while not ended.wait(interval):
-            write(f"{label} is still running\n{stacks()}")
+            with suppress(OSError):  # such as a full disk; the next one may succeed
+                write(f"{label} is still running\n{stacks()}")
 
     thread = threading.Thread(target=watch, name="log-stacks", daemon=True)
     thread.start()

@@ -72,6 +72,19 @@ def test_the_stacks_show_where_a_waiting_thread_is_and_stop_with_the_block():
     assert not any("Thread log-stacks" in text for text in written)
 
 
+def test_a_failed_write_does_not_end_the_later_ones():
+    calls, second = [], threading.Event()
+
+    def write(text):
+        calls.append(text)
+        if len(calls) == 1:
+            raise OSError("No space left on device")
+        second.set()
+
+    with log_stacks("a label", 0.01, write):
+        assert second.wait(allow(PROCESS_START_TIMEOUT))
+
+
 @pytest.mark.parametrize("passes", [True, False])
 def test_the_stacks_of_a_busy_scenario_change_no_result(tmp_path, passes):
     """Also after a failure: the teardown that follows it can be what hangs."""
