@@ -326,6 +326,7 @@ class Worker:
             stage = "service_start_failed"
             self.host.start()
             stage = "health_failed"
+            self._remember_ledgers(job, self.host.candidate_ledgers())
             self.host.verify(job["release"]["version"])
         except (
             OSError,
@@ -370,9 +371,12 @@ class Worker:
             ):
                 self._terminal(job, "completed")
                 return
-            # The candidate may use another ledger than the release before it.
-            running = self.host.ledgers_in_use(job)
-            if job["phase"] != "recovery_ready" or not self._is_reconciled(job, running):
+            # The candidate may use another ledger than the release before it. Nothing
+            # shows that any more once it is stopped.
+            self._remember_ledgers(
+                job, self.host.ledgers_in_use(job, candidate=current == candidate)
+            )
+            if job["phase"] != "recovery_ready" or not self._is_reconciled(job):
                 if current not in (previous, candidate):
                     raise ValueError("current moved outside the interrupted job")
                 restore = current == candidate or job.get("restore_database", False)
@@ -386,11 +390,12 @@ class Worker:
                 self.host.arm_recovery_guard(job)
                 self.host.stop()
                 if restore:
-                    self._save(job, ledger=reconciliation.settle(job, running))
                     self.host.restore_recovery_snapshot(job)
                 self.host.switch(previous)
                 self.host.check_prepared_recovery(job)
                 self._save(job, phase="recovery_ready")
+                if not self._is_reconciled(job):
+                    raise ValueError("the reconciliation ledger changed since it was replayed")
             self.host.release_recovery_guard(job)
             self.host.start()
             self.host.verify(job["previous_version"])
@@ -407,17 +412,28 @@ class Worker:
                 job["job_id"],
                 type(exc).__name__,
             )
+            if isinstance(exc, reconciliation.Undecided):
+                LOGGER.error("%s Use restore-by-hand with --ledger or --no-ledger", exc)
             self._terminal(job, "rollback_failed", job["failure"] or failure)
         else:
             self._terminal(job, "rolled_back", job["failure"])
 
-    def _is_reconciled(self, job: dict, running: set) -> bool:
+    def _remember_ledgers(self, job: dict, ledgers: set[Path | None]) -> None:
+        seen = list(job.get("ledgers_seen", []))
+        paths = {entry["path"] for entry in seen}
+        new = [entry for path in ledgers if (entry := reconciliation.describe(path))["path"] not in paths]
+        if new:
+            self._save(job, ledgers_seen=[*seen, *new])
+
+    def _is_reconciled(self, job: dict) -> bool:
         """Whether the previous release may start on the database that is in place."""
         if not job.get("restore_database", False):
             return True
+        # Without the guard it may have started already, and added its own decisions.
+        started = entry_mode(self.host.recovery_guard) is None
         try:
-            known = {"ledger": reconciliation.settle(job, running)}
-            return reconciliation.to_replay(known) is None or self.host.is_reconciled(job)
+            ledger = reconciliation.to_replay(job)
+            return ledger is None or self.host.is_reconciled(job, ledger, grown=started)
         except ValueError:
             return False  # the recovery refuses it, after it has armed the guard
 

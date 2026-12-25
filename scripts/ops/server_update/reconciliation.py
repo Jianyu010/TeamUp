@@ -1,13 +1,14 @@
 """Replay the reconciliation ledger in a restored database, with the release that will run."""
 
 import argparse
+import hashlib
 import json
 import logging
 import os
 import pwd
 import re
 import stat
-from collections.abc import Callable, Collection
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -16,6 +17,7 @@ from scripts.ops.snapshot_sqlite import entry_mode
 LOGGER = logging.getLogger(__name__)
 PROCESSES = Path("/proc")
 RECORD = "reconciliation.json"
+_CHUNK = 1024 * 1024
 _ENVIRONMENT = {"PATH": os.defpath}
 
 
@@ -200,38 +202,72 @@ def user_name(number: int) -> str:
         return str(number)
 
 
-def settle(job: dict, running: Collection[Path | None]) -> dict:
-    """What is known about the ledger: recorded before the stop, or seen in use since."""
-    known = job.get("ledger")
-    paths = set(running) if known is None else {known["path"] and Path(known["path"]), *running}
-    if not paths:
-        raise ValueError("it is not known whether the Server uses a reconciliation ledger")
-    ledgers = paths - {None}
-    if len(ledgers) > 1:
-        raise ValueError("the Server was started with different reconciliation ledgers")
-    if not ledgers:
-        return {"path": None, "found": False}
-    ledger = ledgers.pop()
-    if known is not None and known["path"] == str(ledger):
-        return known
-    return describe(ledger)
+class Undecided(ValueError):
+    """Only a person can say which ledger holds the decisions since the update."""
 
 
-def describe(ledger: Path) -> dict:
+def settle(job: dict) -> dict:
+    """The one ledger of this job: recorded before the update, and seen in use since."""
+    before = [job["ledger"]] if "ledger" in job else []
+    since = job.get("ledgers_seen", [])
+    known = [*before, *since]
+    if not known:
+        raise Undecided(
+            "it is not recorded whether the application service uses a reconciliation ledger."
+        )
+    paths = {entry["path"] for entry in known}
+    # Decisions of a release that ran without the option are in no ledger at all.
+    unrecorded = any(entry["path"] is None for entry in since)
+    if len(paths - {None}) > 1 or (unrecorded and paths != {None}):
+        raise Undecided(
+            f"the reconciliation ledgers differ. Before the update: {_names(before)}."
+            f" Since then: {_names(since)}. Decisions since the update are only in the latter;"
+            " what a Server without a ledger decided is only in its own database."
+        )
+    return {"path": max(paths, key=bool), "found": any(entry["found"] for entry in known)}
+
+
+def _names(known: list[dict]) -> str:
+    return ", ".join(entry["path"] or "no ledger" for entry in known) or "not recorded"
+
+
+def describe(ledger: Path | None) -> dict:
     """The Server creates the file with the first decision, so it can be absent."""
+    if ledger is None:
+        return {"path": None, "found": False}
     return {"path": str(ledger), "found": entry_mode(ledger) is not None}
 
 
 def to_replay(job: dict) -> Path | None:
     """The ledger to replay; None without one, or while no decision was ever recorded."""
-    known = job.get("ledger")
-    if known is None:
-        raise ValueError("it is not known whether the Server uses a reconciliation ledger")
+    known = settle(job)
     if known["path"] is None:
         return None
     ledger = Path(known["path"])
     # A file that is gone is no reason to go on: the release refuses it.
     return None if not known["found"] and entry_mode(ledger) is None else ledger
+
+
+def identity(ledger: Path, length: int | None = None) -> dict:
+    """What a replay has read: this file with this content, or its first bytes."""
+    digest = hashlib.sha256()
+    size = 0
+    with ledger.open("rb") as file:
+        while length is None or size < length:
+            chunk = file.read(_CHUNK if length is None else min(_CHUNK, length - size))
+            if not chunk:
+                break
+            size += len(chunk)
+            digest.update(chunk)
+    return {"path": os.path.realpath(ledger), "length": size, "sha256": digest.hexdigest()}
+
+
+def is_replayed(record: dict, ledger: Path, *, grown: bool = False) -> bool:
+    """Whether the record is about this ledger as it is now, or if ``grown``, as it began."""
+    try:
+        return identity(ledger, record["ledger"]["length"] if grown else None) == record["ledger"]
+    except FileNotFoundError:
+        return False
 
 
 def server_command(job: dict) -> Path:
@@ -284,6 +320,8 @@ def read_record(directory: Path) -> dict | None:
     if entry_mode(path) is None:
         return None
     record = json.loads(path.read_text())
-    if not isinstance(record, dict) or not {"file", "sha256", "to_check"} <= set(record):
+    if not isinstance(record, dict) or not {
+        "file", "sha256", "ledger", "in_place", "replaces", "to_check"
+    } <= set(record):
         raise ValueError(f"{RECORD} is damaged")
     return record

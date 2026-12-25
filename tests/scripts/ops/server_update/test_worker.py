@@ -259,6 +259,7 @@ def test_jobs_verify_live_version_or_restore_previous_release(
         events.append(outcome)
 
     monkeypatch.setattr(service.host, "find_ledger", lambda _: NO_LEDGER)
+    monkeypatch.setattr(service.host, "candidate_ledgers", set)
     monkeypatch.setattr(service.host, "stage", stage)
     monkeypatch.setattr(service.host, "stop", stop)
     monkeypatch.setattr(service.host, "start", start)

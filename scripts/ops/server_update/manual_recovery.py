@@ -92,13 +92,21 @@ def _checked_job(job: object) -> dict:
     for key in ("candidate", "previous_release"):
         valid[key] = text(job.get(key)) and Path(job[key]).is_absolute()
     valid["snapshot_digest"] = "snapshot_digest" not in job or text(job["snapshot_digest"])
-    ledger = job.get("ledger", {"path": None, "found": False})
-    valid["ledger"] = (
-        isinstance(ledger, dict)
-        and isinstance(ledger.get("found"), bool)
-        and "path" in ledger
-        and (ledger["path"] is None or text(ledger["path"]) and Path(ledger["path"]).is_absolute())
-    )
+
+    def known(ledger):
+        return (
+            isinstance(ledger, dict)
+            and isinstance(ledger.get("found"), bool)
+            and "path" in ledger
+            and (
+                ledger["path"] is None
+                or text(ledger["path"]) and Path(ledger["path"]).is_absolute()
+            )
+        )
+
+    seen = job.get("ledgers_seen", [])
+    valid["ledger"] = "ledger" not in job or known(job["ledger"])
+    valid["ledgers_seen"] = isinstance(seen, list) and all(map(known, seen))
     valid["restore_database"] = isinstance(job.get("restore_database", False), bool)
     if text(job.get("state")) and job["state"] != "rollback_failed":
         raise ValueError("the latest deployment is not in rollback_failed")
@@ -126,6 +134,7 @@ class ManualRecovery:
         self.partial = self.directory / PARTIAL
         self.fresh = self.directory / FRESH
         self.ledger: Path | None = None
+        self.undecided: str | None = None
 
     def run(
         self, *, apply: bool, keep_live: bool = False,
@@ -146,20 +155,19 @@ class ManualRecovery:
         ready = job["phase"] == "recovery_ready" and files.live
         self._describe(files, split)
         describe_split(split, self.directory, self.report)
-        described = self._describe_checks()
+        described = self._describe_checks(None)
         if not self.host.is_down():
             raise ValueError("the application service is listening. Stop it first")
         self.host.check_guard_owner(job)
         restore = self._must_restore(ready=ready)
-        if restore and "ledger" not in job:
+        if restore and self.undecided is not None:
             raise ValueError(
-                "it is not recorded whether the application service uses a reconciliation"
-                " ledger. Look at the start command of the service. Add --ledger with the path"
+                f"{self.undecided} Look at the start command of the service. Add --ledger with the path"
                 " after --reconciliation-ledger there, or --no-ledger if it has no such option"
             )
         if not restore:
             self.ledger = None
-        if self.ledger is not None and not self.host.is_reconciled(job):
+        if not self._is_reconciled():
             ready = False
         kept = self._keeps_newer_writes(files, keep_live) if restore else False
         self._describe_plan(files, split, restore=restore, kept=kept, ready=ready)
@@ -177,12 +185,14 @@ class ManualRecovery:
                 raise ValueError("the application service is listening. Stop it first")
             if restore:
                 kept = self._restore(keep_live)
-                if self.ledger is not None and not self.host.is_reconciled(job):
+                if self.ledger is not None and not self._is_reconciled():
                     replayed = True
                     self.host.reconcile_in_place(job, self.ledger)
             self.host.switch(Path(job["previous_release"]))
             self.host.check_prepared_recovery(job)
             self._save(phase="recovery_ready")
+            if not self._is_reconciled():
+                raise ValueError("the reconciliation ledger changed. Run the command again")
         self.host.release_recovery_guard(job)
         LOGGER.info("Recovery of server update %s is prepared", job["job_id"])
         if (left := self._split_sets()) != split:
@@ -190,8 +200,7 @@ class ManualRecovery:
         if kept:
             change = "got the ledger's decisions" if replayed else "was not changed"
             self.report(f"The live database {change}. It keeps its newer writes.")
-        if not described:
-            self._describe_checks()
+        self._describe_checks(described)
         self.report(
             "Done. Start the application service, check that it reports version"
             f" {job['previous_version']}, then run acknowledge-recovery."
@@ -199,25 +208,38 @@ class ManualRecovery:
 
     def _choose_ledger(self, ledger: Path | None, no_ledger: bool) -> None:
         """Take what the worker saw in the running Server, or else what the operator says."""
-        known = self.job.get("ledger")
+        known = [self.job.get("ledger"), *self.job.get("ledgers_seen", [])]
         if no_ledger:
-            if known is not None and known["path"] is not None:
-                raise ValueError(f"the Server ran with the reconciliation ledger {known['path']}")
+            for entry in known:
+                if entry is not None and entry["path"] is not None:
+                    raise ValueError(
+                        f"the Server ran with the reconciliation ledger {entry['path']}"
+                    )
             self.job["ledger"] = {"path": None, "found": False}
         elif ledger is not None:
             if entry_mode(ledger) is None:
                 raise ValueError("the file given with --ledger does not exist")
             self.job["ledger"] = {"path": str(ledger), "found": True}
-        if "ledger" in self.job:
+        if no_ledger or ledger is not None:
+            self.job["ledgers_seen"] = []  # the operator has decided
+        try:
             self.ledger = reconciliation.to_replay(self.job)
+        except reconciliation.Undecided as error:
+            self.undecided = str(error)
 
-    def _describe_checks(self) -> bool:
+    def _is_reconciled(self) -> bool:
+        """Exactly the ledger as it is now: a file may have been put back in its place."""
+        return self.ledger is None or self.host.is_reconciled(self.job, self.ledger)
+
+    def _describe_checks(self, described: dict | None) -> dict | None:
         """Name what an operator has to check, without the identifiers in it."""
-        record = self.host.reconciliation_record(self.job)
-        if record is None or not self.host.is_reconciled(self.job):
-            return False
+        record = self.host.live_record(self.job)
+        if record is None or record == described:
+            return record
         place = self.directory / reconciliation.RECORD
-        self.report(f"The reconciliation ledger was replayed. Result: {place}")
+        self.report(
+            f"The reconciliation ledger {record['ledger']['path']} was replayed. Result: {place}"
+        )
         for name, entries in record["to_check"].items():
             size = f" ({len(entries)} entries)" if isinstance(entries, (list, dict)) else ""
             self.report(f"Check what is listed there as {name}{size}.")
@@ -226,7 +248,7 @@ class ManualRecovery:
                 "An earlier replay was stopped before its result was kept, so the lists can be"
                 " incomplete. Check the members of every room."
             )
-        return True
+        return record
 
     def _save(self, **changes) -> None:
         self.job.update(changes)
@@ -257,7 +279,7 @@ class ManualRecovery:
         # An earlier restore without the ledger's decisions, which nobody used.
         stale = (
             self.ledger is not None and live and not same
-            and not self.host.is_reconciled(self.job)
+            and not self._is_reconciled()
             and self.host.is_unreconciled_copy(self.job)
         )
         if stale:
@@ -284,8 +306,8 @@ class ManualRecovery:
     def _used(self) -> bool:
         if _has_writes(self.live):
             return True
-        if self.host.is_reconciled(self.job):
-            return file_digest(self.live) != self.host.reconciliation_record(self.job)["sha256"]
+        if (record := self.host.live_record(self.job)) is not None:
+            return record["in_place"] or file_digest(self.live) != record["sha256"]
         return not is_snapshot(self.live, self.snapshot)
 
     def _keeps_newer_writes(self, files: _Files, keep_live: bool) -> bool:
@@ -381,13 +403,13 @@ class ManualRecovery:
                 self.report(f"To do: move those files to {self._unused_name()}.")
             self.report("To do: put the verified snapshot in place of the live database.")
             if files.stale:
-                self.report("The live database is that snapshot, but the ledger was not replayed.")
+                self.report("The live database was restored without all decisions of the ledger.")
             elif (files.displaced or files.live and not files.foreign) and not split.alone:
                 self.report(
                     f"The candidate's writes will then be in {self.displaced}, with its sidecars."
                 )
             self._check_space(files)
-        if self.ledger is not None and not self.host.is_reconciled(self.job):
+        if not self._is_reconciled():
             self.report(
                 f"To do: replay the reconciliation ledger {self.ledger} with reconcile-restore of"
                 f" {self.job['previous_release']}, "
@@ -424,7 +446,7 @@ class ManualRecovery:
 
     def _is_prepared(self) -> bool:
         if self.ledger is not None:
-            return self.host.is_prepared(self.job)
+            return self.host.is_prepared(self.job, self.ledger)
         return entry_mode(self.prepared) is not None and is_snapshot(
             self.prepared, self.snapshot
         )

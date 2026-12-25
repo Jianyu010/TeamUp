@@ -47,7 +47,7 @@ PASSWORDS = {"operator": "operator password 1", "removed": "removed password 1"}
 class Installation:
     """Real Server processes, started and stopped by the worker's own commands."""
 
-    def __init__(self, folder, *, ledger):
+    def __init__(self, folder, *, ledger, prior=None):
         self.version = version("teamup-server")
         self.state = folder / "state"
         self.state.mkdir(mode=0o700)
@@ -80,25 +80,40 @@ class Installation:
             listener.bind(("127.0.0.1", 0))
             port = listener.getsockname()[1]
         self.url = f"http://127.0.0.1:{port}"
+        self.other = folder / "other.jsonl"
+        self.processes = folder / "proc"
+        self.processes.mkdir()
+        self.crashes = False
+        # The option may come from a variable, so that no definition shows it.
+        paths = {"next": self.ledger if ledger else None}
+        paths["prior"] = {"other": self.other, "none": None}.get(prior, paths["next"])
+        options = {
+            name: ["--reconciliation-ledger", str(path)] if path else []
+            for name, path in paths.items()
+        }
         arguments = ["--db", str(self.live), "--port", str(port)]
-        if ledger:
-            arguments += ["--reconciliation-ledger", str(self.ledger)]
         # Like a unit with ExecCondition: nothing starts while the guard is there.
         start = folder / "start.py"
         start.write_text(
             "import subprocess, sys\nfrom pathlib import Path\n"
             f"if Path({str(self.guard)!r}).exists(): raise SystemExit(0)\n"
-            f"process = subprocess.Popen([{str(self.current / '.venv/bin/teamup-server')!r},"
-            f" *{arguments!r}], start_new_session=True, stdout=subprocess.DEVNULL,"
+            f"options = {options!r}[Path({str(self.current)!r}).resolve().name]\n"
+            f"argv = [{str(self.current / '.venv/bin/teamup-server')!r}, *{arguments!r}, *options]\n"
+            "process = subprocess.Popen(argv, start_new_session=True, stdout=subprocess.DEVNULL,"
             " stderr=subprocess.DEVNULL)\n"
             f"Path({str(self.pid)!r}).write_text(str(process.pid))\n"
+            # Only Linux has /proc, and only Linux is supported; elsewhere this stands for it.
+            f"entry = Path({str(self.processes)!r}, str(process.pid))\nentry.mkdir()\n"
+            "(entry / 'cmdline').write_text(''.join(word + '\\0' for word in argv))\n"
         )
         stop = folder / "stop.py"
         stop.write_text(
             "import os, signal, socket, time\nfrom pathlib import Path\n"
             f"pid = Path({str(self.pid)!r})\n"
             "if pid.exists():\n"
-            "    os.kill(int(pid.read_text()), signal.SIGTERM)\n    pid.unlink()\n"
+            "    os.kill(int(pid.read_text()), signal.SIGTERM)\n"
+            f"    Path({str(self.processes)!r}, pid.read_text(), 'cmdline').unlink()\n"
+            "    pid.unlink()\n"
             "while True:\n    try:\n"
             f"        socket.create_connection(('127.0.0.1', {port}), 0.5).close()\n"
             "    except ConnectionRefusedError:\n        break\n    time.sleep(0.05)\n"
@@ -112,10 +127,6 @@ class Installation:
             notice_command=("/usr/bin/true",), health_timeout_seconds=20,
             command_timeout_seconds=60,
         )
-        self.processes = folder / "proc"
-        self.command_line = [
-            sys.executable, str(self.current / ".venv/bin/teamup-server"), *arguments,
-        ]
         for name, password in PASSWORDS.items():
             self._administer(name, password)
 
@@ -175,6 +186,8 @@ class Installation:
                 assert self.login("removed") == 200
                 self.disable_removed()
                 assert self.login("removed") == 401
+                if self.crashes:
+                    self.stop()
                 raise HostFailure("health_failed")
 
         monkeypatch.setattr(worker.host, "stage", lambda _: self.next)
@@ -183,10 +196,7 @@ class Installation:
         monkeypatch.setattr(worker.host, "verify", check)
         monkeypatch.setattr(worker, "_check_prior_version", lambda _: None)
         monkeypatch.setattr(worker_module, "wait_for_notice", lambda _: None)
-        if not reconciliation.PROCESSES.exists():  # only Linux has it, and only Linux is supported
-            process = self.processes / "4711"
-            process.mkdir(parents=True)
-            (process / "cmdline").write_text("".join(f"{a}\0" for a in self.command_line))
+        if not Path("/proc").exists():
             monkeypatch.setattr(reconciliation, "PROCESSES", self.processes)
         worker.jobs.save({
             "job_id": "6f1c7a52-5f0e-4b7e-9d55-1c1f0b8f6a01", "state": "queued", "failure": None,
@@ -245,6 +255,77 @@ def test_an_account_disabled_by_the_failed_candidate_stays_disabled(every_case, 
             site.stop()
 
     every_case(check, count=3, case=("ledger", "damaged", "no ledger"))
+
+
+def test_what_the_candidate_ran_with_survives_its_stop(every_case, monkeypatch, caplog):
+    """Real Servers whose start command hides the option, so that only the process shows it."""
+
+    def check(folder, case):
+        prior = "other" if case in ("other ledger", "wrong ledger first") else "none"
+        site = Installation(folder, ledger=True, prior=prior)
+        site.other.touch(mode=0o600)
+        site.start()
+        try:
+            worker = site.worker(monkeypatch)
+            site.crashes = case == "crashed before the recovery"
+            stop, stops = worker.host.stop, []
+
+            def interrupted():
+                stop()
+                stops.append(True)
+                if len(stops) == 2 and case == "killed after the stop":
+                    raise Interrupted
+                if len(stops) == 2 and case == "stop reported as failed":
+                    raise HostFailure("service_stop_failed")
+
+            monkeypatch.setattr(worker.host, "stop", interrupted)
+            caplog.clear()
+
+            def by_hand(**options):
+                printed = []
+                try:
+                    ManualRecovery(site.config, printed.append).run(apply=True, **options)
+                except ValueError as error:
+                    assert site.guard.exists()
+                    return str(error)
+                assert not site.guard.exists()
+                return "\n".join(printed)
+
+            if case == "killed after the stop":
+                with pytest.raises(Interrupted):
+                    worker.run_pending()
+                worker = worker_module.Worker(site.config, architecture="arm64")
+                monkeypatch.setattr(worker.host, "finish", lambda *_: None)
+                worker.run_pending()
+                assert worker.jobs.load()["state"] == "rolled_back"
+            else:
+                worker.run_pending()
+                if case in ("seen", "crashed before the recovery"):
+                    assert worker.jobs.load()["state"] == "rolled_back"
+                else:
+                    assert worker.jobs.load()["state"] == "rollback_failed"
+                    if prior == "other":
+                        refused = by_hand()
+                        for text in (caplog.text, refused):
+                            assert str(site.ledger) in text and str(site.other) in text
+                            assert "--ledger" in text
+                        if case == "wrong ledger first":
+                            assert "Done" in by_hand(ledger=site.other)
+                        assert "Done" in by_hand(ledger=site.ledger)
+                    else:
+                        assert "Done" in by_hand()
+                    site.start()
+            assert site.current.resolve().name == "prior"
+            assert site.login("operator") == 200
+            assert site.login("removed") == 401, "a removed account is let in"
+        finally:
+            site.stop()
+
+    names = (
+        "seen", "crashed before the recovery", "killed after the stop", "stop reported as failed",
+        "other ledger", "wrong ledger first",
+    )
+    every_case(check, count=6, case=names)
 
 
 def _process(folder, number, argv, *, cwd=None):
@@ -582,7 +663,14 @@ def test_the_worker_configuration_and_the_ledger(every_case):
 
 
 LEDGER = b"+ledger"
+GROWN = b"+ledger+more"
+OTHER = b"+other"
 NEWER = b"+newer"
+
+
+def _missing(database, decisions):
+    """The decisions of a ledger that a database does not hold; both are "+name" words."""
+    return [word for word in decisions.split(b"+")[1:] if b"+" + word not in database]
 
 
 class Replay:
@@ -591,7 +679,10 @@ class Replay:
     def __init__(self, folder):
         self.site = Site(folder, "unused")
         self.ledger = folder / "ledger.jsonl"
-        self.ledger.touch()
+        self.ledger.write_bytes(LEDGER)
+        self.other = folder / "other.jsonl"
+        self.other.write_bytes(OTHER)
+        self.processes = folder / "proc"
         self.snapshot = (self.site.directory / "quiesced.sqlite3").read_bytes()
         self.fresh = self.site.directory / "restore.partial.sqlite3"
         self.prepared = self.site.directory / "restore.sqlite3"
@@ -609,7 +700,6 @@ class Replay:
                 self.stop()
                 return None
             assert command[0] == Path(self.site.job["previous_release"]) / ".venv/bin/teamup-server"
-            assert command[-1] == self.ledger
             database = Path(command[command.index("--db") + 1])
             wal = Path(f"{database}-wal")
             own = not wal.exists()
@@ -624,11 +714,10 @@ class Replay:
             if self.fails == "left open":
                 wal.write_bytes(b"not in the database")
                 return SimpleNamespace(stdout='{"reconciled_seq": 1}')
-            content = database.read_bytes()
-            found = [] if LEDGER in content else [{"member_id": "m"}]  # like the real command
-            if found:
-                with database.open("ab") as file:
-                    file.write(LEDGER)
+            missing = _missing(database.read_bytes(), command[-1].read_bytes())
+            found = [{"member_id": "m"}] if missing else []  # like the real command
+            with database.open("ab") as file:
+                file.write(b"".join(b"+" + word for word in missing))
             self.stop()  # after its transaction, before its result
             if own:
                 wal.unlink()
@@ -638,8 +727,12 @@ class Replay:
             }))
 
         host._run = run
+        def stop():
+            shutil.rmtree(self.processes, ignore_errors=True)
+            self.stop()
+
         host.is_down = lambda: True
-        host.stop = lambda: None
+        host.stop = stop
         return host
 
     def worker(self):
@@ -661,9 +754,16 @@ class Replay:
                 shutil.rmtree(path)
             elif path.name != "quiesced.sqlite3":
                 path.unlink(missing_ok=True)
+        shutil.rmtree(self.processes, ignore_errors=True)
+        ledger = case.get("ledger", "same")
+        self.ledger.write_bytes(LEDGER)
+        read = reconciliation.identity(self.other if ledger == "wrong before" else self.ledger)
+        done = OTHER if ledger == "wrong before" else LEDGER
+        if ledger == "grown":
+            self.ledger.write_bytes(GROWN)
         contents = {
-            "own": b"candidate", "snapshot": self.snapshot, "replayed": self.snapshot + LEDGER,
-            "used": self.snapshot + NEWER, "replayed, used": self.snapshot + LEDGER + NEWER,
+            "own": b"candidate", "snapshot": self.snapshot, "replayed": self.snapshot + done,
+            "used": self.snapshot + NEWER, "replayed, used": self.snapshot + done + NEWER,
         }
         if case["displaced"]:
             site.displaced.write_bytes(b"displaced")
@@ -684,6 +784,7 @@ class Replay:
             self.record.write_text(json.dumps({
                 "file": file.stat().st_ino, "sha256": host_module.file_digest(file)
                 if NEWER not in file.read_bytes() else "0" * 64,
+                "ledger": read, "in_place": False, "replaces": None,
                 "to_check": {"members_to_check": ["m"]}, "earlier_result_lost": False,
             }))
         if case["restored"]:
@@ -691,16 +792,30 @@ class Replay:
             (site.directory / "restored-file").write_text(f"{site.live.stat().st_ino}{note}\n")
         release = site.previous if case["phase"] == "recovery_ready" else site.candidate
         site.worker().host.switch(release.resolve())
-        site.worker().jobs.save({
+        known = {"path": str(self.ledger), "found": True}
+        none = {"path": None, "found": False}
+        other = {"path": str(self.other), "found": True}
+        jobs = {
+            "running": {"ledger": none}, "seen": {"ledger": none, "ledgers_seen": [known]},
+            "two": {"ledger": other, "ledgers_seen": [known]},
+            "no longer": {"ledger": known, "ledgers_seen": [none]},
+        }
+        if ledger == "running":
+            _process(self.processes, 7, ["teamup-server", "--db", site.live, OPTION, self.ledger])
+        job = {
             **site.job, "state": "rollback_failed", "restore_database": True,
-            "phase": case["phase"], "ledger": {"path": str(self.ledger), "found": True},
-        })
+            "phase": case["phase"], **jobs.get(ledger, {"ledger": known}),
+        }
+        site.worker().jobs.save(job)
+        if case.get("guard"):
+            site.worker().host.arm_recovery_guard(job)
 
     def writes(self):
         """Every content that only one file has, and that no snapshot can replace."""
         paths = [*self.site.live.parent.glob("live.db*"), *self.site.directory.rglob("*")]
         contents = {
-            path.read_bytes().replace(LEDGER, b"") for path in paths
+            path.read_bytes().replace(GROWN, b"").replace(LEDGER, b"").replace(b"+more", b"")
+            .replace(OTHER, b"") for path in paths
             if path.is_file() and not path.name.startswith(("restore", "reconcil"))
         }
         return contents - {b"", self.snapshot}
@@ -721,18 +836,36 @@ def _possible(case):
         or (case["live"] in ("replayed", "replayed, used") and case["prepared"])
         or (case["phase"] == "recovery_ready" and case["live"] in (None, "own", "displaced"))
         or (case["wal"] and case["live"] in ("snapshot", "replayed"))
+        or (case["ledger"] in ("grown", "wrong before") and not case["record"])
+        # The worker released the guard only after the replay, or it is an older worker's.
+        or (case["guard"] and case["phase"] == "recovering")
+        # The candidate runs until the recovery begins.
+        or (
+            case["ledger"] == "running" and (
+                case["live"] != "own" or case["displaced"] or case["prepared"] or case["fresh"]
+            )
+        )
     )
 
 
 def test_no_state_starts_the_previous_release_without_the_ledger(every_case, monkeypatch):
-    """Every state before, during and after a replay, and a stop after every change."""
-    names = ("live", "wal", "displaced", "prepared", "fresh", "record", "restored", "phase")
+    """Every state before, during and after a replay, and a stop after every change.
+
+    With the ledger as it was read, grown since, or another one, and with a second
+    ledger that the job records or that only the running candidate shows.
+    """
+    names = (
+        "live", "wal", "displaced", "prepared", "fresh", "record", "restored", "phase",
+        "ledger", "guard",
+    )
     cases = [
         case for values in product(
             (None, "own", "displaced", "snapshot", "replayed", "used", "replayed, used"),
             (False, True), (False, True), (None, "snapshot", "replayed"),
             (None, "snapshot", "replayed"), (None, "live", "prepared", "fresh"), (False, True),
             ("recovering", "recovery_ready"),
+            ("same", "grown", "wrong before", "seen", "running", "two", "no longer"),
+            (False, True),
         ) if _possible(case := dict(zip(names, values, strict=True)))
     ]
     ended = {}
@@ -740,6 +873,7 @@ def test_no_state_starts_the_previous_release_without_the_ledger(every_case, mon
     def check(folder, by):
         site = Replay(folder)
         results = ended.setdefault(by, {})
+        monkeypatch.setattr(reconciliation, "PROCESSES", site.processes)
 
         def run():
             if by == "command":
@@ -767,7 +901,8 @@ def test_no_state_starts_the_previous_release_without_the_ledger(every_case, mon
             def patched(real):
                 def change(source, *target, **options):
                     if target and Path(target[0]) == site.site.live:
-                        assert LEDGER in Path(source).read_bytes(), "put in place without the ledger"
+                        content = Path(source).read_bytes()
+                        assert not _missing(content, site.ledger.read_bytes()), "put in place early"
                         assert not [s for s in SUFFIXES[1:] if Path(f"{target[0]}{s}").exists()]
                     real(source, *target, **options)
                     stop()
@@ -789,7 +924,11 @@ def test_no_state_starts_the_previous_release_without_the_ledger(every_case, mon
             # With a prepared file too, the live one was not renamed from it; it is displaced.
             if case["restored"] and "used" in case["live"] and not case["prepared"]:
                 assert NEWER in live, "what the previous release wrote is no longer live"
-            assert LEDGER in live, "the previous release starts without the ledger's decisions"
+            assert case["ledger"] not in ("two", "no longer"), "it is not known which one counts"
+            decisions = site.ledger.read_bytes()
+            if by == "worker" and case["phase"] == "recovery_ready" and not case["guard"]:
+                decisions = LEDGER  # the previous release may have started, and added the rest
+            assert not _missing(live, decisions), "the previous release starts without decisions"
             record = json.loads(site.record.read_text())
             assert record["file"] == site.site.live.stat().st_ino
             assert record["to_check"].get("members_to_check") or record["earlier_result_lost"]
@@ -797,19 +936,27 @@ def test_no_state_starts_the_previous_release_without_the_ledger(every_case, mon
             assert kept or not site.fresh.exists()
             assert not site.site.guard.exists()
 
-        for number, case in enumerate(random.Random(894).sample(cases, min(500, len(cases)))):
+        # The same share for every state of the ledger, however many combinations it has.
+        chance = random.Random(894)
+        sample = []
+        for state in sorted({case["ledger"] for case in cases}):
+            those = [case for case in cases if case["ledger"] == state]
+            sample += chance.sample(those, min(110, len(those)))
+        for number, case in enumerate(sample):
+            if by == "command" and case["ledger"] == "running":
+                continue  # the command refuses while a Server runs
             try:
                 site.build(case)
                 writes = site.writes()
                 try:
                     changes = attempt(case, None)
-                except ValueError as error:
+                except ValueError:
                     assert site.writes() == writes, "lost"
-                    results[str(error)[:40]] = case
+                    results.setdefault(case["ledger"], set()).add("refused")
                     continue
                 assert writes <= site.writes(), "lost"
                 finished(case)
-                results["done"] = case
+                results.setdefault(case["ledger"], set()).add("done")
                 for step in range(1, changes + 1) if number % 3 == 0 else ():
                     site.build(case)
                     with pytest.raises(Interrupted):
@@ -823,8 +970,14 @@ def test_no_state_starts_the_previous_release_without_the_ledger(every_case, mon
                 raise
 
     every_case(check, count=2, by=("command", "worker"))
-    assert set(ended["worker"]) == {"done", "refused"}
-    assert "done" in ended["command"]
+    refused = {"two": {"refused"}, "no longer": {"refused"}}
+    both, done = {"done", "refused"}, {"done"}
+    assert ended["worker"] == refused | {
+        "same": both, "grown": both, "wrong before": both, "seen": both, "running": done,
+    }
+    for state in ("same", "grown", "wrong before", "seen"):
+        assert "done" in ended["command"][state]
+    assert ended["command"]["two"] == ended["command"]["no longer"] == {"refused"}
 
 
 def _state(**changes):
@@ -906,6 +1059,100 @@ def test_an_unreplayed_snapshot_with_a_wal_counts_as_used(every_case):
         assert (site.site.live.stat().st_ino, wal.read_bytes()) == (number, b"live wal")
 
     every_case(check, count=2, by=("command", "worker"))
+
+
+def test_a_ledger_that_grows_during_the_recovery_is_not_missed(every_case, monkeypatch):
+    """Another program adds a decision; the last look comes before the guard is released."""
+
+    def check(folder, by, when):
+        site = Replay(folder)
+        site.build(_state(wal=False))
+        real = worker_module.Jobs.save
+        grown = []
+
+        def grow():
+            if not grown:
+                grown.append(True)
+                site.ledger.write_bytes(GROWN)
+
+        def save(jobs, job):
+            real(jobs, job)
+            if when == "after" and job["phase"] == "recovery_ready":
+                grow()
+
+        def recover():
+            if by == "command":
+                site.recover()
+                return
+            worker = site.worker()
+            worker.host.start = lambda: None
+            worker.host.verify = lambda _: None
+            worker.jobs.save({**worker.jobs.load(), "state": "restarting"})
+            worker.run_pending()
+            if worker.jobs.load()["state"] != "rolled_back":
+                raise ValueError("ledger changed")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(worker_module.Jobs, "save", save)
+            if when == "during":
+                site.stop = lambda: grow() if Path(f"{site.fresh}-wal").exists() else None
+            with pytest.raises(ValueError, match="ledger changed"):
+                recover()
+        assert grown and site.site.guard.exists()
+        site.stop = lambda: None
+        site.site.worker().jobs.save({**site.site.saved(), "state": "rollback_failed"})
+        recover()
+        assert site.site.live.read_bytes() == site.snapshot + GROWN
+
+    every_case(check, count=4, by=("command", "worker"), when=("during", "after"))
+
+
+def test_newer_writes_stay_when_another_ledger_is_named(tmp_path):
+    """A replay in a used database does not make it a copy that can be replaced."""
+    site = Replay(tmp_path)
+    site.build(_state(live="used", displaced=True, restored=True, wal=False))
+    site.recover(ledger=site.other)
+    number = site.site.live.stat().st_ino
+    assert site.site.live.read_bytes() == site.snapshot + NEWER + OTHER
+    assert f"ledger {site.other.resolve()} was replayed" in site.recover(apply=False)
+    output = site.recover(ledger=site.ledger)
+    assert f"ledger {site.ledger.resolve()} was replayed" in output
+    assert site.site.live.stat().st_ino == number
+    assert site.site.live.read_bytes() == site.snapshot + NEWER + OTHER + LEDGER
+
+
+def test_decisions_of_the_started_previous_release_are_its_own(tmp_path):
+    """The worker was killed after the start; the release has decided something since."""
+    site = Replay(tmp_path)
+    site.build(_state(live="replayed, used", record="live", restored=True, displaced=True,
+                      wal=False, phase="recovery_ready", ledger="grown"))
+    before = site.site.live.read_bytes()
+    worker = site.worker()
+    worker.host.stop = lambda: pytest.fail("stopped a healthy release")
+    worker.host.start = lambda: None
+    worker.host.verify = lambda _: None
+    worker.jobs.save({**worker.jobs.load(), "state": "restarting"})
+    worker.run_pending()
+    assert worker.jobs.load()["state"] == "rolled_back"
+    assert site.site.live.read_bytes() == before
+
+
+def test_a_record_counts_only_for_the_file_it_names(tmp_path):
+    """Another file took the place of the reconciled one."""
+    site = Replay(tmp_path)
+    site.build(_state(live="replayed", record="live", restored=True, displaced=True, wal=False,
+                      phase="recovery_ready"))
+    host, job = site.worker().host, site.site.saved()
+    assert host.is_reconciled(job, site.ledger)
+    copy = tmp_path / "copy"
+    shutil.copyfile(site.site.live, copy)
+    os.replace(copy, site.site.live)
+    assert not host.is_reconciled(job, site.ledger)
+    site.build(_state(prepared="replayed", record="prepared", wal=False))
+    assert host.is_prepared(job, site.ledger)
+    shutil.copyfile(site.prepared, copy)
+    os.replace(copy, site.prepared)
+    assert not host.is_prepared(job, site.ledger)
 
 
 def test_a_prepared_database_that_changed_is_made_again(every_case):

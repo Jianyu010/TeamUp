@@ -483,13 +483,13 @@ class Host:
         published = live and not prepared and not same and (
             linked or self.is_restored_file(job, displaced_nothing=True)
         )
-        # A snapshot without the ledger's decisions, which nobody used; it is replaced.
+        # A restored database without all of the ledger's decisions, which nobody used.
         stale = False
         if ledger is not None:
             in_place = not same and not prepared and (
                 published or live and job["phase"] == "recovery_ready"
             )
-            published = in_place and self.is_reconciled(job)
+            published = in_place and self.is_reconciled(job, ledger)
             stale = live and not same and not published and self.is_unreconciled_copy(job)
             if in_place and not published and not stale:
                 LOGGER.error(
@@ -532,7 +532,7 @@ class Host:
             else:
                 self._refuse_live(suffix)
         if ledger is not None:
-            if not published and not self.is_prepared(job):
+            if not published and not self.is_prepared(job, ledger):
                 self.prepare_reconciled_database(job, ledger)
         elif not prepared and not published:
             self.prepare_restored_database(job, restore)
@@ -574,20 +574,22 @@ class Host:
         run that was stopped starts again from the snapshot, so its result is whole.
         """
         job_dir = self.config.state_dir / job["job_id"]
-        record = job_dir / reconciliation.RECORD
         fresh = job_dir / FRESH
-        record.unlink(missing_ok=True)  # it names a file that is about to go
+        # A live database with another ledger's decisions stays known until it is replaced.
+        replaces = self._replaceable(job)
+        if replaces is None:
+            (job_dir / reconciliation.RECORD).unlink(missing_ok=True)  # its file is about to go
         remove_database(fresh)
         try:
             self.prepare_restored_database(job, fresh)
-            summary = reconciliation.replay(job, ledger, fresh, self._run)
+            read, summary = self._replay(job, ledger, fresh)
             if any(has_content(Path(f"{fresh}{suffix}")) for suffix in ("-wal", "-journal")):
                 raise ValueError("reconcile-restore left the database open")
             for suffix in ("-wal", "-journal", "-shm"):
                 Path(f"{fresh}{suffix}").unlink(missing_ok=True)
             with fresh.open("rb") as file:
                 os.fsync(file.fileno())
-            self._record_reconciliation(record, fresh, summary)
+            self._record_reconciliation(job_dir, fresh, read, summary, replaces=replaces)
         except (OSError, ValueError, HostFailure):
             remove_database(fresh)  # it must not keep a full disk full
             raise
@@ -600,33 +602,65 @@ class Host:
         started = job_dir / _STARTED
         interrupted = entry_mode(started) is not None
         _write_text(started, "")
-        summary = reconciliation.replay(job, ledger, self.config.database, self._run)
+        read, summary = self._replay(job, ledger, self.config.database)
         self._record_reconciliation(
-            job_dir / reconciliation.RECORD, self.config.database, summary, interrupted=interrupted
+            job_dir, self.config.database, read, summary, in_place=True, interrupted=interrupted
         )
         started.unlink()
         fsync_directory(job_dir)
 
+    def _replay(self, job: dict, ledger: Path, database: Path) -> tuple[dict, dict]:
+        read = reconciliation.identity(ledger)
+        summary = reconciliation.replay(job, ledger, database, self._run)
+        if reconciliation.identity(ledger) != read:
+            LOGGER.error("The reconciliation ledger %s changed while it was replayed", ledger)
+            raise ValueError("the reconciliation ledger changed while it was replayed")
+        return read, summary
+
     @staticmethod
     def _record_reconciliation(
-        record: Path, database: Path, summary: dict, *, interrupted: bool = False
+        job_dir: Path, database: Path, read: dict, summary: dict, *,
+        replaces: dict | None = None, in_place: bool = False, interrupted: bool = False,
     ) -> None:
         content = {
             # A file keeps its number when it is renamed into the live location.
             "file": database.lstat().st_ino,
             "sha256": file_digest(database),
+            "ledger": read,
+            # A database that holds more than the snapshot and the ledger's decisions.
+            "in_place": in_place,
+            "replaces": replaces,
             "to_check": reconciliation.to_check(summary),
             # A run whose result was lost may have found more to check.
             "earlier_result_lost": interrupted,
             "result": summary,
         }
-        _write_text(record, json.dumps(content, indent=2) + "\n")
+        _write_text(job_dir / reconciliation.RECORD, json.dumps(content, indent=2) + "\n")
 
     def reconciliation_record(self, job: dict) -> dict | None:
         return reconciliation.read_record(self.config.state_dir / job["job_id"])
 
-    def is_prepared(self, job: dict) -> bool:
-        """Whether ``restore.sqlite3`` is the snapshot with the ledger's decisions."""
+    def live_record(self, job: dict) -> dict | None:
+        """The record of a replay, if it is about the live database."""
+        record = self.reconciliation_record(job)
+        if record is None or entry_mode(self.config.database) is None:
+            return None
+        return record if self.config.database.lstat().st_ino == record["file"] else None
+
+    def _replaceable(self, job: dict) -> dict | None:
+        """The live database, if a replay put it in place and nobody has used it since."""
+        record = self.reconciliation_record(job)
+        database = self.config.database
+        if record is None or record["in_place"] or entry_mode(database) is None:
+            return None
+        if any(has_content(Path(f"{database}{suffix}")) for suffix in ("-wal", "-journal")):
+            return None
+        live = {"file": database.lstat().st_ino, "sha256": file_digest(database)}
+        known = ({key: record[key] for key in live}, record["replaces"])
+        return live if live in known else None
+
+    def is_prepared(self, job: dict, ledger: Path) -> bool:
+        """Whether ``restore.sqlite3`` is the snapshot with this ledger's decisions."""
         restore = self.config.state_dir / job["job_id"] / "restore.sqlite3"
         record = self.reconciliation_record(job)
         return (
@@ -634,19 +668,22 @@ class Host:
             and entry_mode(restore) is not None
             and restore.lstat().st_ino == record["file"]
             and file_digest(restore) == record["sha256"]
+            and reconciliation.is_replayed(record, ledger)
         )
 
-    def is_reconciled(self, job: dict) -> bool:
-        """Whether the ledger was replayed in the live database for this job."""
-        record = self.reconciliation_record(job)
-        return (
-            record is not None
-            and entry_mode(self.config.database) is not None
-            and self.config.database.lstat().st_ino == record["file"]
-        )
+    def is_reconciled(self, job: dict, ledger: Path, *, grown: bool = False) -> bool:
+        """Whether this ledger, as it is now, was replayed in the live database.
+
+        With ``grown``, new entries at its end are accepted: the previous release may
+        have started, and then they are its own.
+        """
+        record = self.live_record(job)
+        return record is not None and reconciliation.is_replayed(record, ledger, grown=grown)
 
     def is_unreconciled_copy(self, job: dict) -> bool:
         """Whether the live database is an earlier restore that nobody wrote to."""
+        if self._replaceable(job) is not None:
+            return True
         database = self.config.database
         job_dir = self.config.state_dir / job["job_id"]
         return (
@@ -672,14 +709,33 @@ class Host:
             output, self.config.database, user_unit="--user" in command
         )
 
-    def ledgers_in_use(self, job: dict) -> set[Path | None]:
-        """What the running Server uses, or for a job without a record, what it would use."""
+    def candidate_ledgers(self) -> set[Path | None]:
+        """What the started candidate runs with; it is seen before it accepts a request."""
+        deadline = monotonic() + self.config.health_timeout_seconds
+        while True:
+            up = not self.is_down()  # first, so that a Server that listens is also looked for
+            running = set(reconciliation.running_ledgers(self.config.database))
+            if running:
+                return running
+            if up or monotonic() >= deadline:
+                return self._defined_ledger()
+            sleep(0.05)
+
+    def ledgers_in_use(self, job: dict, *, candidate: bool) -> set[Path | None]:
+        """What runs now. If nothing is known yet, what the candidate must have run with."""
         running = set(reconciliation.running_ledgers(self.config.database))
-        if running or "ledger" in job:
+        if running or job.get("ledgers_seen") or ("ledger" in job and not candidate):
             return running
-        if (service := self.service_definition()) is not None:
-            return {service.ledger}
-        return self._configured_ledger()
+        defined = self._defined_ledger()
+        if not defined and "ledger" not in job:
+            return self._configured_ledger()
+        if not defined:
+            LOGGER.warning("It was not seen which reconciliation ledger the new release used")
+        return defined
+
+    def _defined_ledger(self) -> set[Path | None]:
+        service = self.service_definition()
+        return set() if service is None else {service.ledger}
 
     def _configured_ledger(self) -> set[Path | None]:
         value = self.config.reconciliation_ledger

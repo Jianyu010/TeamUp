@@ -38,7 +38,9 @@ If recovery cannot be confirmed, the receipt reports `rollback_failed` and the w
 
 The candidate serves on the live listener before it is verified. It can accept a revoke, a removal or an account disable that is not in the snapshot. If the Server runs with [`--reconciliation-ledger`](server-backup.md#reconcile-surviving-decisions-before-promotion-316), the worker therefore runs `reconcile-restore` before the previous release starts. Without that option the restore is as before, and the worker only looks before an update whether the option is there.
 
-**Order.** The worker makes a new copy of the snapshot in the job directory, replays the ledger in that copy, records the result, and only then puts the copy in place of the live database. So the live location never holds a snapshot without the ledger's decisions. A run that was stopped before that starts again from the snapshot. The previous release starts only when the recorded result belongs to the live database.
+**Order.** The worker makes a new copy of the snapshot in the job directory, replays the ledger in that copy, records the result, and only then puts the copy in place of the live database. So the live location never holds a snapshot without the ledger's decisions. A run that was stopped before that starts again from the snapshot. The record names the file of the database, and the path, length and digest of the ledger that was read. The previous release starts only when the record fits the live database and the ledger as it is at that moment. The worker compares them once more directly before it releases `recovery.pending`.
+
+If the ledger has grown or is another one, the replay does not count. A restored database that nobody has used is then replaced by a new copy with a new replay. After the guard was released, the worker accepts new entries at the end of the ledger, because the previous release may have started and written them. If a used database lacks decisions for another reason, the worker refuses, and `restore-by-hand` replays the ledger in it.
 
 **Which release.** The command is `.venv/bin/teamup-server` of the previous release, because that release will read the database and the ledger. It runs as the worker's user, with a minimal environment and `command_timeout_seconds`.
 
@@ -64,7 +66,13 @@ These refusals come while the Server still runs, and it keeps running. The journ
 
 **A new ledger.** The Server creates the ledger file only with the first decision, and a missing file stops an update. When you turn the option on, create an empty file first, as the Server's user and with mode 0600. The Server and `reconcile-restore` accept it. Do not do this when a ledger that had decisions is missing: find that file.
 
-**During the recovery.** The worker looks at the running candidate once more before it stops it. If the previous release and the candidate used different ledgers, the rollback fails. For a job of an older worker, which does not record a ledger, it uses the same three sources, and the rollback fails if none gives an answer. If a recorded ledger is gone, the rollback fails. Change the option of the service only between updates.
+**What the new release runs with.** A variable or a wrapper can give the new release another ledger, which no definition shows. The worker therefore looks at its process as soon as it is up, before the version check, and again before it stops it. It stores what it sees in the job before it stops anything, so an interruption loses nothing. For a job of an older worker, which does not record a ledger, it uses the same three sources.
+
+- The Server ran without a ledger before, and the new release has one: that one is replayed.
+- The two releases used different ledgers, or the new one ran without: `rollback_failed`. The journal and `restore-by-hand` name both, and `restore-by-hand` goes on only with `--ledger` or `--no-ledger`. Decisions since the update are in the ledger of the new release. The last ledger that you name counts. What a release without a ledger decided is only in its own database, which is among the displaced files; compare it and repeat those decisions.
+- A recorded ledger is gone, or no source gives an answer for an older job: `rollback_failed`.
+
+Change the option of the service only between updates.
 
 **Smoke check.** The candidate's smoke check runs on a disposable database and never gets the ledger. The worker does not start with a configuration whose `smoke_args` name it.
 
@@ -76,7 +84,7 @@ These refusals come while the Server still runs, and it keeps running. The journ
 - Another `*_to_check` field: read the backup contract of the release that wrote it.
 - `earlier_result_lost: true`: a replay in a used database was stopped before its result was kept, so the lists can be incomplete. Check the members of every room.
 
-**What is not covered.** Password changes and offline `accounts` commands are not in the ledger, so a rollback undoes them ([#822](https://github.com/Jianyu010/TeamUp/issues/822)). A candidate that the worker never saw running and that used another ledger than the previous release is not noticed.
+**What is not covered.** Password changes and offline `accounts` commands are not in the ledger, so a rollback undoes them ([#822](https://github.com/Jianyu010/TeamUp/issues/822)). If the worker was killed right after it started the new release, and that release ended by itself before the worker ran again, only the service definition tells what it ran with. The journal says so if that gives no answer.
 
 **A candidate that never went live.** If the switch did not happen, the live database is not replaced and holds every decision, so there is no replay. After the switch there is always one, also when the candidate did not start.
 
@@ -108,6 +116,7 @@ Set `TEAMUP_SERVER_UPDATE_SOCKET` in the application unit to the worker's config
 4. If the application service runs with `--reconciliation-ledger`, step 3 has [replayed the ledger](#rollback-and-the-reconciliation-ledger) with the previous release. The command prints the path of the result and the names of the lists to check. Do what [What to check afterwards](#rollback-and-the-reconciliation-ledger) says when the Server runs again.
 
    - **If step 3 asks for the ledger,** the job is from an older worker, which did not record it. Look at the start command of the service. Add `--ledger /absolute/reconciliation.jsonl` with the path after `--reconciliation-ledger` there, or `--no-ledger` if the service has no such option. Use `--ledger` also if the file has moved.
+   - **If it names two ledgers,** the new release ran with another one than the release before it. Name the one that holds the decisions since the update, normally that of the new release.
    - **If the replay refuses,** do not start the Server. `recovery.pending` stays, and the live files are unchanged unless the restored database had been used already. Read the message and check that the ledger file exists, is the original one, and is complete. A partly written last line is a known cause ([#820](https://github.com/Jianyu010/TeamUp/issues/820)). If the ledger is past the rollback floor above, the previous release refuses it. Run step 3 again when the cause is corrected.
    - **Known defect.** A removed member may still be recorded as the leader of a room ([#836](https://github.com/Jianyu010/TeamUp/issues/836); not reproduced).
 
@@ -122,7 +131,7 @@ Run the commands as the worker's OS user. `restore-by-hand` exits with 0 when it
 
 **What it does.** It holds the worker lock and uses the worker's own operations on the latest job: it arms `recovery.pending`, restores the verified snapshot, replays the ledger in it if there is one, points `current` to the previous release, records `recovery_ready`, and removes `recovery.pending`. It does not start or stop a service and does not change the receipt. It restores the database in the cases in which the worker does: `current` points to the candidate, or the job records that the database must be restored. If the job records that the candidate never ran on the database, the database stays as it is.
 
-**A restored database that was used.** The restored database is in place, and it differs from the snapshot or has a `-wal` or `-journal` with content. This is normal when the previous release started and the recovery failed after that. The command keeps the database with the newer writes, does the rest, and says so. If the ledger was not replayed before that database was used, which only an older worker allows, the command replays it in the live database, where the newer writes stay. The worker itself refuses that case. To be sure that the live database is the one that this job restored, the worker records the inode number of the file in `restored-file` in the job directory before it puts the file in place. The record counts only if the live file is not the displaced one, no `restore.sqlite3` is left, and one of these holds: a displaced file exists, the job records `recovery_ready`, or the record says `displaced-nothing`. The worker adds that note when no main database file was there to displace. Otherwise the command refuses. To go on when the record does not fit the other files, rename `restored-file` in the job directory and run the command again. It then decides without the record.
+**A restored database that was used.** The restored database is in place, and it differs from the snapshot or has a `-wal` or `-journal` with content. This is normal when the previous release started and the recovery failed after that. The command keeps the database with the newer writes, does the rest, and says so. If the ledger was not replayed before that database was used, or has grown or was another one, the command replays it in the live database, where the newer writes stay. Entries that were replayed before change nothing again. The worker itself refuses that case. To be sure that the live database is the one that this job restored, the worker records the inode number of the file in `restored-file` in the job directory before it puts the file in place. The record counts only if the live file is not the displaced one, no `restore.sqlite3` is left, and one of these holds: a displaced file exists, the job records `recovery_ready`, or the record says `displaced-nothing`. The worker adds that note when no main database file was there to displace. Otherwise the command refuses. To go on when the record does not fit the other files, rename `restored-file` in the job directory and run the command again. It then decides without the record.
 
 **A used database without a matching record.** An older worker wrote no record, or another file took the place of the restored one. The command refuses, because only a person can decide. Copy the live database with its sidecars to a new private directory and look at the copy. A job whose restored database was put in place by a worker without this record, and was used after that, always needs `--keep-live-database`.
 
@@ -165,7 +174,7 @@ If a copy fails, the command removes it. A preparation that was killed can leave
 - `current` points to neither the previous release nor the candidate, or the job does not record whether the candidate may have run on the database
 - the snapshot does not match its recorded digest
 - the state of a file cannot be determined; a failed look is not "absent"
-- the job does not record whether the Server uses a ledger, and neither `--ledger` nor `--no-ledger` is given
+- the job does not record whether the Server uses a ledger, or records two different ones, and neither `--ledger` nor `--no-ledger` is given
 - the live database is a used one without a matching record, or the record does not fit the other files
 - there is not enough free space
 
