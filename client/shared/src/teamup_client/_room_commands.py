@@ -344,7 +344,9 @@ class RoomCommands[ActiveBinding: Binding]:
                     continue
                 kind = command.request["kind"]
                 if _creates_hidden(command) and not hidden_rooms:
-                    # Never sent, and the Server offers no hidden rooms now: end it.
+                    # The queue holds only commands that were never sent (attempts = 0), and
+                    # the Server offers no hidden rooms now: end it. One that was sent is
+                    # settled when it is asked for again, or by the next ordinary creation.
                     self._refuse_unsent(command, _hidden_rooms.unsupported())
                     continue
                 if kind not in supported:
@@ -485,6 +487,8 @@ class RoomCommands[ActiveBinding: Binding]:
                 if pending.generation != generation:
                     self._store.block_command(pending.operation_id, redact=True)
                 elif _creates_hidden(pending) and not hidden_rooms:
+                    # If it stays pending, ``stage_command`` below refuses the caller's
+                    # command (one pending command in a queue) and nothing of it is sent.
                     await self._settle_hidden_creation(binding, pending)
                 else:
                     self._check_queue(pending, membership, metadata)

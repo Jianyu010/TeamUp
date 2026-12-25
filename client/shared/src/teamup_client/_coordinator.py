@@ -380,7 +380,8 @@ class Coordinator:
                     await self._verify_member(session)
             elif (
                 exc.code == "not_found" and method not in _hidden_rooms.METHODS
-                # Without an open stream, the check runs when the next one opens.
+                # For any session, registered or not. Without an open stream, the check
+                # runs when the next one opens.
                 and (check := self._hidden_checks.get(session.identity)) is not None
                 and str(params.get("room_id", "")).lower() in self._notices.hidden_rooms(session.scope)
             ):
