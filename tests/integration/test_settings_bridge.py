@@ -167,6 +167,19 @@ def test_a_failed_direct_check_names_what_failed(tmp_path):
         assert contents(profiles) == {}
 
 
+@pytest.mark.parametrize("name", ["~teamup-no-such-user", "~\ud800"], ids=["unknown user", "cannot be encoded"])
+def test_a_file_below_a_home_that_cannot_be_found_is_unavailable(name):
+    # #808: the helper used to end with a traceback, which the bridge reports as `unavailable`.
+    with desktop() as (profiles, launch):
+        for provider, fields in (
+            ("https", {"url": "https://team.example.com", "ca_file": f"{name}/ca.pem"}),
+            ("ssh", {"host": "office", "remote_port": "8765", "identity_file": f"{name}/id_test"}),
+        ):
+            draft = {"op": "test", "provider": provider, "fields": fields}
+            assert launch(draft)["answer"] == {"error": "file_unavailable"}, provider
+        assert contents(profiles) == {}
+
+
 def test_the_ssh_offer_lists_what_the_helper_can_read_and_leaves_the_first_profile_alone():
     # #572: `alternatives` and the `select` behind the offer's button.
     with teamup_answer() as url, desktop() as (profiles, launch):

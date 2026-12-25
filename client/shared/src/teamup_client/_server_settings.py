@@ -11,6 +11,7 @@ from ._config import create_connection_profile, create_original_profile, server_
 from ._connection import SSHProvider, SSHSettings
 from ._failure import transport_failure
 from .communication import ProviderError
+from .ipc import _expand_home
 
 FORMS: list[dict] = [
     {
@@ -81,8 +82,12 @@ FORMS: list[dict] = [
 
 
 def _file(value):
-    path = Path(value).expanduser()
-    if not path.is_absolute() or not path.is_file():
+    path = _expand_home(value)
+    try:
+        usable = path.is_absolute() and path.is_file()
+    except OSError:  # A folder that cannot be searched, or a name that is too long.
+        usable = False
+    if not usable:
         raise ProviderError("file_unavailable")
     return str(path)
 

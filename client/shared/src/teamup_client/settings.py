@@ -20,6 +20,7 @@ from ._config import (
 from ._connection import TransportError
 from ._local import LocalError, endpoint_in_use
 from .communication import ProviderError
+from .ipc import _expand_home
 
 FORMS = _server_settings.FORMS
 
@@ -89,9 +90,7 @@ def _summary(config) -> dict | None:
 
 
 def _profile_path(config: str) -> Path:
-    # os.path leaves the `~name` of an unknown user as typed, so it is refused
-    # here like any other path that is not absolute.
-    path = Path(os.path.expanduser(config))
+    path = _expand_home(config)
     if not path.is_absolute():
         raise ProviderError("invalid_configuration")
     return path
