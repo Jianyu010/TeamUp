@@ -597,8 +597,8 @@ holds at least one folder, as it does while any named connection has one. When
 `profiles` is missing, is a link to nothing or holds no folder, the state is
 `undecided`: the folders were deleted, or they are on a disk that is not
 connected, and an empty folder stays behind where a disk was mounted. One case
-looks proven and is not: a connection added while the disk was away puts its
-folder in that empty place. A Client whose whole connection folder was deleted
+looks proven and is not: a connection added, or saved with a changed field, while
+the disk was away puts its folder in that empty place. A Client whose whole connection folder was deleted
 while it ran cannot be seen, because its lock file went too.
 
 **Remove.** For a named connection the bridge deletes the catalog record at once

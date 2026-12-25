@@ -361,10 +361,13 @@ export function startSettings() {
   // A saved connection can go only when its profile file is gone (#763). The
   // host decides that when asked, so the list needs no look at every file.
   function removeMissingButton(profile) {
-    return button("Remove", () => {
+    const remove = button("Remove", async () => {
       if (!window.confirm("Remove this connection from the list? This works only if its profile file is gone. " +
           "Other files it left on this computer, which can include old messages, are not deleted.")) return;
-      void run(async () => {
+      // The working state disables the button, which drops keyboard focus.
+      let next = remove;
+      const row = id => [...profiles.children].find(el => el.dataset.id === id);
+      await run(async () => {
         let result;
         try { result = await request("remove", {id: profile.id}); }
         catch (error) {
@@ -375,12 +378,18 @@ export function startSettings() {
               "Remove it anyway?")) return showStatus("");
           result = await request("remove", {id: profile.id, confirm_undecided: true});
         }
-        if (result.state === "switching") return showStatus("Connection removed. Opening the original profile…");
+        if (result.state === "switching") {
+          next = row("default");
+          return showStatus("Connection removed. Opening the original profile…");
+        }
         data = undefined;
         await reload();
+        next = row(data.active);
         showStatus("Connection removed. Other files it left on this computer were not deleted.");
       }, "Removing connection…");
+      next?.focus();
     });
+    return remove;
   }
 
   async function reload() {

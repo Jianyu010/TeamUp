@@ -21,6 +21,12 @@ function element(tag, text, className) {
     add(option) { (this.options ??= []).push(option); },
     querySelector(selector) { return this.children.find(child => child.tag === selector) ?? null; },
     removeAttribute() {},
+    // A disabled fieldset takes no focus, and neither does what is inside it.
+    focus() {
+      const fields = globalThis.document.getElementById("profile-fields");
+      const inside = globalThis.document.getElementById("profile-actions").children.includes(this);
+      if (!inside || !fields.disabled) globalThis.document.activeElement = this;
+    },
   };
   for (const prop of ["onclick", "onsubmit", "oncancel", "onclose"]) {
     const event = prop.slice(2);
@@ -236,6 +242,8 @@ test("a saved connection offers removal and says what stays on the computer", as
     assert.equal(fx.nodes.get("profile-list").children.length, 1);
     assert.equal(status.textContent, "Connection removed. Other files it left on this computer were not deleted.");
     assert.equal(status.dataset.error, "false");
+    // Keyboard focus goes to the connection that is shown now.
+    assert.equal(globalThis.document.activeElement, fx.nodes.get("profile-list").children[0]);
     // The original profile and a new connection have nothing to remove.
     assert.equal(fx.labels().includes("Remove"), false);
     fx.nodes.get("add-profile").fire("click");
@@ -255,6 +263,7 @@ test("each refused removal says what to do and keeps the connection", async () =
     try {
       const status = await fx.remove();
       assert.match(status.textContent, words);
+      assert.equal(globalThis.document.activeElement.textContent, "Remove");
       // Only the undecided case has a second question.
       assert.match(fx.question, /^Remove this connection from the list/);
       assert.equal(fx.requests.filter(body => body.op === "remove").length, 1);
@@ -278,6 +287,7 @@ test("a connection that may be on a disk that is away is removed only after a se
     assert.deepEqual(removals(), [{id: "native-record", op: "remove"}]);
     assert.equal(status.textContent, "");
     assert.equal(fx.nodes.get("profile-list").children.length, 2);
+    assert.equal(globalThis.document.activeElement.textContent, "Remove");
 
     fx.answers = [true, true];
     status = await fx.remove();
@@ -297,6 +307,7 @@ test("removing the current connection waits for the original profile to open", a
     const before = lists();
     assert.equal((await fx.remove()).textContent, "Connection removed. Opening the original profile…");
     assert.equal(lists(), before);
+    assert.equal(globalThis.document.activeElement.dataset.id, "default");
   } finally {
     await fx.restore();
   }

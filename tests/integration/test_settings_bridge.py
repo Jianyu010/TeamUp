@@ -236,6 +236,7 @@ def test_a_connection_whose_profile_is_gone_can_be_saved_again_and_removed(provi
         for place in (False, True):
             if place:
                 folder.mkdir()
+                assert list(folder.iterdir()) == []
             assert launch({"op": "remove", "id": current})["answer"] == {"error": "profile_undecided"}
             assert launch({**draft, "id": current})["answer"] == {"error": "profile_undecided"}
         assert launch()["list"] == saved["list"]

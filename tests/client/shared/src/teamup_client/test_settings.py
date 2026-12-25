@@ -754,13 +754,16 @@ def test_a_profile_file_counts_as_gone_only_in_a_place_that_holds_connections(co
     # with a file that the system left there and beside an original profile.
     other.rmdir()
     (profiles.parent / "client.json").write_text("{}", encoding="utf-8")
+    assert list(profiles.iterdir()) == []
     assert missing(connection) == UNDECIDED
     (profiles / ".DS_Store").write_bytes(b"")
     assert missing(connection) == UNDECIDED
     (profiles / ".DS_Store").unlink()
     profiles.rmdir()
+    # On Windows the fixture's private root holds a marker of its own.
+    before = snapshot(profiles.parent)
     assert missing(connection) == UNDECIDED
-    assert [path.name for path in profiles.parent.iterdir()] == ["client.json"]
+    assert snapshot(profiles.parent) == before
 
 
 def test_something_else_in_the_place_of_a_profile_is_named_as_that(connection):
