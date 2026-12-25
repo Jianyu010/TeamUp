@@ -210,9 +210,8 @@ def test_revoked_account_gets_no_further_access_and_no_new_data(cast) -> None:
 
 def _unknown(world: World, who, method: str, path: str, value: object, unused: object) -> bool:
     """Whether ``value`` in the path is answered 404 exactly as ``unused`` is, and writes nothing."""
-    world.written()
-    ours, theirs = (world.request(who, method, path.format(item)) for item in (value, unused))
-    return ours.status_code == 404 and ours.content == theirs.content and not world.written()
+    status, _, _, wrote = _same(world, who.token, method, path.format, None, (str(unused), str(value)))
+    return status == 404 and not wrote
 
 
 def test_a_departure_from_a_hidden_room_is_not_acknowledged_after_the_revoke(cast) -> None:
