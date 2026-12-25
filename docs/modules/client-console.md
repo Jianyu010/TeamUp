@@ -648,8 +648,8 @@ When the original profile is selected, **Connect** sends
       fails the provider's field validation (`invalid_configuration`). This
       validation is pure and is the same for every operation, so it runs
       first; it reads nothing from disk.
-   b. It expands `~` and refuses a path that is not absolute
-      (`invalid_configuration`).
+   b. It expands `~` and refuses a path that is not absolute, or that
+      starts with the `~name` of an unknown user (`invalid_configuration`).
    c. It refuses with `profile_exists` if anything exists at the path,
       a dangling link included.
    d. It names the profile's sockets in a private `.teamup-<digest>/`
@@ -658,7 +658,11 @@ When the original profile is selected, **Connect** sends
       file name. It refuses with `profile_location_unusable` when that
       location cannot hold the sockets: the socket path would be too long, the
       path contains a colon, or the directory or the Client lock file in it
-      already exists and is not private to the current user. The helper does
+      already exists and is not private to the current user. It refuses with
+      the same code when the current user cannot create the profile there: the
+      profile's directory, or the nearest existing one above it when it is
+      missing, is not a directory or gives this user no permission to create
+      entries, or an existing socket directory gives none. The helper does
       not create the directory; the launcher and the Client create it, as
       they do today.
    e. It refuses with `client_running` when a live process holds the Client
@@ -672,19 +676,28 @@ When the original profile is selected, **Connect** sends
       one just entered. The lock owner (`teamup_client._local`) answers this
       through `endpoint_in_use`, which creates and changes nothing. The
       operating system does not report who holds this lock, so the function
-      asks for it shared, without waiting, and gives it back at once. That
-      is safe here because no profile exists at the path: a Client must read
-      its profile before it asks for the lock, so none can be starting on it. A lock file, socket file or cache left by a Client that
+      asks for it shared, without waiting, and gives it back at once. No
+      profile exists at the path, and a Client must read its profile before it
+      asks for the lock, so no new Client can begin to start here. One small
+      window remains: a Client that read the profile just before it was
+      deleted, and has not asked for the lock yet, is not seen, and it can
+      still start for the deleted profile. A lock file, socket file or cache left by a Client that
       has exited is not a refusal.
    f. It probes the draft: the transport, then a TeamUp answer.
    g. For `setup` only, the Client configuration owner
       (`teamup_client._config`) publishes the original profile by exclusive
       creation, through one function for all three transports. A file that
-      appeared since step c is not replaced (`profile_exists`).
+      appeared since step c is not replaced (`profile_exists`). When the
+      system refuses to create the directory or the file, the answer is
+      `profile_location_unusable`, as in step d.
 
    `test` with a `config` runs steps a to f, so **Test connection** reports
    every refusal that **Connect** would give at that moment and says
-   "Connection verified" only when none applies. `test` without a `config`, as
+   "Connection verified" only when none applies. The permission check in
+   step d asks the operating system and writes nothing, so it cannot foresee
+   every failed write: a full disk, a quota, or an access list that the
+   question does not cover, as on Windows, is reported by **Connect** in step
+   g with the same code. `test` without a `config`, as
    Settings sends it, runs steps a and f only. A helper that predates this
    ignores `config` on `test` and only probes; **Connect** then answers
    `update_required`.
@@ -722,8 +735,8 @@ operation, and every existing profile file stays byte-for-byte as it was.
 | Code | Meaning |
 | --- | --- |
 | `invalid_request` | Malformed request, unknown provider or field, or `id: "default"` where it is not accepted |
-| `invalid_configuration` | The draft fails the provider's validation, or the profile path is not absolute |
-| `profile_location_unusable` | The profile's location cannot hold its private sockets: the socket path would be too long, the path contains a colon, or a leftover socket directory or Client lock file there is not private to the current user. The message says that TeamUp cannot use the place where it keeps its profile and never shows the path. |
+| `invalid_configuration` | The draft fails the provider's validation, or the profile path is not absolute or names an unknown user after `~` |
+| `profile_location_unusable` | The profile's location cannot be used. It cannot hold the private sockets: the socket path would be too long, the path contains a colon, or a leftover socket directory or Client lock file there is not private to the current user. Or the profile cannot be created there: a directory is not writable, something else has its place, or the write failed. The message says that TeamUp cannot use the place where it keeps its profile and never shows the path. |
 | `invalid_provider` | The helper does not know the provider |
 | `file_unavailable` | A key or certificate file is missing, unreadable or not an absolute path |
 | `server_unavailable` | The destination did not answer as a TeamUp Server |
@@ -792,7 +805,9 @@ Settings.
   refused.
 - Helper and configuration owner (`test_settings.py`): `setup` publishes each
   transport with the private socket layout, never replaces a file, and refuses
-  a relative path, a location that cannot hold the sockets, and an earlier
+  a relative path, an unknown `~name`, a location that cannot hold the sockets
+  or cannot be written (a missing directory below an unwritable one included),
+  and an earlier
   Client holding the lock, signed in or not; what an exited Client leaves is
   not refused; a first-run `test` reports the same refusals. The lock owner
   (`test_local_private_paths.py`): `endpoint_in_use` sees a live holder, not
