@@ -511,6 +511,13 @@ def test_the_helper_answers_file_unavailable_for_a_path_without_a_known_home(
 
 
 @pytest.mark.parametrize("field", FILE_FIELDS)
+def test_the_helper_answers_file_unavailable_for_a_home_name_that_cannot_be_encoded(field, monkeypatch, capsys):
+    # JSON can carry half a surrogate pair. POSIX raises UnicodeEncodeError
+    # while it looks this user up (#808).
+    assert_file_unavailable(field, "~\ud800/key", monkeypatch, capsys)
+
+
+@pytest.mark.parametrize("field", FILE_FIELDS)
 def test_the_helper_answers_file_unavailable_for_a_name_that_is_too_long(field, tmp_path, monkeypatch, capsys):
     assert_file_unavailable(field, tmp_path / ("k" * 1000), monkeypatch, capsys)
 

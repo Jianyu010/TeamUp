@@ -143,6 +143,14 @@ def test_a_profile_path_without_a_known_home_is_refused_like_any_other(
     assert error.value.message == "Cannot open the private TeamUp connection profile."
 
 
+def test_a_profile_path_with_a_home_name_that_cannot_be_encoded_is_refused_like_any_other():
+    # POSIX raises UnicodeEncodeError while it looks this user up (#808).
+    with pytest.raises(ipc.ClientError) as error:
+        ipc.profile_binding("~\ud800/profile.json")
+    assert error.value.code == "unauthorized"
+    assert error.value.message == "Cannot open the private TeamUp connection profile."
+
+
 def test_a_profile_path_still_expands_the_home_directory(private_test_dir, monkeypatch):
     home = private_test_dir
     for name in ("HOME", "USERPROFILE"):

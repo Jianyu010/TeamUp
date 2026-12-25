@@ -1,6 +1,5 @@
 """Desktop adapters for direct TeamUp origins and OpenSSH forwards."""
 
-import os
 import ssl
 import sys
 from pathlib import Path
@@ -11,6 +10,7 @@ import httpx
 from ._config import create_connection_profile, create_original_profile, server_origin
 from ._connection import SSHProvider, SSHSettings
 from .communication import ProviderError
+from .ipc import _expand_home
 
 FORMS: list[dict] = [
     {
@@ -81,8 +81,7 @@ FORMS: list[dict] = [
 
 
 def _file(value):
-    # An unknown home leaves the "~" in place, so the path is not absolute.
-    path = Path(os.path.expanduser(value))
+    path = _expand_home(value)
     try:
         usable = path.is_absolute() and path.is_file()
     except OSError:  # A folder that cannot be searched, or a name that is too long.
