@@ -3,6 +3,7 @@
 import asyncio
 import sys
 from itertools import count
+from secrets import token_urlsafe
 from types import SimpleNamespace
 
 import httpx
@@ -287,7 +288,7 @@ def test_of_two_overlapping_exchanges_the_one_that_started_last_counts(older, ne
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("waiting_for", ["server", "local work"])
+@pytest.mark.parametrize("waiting_for", ["server", "local work", "local work after an answer"])
 @pytest.mark.parametrize("ended_by", ["time limit", "time limit after an edit", "cancellation"])
 def test_only_a_wait_for_the_server_that_reaches_the_limit_is_a_connection_failure(monkeypatch, waiting_for, ended_by):
     limit = ended_by != "cancellation"
@@ -304,14 +305,23 @@ def test_only_a_wait_for_the_server_that_reaches_the_limit_is_a_connection_failu
                 current[0] = other
             await asyncio.Event().wait()
 
-        upstream = _upstream.Upstream([SimpleNamespace(request=never)], None)
+        async def answer(*_arguments, **_options):
+            return httpx.Response(200, json={"access_token": token_urlsafe(32), "expires_at": 1})
+
+        after = waiting_for == "local work after an answer"
+        upstream = _upstream.Upstream([SimpleNamespace(request=answer if after else never)], None)
 
         async def sign_in(username, password, remember_scope, **_options):
-            await (upstream.login(username, password) if waiting_for == "server" else never())
+            if waiting_for != "local work":
+                await upstream.login(username, password)
+            await never()
 
         session = ConsoleSession(None, sign_in, None, destination=lambda: current[0])
+        if after:
+            session._note_exchange(HTTPS, next(session._exchanges), _upstream.unavailable("certificate_untrusted"))
         attempt = asyncio.create_task(session.login("alice", "a password"))
-        await started.wait()
+        async with asyncio.timeout(5):
+            await started.wait()
         failed = {"failure": "connection_failed"} if (waiting_for, ended_by) == ("server", "time limit") else {}
         if limit:
             assert await attempt == {"state": "unavailable", **failed}
@@ -319,11 +329,80 @@ def test_only_a_wait_for_the_server_that_reaches_the_limit_is_a_connection_failu
             attempt.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await attempt
-        assert session.destination_status() == {"destination": current[0], **failed}
+        if current[0] == other:
+            assert session.destination_status() == {"destination": other}
         # Recorded for the Server it was about, or not at all.
         current[0] = HTTPS
-        recorded = waiting_for == "server" and limit
-        assert ("failure" in session.destination_status()) is recorded
+        recorded = "connection_failed" if waiting_for == "server" and limit else None
+        if after and not limit:
+            recorded = "certificate_untrusted"  # Cancelled: not even the answer counts.
+        assert session.destination_status().get("failure") == recorded
+
+    asyncio.run(scenario())
+
+
+def test_a_local_timeout_during_a_request_is_not_the_limit_of_the_sign_in():
+    async def local_error(*_arguments, **_options):
+        raise TimeoutError("a local file operation")
+
+    upstream = _upstream.Upstream([SimpleNamespace(request=local_error)], None)
+
+    async def sign_in(username, password, remember_scope):
+        await upstream.login(username, password)
+
+    async def scenario():
+        session = ConsoleSession(None, sign_in, None, destination=HTTPS)
+        assert await session.login("alice", "a password") == {"state": "unavailable"}
+        assert session.destination_status() == {"destination": HTTPS}
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("path", ["login", "_check_account", "_confirm_session"])
+def test_a_revocation_counts_as_an_answer_although_it_ends_the_sign_in(tmp_path, path):
+    async def revoked(*_arguments, **_options):
+        raise ClientError("session_revoked", "revoked")
+
+    async def scenario():
+        with open_console_cache(private_data_dir(tmp_path) / "client.sock") as cache:
+            reader = ConsoleReader(lambda: (), _unreachable)
+            reader.verify_console_account = revoked
+            session = ConsoleSession(
+                None if path == "login" else reader, revoked, "scope", cache, destination=HTTPS,
+            )
+            hanging = next(session._exchanges)
+            if path == "login":
+                assert (await session.login("alice", "a password"))["reason"] == "session_revoked"
+            else:
+                assert await getattr(session, path)(reader) is False
+            assert session.reader is None
+            assert session.status()["state"] == "sign_in_required"
+            # A sign-in that started before the revocation was reported fails late.
+            session._note_exchange(HTTPS, hanging, _upstream.unavailable("connection_failed"))
+            assert session.destination_status() == {"destination": HTTPS}
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("outcome", [_upstream.unavailable("connection_failed"), TimeoutError(), None])
+def test_a_saved_account_check_that_outlives_its_sign_in_changes_nothing(outcome):
+    async def scenario():
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def verify():
+            started.set()
+            await release.wait()
+            if outcome is not None:
+                raise outcome
+
+        session = ConsoleSession(None, None, "scope", verify_saved_account=verify, destination=HTTPS)
+        check = asyncio.create_task(session._check_saved_account())
+        await started.wait()
+        session._end_session("offline_expired")
+        release.set()
+        await check
+        assert session.destination_status() == {"destination": HTTPS}
+        assert session._answered == {}
 
     asyncio.run(scenario())
 
@@ -370,6 +449,10 @@ def test_the_newest_answer_is_kept_for_each_server():
     current[0] = other  # Its Server answered nothing yet.
     session._note_exchange(other, 2, lost)
     assert session.destination_status() == {"destination": other, "failure": "connection_failed"}
+    # Editing the profile again and again does not grow this without end.
+    for number in range(10, 40):
+        session._note_exchange({**other, "origin": f"https://{number}.example.com"}, number)
+    assert len(session._answered) == 8
 
 
 def test_a_check_that_hangs_during_an_answered_sign_in_records_nothing_when_it_fails():

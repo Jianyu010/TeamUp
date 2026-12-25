@@ -98,10 +98,15 @@ async function destinationBody(response) {
   return {status: response.status, unreadable: true};
 }
 
-function runHelper(command, request, environment) {
+// Operations share one queue, so a read that the page repeats on its own must
+// not hold up what a person clicks for as long as a connection test may take.
+const helperTimeouts = {summary: 10000, other: 115000};
+
+function runHelper(command, request, environment, timeouts = helperTimeouts) {
   return new Promise((resolve, reject) => {
     const child = spawn(command[0], command.slice(1), {
-      windowsHide: true, stdio: ["pipe", "pipe", "ignore"], timeout: 115000,
+      windowsHide: true, stdio: ["pipe", "pipe", "ignore"],
+      timeout: timeouts[request.op] ?? timeouts.other,
       env: environment ?? {...process.env, PATH: [join(homedir(), ".local/bin"), process.env.PATH].join(delimiter)},
     });
     let result = "";
@@ -195,8 +200,11 @@ async function createSettings({base, directory, namespace = "", storage, invoke,
       // Saved connections other than the running one, for the SSH offer
       // (#572). The Client's own summary says what each profile file is; the
       // answer carries a name and a transport, never fields or a path.
+      // The helper reads at most 65536 bytes, so entries beyond that are not offered.
+      let room = 60000;
       const others = noConnectionTypes ? [] :
-        [original, ...catalog.profiles].filter(p => p !== current && !unsupported(p) && typeof p.config === "string");
+        [original, ...catalog.profiles].filter(p => p !== current && !unsupported(p) && typeof p.config === "string" &&
+          (room -= Buffer.byteLength(JSON.stringify(p.config)) + 1) >= 0);
       if (!others.length) return {alternatives: []};
       // A helper that cannot run rejects, which `handle` answers as an error.
       const result = await invoke({op: "summary", configs: others.map(p => p.config)});
@@ -329,4 +337,4 @@ async function createSettings({base, directory, namespace = "", storage, invoke,
   };
 }
 
-module.exports = {createSettings, runHelper, destinationView, destinationAnswer};
+module.exports = {createSettings, runHelper, helperTimeouts, destinationView, destinationAnswer};

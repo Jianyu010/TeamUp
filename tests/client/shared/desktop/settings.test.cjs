@@ -863,6 +863,42 @@ test("a helper that fails once keeps the offer on the page, which asks again 30 
   }
 });
 
+test("a summary helper that hangs is ended soon and holds up a select no longer", async t => {
+  const {runHelper, helperTimeouts} = require("../../../../client/shared/desktop/settings.cjs");
+  assert.deepEqual(helperTimeouts, {summary: 10000, other: 115000});
+  const hang = [process.execPath, "-e", "process.stdin.resume(); setInterval(() => {}, 1000)"];
+  const {send, open, calls} = await fixture(t, {
+    invoke: input => input.op === "summary" ? runHelper(hang, input, process.env, {summary: 100, other: 60000})
+      : Promise.resolve(input.op === "describe" ? {providers: [{id: "https", mode: "native", fields: [{id: "url"}]}]}
+        : {state: "ready"}),
+  });
+  await send({op: "save", name: "Work", provider: "https", fields: {url: "https://team.example.com"}});
+  const running = await open();
+  calls.length = 0;
+  const started = performance.now();
+  const answers = await Promise.all([running.send({op: "alternatives"}), running.send({op: "select", id: "default"})]);
+  assert.deepEqual(answers, [{error: "unavailable"}, {state: "switching"}]);
+  assert.ok(performance.now() - started < 30000);
+});
+
+test("a catalog too large for one helper request still offers the connections that fit", async t => {
+  const {open, asked, summaries, directory} = await offerFixture(t);
+  const file = await onlyCatalog(directory);
+  const catalog = JSON.parse(await readFile(file, "utf8"));
+  for (let i = 0; i < 1500; i++) {
+    const config = "/home/test/profiles/" + String(i).padStart(16, "0") + "/\u00e9/client.json";
+    catalog.profiles.push({id: "id" + i, name: "SSH " + i, provider: "ssh", mode: "native", fields: {host: "office"}, config});
+    summaries.set(config, sshOriginal);
+  }
+  await writeFile(file, JSON.stringify(catalog));
+  const running = await open();
+  asked.length = 0;
+  const {alternatives} = await running.send({op: "alternatives"});
+  assert.ok(alternatives.length > 500 && alternatives.length < 1500);
+  assert.equal(alternatives[0].id, "default");
+  assert.ok(Buffer.byteLength(JSON.stringify(asked.at(-1))) < 65536);
+});
+
 test("the offer's select sends no credential, runs no helper and leaves the HTTPS profile as it was", async t => {
   // Real profile files, so that "unchanged" is about bytes on disk.
   const home = await mkdtemp(join(tmpdir(), "teamup-offer-"));

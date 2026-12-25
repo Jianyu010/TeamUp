@@ -5,11 +5,17 @@ these classes. Nothing else from the exception leaves this module.
 """
 
 import ssl
+from contextvars import ContextVar
 
 CONNECTION_FAILED = "connection_failed"
 CERTIFICATE_UNTRUSTED = "certificate_untrusted"
 SERVER_UNAVAILABLE = "server_unavailable"
 FAILURES = frozenset({CONNECTION_FAILED, CERTIFICATE_UNTRUSTED, SERVER_UNAVAILABLE})
+
+# How far the last request of the running task got: "waiting" for the Server or
+# "answered". A caller whose own time limit ends several steps at once, some of
+# them local, reads here which kind of step it ended.
+exchange_step: ContextVar[str | None] = ContextVar("exchange_step", default=None)
 
 
 def transport_failure(error: BaseException) -> str:

@@ -42,7 +42,7 @@ from ._console_previews import (
     PreviewScope,
     RoomPreviews,
 )
-from ._failure import CONNECTION_FAILED, FAILURES, direct
+from ._failure import CONNECTION_FAILED, FAILURES, direct, exchange_step
 from ._ipc_operations import OPERATIONS, TASK_FINISH_FIELDS, valid_params
 from ._local import LocalError
 from ._protocol import REQUEST_LIMIT, decode_json, is_integer, is_string, is_uuid
@@ -187,6 +187,7 @@ class ConsoleSession:
         # clock. Per destination, the number of the newest one that the Server answered.
         self._exchanges = count()
         self._answered = {}
+        self._ended_sign_ins = 0
 
     def _note_exchange(self, about, began, error=None, *, timed_out=False):
         """Record how an exchange with the Server at ``about`` ended, for a direct profile only.
@@ -209,6 +210,8 @@ class ConsoleSession:
         ):
             # An answer from the Server, a TeamUp refusal included.
             self._answered[server] = max(began, self._answered.get(server, -1))
+            if len(self._answered) > 8:  # One entry per edited destination; the oldest no longer matters.
+                del self._answered[min(self._answered, key=self._answered.__getitem__)]
             if same and began > newest:
                 self._failure = None
 
@@ -326,6 +329,7 @@ class ConsoleSession:
         self.reader = None
         self._offline_workspace = False
         self._failure = None
+        self._ended_sign_ins += 1
         self.connection = "connecting"
         self._needs_reauthentication = False
         self._view_revision += 1
@@ -371,7 +375,7 @@ class ConsoleSession:
             # The Server this attempt goes to, as the panel names it (#572).
             about, began = self.destination, next(self._exchanges)
             try:
-                async with asyncio.timeout(CONSOLE_LOGIN_SECONDS):
+                async with asyncio.timeout(CONSOLE_LOGIN_SECONDS) as limit:
                     if remember_scope is not None and self.reader is None and self._verify_saved_account:
                         await asyncio.shield(self._probe_saved_account())
                         if self._sign_out_reason:
@@ -384,6 +388,7 @@ class ConsoleSession:
                         if self._current_destination is not None and self._holds_workspace() else {}
                     )
                     began = next(self._exchanges)  # After the account check above, which may have failed.
+                    exchange_step.set(None)
                     authenticated = await self._sign_in(username, password, remember_scope, **pinned)
                     if self.cache is None:
                         reader, authenticated_scope = authenticated
@@ -406,13 +411,17 @@ class ConsoleSession:
                 if failure in FAILURES and direct(about):
                     return {"state": "unavailable", "failure": failure}
                 return {"state": "unavailable"}
-            except TimeoutError as error:
-                # The limit of the whole sign-in. Only a wait for the Server is a
-                # connection failure; a wait for local work says nothing about it.
-                if getattr(error.__cause__, "failure", None) in FAILURES:
+            except TimeoutError:
+                # The limit of the whole sign-in, or a local error of the same type. Only
+                # a wait for the Server is a connection failure: during later local work
+                # the Server has answered, and before the first request it was not asked.
+                step = exchange_step.get() if limit.expired() else None
+                if step == "waiting":
                     self._note_exchange(about, began, timed_out=True)
                     if direct(about) and self.destination == about:
                         return {"state": "unavailable", "failure": CONNECTION_FAILED}
+                elif step == "answered":
+                    self._note_exchange(about, began)
                 return {"state": "unavailable"}
             except ProfileDestinationChanged:
                 # Nothing was sent and nothing is forgotten: the Workspace stays, and
@@ -548,19 +557,25 @@ class ConsoleSession:
         # The saved account belongs to the profile this Client loaded, not to an
         # edited one that the sign-in form already names.
         about, began = self._workspace_destination(), next(self._exchanges)
+        ended = self._ended_sign_ins
+
+        def current():
+            # Once a sign-in ended, a check started for it says nothing on the form.
+            return self.reader is None and self._ended_sign_ins == ended
+
         try:
             async with asyncio.timeout(ACCOUNT_CHECK_SECONDS):
                 await self._verify_saved_account()
         except ClientError as error:
-            if self.reader is None:
+            if current():
                 self._note_exchange(about, began, error)
                 if self._sign_out_reason is None and error.code == "session_revoked":
                     self._end_session("session_revoked")
         except OSError as error:
-            if self.reader is None and isinstance(error, TimeoutError):
+            if current() and isinstance(error, TimeoutError):
                 self._note_exchange(about, began, timed_out=True)
         else:
-            if self.reader is None:
+            if current():
                 self._note_exchange(about, began)
 
     async def _check_account(self, reader):

@@ -9,7 +9,7 @@ from typing import Protocol
 
 import httpx
 
-from ._failure import SERVER_UNAVAILABLE, transport_failure
+from ._failure import SERVER_UNAVAILABLE, exchange_step, transport_failure
 from ._local import LocalError, private_forward_socket
 from ._protocol import decode_json, is_integer, is_secret, is_string
 from .ipc import ClientError, refusal_reason
@@ -384,17 +384,14 @@ class Upstream:
             options["follow_redirects"] = False
         for attempt in range(2):
             self._require_transport(send=send)
+            exchange_step.set("waiting")
             try:
                 response = await client.request(
                     method, f"/v1{path}", headers=headers, params=query, json=body,
                     **options,
                 )
+                exchange_step.set("answered")
                 break
-            except asyncio.CancelledError as exc:
-                # A caller whose own time limit ends this wait can tell that it was
-                # waiting for the Server, and not for something local (#572).
-                exc.failure = transport_failure(exc)  # type: ignore[attr-defined]
-                raise
             except (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError, httpx.ConnectError) as exc:
                 if send:
                     raise (not_sent() if isinstance(exc, httpx.ConnectError)

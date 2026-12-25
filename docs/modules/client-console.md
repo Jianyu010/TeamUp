@@ -1262,9 +1262,10 @@ never get a class from this rule; their codes and states are unchanged.
 | Any other transport exception: name lookup failure, refused or reset connection, connect or read timeout, a response that breaks off or cannot be decoded as HTTP, a TLS handshake that fails for another reason (for example plain HTTP on the port) | `connection_failed` |
 | One of the Console's account checks (4 seconds) reaches its time limit before any answer | `connection_failed` |
 | A whole sign-in (15 seconds) reaches its time limit while it waits for the Server, for example because an answer trickles in | `connection_failed` |
+| A whole sign-in reaches its time limit during local work after the Server answered | no class, and it counts as an answer |
 | An HTTP answer that TeamUp cannot use: a 5xx or 3xx status, an error body that is not TeamUp's, a body that is not a JSON object, a sign-in answer without the expected fields, or a TeamUp code that sign-in does not define with a status other than 401 or 403 | `server_unavailable` |
 | A TeamUp refusal (`unauthorized`, `invalid_request`, `rate_limited` and the other Server codes), including any TeamUp error body with 401 or 403 on a sign-in, such as `forbidden` | no class; its own code. `POST /api/login` answers state `unavailable` without `failure` for a code it has no state for. `session_expired` and `session_revoked` on a sign-in become `unavailable`: a sign-in names no session, so they must not end a saved one |
-| A local failure: profile lock, local storage, a request that waited too long inside the Client for a connection slot, the sign-in time limit during local work, a sign-in that is cancelled | no class |
+| A local failure: profile lock, local storage, a request that waited too long inside the Client for a connection slot, the sign-in time limit before the first request, a sign-in that is cancelled | no class |
 
 A certificate failure is tested first, so it can never be reported as
 `connection_failed`. The class is computed where the transport exception is
@@ -1313,7 +1314,8 @@ they saw before. Which send failures count as `not_sent` or `outcome_unknown`
    counts whatever the state says: `session_expired` or `session_revoked` on a
    sign-in answers `unavailable`, but the Server answered. Any other failure
    without a class leaves it as it is. An account check started for an earlier sign-in
-   neither sets nor removes it. The class is reported for at most 5 minutes
+   neither sets nor removes it, the saved-account check included: after a sign-in
+   ended, the form starts without a class. The class is reported for at most 5 minutes
    after it was recorded, and only while the route reports the destination the
    exchange was about: after a profile edit with no Workspace held, the route
    names the new Server at once and the old Server's class is not shown beside
@@ -1404,7 +1406,11 @@ no connection types (native Windows) gives the same without running the helper.
 Any other failure is an error, so that it is not mistaken for "no saved
 connections": HTTP 503 `unavailable` when the helper cannot be run or its answer
 not read, and HTTP 200 `{"error":"unavailable"}` for any other helper error or
-an answer that is not a list of the requested length. `summary`
+an answer that is not a list of the requested length. Because operations share
+one queue, the bridge ends a `summary` helper after 10 seconds, so that it cannot
+hold up a `select` for as long as a connection test may take. It sends at most
+60,000 bytes of paths, in catalog order after the original configuration, because
+the helper refuses a request over 65,536 bytes; later entries are not offered. `summary`
 expands `~` in each path, as `create` and `setup` do, and answers null for a
 path that is then not absolute. The operation is matched before host actions
 and, like every operation, runs in the bridge's queue and answers `switching`
