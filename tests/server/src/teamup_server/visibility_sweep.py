@@ -105,12 +105,14 @@ def _observed(world: World, token: str, method: str, path: str, body):
 
 
 def answer(world: World, token: str, method: str, path: str, body, room_id: str):
-    """``_observed``, with the room ID the caller sent itself made comparable.
+    """``_observed``, with the room ID the caller sent itself made comparable."""
+    return _comparable(_observed(world, token, method, path, body), room_id)
 
-    Only for a UUID, which occurs nowhere by chance. ``_same`` compares shorter IDs.
-    """
+
+def _comparable(observed: tuple, room_id: str) -> tuple:
+    """Only for a UUID, which occurs nowhere by chance. ``_same`` compares shorter IDs."""
     assert str(UUID(room_id)) == room_id
-    status, headers, content, wrote = _observed(world, token, method, path, body)
+    status, headers, content, wrote = observed
     headers = {name: value.replace(room_id, "<room>") for name, value in headers.items()}
     return status, headers, content.replace(room_id.encode(), b"<room>"), wrote
 
@@ -141,8 +143,42 @@ def _presence(answer_: dict, gone: AbstractSet[str] = frozenset()) -> bytes:
     ]).encode()
 
 
-def sweep(world: World, caller: Member, hidden_room_id: str, ids: dict[str, str]) -> int:
+class Unused:
+    """The answers for one ID that was never used, asked for once per request.
+
+    The nightly matrix compares many hidden rooms with the same unused ID. Its request is
+    then the same to the last byte, sender included, so it is sent once and every hidden
+    room is compared with that answer. ``recheck`` ends the comparison: it sends each
+    shared request again, so an answer that changed in between cannot go unnoticed.
+    """
+
+    def __init__(self, world: World) -> None:
+        self.world = world
+        self.room_id = str(uuid4())
+        self._answers: dict[tuple, tuple] = {}
+        self._shared: set[tuple] = set()
+
+    def observed(self, token: str, method: str, path: str, body) -> tuple:
+        key = (token, method, path, json.dumps(body))
+        if key in self._answers:
+            self._shared.add(key)
+        else:
+            self._answers[key] = _observed(self.world, token, method, path, body)
+        return self._answers[key]
+
+    def recheck(self) -> int:
+        for token, method, path, body in self._shared:
+            now = _observed(self.world, token, method, path, json.loads(body))
+            before = self._answers[token, method, path, body]
+            assert now == before, (method, path, body, before, now)
+        return len(self._shared)
+
+
+def sweep(
+    world: World, caller: Member, hidden_room_id: str, ids: dict[str, str], unused: Unused | None = None
+) -> int:
     """Send every room request for the hidden room and for an unused ID; demand equality."""
+    unused = unused or Unused(world)
     ids = {
         **ids, "self": caller.member_id, "self_owner": caller.account.owner_id or GHOST,
         "self_username": caller.account.username or "nobody",
@@ -167,15 +203,17 @@ def sweep(world: World, caller: Member, hidden_room_id: str, ids: dict[str, str]
         token = caller.account.session if human else caller.token
         member_id = caller.member_id if route in ACCOUNT_SESSION_ROUTES else ids["member_id"]
         for query, body in table[route]:
-            unused = str(uuid4())
             answers = []
-            for room_id in (unused, hidden_room_id):
+            for room_id in (unused.room_id, hidden_room_id):
                 path = template.format(
                     room_id=room_id, task_id=ids["task_id"], member_id=member_id,
                     invitation_id=ids["invitation_id"], proposal_id=ids["proposal_id"],
                     share_id=GHOST,
                 ) + query
-                answers.append(answer(world, token, method, path, body, room_id))
+                answers.append(
+                    _comparable(unused.observed(token, method, path, body), room_id)
+                    if room_id == unused.room_id else answer(world, token, method, path, body, room_id)
+                )
             assert answers[0] == answers[1], (route, query, body, answers)
             status, _, content, _ = answers[1]
             # The request itself is well formed: the answer is about the room, not the body.
@@ -334,12 +372,15 @@ def sweep_commands(world: World, caller: Member, hidden_room_id: str, ids: dict[
     return compared
 
 
-def _same(world: World, token: str, method: str, path, body, values: tuple[str, str]) -> tuple:
+def _same(
+    world: World, token: str, method: str, path, body, values: tuple[str, str], unused_ids: Unused | None = None
+) -> tuple:
     """The answer for ``values[1]``, after checking that ``values[0]`` gets the same one."""
     answers = []
-    for value in values:
-        status, headers, content, wrote = _observed(
-            world, token, method, path(value), body(value) if body else None
+    for number, value in enumerate(values):
+        request = (token, method, path(value), body(value) if body else None)
+        status, headers, content, wrote = (
+            unused_ids.observed(*request) if unused_ids and number == 0 else _observed(world, *request)
         )
         # A heartbeat is stamped with the wall clock, which says nothing of rooms.
         content = re.sub(rb'"observed_at":"[^"]*"', b'"observed_at":"<now>"', content)
@@ -443,7 +484,7 @@ def _human(route: str) -> bool:
 
 def sweep_server_ids(world: World, caller: Member, ids: dict[str, set[int]]) -> int:
     """Event, notice and reminder IDs of hidden rooms, against IDs that were never used."""
-    unused, compared = 2**40, 0
+    unused, compared, answers = 2**40, 0, Unused(world)
     batch = {"binding_epoch": 1, "batch_number": 1, "revision": 1, "action": "reserve"}
     probes = [
         ("events", "GET", "/v1/inbox/{}/completion", None),
@@ -459,12 +500,13 @@ def sweep_server_ids(world: World, caller: Member, ids: dict[str, set[int]]) -> 
     for source, method, path, body in probes:
         for used in ids[source]:
             status, _, content, wrote = _same(
-                world, caller.token, method, path.format, body, (str(unused), str(used))
+                world, caller.token, method, path.format, body, (str(unused), str(used)), answers
             )
             assert _reached(status, content) and status != 200 and not wrote, (
                 path, used, status, content, wrote
             )
             compared += 1
+    answers.recheck()
     return compared
 
 

@@ -19,6 +19,7 @@ import httpx
 import pytest
 
 from tests.server.src.teamup_server.visibility_sweep import (
+    Unused,
     OTHER_ROUTES,
     _same,
     furnish,
@@ -107,6 +108,21 @@ def test_an_echoed_short_id_is_not_taken_for_a_difference(reply) -> None:
 def test_a_real_difference_for_a_short_id_is_found(reply) -> None:
     with pytest.raises(AssertionError):
         _same(_Answers(reply), "t", "GET", lambda v: f"/x/{v}", None, (str(2**40), "1"))
+
+
+def test_an_unused_id_whose_answer_changes_in_between_is_noticed() -> None:
+    """The matrix asks for each unused-ID answer once, and again at the end."""
+    replies = ["gone"]
+    unused = Unused(_Answers(lambda sent: (replies[0], {})))
+    request = ("t", "GET", f"/x/{unused.room_id}", None)
+    first = unused.observed(*request)
+    assert unused.recheck() == 0  # compared once, so there is nothing to ask again
+    assert unused.observed(*request) == first
+    assert unused.recheck() == 1
+    assert unused.observed("other", *request[1:]) == first  # asked for each sender
+    replies[0] = "found"
+    with pytest.raises(AssertionError):
+        unused.recheck()
 
 
 def test_never_listed_account_cannot_tell_a_hidden_room_from_a_missing_one(cast) -> None:
