@@ -156,21 +156,22 @@ async function findsAProfileCreatedElsewhere(t, name, platform, replacements) {
 }
 
 // The renderer gives a read up after 6.5 seconds and asks again 5 seconds later:
-// where every launch takes 8 seconds, the first answer must still be there.
-async function slowAnswerServesTheNextPoll(t, name, platform, replacements) {
+// where every launch takes 8 seconds, the first answer must still be there. An
+// answer the read may just have missed is kept too, one it surely got is not.
+async function slowAnswerServesTheNextPoll(t, took, kept, name, platform, replacements) {
   const held = [];
   const run = await start(t, name, platform, replacements, held);
   while (!held.length) await new Promise(done => setImmediate(done));
-  run.now += 8000;
+  run.now += took;
   held[0]({stdout: setupAnswer});
   run.hold = null;
   await new Promise(done => setImmediate(done));
-  run.now += 3500;
+  run.now += kept - 1;
   assert.equal((await (await run.send("/api/connection")).json()).state, "setup_required");
   assert.equal(run.launches, 1);
   // It is not kept for good.
   run.published = true;
-  run.now += 6500;
+  run.now += 1;
   assert.notEqual((await (await run.send("/api/connection")).json()).state, "setup_required");
   assert.equal(run.launches, 2);
 }
@@ -256,8 +257,10 @@ const macos = ({load, launch, helper, directory}) => ({
 for (const [label, ...host] of [["WSL", "windows-wsl", "win32", wsl], ["macOS", "macos", "darwin", macos]]) {
   test(`the ${label} host finds a profile created elsewhere without a launch for every read`,
     t => findsAProfileCreatedElsewhere(t, ...host));
-  test(`the ${label} host keeps a setup answer that came too late for the read that asked`,
-    t => slowAnswerServesTheNextPoll(t, ...host));
+  for (const [took, kept] of [[5900, 1000], [6500, 10000], [8000, 10000]]) {
+    test(`the ${label} host keeps the setup answer of a launch of ${took} ms for ${kept} ms`,
+      t => slowAnswerServesTheNextPoll(t, took, kept, ...host));
+  }
   test(`the ${label} host asks the launcher at once after profile_exists`,
     t => profileExistsAsksAgain(t, ...host));
   test(`the ${label} host starts the launcher once for the requests of a failed attempt`,
