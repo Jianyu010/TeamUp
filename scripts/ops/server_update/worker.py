@@ -389,6 +389,7 @@ class Worker:
                 )
                 self.host.arm_recovery_guard(job)
                 self.host.stop()
+                self._remember_ledgers(job, set())  # what it decided until it was stopped
                 if restore:
                     self.host.restore_recovery_snapshot(job)
                 self.host.switch(previous)
@@ -412,6 +413,8 @@ class Worker:
                 job["job_id"],
                 type(exc).__name__,
             )
+            if isinstance(exc, reconciliation.Shortened):
+                LOGGER.error("%s, then use restore-by-hand", exc)
             if isinstance(exc, reconciliation.Undecided):
                 LOGGER.error("%s Use restore-by-hand with --ledger or --no-ledger", exc)
             self._terminal(job, "rollback_failed", job["failure"] or failure)
@@ -422,8 +425,12 @@ class Worker:
         seen = list(job.get("ledgers_seen", []))
         paths = {entry["path"] for entry in seen}
         new = [entry for path in ledgers if (entry := reconciliation.describe(path))["path"] not in paths]
-        if new:
-            self._save(job, ledgers_seen=[*seen, *new])
+        seen = [reconciliation.refresh(entry) for entry in seen] + new
+        changes = {"ledgers_seen": seen} if seen else {}
+        if "ledger" in job:
+            changes["ledger"] = reconciliation.refresh(job["ledger"])
+        if any(job.get(key) != value for key, value in changes.items()):
+            self._save(job, **changes)
 
     def _is_reconciled(self, job: dict) -> bool:
         """Whether the previous release may start on the database that is in place."""
@@ -483,11 +490,13 @@ class Worker:
             raise ValueError("the previous Server release has not been recovered")
         directory = self.config.state_dir / job["job_id"]
         restored = self.host.has_restored_database(job)
-        split = split_sets(directory, self.config.database, restored=restored)
+        # Somebody else may have put this database beside sidecars of the candidate.
+        known = restored or job.get("restore_database") is False
+        split = split_sets(directory, self.config.database, restored=restored, live_known=known)
         if split.alone and not files_checked:
-            describe_split(split, directory, report)
+            describe_split(split, directory, self.config.database, report)
             raise ValueError(
-                "there are database files apart from their main file. The recovery is not"
+                "there are database files not known to be with their main file. The recovery is not"
                 " acknowledged. After the check, run this again with --files-checked"
             )
         self._save(job, operator_recovered=True)

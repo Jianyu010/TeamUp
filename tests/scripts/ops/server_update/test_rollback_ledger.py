@@ -1,5 +1,6 @@
 """A rollback replays the reconciliation ledger before the previous release starts."""
 
+import hashlib
 import json
 import os
 import random
@@ -96,14 +97,18 @@ class Installation:
         start = folder / "start.py"
         start.write_text(
             "import subprocess, sys\nfrom pathlib import Path\n"
+            f"if Path({str(self.pid)!r}).exists(): raise SystemExit(0)\n"  # like systemctl
             f"if Path({str(self.guard)!r}).exists(): raise SystemExit(0)\n"
-            f"options = {options!r}[Path({str(self.current)!r}).resolve().name]\n"
+            f"release = Path({str(self.current)!r}).resolve()\n"
+            f"options = {options!r}[release.name]\n"
             f"argv = [{str(self.current / '.venv/bin/teamup-server')!r}, *{arguments!r}, *options]\n"
             "process = subprocess.Popen(argv, start_new_session=True, stdout=subprocess.DEVNULL,"
             " stderr=subprocess.DEVNULL)\n"
             f"Path({str(self.pid)!r}).write_text(str(process.pid))\n"
             # Only Linux has /proc, and only Linux is supported; elsewhere this stands for it.
             f"entry = Path({str(self.processes)!r}, str(process.pid))\nentry.mkdir()\n"
+            # The entry point has replaced itself with the interpreter of its release.
+            f"argv[:1] = [{sys.executable!r}, str(release / '.venv/bin/script/teamup-server')]\n"
             "(entry / 'cmdline').write_text(''.join(word + '\\0' for word in argv))\n"
         )
         stop = folder / "stop.py"
@@ -326,6 +331,98 @@ def test_what_the_candidate_ran_with_survives_its_stop(every_case, monkeypatch, 
         "other ledger", "wrong ledger first",
     )
     every_case(check, count=6, case=names)
+
+
+def test_a_previous_release_that_was_started_is_not_the_candidate(tmp_path, monkeypatch):
+    """Real Servers. The worker was killed right after the start; that release has no ledger."""
+    site = Installation(tmp_path, ledger=True, prior="none")
+    site.start()
+    try:
+        worker = site.worker(monkeypatch)
+        start, starts = worker.host.start, []
+
+        def killed():
+            start()
+            starts.append(True)
+            if len(starts) == 2:
+                raise Interrupted
+
+        monkeypatch.setattr(worker.host, "start", killed)
+        with pytest.raises(Interrupted):
+            worker.run_pending()
+        assert site.current.resolve().name == "prior"
+        worker = worker_module.Worker(site.config, architecture="arm64")
+        monkeypatch.setattr(worker.host, "finish", lambda *_: None)
+        monkeypatch.setattr(worker.host, "stop", lambda: pytest.fail("stopped a healthy release"))
+        worker.run_pending()
+        assert worker.jobs.load()["state"] == "rolled_back"
+        assert site.login("operator") == 200
+        assert site.login("removed") == 401, "a removed account is let in"
+    finally:
+        site.stop()
+
+
+def test_a_ledger_that_was_emptied_does_not_let_a_removed_account_in(every_case, monkeypatch):
+    """Real Servers. Its original is put back, and restore-by-hand goes on with it."""
+
+    def check(folder, when):
+        site = Installation(folder, ledger=True)
+        site.start()
+        try:
+            worker = site.worker(monkeypatch)
+            stop, replay = worker.host.stop, reconciliation.replay
+            content = []
+
+            def empty():
+                if site.ledger.stat().st_size:
+                    content.append(site.ledger.read_bytes())
+                    site.ledger.write_bytes(b"")
+
+            def stopped():
+                if when == "before the stop":
+                    empty()
+                stop()
+
+            def replayed(*arguments):
+                if when == "before the replay":
+                    empty()
+                return replay(*arguments)
+
+            restore = worker.host.restore_recovery_snapshot
+
+            def restored(job):
+                if when == "after the stop":
+                    empty()
+                restore(job)
+
+            monkeypatch.setattr(worker.host, "stop", stopped)
+            monkeypatch.setattr(worker.host, "restore_recovery_snapshot", restored)
+            with monkeypatch.context() as patch:
+                patch.setattr(reconciliation, "replay", replayed)
+                worker.run_pending()
+            assert content
+            assert worker.jobs.load()["state"] == "rollback_failed"
+            assert site.guard.exists() and worker.host.is_down()
+            for options in ({}, {"ledger": site.ledger}):
+                with pytest.raises(ValueError, match="no longer begins with what it held"):
+                    ManualRecovery(site.config, lambda _: None).run(apply=True, **options)
+            assert site.guard.exists()
+            site.ledger.write_bytes(content[0])
+            ManualRecovery(site.config, lambda _: None).run(apply=True)
+            site.start()
+            assert site.login("operator") == 200
+            assert site.login("removed") == 401, "a removed account is let in"
+        finally:
+            site.stop()
+
+    every_case(
+        check, count=3, when=("before the stop", "after the stop", "before the replay"),
+    )
+
+
+def _held(content):
+    content = content[: content.rfind(b"\n") + 1]
+    return {"length": len(content), "sha256": hashlib.sha256(content).hexdigest()}
 
 
 def _process(folder, number, argv, *, cwd=None):
@@ -590,6 +687,7 @@ def test_an_update_does_not_start_when_its_rollback_could_not_be_safe(every_case
                 assert host.find_ledger(job) == {
                     "path": None if without else str(ledger), "found": not without,
                     "source": expected,
+                    **({} if without else {"held": _held(ledger.read_bytes())}),
                 }
                 return
             worker.host.stop = worker.host.stage = lambda *_: pytest.fail("went on")
@@ -662,9 +760,9 @@ def test_the_worker_configuration_and_the_ledger(every_case):
     every_case(check, count=7, case=names)
 
 
-LEDGER = b"+ledger"
-GROWN = b"+ledger+more"
-OTHER = b"+other"
+LEDGER = b"+ledger\n"
+GROWN = b"+ledger\n+more\n"
+OTHER = b"+other\n"
 NEWER = b"+newer"
 
 
@@ -814,7 +912,7 @@ class Replay:
         """Every content that only one file has, and that no snapshot can replace."""
         paths = [*self.site.live.parent.glob("live.db*"), *self.site.directory.rglob("*")]
         contents = {
-            path.read_bytes().replace(GROWN, b"").replace(LEDGER, b"").replace(b"+more", b"")
+            path.read_bytes().replace(GROWN, b"").replace(LEDGER, b"").replace(b"+more\n", b"")
             .replace(OTHER, b"") for path in paths
             if path.is_file() and not path.name.startswith(("restore", "reconcil"))
         }
@@ -978,6 +1076,152 @@ def test_no_state_starts_the_previous_release_without_the_ledger(every_case, mon
     for state in ("same", "grown", "wrong before", "seen"):
         assert "done" in ended["command"][state]
     assert ended["command"]["two"] == ended["command"]["no longer"] == {"refused"}
+
+
+def test_what_changes_during_a_rollback_never_starts_a_release_without_decisions(
+    every_case, monkeypatch
+):
+    """Another program writes the live database, or the ledger loses something, at every step."""
+    ends = []
+
+    def check(folder, event, wal):
+        site = Replay(folder)
+        monkeypatch.setattr(reconciliation, "PROCESSES", site.processes)
+        moment, total = 0, 1
+        while moment <= total:
+            site.build(_state(wal=wal, phase="switching"))
+            job = site.site.saved()
+            job["ledger"] = reconciliation.describe(site.ledger.resolve())
+            count, done = [0], []
+
+            def happen(site=site, done=done):
+                live = site.site.live
+                if event != "writes":
+                    changed = {"emptied": b"", "cut": LEDGER[:-1], "changed": b"-ledger"}
+                    if event == "gone":
+                        site.ledger.unlink()
+                    else:
+                        site.ledger.write_bytes(changed[event])
+                    done.append(site.site.guard.exists())
+                elif live.exists() and not live.read_bytes().startswith(site.snapshot):
+                    Path(f"{live}-wal").write_bytes(b"late")
+                    done.append(site.site.guard.exists())
+
+            def step(count=count, moment=moment, happen=happen):
+                count[0] += 1
+                if count[0] == moment:
+                    happen()
+
+            def patched(real, step=step):
+                def change(*arguments, **options):
+                    real(*arguments, **options)
+                    step()
+
+                return change
+
+            worker = site.worker()
+            worker.host.start = worker.host.finish = lambda *_: None
+            worker.host.verify = lambda _: None
+            worker.jobs.save({**job, "state": "restarting"})
+            with monkeypatch.context() as patch:
+                for name in ("replace", "link", "unlink", "rename"):
+                    patch.setattr(os, name, patched(getattr(os, name)))
+                site.stop = step
+                worker.run_pending()
+                site.stop = lambda: None
+            state, live = worker.jobs.load()["state"], site.site.live
+            note = f"{event} after step {moment} of {total}"
+            if state == "rolled_back":
+                assert not _missing(live.read_bytes(), LEDGER), note
+                assert not Path(f"{live}-wal").exists(), note
+            else:
+                assert (state, site.site.guard.exists()) == ("rollback_failed", True), note
+                assert not (live.exists() and Path(f"{live}-wal").exists()
+                            and live.read_bytes().startswith(site.snapshot)), note
+            if moment == 0:
+                assert state == "rolled_back"
+                total = count[0]
+            elif done:
+                ends.append((event, state))
+            moment += 1
+
+    events = ("writes", "emptied", "cut", "changed", "gone")
+    every_case(check, count=10, event=events, wal=(True, False))
+    for event in events:
+        assert ends.count((event, "rollback_failed")) > 4, ends
+
+
+def test_a_write_during_the_preparation_is_refused_before_any_change(every_case):
+    """While the snapshot is copied, or while the ledger is replayed in the copy."""
+
+    def check(folder, by, during):
+        site = Replay(folder)
+        site.build(_state(wal=False))
+        wal = Path(f"{site.site.live}-wal")
+
+        def write():
+            if Path(f"{site.fresh}-wal").exists() == (during == "replay"):
+                wal.write_bytes(b"late")
+
+        site.stop = write
+        with pytest.raises(ValueError, match="changed during recovery|is writing to the live"):
+            if by == "command":
+                site.recover()
+            else:
+                site.worker().host.restore_recovery_snapshot(site.site.saved())
+        assert (site.site.live.read_bytes(), wal.read_bytes()) == (b"candidate", b"late")
+        assert not site.site.displaced.exists()
+
+    every_case(check, count=4, by=("command", "worker"), during=("copy", "replay"))
+
+
+def test_which_release_a_process_belongs_to(every_case, monkeypatch):
+    def check(folder, case):
+        program, version, candidate, counted = {
+            "previous by path": ("prior", None, False, False),
+            "previous by path, not current": ("prior", "1.2.3.dev4", True, False),
+            "candidate by path": ("next", "1.2.3.dev3", False, True),
+            "previous by version": ("current", "1.2.3.dev3", False, False),
+            "candidate by version": ("current", "1.2.3.dev4", False, True),
+            "candidate, wrong version": ("current", "1.2.3.dev3", True, True),
+            "unknown": ("current", None, False, True),
+        }[case]
+        site = Replay(folder)
+        monkeypatch.setattr(reconciliation, "PROCESSES", site.processes)
+        site.site.config = replace(site.site.config, health_timeout_seconds=1)
+        root = site.site.config.install_root
+        release = root / ("current" if program == "current" else f"releases/{program}")
+        argv = [release / ".venv/bin/python", root / "current/.venv/bin/teamup-server"]
+        _process(site.processes, 7, [*argv, "--db", site.site.live, OPTION, site.ledger])
+        host = site.worker().host
+        answers = iter([None])  # it was started a moment ago
+        host.version = lambda: next(answers, version)
+        job = {**site.site.job, "ledger": {"path": None, "found": False}}
+        found = host.ledgers_in_use(job, candidate=candidate)
+        assert found == ({site.ledger.resolve()} if counted else set())
+        # An older worker did not record what the previous release runs with.
+        del job["ledger"]
+        assert host.ledgers_in_use(job, candidate=candidate) == {site.ledger.resolve()}
+
+    names = (
+        "previous by path", "previous by path, not current", "candidate by path",
+        "previous by version", "candidate by version", "candidate, wrong version", "unknown",
+    )
+    every_case(check, count=7, case=names)
+
+
+def test_a_copy_of_a_lost_ledger_can_be_named(tmp_path):
+    site = Replay(tmp_path)
+    site.build(_state(wal=False))
+    job = {**site.site.saved(), "ledger": reconciliation.describe(site.ledger.resolve())}
+    site.site.worker().jobs.save(job)
+    copy = tmp_path / "copy.jsonl"
+    shutil.copyfile(site.ledger, copy)
+    site.ledger.write_bytes(b"")
+    with pytest.raises(ValueError, match="no longer begins"):
+        site.recover()
+    site.recover(ledger=copy)
+    assert LEDGER in site.site.live.read_bytes()
 
 
 def _state(**changes):
@@ -1201,7 +1445,7 @@ def test_which_ledger_a_recovery_uses(every_case, monkeypatch):
         job.pop("ledger")
         if known is not None:
             job["ledger"] = known
-        argv = ["teamup-server", "--db", site.site.live]
+        argv = [site.site.candidate / ".venv/bin/teamup-server", "--db", site.site.live]
         if case in ("seen", "new in the candidate", "two"):
             _process(folder / "proc", 5, [*argv, "--reconciliation-ledger", ledger])
         elif case == "seen none":

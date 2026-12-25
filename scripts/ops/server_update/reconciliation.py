@@ -79,8 +79,25 @@ def _same_file(path: Path, database: Path) -> bool:
         return False
 
 
-def running_ledgers(database: Path) -> dict[Path | None, set[int]]:
+def release_of(program: list[str], releases: tuple[Path, ...]) -> Path | None:
+    """The release directory that the words of a program name.
+
+    ``current`` does not tell: it may point to another release since the start.
+    """
+    for word in program:
+        for part in (Path(word), *Path(word).parents):
+            place = Path(os.path.realpath(part.parent)) / part.name
+            if part.is_absolute() and place in releases:
+                return place
+    return None
+
+
+def running_ledgers(
+    database: Path, is_counted: Callable[[list[str]], bool] = lambda _: True
+) -> dict[Path | None, set[int]]:
     """The ledger of each running Server of this database, with the owners of the processes.
+
+    ``is_counted`` gets the program, without the options that follow it.
 
     The command line of the process is what the service really started. ``None``
     stands for no ledger.
@@ -106,6 +123,8 @@ def running_ledgers(database: Path) -> dict[Path | None, set[int]]:
                 return path if path.is_absolute() else Path(os.readlink(process / "cwd")) / path
 
             if not _same_file(absolute(options.db), database):
+                continue
+            if not is_counted(argv[: len(argv) - len(serving)]):
                 continue
             ledger = options.reconciliation_ledger
             path = None if ledger is None else Path(os.path.realpath(absolute(ledger)))
@@ -235,7 +254,58 @@ def describe(ledger: Path | None) -> dict:
     """The Server creates the file with the first decision, so it can be absent."""
     if ledger is None:
         return {"path": None, "found": False}
-    return {"path": str(ledger), "found": entry_mode(ledger) is not None}
+    known = {"path": str(ledger), "found": entry_mode(ledger) is not None}
+    if known["found"]:
+        try:
+            known["held"] = _held(ledger)
+        except OSError as error:  # a replay will fail; the path must not get lost for this
+            LOGGER.warning("The reconciliation ledger %s could not be read: %s", ledger, error)
+    return known
+
+
+def _held(ledger: Path, length: int | None = None) -> dict:
+    """The first bytes, or every whole line: a torn last one is no decision, and may be removed."""
+    if length is None:
+        length = 0
+        with ledger.open("rb") as file:
+            for line in file:
+                length += len(line) if line.endswith(b"\n") else 0
+    read = identity(ledger, length)
+    return {"length": read["length"], "sha256": read["sha256"]}
+
+
+def keeps(entry: dict) -> bool:
+    """Whether the ledger still begins with what was seen in it."""
+    if "held" not in entry:
+        return True
+    try:
+        return _held(Path(entry["path"]), entry["held"]["length"]) == entry["held"]
+    except FileNotFoundError:
+        return False
+
+
+def refresh(entry: dict) -> dict:
+    """Also what the ledger has got since; one that has lost something stays as it was seen."""
+    if entry["path"] is None:
+        return entry
+    now = describe(Path(entry["path"]))
+    try:
+        return {**entry, **now} if "held" in now and keeps(entry) else entry
+    except OSError:
+        return entry
+
+
+class Shortened(ValueError):
+    """The ledger has lost decisions that it held."""
+
+
+def check_kept(job: dict, ledger: Path) -> None:
+    known = [*([job["ledger"]] if "ledger" in job else []), *job.get("ledgers_seen", [])]
+    if not all(keeps(entry) for entry in known if entry["path"] == str(ledger)):
+        raise Shortened(
+            f"the reconciliation ledger {ledger} no longer begins with what it held during the"
+            " update. Put the original file back"
+        )
 
 
 def to_replay(job: dict) -> Path | None:
@@ -244,6 +314,7 @@ def to_replay(job: dict) -> Path | None:
     if known["path"] is None:
         return None
     ledger = Path(known["path"])
+    check_kept(job, ledger)
     # A file that is gone is no reason to go on: the release refuses it.
     return None if not known["found"] and entry_mode(ledger) is None else ledger
 

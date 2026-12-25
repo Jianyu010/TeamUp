@@ -72,6 +72,10 @@ These refusals come while the Server still runs, and it keeps running. The journ
 - The two releases used different ledgers, or the new one ran without: `rollback_failed`. The journal and `restore-by-hand` name both, and `restore-by-hand` goes on only with `--ledger` or `--no-ledger`. Decisions since the update are in the ledger of the new release. The last ledger that you name counts. What a release without a ledger decided is only in its own database, which is among the displaced files; compare it and repeat those decisions.
 - A recorded ledger is gone, or no source gives an answer for an older job: `rollback_failed`.
 
+**Which release runs.** After a restart the worker can find the previous release running, because it was killed right after it had started it. That Server is not the candidate, and its ledger says nothing about the candidate. The worker tells the two apart by the release directory in the command line of the process. If it is not there, and `current` points to the previous release, the version that the Server reports decides; the worker waits up to `health_timeout_seconds` for it. A Server that remains unknown counts as the candidate, so its ledger is not missed.
+
+**The ledger must keep what it held.** The ledger only grows. The worker stores the length and the digest of its whole lines in the job: before the update, when it sees the candidate, and once more before and after it stops the candidate. A replay needs a ledger that still begins with that content. If it is empty, shorter, changed or gone, the result is `rollback_failed` and the guard stays. Put the original file back and use `restore-by-hand`, which makes the same check. A copy of the ledger in another place can be named with `--ledger`. It is not checked, so make sure that it is complete.
+
 Change the option of the service only between updates.
 
 **Smoke check.** The candidate's smoke check runs on a disposable database and never gets the ledger. The worker does not start with a configuration whose `smoke_args` name it.
@@ -121,7 +125,7 @@ Set `TEAMUP_SERVER_UPDATE_SOCKET` in the application unit to the worker's config
    - **Known defect.** A removed member may still be recorded as the leader of a room ([#836](https://github.com/Jianyu010/TeamUp/issues/836); not reproduced).
 
    Then start the application service and check that it reports the previous version.
-5. Acknowledge the recovery, then start the worker. The acknowledgment checks that the `current` symlink and the live version match the job's prior release, and it preserves the original receipt. It refuses while a `-wal` or `-journal` file with content has no main file beside it, also if you restored the database without `restore-by-hand`. It names these files; **Sidecars without their main file** below describes the check.
+5. Acknowledge the recovery, then start the worker. The acknowledgment checks that the `current` symlink and the live version match the job's prior release, and it preserves the original receipt. It refuses while a `-wal` or `-journal` file with content is not known to be beside its own main file, also if you restored the database without `restore-by-hand`. It names these files; **Sidecars without their main file** below describes the check.
 
    ```sh
    python3 -m scripts.ops.server_update acknowledge-recovery --config /absolute/config.json
@@ -144,9 +148,14 @@ Live sidecars with content but without a live main file are set aside in the sam
 
 Sidecars that were displaced without a main file stay under their displaced name, and no main file is put next to them. A live main file found then goes to `set-aside-<n>`. It can be a new database of another program. It can also be the candidate's, if a worker from before [#844](https://github.com/Jianyu010/TeamUp/issues/844) stopped during its restore, because that worker moved the sidecars first. Nothing in the files shows which.
 
-**Sidecars without their main file.** Every `-wal` or `-journal` file with content whose main database file is not beside it is unresolved, wherever it lies: at the live place, displaced, in `set-aside-<n>`, or in a directory that you made in the job directory. It can hold the last writes of the candidate. Every run of the command names these files with their full paths, also a dry run and a run after the recovery is prepared. It then does not say where the candidate's writes are, because nothing shows it. An ordinary recovery leaves no such file.
+**Sidecars without their main file.** Every `-wal` or `-journal` file with content that is not known to be beside its own main database file is unresolved, wherever it lies: at the live place, displaced, in `set-aside-<n>`, or in a directory that you made in the job directory. It can hold the last writes of the candidate. Every run of the command names these files with their full paths, also a dry run and a run after the recovery is prepared. It then does not say where the candidate's writes are, because nothing shows it. An ordinary recovery leaves no such file.
 
-Every main file in another place can be the one that they belong to: the displaced one, one that was set aside, any other `.sqlite3` file in the job directory, and the live one unless `restored-file` records that this job restored it. The snapshot and the copies made from it are not. A main file outside the job directory is not found; the command says when it found none.
+A main file of the same name beside it is not enough. It counts as the sidecar's own only if all of these hold:
+
+- It is not empty and begins like an SQLite database. For a WAL, it is also in WAL mode and has the page size that the WAL states.
+- The two are known to have stood together. When the worker or the command moves a set, it first writes the inode numbers of the main file and of each sidecar to a `.set` file: `displaced.set` in the job directory, or `database.set` in `set-aside-<n>`. A pair without such a line, such as one that you put together or one that a worker without this record displaced, is unresolved. At the live place there is no such line. Before the restore the command takes the live files as one set. `acknowledge-recovery` does so only if `restored-file` records the live main file or the job records that the candidate never ran on the database.
+
+Every main file in another place can be the one that they belong to: the displaced one, one that was set aside, any other file in the job directory that ends in `.sqlite3` or begins like an SQLite database, and the live one unless `restored-file` records that this job restored it. The snapshot, the copies made from it and empty files are not. A main file outside the job directory is not found. When the command finds none, it says where it looked and for what.
 
 Do not delete any of these files, and do not open one alone: the main file alone can look complete without the last writes. For each pair the command prints a check to copy into a shell. The check copies the main file twice, once alone and once together with the sidecars, into a new private directory `check.<random>` in the job directory. It needs free space for these copies. It prints whether each copy passes SQLite's integrity check, the tables in which the number of rows differs, and the time of the last message in each copy. A missing or empty copy is reported and never created.
 
@@ -154,7 +163,7 @@ The check cannot prove that the files belong together. Files that do not can als
 
 While such files exist, `acknowledge-recovery` prints the same text and refuses. After the check, run it with `--files-checked`. `restore-by-hand` refuses an acknowledged recovery, so it does not name the files after that.
 
-At no moment, also not after a stop, does the restored database stand next to a sidecar that was there before it.
+**A program that writes during the restore.** The restore looks at all live and displaced files before it prepares `restore.sqlite3`, so that a refusal costs no copy, and again after that, directly before the first change. If a file appeared, disappeared or changed in between, it refuses with "live database changed during recovery". The command does the same around its own preparation. Directly before the restored database is put in place, the live place is checked once more: its main file must be the unchanged one that was found, or none if there was none, and no sidecar with content may be there. So the restored database does not get a sidecar that was there before it, also not after a stop. What the program wrote stays where it is, and the next run of the command sets it aside.
 
 A `restore.sqlite3` that is not the verified snapshot is replaced by a new one.
 
@@ -188,6 +197,7 @@ A restored database counts as unchanged when its pages equal those of the snapsh
 
 - While the live and the displaced main file are one file, a program that writes to the live database can damage the candidate's set. This lasts from the first step of a restore until the restored database is in place, or until this command has moved or removed the live name.
 - If the candidate had closed the database cleanly, a program that wrote to it before the restored database was in place cannot be told from the candidate. Its writes are in the same set.
+- Between the last check of the live place and the move that puts the restored database there is a moment in which a program can still write. The place is checked again directly after the move, and the restore then fails instead of going on. Whether the program wrote before or after the move is not known.
 - A program that keeps an old file open can go on writing to it. Those writes are lost, or damage the set that has the file now.
 - A file that replaced the restored database can by chance have the recorded inode number, if the restored one was deleted before. The command then keeps it as the restored database.
 

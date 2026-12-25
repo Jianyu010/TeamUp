@@ -9,28 +9,33 @@ from pathlib import Path
 
 from scripts.ops.snapshot_sqlite import entry_mode
 
-from .host import has_content
+from .host import has_content, is_recorded_set
 
 WRITES = ("-wal", "-journal")
 MAIN = "database.sqlite3"
 PARTIAL = "aside.partial"
 _FROM_SNAPSHOT = ("quiesced.sqlite3", "restore.sqlite3", "restore.partial.sqlite3")
+_MAGIC = b"SQLite format 3\0"
+_WAL_MAGIC = (b"\x37\x7f\x06\x82", b"\x37\x7f\x06\x83")
 _COMPARE = Path(__file__).with_name("compare_copies.py")
 
 
 @dataclass(frozen=True)
 class Split:
-    """Sidecars with content that have no main file beside them, one tuple for each place."""
+    """Sidecars with content and no main file known to be theirs, one tuple for each place."""
 
     alone: tuple[tuple[Path, ...], ...]
     mains: tuple[Path, ...]
 
 
-def split_sets(directory: Path, live: Path, *, restored: bool) -> Split:
+def split_sets(
+    directory: Path, live: Path, *, restored: bool, live_known: bool = True
+) -> Split:
     """Look at every file of the job and at the live place, whatever left it there.
 
     Each main file of another place is a candidate, except those that the recovery
-    made from the snapshot. ``restored`` says that the live one is such a file.
+    made from the snapshot. ``restored`` says that the live one is such a file, and
+    ``live_known`` that nobody else can have put it beside the live sidecars.
     """
     files = _files(directory)
     sidecars = [Path(f"{live}{suffix}") for suffix in WRITES]
@@ -38,11 +43,22 @@ def split_sets(directory: Path, live: Path, *, restored: bool) -> Split:
     alone: dict[str, list[Path]] = {}
     for path in sidecars:
         main = str(path).rpartition("-")[0]
-        if entry_mode(Path(main)) is None and has_content(path) and not _is_copy(path, directory, live):
+        if not has_content(path) or _is_copy(path, directory, live):
+            continue
+        beside = Path(main)
+        if beside == live:
+            known = live_known
+        elif beside == directory / PARTIAL / MAIN:
+            known = True  # copied while its original stood beside this main file
+        else:
+            known = entry_mode(beside) is not None and is_recorded_set(
+                beside, path.name.removeprefix(beside.name)
+            )
+        if not known or not _fits(beside, path):
             alone.setdefault(main, []).append(path)
     mains: dict[tuple[int, int], Path] = {}
     for path in [*files, *([] if restored else [live])]:
-        if (path == live or path.suffix == ".sqlite3") and entry_mode(path) is not None:
+        if has_content(path) and (path == live or _is_main(path)):
             entry = path.lstat()  # one file can have a live and a displaced name
             mains.setdefault((entry.st_dev, entry.st_ino), path)
     return Split(tuple(map(tuple, alone.values())), tuple(mains.values()) if alone else ())
@@ -63,6 +79,31 @@ def _files(directory: Path) -> list[Path]:
         folders.sort()
         found += [Path(place, name) for name in sorted(names)]
     return found
+
+
+def _is_main(path: Path) -> bool:
+    if path.suffix == ".sqlite3":
+        return True
+    with path.open("rb") as file:
+        return file.read(len(_MAGIC)) == _MAGIC
+
+
+def _fits(main: Path, sidecar: Path) -> bool:
+    """Whether a main file is there and nothing in the two files speaks against it."""
+    if not has_content(main):
+        return False
+    with main.open("rb") as file:
+        header = file.read(100)
+    with sidecar.open("rb") as file:
+        start = file.read(32)
+    if len(header) < 100 or not header.startswith(_MAGIC):
+        return False
+    if start[:4] not in _WAL_MAGIC:
+        return True
+    if header[18:20] != b"\2\2":  # a database that is not in WAL mode
+        return False
+    size = int.from_bytes(header[16:18], "big")
+    return int.from_bytes(start[8:12], "big") == (65536 if size == 1 else size)
 
 
 def _is_copy(path: Path, directory: Path, live: Path) -> bool:
@@ -86,14 +127,19 @@ def is_beginning(copy: Path, original: Path) -> bool:
     return True
 
 
-def describe_split(split: Split, directory: Path, report: Callable[[str], None]) -> None:
+def describe_split(
+    split: Split, directory: Path, live: Path, report: Callable[[str], None]
+) -> None:
     for sidecars in split.alone:
         names = ", ".join(map(str, sidecars))
-        report(f"Without a main database file beside them: {names}")
+        report(f"Not known to belong to a main database file beside them: {names}")
         report("They can hold the last writes of the candidate or of another program. Keep them.")
         if not split.mains:
             report(
-                "There is no main file here that they can belong to. If you moved one away, copy"
+                f"No main file was found that they can belong to. Looked at {live} and for files in"
+                f" {directory} that end in .sqlite3 or begin like an SQLite database."
+                " Empty files do not count, nor does what was made from the snapshot."
+                " If you moved one away, copy"
                 " it and them to a new directory, under matching names, and look at the copies."
                 " After that, acknowledge-recovery needs --files-checked."
             )

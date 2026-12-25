@@ -20,6 +20,7 @@ from .host import (
     fsync_directory,
     has_content,
     is_snapshot,
+    record_set,
 )
 from .split_sets import (
     MAIN,
@@ -154,17 +155,14 @@ class ManualRecovery:
         # Without a live database there is still something to restore.
         ready = job["phase"] == "recovery_ready" and files.live
         self._describe(files, split)
-        describe_split(split, self.directory, self.report)
+        describe_split(split, self.directory, self.live, self.report)
         described = self._describe_checks(None)
         if not self.host.is_down():
             raise ValueError("the application service is listening. Stop it first")
         self.host.check_guard_owner(job)
         restore = self._must_restore(ready=ready)
         if restore and self.undecided is not None:
-            raise ValueError(
-                f"{self.undecided} Look at the start command of the service. Add --ledger with the path"
-                " after --reconciliation-ledger there, or --no-ledger if it has no such option"
-            )
+            raise ValueError(self.undecided)
         if not restore:
             self.ledger = None
         if not self._is_reconciled():
@@ -196,7 +194,8 @@ class ManualRecovery:
         self.host.release_recovery_guard(job)
         LOGGER.info("Recovery of server update %s is prepared", job["job_id"])
         if (left := self._split_sets()) != split:
-            describe_split(left, self.directory, self.report)  # the files have other paths now
+            # The files have other paths now.
+            describe_split(left, self.directory, self.live, self.report)
         if kept:
             change = "got the ledger's decisions" if replayed else "was not changed"
             self.report(f"The live database {change}. It keeps its newer writes.")
@@ -219,12 +218,22 @@ class ManualRecovery:
         elif ledger is not None:
             if entry_mode(ledger) is None:
                 raise ValueError("the file given with --ledger does not exist")
-            self.job["ledger"] = {"path": str(ledger), "found": True}
+            place = os.path.realpath(ledger)
+            kept = [entry for entry in known if entry and entry["path"] == place and "held" in entry]
+            self.job["ledger"] = max(
+                kept, key=lambda entry: entry["held"]["length"],
+                default={"path": str(ledger), "found": True},
+            )
         if no_ledger or ledger is not None:
             self.job["ledgers_seen"] = []  # the operator has decided
         try:
             self.ledger = reconciliation.to_replay(self.job)
         except reconciliation.Undecided as error:
+            self.undecided = (
+                f"{error} Look at the start command of the service. Add --ledger with the path"
+                " after --reconciliation-ledger there, or --no-ledger if it has no such option"
+            )
+        except reconciliation.Shortened as error:
             self.undecided = str(error)
 
     def _is_reconciled(self) -> bool:
@@ -473,6 +482,7 @@ class ManualRecovery:
     def _restore(self, keep_live: bool) -> bool:
         if entry_mode(self.partial / MAIN) is not None:
             self._finish_set(stopped=True)
+        found = self.host.file_states(self.job)
         files = self._look()
         if self._keeps_newer_writes(files, keep_live):
             return True
@@ -485,6 +495,8 @@ class ManualRecovery:
                 os.rename(self.partial, self._unused_name())
                 fsync_directory(self.directory)
             self._prepare()
+            if self.host.file_states(self.job) != found:  # the copy takes time
+                raise ValueError("another program is writing to the live database. Stop it")
             if files.foreign:
                 LOGGER.warning("Live database is not known to belong to the displaced files; setting it aside")
                 self._set_aside(files)
@@ -557,6 +569,8 @@ class ManualRecovery:
                         os.replace(source, copy)
                     else:
                         os.unlink(copy)
+        moved = self.partial / MAIN
+        record_set(moved, _present(moved, WRITES), moved)
         fsync_directory(self.partial)
         fsync_directory(self.live.parent)
         os.rename(self.partial, self._unused_name())

@@ -193,6 +193,29 @@ def _wait_for_version(url: str, expected: str, timeout: int, process=None) -> No
     raise HostFailure("health_failed")
 
 
+@dataclass(frozen=True)
+class _Sets:
+    """What a restore found, and the changes that follow from it."""
+
+    live: bool
+    linked: bool
+    published: bool
+    stale: bool
+    together: bool
+    changes: tuple[tuple, ...]
+    files: tuple[tuple[int, int, int] | None, ...]
+
+
+def _state(path: Path) -> tuple[int, int, int] | None:
+    if entry_mode(path) is None:
+        return None
+    entry = path.lstat()
+    # A new link changes no content; reading the live database changes only -shm.
+    if path.name.endswith("-shm"):
+        return entry.st_ino, 0, 0
+    return entry.st_ino, entry.st_size, entry.st_mtime_ns
+
+
 class Host:
     def __init__(self, config: UpdateConfig):
         self.config = config
@@ -476,6 +499,75 @@ class Host:
         restore = job_dir / "restore.sqlite3"
         ledger = reconciliation.to_replay(job)
         prepared = entry_mode(restore) is not None
+        before = self._look_at_sets(job, prepared=prepared)
+        if (
+            not before.published and self._prepare(job, ledger, prepared=prepared)
+            # The copy and the replay take time, and what was found may not be there any more.
+            and self._look_at_sets(job, prepared=prepared) != before
+        ):
+            self._refuse_live("")
+        moved = [
+            source.name.removeprefix(database.name)
+            for change, source, *_ in before.changes if change is os.replace
+        ]
+        if before.together and moved:
+            record_set(displaced, moved, database)
+        for change, *paths in before.changes:
+            change(*paths)
+        if not before.published:
+            _record_file(
+                job_dir / RESTORED_FILE, restore,
+                displaced_nothing=not before.linked and (before.stale or not before.live),
+            )
+            fsync_directory(job_dir)
+            fsync_directory(database.parent)
+            if self.file_states(job)[0] != before.files[0]:  # it is about to be replaced
+                self._refuse_live("")
+            self._refuse_sidecars()
+            os.replace(restore, database)
+            self._refuse_sidecars()
+        fsync_directory(database.parent)
+        fsync_directory(job_dir)
+
+    def _prepare(self, job: dict, ledger: Path | None, *, prepared: bool) -> bool:
+        """Make ``restore.sqlite3`` if it is not there as it has to be; say whether it was made."""
+        if ledger is not None:
+            if self.is_prepared(job, ledger):
+                return False
+            self.prepare_reconciled_database(job, ledger)
+        elif prepared:
+            return False
+        else:
+            self.prepare_restored_database(
+                job, self.config.state_dir / job["job_id"] / "restore.sqlite3"
+            )
+        return True
+
+    def _refuse_sidecars(self) -> None:
+        """The restored database must not get the writes of another one."""
+        for suffix in ("-wal", "-journal"):
+            if has_content(Path(f"{self.config.database}{suffix}")):
+                self._refuse_live(suffix)
+
+    def file_states(self, job: dict) -> tuple[tuple[int, int, int] | None, ...]:
+        """What tells whether the live or the displaced files changed between two looks."""
+        displaced = self.config.state_dir / job["job_id"] / "displaced.sqlite3"
+        return tuple(
+            _state(Path(f"{main}{suffix}"))
+            for main in (self.config.database, displaced)
+            for suffix in ("", "-wal", "-journal", "-shm")
+        )
+
+    def _look_at_sets(self, job: dict, *, prepared: bool) -> "_Sets":
+        """Decide every change before the first one, so that a refusal changes nothing.
+
+        The main file is linked before a sidecar moves, so that either the live or the
+        displaced set is complete at any time (#844).
+        """
+        database = self.config.database
+        displaced = self.config.state_dir / job["job_id"] / "displaced.sqlite3"
+        files = self.file_states(job)
+        ledger = reconciliation.to_replay(job)
         live = entry_mode(database) is not None
         linked = entry_mode(displaced) is not None
         same = live and linked and os.path.samestat(database.lstat(), displaced.lstat())
@@ -498,9 +590,6 @@ class Host:
                 )
                 raise ValueError("the restored database was used without the ledger's decisions")
         settled = published or stale
-        # Every look comes before the first change, so that a refusal changes
-        # nothing. The main file is linked before a sidecar moves, so that either
-        # the live or the displaced set is complete at any time (#844).
         changes = []
         orphans = not linked and any(
             has_content(Path(f"{displaced}{suffix}")) for suffix in ("-wal", "-journal")
@@ -531,23 +620,8 @@ class Host:
                 changes.append((os.unlink, source))
             else:
                 self._refuse_live(suffix)
-        if ledger is not None:
-            if not published and not self.is_prepared(job, ledger):
-                self.prepare_reconciled_database(job, ledger)
-        elif not prepared and not published:
-            self.prepare_restored_database(job, restore)
-        for change, *paths in changes:
-            change(*paths)
-        if not published:
-            _record_file(
-                job_dir / RESTORED_FILE, restore,
-                displaced_nothing=not linked and (stale or not live),
-            )
-            fsync_directory(job_dir)
-            fsync_directory(database.parent)
-            os.replace(restore, database)
-        fsync_directory(database.parent)
-        fsync_directory(job_dir)
+        together = live and not settled
+        return _Sets(live, linked, published, stale, together, tuple(changes), files)
 
     def prepare_restored_database(self, job: dict, destination: Path) -> None:
         """Copy the verified snapshot to a new file."""
@@ -612,6 +686,7 @@ class Host:
     def _replay(self, job: dict, ledger: Path, database: Path) -> tuple[dict, dict]:
         read = reconciliation.identity(ledger)
         summary = reconciliation.replay(job, ledger, database, self._run)
+        reconciliation.check_kept(job, ledger)
         if reconciliation.identity(ledger) != read:
             LOGGER.error("The reconciliation ledger %s changed while it was replayed", ledger)
             raise ValueError("the reconciliation ledger changed while it was replayed")
@@ -722,8 +797,22 @@ class Host:
             sleep(0.05)
 
     def ledgers_in_use(self, job: dict, *, candidate: bool) -> set[Path | None]:
-        """What runs now. If nothing is known yet, what the candidate must have run with."""
-        running = set(reconciliation.running_ledgers(self.config.database))
+        """What the candidate runs with, or if nothing is known yet, what it must have run with.
+
+        ``candidate`` says that ``current`` points to it.
+        """
+        previous = Path(job["previous_release"])
+        releases = (previous, Path(job["candidate"]))
+
+        def is_counted(program: list[str]) -> bool:
+            if "ledger" not in job:  # what the previous release runs with is not known either
+                return True
+            release = reconciliation.release_of(program, releases)
+            if release is None and not candidate:
+                return self._version_when_up() != job["previous_version"]
+            return release != previous
+
+        running = set(reconciliation.running_ledgers(self.config.database, is_counted))
         if running or job.get("ledgers_seen") or ("ledger" in job and not candidate):
             return running
         defined = self._defined_ledger()
@@ -732,6 +821,13 @@ class Host:
         if not defined:
             LOGGER.warning("It was not seen which reconciliation ledger the new release used")
         return defined
+
+    def _version_when_up(self) -> str | None:
+        """The version of a Server that may have been started a moment ago."""
+        deadline = monotonic() + self.config.health_timeout_seconds
+        while (version := self.version()) is None and monotonic() < deadline:
+            sleep(0.1)
+        return version
 
     def _defined_ledger(self) -> set[Path | None]:
         service = self.service_definition()
@@ -873,6 +969,34 @@ def equal_files(first: Path, second: Path, *, ignored=()) -> bool:
 def is_snapshot(database: Path, snapshot: Path) -> bool:
     """Compare the pages; the restore writes the counters in the header again."""
     return equal_files(database, snapshot, ignored=_REWRITTEN_HEADER)
+
+
+def _set_record(main: Path) -> Path:
+    return main.with_suffix(".set")
+
+
+def _set_line(main: Path, suffix: str, beside: Path) -> str:
+    return f"{main.lstat().st_ino} {suffix} {Path(f'{beside}{suffix}').lstat().st_ino}"
+
+
+def record_set(main: Path, suffixes: list[str], beside: Path) -> None:
+    """Write down, by inode number, which sidecars stand ``beside`` before they become main's.
+
+    Lines are only added, and a torn one matches no file.
+    """
+    with _set_record(main).open("a") as file:
+        for suffix in suffixes:
+            file.write(f"\n{_set_line(beside, suffix, beside)}\n")
+        file.flush()
+        os.fsync(file.fileno())
+
+
+def is_recorded_set(main: Path, suffix: str) -> bool:
+    """Whether this sidecar stood beside this main file when a recovery moved them."""
+    record = _set_record(main)
+    if entry_mode(record) is None:
+        return False
+    return f"{_set_line(main, suffix, main)}\n" in record.read_text().splitlines(keepends=True)
 
 
 def has_content(path: Path) -> bool:
