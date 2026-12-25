@@ -473,13 +473,11 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p results
-          mapfile -t deselect < <(uv run --no-sync python -m scripts.ci.windows_pytest deselect | tr -d '\r')
           uv run --no-sync python -m pytest -v -rfEs --continue-on-collection-errors -o faulthandler_timeout=300 \
-            --junitxml=results/windows-server-members.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes --outcomes-file=results/windows-server-members.jsonl \
-            "${deselect[@]}" tests/server/src/teamup_server/test_member_*.py 2>&1 | tee results/windows-server-members.log
-      - name: Run the listed exclusions (never fails the job)
+            --junitxml=results/windows-server-members.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes -p scripts.ci.windows_pytest --outcomes-file=results/windows-server-members.jsonl \
+            tests/server/src/teamup_server/test_member_*.py 2>&1 | tee results/windows-server-members.log
+      - name: Run the listed exclusions (their results never fail the job)
         if: ${{ !cancelled() }}
-        continue-on-error: true
         timeout-minutes: 5
         run: |
           set -o pipefail
@@ -537,13 +535,11 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p results
-          mapfile -t deselect < <(uv run --no-sync python -m scripts.ci.windows_pytest deselect | tr -d '\r')
           uv run --no-sync python -m pytest -v -rfEs --continue-on-collection-errors -o faulthandler_timeout=300 \
-            --junitxml=results/windows-server.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes --outcomes-file=results/windows-server.jsonl \
-            "${deselect[@]}" --ignore-glob='*test_member_*.py' tests/server 2>&1 | tee results/windows-server.log
-      - name: Run the listed exclusions (never fails the job)
+            --junitxml=results/windows-server.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes -p scripts.ci.windows_pytest --outcomes-file=results/windows-server.jsonl \
+            --ignore-glob='*test_member_*.py' tests/server 2>&1 | tee results/windows-server.log
+      - name: Run the listed exclusions (their results never fail the job)
         if: ${{ !cancelled() }}
-        continue-on-error: true
         timeout-minutes: 5
         run: |
           set -o pipefail
@@ -596,13 +592,11 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p results
-          mapfile -t deselect < <(uv run --no-sync python -m scripts.ci.windows_pytest deselect | tr -d '\r')
           uv run --no-sync python -m pytest -v -rfEs --continue-on-collection-errors -o faulthandler_timeout=300 \
-            --junitxml=results/windows-client.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes --outcomes-file=results/windows-client.jsonl \
-            "${deselect[@]}" tests/client/shared 2>&1 | tee results/windows-client.log
-      - name: Run the listed exclusions (never fails the job)
+            --junitxml=results/windows-client.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes -p scripts.ci.windows_pytest --outcomes-file=results/windows-client.jsonl \
+            tests/client/shared 2>&1 | tee results/windows-client.log
+      - name: Run the listed exclusions (their results never fail the job)
         if: ${{ !cancelled() }}
-        continue-on-error: true
         timeout-minutes: 5
         run: |
           set -o pipefail
@@ -655,14 +649,12 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p results
-          mapfile -t deselect < <(uv run --no-sync python -m scripts.ci.windows_pytest deselect | tr -d '\r')
           uv run --no-sync python -m pytest -v -rfEs --continue-on-collection-errors -o faulthandler_timeout=300 \
-            --junitxml=results/windows-unit.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes --outcomes-file=results/windows-unit.jsonl \
-            "${deselect[@]}" tests/scripts/ci \
+            --junitxml=results/windows-unit.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes -p scripts.ci.windows_pytest --outcomes-file=results/windows-unit.jsonl \
+            tests/scripts/ci \
             tests/scripts/ops/test_check_windows_migration.py tests/scripts/ops/test_restore_backup.py tests/scripts/ops/test_snapshot_sqlite.py 2>&1 | tee results/windows-unit.log
-      - name: Run the listed exclusions (never fails the job)
+      - name: Run the listed exclusions (their results never fail the job)
         if: ${{ !cancelled() }}
-        continue-on-error: true
         timeout-minutes: 5
         run: |
           set -o pipefail
@@ -722,13 +714,11 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p results
-          mapfile -t deselect < <(uv run --no-sync python -m scripts.ci.windows_pytest deselect | tr -d '\r')
           uv run --no-sync python -m pytest -v -rfEs --continue-on-collection-errors -o faulthandler_timeout=300 \
-            --junitxml=results/windows-st.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes --outcomes-file=results/windows-st.jsonl \
-            "${deselect[@]}" tests/integration tests/plugin/mcp 2>&1 | tee results/windows-st.log
-      - name: Run the listed exclusions (never fails the job)
+            --junitxml=results/windows-st.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes -p scripts.ci.windows_pytest --outcomes-file=results/windows-st.jsonl \
+            tests/integration tests/plugin/mcp 2>&1 | tee results/windows-st.log
+      - name: Run the listed exclusions (their results never fail the job)
         if: ${{ !cancelled() }}
-        continue-on-error: true
         timeout-minutes: 5
         run: |
           set -o pipefail
@@ -787,13 +777,11 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p results
-          mapfile -t deselect < <(uv run --no-sync python -m scripts.ci.windows_pytest deselect | tr -d '\r')
           uv run --no-sync python -m pytest -v -rfEs --continue-on-collection-errors -o faulthandler_timeout=300 \
-            --junitxml=results/windows-st-cross.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes --outcomes-file=results/windows-st-cross.jsonl \
-            "${deselect[@]}" tests/system 2>&1 | tee results/windows-st-cross.log
-      - name: Run the listed exclusions (never fails the job)
+            --junitxml=results/windows-st-cross.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes -p scripts.ci.windows_pytest --outcomes-file=results/windows-st-cross.jsonl \
+            tests/system 2>&1 | tee results/windows-st-cross.log
+      - name: Run the listed exclusions (their results never fail the job)
         if: ${{ !cancelled() }}
-        continue-on-error: true
         timeout-minutes: 5
         run: |
           set -o pipefail
@@ -852,16 +840,14 @@ jobs:
         run: |
           set -uo pipefail
           mkdir -p results
-          mapfile -t deselect < <(uv run --no-sync python -m scripts.ci.windows_pytest deselect | tr -d '\r')
           status=0
           uv run --no-sync python -m pytest -v -rfEs --continue-on-collection-errors -o faulthandler_timeout=300 \
-            --junitxml=results/windows-contract.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes --outcomes-file=results/windows-contract.jsonl \
-            "${deselect[@]}" tests/contract 2>&1 | tee results/windows-contract.log || status=1
+            --junitxml=results/windows-contract.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes -p scripts.ci.windows_pytest --outcomes-file=results/windows-contract.jsonl \
+            tests/contract 2>&1 | tee results/windows-contract.log || status=1
           uv run --no-sync python tests/contract/backend_parity/run_matrix.py --release 2>&1 | tee results/windows-contract-matrix.log || status=1
           exit "$status"
-      - name: Run the listed exclusions (never fails the job)
+      - name: Run the listed exclusions (their results never fail the job)
         if: ${{ !cancelled() }}
-        continue-on-error: true
         timeout-minutes: 5
         run: |
           set -o pipefail
@@ -914,13 +900,11 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p results
-          mapfile -t deselect < <(uv run --no-sync python -m scripts.ci.windows_pytest deselect | tr -d '\r')
           uv run --no-sync python -m pytest -v -rfEs --continue-on-collection-errors -o faulthandler_timeout=300 \
-            --junitxml=results/windows-install.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes --outcomes-file=results/windows-install.jsonl \
-            "${deselect[@]}" tests/install 2>&1 | tee results/windows-install.log
-      - name: Run the listed exclusions (never fails the job)
+            --junitxml=results/windows-install.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes -p scripts.ci.windows_pytest --outcomes-file=results/windows-install.jsonl \
+            tests/install 2>&1 | tee results/windows-install.log
+      - name: Run the listed exclusions (their results never fail the job)
         if: ${{ !cancelled() }}
-        continue-on-error: true
         timeout-minutes: 5
         run: |
           set -o pipefail

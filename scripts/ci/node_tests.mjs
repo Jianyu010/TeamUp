@@ -4,10 +4,10 @@
 //
 // `3 · Windows JavaScript` uses it from PowerShell: Git Bash sometimes dies there with exit
 // code 0x80000004 while one of its children exits (#794, git-for-windows/git#6595).
-// A path that is missing, cannot be read or holds no test file stops the run before any
-// test starts, so the set cannot shrink silently (#797). Options are passed to node as they
-// are and need the `--name=value` form; `--test` stays in the command because
-// scripts/ci/unrun_tests.py reads the paths of a `node ... --test` command.
+// A path that is missing, cannot be read, holds no test file or names a file that is none
+// stops the run before any test starts, so the set cannot shrink silently (#797). Options
+// are passed to node as they are and need the `--name=value` form; `--test` stays in the
+// command because scripts/ci/unrun_tests.py reads the paths of a `node ... --test` command.
 
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -28,6 +28,7 @@ function collect(paths) {
   return paths.flatMap((item) => {
     const stat = fs.statSync(item, { throwIfNoEntry: false });
     if (!stat) throw new Error(`missing test path: ${item}`);
+    if (!stat.isDirectory() && !TEST_FILE.test(item)) throw new Error(`not a test file: ${item}`);
     const files = stat.isDirectory() ? testFiles(item) : [item];
     if (!files.length) throw new Error(`no JavaScript tests found in ${item}`);
     return files.sort();
@@ -39,8 +40,11 @@ function main(words) {
   const files = collect(words.filter((word) => !word.startsWith("-")));
   if (!options.includes("--test")) throw new Error("--test is required");
   for (const option of options) {
-    const [name, value] = option.split("=");
-    if (name === "--test-reporter-destination" && !["stdout", "stderr"].includes(value)) {
+    const [name] = option.split("=", 1);
+    if (name !== "--test-reporter-destination") continue;
+    const value = option.slice(name.length + 1);
+    if (!value) throw new Error(`${name} needs a value: ${name}=<file, stdout or stderr>`);
+    if (!["stdout", "stderr"].includes(value)) {
       fs.mkdirSync(path.dirname(value), { recursive: true });
     }
   }
