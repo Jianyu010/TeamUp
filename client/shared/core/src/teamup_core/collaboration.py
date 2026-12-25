@@ -9266,7 +9266,7 @@ class Collaboration:
 
         The removed member's account stays listed. Its members outside the room need an
         invitation issued after this point, so every invitation pending now is revoked.
-        The fence is also written to the ledger, so a restore cannot let the account back.
+        The fence is also written to the ledger, so a restore does not lose it.
         """
         owner_id = _member_owner(connection, member_id)
         if owner_id is None or connection.execute(
@@ -9590,8 +9590,8 @@ class Collaboration:
             "DELETE FROM room_visible_to WHERE room_id = ? AND owner_id = ?",
             (room_id, target_owner),
         )
-        # The account's rejoin fence stays: a revoke never lets a removed account back,
-        # whoever lists it again. Only a trusted human's grant lifts a fence.
+        # The account's rejoin fence stays, whoever lists the account again: only a
+        # trusted human's grant lifts it. A named invitation admits its one invitee.
         for pending in connection.execute(
             f"""
             SELECT DISTINCT i.room_id, i.invitee_member_id FROM room_invitations AS i

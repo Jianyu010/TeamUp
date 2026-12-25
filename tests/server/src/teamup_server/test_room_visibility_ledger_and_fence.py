@@ -286,6 +286,31 @@ def test_a_revoke_keeps_the_fence_so_an_agent_grant_cannot_let_a_removed_account
     world.join(bob_two, room_id)
 
 
+def test_an_invitation_past_a_fence_admits_one_member_and_leaves_the_rest_out(world: World) -> None:
+    lead, bob, bob_two, _ = _cast(world)
+    room_id = world.hidden_room(lead, visible_to=["bobby"])
+    world.join(bob, room_id)
+    world.remove(lead, room_id, bob)
+    fence = {(room_id, bob.account.owner_id)}
+    assert _revoke(world, lead.account, room_id, "bobby").status_code == 200
+    # While the account is not listed, not even an invitation gets past the revoke.
+    assert _error(_invite(world, lead, room_id, bob)) == (409, "conflict", "account_not_visible")
+    assert _grant(world, lead, room_id, "bobby").status_code == 200
+
+    # The leader agent names the removed member: a deliberate readmission of that one member.
+    assert _invite(world, lead, room_id, bob).status_code == 200
+    world.join(bob, room_id)
+
+    assert _fences(world) == fence
+    bob_three = world.member(bob.account, "Bob Three")  # enrolled after the readmission
+    for other in (bob_two, bob_three):
+        assert _error(world.post(other, f"/v1/rooms/{room_id}/join")) == (403, "forbidden", None)
+    # The invitation was good once: having left, the member is held out like the others.
+    world.ok(bob, "POST", f"/v1/rooms/{room_id}/leave")
+    assert _error(world.post(bob, f"/v1/rooms/{room_id}/join")) == (403, "forbidden", None)
+    assert _fences(world) == fence
+
+
 def test_a_human_grant_of_a_revoked_fenced_account_lists_it_and_lifts_the_fence(world: World) -> None:
     lead, bob, bob_two, _ = _cast(world)
     room_id = world.hidden_room(lead, visible_to=["bobby"])
