@@ -1,5 +1,6 @@
 """restore-by-hand (#862): real files, a real failed recovery, and a stop anywhere."""
 
+import errno
 import json
 import logging
 import os
@@ -11,6 +12,7 @@ from contextlib import closing, suppress
 from dataclasses import asdict, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 
 import pytest
 
@@ -23,8 +25,8 @@ from tests._env import PROCESS_START_TIMEOUT, minimal_env
 
 SUFFIXES = ("", "-wal", "-shm", "-journal")
 JOB = "6f1c7a52-5f0e-4b7e-9d55-1c1f0b8f6a01"
-STOPS = {"wal": 180, "journal": 173}  # over all end states; each stop follows another change
-LATE_STOPS = (242, 28)  # with a file of its own at the live path, and with a shared one
+STOPS = {"wal": 174, "journal": 167}  # over all end states; each stop follows another change
+LATE_STOPS = (224, 34)  # with a file of its own at the live path, and with a shared one
 FOREIGN_JOURNAL = b"journal of another program"
 
 
@@ -153,10 +155,10 @@ class Site:
         self._fake(command.host)
         return command
 
-    def recover(self, *, apply=True):
+    def recover(self, *, apply=True, **options):
         """Run it, and return what it printed."""
         self.lines.clear()
-        self.command().run(apply=apply)
+        self.command().run(apply=apply, **options)
         return "\n".join(self.lines)
 
     def close(self):
@@ -510,10 +512,24 @@ def test_a_database_that_this_job_did_not_restore_is_refused(
             (site.directory / "restored-file").write_text(str(site.live.stat().st_ino))
         before, job = site.files(), site.saved()
         for apply in (False, True):
-            with pytest.raises(ValueError, match="neither the snapshot nor the file"):
+            with pytest.raises(ValueError, match="nor recorded as the file"):
                 site.recover(apply=apply)
             assert f"writes, if it made any, are in: {site.displaced}" in "\n".join(site.lines)
             assert (site.files(), site.saved()) == (before, job)
+        if how == "replaced":  # the operator gives it up, and moves it away whole
+            mine = folder / "mine"
+            mine.mkdir()
+            for path in folder.glob("live.db*"):
+                path.rename(mine / path.name)
+            site.recover()
+            assert _records(site.live) == ["before"]
+            assert _records(mine / "live.db") == ["before", "newer"]
+        else:
+            assert "newer writes" in site.recover(keep_live=True)
+            assert site.files() == before
+        assert _records(site.displaced) == ["before", "candidate"]
+        assert site.current.resolve() == site.previous.resolve()
+        assert (site.saved()["phase"], site.guard.exists()) == ("recovery_ready", False)
 
     every_case(
         check, count=6, state=("published", "failed start"),
@@ -579,35 +595,16 @@ def test_a_program_that_writes_while_the_command_works(every_case, monkeypatch, 
 
                 patch.setattr(manual_recovery, "_copy", copy)
                 message = "is writing to the live database"
-            elif moment == "copied":
-                real_sync = manual_recovery.fsync_directory
-
-                def sync(path):
-                    if path.name == "aside.partial":
-                        write_once()
-                    real_sync(path)
-
-                patch.setattr(manual_recovery, "fsync_directory", sync)
-                message = "is writing to the live database"
-            elif moment == "set named":
+            elif moment == "moved":
                 real_rename = os.rename
 
-                def rename(*arguments):
-                    real_rename(*arguments)
-                    write_once()
+                def rename(source, target):
+                    real_rename(source, target)
+                    if source == site.live:
+                        write_once()
 
                 patch.setattr(os, "rename", rename)
-                message = "is writing to the live database"
-            elif moment == "removal":
-                real_unlink = os.unlink
-
-                def unlink(path, **options):
-                    if path == site.live:
-                        write_once()
-                    real_unlink(path, **options)
-
-                patch.setattr(os, "unlink", unlink)
-                message = "Its file is kept as"
+                message = "changed during recovery"
             else:
                 real_restore = command.host.restore_recovery_snapshot
 
@@ -619,29 +616,25 @@ def test_a_program_that_writes_while_the_command_works(every_case, monkeypatch, 
                 message = "changed during the restore"
             with pytest.raises(ValueError, match=message):
                 command.run(apply=True)
-        if moment in ("copy", "copied", "set named"):
-            assert "late" in _records(site.live)
-        named = moment not in ("copy", "copied")
-        assert len(list(site.directory.glob("set-aside-*"))) == named
         site.recover()
         databases = [
-            site.live, site.displaced, *site.directory.glob("set-aside-*/*database.sqlite3"),
+            site.live, site.displaced, *site.directory.glob("set-aside-*/database.sqlite3"),
         ]
         assert any((_records(path) or []).count("late") == 40 for path in databases)
         assert _records(site.live)[0] == "before"
         assert _records(site.displaced) == ["before", "candidate"]
         assert not site.guard.exists()
 
-    every_case(check, count=5, moment=("copy", "copied", "set named", "removal", "restore"))
+    every_case(check, count=3, moment=("copy", "moved", "restore"))
 
 
 def test_a_set_aside_file_is_never_changed(tmp_path, monkeypatch, failed_look):
     """Its number is taken, and a stopped run left part of a copy."""
     site = Site(tmp_path)
     _fail_the_recovery(site, monkeypatch, failed_look, "refused")
-    for name in ("set-aside-1", "aside.partial"):
-        (site.directory / name).mkdir()
-        (site.directory / name / "database.sqlite3").write_bytes(b"earlier")
+    for name in ("set-aside-1/database.sqlite3", "aside.partial/database.sqlite3-wal"):
+        (site.directory / name).parent.mkdir()
+        (site.directory / name).write_bytes(b"earlier")
     site.recover()
     assert (site.directory / "set-aside-1" / "database.sqlite3").read_bytes() == b"earlier"
     assert _records(site.directory / "set-aside-2" / "database.sqlite3") == ["before", "outside"]
@@ -651,34 +644,25 @@ def test_a_set_aside_file_is_never_changed(tmp_path, monkeypatch, failed_look):
     site.close()
 
 
-def test_the_displaced_set_no_longer_shares_the_live_file(tmp_path, monkeypatch, failed_look):
-    """The first change to the database files takes it out of reach of a later writer."""
-    site = Site(tmp_path)
-    _fail_the_recovery(site, monkeypatch, failed_look, "refused")
-    site._keep_as_after_a_crash(site.open.pop())
-    kept = site.displaced.read_bytes()
-    with monkeypatch.context() as patch, pytest.raises(Interrupted):
-        patch.setattr(manual_recovery.ManualRecovery, "_set_aside", _fail(Interrupted()))
+def test_no_live_name_leads_to_the_displaced_set(every_case, monkeypatch, failed_look):
+    """A later writer cannot reach the candidate's set, with or without a foreign one."""
+
+    def check(folder, state):
+        site = Site(folder)
+        _fail_the_recovery(site, monkeypatch, failed_look, state)
+        kept = site.displaced.read_bytes()
+        command = site.command()
+        command.host.restore_recovery_snapshot = _fail(Interrupted())
+        with pytest.raises(Interrupted):
+            command.run(apply=True)
+        assert not site.live.exists()
+        site.write_late(hot=False)
+        assert site.displaced.read_bytes() == kept
         site.recover()
-    assert not site.live.samefile(site.displaced)
-    site.write_late(hot=False)
-    assert site.displaced.read_bytes() == kept
+        assert _records(site.displaced) == ["before", "candidate"]
+        site.close()
 
-
-def test_the_live_name_goes_when_the_displaced_set_is_complete(
-    tmp_path, monkeypatch, failed_look
-):
-    """There is no other set, but the live name would still lead a writer to this one."""
-    site = Site(tmp_path)
-    _fail_the_recovery(site, monkeypatch, failed_look, "failed replace")
-    command = site.command()
-    command.host.restore_recovery_snapshot = _fail(Interrupted())
-    with pytest.raises(Interrupted):
-        command.run(apply=True)
-    assert not site.live.exists()
-    assert _records(site.displaced) == ["before", "candidate"]
-    site.recover()
-    _assert_recovered(site, "failed replace")
+    every_case(check, count=2, state=("refused", "failed replace"))
 
 
 def test_the_writes_of_a_candidate_that_closed_cleanly(every_case, monkeypatch, failed_look):
@@ -778,13 +762,130 @@ def test_a_prepared_database_that_is_not_the_snapshot_is_replaced(
             stopped = count[0] >= step
             site.recover()
             _assert_recovered(site, state)
-            kept = [path.read_bytes() for path in site.directory.glob("unverified-restore-*")]
-            assert set(kept) == {b"not the snapshot"}
+            assert not (site.directory / "restore.partial.sqlite3").exists()
             site.close()
             step += 1
-        assert step > 10
+        assert step > 8
 
     every_case(check, count=2, state=("refused", "failed link"))
+
+
+def test_a_record_that_does_not_fit_is_refused(every_case, monkeypatch, failed_look):
+    """The live database is the candidate's, but has the recorded number by chance."""
+
+    def check(folder, state, phase):
+        site = Site(folder)
+        _fail_the_recovery(site, monkeypatch, failed_look, state)
+        site.worker().jobs.save({**site.saved(), "phase": phase})
+        if phase == "recovery_ready":
+            site.worker().host.switch(site.previous.resolve())
+        (site.directory / "restored-file").write_text(f"{site.live.stat().st_ino}\n")
+        before, job = site.files(), site.saved()
+        for options in ({"apply": False}, {}, {"keep_live": True}):
+            with pytest.raises(ValueError, match="the restore was not finished"):
+                site.recover(**options)
+            assert "The candidate's writes, if it made any" in "\n".join(site.lines)
+            assert (site.files(), site.saved()) == (before, job)
+        site.close()
+
+    every_case(
+        check, count=6, phase=("recovering", "recovery_ready"),
+        state=("failed link", "failed replace", "refused"),
+    )
+
+
+def test_keeping_the_live_database_is_only_for_a_restored_one(
+    every_case, monkeypatch, failed_look
+):
+    def check(folder, state):
+        site = Site(folder)
+        _fail_the_recovery(site, monkeypatch, failed_look, state)
+        before = site.files()
+        with pytest.raises(ValueError, match="This is another state"):
+            site.recover(keep_live=True)
+        assert site.files() == before
+        site.close()
+
+    every_case(check, count=3, state=("refused", "failed look", "published"))
+
+
+def test_the_space_is_checked_before_the_first_change(every_case, monkeypatch, failed_look):
+    """The need is exact: one byte less is refused, and the peak stays below it."""
+
+    def check(folder, mode, state):
+        site = Site(folder, mode)
+        _fail_the_recovery(site, monkeypatch, failed_look, state)
+        snapshot = (site.directory / "quiesced.sqlite3").stat().st_size
+        sidecars = sum(
+            Path(f"{site.live}{s}").stat().st_size
+            for s in ("-wal", "-journal")
+            if Path(f"{site.live}{s}").exists()
+        )
+        need = manual_recovery._SPARE_BYTES + {
+            "failed prepare": 2 * snapshot, "failed link": 0,
+        }.get(state, sidecars)
+        used = _allocated(site)
+        free = [need - 1]
+        monkeypatch.setattr(
+            manual_recovery.shutil, "disk_usage", lambda _: SimpleNamespace(free=free[0])
+        )
+        before, job = site.files(), site.saved()
+        for apply in (False, True):
+            with pytest.raises(ValueError, match="not enough free space.* needed, .* free"):
+                site.recover(apply=apply)
+            assert (site.files(), site.saved()) == (before, job)
+        free[0] = need
+        assert "Needs up to 17 MB of free space" in site.recover(apply=False)
+        peak = [0]
+
+        def measured(real):
+            def change(*arguments, **options):
+                peak[0] = max(peak[0], _allocated(site) - used)
+                return real(*arguments, **options)
+
+            return change
+
+        with monkeypatch.context() as patch:
+            for name in ("replace", "link", "unlink", "rename", "fsync"):
+                patch.setattr(os, name, measured(getattr(os, name)))
+            site.recover()
+        assert peak[0] <= need
+        assert peak[0] >= {"failed prepare": snapshot, "failed link": 0}.get(state, sidecars)
+        site.close()
+
+    every_case(
+        check, count=8, mode=("wal", "journal"),
+        state=("refused", "replaced", "failed prepare", "failed link"),
+    )
+
+
+def _allocated(site):
+    """The bytes of all files; one file under two names counts once."""
+    files = {}
+    for path in site.live.parent.rglob("*"):
+        if path.is_file() and not path.is_symlink():
+            files[path.stat().st_ino] = path.stat().st_size
+    return sum(files.values())
+
+
+def test_a_disk_that_fills_up_is_not_left_full(tmp_path, monkeypatch, failed_look):
+    """The write itself fails, after a part of the copy."""
+    site = Site(tmp_path)
+    _fail_the_recovery(site, monkeypatch, failed_look, "refused")
+    before = site.files()
+
+    def copy(source, target, _size):
+        target.write(source.read(100))
+        target.flush()
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    with monkeypatch.context() as patch, pytest.raises(OSError, match="No space left"):
+        patch.setattr(manual_recovery.shutil, "copyfileobj", copy)
+        site.recover()
+    assert site.files() == before
+    site.recover()
+    _assert_recovered(site, "refused")
+    site.close()
 
 
 def test_a_damaged_job_is_refused(every_case, monkeypatch, failed_look):

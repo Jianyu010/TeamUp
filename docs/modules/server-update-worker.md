@@ -68,15 +68,23 @@ Run the commands as the worker's OS user. `restore-by-hand` exits with 0 when it
 
 **What it does.** It holds the worker lock and uses the worker's own operations on the latest job: it arms `recovery.pending`, restores the verified snapshot, points `current` to the previous release, records `recovery_ready`, and removes `recovery.pending`. It does not start or stop a service and does not change the receipt. It restores the database in the cases in which the worker does: `current` points to the candidate, or the job records that the database must be restored. If the job records that the candidate never ran on the database, the database stays as it is.
 
-**A restored database that was used.** The restored database is in place, and it differs from the snapshot or has a `-wal` or `-journal` with content. This is normal when the previous release started and the recovery failed after that. The command keeps the database with the newer writes, does the rest, and says so. To be sure that the live database is the one that this job restored, the worker records the inode number of the file in `restored-file` in the job directory before it puts the file in place. If the live file has another number, or the record is missing because an older worker did the restore, the command refuses.
+**A restored database that was used.** The restored database is in place, and it differs from the snapshot or has a `-wal` or `-journal` with content. This is normal when the previous release started and the recovery failed after that. The command keeps the database with the newer writes, does the rest, and says so. To be sure that the live database is the one that this job restored, the worker records the inode number of the file in `restored-file` in the job directory before it puts the file in place. The record counts only if the live file is not the displaced one and no `restore.sqlite3` is left; otherwise the command refuses.
 
-**What the worker refuses and this command does.** Another program may have written to the live database during the recovery. The command sees this when a live `-wal` or `-journal` has content although a `-wal` or `-journal` was already displaced or the live main file is gone, and when the live main file is not the displaced one before the restored database is in place. It then does the following:
+**A used database without a matching record.** An older worker wrote no record, or another file took the place of the restored one. The command refuses, because only a person can decide. Copy the live database with its sidecars to a new private directory and look at the copy.
 
-1. If the live main file is one file with the displaced one, it gives the live name an equal file of its own, so that a later writer cannot reach the candidate's set.
-2. It copies the live main file, `-wal` and `-journal` to a new directory `set-aside-<n>` in the job directory, as `database.sqlite3` with its sidecars. The directory gets its name when the copy is complete, and is not changed after that. This needs free space for the copy.
-3. It removes the live files, the main file first. It removes a file only if a set has an equal copy. A live file that changed after a stop therefore goes to a set of its own, and two sets are never mixed.
+- If it is the database to go on with, run the command with `--apply --keep-live-database`. It does not touch the database and does the rest.
+- If it is not, and the service is stopped, move the live main file and every sidecar together to a new private directory on the same filesystem, and run the command with `--apply`. It then restores the snapshot. Keep the moved files.
 
-A `restore.sqlite3` that is not the verified snapshot is kept as `unverified-restore-<n>`, and a new one is prepared.
+**What the worker refuses and this command does.** Another program may have written to the live database during the recovery. The command sees this when a live `-wal` or `-journal` has content although a `-wal` or `-journal` was already displaced or the live main file is gone, and when the live main file is not the displaced one before the restored database is in place. It moves these files to a new directory `set-aside-<n>` in the job directory, as `database.sqlite3` with its sidecars. It copies the sidecars first. The move of the main file then completes the set in one step, so a later writer gets a set of its own, and two sets are never mixed. Until the directory has its final name it is `aside.partial`; the next run finishes it.
+
+A `restore.sqlite3` that is not the verified snapshot is replaced by a new one.
+
+**Free space.** The command prints what it needs in the job directory's filesystem and what is free, and refuses before the first change if that is not enough. No main database file is copied to set it aside. The peak is 16 MB plus the larger of these:
+
+- twice the size of the snapshot, if no usable `restore.sqlite3` exists. The restore tool verifies one copy and publishes another; one of them stays, as the restored database.
+- the size of the live `-wal` and `-journal`, if they must be set aside, plus one snapshot if `restore.sqlite3` had to be made first.
+
+If a copy fails, the command removes it. A preparation that was killed can leave a `.teamup-*` directory in the job directory; the command names it, and it can be removed when no preparation is running.
 
 **When it refuses.** It changes no database file when:
 
@@ -85,19 +93,20 @@ A `restore.sqlite3` that is not the verified snapshot is kept as `unverified-res
 - `current` points to neither the previous release nor the candidate, or the job does not record whether the candidate may have run on the database
 - the snapshot does not match its recorded digest
 - the state of a file cannot be determined; a failed look is not "absent"
-- the live database is in place of the restored one, but is neither the snapshot nor the file that this job restored
+- the live database is a used one without a matching record, or the record does not fit the other files
+- there is not enough free space
 
-It also stops when it sees that another program writes to the live files while it works. A file that was changed just before its removal is then kept as `late-<n>-…` in the set's directory. Stop the program and run the command again.
+It also stops when it sees that another program writes to the live files while it works. Stop the program and run the command again.
 
 A restored database counts as unchanged when its pages equal those of the snapshot with the recorded digest. SQLite's change counters and version in the file header may differ, because the restore writes them again.
 
-**Where the candidate's writes are.** They are not in the restored database. Before the restore, the command names the set by this rule: without a displaced main file, the live set; with two different main files, the displaced set; with one file under two names, the displaced set when its `-wal` or `-journal` has content, otherwise the live set. After the restore they are in `displaced.sqlite3` in the job directory, with the sidecars of that name. Copy a set to a new private directory and open only the copy. Never combine files of two sets.
+**Where the candidate's writes are.** They are not in the restored database. Before the restore, the command names the set by this rule: without a displaced main file, the live set; with two different main files, the displaced set; with one file under two names, the displaced set when its `-wal` or `-journal` has content, otherwise the live set. After the restore they are in `displaced.sqlite3` in the job directory, with the sidecars of that name. A set in `set-aside-<n>` can share its main file with the displaced set. Copy a set to a new private directory and open only the copy, because SQLite changes the files it opens. Never combine files of two sets.
 
-**What stays open.** These need a program that uses the live database although step 1 says to stop all of them.
+**What stays open.** These need a program other than the candidate that uses the live database after the candidate was stopped. This includes the time of the worker's own recovery, before an operator could stop anything.
 
-- While the live and the displaced main file are one file, a program that writes to the live database can damage the candidate's set. This lasts from the first step of a restore until the restored database is in place. The command ends it earlier: it gives the live name a file of its own, or removes the live name when the displaced set is complete.
+- While the live and the displaced main file are one file, a program that writes to the live database can damage the candidate's set. This lasts from the first step of a restore until the restored database is in place, or until this command has moved or removed the live name.
 - If the candidate had closed the database cleanly, a program that wrote to it before the restored database was in place cannot be told from the candidate. Its writes are in the same set.
-- A program that keeps an old file open can go on writing to it. Those writes are lost, or damage the candidate's set if it was one file with the live one.
+- A program that keeps an old file open can go on writing to it. Those writes are lost, or damage the set that has the file now.
 - A file that replaced the restored database can by chance have the recorded inode number, if the restored one was deleted before. The command then keeps it as the restored database.
 
 ## Assemble a bundle on the target platform

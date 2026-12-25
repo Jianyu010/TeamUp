@@ -43,6 +43,11 @@ def main() -> int:
     restore.add_argument(
         "--apply", action="store_true", help="Do it. Without this, only show the state"
     )
+    restore.add_argument(
+        "--keep-live-database",
+        action="store_true",
+        help="Go on with a used live database that has no record of this job's restore",
+    )
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
     try:
@@ -71,7 +76,9 @@ def main() -> int:
             check_private(config.socket.parent)
             if args.operation == "restore-by-hand":
                 with worker_lock(config.state_dir, create=args.apply):
-                    ManualRecovery(config).run(apply=args.apply)
+                    ManualRecovery(config).run(
+                        apply=args.apply, keep_live=args.keep_live_database
+                    )
                 return 0
             with worker_lock(config.state_dir):
                 worker = Worker(config)
