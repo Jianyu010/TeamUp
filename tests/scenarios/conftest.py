@@ -5,13 +5,14 @@ directory is ignored and no scenario is collected. Nightly sets
 ``TEAMUP_SCENARIOS=nightly``. See docs/ci/contract.md.
 """
 
-import faulthandler
 import os
 import sys
 import time
 from pathlib import Path
 
 import pytest
+
+from tests._stacks import log_stacks
 
 _HERE = Path(__file__).resolve().parent
 _SUITES = ("nightly", "nightly_macos", "nightly_linux_updates", "perf", "weekly")
@@ -31,7 +32,7 @@ _finished_tests = set()
 _session_start = None
 
 #: How long a scenario runs before the stacks of all threads are written, and how often
-#: after that. pr.yml's Windows jobs use the same time.
+#: after that.
 STACKS_AFTER_SECONDS = 300
 _progress_log = None
 
@@ -174,19 +175,17 @@ def _note(text):
 def pytest_runtest_protocol(item):
     """Log each scenario, and where all threads of this process are when it runs for long.
 
-    The dump comes from a thread that needs no Python, so it also shows a stalled one. It
-    only writes: it ends, fails and retries nothing.
+    It only writes: it ends, fails and retries nothing.
     """
     mark = item.get_closest_marker("scenario")
     if mark is None:
         return (yield)
     _note(f"{mark.args[0]} started")
-    faulthandler.dump_traceback_later(STACKS_AFTER_SECONDS, repeat=True, file=_progress_log)
     started = time.monotonic()
     try:
-        return (yield)
+        with log_stacks(mark.args[0], STACKS_AFTER_SECONDS, _note):
+            return (yield)
     finally:
-        faulthandler.cancel_dump_traceback_later()
         _note(f"{mark.args[0]} ended after {time.monotonic() - started:.0f} s")
 
 
