@@ -18,6 +18,7 @@ LOGGER = logging.getLogger(__name__)
 _WRITES = ("-wal", "-journal")
 _MAIN = "database.sqlite3"
 _CHUNK = 1024 * 1024
+_BEING_WRITTEN = "another program is writing to the live database. Stop it"
 # The file change counter, and the counter and library version of the last write.
 _REWRITTEN_HEADER = (slice(24, 28), slice(92, 100))
 
@@ -317,7 +318,7 @@ class ManualRecovery:
             _copy(shared, partial)
             with partial.open("rb") as copy:
                 if not _equal(shared, copy):
-                    raise ValueError("another program is writing to the live database. Stop it")
+                    raise ValueError(_BEING_WRITTEN)
         os.replace(partial, self.live)
         fsync_directory(self.live.parent)
 
@@ -337,11 +338,15 @@ class ManualRecovery:
                 shutil.rmtree(partial)
             partial.mkdir(mode=0o700)
             for suffix in _present(self.live, ("", *_WRITES)):
-                with _sidecar(self.live, suffix).open("rb") as source:
+                try:
+                    source = _sidecar(self.live, suffix).open("rb")
+                except FileNotFoundError:
+                    raise ValueError(_BEING_WRITTEN) from None
+                with source:
                     _copy(source, _sidecar(partial / _MAIN, suffix))
             fsync_directory(partial)
             if not self._holds_the_live_files(partial, exactly=True):
-                raise ValueError("another program is writing to the live database. Stop it")
+                raise ValueError(_BEING_WRITTEN)
             aside = self._unused("set-aside")
             os.rename(partial, aside)
             fsync_directory(self.directory)
@@ -373,7 +378,7 @@ class ManualRecovery:
         saved = _sidecar(aside / _MAIN, suffix)
         with path.open("rb") as live, saved.open("rb") as copy:
             if not _equal(live, copy):
-                raise ValueError("another program is writing to the live database. Stop it")
+                raise ValueError(_BEING_WRITTEN)
             os.unlink(path)
             # The open file still shows a write that came just before that.
             if not _equal(live, copy):

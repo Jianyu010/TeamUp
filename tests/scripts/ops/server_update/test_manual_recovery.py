@@ -23,8 +23,8 @@ from tests._env import PROCESS_START_TIMEOUT, minimal_env
 
 SUFFIXES = ("", "-wal", "-shm", "-journal")
 JOB = "6f1c7a52-5f0e-4b7e-9d55-1c1f0b8f6a01"
-STOPS = {"wal": 177, "journal": 173}  # over all end states; each stop follows another change
-LATE_STOPS = (236, 28)  # with a file of its own at the live path, and with a shared one
+STOPS = {"wal": 180, "journal": 173}  # over all end states; each stop follows another change
+LATE_STOPS = (242, 28)  # with a file of its own at the live path, and with a shared one
 FOREIGN_JOURNAL = b"journal of another program"
 
 
@@ -255,10 +255,10 @@ def _fail_the_recovery(site, monkeypatch, failed_look, state):
             if state.startswith("replaced"):
                 other = site.live.with_name("other.db")
                 with closing(sqlite3.connect(other)) as connection, connection:
-                    connection.execute("CREATE TABLE records (value)")
-                    connection.execute("INSERT INTO records VALUES ('other')")
                     if site.mode != "journal":
                         connection.execute("PRAGMA journal_mode = WAL")
+                    connection.execute("CREATE TABLE records (value)")
+                    connection.execute("INSERT INTO records VALUES ('other')")
                 other.replace(site.live)
             if state != "replaced cleanly":
                 site.write_as_another_program()
@@ -434,7 +434,7 @@ def test_a_stop_after_a_candidate_that_closed_cleanly(every_case, monkeypatch, f
         assert not Path(f"{site.displaced}-wal").exists()
         site.close()
 
-    every_case(check, count=15, step=range(1, 16))
+    every_case(check, count=21, step=range(1, 22))
 
 
 def test_a_look_at_the_state_changes_nothing(every_case, monkeypatch, failed_look):
