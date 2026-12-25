@@ -417,7 +417,8 @@ def owner_key(config):
     Agents hold only binding or install secrets, so they cannot derive it.
     """
     secret = config.account_token or config.enrollment_key
-    if secret is None:
+    # An empty secret would make the credential computable by anyone.
+    if not secret:
         return None
     digest = hmac.new(secret.encode(), b"teamup-owner-v1", hashlib.sha256).digest()
     return base64.urlsafe_b64encode(digest).decode().rstrip("=")
