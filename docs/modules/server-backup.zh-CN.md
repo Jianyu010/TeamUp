@@ -19,12 +19,46 @@
   不要使用 `%LOCALAPPDATA%\TeamUp`：那是 Windows 原生 Client 自己的目录，而 Server 的目录里不能有其他内容。
   `C:\ProgramData\TeamUp` 会被拒绝，因为 Windows 允许所有用户在 `C:\ProgramData` 中添加文件
   （[#662](https://github.com/Jianyu010/TeamUp/issues/662)）。
-  其他位置可用的条件是：从该目录往上直到盘符根目录（不含根目录）的每一级父目录，所有者都是你自己的账户、
+  其他位置可用的条件是：每一级父目录的所有者都是你自己的账户、
   `SYSTEM`、`Administrators` 或 `TrustedInstaller`，并且没有给其他任何账户修改它的权限。
+  盘符根目录也会被检查（[#767](https://github.com/Jianyu010/TeamUp/issues/767)），但规则不同：
+  根目录的所有者必须是上述账户之一，并且其他任何账户都不能在根目录上拥有“删除子文件夹及文件”、
+  “更改权限”或“取得所有权”。其他账户可以在盘符根目录下新建文件夹，这是 Windows 的默认设置。
+  这条规则只适用于指向本地卷的盘符；指向文件夹的 `subst` 盘符、映射的网络驱动器或 `\\server\share` 路径
+  按父目录的更严格规则检查。不带盘符的路径（如 `\TeamUp`）和 `\\?\` 形式的路径也是如此，
+  因此请写出以盘符开头的完整路径。未在 Windows 装载管理器（Mount Manager）中注册的本地卷
+  （某些磁盘驱动程序会创建这样的卷）按更严格的规则检查，或者被拒绝。
+  **升级说明：**早期版本从不检查盘符根目录。如果 Server 的目录所在磁盘的根目录不符合这条规则
+  （例如根目录归 `NETWORK SERVICE` 所有），Server 现在会拒绝启动并报告 `private_path_acl_unsafe`；
+  不会删除或修改任何数据。对 Server 的目录运行 `verify`，查看是哪个目录和哪个账户被拒绝。
+  `icacls D:\` 显示盘符根目录的权限条目，其中这三种权限显示为 `DC`、`WDAC` 和 `WO`，
+  包含它们的完全控制显示为 `F`。`(Get-Acl D:\).Owner` 显示所有者，只能在 PowerShell 中使用。
+  处理办法按安全程度从高到低如下：
+  1. **移动 Server 的目录**：按下文“已有部署”的步骤移到符合条件的位置，例如 `%LOCALAPPDATA%\TeamUp-Server`。
+     这不影响其他程序。数据库中记录过 `artifact_path` 时暂不能移动。
+  2. **更改盘符根目录的所有者**：适用于所有者被拒绝的情况。在提升权限的命令行中运行
+     `icacls D:\ /setowner *S-1-5-32-544`，把根目录交给 Administrators。如果被拒绝访问，运行 `takeown /F D:\ /A`。
+  3. **删除盘符根目录上的条目**：仅在被拒绝的是某个条目、且无法移动目录时使用。
+     删除会去掉该账户在根目录上的全部授权，继承这些授权的现有文件和文件夹也会受影响，
+     因此该磁盘上的其他程序可能失去访问权限。如果它是唯一的条目（例如 Everyone 完全控制），
+     `icacls` 会拒绝删除它，因为删除后任何人都无法打开该磁盘。所以要先在提升权限的命令行中授予受信任账户访问权限，任何一条命令失败就停止：
+     `icacls D:\ /grant "*S-1-5-18:(OI)(CI)F"`（SYSTEM）、
+     `icacls D:\ /grant "*S-1-5-32-544:(OI)(CI)F"`（Administrators），以及
+     `icacls D:\ /grant "*<Server 账户的 SID>:(OI)(CI)RX"`，因为 Server 以非提升权限运行，必须能读取根目录。
+     最后这项授权会被该磁盘上的内容继承；只有当剩余的条目（例如 Users 的读取权限）都不允许该账户读取根目录时才需要它。
+     以该账户运行 `whoami /user` 可查看其 SID。然后运行 `icacls D:\ /remove:g "*<被拒绝的 SID>"`。
+
+  第 2、3 步只针对盘符根目录。如果被拒绝的是其他父目录，请移动 Server 的目录，或按下文所述更改该目录的所有者；
+  只要该目录仍在继承权限，从上级继承来的条目就无法在该目录上删除。
+  这里用 SID 表示账户，因为账户名称在不同语言版本的 Windows 中不同。`icacls` 要求在 SID 前加 `*`，
+  `verify` 打印的 SID 也要加。
+  如果错误信息说某个根目录未被识别为本地卷，不要修改它的权限，而应使用以该卷盘符开头的路径。
+
   父目录上直接出现 Domain Admins 或其他具名账户时会被拒绝。用 `icacls <parent>` 查看权限条目，
   用 PowerShell 的 `(Get-Acl <parent>).Owner` 查看所有者；`icacls` 不显示所有者。
   `provision` 或 `verify` 拒绝某个父目录时，错误信息会指出该目录和账户。如果 Server 拒绝启动且只打印
-  `private_path_acl_unsafe` 这样的类别，运行 `teamup-server verify --path <root>` 查看原因。
+  `private_path_acl_unsafe` 这样的类别，运行 `teamup-server verify --path <root>` 查看原因；
+  `<root>` 是 Server 的目录，不是盘符根目录。
   管理员在未提升权限时创建的目录归该管理员的个人账户所有，因此即使之后收紧了权限条目，
   以另一个账户运行的 Server 仍会在那里被拒绝。迁移后仍归旧账户所有的用户配置目录也是如此。
   用 `icacls <parent> /setowner <account>` 把目录交给受信任的所有者。
