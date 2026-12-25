@@ -48,7 +48,8 @@ class PrivatePathError(Exception):
 
     A refused Windows parent folder also records its cause: ``folder``, and for
     an owner or an entry the binary SID in ``account``. ``strict_root`` marks a
-    root that is not known to be a volume. Only ``describe`` puts them into text, and only ``provision`` and ``verify`` print that.
+    root that is not known to be a volume, and ``volume_error`` is the Windows
+    error of an unanswered volume query. Only ``describe`` puts them into text, and only ``provision`` and ``verify`` print that.
     """
 
     def __init__(self, category: str, *, account: bytes = b"", owner: bool = False):
@@ -59,6 +60,7 @@ class PrivatePathError(Exception):
         self.account = account
         self.owner = owner
         self.strict_root = False
+        self.volume_error: int | None = None
         super().__init__(category)
 
     def describe(self) -> str:
@@ -72,6 +74,11 @@ class PrivatePathError(Exception):
             if name:
                 who = f"{who} ({name})"
             text += f" is owned by {who}" if self.owner else f" can be changed by {who}"
+        if self.volume_error is not None:
+            return (
+                f"{text}. Windows did not say whether this root is a local volume "
+                f"(error {self.volume_error})."
+            )
         if self.category != "private_path_acl_unsafe":
             return text
         if self.strict_root:
@@ -281,6 +288,7 @@ def _volume_answer(found: bool, error: int) -> bool:
     if error == _ERROR_INVALID_PARAMETER:
         return False
     refusal = PrivatePathError("private_path_acl_unavailable")
+    refusal.volume_error = error
     refusal.add_note(f"winerror={error}")
     raise refusal
 

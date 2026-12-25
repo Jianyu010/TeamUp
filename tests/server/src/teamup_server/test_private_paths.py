@@ -2908,7 +2908,11 @@ def test_any_other_error_leaves_the_volume_question_open(error):
         "D:\\TeamUp", {"D:\\": (ADMINISTRATORS, ADD_TO_ROOT)}, volume=failure.value
     )
     assert refusal is failure.value
-    assert refusal.describe() == "private_path_acl_unavailable: folder D:\\"
+    assert refusal.describe() == (
+        "private_path_acl_unavailable: folder D:\\. Windows did not say whether this "
+        f"root is a local volume (error {error})."
+    )
+    assert str(refusal) == "private_path_acl_unavailable"
 
 
 def test_a_volume_that_was_found_is_one():
