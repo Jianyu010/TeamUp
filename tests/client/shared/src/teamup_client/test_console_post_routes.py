@@ -197,6 +197,18 @@ ROUTES = (
     }),
     room("/api/room-recover-leadership", "reader.recover_room_leadership", {"member_id": MEMBER, "leadership_epoch": 7}),
     room("/api/room-revive", "reader.revive_private_room", {"member_id": MEMBER, "client_request_id": "revive"}),
+    # Hidden rooms (client-console.md, "Hidden rooms").
+    Route(
+        "/api/hidden-rooms", (call("reader.create_hidden_room", SESSION, {
+            "name": "Quiet work", "visible_to": ["bob"], "rules": "Rules", "protocol": "Protocol",
+            "history_policy": "retained",
+        }),), {"session": SESSION}, {
+            "name": "Quiet work", "visible_to": ["bob"], "rules": "Rules", "protocol": "Protocol",
+            "history_policy": "retained",
+        },
+    ),
+    room("/api/room-visible-to/grant", "reader.grant_room_visibility", {"username": "bob"}, "bob"),
+    room("/api/room-visible-to/revoke", "reader.revoke_room_visibility", {"username": "bob"}, "bob"),
     Route(
         "/api/private-retention-approvals",
         (call("reader.approve_private_retention", {"member_id": MEMBER, "policy_digest": "d" * 64}),),

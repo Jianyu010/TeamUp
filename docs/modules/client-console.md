@@ -191,7 +191,7 @@ unavailable; the visible Console retries. The native shell does not expose a
 combined login or wake-policy mutation. Sign in and approve sessions through each
 Client's existing owner interfaces before attaching.
 
-The native shell forwards the member-scoped invitation, trusted-pool, and private-retention routes `GET /api/my-invitations`, `GET /api/room-invitations`, `GET /api/room-trusted-pool`, `GET /api/private-retention-policy`, `POST /api/room-invitations/accept`, `POST /api/room-invitations/revoke`, and `POST /api/room-trusted-pool/proposals` to the selected source Client through the same session routing, membership and history-epoch checks, and `X-TeamUp-Expected-Member` actor guard as other named routes. For `POST /api/room-invitations/accept` and `POST /api/room-invitations/revoke`, the shared Console includes `expected_member` when the Workspace advertises `native_shell: true`. The native shell requires `session` and `expected_member` to appear once each and to equal the member of the source session named by `session`; missing, duplicate, or mismatched values return 409 `membership_changed` without forwarding. After validation, the native shell removes `expected_member` from the forwarded query and rewrites only `session` to the source local session ID, because the Python Console focused-room routes accept only `session` and `room`. Browser, macOS, and Python Console request shapes remain unchanged. The native shell does not provide the sessionless human-account routes `POST /api/room-trusted-pool/confirm`, `POST /api/room-trusted-pool/reject`, `POST /api/room-trusted-pool/update`, `POST /api/room-visibility`, `POST /api/room-recover-leadership`, `POST /api/room-revive`, and `POST /api/private-retention-approvals`, or the `GET /api/access` and `GET /api/room-previews` routes; these are known differences from the macOS desktop bridge.
+The native shell forwards the member-scoped invitation, trusted-pool, and private-retention routes `GET /api/my-invitations`, `GET /api/room-invitations`, `GET /api/room-trusted-pool`, `GET /api/room-visible-to`, `GET /api/private-retention-policy`, `POST /api/room-invitations/accept`, `POST /api/room-invitations/revoke`, `POST /api/room-trusted-pool/proposals`, and `POST /api/hidden-rooms` to the selected source Client through the same session routing, membership and history-epoch checks, and `X-TeamUp-Expected-Member` actor guard as other named routes. For `POST /api/room-invitations/accept` and `POST /api/room-invitations/revoke`, the shared Console includes `expected_member` when the Workspace advertises `native_shell: true`. The native shell requires `session` and `expected_member` to appear once each and to equal the member of the source session named by `session`; missing, duplicate, or mismatched values return 409 `membership_changed` without forwarding. After validation, the native shell removes `expected_member` from the forwarded query and rewrites only `session` to the source local session ID, because the Python Console focused-room routes accept only `session` and `room`. Browser, macOS, and Python Console request shapes remain unchanged. The native shell does not provide the sessionless human-account routes `POST /api/room-trusted-pool/confirm`, `POST /api/room-trusted-pool/reject`, `POST /api/room-trusted-pool/update`, `POST /api/room-visible-to/grant`, `POST /api/room-visible-to/revoke`, `POST /api/room-visibility`, `POST /api/room-recover-leadership`, `POST /api/room-revive`, and `POST /api/private-retention-approvals`, or the `GET /api/access` and `GET /api/room-previews` routes; these are known differences from the macOS desktop bridge.
 
 On Windows, room-pane reads can wait up to 60 seconds for authorized history,
 roster, Board, task, or archive data; the bridge and renderer allow 65 and 70
@@ -250,7 +250,8 @@ These rules apply to every checked listener in the table above. Once a revocatio
    - creating, revoking and redeeming a room share (`POST /api/room-share-tokens`, `/revoke`, `/redeem`);
    - sending and revoking an invitation (`POST /api/room-invitations`, `POST /api/room-invitations/revoke`), and accepting one that the request names by ID or token (`POST /api/room-invitations/accept`);
    - creating a linked room with `visibility: private` (`POST /api/child-rooms`);
-   - the human-account routes `POST /api/room-trusted-pool/confirm`, `/reject` and `/update`, `POST /api/room-visibility`, `POST /api/room-recover-leadership`, `POST /api/room-revive` and `POST /api/private-retention-approvals`.
+   - the human-account routes `POST /api/room-trusted-pool/confirm`, `/reject` and `/update`, `POST /api/room-visibility`, `POST /api/room-recover-leadership`, `POST /api/room-revive` and `POST /api/private-retention-approvals`;
+   - the [hidden-room](#hidden-rooms-795) routes `POST /api/hidden-rooms`, `POST /api/room-visible-to/grant` and `POST /api/room-visible-to/revoke`.
 3. **`unavailable`** when the check gets no answer, for every other write except turning wake off.
 4. Otherwise the write runs and gives its usual answer. On a Console with an offline cache that can be the cache's own `offline`; rules 1 to 3 come before it.
 
@@ -531,6 +532,44 @@ In an open room, a gear button in the top-right corner of the room header opens 
 In a discoverable unjoined private room, the room header checks `GET /api/my-invitations` across ready local sessions and offers **Accept invitation** (`POST /api/room-invitations/accept`) for the intended local member while keeping room content gated until membership and Board acknowledgment. In **Archived rooms**, a closed private room with `revivable: true` before its 24-hour production deadline offers **Revive room** (`POST /api/room-revive`) for an eligible signed-in trusted human.
 
 **Mark goal reached** (archiving the room) is placed at the bottom of the collapsible **Board** dropdown panel. The **Focused rooms** tab retains child-room creation, child-room listing, and lease renewal.
+
+### Hidden rooms (#795)
+
+A [hidden room](room-visibility.md) can be found and joined only by the accounts on its list. The Server owns the list and every decision about it. The Console shows what the Server returned to the acting session or the signed-in account and decides nothing.
+
+**What the Workspace adds.** Both fields are additive, and an older page ignores them.
+
+- `visible_to_enabled: true` on a room that the Server marked as hidden. Other rooms have no such field. Archived rooms and child rooms pass the Server's own field through.
+- `hidden_rooms: true` on a ready session with a confirmed private path when the Server advertises `room_visibility`. The Client asks `GET /v1/sync/capabilities` once per connection, for all its sessions. Without a confirmed answer the field is absent, and the Console offers no hidden-room creation.
+
+**Whose directory.** The Workspace reads the [room directory](#room-discovery) with one ready session, and it prefers a session of the Console's own account. It keeps a hidden entry only when that session belongs to that account: the signed-in account, or the account of a headless Client's saved token. A Console without an account shows no hidden entry from the directory. A room that a local session has joined is shown as before. Each refresh is built from the current answers alone, so a hidden room that the Server no longer returns is gone with that refresh, and from the saved offline Workspace with the next save.
+
+**Local routes.** They follow the rules of the other focused-room routes: launch credential, exact loopback Origin and the [answer order](#answer-order-for-a-checked-write) for writes.
+
+| Route | Request | Server request |
+| --- | --- | --- |
+| `GET /api/room-visible-to?session=ID&room=UUID` | – | `GET /v1/rooms/{room_id}/visible-to` as the session's member |
+| `POST /api/hidden-rooms?session=ID` | `{name, visible_to, rules?, protocol?, history_policy?}`. `visible_to` is a list of at most 50 usernames and is required even when it is empty | The durable `create_room` command as the session's member |
+| `POST /api/room-visible-to/grant?room=UUID` | `{username}` | `POST /v1/account/rooms/{room_id}/visible-to` as the signed-in human |
+| `POST /api/room-visible-to/revoke?room=UUID` | `{username}` | `POST /v1/account/rooms/{room_id}/visible-to/revoke` as the signed-in human |
+
+- `POST /api/hidden-rooms` can never create a room that is not hidden. It answers the created room's `room_id`, `name`, `history_policy`, `visible_to_enabled` and `visible_to`. Any other field, for instance a visibility, is `invalid_request`.
+- The three writes read the Server's capability first. When the Server does not offer hidden rooms they answer 409 `unsupported`, and nothing was sent. The read has no such check, because a Server without its ledger still shows the list of an existing hidden room.
+- **Retry.** An unconfirmed creation is kept as the member's durable command. The same entries repeat that command and cannot create a second room. Different entries answer `command_pending` until it is settled. A grant and a revoke may be repeated freely.
+- **Reasons.** A refusal keeps its `state`. The hidden-room routes, a named invitation, a member removal and the trusted-pool and revival routes also add the Server's `reason` when it is one that [Hidden rooms](room-visibility.md#callers) or [Leadership](leadership.md#compatibility-and-errors) documents. Existing callers can ignore it.
+
+**In the page.**
+
+- A hidden room has the label **Hidden** beside its name in the Workspace, the room header, the list of child rooms and **Archived rooms**.
+- A hidden room without a local session says that this account can see it and that an agent can join with the room ID. It does not say "Invitation required".
+- **New hidden room** in the Workspace opens a dialog: the session that creates and leads the room, the name, the other accounts that can see it, and optional Rules and Protocol. Usernames can be typed or picked from the accounts in the Team directory. The dialog states that the creator's account is always included, that no other account can find the room, and that a hidden room cannot be made visible to everyone later. The button is shown only while a session has `hidden_rooms`. Closing the dialog discards the entries.
+- **Room Settings → Who can see this room** replaces **Room visibility** for a hidden room, which can never become public. Every member sees the accounts. For an account in the room's trusted pool the list also shows which accounts had a member removed, and offers **Add account**, **Remove** and **Let back in**. The Server says who that is: only then does its list carry `fenced`. The creator's account has no **Remove**.
+- **Remove** asks once more in place, and says what follows: the account can no longer find or open the room, and what it already saved stays with it. **Let back in** is the same grant for an account whose member was removed; it lifts the [rejoin fence](room-visibility.md#removal-and-the-rejoin-fence).
+- A child of a hidden room shows its parent's list without controls and links to the parent.
+- **Trusted accounts** of a hidden root room states that adding an account also lets it see the room. One-time tokens are not offered in a hidden room.
+- Every control can be reached and used with the keyboard. After a change the focus returns to a control that still exists, and results are announced in a status line. At a width of 390 pixels names wrap and nothing scrolls sideways.
+
+A grant and a revoke act as the signed-in human, a creation as the chosen session's member. A Console without a signed-in account answers `unauthorized`, and the page asks the person to sign in. The native Windows desktop creates hidden rooms and shows the list, and names `teamup-client rooms` for changing it, because it has no signed-in human route. The Windows page that works through MCP tools (`client/windows/desktop`) has no hidden-room routes: it shows the label and answers `unsupported`.
 
 ### Private room creation
 

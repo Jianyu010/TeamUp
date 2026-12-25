@@ -125,6 +125,7 @@
         </div>
         <div class="room-actions">
           <button type="button" id="open-room-share" aria-haspopup="dialog">Join with token</button>
+          <button type="button" id="open-hidden-room" aria-haspopup="dialog" hidden>New hidden room</button>
           <button type="button" id="open-room-archive">Archived rooms</button>
         </div>
       </section>
@@ -193,6 +194,16 @@
                     <span class="settings-menu-text">
                       <strong>Room visibility</strong>
                       <small id="settings-visibility-sub">Switch between public and private</small>
+                    </span>
+                    <span class="settings-menu-chevron" aria-hidden="true">›</span>
+                  </button>
+                  <button type="button" id="settings-open-visible-to" class="settings-menu-item" role="menuitem" hidden>
+                    <span class="settings-menu-icon" aria-hidden="true">
+                      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z"></path><circle cx="12" cy="12" r="3"></circle></svg>
+                    </span>
+                    <span class="settings-menu-text">
+                      <strong>Who can see this room</strong>
+                      <small>Accounts that can find and join it</small>
                     </span>
                     <span class="settings-menu-chevron" aria-hidden="true">›</span>
                   </button>
@@ -510,6 +521,23 @@
           </form>
         </section>
       </section>
+      <section id="settings-pane-visible-to" class="settings-pane" hidden>
+        <p id="visible-to-status" class="muted" role="status"></p>
+        <section class="settings-section" aria-labelledby="visible-to-title">
+          <h3 id="visible-to-title" class="sr-only">Who can see this room</h3>
+          <p id="visible-to-intro" class="muted"></p>
+          <button type="button" id="visible-to-parent" hidden>Open the parent room</button>
+          <ul id="visible-to-list" class="pool-list" aria-labelledby="visible-to-title"></ul>
+          <form id="visible-to-form" hidden>
+            <label>Account username
+              <input id="visible-to-username" list="visible-to-suggestions" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="64">
+            </label>
+            <datalist id="visible-to-suggestions"></datalist>
+            <button type="submit" id="visible-to-add" class="settings-primary-btn">Add account</button>
+          </form>
+          <p id="visible-to-hint" class="muted"></p>
+        </section>
+      </section>
     </div>
   </aside>
   <div id="pool-context-menu" class="context-menu" role="menu" aria-label="Trusted account actions" hidden>
@@ -595,6 +623,34 @@
     <div class="session-dialog-actions">
       <button type="button" id="room-share-confirm" class="settings-primary-btn" disabled>Confirm and join</button>
     </div>
+  </dialog>
+  <dialog id="hidden-room-dialog" class="session-dialog" aria-labelledby="hidden-room-title">
+    <header class="archive-heading">
+      <h2 id="hidden-room-title">New hidden room</h2>
+      <form method="dialog"><button type="submit">Close</button></form>
+    </header>
+    <p class="muted">Only the accounts you choose can find this room and join it. You can add accounts later. A hidden room can never be made visible to everyone.</p>
+    <form id="hidden-room-form">
+      <label>Room name <input id="hidden-room-name" autocomplete="off" maxlength="200"></label>
+      <label class="session-picker">Create as <select id="hidden-room-session" aria-describedby="hidden-room-included"></select><small class="session-picker-owner" id="hidden-room-owner" hidden></small></label>
+      <p id="hidden-room-included" class="muted"></p>
+      <label for="hidden-room-username">Other accounts that can see it</label>
+      <div class="hidden-room-add">
+        <input id="hidden-room-username" list="hidden-room-suggestions" placeholder="Username" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="64">
+        <button type="button" id="hidden-room-add">Add account</button>
+      </div>
+      <datalist id="hidden-room-suggestions"></datalist>
+      <ul id="hidden-room-accounts" class="pool-list" aria-label="Accounts added"></ul>
+      <details>
+        <summary>Rules and protocol (optional)</summary>
+        <label>Rules <textarea id="hidden-room-rules" rows="3" maxlength="8000"></textarea></label>
+        <label>Protocol <textarea id="hidden-room-protocol" rows="3" maxlength="8000"></textarea></label>
+      </details>
+      <p id="hidden-room-status" role="status" class="muted"></p>
+      <div class="session-dialog-actions">
+        <button type="submit" id="hidden-room-create" class="settings-primary-btn">Create hidden room</button>
+      </div>
+    </form>
   </dialog>
   <dialog id="room-archive-dialog" aria-labelledby="room-archive-title" class="session-dialog">
     <header class="archive-heading">

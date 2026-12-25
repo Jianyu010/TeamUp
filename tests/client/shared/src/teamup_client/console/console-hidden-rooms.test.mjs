@@ -1,0 +1,261 @@
+// docs/modules/client-console.md#hidden-rooms-795
+import assert from "node:assert/strict";
+import {test} from "node:test";
+import {hiddenRoomDialog, roomVisibleTo} from "../../../../../../client/shared/src/teamup_client/console/console-hidden-rooms.mjs";
+
+const room = "247629c4-8e54-4d0e-8b25-7a8c43bf85b2";
+const parentRoom = "1fb1fae4-88ac-4bb8-aec1-be36cb403825";
+
+class Control {
+  listeners = {};
+  children = [];
+  dataset = {};
+  attributes = {};
+  value = "";
+  text = "";
+  hidden = false;
+  disabled = false;
+  get textContent() { return this.text + this.children.map((child) => child.textContent).join(""); }
+  set textContent(value) { this.children = []; this.text = String(value); }
+  addEventListener(name, fn) { this.listeners[name] = fn; }
+  setAttribute(name, value) { this.attributes[name] = value; }
+  append(...items) { this.children.push(...items); }
+  replaceChildren(...items) { this.children = items; }
+  contains(item) { return this === item || this.children.some((child) => child.contains(item)); }
+  focus() { globalThis.document.activeElement = this; }
+  showModal() { this.open = true; }
+  close() { this.open = false; this.listeners.close?.(); }
+  click() { assert.equal(this.disabled, false); return this.listeners.click(); }
+  submit() { return this.listeners.submit({preventDefault() {}}); }
+  key(name) { return this.listeners.keydown({key: name, preventDefault() {}}); }
+  find(label) {
+    if (this.attributes["aria-label"] === label) return this;
+    for (const child of this.children) {
+      const found = child.find(label);
+      if (found) return found;
+    }
+  }
+}
+
+function page(t, respond) {
+  const elements = new Map();
+  const get = (id) => {
+    if (!elements.has(id)) elements.set(id, new Control());
+    return elements.get(id);
+  };
+  const node = (tag, text, className) => Object.assign(new Control(), {tag, text: text ?? "", className});
+  const writes = [];
+  const request = async (path, params, action) => {
+    if (path === "/api/team") return {state: "ready", members: [{owner_username: "alex"}, {owner_username: "dana"}]};
+    if (action) writes.push([path, params, action.body]);
+    return respond(path, params, action);
+  };
+  globalThis.document = {activeElement: null};
+  t.after(() => { delete globalThis.document; });
+  return {get, node, request, writes, focused: () => globalThis.document.activeElement};
+}
+
+const session = {id: "a", member_id: "m", state: "ready", owner_username: "alex", hidden_rooms: true};
+
+function dialog(t, {sessions = [session], respond = () => ({state: "ready", room_id: room}), available = () => true} = {}) {
+  const p = page(t, respond);
+  const opened = [];
+  const api = hiddenRoomDialog({
+    ...p, available, workspace: () => ({sessions}), focused: () => null, refresh: async () => {},
+    openRoom: (id) => opened.push(id),
+    renderSessionChoices: (chooser, choices, id) => { chooser.value = id; },
+  });
+  const el = (name) => p.get("hidden-room-" + name);
+  return {...p, api, el, opened, trigger: p.get("open-hidden-room"), async open() {
+    p.get("open-hidden-room").click();
+    await new Promise(setImmediate);
+  }};
+}
+
+test("creation is offered only while a session can create a hidden room", (t) => {
+  let live = true;
+  const sessions = [{...session, hidden_rooms: undefined}, {...session, state: "unavailable"}];
+  const d = dialog(t, {sessions, available: () => live});
+  d.api.observe();
+  assert.equal(d.trigger.hidden, true);
+  sessions.push(session);
+  d.api.observe();
+  assert.equal(d.trigger.hidden, false);
+  d.trigger.click();
+  assert.equal(d.el("dialog").open, true);
+  live = false;  // Offline: the dialog closes and its entries are gone.
+  d.el("name").value = "Quiet work";
+  d.api.observe();
+  assert.equal(d.el("dialog").open, false);
+  assert.equal(d.el("name").value, "");
+});
+
+test("one creation sends the typed accounts, without the creator's own, and opens the room", async (t) => {
+  const d = dialog(t);
+  await d.open();
+  assert.match(d.el("included").textContent, /^alex owns this session/);
+  assert.deepEqual(d.el("suggestions").children.map(({value}) => value), ["dana"]);
+  d.el("name").value = "  Quiet work ";
+  for (const name of ["dana", "dana", "alex", "sam"]) {
+    d.el("username").value = name;
+    d.el("username").key("Enter");
+  }
+  assert.deepEqual(d.writes, []);  // Enter in the account field creates nothing.
+  d.el("accounts").find("Remove sam").click();
+  d.el("username").value = "bo";  // Typed but not added yet: it still counts.
+  await d.el("form").submit();
+  assert.deepEqual(d.writes, [["/api/hidden-rooms", {session: "a"}, {name: "Quiet work", visible_to: ["dana", "bo"]}]]);
+  assert.deepEqual(d.opened, [room]);
+  assert.equal(d.el("dialog").open, false);
+});
+
+test("a room without a name or for no one else is not created by accident", async (t) => {
+  const d = dialog(t);
+  await d.open();
+  await d.el("form").submit();
+  assert.deepEqual(d.writes, []);
+  assert.equal(d.focused(), d.el("name"));
+  d.el("name").value = "Only me";
+  await d.el("form").submit();
+  // Even alone, the request says that the room is hidden.
+  assert.deepEqual(d.writes[0][2], {name: "Only me", visible_to: []});
+});
+
+for (const [answer, words] of [
+  [{state: "command_outcome_unknown"}, /cannot create a second room/],
+  [undefined, /cannot create a second room/],
+  [{state: "command_pending"}, /not confirmed yet/],
+  [{state: "invalid_request"}, /every username exists/],
+  [{state: "conflict", reason: "reconciliation_ledger_required"}, /without its ledger/],
+  [{state: "unsupported"}, /No room was created/],
+]) {
+  test("a creation answered " + JSON.stringify(answer) + " keeps the entries and says why", async (t) => {
+    const d = dialog(t, {respond: () => { if (!answer) throw new Error("lost"); return answer; }});
+    await d.open();
+    d.el("name").value = "Quiet work";
+    d.el("username").value = "dana";
+    await d.el("form").submit();
+    assert.match(d.el("status").textContent, words);
+    assert.deepEqual(d.opened, []);
+    await d.el("form").submit();
+    assert.equal(d.writes.length, 2);
+    assert.deepEqual(d.writes[0], d.writes[1]);  // The same entries repeat the same command.
+  });
+}
+
+const creator = {username: "alex", source: "creator", fenced: false};
+const dana = {username: "dana", source: "grant", fenced: false};
+const sam = {username: "sam", source: "grant", fenced: true};
+
+function pane(t, {accounts = [creator, dana, sam], subject = {room: {id: room}, session: "a", member: "m"},
+  answer = () => ({state: "ready"}), native = false} = {}) {
+  const state = {accounts, subject, read: null};
+  const p = page(t, (path, params, action) => action ? answer(path, params, action, state)
+    : state.read?.() ?? {state: "ready", accounts: state.accounts});
+  const opened = [];
+  const api = roomVisibleTo({
+    ...p, subject: () => state.subject, nativeShell: () => native, changed: async () => {},
+    openRoom: (id) => opened.push(id), canOpen: () => true,
+  });
+  return {...p, api, state, opened, el: (name) => p.get("visible-to-" + name)};
+}
+
+test("a trusted account adds, lets back in and removes; the creator stays", async (t) => {
+  const p = pane(t);
+  await p.api.refresh();
+  assert.equal(p.el("form").hidden, false);
+  assert.equal(p.el("list").find("Remove alex"), undefined);
+  assert.equal(p.el("list").find("Let dana back in"), undefined);
+  await p.el("list").find("Let sam back in").click();
+  assert.equal(p.el("status").textContent, "sam can see this room and join it again.");
+  p.el("username").value = "bo";
+  await p.el("form").submit();
+  assert.deepEqual(p.writes, ["sam", "bo"].map((username) => ["/api/room-visible-to/grant", {room}, {username}]));
+  assert.equal(p.el("username").value, "");
+});
+
+test("a removal asks first and starts on the answer that changes nothing", async (t) => {
+  const p = pane(t);
+  await p.api.refresh();
+  p.el("list").find("Remove dana").click();
+  assert.equal(p.focused(), p.el("list").find("Keep dana"));
+  assert.match(p.el("list").textContent, /What they already saved stays with them/);
+  p.focused().click();
+  assert.equal(p.focused(), p.el("list").find("Remove dana"));
+  assert.deepEqual(p.writes, []);
+  p.focused().click();
+  await p.el("list").find("Remove dana from this room’s list").click();
+  assert.deepEqual(p.writes, [["/api/room-visible-to/revoke", {room}, {username: "dana"}]]);
+  assert.equal(p.focused(), p.el("username"));
+});
+
+test("a refusal is explained and the Server's list is read again", async (t) => {
+  const p = pane(t, {answer: () => ({state: "conflict", reason: "has_members"})});
+  await p.api.refresh();
+  p.el("list").find("Remove dana").click();
+  await p.el("list").find("Remove dana from this room’s list").click();
+  assert.match(p.el("status").textContent, /still has a member/);
+  assert.equal(p.focused(), p.el("list").find("Remove dana"));
+});
+
+test("an account that is not trusted, a child room and native Windows get no controls", async (t) => {
+  const plain = ({fenced, ...account}) => account;
+  for (const options of [
+    {accounts: [plain(creator), plain(dana)]},
+    {subject: {room: {id: room, parent_room_id: parentRoom}, session: "a", member: "m"}},
+    {native: true},
+  ]) {
+    const p = pane(t, options);
+    await p.api.refresh();
+    assert.equal(p.el("form").hidden, true);
+    assert.equal(p.el("list").find("Remove dana"), undefined);
+    assert.match(p.el("list").textContent, /dana/);
+    p.el("username").value = "bo";
+    await p.el("form").submit();
+    assert.deepEqual(p.writes, []);
+    if (options.native) assert.match(p.el("hint").textContent, /teamup-client rooms/);
+    if (options.subject) {
+      p.el("parent").click();
+      assert.deepEqual(p.opened, [parentRoom]);
+    }
+  }
+});
+
+test("a short outage keeps the list and the typed name; a room that is gone clears both", async (t) => {
+  const p = pane(t);
+  await p.api.refresh();
+  p.el("username").value = "bo";
+  p.state.read = () => ({state: "unavailable"});
+  await p.api.refresh();
+  assert.match(p.el("list").textContent, /dana/);
+  assert.equal(p.el("username").value, "bo");
+  p.state.read = () => ({state: "not_found"});
+  await p.api.refresh();
+  assert.equal(p.el("list").textContent, "");
+  assert.equal(p.el("username").value, "");
+  assert.doesNotMatch(p.el("status").textContent, /hidden/i);
+});
+
+test("a refresh during a change does not leave the pane stuck", async (t) => {
+  let finish;
+  const p = pane(t, {answer: () => new Promise((resolve) => { finish = resolve; })});
+  await p.api.refresh();
+  p.el("username").value = "bo";
+  const change = p.el("form").submit();
+  await p.api.refresh();
+  finish({state: "ready"});
+  await change;
+  assert.equal(p.el("add").disabled, false);
+  assert.equal(p.el("status").textContent, "bo can now see this room.");
+});
+
+test("an answer for another room or member is dropped", async (t) => {
+  let finish;
+  const p = pane(t);
+  p.state.read = () => new Promise((resolve) => { finish = resolve; });
+  const reading = p.api.refresh();
+  p.state.subject = {room: {id: parentRoom}, session: "a", member: "m"};
+  finish({state: "ready", accounts: [creator, dana]});
+  await reading;
+  assert.equal(p.el("list").textContent, "");
+});

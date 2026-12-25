@@ -25,7 +25,7 @@ test("serves the bundled console without a running Client", async () => {
   assert.match(html, /id="board-toggle"[^>]*aria-controls="board-panel"[^>]*aria-expanded="false"/);
   assert.match(html, /id="room-id"[\s\S]*id="board-panel"[^>]*hidden/);
   assert.doesNotMatch(html, /id="room-session-actions"/);
-  for (const asset of ["/console-members.js", "/console-history.mjs", "/console-maintenance-notice.mjs", "/console-destination.mjs", "/console-sessions.mjs", "/console-board.js", "/console-sessions.js", "/console-focused-rooms.mjs", "/console-dms.mjs", "/console-room-share.mjs"]) {
+  for (const asset of ["/console-members.js", "/console-history.mjs", "/console-maintenance-notice.mjs", "/console-destination.mjs", "/console-sessions.mjs", "/console-board.js", "/console-sessions.js", "/console-focused-rooms.mjs", "/console-dms.mjs", "/console-room-share.mjs", "/console-hidden-rooms.mjs"]) {
     const script = await handle(new Request(origin + asset));
     assert.equal(script.status, 200);
     assert.equal(script.headers.get("Content-Type"), "text/javascript; charset=utf-8");
@@ -117,6 +117,16 @@ test("relays named reads and writes with the main process credential", async (t)
     assert.equal((await handle(consoleRequest(write, { method: "DELETE" }))).status, 404);
     assert.equal((await handle(consoleRequest(write, { method: "POST" }))).status, 409);
   }
+  // Hidden rooms (client-console.md#hidden-rooms-795): one read and three writes.
+  const visibleTo = "/api/room-visible-to" + scoped;
+  assert.equal((await handle(consoleRequest(visibleTo))).status, 200);
+  assert.equal((await handle(consoleRequest(visibleTo, { method: "POST" }))).status, 404);
+  const listed = "?room=01234567-89ab-4cde-8123-456789abcdef";
+  for (const write of ["/api/hidden-rooms?session=local", "/api/room-visible-to/grant" + listed, "/api/room-visible-to/revoke" + listed]) {
+    assert.equal((await handle(consoleRequest(write))).status, 404);
+    assert.equal((await handle(consoleRequest(write, { method: "POST" }, "https://example.com"))).status, 403);
+    assert.equal((await handle(consoleRequest(write, { method: "POST" }))).status, 409);
+  }
 
   const versions = await handle(consoleRequest("/api/versions"));
   assert.equal(versions.status, 200);
@@ -184,6 +194,10 @@ test("relays named reads and writes with the main process credential", async (t)
     ["/api/room-invitations" + scoped, "GET", ""],
     ["/api/room-invitations" + scoped, "POST", ""],
     ["/api/room-lease" + scoped, "POST", ""],
+    [visibleTo, "GET", ""],
+    ["/api/hidden-rooms?session=local", "POST", ""],
+    ["/api/room-visible-to/grant" + listed, "POST", ""],
+    ["/api/room-visible-to/revoke" + listed, "POST", ""],
     ["/api/versions", "GET", ""],
     [notice, "GET", ""],
     [archive, "GET", ""],

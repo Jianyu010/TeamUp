@@ -1,0 +1,126 @@
+"""Hidden rooms in the Console reader (docs/modules/client-console.md#hidden-rooms-795)."""
+
+import asyncio
+from types import SimpleNamespace
+
+import pytest
+from teamup_client._console_data import ConsoleReader, ConsoleSession
+from teamup_client.ipc import ClientError
+
+OWN, OTHER = "a" * 64, "b" * 64
+ROOM = "247629c4-8e54-4d0e-8b25-7a8c43bf85b2"
+OPEN = "93e57f02-b2d7-4145-a968-9f0b60319c71"
+CAPABILITIES = "/sync/capabilities"
+
+
+class Server:
+    """Two members of two accounts; each sees its own account's hidden room."""
+
+    def __init__(self, offered=True):
+        self.offered = offered
+        self.calls = []
+
+    async def __call__(self, method, path, token, *, query=None, body=None):
+        self.calls.append((path, token))
+        if path == "/members/me":
+            return {"member_id": f"member-{token}", "role_description": token}
+        if path == "/rooms":
+            return {"rooms": []}
+        if path == "/room-directory":
+            return {"rooms": [
+                {"room_id": ROOM, "name": f"Hidden from others by {token}", "visibility": "private",
+                 "history_policy": "since_joining", "visible_to_enabled": True},
+                {"room_id": OPEN, "name": "Open", "history_policy": "since_joining"},
+            ], "next_after": None}
+        if path == CAPABILITIES:
+            if isinstance(self.offered, Exception):
+                raise self.offered
+            return {"room_visibility": True} if self.offered else {}
+        raise AssertionError(path)
+
+    def asked(self, path):
+        return [token for called, token in self.calls if called == path]
+
+
+def console(server, *, own=(), sessions=(OTHER, OWN), secure=True):
+    async def account_sessions():
+        if isinstance(own, Exception):
+            raise own
+        return frozenset(own)
+
+    listed = tuple(
+        ConsoleSession(name, "fixture", name[0], f"token-{name[0]}", 1, f"member-token-{name[0]}")
+        for name in sessions
+    )
+    lifecycle = SimpleNamespace(
+        secure_private=secure, console_retired_sessions=list, console_inactive_read_errors=set,
+        console_account_sessions=account_sessions,
+    )
+    return ConsoleReader(lambda: listed, server, lifecycle, secure_private=lambda _: secure)
+
+
+def rooms(workspace):
+    return {room["id"]: room for room in workspace["rooms"]}
+
+
+def test_a_hidden_room_comes_only_from_a_session_of_the_consoles_own_account():
+    server = Server()
+    shown = rooms(asyncio.run(console(server, own={OWN}).workspace()))
+    # The other account's session is listed first, but its answer is not even asked for.
+    assert server.asked("/room-directory") == ["token-a"]
+    assert shown[ROOM]["name"] == "Hidden from others by token-a"
+    assert shown[ROOM]["visible_to_enabled"] is True
+    assert "visible_to_enabled" not in shown[OPEN]
+
+
+@pytest.mark.parametrize("own", [
+    pytest.param((), id="no-session-of-this-account"),
+    pytest.param(ClientError("unavailable", "No answer"), id="account-unknown"),
+])
+def test_without_a_session_of_the_account_only_other_rooms_are_shown(own):
+    workspace = asyncio.run(console(Server(), own=own).workspace())
+    assert set(rooms(workspace)) == {OPEN}
+    assert workspace["directory_available"] is True
+
+
+def flags(workspace):
+    return [session.get("hidden_rooms") for session in workspace["sessions"]]
+
+
+def test_one_capability_answer_serves_every_session_until_the_connection_changes():
+    server = Server()
+    reader = console(server, own={OWN})
+
+    async def scenario():
+        for _ in range(2):
+            assert flags(await reader.workspace()) == [True, True]
+        assert len(server.asked(CAPABILITIES)) == 1
+        reader._connection_epoch += 1  # A new connection may reach a Server without its ledger.
+        server.offered = False
+        assert flags(await reader.workspace()) == [None, None]
+        assert len(server.asked(CAPABILITIES)) == 2
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("answer", "asked"), [
+    (False, 1),
+    (ClientError("not_found", "Unknown route"), 1),  # an older Server is an answer
+    (ClientError("rate_limited", "Later"), 2),  # a failure is not: ask again
+])
+def test_no_confirmed_capability_offers_nothing(answer, asked):
+    server = Server(answer)
+    reader = console(server, own={OWN})
+
+    async def scenario():
+        for _ in range(2):
+            assert flags(await reader.workspace()) == [None, None]
+
+    asyncio.run(scenario())
+    assert len(server.asked(CAPABILITIES)) == asked
+
+
+def test_an_unconfirmed_private_path_is_not_asked_and_offers_nothing():
+    server = Server()
+    assert flags(asyncio.run(console(server, own={OWN}, secure=False).workspace())) == [None, None]
+    assert server.asked(CAPABILITIES) == []

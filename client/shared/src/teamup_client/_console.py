@@ -83,6 +83,7 @@ STATIC = {
     "/console-updates.mjs": ("console-updates.mjs", "text/javascript; charset=utf-8"),
     "/console-history.mjs": ("console-history.mjs", "text/javascript; charset=utf-8"),
     "/console-sessions.mjs": ("console-sessions.mjs", "text/javascript; charset=utf-8"),
+    "/console-hidden-rooms.mjs": ("console-hidden-rooms.mjs", "text/javascript; charset=utf-8"),
     "/console-room-share.mjs": ("console-room-share.mjs", "text/javascript; charset=utf-8"),
     "/console-dms.mjs": ("console-dms.mjs", "text/javascript; charset=utf-8"),
     "/console-members.js": ("console-members.js", "text/javascript; charset=utf-8"),
@@ -97,6 +98,7 @@ FOCUSED_ROOM_READS = {
     "/api/room-invitations": "invitations",
     "/api/room-leadership": "leadership/candidates",
     "/api/room-trusted-pool": "trusted-pool",
+    "/api/room-visible-to": "visible-to",
 }
 FOCUSED_ROOM_WRITES = {
     "/api/child-rooms": "children",
@@ -1718,6 +1720,33 @@ class Handler(BaseHTTPRequestHandler):
                 params["session"], params["room"], FOCUSED_ROOM_WRITES[path], body
             )
 
+        if path == "/api/hidden-rooms":
+            params = self._params(query)
+            if set(params) != {"session"} or not self._hex_id(params["session"], 64):
+                raise ValueError
+            body = self._action_body(required=True)
+            # `visible_to` is required, so this can never create a room that is not hidden.
+            if not {"name", "visible_to"} <= body.keys() <= {
+                "name", "visible_to", "rules", "protocol", "history_policy",
+            } or not valid_params(OPERATIONS["create_room"], body) or body["visible_to"] is None:
+                raise ValueError
+            self._private()
+            return self._reader.create_hidden_room(params["session"], body)
+
+        if path in ("/api/room-visible-to/grant", "/api/room-visible-to/revoke"):
+            params = self._params(query)
+            if set(params) != {"room"} or not is_uuid(params["room"]):
+                raise ValueError
+            body = self._action_body(required=True)
+            if set(body) != {"username"} or not is_string(body["username"], 64):
+                raise ValueError
+            self._private()
+            change = (
+                self._reader.grant_room_visibility if path.endswith("/grant")
+                else self._reader.revoke_room_visibility
+            )
+            return change(params["room"], body["username"])
+
         if path == "/api/room-invitations/revoke":
             params = self._params(query)
             self._focused_room_scope(params)
@@ -2112,6 +2141,7 @@ class Handler(BaseHTTPRequestHandler):
                     "member_identity_changed": 409,
                     "room_archived": 409,
                     "room_has_live_children": 409,
+                    "unsupported": 409,
                     "invalid_peer": 422,
                     "invalid_request": 422,
                     "unavailable": 503,

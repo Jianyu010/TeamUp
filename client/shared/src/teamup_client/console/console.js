@@ -1,4 +1,5 @@
 import {roomShareDialog} from "/console-room-share.mjs";
+import {hiddenLabel, hiddenRoomDialog, isHidden, roomVisibleTo} from "/console-hidden-rooms.mjs";
 import {startSettings, startSetup, connectionAlternatives, selectConnection} from "/console-settings.mjs";
 import {directMessages, dmAvailable} from "/console-dms.mjs";
 import {maintenanceNoticePanel} from "/console-maintenance-notice.mjs";
@@ -248,6 +249,7 @@ function supports(capability) {
 
 function renderCapabilities() {
   roomShare.observe();
+  hiddenRooms.observe();
   for (const [id, capability] of [
     ["tasks-tab", "tasks"], ["focus-tab", "focused_rooms"], ["room-settings-btn", "room_settings"],
     ["open-retention", "retention"], ["open-room-archive", "archive"], ["board-toggle", "board"],
@@ -675,6 +677,25 @@ const roomShare = roomShareDialog({
   },
 });
 
+const hiddenRooms = hiddenRoomDialog({
+  get, node, renderSessionChoices, request: read, refresh, openRoom,
+  workspace: () => state.workspace,
+  focused: () => state.focused,
+  available: () => !readOnly() && supports("room_settings"),
+});
+
+const visibleTo = roomVisibleTo({
+  get, node, request: read, changed: refresh, openRoom,
+  subject: () => {
+    const room = activeRoom();
+    const session = sessionFor(state.focusActor);
+    return state.page === "room" && isHidden(room) && session
+      ? {room, session: session.id, member: session.member_id} : null;
+  },
+  nativeShell: () => state.workspace?.native_shell === true,
+  canOpen: (id) => state.workspace.rooms.some((room) => room.id === id),
+});
+
 const archiveDialog = get("room-archive-dialog");
 const archiveSession = get("room-archive-session");
 const archiveRoom = get("room-archive-room");
@@ -753,7 +774,7 @@ async function loadArchiveRooms(after = null) {
             ? "Trusted pool lost"
             : "Inactive";
       const date = new Date(room.archived_at).toLocaleString();
-      const option = node("option", room.name + " · " + reason + " · " + date);
+      const option = node("option", room.name + (isHidden(room) ? " · Hidden" : "") + " · " + reason + " · " + date);
       option.value = room.room_id;
       archiveRoom.append(option);
     }
@@ -818,7 +839,10 @@ function renderRoomView() {
   get("settings-open-board").hidden = !joined || !supports("board");
   get("settings-open-pool").hidden = !joined || !supports("focused_rooms");
   get("settings-open-invite").hidden = !joined;
-  get("settings-open-visibility").hidden = !joined;
+  // A hidden room can never be public, so its list replaces the public/private switch.
+  const hidden = isHidden(activeRoom());
+  get("settings-open-visibility").hidden = !joined || hidden;
+  get("settings-open-visible-to").hidden = !joined || !hidden || !supports("focused_rooms");
   get("settings-menu-divider").hidden = !joined;
   get("tasks-tab").setAttribute("aria-pressed", String(view === "tasks"));
   get("focus-tab").setAttribute("aria-pressed", String(view === "focus"));
@@ -838,6 +862,7 @@ const roomSettingsTitles = {
   pool: "Trusted accounts",
   invite: "Invite members",
   visibility: "Room visibility",
+  "visible-to": "Who can see this room",
 };
 let activeSettingsPane = null;
 
@@ -856,6 +881,10 @@ function toggleRoomSettingsMenu() {
 
 function closeRoomSettingsDrawer() {
   if (!roomSettingsDrawer) return;
+  if (activeSettingsPane === "visible-to") {
+    visibleTo.reset();
+    if (roomSettingsDrawer.contains(document.activeElement)) roomSettingsBtn.focus();
+  }
   activeSettingsPane = null;
   roomSettingsDrawer.hidden = true;
   roomSettingsBackdrop.hidden = true;
@@ -869,12 +898,15 @@ function openRoomSettingsDrawer(pane) {
   closeRoomSettingsMenu();
   activeSettingsPane = pane;
   get("room-settings-drawer-title").textContent = roomSettingsTitles[pane] ?? "Room settings";
-  for (const name of ["board", "pool", "invite", "visibility"]) {
+  for (const name of ["board", "pool", "invite", "visibility", "visible-to"]) {
     get("settings-pane-" + name).hidden = name !== pane;
   }
   roomSettingsBackdrop.hidden = false;
   roomSettingsDrawer.hidden = false;
-  if (pane === "board") {
+  if (pane === "visible-to") {
+    get("room-settings-close").focus();
+    void visibleTo.refresh();
+  } else if (pane === "board") {
     void boardPanel.openEditor();
   } else {
     void focused.refresh({forceSettings: true});
@@ -1071,8 +1103,10 @@ function renderWorkspace() {
     const noun = room.memberships.length === 1 ? "session" : "sessions";
     const description = room.memberships.length
       ? room.memberships.length + " of your " + noun
+      : isHidden(room) ? "Visible to your account"
       : (isPrivate ? "Invitation required" : "No local sessions joined");
     const button = card(title, description);
+    if (isHidden(room)) button.firstElementChild.append(hiddenLabel(node));
     button.dataset.room = room.id;
     if (state.page === "room" && state.room === room.id) button.setAttribute("aria-current", "page");
     if (state.page === "workspace") button.title = "Double-click or press Enter to open";
@@ -1162,7 +1196,10 @@ function drawWires() {
 }
 
 function show(page) {
-  if (page !== "workspace") roomShare.reset();
+  if (page !== "workspace") {
+    roomShare.reset();
+    hiddenRooms.reset();
+  }
   if (page !== "room") {
     leaveRoomChat();
     state.chat = null;
@@ -1208,6 +1245,7 @@ function renderRoomHeader() {
   const isPrivate = room.visibility === "private";
   const displayName = isPrivate ? room.name + " 🔒" : room.name;
   get("compact-room").textContent = displayName;
+  if (isHidden(room)) get("compact-room").append(hiddenLabel(node));
   get("room-id").value = room.id;
   get("detail").setAttribute("aria-label", room.name);
   const chooser = get("task-actor");
@@ -1220,6 +1258,7 @@ function renderRoomHeader() {
   renderSessionChoices(focusChooser, joined, state.focusActor, "No available session");
   const membership = room.memberships.find((item) => item.session === state.reader);
   get("room-heading").textContent = displayName;
+  if (isHidden(room)) get("room-heading").append(hiddenLabel(node));
   get("room-heading").hidden = Boolean(membership) && supports("board");
   // Keyed to current authority: the leader, or an acting deputy while the leader is away.
   get("archive-room").hidden = !roomAuthority(room);
@@ -1237,7 +1276,9 @@ function renderRoomHeader() {
     ? "Retained messages can be read after joining and acknowledging the board."
     : "Room history starts when you join.";
   get("room-preview").textContent = membership ? "" : !supports("board") ? "Register a session through TeamUp MCP to read this room." : (
-    isPrivate
+    isHidden(room)
+      ? "Your account can see this hidden room. Copy the room ID to join through your agent. " + history
+      : isPrivate
       ? "Invitation required. " + history
       : "Copy the room ID to join through your agent. " + history
   );
@@ -1658,6 +1699,7 @@ function setConnection(message, live) {
 
 function changeAuthority() {
   roomShare.reset();
+  hiddenRooms.reset();
   creationRetention.close();
   roomDenials.clear();
   authorityEpoch++;
@@ -1666,6 +1708,7 @@ function changeAuthority() {
 
 function clearCachedViews() {
   changeAuthority();
+  visibleTo.reset();
   clearRoomViews();
   state.requestNumber++;
   state.roomRead = null;
@@ -1690,6 +1733,7 @@ function showConnection(snapshot, {clear = true} = {}) {
   const wasReadOnly = readOnly();
   if (currentAuthority !== null && currentAuthority !== authority) {
     changeAuthority();
+    visibleTo.reset();
   }
   currentAuthority = snapshot ? authority : null;
   if (authority === "authorized" && (phase === "live" || lastAuthorizedAt === null)) {
@@ -1910,6 +1954,8 @@ function applyWorkspace(snapshot, {revalidate = false, background = false} = {})
       boardPanel.refresh();
       if (activeSettingsPane === "pool" || activeSettingsPane === "invite" || activeSettingsPane === "visibility") {
         void focused.refresh({forceSettings: true});
+      } else if (activeSettingsPane === "visible-to") {
+        void visibleTo.refresh();
       }
     }
     return taskRead ?? refreshRoomView({revalidate, background});
@@ -2484,6 +2530,7 @@ get("settings-open-board")?.addEventListener("click", () => openRoomSettingsDraw
 get("settings-open-pool")?.addEventListener("click", () => openRoomSettingsDrawer("pool"));
 get("settings-open-invite")?.addEventListener("click", () => openRoomSettingsDrawer("invite"));
 get("settings-open-visibility")?.addEventListener("click", () => openRoomSettingsDrawer("visibility"));
+get("settings-open-visible-to")?.addEventListener("click", () => openRoomSettingsDrawer("visible-to"));
 get("room-settings-close")?.addEventListener("click", () => closeRoomSettingsDrawer());
 roomSettingsBackdrop?.addEventListener("click", () => closeRoomSettingsDrawer());
 document.addEventListener("scroll", closeMovedSessionMenu, {capture:true, passive:true});

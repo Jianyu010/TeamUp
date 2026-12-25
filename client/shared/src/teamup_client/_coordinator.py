@@ -78,6 +78,29 @@ class Coordinator:
             "POST", path, token, body=body, member_auth=False
         )
 
+    async def console_account_sessions(self) -> frozenset[str]:
+        """The Console sessions whose members belong to the Console's own account."""
+        owner = await self.bindings.console_account_owner()
+        return frozenset(
+            self._console_id(identity) for identity, session in self._sessions.items()
+            if owner is not None and session.owner_id == owner
+        )
+
+    async def console_create_hidden_room(self, session_id: str, params: dict) -> dict:
+        """Create a hidden root room as one approved session's member (client-console.md)."""
+        session = await self._console_actor(session_id)
+        return await self._owner_room_request(session, "create_room", params)
+
+    async def console_change_visible_to(self, room_id: str, username: str, *, revoke: bool) -> dict:
+        """The signed-in human lets an account see a hidden room, or no longer."""
+        path = f"/account/rooms/{room_id}/visible-to" + ("/revoke" if revoke else "")
+        if self.secure_private and self.bindings.account_token:
+            await _hidden_rooms.require_offered(partial(
+                self._upstream.request, "GET", "/auth/capabilities",
+                self.bindings.account_token, member_auth=False,
+            ))
+        return await self.console_account_post(path, {"username": username})
+
     async def verify_console_bindings(self):
         """Populate the first workspace with bindings checked at sign-in."""
         if not self.bindings.signed_in_console:
@@ -186,6 +209,10 @@ class Coordinator:
         self._require_transport(method, params)
         if self._room_commands is None or not self._room_commands.supports(method):
             return None
+        return await self._dispatch_room_command(await self._console_actor(session_id), method, params)
+
+    async def _console_actor(self, session_id):
+        """The approved session a Console write names, with its member confirmed."""
         session = self.bindings.console_session(session_id)
         if session is None:
             raise ClientError("not_found", "Unknown or unapproved session")
@@ -196,7 +223,7 @@ class Coordinator:
         if expected is not None and (self.bindings.console_session(session_id) is not session or
                                      (session_id, session.member_id, session.revision, session.binding.member_token) != expected):
             raise ClientError("member_identity_changed", "Local actor changed")
-        return await self._dispatch_room_command(session, method, params)
+        return session
 
     def room_archived(self, session_id, room_id):
         if self.bindings.console_session(session_id) is None:

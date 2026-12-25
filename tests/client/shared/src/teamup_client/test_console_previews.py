@@ -261,6 +261,9 @@ def test_preview_route_is_private_authorized_and_checks_workspace(tmp_path):
         def console_retired_sessions(self):
             return []
 
+        async def console_account_sessions(self):
+            return frozenset({session})
+
         async def verify_console_account(self, *, include_session_status):
             if self.revoked:
                 raise ClientError("session_revoked", "Revoked")
