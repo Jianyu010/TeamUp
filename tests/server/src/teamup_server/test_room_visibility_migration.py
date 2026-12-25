@@ -1,10 +1,11 @@
 """Upgrading a database from before room visibility (docs/modules/room-visibility.md#migration).
 
-No fixture can produce a database written by the previous release, so the "old"
-database here is made with the current code and then has exactly the version 20
-step undone: the two list tables, their index and the two ``rooms`` columns are
-dropped and the schema version is stamped 19. That is the schema current main
-writes, holding realistic data.
+Two kinds of old database are used. The first tests load
+``tests/fixtures/room_visibility/main_database.sql``, a dump of a database that the
+release before this change wrote with its own code, together with the answers that
+release gave. The later tests need data built on the spot, so they make a database with
+the current code and undo exactly the version 20 step: the two list tables, their index
+and the two ``rooms`` columns are dropped and the schema version is stamped 19.
 """
 
 from __future__ import annotations
@@ -18,6 +19,8 @@ from secrets import token_urlsafe
 
 import pytest
 from teamup_server.collaboration import Collaboration, CollaborationError
+
+from tests.fixtures.room_visibility import make_main_database as main_fixture
 
 _PASSWORD = "a sufficiently long password"
 _NEW_TABLES = ("room_visible_to", "room_visible_to_fences")
@@ -181,6 +184,49 @@ def _old_database(tmp_path: Path) -> tuple[Path, _Clock, dict, dict, dict]:
     del svc
     _downgrade_to_19(db_path)
     return db_path, clock, members, rooms, before | {"_legacy_key": legacy_key}
+
+
+def test_a_database_written_by_the_previous_release_answers_as_that_release_did(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "teamup.sqlite3"
+    recorded = main_fixture.load(db_path)
+    assert recorded["user_version"] == 19
+    with closing(sqlite3.connect(db_path)) as connection:
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 19
+        assert "visible_to_enabled" not in {
+            row[1] for row in connection.execute("PRAGMA table_info(rooms)")
+        }
+
+    clock = _Clock()
+    clock.now = datetime.fromisoformat(recorded["clock"])
+    svc = Collaboration(db_path, {"legacy-owner": main_fixture.LEGACY_KEY}, clock=clock)
+    members = {
+        name: {"member_id": member_id, "token": main_fixture.member_token(name)}
+        for name, member_id in recorded["members"].items()
+    }
+
+    with closing(sqlite3.connect(db_path)) as connection:
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 20
+        assert connection.execute("SELECT COUNT(*) FROM rooms WHERE visible_to_enabled").fetchone()[0] == 0
+        assert connection.execute("SELECT COUNT(*) FROM room_visible_to").fetchone()[0] == 0
+    # Every answer the previous release gave is given again, key for key.
+    assert main_fixture.answers(svc, members, recorded["rooms"]) == recorded["answers"]
+    assert recorded["answers"]["bobby"]["private:messages"]["messages"], "the fixture has content"
+    assert not _contains_key(recorded["answers"], "visible_to_enabled")
+
+    # And the upgraded database takes a hidden room that its old accounts obey.
+    hidden = svc.create_room(
+        members["alice"]["token"], "Hidden", "R", "P", visibility="private", visible_to=["bobby"],
+    )["room_id"]
+    assert hidden in {r["room_id"] for r in svc.room_directory(members["bobby"]["token"], None, 100)["rooms"]}
+    for outsider in ("carol", "legacy"):
+        assert hidden not in {
+            r["room_id"] for r in svc.room_directory(members[outsider]["token"], None, 100)["rooms"]
+        }
+        with pytest.raises(CollaborationError) as refused:
+            svc.join_room(members[outsider]["token"], hidden)
+        assert refused.value.code == "not_found"
 
 
 def test_upgrade_from_current_main_changes_no_answer_and_hides_no_room(tmp_path: Path) -> None:

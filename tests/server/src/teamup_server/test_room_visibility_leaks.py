@@ -12,142 +12,41 @@ test fails until it is given a request here.
 
 from __future__ import annotations
 
-import hashlib
-import sqlite3
 from pathlib import Path
 from uuid import uuid4
 
 import pytest
-from visibility_world import Account, Member, World
 
-_MEMBERSHIP = "00000000000000000000000000000000"
-_TIME = "2026-12-13T12:00:00Z"
-_GHOST = "00000000-0000-4000-8000-00000000dead"
-
-# Operator routes are the stated exception and are checked in their own test below.
-_OPERATOR_PREFIXES = ("/v1/console/",)
-
-
-def _requests(ids: dict[str, str]) -> dict[str, list[tuple[str, dict | None]]]:
-    """For every route that names a room: the (query, body) variants to send."""
-    m, uid = ids["member_id"], lambda: str(uuid4())
-    return {
-        "GET /v1/rooms/{room_id}": [("", None)],
-        "GET /v1/rooms/{room_id}/addressed-task-numbers": [("?status=open", None)],
-        "GET /v1/rooms/{room_id}/board": [("", None)],
-        "GET /v1/rooms/{room_id}/board/view": [("", None)],
-        "GET /v1/rooms/{room_id}/children": [("", None), ("?limit=1", None)],
-        "GET /v1/rooms/{room_id}/invitations": [("", None)],
-        "GET /v1/rooms/{room_id}/leadership/candidates": [("", None)],
-        "GET /v1/rooms/{room_id}/members": [("", None)],
-        "GET /v1/rooms/{room_id}/membership-state": [(f"?expected_member_id={ids['self']}", None)],
-        "GET /v1/rooms/{room_id}/messages": [("", None), ("?after=0&limit=1", None)],
-        "GET /v1/rooms/{room_id}/revive": [("", None)],
-        "GET /v1/rooms/{room_id}/search": [("?q=launch", None), ("?q=secret&limit=1", None)],
-        "GET /v1/rooms/{room_id}/share-tokens": [("", None)],
-        "GET /v1/rooms/{room_id}/sync": [
-            (f"?expected_member_id={ids['self']}&membership_id={_MEMBERSHIP}", None),
-        ],
-        "GET /v1/rooms/{room_id}/tasks": [("", None)],
-        "GET /v1/rooms/{room_id}/tasks/{task_id}": [("", None)],
-        "GET /v1/rooms/{room_id}/tasks/{task_id}/events": [("", None)],
-        "GET /v1/rooms/{room_id}/trusted-pool": [("", None)],
-        "GET /v1/rooms/{room_id}/visible-to": [("", None)],
-        "PATCH /v1/rooms/{room_id}/members/{member_id}/responsibility": [
-            ("", {"membership_id": _MEMBERSHIP, "description": "Writes things."}),
-        ],
-        "POST /v1/account/rooms/{room_id}/recover-leadership": [("", {"member_id": ids["self"]})],
-        "POST /v1/account/rooms/{room_id}/revive": [("", {"member_id": ids["self"]})],
-        "POST /v1/account/rooms/{room_id}/trusted-pool": [
-            ("", {"policy_revision": 1, "add_owner_ids": [ids["self_owner"]]}),
-            ("", {"policy_revision": 99, "add_owner_ids": [ids["self_owner"]]}),
-        ],
-        "POST /v1/account/rooms/{room_id}/trusted-pool/proposals/{proposal_id}/confirm": [
-            ("", {"policy_revision": 1, "add_owner_ids": [ids["self_owner"]]}),
-        ],
-        "POST /v1/account/rooms/{room_id}/trusted-pool/proposals/{proposal_id}/reject": [("", None)],
-        "POST /v1/account/rooms/{room_id}/visibility": [
-            ("", {"policy_revision": 1, "visibility": "public"}),
-            ("", {"policy_revision": 99, "visibility": "private"}),
-        ],
-        "POST /v1/account/rooms/{room_id}/visible-to": [("", {"username": ids["self_username"]})],
-        "POST /v1/account/rooms/{room_id}/visible-to/revoke": [("", {"username": "alice"})],
-        "POST /v1/rooms/{room_id}/archive": [("", None)],
-        "POST /v1/rooms/{room_id}/board": [("", {"version": 1, "rules": "r", "protocol": "p"})],
-        "POST /v1/rooms/{room_id}/board/ack": [("", {"version": 1})],
-        "POST /v1/rooms/{room_id}/check-in": [("", {"status": "here"})],
-        "POST /v1/rooms/{room_id}/children": [
-            ("", {"name": "Side", "client_request_id": uid()}),
-            ("", {"name": "Side", "client_request_id": uid(), "visible_to": []}),
-        ],
-        "POST /v1/rooms/{room_id}/invitations": [
-            ("", {"member_id": ids["self"], "client_request_id": uid()}),
-        ],
-        "POST /v1/rooms/{room_id}/invitations/{invitation_id}/revoke": [("", None)],
-        "POST /v1/rooms/{room_id}/join": [
-            ("", None), ("", {}), ("", {"invitation_id": ids["invitation_id"]}),
-        ],
-        "POST /v1/rooms/{room_id}/leadership/confirm": [("", {"leadership_epoch": 1})],
-        "POST /v1/rooms/{room_id}/leadership/deputy": [
-            ("", {"leadership_epoch": 1, "member_id": ids["self"], "membership_id": _MEMBERSHIP}),
-        ],
-        "POST /v1/rooms/{room_id}/leadership/handoff": [("", {"leadership_epoch": 1, "mode": "auto"})],
-        "POST /v1/rooms/{room_id}/lease/extend": [("", {"seconds": 60, "expected_expires_at": _TIME})],
-        "POST /v1/rooms/{room_id}/leave": [("", None)],
-        "POST /v1/rooms/{room_id}/members/{member_id}/remove": [("", {"membership_id": _MEMBERSHIP})],
-        "POST /v1/rooms/{room_id}/messages": [
-            ("", {"client_message_id": uid(), "text": "hi"}),
-            ("", {"client_message_id": uid(), "text": "hi", "mention_member_id": m}),
-        ],
-        "POST /v1/rooms/{room_id}/share-tokens": [("", {"client_request_id": uid()})],
-        "POST /v1/rooms/{room_id}/share-tokens/redeem": [("", {"share_token": "x" * 43})],
-        "POST /v1/rooms/{room_id}/share-tokens/{share_id}/revoke": [("", {})],
-        "POST /v1/rooms/{room_id}/tasks": [("", {"client_task_id": uid(), "title": "T"})],
-        "POST /v1/rooms/{room_id}/tasks/{task_id}/finish": [("", None), ("", {})],
-        "POST /v1/rooms/{room_id}/tasks/{task_id}/join": [("", None)],
-        "POST /v1/rooms/{room_id}/tasks/{task_id}/progress": [
-            ("", {"client_progress_id": uid(), "note": "n"}),
-        ],
-        "POST /v1/rooms/{room_id}/trusted-pool/proposals": [
-            ("", {"policy_revision": 1, "add_owner_ids": [ids["self_owner"]]}),
-        ],
-        "POST /v1/rooms/{room_id}/visible-to": [("", {"username": ids["self_username"]})],
-    }
+from tests.server.src.teamup_server.visibility_world import (
+    GHOST,
+    OPERATOR_PREFIXES,
+    Account,
+    Member,
+    World,
+    room_requests,
+    room_rows,
+    table_digests,
+)
 
 
 def _room_routes(world: World) -> list[str]:
     found = set()
     for route in world.client.app.routes:
         path = getattr(route, "path", "")
-        if "{room_id}" not in path or path.startswith(_OPERATOR_PREFIXES):
+        if "{room_id}" not in path or path.startswith(OPERATOR_PREFIXES):
             continue
         for method in sorted(getattr(route, "methods", ()) - {"HEAD", "OPTIONS"}):
             found.add(f"{method} {path}")
     return sorted(found)
 
 
-def _digest(world: World) -> dict[str, str]:
-    """A content hash of every table, to see exactly what a request wrote."""
-    digests = {}
-    with sqlite3.connect(world.db_path) as connection:
-        tables = [
-            row[0] for row in connection.execute(
-                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
-            )
-        ]
-        for table in tables:
-            rows = connection.execute(f'SELECT * FROM "{table}"').fetchall()
-            digests[table] = hashlib.sha256(repr(sorted(map(repr, rows))).encode()).hexdigest()
-    return digests
-
-
 def _answer(world: World, token: str, method: str, path: str, body, room_id: str):
     """Everything a caller can observe, with the room ID it sent itself made comparable."""
-    before = _digest(world)
+    before = table_digests(world.db_path)
     response = world.client.request(
         method, path, headers={"Authorization": f"Bearer {token}"}, json=body
     )
-    after = _digest(world)
+    after = table_digests(world.db_path)
     headers = {
         name: value.replace(room_id, "<room>")
         for name, value in response.headers.items() if name.lower() != "date"
@@ -162,7 +61,7 @@ def _sweep(world: World, caller: Member, hidden_room_id: str, ids: dict[str, str
         **ids, "self": caller.member_id, "self_owner": caller.account.owner_id,
         "self_username": caller.account.username,
     }
-    table = _requests(ids)
+    table = room_requests(ids)
     routes = _room_routes(world)
     assert set(routes) == set(table), (
         "Every route that names a room needs a request in the leak sweep. "
@@ -180,7 +79,7 @@ def _sweep(world: World, caller: Member, hidden_room_id: str, ids: dict[str, str
                 path = template.format(
                     room_id=room_id, task_id=ids["task_id"], member_id=ids["member_id"],
                     invitation_id=ids["invitation_id"], proposal_id=ids["proposal_id"],
-                    share_id=_GHOST,
+                    share_id=GHOST,
                 ) + query
                 answers.append(_answer(world, token, method, path, body, room_id))
             assert answers[0] == answers[1], (route, query, body, answers)
@@ -275,6 +174,10 @@ def cast(tmp_path: Path):
     return world, members
 
 
+def _ids(*targets: dict) -> list[str]:
+    return [target[key] for target in targets for key in ("room_id", "child_id")]
+
+
 def test_never_listed_account_cannot_tell_a_hidden_room_from_a_missing_one(cast) -> None:
     world, who = cast
     outsider = who["outsider"]
@@ -288,40 +191,20 @@ def test_never_listed_account_cannot_tell_a_hidden_room_from_a_missing_one(cast)
     # Nothing that lists rooms changed for the outsider, byte for byte.
     assert _lists(world, outsider) == lists_before
 
-    hidden_state = _room_state(world, [live, closed])
+    hidden_state = room_rows(world.db_path, _ids(live, closed))
     compared = 0
     for target in (live, closed):
         for room_id in (target["room_id"], target["child_id"]):
             compared += _sweep(world, outsider, room_id, target)
     assert compared > 200
     # The whole sweep wrote nothing about the rooms, and the lists are still unchanged.
-    assert _room_state(world, [live, closed]) == hidden_state
+    assert room_rows(world.db_path, _ids(live, closed)) == hidden_state
     assert _lists(world, outsider) == lists_before
     # No hint reached the outsider either.
     for ids in (live, closed):
         for value in (ids["room_id"], ids["child_id"]):
             for answer in _lists(world, outsider).values():
                 assert value.encode() not in answer[1]
-
-
-def _room_state(world: World, targets: list[dict]) -> dict:
-    """Every stored row that belongs to the given rooms."""
-    room_ids = [t[key] for t in targets for key in ("room_id", "child_id")]
-    marks = ",".join("?" for _ in room_ids)
-    state = {}
-    with sqlite3.connect(world.db_path) as connection:
-        tables = [
-            row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
-        ]
-        for table in tables:
-            columns = [row[1] for row in connection.execute(f'PRAGMA table_info("{table}")')]
-            if "room_id" in columns:
-                state[table] = sorted(
-                    map(repr, connection.execute(
-                        f'SELECT * FROM "{table}" WHERE room_id IN ({marks})', room_ids
-                    ))
-                )
-    return state
 
 
 def test_revoked_account_gets_no_further_access_and_no_new_data(cast) -> None:

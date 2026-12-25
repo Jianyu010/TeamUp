@@ -329,7 +329,17 @@ On every pull request, in the Server job (`tests/server`), on Linux and on Windo
 | `test_room_visibility_migration.py` | A version 19 database with rooms of every kind opens with every answer unchanged; the upgrade is idempotent; a newer schema is refused |
 | `test_room_visibility_restore.py` | A restore from a snapshot taken before a revoke, the ledger requirement, the frozen list of a replayed closure, a grant lost after the snapshot |
 
-The contract snapshots in `tests/contract` pin the routes and schemas. The nightly guards 1 to 4 above, against a real Server process and real Clients, are added with the Client and MCP change, because the sweep must also go through Client IPC and MCP.
+`test_room_visibility_interleaving.py` checks six seeded histories against a model after every step. The migration file also loads `tests/fixtures/room_visibility/main_database.sql`, a dump of a database written by the code of the release before this change, and compares each answer with what that release recorded. The contract snapshots in `tests/contract` pin the routes and schemas.
+
+Every night, in `tests/scenarios/nightly/test_ns39_room_visibility.py`, on Linux and on Windows:
+
+| Scenario | Guard |
+| --- | --- |
+| NS-39 | Leak sweep for a never-listed and a revoked account against a listening Server: every published HTTP route that names a room, and every MCP tool of a real Client that takes a room, answers the same for the hidden room and for an unused ID; no list changes; nothing is written. A real Client of a listed account finds and joins the room |
+| NS-40 | Three seeded histories of 60 steps with Server restarts, checked against the model after every step |
+| NS-41 | The database written by the previous release is served: old members get that release's answers, a real Client signs in to an old account, and a hidden room made afterwards is hidden |
+
+The new Client operations and MCP tools join the NS-39 sweep in the change that adds them; the sweep reads the tool list, so a tool that takes a room and has no entry fails it.
 
 ### Implementation notes
 

@@ -9,7 +9,8 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
-from visibility_world import Account, Member, World
+
+from tests.server.src.teamup_server.visibility_world import Account, Member, World
 
 
 @pytest.fixture
