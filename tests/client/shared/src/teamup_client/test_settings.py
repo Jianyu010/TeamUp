@@ -713,6 +713,24 @@ def test_a_summary_that_hangs_ends_its_own_process():
     assert (done.returncode, done.stdout) == (-signal.SIGALRM, b"")
 
 
+def test_only_a_summary_runs_under_the_time_limit(monkeypatch, capsys):
+    # The others may wait for a Server for longer, and `setup` and `create` publish a file.
+    armed = {}
+
+    async def handle(request, _ssh_program):
+        armed[request["op"]] = sys.platform != "win32" and signal.getitimer(signal.ITIMER_REAL)[0] > 0
+        return {}
+
+    monkeypatch.setattr(settings, "handle", handle)
+    monkeypatch.setattr(sys, "argv", ["settings", "/trusted/ssh.py"])
+    for op in ("summary", "describe", "test", "create", "setup"):
+        monkeypatch.setattr(sys, "stdin", type("In", (), {"buffer": io.BytesIO(json.dumps({"op": op}).encode())})())
+        settings.main()
+    assert armed == {
+        "summary": sys.platform != "win32", "describe": False, "test": False, "create": False, "setup": False,
+    }
+
+
 def test_summary_needs_no_provider_and_refuses_a_malformed_request(monkeypatch, capsys):
     import io
     import json

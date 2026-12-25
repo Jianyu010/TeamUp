@@ -1,7 +1,9 @@
 // First-run connection screen (#571).
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
+import {createRequire} from "node:module";
 import {test} from "node:test";
+import {fileURLToPath} from "node:url";
 import vm from "node:vm";
 
 const consoleDirectory = new URL("../../../../../../client/shared/src/teamup_client/console/", import.meta.url);
@@ -47,7 +49,7 @@ function element(tag, text) {
     fire(type, event) { for (const handler of this.listeners[type] ?? []) handler(event); },
     scrolls: 0,
     scrollIntoView() { this.scrolls++; },
-    focus() { if (!focusBlocked()) focused = this; },
+    focus() { if (!focusBlocked(this)) focused = this; },
     contains(node) { return node === this || this.children.some(child => child.contains(node)); },
     querySelector(selector) {
       for (const child of this.children) {
@@ -92,7 +94,7 @@ function screen(answer, onConnected = async () => {}) {
   const requests = [];
   let connected = 0;
   focused = undefined;
-  focusBlocked = () => node("setup-controls").disabled;
+  focusBlocked = el => node("setup-controls").disabled && node("setup-controls").contains(el);
   globalThis.document = {getElementById: id => nodes.get(id), createElement: tag => element(tag),
     get activeElement() { return focused; }};
   globalThis.fetch = async (path, options) => {
@@ -327,6 +329,8 @@ test("after profile_exists, Try again reads the setup state and keeps what was t
   fx.setup.show();
   await fx.settle();
   const retry = fx.node("setup-retry"), status = fx.node("setup-status");
+  // The button must already be there when the message is scrolled into view.
+  status.scrollIntoView = () => assert.equal(retry.hidden, false);
   for (const submit of [fx.connect, fx.testConnection]) {
     fx.fill({url: "https://team.example"});
     assert.equal(retry.hidden, true);
@@ -352,47 +356,192 @@ test("after profile_exists, Try again reads the setup state and keeps what was t
   assert.equal(fx.requests.length, asked);
 });
 
-// #831: refresh() and the focus listener, run from the Console source.
-test("the setup screen reads on focus, is not polled, and repeats only an unanswered read", async () => {
+// #831: refresh(), the setup rendering and the focus listener, run from the
+// Console source with the real setup screen. `host` answers each request.
+function consoleOn(host) {
   const source = readFileSync(new URL("console.js", consoleDirectory), "utf8");
   const cut = (from, to) => {
     const start = source.indexOf(from), end = source.indexOf(to, start);
     assert.ok(start > 0 && end > start, from);
     return source.slice(start, end);
   };
-  const polls = [], reads = [];
-  let answer, focus;
+  const fx = screen(body => body.op === "list" ? list() : {error: "profile_exists"}, () => context.refresh());
+  const polls = [], reads = [], nodes = new Map();
+  for (const id of ["connection-setup", "setup-retry"]) nodes.set(id, fx.node(id));
+  const node = id => nodes.get(id) ?? nodes.set(id, Object.assign(element("div"), {id})).get(id);
+  const answer = (path, limit) => { reads.push(path === "/api/connection" ? `${path} ${limit}` : path); return host(path); };
+  let focus;
+  const body = element("body");
   const context = {
-    workspaceTimer: 0, clearTimeout() {}, changingConnection: false, clientStartup: {hidden: true},
-    document: {hidden: false}, workspaceRequest: 0, desktop: true, connectionUnsupported: false,
-    managedConnection: undefined, signOutReason: "", state: {workspace: {}}, stage: {hidden: true},
-    refreshInterval: 5000, readOnly: () => true, shouldRefreshOnFocus: () => false,
-    scheduleWorkspacePoll: delay => polls.push(delay),
-    connectionRequest: async path => { reads.push(path); if (!answer) throw new Error("connection"); return answer; },
-    renderManagedConnection: status => { context.managedConnection = status; },
-    read: async path => { reads.push(path); throw new Error("client_startup_failed"); },
+    URL, location: {href: "teamup://console/"}, AbortSignal: {timeout: limit => limit},
+    fetch: async (url, {signal}) => answer(url.pathname, signal),
+    clearTimeout() {}, changingConnection: false, clientStartup: node("client-startup"),
+    document: {hidden: false, body, get activeElement() { return focused ?? body; }},
+    desktop: true, connectionUnsupported: false, managedConnection: undefined, connectionMessages: {},
+    signOutReason: "", state: {workspace: {}}, stage: {hidden: true}, signIn: {hidden: true},
+    refreshInterval: 5000, readOnly: () => true, shouldRefreshOnFocus: startupHidden => !startupHidden,
+    connectionSetup: fx.setup, setTimeout: (_run, delay) => { polls.push(delay); },
+    read: async path => {
+      const {state} = await (await answer(path)).json();
+      throw new Error(state === "client_startup_failed" ? state : "connection");
+    },
     destination: {recheck() {}}, showAdminEntry() {}, showConnection() {}, setConnection() {},
-    get: () => ({}), window: {addEventListener: (_type, listener) => { focus = listener; }},
+    clearCachedViews() {}, show() {}, currentAuthority: null, lastAuthorizedAt: null, noGrantMaxViewAgeMs: 0,
+    get: node, window: {addEventListener: (_type, listener) => { focus = listener; }},
   };
-  vm.runInNewContext(cut("async function refresh(", "let copyFeedback;") +
+  context.clientStartup.hidden = true;
+  vm.runInNewContext(cut("let workspaceRequest = 0;", "const adminEntry =") +
+    cut("async function connectionRequest(", "async function changeConnection(") +
+    cut("async function refresh(", "let copyFeedback;") +
     cut('window.addEventListener("focus"', 'window.addEventListener("blur"'), context);
-  const settle = () => new Promise(resolve => setImmediate(resolve));
-  const step = async next => { answer = next; reads.length = polls.length = 0; focus(); await settle(); };
+  const step = async action => {
+    reads.length = polls.length = 0;
+    await action();
+    await fx.settle();
+    return [[...reads], [...polls]];
+  };
+  return {fx, node, step, context, focus: () => step(() => focus()),
+    refresh: () => step(() => context.refresh()), again: () => step(() => fx.node("setup-retry").fire("click"))};
+}
+const SETUP = () => Response.json({state: "setup_required", intent: "disconnected"});
+const noAnswer = () => { throw new DOMException("too slow", "TimeoutError"); };
 
-  answer = {state: "setup_required", intent: "disconnected"};
-  await context.refresh();
-  assert.deepEqual([reads, polls], [["/api/connection"], []]);
-  await step(answer);
-  assert.deepEqual([reads, polls], [["/api/connection"], []]);
-  // The launcher failed or was slow: ask again at the ordinary interval.
-  await step(null);
-  assert.deepEqual([reads, polls], [["/api/connection"], [5000]]);
+// What each host's own request handler answers when its launcher fails.
+const requireHost = createRequire(import.meta.url);
+const hosts = Object.entries({"macos": "macOS", "windows-wsl": "WSL"}).map(([folder, label]) => {
+  const {createConsoleHandler} = requireHost(`../../../../../../client/${folder}/desktop/console-protocol.cjs`);
+  const launch = async () => { throw new Error("the launcher failed"); };
+  const directory = fileURLToPath(consoleDirectory);
+  const handle = folder === "macos"
+    ? createConsoleHandler(directory, launch, undefined, undefined, undefined, {status: endpoint => endpoint.setupStatus})
+    : createConsoleHandler(directory, launch, undefined, {});
+  return [label, path => handle(Object.assign(new Request("teamup://console" + path), {initiatorOrigin: "teamup://console"}))];
+});
+
+test("the setup screen reads on focus and is not polled", async () => {
+  let host = SETUP;
+  const page = consoleOn(path => host(path));
+  assert.deepEqual(await page.refresh(), [["/api/connection 6500"], []]);
+  assert.equal(page.fx.node("connection-setup").hidden, false);
+  assert.deepEqual(await page.focus(), [["/api/connection 6500"], []]);
   // The profile is there now: the window goes on to the Workspace.
-  await step({state: "unmanaged"});
-  assert.deepEqual(reads, ["/api/connection", "/api/workspace"]);
+  host = path => path === "/api/connection" ? Response.json({state: "not_found"}, {status: 404})
+    : Response.json({state: "unavailable"}, {status: 503});
+  assert.deepEqual((await page.focus())[0], ["/api/connection 6500", "/api/workspace"]);
+  assert.equal(page.fx.node("connection-setup").hidden, true);
   // Outside setup the focus rule is unchanged.
-  await step({state: "unmanaged"});
-  assert.deepEqual(reads, []);
+  assert.deepEqual(await page.focus(), [[], []]);
+});
+
+for (const [label, failed] of hosts) {
+  test(`a profile whose Client cannot be started leaves the setup screen (${label})`, async () => {
+    let host = SETUP;
+    const page = consoleOn(path => host(path));
+    await page.refresh();
+    page.fx.fill({url: "https://team.example"});
+    await page.fx.connect();
+    assert.match(page.fx.node("setup-status").textContent, /Choose Try again/);
+    page.fx.node("setup-retry").focus();
+    host = failed;
+    const startup = page.node("client-startup");
+    assert.deepEqual(await page.again(), [["/api/connection 6500"], [5000]]);
+    assert.equal(page.fx.node("connection-setup").hidden, true);
+    assert.equal(startup.hidden, false);
+    assert.equal(focused, page.node("client-startup-retry"));
+
+    // A launch that keeps failing is repeated three times, not for ever.
+    const polls = [];
+    for (let i = 0; i < 6; i++) polls.push((await page.refresh())[1].length);
+    assert.deepEqual(polls, [1, 1, 0, 0, 0, 0]);
+    assert.equal(startup.hidden, false);
+    // The focus still asks.
+    assert.notEqual((await page.focus())[0].length, 0);
+
+    // The broken profile was removed: back to the form.
+    host = SETUP;
+    await page.refresh();
+    assert.equal(startup.hidden, true);
+    assert.equal(page.fx.node("connection-setup").hidden, false);
+    assert.equal(page.fx.fields()[0].box.name, "url");
+  });
+
+  test(`a slow launch keeps the setup screen and says so (${label})`, async () => {
+    const status = page => page.fx.node("setup-status").textContent;
+    for (const [last, hidden, startupHidden] of [[SETUP, false, true], [failed, true, false], [noAnswer, true, false]]) {
+      let host = SETUP;
+      const page = consoleOn(path => host(path));
+      await page.refresh();
+      page.fx.fill({url: "https://team.example"});
+      await page.fx.connect();
+      let release;
+      const held = new Promise(resolve => { release = resolve; });
+      const answers = [noAnswer, async path => { await held; return last(path); }];
+      host = path => answers.shift()(path);
+      // One longer read joins the launch; nothing starts another.
+      assert.deepEqual(await page.again(), [["/api/connection 6500", "/api/connection 60000"], []]);
+      assert.match(status(page), /still checking/);
+      assert.equal(page.fx.node("connection-setup").hidden, false);
+      assert.equal(page.node("client-startup").hidden, true);
+      release();
+      await page.fx.settle();
+      assert.equal(page.fx.node("connection-setup").hidden, hidden);
+      assert.equal(page.node("client-startup").hidden, startupHidden);
+      if (!hidden) {
+        assert.equal(status(page), "");
+        assert.equal(page.fx.fields()[0].box.value, "https://team.example");
+      }
+    }
+  });
+}
+
+test("a slow read while Connect runs does not replace what Connect says", async () => {
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  const fx = screen(body => body.op === "list" ? list() : held.then(() => ({error: "connection_failed"})));
+  fx.setup.show();
+  await fx.settle();
+  await fx.connect();
+  fx.setup.checking();
+  assert.equal(fx.node("setup-status").textContent, "Checking connection…");
+  fx.setup.show();
+  assert.equal(fx.node("setup-status").textContent, "Checking connection…");
+  // Hidden and shown again meanwhile: the form comes back when Connect ends.
+  fx.setup.hide();
+  fx.setup.show();
+  assert.equal(fx.fields().length, 0);
+  release();
+  await fx.settle();
+  await fx.settle();
+  assert.deepEqual(fx.fields().map(field => field.box.name), ["url", "ca_file"]);
+});
+
+test("Try again that a newer read overtook leaves the slow message to that read", async () => {
+  const fx = screen(body => body.op === "list" ? list() : {error: "profile_exists"}, async setup => setup.checking());
+  fx.setup.show();
+  await fx.settle();
+  await fx.connect();
+  fx.node("setup-retry").fire("click");
+  await fx.settle();
+  assert.match(fx.node("setup-status").textContent, /still checking/);
+  assert.equal(fx.node("setup-retry").hidden, false);
+  // Once for the refusal, once for this: the line is below the fold otherwise.
+  assert.equal(fx.node("setup-status").scrolls, 2);
+  // The newer read is answered: still nothing there.
+  fx.setup.show();
+  assert.equal(fx.node("setup-status").textContent, "");
+  assert.equal(fx.node("setup-retry").hidden, true);
+});
+
+test("after Try again the focus goes to the form, not to the hidden button", async () => {
+  const fx = screen(body => body.op === "list" ? list() : {error: "profile_exists"});
+  fx.setup.show();
+  await fx.settle();
+  await fx.connect();
+  fx.node("setup-retry").focus();
+  fx.node("setup-retry").fire("click");
+  await fx.settle();
+  assert.equal(fx.node("setup-retry").hidden, true);
+  assert.equal(focused, fx.choices()[0].radio);
 });
 
 test("showing the screen again does not reload it, and hiding clears what was typed", async () => {

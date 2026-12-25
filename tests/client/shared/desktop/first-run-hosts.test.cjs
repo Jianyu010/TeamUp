@@ -27,7 +27,7 @@ function execFileStub(run) {
     const {stdout, stderr = ""} = run();
     done(null, stdout, stderr);
   };
-  execFile[promisify.custom] = async () => ({stderr: "", ...run()});
+  execFile[promisify.custom] = async () => ({stderr: "", ...await run()});
   return execFile;
 }
 
@@ -36,7 +36,7 @@ async function start(t, name, platform, replacements) {
   const directory = await mkdtemp(join(tmpdir(), "teamup-first-run-host-"));
   t.after(() => rm(directory, {recursive: true, force: true}));
   const run = {directory, launches: 0, published: false, now: 1_000_000, helper: [], restarts: 0, errors: []};
-  const launch = () => { run.launches++; return {stdout: run.published ? address : setupAnswer}; };
+  const launch = () => { run.launches++; if (run.hold) return new Promise(done => run.hold.push(done)); return {stdout: run.published ? address : setupAnswer}; };
   const helper = async input => {
     run.helper.push(input.op);
     if (input.op === "describe") return {providers};
@@ -79,10 +79,9 @@ async function start(t, name, platform, replacements) {
     shell: {},
   };
   const load = createRequire(main);
-  const fakes = {electron, ...replacements({load, launch, helper, directory})};
+  const fakes = {electron, "node:perf_hooks": {performance: {now: () => run.now}}, ...replacements({load, launch, helper, directory})};
   runInNewContext(await readFile(main, "utf8"), {
     __dirname: dirname(main), require: id => fakes[id] ?? load(id), setImmediate, Promise,
-    Date: {now: () => run.now},
     process: {platform, arch: platform === "darwin" ? "arm64" : "x64", resourcesPath: directory, env: {
       TEAMUP_DESKTOP_CONFIG: join(directory, "client.json"),
       TEAMUP_DESKTOP_STATE_DIR: directory,
@@ -154,6 +153,30 @@ async function findsAProfileCreatedElsewhere(t, name, platform, replacements) {
   assert.equal(run.restarts, 0);
 }
 
+// A setup answer from a launch that has been replaced must not limit the
+// endpoint that came after it.
+async function lateSetupAnswerIsIgnored(t, name, platform, replacements) {
+  const run = await start(t, name, platform, replacements);
+  await run.send("/api/connection");
+  await run.send("/api/settings", {op: "list"});
+  run.now += 10000;
+  run.hold = [];
+  const replaced = run.send("/api/connection");
+  run.published = true;
+  assert.deepEqual(await (await run.send("/api/settings", draft)).json(), {error: "profile_exists"});
+  const current = run.send("/api/connection");
+  while (run.hold.length < 2) await new Promise(done => setImmediate(done));
+  assert.equal(run.launches, 3);
+  run.hold[0]({stdout: setupAnswer});
+  assert.equal((await (await replaced).json()).state, "setup_required");
+  run.hold[1]({stdout: address});
+  assert.notEqual((await (await current).json()).state, "setup_required");
+  run.now += 60000;
+  run.hold = null;
+  assert.notEqual((await (await run.send("/api/connection")).json()).state, "setup_required");
+  assert.equal(run.launches, 3);
+}
+
 // Connect learned that the profile exists: the next read does not wait.
 async function profileExistsAsksAgain(t, name, platform, replacements) {
   const run = await start(t, name, platform, replacements);
@@ -195,6 +218,8 @@ for (const [label, ...host] of [["WSL", "windows-wsl", "win32", wsl], ["macOS", 
     t => findsAProfileCreatedElsewhere(t, ...host));
   test(`the ${label} host asks the launcher at once after profile_exists`,
     t => profileExistsAsksAgain(t, ...host));
+  test(`the ${label} host ignores a late setup answer from a launch it replaced`,
+    t => lateSetupAnswerIsIgnored(t, ...host));
 }
 
 test("the WSL host reads the launcher's setup answer and asks the launcher again after the first-run save", async t => {

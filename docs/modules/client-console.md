@@ -46,7 +46,7 @@ The [macOS Client package](macos-client-package.md) ships the matching Client ru
 
 ### Client startup recovery
 
-The packaged Console stays open if the local launcher cannot establish a Client endpoint. A rejected launch returns HTTP 503 `client_startup_failed` on the macOS bridge's `GET /api/workspace` route. The Console shows a local startup message with **Try again** and retries while its window is visible. A successful Client response clears the message and resumes the established Workspace or sign-in flow. The desktop release check remains available during Client startup recovery, including for a legacy enrollment-key profile with an unavailable Server.
+The packaged Console stays open if the local launcher cannot establish a Client endpoint. A rejected launch returns HTTP 503 `client_startup_failed` on the macOS bridge's `GET /api/workspace` route. The Console shows a local startup message with **Try again**. It repeats the launch by itself three times, 5 seconds apart, while its window is visible. After that it tries again only when the window gets the focus or the person chooses **Try again**, so a launch that keeps failing is not repeated for ever. The message names what a person can do: stop a Client that was started in a terminal, check the profile file and the Client installation, or add another connection in Settings. A successful Client response clears the message and resumes the established Workspace or sign-in flow. The desktop release check remains available during Client startup recovery, including for a legacy enrollment-key profile with an unavailable Server.
 
 ### Desktop Client updates on macOS
 
@@ -609,10 +609,19 @@ second poll, so an answer that came too late for one read still serves the next.
 
 The renderer does not poll while the screen is shown, so a window left open
 starts no launcher. It reads `/api/connection` again when the window gets the
-focus and when the person chooses **Try again**. Only a read that got no answer,
-because the launcher failed or took longer than 6.5 seconds, is repeated by the
-usual poll. When the answer is no longer `setup_required`, the screen closes and
-the window continues with the profile that is now there; no restart is needed.
+focus and when the person chooses **Try again**. When the answer is no longer
+`setup_required`, the screen closes and the window continues with the profile
+that is now there; no restart is needed. Two other outcomes are told apart:
+
+- **The launch failed** (HTTP 503). A profile can be there and still not open: it
+  is not valid JSON, it is a link to nothing, or its Client was started in a
+  terminal and gives the desktop no Console. The screen closes and the
+  [startup message](#client-startup-recovery) takes its place. **Try again**
+  there leads back to the setup screen if the profile is gone.
+- **The launch is slow** (no answer in 6.5 seconds). The screen stays, says that
+  TeamUp is still checking, and reads once more with a limit of 60 seconds. That
+  read joins the launch that is under way. If it gets no answer either, the
+  startup message is shown. A slow launch is never answered with another one.
 
 #### The screen
 
@@ -767,11 +776,11 @@ operation, and every existing profile file stays byte-for-byte as it was.
 | `certificate_untrusted` | HTTPS: the certificate of the address could not be verified (#572) |
 | `server_unavailable` | The destination was reached but did not give a usable TeamUp answer |
 | `host_verification_failed`, `authentication_failed`, `ssh_unavailable`, `socket_conflict`, `transport_unavailable` | The SSH probe failed |
-| `profile_exists` | Something exists at the original profile path. The helper maps the failed exclusive creation, and its earlier existence check, to this code and never replaces the file. **Try again** opens that profile without a restart (#831). |
+| `profile_exists` | Something exists at the original profile path. The helper maps the failed exclusive creation, and its earlier existence check, to this code and never replaces the file. **Try again** starts that profile's Client without a restart (#831). If it cannot be started, the startup message takes the place of the screen. |
 | `client_running` | A live process holds the Client lock beside the profile path: a Client started for a deleted profile at the same path, signed in or still waiting for sign-in. The message says that TeamUp is still running in the background from an earlier setup and to restart the computer, which ends that Client; stopping the `teamup-client` process does the same. |
 | `update_required` | The installed Client runtime predates `setup`. An older helper validates the draft and then answers `invalid_request` to the unknown operation, without probing or writing; the bridge maps exactly that answer to `update_required`. A helper that implements `setup` never answers `invalid_request`. |
 | `switching` | A save or select already committed and the desktop is relaunching |
-| `unavailable` (HTTP 503) | The helper could not be run or did not finish. If it was stopped after publication, the profile exists: a retry answers `profile_exists`, and **Try again** uses it. |
+| `unavailable` (HTTP 503) | The helper could not be run or did not finish. If it was stopped after publication, the profile exists: a retry answers `profile_exists`, and **Try again** starts its Client. |
 
 Two saves at once are serialized by the bridge's queue. The first to succeed
 publishes the profile; the other is refused by the helper with `profile_exists`

@@ -132,13 +132,16 @@ export function startSetup({onConnected}) {
   const controls = get("setup-controls"), types = get("setup-types"), inputs = get("setup-inputs");
   const status = get("setup-status"), help = get("setup-help"), retry = get("setup-retry");
   const saved = get("setup-saved"), savedList = get("setup-saved-list");
-  let data, boxes = [], chosen, busy = false, loaded = false;
+  let data, boxes = [], chosen, busy = false;
+  // `stale`: the screen was hidden, so it loads when it is shown again.
+  // `connecting`: the running operation is reading the setup state.
+  let stale = true, connecting = false, slow = false;
 
-  function showStatus(text, error = false) {
+  function showStatus(text, error = false, reveal = error) {
     status.textContent = text;
     status.dataset.error = String(error);
     // The form is taller than a default window, so the reason would end below it.
-    if (error) status.scrollIntoView({block: "nearest"});
+    if (reveal) status.scrollIntoView({block: "nearest"});
   }
   async function run(operation, working = "", origin) {
     if (busy) return;
@@ -150,18 +153,27 @@ export function startSetup({onConnected}) {
     showStatus(working);
     try { await operation(); }
     catch (error) {
-      showStatus(report(error, chosen?.id), true);
+      // Before the message: the button above it would push it out of view again.
       if (error.message === "profile_exists") retry.hidden = false;
+      showStatus(report(error, chosen?.id), true);
     } finally {
       busy = false;
       controls.disabled = saved.disabled = false;
       section.removeAttribute("aria-busy");
       if (!section.hidden) {
-        const target = previous && previous !== document.body && section.contains?.(previous) ? previous
+        const target = previous && previous !== document.body && !previous.hidden && section.contains?.(previous) ? previous
           : typeof origin === "function" ? origin() : origin;
         target?.focus?.();
+        // Hidden and shown again during the operation.
+        if (stale) void load();
       }
     }
+  }
+  async function readSetup() {
+    connecting = true;
+    slow = false;
+    try { await onConnected(); }
+    finally { connecting = false; }
   }
   // A named entry is selected and its file is gone: add a named connection.
   const named = () => data.active !== "default";
@@ -230,11 +242,10 @@ export function startSetup({onConnected}) {
   }
 
   async function list() {
-    loaded = true;
+    stale = false;
     try {
       data = await request("list");
     } catch (error) {
-      loaded = false;
       retry.hidden = false;
       controls.hidden = true;
       throw error;
@@ -249,8 +260,8 @@ export function startSetup({onConnected}) {
   // The profile may have been created elsewhere meanwhile (#831): read the
   // setup state first, which hides this screen when it is no longer needed.
   const again = () => run(async () => {
-    await onConnected();
-    if (section.hidden) return;
+    await readSetup();
+    if (section.hidden || slow) return;
     if (controls.hidden) return list();
     retry.hidden = true;
     showStatus("");
@@ -269,7 +280,7 @@ export function startSetup({onConnected}) {
       const result = await request(op, {...target, provider: chosen.id, fields});
       if (op === "test") return showStatus("Connection verified. Choose Connect to continue.");
       showStatus("Connected. Opening sign-in…");
-      if (result.state === "ready") await onConnected();
+      if (result.state === "ready") await readSetup();
     }, op === "test" ? "Testing connection…" : "Checking connection…", origin);
   }
 
@@ -279,13 +290,23 @@ export function startSetup({onConnected}) {
 
   return {
     show() {
-      const opening = section.hidden;
       section.hidden = false;
-      if (opening && !loaded) void load();
+      if (slow) {
+        slow = false;
+        retry.hidden = !controls.hidden;
+        if (!busy || connecting) showStatus("");
+      }
+      if (stale && !busy) void load();
+    },
+    // The launcher has not answered yet (#831).
+    checking() {
+      slow = true;
+      if (!busy || connecting) showStatus("Starting the local Client is taking longer than usual. TeamUp is still checking…", false, true);
     },
     hide() {
       section.hidden = true;
-      loaded = false;
+      stale = true;
+      slow = false;
       inputs.replaceChildren();
     },
   };

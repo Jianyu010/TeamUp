@@ -1,5 +1,6 @@
 const { app, BrowserWindow, dialog, protocol, safeStorage, session } = require("electron");
 const { join } = require("node:path");
+const { performance } = require("node:perf_hooks");
 const { CONSOLE_URL, createConsoleHandler, parseLaunch } = require("./console-protocol.cjs");
 const { launchConsole, runtimePath } = require("./launcher-command.cjs");
 
@@ -48,12 +49,12 @@ function resetEndpoint(stale) {
 }
 
 function getEndpoint() {
-  if (!endpointPromise || Date.now() >= setupExpires) {
+  if (!endpointPromise || performance.now() >= setupExpires) {
     const pending = prepareConsole();
     endpointPromise = pending;
     setupExpires = Infinity;
     pending.then(endpoint => {
-      if (endpoint.setupStatus && endpointPromise === pending) setupExpires = Date.now() + setupReuse;
+      if (endpoint.setupStatus && endpointPromise === pending) setupExpires = performance.now() + setupReuse;
     }, () => resetEndpoint(pending));
   }
   return endpointPromise;

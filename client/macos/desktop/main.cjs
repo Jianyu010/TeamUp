@@ -2,6 +2,7 @@ const { app, BrowserWindow, Menu, dialog, ipcMain, protocol, safeStorage, sessio
 const { execFile } = require("node:child_process");
 const { userInfo } = require("node:os");
 const { join, resolve } = require("node:path");
+const { performance } = require("node:perf_hooks");
 const { promisify } = require("node:util");
 const {
   CONSOLE_URL, connectionView, createConsoleHandler, parseConsoleEndpoint, readAdminAccess,
@@ -108,12 +109,12 @@ let setupExpires = Infinity;
 
 function getEndpoint() {
   if (preparingUpdate || unconfirmedUpdate) return Promise.resolve(null);
-  if (!endpointPromise || Date.now() >= setupExpires) {
+  if (!endpointPromise || performance.now() >= setupExpires) {
     const pending = prepareConsole();
     endpointPromise = pending;
     setupExpires = Infinity;
     pending.then(endpoint => {
-      if (endpoint.setupStatus && endpointPromise === pending) setupExpires = Date.now() + setupReuse;
+      if (endpoint.setupStatus && endpointPromise === pending) setupExpires = performance.now() + setupReuse;
     }, () => resetEndpoint(pending));
   }
   return endpointPromise;
