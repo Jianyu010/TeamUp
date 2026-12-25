@@ -160,7 +160,7 @@ class ManualRecovery:
         self.host.release_recovery_guard(job)
         LOGGER.info("Recovery of server update %s is prepared", job["job_id"])
         if kept:
-            self.report("The newer writes in the live database are kept.")
+            self.report("The live database was not changed. It keeps its newer writes.")
         self.report(
             "Done. Start the application service, check that it reports version"
             f" {job['previous_version']}, then run acknowledge-recovery."
@@ -217,7 +217,9 @@ class ManualRecovery:
         if files.unsure:
             raise ValueError(
                 "the live database has the recorded number of the restored one, but the"
-                " other files show that the restore was not finished. Nothing is changed"
+                " other files show that the restore was not finished. Nothing is changed."
+                " To go on without this record, rename restored-file in the job"
+                " directory and run this again"
             )
         if not files.in_place or not self._used():
             if keep_live:
@@ -226,10 +228,7 @@ class ManualRecovery:
                     " the restored one. This is another state"
                 )
             return False
-        # A restore that was not recorded as finished always leaves a displaced file.
-        finished = files.displaced or self.job["phase"] == "recovery_ready"
-        recorded = finished and self.host.is_restored_file(self.job)
-        if files.same or not (keep_live or recorded):
+        if files.same or not (keep_live or self._is_recorded(files)):
             raise ValueError(
                 "the live database is neither the snapshot nor recorded as the file"
                 " that this job restored. Nothing is restored over it. Look at a copy"
@@ -237,6 +236,11 @@ class ManualRecovery:
                 " it, with every sidecar, to a new directory and run this again"
             )
         return True
+
+    def _is_recorded(self, files: _Files) -> bool:
+        # A restore that was not recorded as finished always leaves a displaced file.
+        finished = files.displaced or self.job["phase"] == "recovery_ready"
+        return finished and self.host.is_restored_file(self.job)
 
     def _describe(self, files: _Files) -> None:
         if files.displaced and (
@@ -262,6 +266,11 @@ class ManualRecovery:
     def _describe_plan(self, files: _Files, *, restore: bool, kept: bool, ready: bool) -> None:
         if not restore:
             self.report("The candidate never ran on the database. The database stays as it is.")
+        elif kept and not self._is_recorded(files):
+            self.report(
+                "The live database is kept because --keep-live-database asks for it."
+                " No record shows that this job restored it."
+            )
         elif kept:
             self.report("The restored database is in place and was used. It stays as it is.")
         elif files.in_place:

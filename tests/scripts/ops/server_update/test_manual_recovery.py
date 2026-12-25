@@ -480,7 +480,7 @@ def test_newer_writes_in_the_restored_database_are_kept(every_case, monkeypatch,
             connection.close()
         before = site.files()
         assert "was used. It stays as it is" in site.recover(apply=False)
-        assert "newer writes in the live database are kept" in site.recover()
+        assert "It keeps its newer writes" in site.recover()
         assert site.files() == before
         assert _records(site.live) == ["before", *["newer"] * (how != "journal")]
         assert _records(site.displaced) == ["before", "candidate"]
@@ -525,8 +525,13 @@ def test_a_database_that_this_job_did_not_restore_is_refused(
             assert _records(site.live) == ["before"]
             assert _records(mine / "live.db") == ["before", "newer"]
         else:
-            assert "newer writes" in site.recover(keep_live=True)
-            assert site.files() == before
+            for apply in (False, True):
+                text = site.recover(apply=apply, keep_live=True)
+                assert "kept because --keep-live-database asks for it" in text
+                assert "No record shows that this job restored it" in text
+                assert "restored database is in place" not in text
+                assert ("It keeps its newer writes" in text) == apply
+                assert site.files() == before
         assert _records(site.displaced) == ["before", "candidate"]
         assert site.current.resolve() == site.previous.resolve()
         assert (site.saved()["phase"], site.guard.exists()) == ("recovery_ready", False)
@@ -676,7 +681,7 @@ def test_the_writes_of_a_candidate_that_closed_cleanly(every_case, monkeypatch, 
         before = site.files()
         if state == "published":
             assert _records(site.displaced) == ["before", "candidate"]
-            assert "newer writes in the live database are kept" in site.recover()
+            assert "It keeps its newer writes" in site.recover()
             assert site.files() == before
         else:
             holder = site.displaced if state == "replaced" else site.live
@@ -789,6 +794,16 @@ def test_a_record_that_does_not_fit_is_refused(every_case, monkeypatch, failed_l
             with pytest.raises(ValueError, match=message):
                 site.recover(**options)
             assert (site.files(), site.saved()) == (before, job)
+        if not alone:  # the way on that the message names
+            record = site.directory / "restored-file"
+            record.rename(record.with_name("restored-file.old"))
+            if phase == "recovery_ready":
+                with pytest.raises(ValueError, match="nor recorded as the file"):
+                    site.recover()
+            else:
+                site.recover()
+                assert _records(site.live) == ["before"]
+                assert _records(site.displaced) == ["before", "candidate"]
         site.close()
 
     # Without restore.sqlite3 and a displaced file, recovery_ready is the only evidence,
