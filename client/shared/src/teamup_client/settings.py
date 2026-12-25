@@ -82,20 +82,18 @@ def _summary(config) -> dict | None:
     a profile that is absent, unreadable or invalid.
     """
     try:
-        path = _profile_path(config)
-        if not path.is_absolute():
-            return None
-        return read_config(path, load_trust=False).destination
+        return read_config(_profile_path(config), load_trust=False).destination
     except (ConfigError, ProviderError, OSError, ValueError, TypeError):
         return None
 
 
 def _profile_path(config: str) -> Path:
-    try:
-        return Path(config).expanduser()
-    except RuntimeError:
-        # A `~name` that names no user on this computer.
-        raise ProviderError("invalid_configuration") from None
+    # os.path leaves the `~name` of an unknown user as typed, so it is refused
+    # here like any other path that is not absolute.
+    path = Path(os.path.expanduser(config))
+    if not path.is_absolute():
+        raise ProviderError("invalid_configuration")
+    return path
 
 
 def _refuse_setup(config: str) -> Path:
@@ -106,8 +104,6 @@ def _refuse_setup(config: str) -> Path:
     still holds the lock of the Client socket this profile would name.
     """
     path = _profile_path(config)
-    if not path.is_absolute():
-        raise ProviderError("invalid_configuration")
     if os.path.lexists(path):
         raise ProviderError("profile_exists")
     try:

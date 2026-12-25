@@ -739,7 +739,7 @@ operation, and every existing profile file stays byte-for-byte as it was.
 | `invalid_configuration` | The draft fails the provider's validation, or the profile path is not absolute or names an unknown user after `~` |
 | `profile_location_unusable` | The profile's location cannot be used. It cannot hold the private sockets: the socket path would be too long, the path contains a colon, or a leftover socket directory or Client lock file there is not private to the current user. Or the profile cannot be created there: a directory is not writable, something else has its place, or the write failed. The message says that TeamUp cannot use the place where it keeps its profile and never shows the path. |
 | `invalid_provider` | The helper does not know the provider |
-| `file_unavailable` | A key or certificate file is missing, unreadable or not an absolute path |
+| `file_unavailable` | A key or certificate file is missing, unreadable or not an absolute path. A leading `~` is expanded first; a path whose home directory cannot be found, such as `~name` for an unknown user, counts as not absolute |
 | `connection_failed` | HTTPS and Local: the address could not be reached, or gave no usable answer (#572) |
 | `certificate_untrusted` | HTTPS: the certificate of the address could not be verified (#572) |
 | `server_unavailable` | The destination was reached but did not answer as a TeamUp Server |
@@ -836,7 +836,7 @@ Settings.
 
 The Electron main process owns one catalog per base profile and atomically replaces its private file. Each native entry identifies an immutable Client destination. The default entry refers to the preexisting Client file. A changed destination gets a new file and socket. Managed SSH accepts optional `ssh_port` and `identity_file` in addition to `host` and `remote_port`. Those options are passed as separate arguments, validated before launch and included in credential scoping. The Windows Electron build runs the same adapter inside WSL and uses WSL paths. Host facilities encrypt saved provider secrets with Electron safeStorage and refuse to persist a secret without protected storage.
 
-The host invokes `python -I -m teamup_client.settings` from its configured runtime over private standard streams. Its operations are `describe`, `test`, `create`, `setup`, `summary` and a host-only `serve` operation. `summary` takes profile paths from the host and returns each profile's [display-safe destination](#client-read-get-apidestination), or null; see [the offer](#the-saved-ssh-connection-offer). `setup` is `create` for the original profile: the same draft validation and probe, then exclusive publication with the profile's sockets in a private `.teamup-<digest>/` directory beside it. `test` with a `config` path is the first-run test: it also reports what `setup` would refuse at that path and publishes nothing. Only the host allocates the profile file ID. Field descriptions are data. The service validates the complete draft against the selected provider. Activation relaunches the desktop against the saved selection. Existing agents remain attached to their original Client.
+The host invokes `python -I -m teamup_client.settings` from its configured runtime over private standard streams. Its operations are `describe`, `test`, `create`, `setup`, `summary` and a host-only `serve` operation. `summary` takes profile paths from the host and returns each profile's [display-safe destination](#client-read-get-apidestination), or null; see [the offer](#the-saved-ssh-connection-offer). A `config` path that is not absolute after `~` is expanded is refused with `invalid_configuration` and nothing is written. `setup` is `create` for the original profile: the same draft validation and probe, then exclusive publication with the profile's sockets in a private `.teamup-<digest>/` directory beside it. `test` with a `config` path is the first-run test: it also reports what `setup` would refuse at that path and publishes nothing. Only the host allocates the profile file ID. Field descriptions are data. The service validates the complete draft against the selected provider. Activation relaunches the desktop against the saved selection. Existing agents remain attached to their original Client.
 
 ### Workspace capabilities and room pages
 
@@ -1294,7 +1294,11 @@ they saw before. Which send failures count as `not_sent` or `outcome_unknown`
    TeamUp refusal, removes it; so does the end of a sign-in. A failure without
    a class leaves it as it is. An account check started for an earlier sign-in
    neither sets nor removes it. The class is reported for at most 5 minutes
-   after it was recorded: the Client outlives the window, and a class from an
+   after it was recorded, and only while the route reports the destination the
+   exchange was about: after a profile edit with no Workspace held, the route
+   names the new Server at once and the old Server's class is not shown beside
+   it. A sign-in during which the profile was edited gets no class in either
+   answer. The Client outlives the window, and a class from an
    earlier evening must not greet the next launch. When there is no class the
    key is absent, never null. The route still makes no upstream request, is not
    session-checked, and carries no account or room data. A Console that has
@@ -1328,15 +1332,20 @@ Wording is the renderer's and comes from the class alone. `{origin}` is the
   it has an **Open Settings** button. The renderer reads the route again after
   every `POST /api/login` answer and every Workspace poll result, as well as
   on the #573 triggers, so the notice follows the class without a change of
-  the Live text.
+  the Live text. A read that finds the same failure changes nothing on the
+  screen: the buttons keep the keyboard focus and a screen reader does not
+  repeat the message.
 - The **Live panel** (#573) adds a **Problem** row with the same sentence,
   beside the profile, transport and destination rows it already shows.
 - The **sign-in form** shows, after a failed attempt, one short line per class
   (connection, certificate, no TeamUp answer) instead of the general
-  "could not complete sign-in" line. `wrong_credentials` keeps
+  "could not complete sign-in" line. It points at the notice only when the
+  notice is on screen. `wrong_credentials` keeps
   **Wrong username or password.**
 - **Settings** and the **first-run screen** word the three classes for the
-  connection type being tested.
+  connection type being tested. For `server_unavailable` they say that no
+  TeamUp Server answered at the address, not that something else did: an older
+  helper gives that code for every direct failure.
 
 No message tells the person to install or trust a certificate themselves. A
 network sign-in page or an intercepting proxy shows up as
@@ -1362,7 +1371,9 @@ same function `GET /api/destination` uses, or null for a file that is absent,
 unreadable or not a valid profile. `summary` takes no lock, opens no key or
 certificate file, writes nothing and makes no network request. The bridge
 runs each answer through the destination allowlist and keeps only `id`, `name`
-and `transport`; an entry without a valid destination is left out. It never
+and `transport`, with the name made safe for display as the destination
+route's `profile_name` is; an entry without a valid destination, or whose name
+has nothing to show, is left out. It never
 answers with catalog `fields`, a path, a host, a user or a credential. A helper
 that predates `summary` (it answers `invalid_configuration`), any other helper
 error, an answer that is not a list of the requested length, and a helper that
@@ -1393,7 +1404,13 @@ message and **Open Settings**, and no offer.
 **What the offer does.** One button per saved SSH connection, labelled
 **Switch this window to "{name}" (SSH)**, with the sentence: "Only this window
 switches. Agents connected through "{current profile}" stay on that
-connection. "{name}" uses its own sign-in." Nothing is selected
+connection. "{name}" uses its own sign-in, and TeamUp cannot check whether it
+leads to the same TeamUp Server." The last part is there because it is true: a
+saved SSH connection can lead to another team's Server, and nothing on this
+computer proves otherwise, so TeamUp compares nothing and never presents the
+two as one Server. With several saved SSH connections the sentence says "Each
+SSH connection". The offer names the saved connection only as the person named
+it, never its host. Nothing is selected
 automatically, on a timer or on page load. A click sends exactly
 `{"op":"select","id":"<id>"}`, the existing operation, and nothing else:
 
@@ -1445,10 +1462,13 @@ HTTP 503 with state `unavailable` and retries every class alike.
   and that SSH and private-socket profiles get no class.
 - `test_settings.py`: the probe returns each class; `summary` returns the
   destinations and never a path, and changes no file.
-- `test_console_failure.py`: `POST /api/login` and `GET /api/destination` on a
-  real Client against a TLS listener, for a certificate failure, a stopped
+- `test_console_failure.py` and, with a real Client,
+  `tests/system/test_console_connection_failure.py`: `POST /api/login` and
+  `GET /api/destination` against a TLS listener, for a certificate failure, a stopped
   Server, an address that never answers, a non-TeamUp answer and a wrong
-  password; the field clears after a success and expires; and a request log showing that signing in to a second profile sends
+  password; the field clears after a success, expires, and is not shown for an
+  edited profile's other Server; and a request log showing that signing in to
+  a second profile sends
   nothing to the first profile's Server and never the first profile's token.
 - `test_upstream_send_errors.py` is unchanged and still passes.
 - `settings.test.cjs`: `alternatives` for a named SSH entry and an SSH
@@ -1461,8 +1481,9 @@ HTTP 503 with state `unavailable` and retries every class alike.
   submitted on the SSH profile, also when its Keychain item is copied there.
 - `console-destination.test.mjs` and `console-setup.test.mjs`: the notice and
   wording for each class, the offer with and without a saved SSH connection,
-  what the button passes on, answers without `failure`, and the Settings and
-  first-run messages.
+  what the button passes on, that the offer claims nothing about the Server it
+  leads to, that a poll keeps the focused button, answers without `failure`,
+  and the Settings and first-run messages.
 - The real unpackaged macOS app with a temporary profile against a loopback
   TLS Server: without the CA, with the Server stopped, with a wrong password,
   and with and without a saved SSH connection.

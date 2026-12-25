@@ -336,26 +336,33 @@ def test_a_publication_that_the_system_refuses_is_an_unusable_location():
         assert not target.exists()
 
 
-def test_an_unknown_home_in_the_profile_path_is_a_named_refusal(monkeypatch, capsys):
-    # expanduser raises RuntimeError for it, which used to end the helper with
-    # a traceback and no answer (#810).
+def test_a_profile_path_that_is_not_absolute_is_refused_and_writes_nothing(monkeypatch, capsys):
+    # A `~name` that names nobody stays as typed, so it is not absolute. It used
+    # to end the helper with a traceback, and `create` used to publish a relative
+    # path below the helper's working directory (#810).
     import io
     import json
 
     monkeypatch.setattr(sys, "argv", ["settings", "/trusted/ssh.py"])
     monkeypatch.setattr(settings.os, "umask", lambda mask: mask)
-
-    def unknown(self):
-        raise RuntimeError("Could not determine home directory.")
-
-    monkeypatch.setattr(Path, "expanduser", unknown)
-    with patch("teamup_client._server_settings._probe") as probe:
-        for op in ("test", "create", "setup"):
-            request = {"op": op, "provider": "http", "values": {"url": "http://127.0.0.1:8765"},
-                       "config": "~teamup-no-such-user/client.json"}
-            monkeypatch.setattr(sys, "stdin", type("Input", (), {"buffer": io.BytesIO(json.dumps(request).encode())})())
-            settings.main()
-            assert json.loads(capsys.readouterr().out) == {"error": "invalid_configuration"}
+    # Windows guesses the home of another name from these.
+    monkeypatch.delenv("USERPROFILE", raising=False)
+    monkeypatch.delenv("HOMEPATH", raising=False)
+    with short_socket_dir() as directory, patch("teamup_client._server_settings._probe") as probe:
+        monkeypatch.chdir(directory)
+        try:
+            for config in ("~teamup-no-such-user/client.json", "relative/client.json"):
+                for op in ("test", "create", "setup"):
+                    request = {"op": op, "provider": "http", "values": {"url": "http://127.0.0.1:8765"},
+                               "config": config}
+                    raw = json.dumps(request).encode()
+                    monkeypatch.setattr(sys, "stdin", type("Input", (), {"buffer": io.BytesIO(raw)})())
+                    settings.main()
+                    assert json.loads(capsys.readouterr().out) == {"error": "invalid_configuration"}, (config, op)
+            assert list(Path(directory).iterdir()) == []
+        finally:
+            # Windows cannot remove the directory a process works in.
+            monkeypatch.undo()
         probe.assert_not_called()
 
 
@@ -569,9 +576,8 @@ def test_the_helper_reports_fixed_codes_for_setup_refusals(monkeypatch, capsys):
 
 # Saved connections for the SSH offer (#572): `summary` reports each profile's
 # display-safe destination and nothing else.
-@posix_only
 def test_summary_reports_saved_destinations_and_never_a_path_or_a_user(monkeypatch):
-    from teamup_client._config import create_connection_profile, create_original_profile
+    from teamup_client._config import create_connection_profile
 
     from tests._tls import Authority
 
@@ -580,40 +586,41 @@ def test_summary_reports_saved_destinations_and_never_a_path_or_a_user(monkeypat
         key = root / "id_test"
         key.write_text("not a real key\n", encoding="utf-8")
         ca = Authority(root, "ca").ca_file
-        ssh = root / "client.json"
-        create_original_profile(
-            ssh, "http://127.0.0.1:8765",
-            {"host": "deploy@team-server", "remote_port": 8765, "ssh_port": 2222, "identity_file": str(key)},
-        )
-        https = root / "profiles" / "a" / "client.json"
-        https.parent.mkdir(parents=True)
-        create_connection_profile(https, "https://team.example.com:8443", None, str(ca))
-        local = root / "profiles" / "b" / "client.json"
-        local.parent.mkdir(parents=True)
-        create_connection_profile(local, "http://127.0.0.1:8765", None, None)
+
+        def saved(name, *arguments):
+            path = root / name / "client.json"
+            create_connection_profile(path, *arguments)
+            return path
+
+        https = saved("a", "https://team.example.com:8443", None, str(ca))
+        local = saved("b", "http://127.0.0.1:8765", None, None)
         broken = root / "broken.json"
         broken.write_text("{", encoding="utf-8")
         broken.chmod(0o600)
-        before = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in (ssh, https, local, broken)}
+        profiles = {https: {"transport": "https", "origin": "https://team.example.com:8443"},
+                    local: {"transport": "http", "origin": "http://127.0.0.1:8765"}, broken: None}
+        if sys.platform != "win32":
+            # A managed SSH profile forwards to a Unix socket, which native Windows does not offer.
+            ssh = saved(
+                "s", "http://127.0.0.1:8765",
+                {"host": "deploy@team-server", "remote_port": 8765, "ssh_port": 2222, "identity_file": str(key)}, None,
+            )
+            profiles[ssh] = {"transport": "ssh", "host": "team-server", "port": 8765}
+        before = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in profiles}
         listing = sorted(str(path) for path in root.rglob("*"))
         # The certificate and key files are never opened.
         ca.chmod(0)
         key.chmod(0)
-        monkeypatch.setenv("HOME", str(root))
+        for name in ("HOME", "USERPROFILE"):
+            monkeypatch.setenv(name, str(root))
 
         answer = call("summary", configs=[
-            str(ssh), str(https), str(local), str(broken), str(root / "absent.json"),
-            "relative/client.json", "~/client.json", 7,
+            *map(str, profiles), str(root / "absent.json"), "relative/client.json", "~/b/client.json", 7,
         ])
+        ca.chmod(0o600)
+        key.chmod(0o600)
 
-        assert answer == {"destinations": [
-            {"transport": "ssh", "host": "team-server", "port": 8765},
-            {"transport": "https", "origin": "https://team.example.com:8443"},
-            {"transport": "http", "origin": "http://127.0.0.1:8765"},
-            None, None, None,
-            {"transport": "ssh", "host": "team-server", "port": 8765},
-            None,
-        ]}
+        assert answer == {"destinations": [*profiles.values(), None, None, profiles[local], None]}
         text = str(answer)
         for private in (str(root), "deploy", "2222", "id_test", "ca.pem", "client.sock"):
             assert private not in text

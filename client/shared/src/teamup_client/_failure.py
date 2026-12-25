@@ -18,7 +18,8 @@ def transport_failure(error: BaseException) -> str:
     A certificate that fails verification is looked for first, anywhere in the
     cause and context chain, so it is never reported as a connection failure.
     """
-    pending, seen = [error], set()
+    pending: list[BaseException | None] = [error]
+    seen: set[int] = set()
     while pending and len(seen) < 32:
         current = pending.pop()
         if current is None or id(current) in seen:

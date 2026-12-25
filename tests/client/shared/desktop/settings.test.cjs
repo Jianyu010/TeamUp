@@ -850,6 +850,32 @@ test("the offer's select sends no credential, runs no helper and leaves the HTTP
   assert.deepEqual(await snapshot(), filesBefore);
 });
 
+test("two windows that both choose the saved SSH connection cause one switch", async t => {
+  const {send, calls, directory} = await offerFixture(t);
+  // Both windows have the offer on screen; neither knows about the other.
+  const offers = await Promise.all([send({op: "alternatives"}), send({op: "alternatives"})]);
+  const answers = await Promise.all(offers.map(({alternatives}) => send({op: "select", id: alternatives[0].id})));
+  assert.deepEqual(answers, [{state: "switching"}, {error: "switching"}]);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls.filter(call => call === "restart"), ["restart"]);
+  assert.equal(JSON.parse(await readFile(await onlyCatalog(directory), "utf8")).active, "default");
+});
+
+test("a saved name is made safe to show in the offer and one with nothing to show is left out", async t => {
+  const {open, summaries, directory} = await offerFixture(t);
+  const file = await onlyCatalog(directory);
+  const catalog = JSON.parse(await readFile(file, "utf8"));
+  for (const [id, name] of [["a", "Office\u202e\n SSH"], ["b", "\u200b"]]) {
+    const config = "/home/test/profiles/" + id + "/client.json";
+    catalog.profiles.push({id, name, provider: "ssh", mode: "native", fields: {host: "office"}, config});
+    summaries.set(config, sshOriginal);
+  }
+  await writeFile(file, JSON.stringify(catalog));
+  const {alternatives} = await (await open()).send({op: "alternatives"});
+  assert.deepEqual(alternatives.map(({id, name}) => [id, name]),
+    [["default", "Original TeamUp profile"], ["a", "Office SSH"]]);
+});
+
 test("a select from another origin or for an unknown connection changes nothing", async t => {
   const {settings, send, calls, directory} = await offerFixture(t);
   const before = await readFile(await onlyCatalog(directory));
