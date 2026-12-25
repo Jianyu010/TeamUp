@@ -242,9 +242,10 @@ class NoticeStore:
             # Rooms the Server marked as hidden, so the Client can check whether the
             # account still sees them (room-visibility.md#callers). Never authorizes.
             db.execute("""
-                CREATE TABLE IF NOT EXISTS hidden_rooms (
+                CREATE TABLE IF NOT EXISTS room_kinds (
                     binding_scope TEXT NOT NULL,
                     room_id TEXT NOT NULL,
+                    hidden INTEGER NOT NULL,
                     PRIMARY KEY (binding_scope, room_id)
                 ) WITHOUT ROWID
             """)
@@ -534,7 +535,7 @@ class NoticeStore:
                 "late_notices",
                 "withheld_notices",
                 "room_names",
-                "hidden_rooms",
+                "room_kinds",
                 "member_roles",
             ):
                 self._db.execute(
@@ -1860,23 +1861,51 @@ class NoticeStore:
             )
 
     def remember_hidden_rooms(self, scope, room_ids):
+        self._remember_kind(scope, room_ids, 1)
+
+    def remember_ordinary_rooms(self, scope, room_ids):
+        self._remember_kind(scope, room_ids, 0)
+
+    def _remember_kind(self, scope, room_ids, hidden):
         if room_ids:
             with self._db:
                 self._db.executemany(
-                    "INSERT OR IGNORE INTO hidden_rooms VALUES (?, ?)",
-                    [(scope, room_id.lower()) for room_id in room_ids],
+                    "INSERT INTO room_kinds VALUES (?, ?, ?) ON CONFLICT DO UPDATE"
+                    " SET hidden = 1 WHERE excluded.hidden > hidden",  # hiding is never undone
+                    [(scope, room_id.lower(), hidden) for room_id in room_ids],
                 )
 
     def hidden_rooms(self, scope) -> set[str]:
         return {room_id for (room_id,) in self._db.execute(
-            "SELECT room_id FROM hidden_rooms WHERE binding_scope = ?", (scope,)
+            "SELECT room_id FROM room_kinds WHERE binding_scope = ? AND hidden = 1", (scope,)
         )}
+
+    def unplaced_rooms(self, scope) -> set[str]:
+        """Rooms something is stored about, of which no answer has said whether they are hidden.
+
+        An older Client did not keep that, and an event can arrive before any such answer.
+        """
+        tables = ("notices", "room_control_notices", "room_arrival_notices", "room_names")
+        stored = " UNION ".join(
+            f"SELECT lower(room_id) AS room_id FROM {table} WHERE binding_scope = :scope" for table in tables
+        )
+        return {room_id for (room_id,) in self._db.execute(
+            f"SELECT room_id FROM ({stored}) WHERE room_id IS NOT NULL AND room_id NOT IN"
+            " (SELECT room_id FROM room_kinds WHERE binding_scope = :scope)", {"scope": scope}
+        )}
+
+    def forget_room_kind(self, scope, room_id):
+        with self._db:
+            self._db.execute(
+                "DELETE FROM room_kinds WHERE binding_scope = ? AND room_id = ?", (scope, room_id.lower())
+            )
 
     def forget_room(self, scope, room_id, *, server_url, member_id, identity) -> bool:
         """Delete what is stored about a hidden room its member's account no longer sees.
 
         False while a wake for this member is in progress: its record names notices that
-        must exist until it ends. The departure notice stays; it holds only the room ID.
+        must exist until it ends. The departure notice stays; it holds only the room ID. So
+        does the mark that the room is hidden: ``forget_room_kind`` ends the work.
         """
         room_id = room_id.lower()
         with self._db:
@@ -1909,10 +1938,9 @@ class NoticeStore:
                         "UPDATE local_notices SET payload = ? WHERE binding_scope = ? AND event_id = ?",
                         (json.dumps(kept_notice), scope, event_id),
                     )
-            for table in ("room_names", "hidden_rooms"):
-                self._db.execute(
-                    f"DELETE FROM {table} WHERE binding_scope = ? AND lower(room_id) = ?", (scope, room_id)
-                )
+            self._db.execute(
+                "DELETE FROM room_names WHERE binding_scope = ? AND lower(room_id) = ?", (scope, room_id)
+            )
             # An empty list of rooms allows none, so this never widens a permission.
             for table, keys, values in (
                 ("member_wake_permissions", "server_url = ? AND member_id = ?",

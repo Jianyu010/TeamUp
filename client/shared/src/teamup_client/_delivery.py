@@ -34,6 +34,7 @@ from ._binding_types import (
 )
 from ._catch_up import Contact, select_rooms
 from ._desktop import PREVIEW_LIMIT, TITLE_LIMIT, clean
+from ._hidden_rooms import hidden_ids
 from ._notices import DispatchSlot
 from ._protocol import is_integer, is_string, is_uuid, wake_event_from_key
 from ._room_control_notices import (
@@ -673,6 +674,7 @@ class DeliveryManager:
                     return
 
     def remember_room(self, scope: str, room: dict) -> None:
+        self._notices.remember_hidden_rooms(scope, hidden_ids([room]))
         if is_uuid(room.get("room_id")) and ROLE(room.get("name")):
             self._notices.remember_room(scope, room["room_id"], room["name"])
 

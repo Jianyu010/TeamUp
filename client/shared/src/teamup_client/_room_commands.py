@@ -9,6 +9,7 @@ from typing import Protocol
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
+from . import _hidden_rooms
 from ._protocol import is_integer, is_string, is_uuid, wake_event_from_key
 from ._room_store import CommandScope, RoomStore, StoredCommand
 from ._upstream import Request, unavailable
@@ -319,7 +320,7 @@ class RoomCommands[ActiveBinding: Binding]:
         if not queue:
             return
         try:
-            generation, supported, task_outcomes = await self._capabilities(binding)
+            generation, supported, task_outcomes, hidden_rooms = await self._capabilities(binding)
         except ClientError:
             return
         if generation is None:
@@ -337,6 +338,10 @@ class RoomCommands[ActiveBinding: Binding]:
                 ):
                     continue
                 kind = command.request["kind"]
+                if "visible_to" in command.request["parameters"] and not hidden_rooms:
+                    # Never sent, and the Server offers no hidden rooms now: end it.
+                    self._refuse_stored_creation(command)
+                    continue
                 if kind not in supported:
                     continue
                 if (
@@ -401,12 +406,17 @@ class RoomCommands[ActiveBinding: Binding]:
                 raise _blocked(command)
         pending = self._store.pending_command(scope)
         try:
-            generation, commands, task_outcomes = await self._capabilities(binding)
+            generation, commands, task_outcomes, hidden_rooms = await self._capabilities(binding)
         except ClientError as exc:
             if command is not None:
                 self._block_if_denied(command, exc)
                 raise _blocked(command) from None
             raise
+        if "visible_to" in fields and not hidden_rooms:
+            # Never without the field either: that would create an ordinary room.
+            if command is not None:
+                raise self._refuse_stored_creation(command)
+            raise _hidden_rooms.unsupported()
         if (
             kind == "finish_task"
             and not task_outcomes
@@ -522,14 +532,14 @@ class RoomCommands[ActiveBinding: Binding]:
         self._check_binding(binding)
         return result
 
-    async def _capabilities(self, binding: ActiveBinding) -> tuple[str | None, list, bool]:
+    async def _capabilities(self, binding: ActiveBinding) -> tuple[str | None, list, bool, bool]:
         try:
             result = await self._read(binding, "/sync/capabilities")
         except ClientError as exc:
             if exc.code != "not_found":
                 raise
             self._check_binding(binding)
-            return None, [], False
+            return None, [], False, False
         generation = result.get("server_generation")
         commands = result.get("commands", [])
         if (
@@ -540,7 +550,9 @@ class RoomCommands[ActiveBinding: Binding]:
             or not all(is_string(kind, 64) for kind in commands)
         ):
             raise unavailable()
-        return generation, commands, result.get("task_outcomes") is True
+        return (
+            generation, commands, result.get("task_outcomes") is True, _hidden_rooms.offered(result)
+        )
 
     async def _membership(
         self, binding: ActiveBinding, room_id: str, generation: str
@@ -644,10 +656,32 @@ class RoomCommands[ActiveBinding: Binding]:
         if command.attempts:
             self._store.block_command(command.operation_id)
             return _blocked(command)
+        return self._refuse_unsent(command, _outcomes_unsupported())
+
+    def _refuse_unsent(self, command: StoredCommand, refusal: ClientError) -> ClientError:
         if not self._store.mark_command_dispatch(command):
             return ClientError("command_outcome_unknown", "The room command outcome is unknown")
         self._store.reject_command(command.operation_id, "unsupported_capability")
-        return _outcomes_unsupported()
+        return refusal
+
+    def _refuse_stored_creation(self, command: StoredCommand) -> ClientError:
+        """Answer for a stored hidden-room creation while the Server offers no hidden rooms.
+
+        One that was sent may have created the room. It is kept as it is, so the same
+        request finds out once the Server offers hidden rooms again. One that was never
+        sent is recorded as refused, and other creations can go on.
+        """
+        if command.receipt is not None:
+            return _result_unavailable()
+        if command.attempts:
+            return ClientError(
+                "command_outcome_unknown",
+                "An earlier request to create this hidden room was sent and its answer was "
+                "lost, so the room may exist. The Server does not offer hidden rooms now, so "
+                "nothing was sent again. Look for the room in your room list, or repeat the "
+                "same request once the Server offers hidden rooms again.",
+            )
+        return self._refuse_unsent(command, _hidden_rooms.unsupported())
 
     def _block_if_denied(self, command: StoredCommand, failure: ClientError) -> None:
         if failure.code != "unavailable":

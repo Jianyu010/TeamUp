@@ -196,7 +196,10 @@ class Coordinator:
         if expected is not None and (self.bindings.console_session(session_id) is not session or
                                      (session_id, session.member_id, session.revision, session.binding.member_token) != expected):
             raise ClientError("member_identity_changed", "Local actor changed")
-        return await self._dispatch_room_command(session, method, params)
+        result = await self._dispatch_room_command(session, method, params)
+        if result is not None:
+            self._remember_rooms(session, method, result)
+        return result
 
     def room_archived(self, session_id, room_id):
         if self.bindings.console_session(session_id) is None:
@@ -424,7 +427,8 @@ class Coordinator:
             fields["include_membership"] = "true"
         if method in {"join_room", "leave_room"}:
             fields.pop("client_request_id", None)
-        if _hidden_rooms.concerns(method, params):
+        # A durable command reads the capability itself: an earlier one may be unresolved.
+        if _hidden_rooms.concerns(method, params) and not durable:
             await self._require_hidden_rooms(session, revision, binding)
         if method == "publish_board":
             # The durable command, shared with the Console, calls this field `version`.
@@ -500,14 +504,10 @@ class Coordinator:
     def _remember_rooms(self, session, method, result):
         """Keep a room's name for notices, and that it is hidden, from what the Server answered."""
         if method in ("create_room", "create_linked_room", "join_room"):
-            self.delivery.remember_room(session.scope, result)
-            hidden = _hidden_rooms.hidden_ids([result])
-        elif method in ("list_rooms", "list_joinable_rooms"):
-            hidden = _hidden_rooms.hidden_ids(result.get("rooms"))
-        else:
+            self.delivery.remember_room(session.scope, result)  # hidden or not, with its name
             return
-        if hidden:
-            self._notices.remember_hidden_rooms(session.scope, hidden)
+        if method in ("list_rooms", "list_joinable_rooms"):
+            self._notices.remember_hidden_rooms(session.scope, _hidden_rooms.hidden_ids(result.get("rooms")))
 
     async def _watch_hidden_rooms(self, session, request, wake):
         """Forget hidden rooms that this session's account can no longer see.
@@ -519,7 +519,7 @@ class Coordinator:
             try:
                 if not await self._forget_unseen_rooms(session, request):
                     return
-            except (ClientError, KeyError, TypeError, OSError, sqlite3.Error):
+            except (ClientError, KeyError, TypeError, ValueError, OSError, sqlite3.Error):
                 pass  # Nothing is deleted on doubt; the next check asks again.
             with suppress(TimeoutError):
                 await asyncio.wait_for(wake.wait(), timeout=_hidden_rooms.CHECK_INTERVAL)
@@ -538,21 +538,32 @@ class Coordinator:
             if exc.code == "not_found":
                 return False
             raise
-        joined = (await get("/rooms", {}))["rooms"]
-        self._notices.remember_hidden_rooms(session.scope, _hidden_rooms.hidden_ids(joined))
-        remembered = self._notices.hidden_rooms(session.scope)
-        for room_id in sorted(remembered - {room["room_id"].lower() for room in joined}):
-            if await _hidden_rooms.is_gone(get, room_id):
+        notices, scope = self._notices, session.scope
+        rooms = (await get("/rooms", {}))["rooms"]
+        joined = {room["room_id"].lower() for room in rooms}
+        notices.remember_hidden_rooms(scope, _hidden_rooms.hidden_ids(rooms))
+        # Joined and not marked as hidden. Rooms elsewhere are looked up one at a time.
+        notices.remember_ordinary_rooms(scope, joined & notices.unplaced_rooms(scope))
+        for room_id in sorted((notices.hidden_rooms(scope) | notices.unplaced_rooms(scope)) - joined):
+            room = await _hidden_rooms.look_up(get, room_id)
+            if room is None:
                 self._forget_room(session, room_id)
+            elif _hidden_rooms.hidden_ids([room]):
+                notices.remember_hidden_rooms(scope, {room_id})
+            else:
+                notices.remember_ordinary_rooms(scope, {room_id})
         return True
 
     def _forget_room(self, session, room_id):
+        # The mark goes last: whatever fails before that is done again by the next check.
+        self._notices.remember_hidden_rooms(session.scope, {room_id})
         if not self._notices.forget_room(
             session.scope, room_id, server_url=self.bindings.state_profile,
             member_id=session.member_id, identity=session.identity,
         ):
             return  # a wake is in progress; the next check tries again
         self._room_access_ended(session, room_id, archived=True)
+        self._notices.forget_room_kind(session.scope, room_id)
 
     async def _check_retirement(self, session):
         if self.bindings.suspended(session):
@@ -585,7 +596,6 @@ class Coordinator:
         if method in {"create_hidden_room", "session_room_visible_to"}:
             if session is None:
                 raise ClientError("not_found", "Unknown or unapproved session")
-            self.bindings.require_approved(session)
             request = {name: value for name, value in params.items() if name not in IDENTITY}
             return await self._owner_room_request(
                 session, "create_room" if method == "create_hidden_room" else "room_visible_to", request

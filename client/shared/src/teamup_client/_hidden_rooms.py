@@ -26,8 +26,8 @@ _REASONS = {
         "and readable. Ask the person who runs the Server to start it with its ledger."
     ),
     "account_not_visible": (
-        "This child room belongs to a hidden room, and the account cannot see that room. "
-        "Let the account see the parent room first."
+        "The account cannot see this hidden room, so it cannot be invited or trusted here. "
+        "Let the account see the room first. For a child room, that is done in its parent room."
     ),
     "creator": "This account created the room, so it always stays on the list.",
     "trusted": (
@@ -64,14 +64,27 @@ _REVOKE = {
 }
 _CREATE = {
     "conflict": (
-        "The Server refused to create the hidden room, and nothing was created. A child "
-        "room takes its parent's list, so accounts are named only for a root room, and the "
-        "Server must allow private rooms."
+        "This TeamUp Server does not allow private rooms, and a hidden room is a private "
+        "room. Nothing was created. Ask the person who runs the Server."
     ),
     "forbidden": "Only a member that belongs to an enabled TeamUp account can create a hidden room. Nothing was created.",
     "invalid_request": (
         "The hidden room was not created. Each name in visible_to must be the sign-in "
         "username of a different enabled account, at most 50, and the room must not be public."
+    ),
+}
+_CREATE_CHILD = {
+    "conflict": (
+        "The Server refused to create the child room, and nothing new was created. A child "
+        "room takes its parent's list, so visible_to can only be empty here, and only under a "
+        "hidden root room. The Server also refuses when client_request_id was already used "
+        "for a different room, or when it does not allow private rooms."
+    ),
+    "forbidden": (
+        "You cannot create a child room here, and nothing was created. Either this member "
+        "belongs to no enabled TeamUp account, or a member of its account was removed from the "
+        "hidden room. In that case a signed-in human of the room's trusted pool can let the "
+        "account back in."
     ),
 }
 _READ = {"not_found": "There is no such room, or you are not a member of it."}
@@ -91,9 +104,18 @@ def explained(method: str, params: dict, error: ClientError) -> ClientError:
             message = _REVOKE.get(error.code)
         elif method == "room_visible_to":
             message = _READ.get(error.code)
-        elif "visible_to" in params:
-            message = _CREATE.get(error.code)
+        elif "visible_to" in params and not _asks_for_an_archive(params):
+            message = (_CREATE_CHILD if method == "create_linked_room" else _CREATE).get(error.code)
     return error if message is None else ClientError(error.code, message, reason=error.reason)
+
+
+def _asks_for_an_archive(params: dict) -> bool:
+    """An indefinite archive has refusals of its own, with the same codes."""
+    return params.get("retention_approval_id") is not None or params.get("retention_choice") == "indefinite_archive"
+
+
+def unsupported() -> ClientError:
+    return ClientError("unsupported_capability", UNSUPPORTED)
 
 
 def offered(capabilities: object) -> bool:
@@ -114,7 +136,7 @@ async def require_offered(read) -> None:
             raise
         capabilities = None
     if not offered(capabilities):
-        raise ClientError("unsupported_capability", UNSUPPORTED)
+        raise unsupported()
 
 
 def hidden_ids(rooms: object) -> set[str]:
@@ -125,20 +147,20 @@ def hidden_ids(rooms: object) -> set[str]:
     }
 
 
-async def is_gone(get, room_id: str) -> bool:
-    """Whether this member's account can no longer see a room it is not in.
+async def look_up(get, room_id: str) -> dict | None:
+    """The Server's entry for a room this member is not in; None when it can see it no more.
 
     ``not_found`` alone does not say so: the Server also answers it to a listed account
     whose member has not joined. The directory lists every open room the account can see.
     """
     number = UUID(room_id).int
     page = await get("/room-directory", {"after": str(UUID(int=max(number - 1, 0))), "limit": 1})
-    if any(str(room["room_id"]).lower() == room_id for room in page["rooms"]):
-        return False
+    for room in page["rooms"]:
+        if str(room["room_id"]).lower() == room_id:
+            return room
     try:
-        await get(f"/rooms/{room_id}", {})
+        return await get(f"/rooms/{room_id}", {})  # closed, and still readable for this member
     except ClientError as exc:
         if exc.code == "not_found":
-            return True
+            return None
         raise
-    return False  # closed, and still readable for this member
