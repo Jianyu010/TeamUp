@@ -144,3 +144,329 @@ def test_invalid_probe_response_fails_closed(legacy):
         pytest.raises(ProviderError, match="server_unavailable"),
     ):
         call("test", "https", values={"url": "https://test.example"})
+
+
+# First run (#571): the helper's `setup` operation publishes the original
+# profile with its sockets in a POSIX private-socket directory beside it. That
+# layout is not offered on native Windows: no host reaches first-run setup
+# there, and the helper refuses a drive-letter path for its colon. The WSL
+# desktop runs the helper inside WSL. The refusals that come before the layout
+# run on every platform.
+posix_only = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the POSIX private-socket layout is not offered on native Windows: no host reaches first-run setup there, "
+    "and a drive-letter path is refused for its colon",
+)
+
+
+@posix_only
+@pytest.mark.parametrize(
+    "kind,values",
+    [
+        ("http", {"url": "http://127.0.0.1:8765"}),
+        ("https", {"url": "https://test.example"}),
+        ("ssh", {"host": "office", "user": "alex", "remote_port": "8765", "ssh_port": "2222"}),
+    ],
+)
+def test_setup_probes_then_publishes_the_original_profile_with_private_sockets(kind, values):
+    @asynccontextmanager
+    async def forward(self):
+        order.append("probe")
+        yield
+
+    async def probe(origin, ca):
+        order.append("probe")
+
+    order = []
+    with (
+        short_socket_dir() as directory,
+        patch.object(SSHProvider, "open", forward),
+        patch("teamup_client._server_settings._probe", probe),
+    ):
+        target = Path(directory) / "client.json"
+        assert call("setup", kind, values=values, config=str(target)) == {"state": "ready"}
+        assert order == ["probe"]
+        config = read_config(target)
+        sockets = config.socket_path.parent
+        assert sockets.parent == target.parent.resolve() and sockets.name.startswith(".teamup-")
+        assert config.account_token is None and not config.bindings
+        if kind == "ssh":
+            assert config.managed_ssh == SSHSettings("alex@office", 8765, 2222, None)
+            assert config.server_socket == sockets / "server.sock"
+        else:
+            assert config.server_url == values["url"] and config.managed_ssh is None
+        assert target.stat().st_mode & 0o077 == 0
+        # The helper leaves the socket directory to the launcher and Client.
+        assert not sockets.exists()
+
+
+@posix_only
+def test_setup_publishes_the_private_ca_and_matches_the_connection_setup_layout():
+    from teamup_client._config import managed_profile
+
+    with short_socket_dir() as directory, patch("teamup_client._server_settings._probe"):
+        target = Path(directory) / "client.json"
+        ca = Path(directory) / "ca.pem"
+        ca.write_text("not read by this test")
+        with patch("teamup_client._config._parse"):
+            call("setup", "https", values={"url": "https://test.example", "ca_file": str(ca)}, config=str(target))
+        import json
+
+        saved = json.loads(target.read_text())
+        assert saved["ca_file"] == str(ca)
+        assert saved["socket_path"] == managed_profile(target, "office", 8765)["socket_path"]
+
+
+@posix_only
+def test_a_failed_setup_probe_publishes_nothing_and_can_be_retried():
+    async def refused(origin, ca):
+        raise ProviderError("server_unavailable")
+
+    with short_socket_dir() as directory:
+        target = Path(directory) / "client.json"
+        other = Path(directory) / "other.json"
+        other.write_bytes(b"{}")
+        with (
+            patch("teamup_client._server_settings._probe", refused),
+            pytest.raises(ProviderError, match="server_unavailable"),
+        ):
+            call("setup", "http", values={"url": "http://127.0.0.1:8765"}, config=str(target))
+        assert sorted(path.name for path in Path(directory).iterdir()) == ["other.json"]
+        assert other.read_bytes() == b"{}"
+        with patch("teamup_client._server_settings._probe"):
+            assert call("setup", "http", values={"url": "http://127.0.0.1:8765"}, config=str(target)) == {
+                "state": "ready"
+            }
+
+
+def test_setup_never_replaces_an_existing_profile_and_refuses_before_probing():
+    with short_socket_dir() as directory, patch("teamup_client._server_settings._probe") as probe:
+        target = Path(directory) / "client.json"
+        target.write_bytes(b'{"mine": true}')
+        with pytest.raises(ProviderError, match="profile_exists"):
+            call("setup", "http", values={"url": "http://127.0.0.1:8765"}, config=str(target))
+        probe.assert_not_called()
+        assert target.read_bytes() == b'{"mine": true}'
+
+
+def test_setup_refuses_a_path_that_cannot_hold_the_private_sockets_before_probing():
+    with short_socket_dir() as directory, patch("teamup_client._server_settings._probe") as probe:
+        # Every Windows drive path has a colon; elsewhere a folder name supplies one.
+        folder = Path(directory) if sys.platform == "win32" else Path(directory) / "a:b"
+        too_long = Path(directory) / ("d" * 120) / "client.json"
+        for target in (folder / "client.json", too_long):
+            # A first-run test reports the same refusal as the save it precedes.
+            for op in ("setup", "test"):
+                with pytest.raises(ProviderError) as refusal:
+                    call(op, "http", values={"url": "http://127.0.0.1:8765"}, config=str(target))
+                assert refusal.value.code == "profile_location_unusable"
+        probe.assert_not_called()
+        assert list(Path(directory).iterdir()) == []
+
+
+def test_a_first_run_test_reports_an_existing_profile_and_an_ordinary_test_does_not_look():
+    with short_socket_dir() as directory, patch("teamup_client._server_settings._probe") as probe:
+        target = Path(directory) / "client.json"
+        target.write_bytes(b'{"mine": true}')
+        values = {"url": "http://127.0.0.1:8765"}
+        with pytest.raises(ProviderError, match="profile_exists"):
+            call("test", "http", values=values, config=str(target))
+        with pytest.raises(ProviderError, match="invalid_configuration"):
+            call("test", "http", values=values, config="relative/client.json")
+        probe.assert_not_called()
+        # A test from Settings names no profile path and only probes.
+        assert call("test", "http", values=values) == {"state": "ready"}
+        probe.assert_called_once()
+        assert target.read_bytes() == b'{"mine": true}'
+
+
+@posix_only
+def test_setup_reports_a_profile_that_appears_during_the_probe():
+    with short_socket_dir() as directory:
+        target = Path(directory) / "client.json"
+
+        async def racing(origin, ca):
+            target.write_bytes(b'{"winner": true}')
+
+        with (
+            patch("teamup_client._server_settings._probe", racing),
+            pytest.raises(ProviderError, match="profile_exists"),
+        ):
+            call("setup", "http", values={"url": "http://127.0.0.1:8765"}, config=str(target))
+        assert target.read_bytes() == b'{"winner": true}'
+        assert [path.name for path in Path(directory).iterdir()] == ["client.json"]
+
+
+HOLD_THE_CLIENT_LOCK = """
+import sys
+from pathlib import Path
+from teamup_client._local import lock_endpoint
+
+with lock_endpoint(Path(sys.argv[1]), remove_stale_socket=False):
+    print("held", flush=True)
+    sys.stdin.read()
+"""
+
+
+@posix_only
+def test_setup_refuses_a_relative_path_a_shared_socket_directory_and_a_running_client():
+    import socket
+    import subprocess
+
+    from teamup_client._config import private_socket_directory
+
+    with short_socket_dir() as directory, patch("teamup_client._server_settings._probe") as probe:
+        target = Path(directory) / "client.json"
+        values = {"url": "http://127.0.0.1:8765"}
+
+        def refused(code, config=target):
+            # The first-run test sees every refusal that the save would give.
+            for op in ("setup", "test"):
+                with pytest.raises(ProviderError) as refusal:
+                    call(op, "http", values=values, config=str(config))
+                assert refusal.value.code == code
+            probe.assert_not_called()
+            # Nothing was written at the refused path, through a link either,
+            # nor at the profile path.
+            assert not Path(config).exists() and not target.exists()
+
+        refused("invalid_configuration", "relative/client.json")
+        dangling = Path(directory) / "link.json"
+        dangling.symlink_to(Path(directory) / "missing")
+        refused("profile_exists", dangling)
+        dangling.unlink()
+
+        # A leftover socket directory, or lock file, that other users can reach.
+        sockets = private_socket_directory(target)
+        client_socket = sockets / "client.sock"
+        lock = sockets / "client.sock.lock"
+        sockets.mkdir(mode=0o755)
+        sockets.chmod(0o755)
+        refused("profile_location_unusable")
+        sockets.chmod(0o700)
+        lock.touch(mode=0o600)
+        lock.chmod(0o644)
+        refused("profile_location_unusable")
+        lock.unlink()
+
+        def stop(holder):
+            holder.kill()
+            holder.wait(timeout=30)
+            holder.stdin.close()
+            holder.stdout.close()
+
+        def earlier_client():
+            holder = subprocess.Popen(
+                [sys.executable, "-c", HOLD_THE_CLIENT_LOCK, str(client_socket)],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+            )
+            try:
+                assert holder.stdout.readline().strip() == "held"
+            except BaseException:
+                stop(holder)
+                raise
+            return holder
+
+        # An earlier Client that waits for sign-in: it holds the Client lock and
+        # its Console cache, and has no Client socket yet.
+        holder = earlier_client()
+        try:
+            (sockets / "client.sock.console.sqlite3").write_bytes(b"")
+            assert not client_socket.exists()
+            refused("client_running")
+        finally:
+            stop(holder)
+        # An earlier Client that is signed in also listens on its socket.
+        holder = earlier_client()
+        try:
+            with socket.socket(socket.AF_UNIX) as listener:
+                listener.bind(str(client_socket))
+                listener.listen(1)
+                refused("client_running")
+        finally:
+            stop(holder)
+
+        # What a Client that has exited leaves behind (its lock file, a socket
+        # file nobody listens on, its cache) is not a running Client.
+        assert lock.exists() and client_socket.exists()
+        assert call("test", "http", values=values, config=str(target)) == {"state": "ready"}
+        assert not target.exists()
+        assert call("setup", "http", values=values, config=str(target)) == {"state": "ready"}
+        assert read_config(target).socket_path == client_socket
+
+
+def test_only_an_unknown_operation_makes_the_helper_answer_invalid_request(monkeypatch, capsys):
+    # The bridge reads `invalid_request` from `setup` as a helper that predates
+    # the operation (`update_required`). That holds only while a helper that
+    # has the operation gives every bad input another code.
+    import io
+    import json
+
+    monkeypatch.setattr(sys, "argv", ["settings", "/trusted/ssh.py"])
+    monkeypatch.setattr(settings.os, "umask", lambda mask: mask)
+
+    def answer(request):
+        raw = request if isinstance(request, bytes) else json.dumps(request).encode()
+        monkeypatch.setattr(sys, "stdin", type("Input", (), {"buffer": io.BytesIO(raw)})())
+        settings.main()
+        return json.loads(capsys.readouterr().out)
+
+    with short_socket_dir() as directory, patch("teamup_client._server_settings._probe") as probe:
+        config = str(Path(directory) / "client.json")
+        local = {"url": "http://127.0.0.1:8765"}
+        bad = [
+            b"not json",
+            {"op": "setup"},
+            {"op": "setup", "provider": "http", "values": local},
+            {"op": "setup", "provider": "http", "values": local, "config": 7},
+            {"op": "setup", "provider": "chat", "values": local, "config": config},
+            {"op": "setup", "provider": "http", "values": [], "config": config},
+            {"op": "setup", "provider": "http", "values": {}, "config": config},
+            {"op": "setup", "provider": "http", "values": {"url": 7}, "config": config},
+            {"op": "setup", "provider": "http", "values": {"url": "x" * 5000}, "config": config},
+            {"op": "setup", "provider": "http", "values": {"url": "not an origin"}, "config": config},
+            {"op": "setup", "provider": "http", "values": {"url": "http://example.com"}, "config": config},
+            {"op": "setup", "provider": "http", "values": {**local, "extra": "1"}, "config": config},
+            {"op": "setup", "provider": "https", "values": {"url": "http://team.example"}, "config": config},
+            {"op": "setup", "provider": "https", "config": config,
+             "values": {"url": "https://team.example", "ca_file": str(Path(directory) / "missing.pem")}},
+            {"op": "setup", "provider": "https", "config": config,
+             "values": {"url": "https://team.example", "ca_file": "relative.pem"}},
+            {"op": "setup", "provider": "ssh", "values": {"host": "-oProxyCommand=x", "remote_port": "8765"},
+             "config": config},
+            {"op": "setup", "provider": "ssh", "values": {"host": "office", "remote_port": "port"}, "config": config},
+            {"op": "setup", "provider": "ssh", "config": config,
+             "values": {"host": "office", "remote_port": "8765", "identity_file": str(Path(directory) / "no-key")}},
+        ]
+        for request in bad:
+            result = answer(request)
+            assert "error" in result and result["error"] != "invalid_request", (request, result)
+        probe.assert_not_called()
+        assert list(Path(directory).iterdir()) == []
+        # The one source of the code: an operation this helper does not have,
+        # which is how a helper without `setup` answers it.
+        assert answer({"op": "publish", "provider": "http", "values": local, "config": config}) == {
+            "error": "invalid_request"
+        }
+
+
+def test_the_helper_reports_fixed_codes_for_setup_refusals(monkeypatch, capsys):
+    import io
+    import json
+
+    request = {"op": "setup", "provider": "http", "values": {"url": "http://127.0.0.1:8765"}, "config": "relative.json"}
+    monkeypatch.setattr(sys, "argv", ["settings", "/trusted/ssh.py"])
+    # The helper narrows the umask of its own process; keep this one's as it is.
+    monkeypatch.setattr(settings.os, "umask", lambda mask: mask)
+    monkeypatch.setattr(sys, "stdin", type("Input", (), {"buffer": io.BytesIO(json.dumps(request).encode())})())
+    settings.main()
+    assert json.loads(capsys.readouterr().out) == {"error": "invalid_configuration"}
+
+    # A location that cannot hold the sockets has its own fixed code, and the
+    # answer never names the path.
+    with short_socket_dir() as directory:
+        folder = Path(directory) if sys.platform == "win32" else Path(directory) / "a:b"
+        request["config"] = str(folder / "client.json")
+        monkeypatch.setattr(sys, "stdin", type("Input", (), {"buffer": io.BytesIO(json.dumps(request).encode())})())
+        settings.main()
+        assert json.loads(capsys.readouterr().out) == {"error": "profile_location_unusable"}
