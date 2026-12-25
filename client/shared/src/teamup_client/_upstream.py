@@ -2,11 +2,12 @@ import asyncio
 import re
 import sys
 from collections.abc import Awaitable
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from secrets import token_urlsafe
 from time import monotonic
 from typing import Protocol
 
+import httpcore
 import httpx
 
 from ._failure import SERVER_UNAVAILABLE, exchange_step, transport_failure
@@ -258,6 +259,99 @@ class NoTurn(ClientError):
         super().__init__("unavailable", "TeamUp Client is busy; try again")
 
 
+class _Connection(httpcore.AsyncHTTPConnection):
+    """A connection that is either closed for its idle limit or used, never both (#845).
+
+    httpcore gives a request its connection and starts to use it a few steps later. Until
+    then the connection still looks idle, so another request can decide to close it, and
+    the close then lands before, during or after the writing of the first request. Here,
+    what comes first holds: an expired connection, which stays expired, takes no request,
+    and one that a request has started to use does not expire.
+    """
+
+    _starting = 0
+
+    def has_expired(self):
+        return not self._starting and super().has_expired()
+
+    async def handle_async_request(self, request):
+        if self.has_expired():
+            # Nothing was written. The pool gives the request another connection.
+            raise httpcore.ConnectionNotAvailable()
+        self._starting += 1
+        try:
+            return await super().handle_async_request(request)
+        finally:
+            self._starting -= 1
+
+
+class _Pool(httpcore.AsyncConnectionPool):
+    def __init__(self, *, ssl_context, limits, uds):
+        self._connection_options = {
+            "ssl_context": ssl_context, "keepalive_expiry": limits.keepalive_expiry, "uds": uds,
+        }
+        super().__init__(
+            max_connections=limits.max_connections,
+            max_keepalive_connections=limits.max_keepalive_connections,
+            **self._connection_options,
+        )
+
+    def create_connection(self, origin):
+        return _Connection(origin=origin, **self._connection_options)
+
+
+@contextmanager
+def _httpx_errors():
+    try:
+        yield
+    except (
+        httpcore.TimeoutException, httpcore.NetworkError, httpcore.ProtocolError,
+        httpcore.ProxyError, httpcore.UnsupportedProtocol,
+    ) as exc:
+        # HTTPX names its transport errors after httpcore's.
+        raise getattr(httpx, type(exc).__name__)(str(exc)) from exc
+
+
+class _ResponseStream(httpx.AsyncByteStream):
+    def __init__(self, stream):
+        self._stream = stream
+
+    async def __aiter__(self):
+        with _httpx_errors():
+            async for part in self._stream:
+                yield part
+
+    async def aclose(self):
+        await self._stream.aclose()
+
+
+class _Transport(httpx.AsyncBaseTransport):
+    """HTTPX's own transport, except for the pool: HTTPX does not let a caller choose it."""
+
+    def __init__(self, pool):
+        self._pool = pool
+
+    async def handle_async_request(self, request):
+        url = request.url
+        with _httpx_errors():
+            response = await self._pool.handle_async_request(httpcore.Request(
+                method=request.method,
+                url=httpcore.URL(
+                    scheme=url.raw_scheme, host=url.raw_host, port=url.port, target=url.raw_path,
+                ),
+                headers=request.headers.raw,
+                content=request.stream,
+                extensions=request.extensions,
+            ))
+        return httpx.Response(
+            response.status, headers=response.headers, stream=_ResponseStream(response.stream),
+            extensions=response.extensions,
+        )
+
+    async def aclose(self):
+        await self._pool.aclose()
+
+
 @asynccontextmanager
 async def connect(config, *, transport_ready=None):
     server_socket = None
@@ -271,20 +365,19 @@ async def connect(config, *, transport_ready=None):
         except (OSError, LocalError, RuntimeError):
             raise unavailable() from None
 
+    uds = None if server_socket is None else str(server_socket)
+    # A forwarded socket keeps HTTPX's default trust.
+    ssl_context = httpx.create_ssl_context(
+        verify=config.tls if uds is None else True, trust_env=False,
+    )
+
     def client(limits):
-        transport = (
-            httpx.AsyncHTTPTransport(uds=str(server_socket), limits=limits, trust_env=False)
-            if server_socket is not None
-            else None
-        )
         return httpx.AsyncClient(
             base_url=config.server_url,
-            verify=config.tls,
             timeout=httpx.Timeout(10, pool=POOL_WAIT_SECONDS),
             trust_env=False,
             follow_redirects=False,
-            limits=limits,
-            transport=transport,
+            transport=_Transport(_Pool(ssl_context=ssl_context, limits=limits, uds=uds)),
         )
 
     # Use smaller pools so each request scans fewer connections.
