@@ -209,10 +209,10 @@ jobs:
           for path in "${paths[@]}"; do
             test -d "$path" || { echo "missing test directory: $path" >&2; exit 1; }
           done
-          mapfile -t files < <(
-            find "${paths[@]}" -type f \( -name '*.test.cjs' -o -name '*.test.mjs' -o -name '*.test.js' \) | sort
-          )
-          test "${#files[@]}" -gt 0 || { echo "no JavaScript tests found" >&2; exit 1; }
+          # An assignment fails the step when find or sort fails; a process substitution would not.
+          found=$(find "${paths[@]}" -type f \( -name '*.test.cjs' -o -name '*.test.mjs' -o -name '*.test.js' \) | sort)
+          test -n "$found" || { echo "no JavaScript tests found" >&2; exit 1; }
+          mapfile -t files <<< "$found"
           node --test "${files[@]}"
       - name: Keep outcomes
         if: ${{ !cancelled() }}

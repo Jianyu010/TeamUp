@@ -45,16 +45,19 @@ SCENARIOS = "tests/scenarios"
 # Events that start a workflow without a person; ``cadence`` in the policy adds the suites
 # that gate-tick.yml dispatches on schedule.
 TRIGGERS = re.compile(
-    r"^on:.*\b(pull_request|push|schedule)\b|^  (pull_request|push|schedule):", re.MULTILINE
+    r"""^['"]?on['"]?:[^#\n]*\b(pull_request|push|schedule)\b|^  (pull_request|push|schedule):""",
+    re.MULTILINE,
 )
 PRUNED = {"node_modules", "dist", "build", "__pycache__"}
 # Commands that name a path without running it.
 INERT = ("echo", "ls", "cat", "test", "[", ":")
 
-_ON = re.compile(r"^on:.*?(?=^\S)", re.MULTILINE | re.DOTALL)
-_JOB = re.compile(r"^  (?=[\w-]+:\s*$)", re.MULTILINE)
+_ON = re.compile(r"""^['"]?on['"]?:.*?(?=^\S)""", re.MULTILINE | re.DOTALL)
+_JOB = re.compile(r"^  (?=[\w-]+:\s*(?:#.*)?$)", re.MULTILINE)
 _STEP = re.compile(r"^\s*- (?=[\w-]+:)", re.MULTILINE)
-_NEVER = re.compile(r"^\s*if:\s*(?:\$\{\{\s*)?false(?:\s*\}\})?\s*$", re.MULTILINE)
+_NEVER = re.compile(
+    r"^\s*if:\s*(?:\$\{\{\s*)?false(?:\s*\}\})?\s*(?:#.*)?$", re.MULTILINE
+)
 # A tests/ path with a directory below tests/, as a whole argument.
 _PATH = re.compile(r"tests(?:/[\w.*?\[\]-]+)+")
 _NOT = re.compile(r"not\s+(\w+)")
@@ -110,15 +113,14 @@ def _matches(file: str, path: str) -> bool:
 
 
 def _ignored(file: str, is_glob: bool, value: str) -> bool:
-    value = value.removeprefix("./")
+    value = value.removeprefix("./").rstrip("/")
     if not is_glob:
         return _under(file, value)
-    # pytest tries the glob on every directory it enters, as an absolute path.
+    # pytest puts the directory it runs in before the glob and tries the result on every
+    # path it enters, so the glob is tried here on the file and each directory above it.
     parts = file.split("/")
     return any(
-        fnmatch.fnmatchcase(candidate, value)
-        for end in range(1, len(parts) + 1)
-        for candidate in ("/".join(parts[:end]), "/root/" + "/".join(parts[:end]))
+        fnmatch.fnmatchcase("/".join(parts[:end]), value) for end in range(1, len(parts) + 1)
     )
 
 
@@ -186,8 +188,7 @@ def _shell(script: str, split: bool = True) -> list[str]:
             at = end
             continue
         elif split and char == "(" and script[at - 1 : at] == "=":
-            end = script.find(")", at)
-            at = size if end < 0 else end + 1
+            at += len(_enclosed(script, at + 1)) + 2
             continue
         elif split and char in "\n;()":
             done.append("".join(now))
@@ -212,7 +213,7 @@ def _words(command: str) -> list[str] | None:
 
 
 def _path(word: str) -> str | None:
-    word = word.removeprefix("./")
+    word = word.removeprefix("./").removesuffix("/")
     return word if _PATH.fullmatch(word) else None
 
 
@@ -253,6 +254,9 @@ def _fed(text: str, word: str, depth: int = 0) -> list[str]:
         for item in _words(_enclosed(text, match.end())) or []:
             found += _fed(text, item, depth + 1)
     filled = rf"(?:mapfile|readarray)\s+(?:-\w+\s+)*{name}\s*<\s*<\(|(?<![\w$]){name}=\"?\$\("
+    for match in re.finditer(rf"(?:mapfile|readarray)\s+(?:-\w+\s+)*{name}\s*<<<\s*(\S+)", text):
+        for item in _words(match.group(1)) or []:
+            found += _fed(text, item, depth + 1)
     for match in re.finditer(filled, text):
         for command in _shell(_enclosed(text, match.end())):
             words = _words(command) or []
@@ -318,7 +322,8 @@ def _pytest(arguments: list[str], suites: set[str]) -> Run | None:
             if not given:
                 text = value(name in ("--ignore", "--ignore-glob"))
             if name in ("--ignore", "--ignore-glob"):
-                if not text or any(char in text for char in "$`"):
+                rooted = text.startswith("/") or text.removeprefix("./").rstrip("/") in ("", ".")
+                if rooted or any(char in text for char in "$`"):
                     raise Unreadable(
                         f"cannot tell what {name} {text} leaves out; "
                         "write the path from the repository root, without a variable"
@@ -511,7 +516,7 @@ def scan(workflow: str) -> tuple[list[Run], list[str]]:
         name = job.split(":", 1)[0].strip() or "?"
         lines = job.split("\n")
         start = next(
-            (at for at, line in enumerate(lines) if re.fullmatch(r"\s*steps:\s*", line)), None
+            (at for at, line in enumerate(lines) if re.fullmatch(r"\s*steps:\s*(?:#.*)?", line)), None
         )
         if start is None:
             header, steps = lines, []
@@ -561,15 +566,14 @@ def scheduled(workflow: str, name: str, cadence: Any) -> bool:
 
 
 def _marks(node: ast.expr) -> set[str]:
-    """Marker names in ``pytest.mark.x``, ``pytest.mark.x(...)`` or a list of them."""
+    """Marker names in ``pytest.mark.x``, ``mark.x``, either one called, or a list of them."""
     if isinstance(node, ast.List | ast.Tuple):
         return {name for item in node.elts for name in _marks(item)}
     if isinstance(node, ast.Call):
         node = node.func
     if (
         isinstance(node, ast.Attribute)
-        and isinstance(node.value, ast.Attribute)
-        and node.value.attr == "mark"
+        and getattr(node.value, "attr", getattr(node.value, "id", "")) == "mark"
     ):
         return {node.attr}
     return set()
@@ -581,8 +585,16 @@ def file_marks(path: Path) -> set[str]:
         tree = ast.parse(path.read_text(encoding="utf-8"))
     except (OSError, SyntaxError, ValueError):
         return set()
-    module: set[str] = set()
     tests: list[set[str]] = []
+
+    def assigned(body: list[ast.stmt]) -> set[str]:
+        return {
+            name
+            for node in body
+            if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "pytestmark" for target in node.targets)
+            for name in _marks(node.value)
+        }
 
     def visit(body: list[ast.stmt], inherited: set[str]) -> None:
         for node in body:
@@ -595,16 +607,10 @@ def file_marks(path: Path) -> set[str]:
                 if node.name.startswith("test"):
                     tests.append(inherited | decorated)
             elif isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
-                visit(node.body, inherited | decorated)
+                visit(node.body, inherited | decorated | assigned(node.body))
 
-    for node in tree.body:
-        if isinstance(node, ast.Assign) and any(
-            isinstance(target, ast.Name) and target.id == "pytestmark"
-            for target in node.targets
-        ):
-            module |= _marks(node.value)
     visit(tree.body, set())
-    return module | (set.intersection(*tests) if tests else set())
+    return assigned(tree.body) | (set.intersection(*tests) if tests else set())
 
 
 def _walk(root: Path) -> list[str]:

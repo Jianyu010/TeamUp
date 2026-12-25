@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -678,4 +681,134 @@ def test_the_local_check_passes_each_deselected_node_as_one_argument(tmp_path, m
     assert check.commands(True, "win32")[4] == [
         "pytest", "-q", "-m", "not macos", "tests/integration", "tests/plugin/mcp",
         *check.WINDOWS_OPS, f"--deselect={node}",
+    ]
+
+
+def test_a_trailing_slash_names_the_same_directory(tmp_path):
+    files = ["tests/server/test_a.py", "tests/web/a.test.cjs"]
+    workflow = _job("pytest ./tests/server/\nnode --test tests/web/\n")
+    assert _problems(tmp_path, files, workflow) == []
+    # An ignored directory is ignored with the slash too, as pytest ignores it.
+    unrun = ["tests/server/old/test_b.py", "tests/server/older/test_c.py"]
+    workflow = _job("pytest tests/server --ignore=tests/server/old/ --ignore ./tests/server/older/\n")
+    assert _problems(tmp_path, [*files[:1], *unrun], workflow) == _unrun(unrun)
+    for value in (".", "./", "/abs/tests/server"):
+        issue, *_ = _problems(tmp_path, files[:1], _job(f"pytest tests/server --ignore={value}"))
+        assert issue.startswith("pr.yml job only: cannot tell what --ignore"), value
+
+
+GLOB_TREE = [
+    "test_slow_root.py",
+    "tests/server/test_a.py",
+    "tests/server/test_slow_b.py",
+    "tests/server/deep/test_c.py",
+    "tests/server/whole_dir/test_d.py",
+    "tests/client/test_e.py",
+]
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    ["test_slow_*.py", "*test_slow_*.py", "tests/server/*.py", "*/whole_dir", "./tests/*/deep",
+     "tests/client", "*.py", "tests/server/test_?.py", "*/tests/server/test_a.py", "tests/client/"],
+)
+def test_an_ignored_glob_leaves_out_what_pytest_leaves_out(tmp_path, pattern):
+    """pytest makes the glob absolute and tries it on each path it enters; so does the check."""
+    for file in GLOB_TREE:
+        _file(tmp_path, file, "def test_x(): pass\n")
+    _file(tmp_path, "empty.ini", "[pytest]\n")
+    env = {key: value for key, value in os.environ.items() if not key.startswith("PYTEST")}
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider",
+         "-c", "empty.ini", "--rootdir", ".", f"--ignore-glob={pattern}", "."],
+        cwd=tmp_path, env=env, capture_output=True, text=True, check=False,
+    )
+    collected = {line.split("::")[0] for line in result.stdout.splitlines() if "::" in line}
+    kept = {file for file in GLOB_TREE if not unrun_tests._ignored(file, True, pattern)}
+    assert collected == kept, result.stdout + result.stderr
+
+
+def test_an_ignored_glob_from_the_file_system_root_is_an_error(tmp_path):
+    workflow = _job("pytest tests/server --ignore-glob='/home/runner/*/test_a.py'")
+    issue, *_ = _problems(tmp_path, ["tests/server/test_a.py"], workflow)
+    assert issue.startswith("pr.yml job only: cannot tell what --ignore-glob /home/runner")
+
+
+def test_markers_on_a_class_body_and_through_the_mark_name_are_read(tmp_path):
+    files = {
+        "tests/server/test_class_mark.py": (
+            "import pytest\nclass TestA:\n    pytestmark = [pytest.mark.macos]\n"
+            "    def test_a(self): pass\n"
+            "@pytest.mark.macos\ndef test_b(): pass\n"
+        ),
+        "tests/server/test_mark_name.py": (
+            "from pytest import mark\npytestmark = mark.macos\ndef test_a(): pass\n"
+        ),
+        "tests/server/test_mark_decorator.py": (
+            "from pytest import mark\n@mark.macos\ndef test_a(): pass\n"
+            "@mark.skipif(True, reason='x')\n@mark.macos()\nclass TestB:\n    def test_b(self): pass\n"
+        ),
+    }
+    run = {
+        "tests/server/test_one_class_marked.py": (
+            "import pytest\nclass TestA:\n    pytestmark = pytest.mark.macos\n"
+            "    def test_a(self): pass\nclass TestB:\n    def test_b(self): pass\n"
+        ),
+        "tests/server/test_other_name.py": (
+            "import marks\n@marks.macos\ndef test_a(): pass\n"
+        ),
+    }
+    root = _repository(tmp_path, [])
+    for file, text in {**files, **run}.items():
+        _file(root, file, text)
+    assert unrun_tests.problems(root) == _unrun(list(files))
+
+
+def test_yaml_comments_and_a_quoted_on_key_do_not_change_the_answer(tmp_path):
+    files = ["tests/server/test_a.py", "tests/install/test_w.py"]
+    workflow = (
+        '"on":  # every push\n  push:\n\njobs:\n'
+        "  first:  # the unit job\n    steps:  # one step\n      - run: pytest tests/server\n"
+        "  off:  # disabled\n    if: false  # until the runner is back\n    steps:\n      - run: pytest tests/install\n"
+        "  also-off:\n    steps:\n      - if: ${{ false }}  # same\n        run: pytest tests/install\n"
+    )
+    assert _problems(tmp_path, files, workflow) == _unrun(files[1:])
+    assert _problems(tmp_path, files, workflow.replace('"on":', "'on':")) == _unrun(files[1:])
+    assert _problems(tmp_path, files, workflow.replace("  push:", "  workflow_dispatch:")) == _unrun(
+        files
+    )
+
+
+def test_an_array_with_a_parenthesis_inside_does_not_hide_the_next_command(tmp_path):
+    files = ["tests/server/test_a.py", "tests/web/a.test.cjs", "tests/dash/b.test.cjs"]
+    workflow = _job(
+        'names=( "$(basename "$PWD")" "a ) b" \')\' )\n'
+        "pytest tests/server\n"
+        'paths=( tests/web "$(echo tests/dash)" )\n'
+        'node --test "${paths[@]}"\n'
+    )
+    assert _problems(tmp_path, files, workflow) == _unrun(files[2:])
+
+
+def test_the_node_step_reads_a_list_that_a_checked_command_filled(tmp_path):
+    """3 · Linux ST fills the list with a command whose failure stops the step."""
+    run = ["tests/web/a.test.cjs", "tests/dash/b.test.cjs"]
+    unrun = ["tests/other/c.test.cjs"]
+    workflow = _job(
+        "paths=( tests/web tests/dash )\n"
+        'found=$(find "${paths[@]}" -type f -name \'*.test.cjs\' | sort)\n'
+        "other=$(find tests/other -type f)\n"
+        'test -n "$found" || exit 1\n'
+        'mapfile -t files <<< "$found"\n'
+        'node --test "${files[@]}"\n'
+    )
+    assert _problems(tmp_path, [*run, *unrun], workflow) == _unrun(unrun)
+
+    real = (ROOT / ".github/workflows/pr.yml").read_text(encoding="utf-8")
+    text = real.split("\n  linux-st:\n", 1)[1].split("\n  linux-st-cross:\n", 1)[0]
+    assert "< <(" not in text  # a process substitution hides a failing find
+    (node,) = [run for run in unrun_tests.runs(text) if run.kind == unrun_tests.NODE]
+    assert node.paths == [
+        "tests/client/windows-wsl/desktop", "tests/client/windows/desktop", "tests/dashboards",
+        "tests/server",
     ]
