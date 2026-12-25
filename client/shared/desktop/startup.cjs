@@ -10,9 +10,11 @@ const reasons = new Map([
 ]);
 const texts = {
   socket_path_too_long: "TeamUp could not start the local Client: the path of its local socket is too long for this system. " +
-    "Set a shorter socket_path in the profile file, or move the Client to a folder with a shorter path, then try again.",
+    "In the profile file, set socket_path to a shorter path in a private folder. " +
+    "If the profile has managed_ssh, do the same for server_socket. Then try again.",
   home_unknown: "TeamUp could not start the local Client: it did not find the home directory of the user that runs it. " +
-    "Give this user a home directory, or set absolute TeamUp paths and open TeamUp again.",
+    "Give this user a home directory and try again. Or set TEAMUP_DESKTOP_RUNTIME, TEAMUP_DESKTOP_CONFIG and " +
+    "TEAMUP_DESKTOP_STATE_DIR to absolute paths (on Windows, paths inside WSL) and open TeamUp again.",
   runtime_missing: "TeamUp could not start the local Client: its runtime is missing or cannot be run. " +
     "Install the TeamUp Client again (on Windows, inside WSL), then try again.",
 };

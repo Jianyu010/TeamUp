@@ -70,6 +70,19 @@ test("the notice replaces the general message and brings it back", async () => {
   assert.match(second.notice.value, /too long/);
 });
 
+test("the messages name what a person has to change", async () => {
+  const startup = createStartupNotice();
+  const {notice, contents} = page("general");
+  startup.attach(contents);
+  startup.show("socket_path_too_long");
+  await settled();
+  for (const name of ["socket_path", "managed_ssh", "server_socket"]) assert.ok(notice.value.includes(name), name);
+  assert.doesNotMatch(notice.value, /move/i);
+  startup.show("home_unknown");
+  await settled();
+  for (const name of ["RUNTIME", "CONFIG", "STATE_DIR"]) assert.ok(notice.value.includes("TEAMUP_DESKTOP_" + name), name);
+});
+
 test("a window that has gone does not fail the launch", async () => {
   const startup = createStartupNotice();
   startup.show("home_unknown");

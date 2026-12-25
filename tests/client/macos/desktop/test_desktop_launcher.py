@@ -11,6 +11,7 @@ import socket
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
@@ -501,3 +502,39 @@ def test_a_managed_profile_behind_a_link_keeps_its_private_state(tmp_path):
         })
         assert (result.returncode, result.stdout) == (83, ""), result.stderr
         assert (real / "client.sock.desktop").is_dir()
+
+
+def test_the_advice_for_a_socket_path_that_is_too_long_works(tmp_path):
+    # #858: follows the text of client/shared/desktop/startup.cjs with a real Client.
+    provider = LAUNCHER.parents[2] / "shared/desktop/ssh.py"
+    managed = {"managed_ssh": {"host": "teamup.invalid", "remote_port": 8765}}
+    for number, extra in enumerate(({}, managed)):
+        with short_socket_dir() as short:
+            profile, state = tmp_path / f"client-{number}.json", tmp_path / f"state-{number}"
+
+            def launch(sockets, *, profile=profile, state=state, extra=extra):
+                data = {"server_url": "http://127.0.0.1:1", "bindings": [],
+                        "socket_path": str(sockets / "client.sock"), **extra}
+                if extra:
+                    data["server_socket"] = str(sockets / "server.sock")
+                profile.write_text(json.dumps(data))
+                profile.chmod(0o600)
+                return launch_at(tmp_path, {
+                    "config": profile, "client": Path(sys.executable).with_name("teamup-client"),
+                    "state-dir": state, "ssh-provider": provider,
+                })
+
+            assert launch(short / ("d" * 100)).returncode == 81
+            try:
+                result = launch(short / "s")
+                assert result.returncode == 0, result.stderr
+                assert result.stdout.startswith("http://127.0.0.1:")
+            finally:
+                for entry in (*state.rglob("client.pid"), *short.rglob("client.pid")):
+                    pid = int(entry.read_text())
+                    with suppress(ProcessLookupError):
+                        os.kill(pid, signal.SIGTERM)
+                        deadline = monotonic() + 15
+                        while monotonic() < deadline:
+                            os.kill(pid, 0)
+                            sleep(0.05)

@@ -157,9 +157,17 @@ def test_bridge_rejects_a_path_with_an_unknown_home(tmp_path):
                 "runtime and profile. Create it, or use absolute WSL paths.\n"
             )
 
-    # #858: an account can name a home directory that was never created.
-    result = bridge(runtime="~/runtime", extra={"HOME": str(tmp_path / "never-created")})
-    assert (result.returncode, result.stdout) == (82, "")
+    # #858: the launcher can create a home that only its state or profile needs.
+    never = tmp_path / "never-created"
+    result = bridge(**{"state-dir": "~/state", "config": "~/client.json"}, extra={"HOME": str(never)})
+    assert result.returncode == 0, result.stderr
+    assert str(never / "state") in json.loads(result.stdout)
+    # An account can name a home directory that was never created, or none.
+    for home in (str(tmp_path / "never-created"), "/", ""):
+        result = bridge(runtime="~/no-such-runtime", extra={"HOME": home})
+        assert (result.returncode, result.stdout) == (82, ""), home
+    # A runtime missing below a home that exists is only a missing runtime.
+    assert bridge(runtime="~/no-such-runtime").returncode == 83
 
     result = bridge(runtime="~/runtime", config="~/client.json")
     assert result.returncode == 0, result.stderr

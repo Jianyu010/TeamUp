@@ -16,19 +16,26 @@ class BridgeError(Exception):
         self.status = status
 
 
+class HomeError(BridgeError):
+    def __init__(self):
+        super().__init__(
+            "TeamUp could not find the home directory of the WSL user, which holds its "
+            "runtime and profile. Create it, or use absolute WSL paths.",
+            HOME_UNKNOWN,
+        )
+
+
+def no_home(value):
+    """Whether ``value`` is below a home that is only the root or does not exist."""
+    home = os.path.expanduser(value.split("/", 1)[0])
+    return value.startswith("~") and (home == "/" or not os.path.isdir(home))
+
+
 def absolute_path(value):
-    if value.startswith("~"):
-        # Stays as typed when the user has no home; the entry of an account can
-        # also name a directory that was never created.
-        home = os.path.expanduser(value.split("/", 1)[0])
-        if not os.path.isabs(home) or not os.path.isdir(home):
-            raise BridgeError(
-                "TeamUp could not find the home directory of the WSL user, which holds its "
-                "runtime and profile. Create it, or use absolute WSL paths.",
-                HOME_UNKNOWN,
-            )
     path = Path(os.path.expanduser(value))
     if not path.is_absolute():
+        if value.startswith("~"):
+            raise HomeError
         raise ValueError("TeamUp runtime and profile paths must be absolute WSL paths.")
     return path
 
@@ -51,6 +58,10 @@ def main():
         if not all(
             path.is_file() and os.access(path, os.X_OK) for path in (python, client)
         ):
+            # The runtime must be there already. The launcher can create a home
+            # that is missing for the profile and the state directory.
+            if no_home(args.runtime):
+                raise HomeError
             raise BridgeError(
                 "Install the TeamUp Client runtime in WSL before opening TeamUp.",
                 RUNTIME_MISSING,

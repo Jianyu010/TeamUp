@@ -61,12 +61,14 @@ A launcher reports the reason as its exit status, from this closed set:
 | Exit status | Reason | When |
 | --- | --- | --- |
 | 81 | `socket_path_too_long` | The profile's `socket_path` does not fit the system's limit for a Unix socket, by the same [rule as the Client](mcp-client-v1.md#socket-path-length). |
-| 82 | `home_unknown` | A path given to the launcher starts with `~` and that home directory cannot be found. This includes the desktop's own defaults for a WSL user without a home directory. |
+| 82 | `home_unknown` | A path given to the launcher starts with `~` and names no home directory. In WSL also when the runtime is missing and its path starts with `~`, but that home does not exist or is only `/`. This includes the desktop's own defaults for a WSL user without a home directory. A missing home that only the profile or the state directory needs is not refused, because the launcher can create it. |
 | 83 | `runtime_missing` | The Client runtime that the desktop uses is not there or cannot be run. |
 | 1 | none | Every other refusal. |
 
 - The window shows a fixed text that the host keeps for the reason, in place of
-  the general startup message. **Try again** and the repeats stay as they are.
+  the general startup message. It names only steps that work: a profile stores
+  its socket paths as absolute paths, so moving the Client does not shorten them,
+  and a managed SSH profile has `server_socket` beside `socket_path`. **Try again** and the repeats stay as they are.
 - Launcher output is never shown, neither standard output nor standard error: it
   can hold paths, user names and other private details, and WSL can deliver it in
   another encoding. The message on standard error and the Client log stay as they
