@@ -692,11 +692,8 @@ When the original profile is selected, **Connect** sends
       missing, is not a directory or gives this user no permission to create
       entries.
    e. It does not look for a Client that an earlier profile at this path
-      started (#762). Such a Client keeps the private directory, the lock and
-      the socket of its own profile, and the launcher finds a Client only
-      through the socket that the profile names, so it cannot attach the
-      desktop to the wrong one. Before #762 both profiles had the same
-      directory, and this step refused with `client_running`.
+      started. The launcher finds a Client only through the socket that the
+      profile names, so it cannot attach the desktop to that one.
    f. It probes the draft: the transport, then a TeamUp answer.
    g. For `setup` only, the Client configuration owner
       (`teamup_client._config`) publishes the original profile by exclusive
@@ -766,8 +763,14 @@ needs a new entry in any case; set `TEAMUP_SOCKET` to the new `socket_path` at
 the same time. A Client of the deleted profile that still runs keeps serving the
 agents attached to it until it exits. No launcher starts it again.
 
-The Keychain item is keyed by the profile path and is submitted only when the
-remembered scope matches the new destination.
+The Keychain item is keyed by the profile path and is submitted only when its
+remembered scope matches the new profile's. For HTTPS the scope is the
+destination, so a remembered sign-in still works after the same Server is set up
+again. For managed SSH the scope also contains `server_socket`, which is in the
+new private directory. A remembered sign-in is therefore not submitted after a
+profile was deleted and set up again, even for the same SSH Server: the sign-in
+form reports `scope_changed` and the person signs in once more. This is accepted,
+because it is rare and nothing is sent to a Server that was not confirmed.
 
 The renderer then refreshes. The launcher finds the profile and starts its
 Client, and the window shows the existing sign-in screen. Nothing else changes for a shared Server: the person
