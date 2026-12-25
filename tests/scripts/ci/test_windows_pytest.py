@@ -8,10 +8,11 @@ import subprocess
 import sys
 import textwrap
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from scripts.ci import pytest_outcomes, windows_pytest
+from scripts.ci import pytest_outcomes, unrun_tests, windows_pytest
 from tests._env import PROCESS_START_TIMEOUT, allow, minimal_env
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -269,27 +270,69 @@ def test_the_windows_steps_use_the_shared_options_and_fit_the_job_limit():
 
 
 def _windows_process_substitutions(workflow: str) -> list[str]:
-    """Lines of the jobs on a Windows runner that hold ``<(`` or ``>(``, without comments."""
-    jobs = re.split(r"\n  (?=[\w-]+:\n)", workflow.split("\njobs:\n", 1)[-1])
-    return [
-        line.strip()
-        for job in jobs if re.search(r"\bwindows-(?:\d{4}|latest)\b", job)
-        for line in job.splitlines()
-        if not line.lstrip().startswith("#") and re.search(r"[<>]\(", line)
-    ]
+    """Lines of the jobs on a Windows runner that hold ``<(`` or ``>(``, without comments.
+
+    It reads text, as no YAML parser is installed. It takes a job for a Windows job when
+    ``windows`` stands in its ``runs-on``, or in its ``strategy`` when ``runs-on`` names the
+    matrix. It does not see a runner chosen by any other expression or by a label without that
+    word, a reusable workflow or action, a script file, or ``<(`` right after a word
+    (``cat<(x)``).
+    """
+    found = []
+    for job in unrun_tests._JOB.split(unrun_tests._uncommented(workflow)):
+        keys = dict(re.findall(r"^    ([\w-]+):(.*(?:\n(?: {5}|    -).*)*)", job, re.MULTILINE))
+        runner = keys.get("runs-on", "")
+        if "matrix." in runner:
+            runner += keys.get("strategy", "")
+        if re.search(r"\bwindows\b", runner, re.IGNORECASE):
+            found += [
+                line.strip() for line in job.splitlines()
+                if re.search(r"(?<![^\s<>|&;(])[<>]\(", line)
+            ]
+    return found
 
 
 def test_no_windows_step_uses_a_process_substitution():
     """It hides its command's exit status and can crash Git Bash (#794, #848)."""
-    for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+    workflows = sorted((ROOT / ".github/workflows").glob("*.y*ml"))
+    assert ROOT / ".github/workflows/pr.yml" in workflows
+    for path in workflows:
         assert _windows_process_substitutions(path.read_text(encoding="utf-8")) == [], path.name
 
 
+WINDOWS_AND_LINUX = """\
+on: push
+jobs:
+  windows:
+    runs-on: {}
+    steps:
+      - run: |
+          {}
+  linux:  # a comment on the key
+    needs: [windows]
+    runs-on: ubuntu-24.04
+    steps:
+      - run: |
+          mapfile -t linux < <(ls)
+"""
+
+
 @pytest.mark.parametrize("line", ["mapfile -t a < <(find x)", "diff <(a) b", "a | tee >(b)"])
-def test_a_process_substitution_is_refused_on_windows_only(line):
-    workflow = "on: push\njobs:\n  one:\n    runs-on: {}\n    steps:\n      - run: |\n          {}\n"
-    assert _windows_process_substitutions(workflow.format("windows-2025", line)) == [line]
-    assert _windows_process_substitutions(workflow.format("ubuntu-24.04", line)) == []
+@pytest.mark.parametrize(
+    "runner",
+    ["windows-2025", "windows-latest  # why", "windows-11-arm", "[self-hosted, Windows]",
+     "\n      - self-hosted\n      - windows", "\n    - windows",
+     "${{ matrix.os }}\n    strategy:\n      matrix:\n        os: [ubuntu-24.04, windows-2025]"],
+)
+def test_a_process_substitution_is_refused_in_a_windows_job_only(runner, line):
+    workflow = WINDOWS_AND_LINUX.format(runner, line)
+    assert _windows_process_substitutions(workflow) == [line]
+    assert _windows_process_substitutions(WINDOWS_AND_LINUX.format("macos-15", line)) == []
+
+
+@pytest.mark.parametrize("line", ["grep -P '(?P<n>(a))' x", "ls  # not < <(ls)", "# < <(ls)"])
+def test_what_is_no_process_substitution_is_allowed(line):
+    assert _windows_process_substitutions(WINDOWS_AND_LINUX.format("windows-2025", line)) == []
 
 
 LISTED = "suite/test_listed.py"
@@ -403,7 +446,7 @@ def test_a_listed_test_that_ends_the_process_is_a_warning_with_the_code(
     body = "def test_a(): pass\ndef test_b(): os._exit(7)\ndef test_c(): pass\n"
     assert _excluded(tmp_path, monkeypatch, body, "test_a", "test_b", "test_c") == 0
     out = capfd.readouterr().out
-    assert "::warning::pytest ended with 7 (0x7) while a listed test ran" in out
+    assert "\n::warning::pytest ended with 7 (0x7) while a listed test ran" in out
     assert f"without a result: {LISTED}::test_b, {LISTED}::test_c" in out
 
 
@@ -411,7 +454,7 @@ def test_a_listed_test_that_hangs_is_stopped_with_a_warning(tmp_path, monkeypatc
     monkeypatch.setattr(windows_pytest, "EXCLUDED_LIMIT", 5)
     body = "def test_a(): time.sleep(600)\n"
     assert _excluded(tmp_path, monkeypatch, body, "test_a") == 0
-    warning = f"::warning::Stopped after 5 s; listed tests without a result: {LISTED}::test_a"
+    warning = f"\n::warning::Stopped after 5 s; listed tests without a result: {LISTED}::test_a"
     assert warning in capfd.readouterr().out
 
 
@@ -436,7 +479,37 @@ def test_a_collection_that_hangs_fails_the_step_and_runs_nothing(tmp_path, monke
     monkeypatch.setattr(windows_pytest, "COLLECT_LIMIT", 1)
     monkeypatch.setattr(windows_pytest, "_call", lambda *_: pytest.fail("ran the tests"))
     assert _excluded(tmp_path, monkeypatch, "time.sleep(60)\ndef test_a(): pass\n", "test_a") == 1
-    assert "::error::Listed IDs not run: pytest --collect-only took over 1 s" in capfd.readouterr().out
+    assert "\n::error::Listed IDs not run: pytest --collect-only took over 1 s" in capfd.readouterr().out
+
+
+def test_a_stopped_run_takes_its_children_along_on_windows(monkeypatch):
+    calls = []
+
+    class Hung:
+        pid = 4321
+
+        def __init__(self, command):
+            calls.append(command)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def wait(self, limit):
+            raise subprocess.TimeoutExpired("pytest", limit)
+
+        def kill(self):
+            calls.append("kill")
+
+    monkeypatch.setattr(windows_pytest, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr(windows_pytest.subprocess, "Popen", Hung)
+    monkeypatch.setattr(windows_pytest.subprocess, "run",
+                        lambda command, check: calls.append(command))
+    assert windows_pytest._call(["pytest"], 1) is None
+    # First the tree: once the parent is gone, taskkill no longer finds its children.
+    assert calls == [["pytest"], ["taskkill", "/T", "/F", "/PID", "4321"], "kill"]
 
 
 def test_the_limits_fit_the_step():
@@ -469,12 +542,13 @@ def test_a_crash_of_pytest_itself_fails_the_step(
 
     monkeypatch.setattr(windows_pytest, "_call", crash)
     assert _excluded(tmp_path, monkeypatch, "def test_a(): pass\n", "test_a") == 1
-    assert f"::error::pytest itself ended with {shown}" in capsys.readouterr().out
+    assert f"\n::error::pytest itself ended with {shown}" in capsys.readouterr().out
 
 
 def test_a_line_cut_short_by_a_crash_is_passed_over(tmp_path):
     out = tmp_path / "x.jsonl"
-    out.write_text('{"nodeid": "a", "when": "teardown", "outcome": "pass"}\n{"nodeid": "b", "wh')
+    whole = b'{"nodeid": "a", "when": "teardown", "outcome": "pass"}\n'
+    out.write_bytes(whole + '{"nodeid": "b[\u00e9'.encode()[:-1])  # inside a character
     assert windows_pytest._progress(out) == ({"a"}, True)
 
 

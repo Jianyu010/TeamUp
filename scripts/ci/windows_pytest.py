@@ -194,7 +194,7 @@ def collected(paths: list[str], ignore_globs: list[str]) -> set[str]:
         return nodes
     sys.stderr.write(result.stdout[-4000:] + result.stderr[-4000:])
     if result.returncode == 1 and nodes:
-        print("::warning::Some test modules failed to collect; their listed IDs are not run.")
+        print("\n::warning::Some test modules failed to collect; their listed IDs are not run.")
         return nodes
     raise RuntimeError(f"pytest --collect-only exited {result.returncode}")
 
@@ -212,7 +212,7 @@ def _run_excluded(args: argparse.Namespace) -> int:
     try:
         present = collected(args.paths, args.ignore_glob) if wanted else set()
     except RuntimeError as error:
-        print(f"::error::Listed IDs not run: {error}")
+        print(f"\n::error::Listed IDs not run: {error}")
         return 1
     for node in sorted(set(wanted) - present):
         print(f"Not collected here, so not run: {node}")
@@ -230,6 +230,9 @@ def _run_excluded(args: argparse.Namespace) -> int:
     unfinished = [node for node in nodes if node not in finished]
     if code in (0, 1) and not unfinished:
         return 0
+    # A process that ends early leaves the test's name without a newline, and the runner reads
+    # a command only at the start of a line.
+    print()
     if code is None:
         print(f"::warning::Stopped after {EXCLUDED_LIMIT} s; listed tests without a result: "
               + ", ".join(unfinished))
