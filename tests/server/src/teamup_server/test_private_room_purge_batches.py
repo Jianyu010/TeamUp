@@ -1,12 +1,14 @@
 """An expired private room is purged in bounded, resumable batches (#824).
 
 The world of every test is one database with a closed private room, its linked room, and
-unrelated rooms. ``_Service`` stops after each write transaction, so a test can look at
+unrelated rooms. Every test runs twice: the closed family is ordinary, or hidden
+(room-visibility.md). ``_Service`` stops after each write transaction, so a test can look at
 the database, write to it, or "crash" at every batch boundary.
 """
 
 from __future__ import annotations
 
+import json
 import re
 import shutil
 import sqlite3
@@ -20,7 +22,10 @@ from types import SimpleNamespace
 import pytest
 from teamup_core import collaboration as core
 from teamup_core.collaboration import Collaboration, CollaborationError
-from teamup_core.reconciliation_ledger import ReconciliationLedgerError
+from teamup_core.reconciliation_ledger import (
+    ReconciliationLedger,
+    ReconciliationLedgerError,
+)
 from test_private_room_races import _create_private_room, _setup_account_and_member
 
 _START = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
@@ -37,12 +42,12 @@ class _Clock:
 class _Service(Collaboration):
     """Records the cost of each write transaction and calls ``after_write`` behind it."""
 
-    def __init__(self, path: Path, clock: _Clock) -> None:
+    def __init__(self, path: Path, clock: _Clock, **options) -> None:
         self.after_write = None
         self.steps = 0
         self.writes: list[tuple[int, int]] = []
         self.page_limit = 0
-        super().__init__(path, {}, clock=clock)
+        super().__init__(path, {}, clock=clock, **options)
 
     def _count_steps(self) -> int:
         self.steps += 1
@@ -145,13 +150,55 @@ def built(tmp_path_factory) -> SimpleNamespace:
     svc.close()
     return SimpleNamespace(
         path=path, account=account, console=console, lead=lead, lead_id=lead_id, peer=peer,
-        peer_id=peer_id, room=room, child=child, live=live, share=share["share_token"],
+        peer_id=peer_id, extra_id=extra_id, room=room, child=child, live=live, share=share["share_token"],
         membership=membership, closed=clock.now,
     )
 
 
-@pytest.fixture
-def world(built, tmp_path) -> SimpleNamespace:
+def _owner(connection: sqlite3.Connection, member_id: str) -> str:
+    return connection.execute("SELECT owner_id FROM members WHERE member_id = ?", (member_id,)).fetchone()[0]
+
+
+def _hide(world: SimpleNamespace, notices: int = 40, decisions: int = 40) -> None:
+    """Make the closed family a hidden one, with much that its purge has to remove.
+
+    alice and bobby were listed when it closed and still are. carol was listed then and
+    is not now, so the notices held for her many agents are withheld.
+    """
+    with closing(sqlite3.connect(world.path)) as connection, connection:
+        alice, bob, carol = (
+            _owner(connection, member) for member in (world.lead_id, world.peer_id, world.extra_id)
+        )
+        connection.execute(
+            "UPDATE rooms SET visible_to_enabled = 1, frozen_visible_to = ? WHERE room_id IN (?, ?)",
+            (json.dumps([alice, bob, carol]), world.room, world.child),
+        )
+        connection.executemany(
+            "INSERT INTO room_visible_to (room_id, owner_id, granted_at, source) VALUES (?, ?, '', 'grant')",
+            [(world.room, alice), (world.room, bob)],
+        )
+        connection.executemany(
+            "INSERT INTO room_visible_to_fences VALUES (?, ?, 1)", [(world.room, carol), (world.child, bob)]
+        )
+        connection.executemany(
+            "INSERT INTO room_visible_to_decisions VALUES (?, ?, 'visible_to_revoked', ?)",
+            [(f"{room}-{number}", room, number) for room in (world.room, world.child) for number in range(decisions)],
+        )
+        connection.executemany(
+            "INSERT INTO members (member_id, owner_id, harness_instance_id, session_key, role_description, token_digest) "
+            "VALUES (?, ?, 'h', ?, 'Carol', ?)",
+            [(f"carol-{number}", carol, f"s{number}", f"d{number}".encode()) for number in range(notices)],
+        )
+        connection.executemany(
+            "INSERT INTO room_control_notices (notice_id, member_id, room_id, kind, text) "
+            "VALUES (?, ?, ?, 'private_room_closed', '')",
+            [(first + number, f"carol-{number}", room)
+             for first, room in ((3_000_000, world.room), (3_100_000, world.child)) for number in range(notices)],
+        )
+
+
+@pytest.fixture(params=["ordinary", "hidden"])
+def world(request, built, tmp_path) -> SimpleNamespace:
     path = tmp_path / "teamup.db"
     shutil.copyfile(built.path, path)
     clock = _Clock()
@@ -166,7 +213,10 @@ def world(built, tmp_path) -> SimpleNamespace:
             "UPDATE rooms SET production_expires_us = production_expires_us + 1 WHERE room_id = ?",
             (built.child,),
         )
-    return SimpleNamespace(**{**vars(built), "path": path, "clock": clock})
+    world = SimpleNamespace(**{**vars(built), "path": path, "clock": clock, "hidden": request.param == "hidden"})
+    if world.hidden:
+        _hide(world)
+    return world
 
 
 def _add_unrelated_rows(world: SimpleNamespace, count: int) -> None:
@@ -191,6 +241,15 @@ def _add_unrelated_rows(world: SimpleNamespace, count: int) -> None:
         connection.executemany(
             "INSERT INTO task_retries VALUES "
             f"('{world.peer_id}', 'progress', ?, '{task}', '')", numbers,
+        )
+        connection.executemany(
+            "INSERT INTO room_visible_to_decisions VALUES (?, ?, 'visible_to_revoked', 1)",
+            [(f"live-{number}", world.live) for number, in numbers],
+        )
+        connection.executemany(
+            "INSERT INTO room_control_notices (notice_id, member_id, room_id, kind, text) "
+            "VALUES (?, ?, ?, 'private_room_closed', '')",
+            [(number, f"other-{number}", world.live) for number, in numbers],
         )
 
 
@@ -251,6 +310,20 @@ def _assert_consistent(world: SimpleNamespace) -> None:
         assert _purged(world.path, world.child)
 
 
+def _leave(world: SimpleNamespace, svc: Collaboration) -> None:
+    """Leave the closed room; an answer for an unknown room, with no write, is a refusal too.
+
+    A purged hidden room is listed for nobody. Leaving it answers as for an ID that no
+    room has (room-visibility.md#two-guarantees), which is not an error.
+    """
+    before = _dump(world.path) if world.hidden and _purged(world.path, world.room) else None
+    answer = svc.leave_room(world.peer, world.room)
+    if before is not None:
+        assert answer == {"room_id": world.room} and svc.leave_room(world.peer, "unused") == {"room_id": "unused"}
+        assert _dump(world.path) == before
+        raise CollaborationError("not_found")
+
+
 def _assert_gone(world: SimpleNamespace, svc: Collaboration) -> None:
     """The closed room answers like an unknown one, and nothing can reopen or change it."""
     for call in (
@@ -269,7 +342,7 @@ def _assert_gone(world: SimpleNamespace, svc: Collaboration) -> None:
         lambda: svc.create_room_share(world.lead, world.room, "00000000-0000-4000-8000-000000000002"),
         lambda: svc.invite_to_room(world.lead, world.room, world.peer_id, "late"),
         lambda: svc.remove_room_member(world.lead, world.room, world.peer_id, world.membership),
-        lambda: svc.leave_room(world.peer, world.room),
+        lambda: _leave(world, svc),
         lambda: svc.archive_room(world.lead, world.room),
         lambda: svc.grant_transcript_read("alice", world.room),
         lambda: svc.console_room_detail(world.console, world.room),
@@ -286,6 +359,17 @@ def test_a_batch_is_bounded_by_rows_and_ignores_unrelated_rows(world, monkeypatc
     """The work of one transaction follows the batch size, not the room or the database."""
     _add_unrelated_rows(world, 20_000)
     _add_room_rows(world, messages=400, deliveries=900)
+    if world.hidden:  # The same bounds hold for everything that only a hidden room has.
+        with closing(sqlite3.connect(world.path)) as connection, connection:
+            connection.executemany(
+                "INSERT INTO room_visible_to_decisions VALUES (?, ?, 'visible_to_revoked', 1)",
+                [(f"more-{number}", world.room) for number in range(900)],
+            )
+            connection.executemany(
+                "INSERT INTO room_control_notices (notice_id, member_id, room_id, kind, text) "
+                "VALUES (?, ?, ?, 'private_room_closed', '')",
+                [(3_200_000 + number, f"carol-{number % 40}", world.room) for number in range(900)],
+            )
     monkeypatch.setattr(core, "_PURGE_BATCH_ROWS", 100)
     svc = _Service(world.path, world.clock)
     svc.writes.clear()
@@ -296,7 +380,7 @@ def test_a_batch_is_bounded_by_rows_and_ignores_unrelated_rows(world, monkeypatc
     # One scan of 20,000 rows takes at least 60,000 steps; without the indexes every
     # deleted message needs two of them.
     assert max(steps for _, steps in svc.writes) <= 60
-    assert len(svc.writes) >= 13
+    assert len(svc.writes) >= (13 + 18 if world.hidden else 13)
 
 
 def test_other_writers_and_readers_get_their_turn_between_batches(world, monkeypatch) -> None:
@@ -766,3 +850,119 @@ def test_sqlite_uses_the_indexes_for_its_own_foreign_key_lookups(world, indexed)
             connection.execute(statement)
             connection.set_progress_handler(None, 0)
             assert (len(steps) < 20) is indexed, (statement, len(steps))
+
+
+# --- What only a hidden family has (room-visibility.md#closure-purge-revival-and-archives) ---
+
+_DECIDES_WHO_SEES = ("room_visible_to", "room_visible_to_fences")
+
+
+_only_hidden = pytest.mark.parametrize("world", ["hidden"], indirect=True)
+
+
+def _closed_notices(path: Path, room_id: str) -> set[str]:
+    return {row[0] for row in _query(
+        path, "SELECT member_id FROM room_control_notices WHERE room_id = ? AND kind = 'private_room_closed'",
+        room_id,
+    )}
+
+
+def _count(path: Path, table: str, *room_ids: str) -> int:
+    return sum(_query(path, f"SELECT COUNT(*) FROM {table} WHERE room_id = ?", room)[0][0] for room in room_ids)
+
+
+@_only_hidden
+def test_a_hidden_room_keeps_its_list_until_the_last_batch(world, monkeypatch) -> None:
+    """Withheld notices go first and the list last, so nothing withheld is ever served."""
+    monkeypatch.setattr(core, "_PURGE_BATCH_ROWS", 10)
+    kept = {
+        room: {member for member in _closed_notices(world.path, room) if not member.startswith("carol-")}
+        - {world.extra_id}
+        for room in (world.room, world.child)
+    }
+    assert world.lead_id in kept[world.room] and world.peer_id in kept[world.room]
+    svc = _Service(world.path, world.clock)
+    partly = set()
+
+    def between() -> None:
+        for room in (world.room, world.child):
+            left = _closed_notices(world.path, room)
+            assert left >= kept[room]
+            ((frozen,),) = _query(world.path, "SELECT frozen_visible_to FROM rooms WHERE room_id = ?", room)
+            if _purged(world.path, room):
+                assert frozen is None and left == kept[room]
+                assert not any(_count(world.path, table, room) for table in _DECIDES_WHO_SEES)
+            else:
+                assert frozen is not None
+                assert _count(world.path, "room_visible_to_fences", room) == 1
+                assert _count(world.path, "room_visible_to", world.room) == 2
+                if len(left) < len(kept[room]) + 40:
+                    partly.add(room)
+
+    svc.after_write = between
+    _drain(svc)
+    assert partly == {world.room, world.child}  # The notices themselves went in batches.
+    assert _purged(world.path, world.room) and _purged(world.path, world.child)
+    assert _count(world.path, "room_visible_to_decisions", world.room, world.child) == 0
+
+
+@_only_hidden
+def test_a_child_purged_after_its_root_keeps_the_notices_of_the_list_at_closure(world) -> None:
+    """The child's own purge failed, so its root went first and took the list along."""
+    svc = _Service(world.path, world.clock)
+    with svc._transaction(write=True) as connection:
+        svc._purge_expired_private_room(connection, world.room)
+    before = _closed_notices(world.path, world.child)
+    _drain(svc)
+    assert _purged(world.path, world.child)
+    assert _closed_notices(world.path, world.child) == before
+
+
+@_only_hidden
+def test_a_snapshot_from_any_moment_of_the_purge_is_restored_purged(world, tmp_path, monkeypatch) -> None:
+    """The ledger holds a revoke of bobby, whom a later grant listed again."""
+    ((deployment,),) = _query(world.path, "SELECT deployment_id FROM deployment_identity")
+    ledger = tmp_path / "reconciliation.jsonl"
+    at = "2026-06-01T12:00:00Z"
+    with closing(sqlite3.connect(world.path)) as connection, connection:
+        entry = ReconciliationLedger(ledger, deployment).append(
+            "visible_to_revoked",
+            {"room_id": world.room, "owner_id": _owner(connection, world.peer_id), "revoked_at": at}, at,
+        )
+        connection.execute("DELETE FROM room_visible_to_decisions")
+        connection.execute(
+            "INSERT INTO room_visible_to_decisions VALUES (?, ?, ?, ?)",
+            (entry.digest, world.room, entry.kind, entry.seq),
+        )
+    monkeypatch.setattr(core, "_PURGE_BATCH_ROWS", 10)
+    svc = _Service(world.path, world.clock, reconciliation_ledger_path=ledger)
+    snapshots: list[Path] = []
+
+    def snapshot() -> None:
+        snapshots.append(tmp_path / f"snapshot-{len(snapshots)}.db")
+        with closing(sqlite3.connect(world.path)) as live, closing(sqlite3.connect(snapshots[-1])) as copy:
+            live.backup(copy)
+
+    snapshot()
+    svc.after_write = snapshot
+    _drain(svc)
+    rooms = (world.room, world.child)
+    whole = {room: _closed_notices(world.path, room) for room in rooms}
+    assert world.peer_id in whole[world.room]
+    outcomes = set()
+    for path in snapshots:
+        done = _purged(path, world.room)
+        noted = _count(path, "room_visible_to_decisions", *rooms) > 0
+        restored = _Service(path, world.clock)
+        restored.reconcile_restored_database(ledger_path=ledger, require_ledger=True)
+        assert all(_purged(path, room) for room in rooms)
+        assert not any(
+            _count(path, table, *rooms) for table in (*_DECIDES_WHO_SEES, "room_visible_to_decisions", "messages")
+        )
+        assert _query(path, "PRAGMA foreign_key_check") == []
+        for room in rooms:
+            lost = whole[room] - _closed_notices(path, room)
+            assert _closed_notices(path, room) <= whole[room]
+            assert lost <= {world.peer_id} and not (noted and lost)
+        outcomes.add((noted, done))
+    assert outcomes == {(True, False), (False, False), (False, True)}

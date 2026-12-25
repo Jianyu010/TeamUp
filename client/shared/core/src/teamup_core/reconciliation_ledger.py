@@ -27,6 +27,8 @@ VALID_DECISION_KINDS = frozenset(
         "membership_revoked",
         "invitation_finalized",
         "credential_revoked",
+        "visible_to_revoked",
+        "visible_to_fenced",
     }
 )
 
