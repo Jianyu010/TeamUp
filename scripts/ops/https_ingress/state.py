@@ -104,8 +104,11 @@ def _log_lines(directory: Path):
     stem, _, suffix = LOG_NAME.rpartition(".")
 
     def regular(name):
+        # Follows a link: Caddy rolls by renaming, so a linked current log becomes a
+        # linked rolled name at the first roll. This only chooses the names; whether a
+        # name is read is decided again on the opened file in _regular_file_bytes.
         try:
-            return stat.S_ISREG(os.lstat(directory / name).st_mode)
+            return stat.S_ISREG(os.stat(directory / name).st_mode)
         except OSError:
             return False
 
@@ -117,9 +120,11 @@ def _log_lines(directory: Path):
         )
     except OSError:
         return
-    # The names carry the time of the roll, so the last ones are the newest. The current
-    # log is opened as named, so an operator's link to it is followed with this account's
-    # own permissions; rolled names must be regular files themselves.
+    # The names carry the time of the roll, so the last ones are the newest. Every name
+    # is opened as named, so a link is followed with this account's own permissions.
+    # Only the owner of the state directory can put a link there (the directory is
+    # refused when anybody else can write to it), so a link reaches nothing that
+    # account could not already read.
     for name in (*rolled[-ROLLED_KEPT:], LOG_NAME):
         try:
             yield from _regular_file_bytes(directory / name).split(b"\n")
@@ -131,13 +136,20 @@ def _regular_file_bytes(path: Path) -> bytes:
     """The content of a regular file, following a link; nothing for anything else.
 
     A pipe would block the check while it holds the lock and a device might never end,
-    so the open does not wait and the opened file itself is the one that is tested.
+    so the open does not wait and the opened file itself is the one that is tested. A
+    terminal named by a link must not become this process's controlling terminal.
     """
-    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
-    with os.fdopen(descriptor, "rb") as handle:
-        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0)
+    descriptor = os.open(path, flags)
+    # The descriptor is tested before a file object is made of it: making one of a
+    # directory fails, and nothing would then close the descriptor.
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
             return b""
-        return handle.read()
+        with open(descriptor, "rb", closefd=False) as handle:
+            return handle.read()
+    finally:
+        os.close(descriptor)
 
 
 def read_evidence(config: Config, after: float, now: float, locality: Locality):
