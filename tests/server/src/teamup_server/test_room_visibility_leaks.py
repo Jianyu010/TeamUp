@@ -12,6 +12,7 @@ test fails until it is given a request here.
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from uuid import uuid4
 
@@ -20,6 +21,7 @@ import pytest
 
 from tests.server.src.teamup_server.visibility_sweep import (
     OTHER_ROUTES,
+    Unused,
     _same,
     furnish,
     lists,
@@ -108,6 +110,37 @@ def test_an_echoed_short_id_is_not_taken_for_a_difference(reply) -> None:
 def test_a_real_difference_for_a_short_id_is_found(reply) -> None:
     with pytest.raises(AssertionError):
         _same(_Answers(reply), "t", "GET", lambda v: f"/x/{v}", None, (str(2**40), "1"))
+
+
+def test_an_unused_id_whose_answer_changes_in_between_is_noticed() -> None:
+    """The matrix asks for each unused-ID answer once, and again at the end."""
+    replies = ["gone"]
+    unused = Unused(_Answers(lambda sent: (replies[0], {})))
+    request = ("t", "GET", f"/x/{unused.room_id}", None)
+    first = unused.observed(*request)
+    assert unused.recheck() == 0  # compared once, so there is nothing to ask again
+    assert unused.observed(*request) == first
+    assert unused.recheck() == 1
+    assert unused.observed("other", *request[1:]) == first  # asked for each sender
+    replies[0] = "found"
+    with pytest.raises(AssertionError):
+        unused.recheck()
+
+
+@pytest.mark.parametrize("composed", [False, True])
+def test_a_sweep_makes_no_event_loop_for_each_request(tmp_path, monkeypatch, composed) -> None:
+    """On Windows each loop costs a TCP connection, whose set-up waits without a limit.
+
+    The nightly matrix sends some 30,000 requests, so all of them share one loop.
+    """
+    world = World(tmp_path, composed=composed)
+    member = world.member(world.account("alice"), "Lead")
+    world.ok(member, "GET", "/v1/rooms")
+    made = []
+    init = asyncio.BaseEventLoop.__init__
+    monkeypatch.setattr(asyncio.BaseEventLoop, "__init__", lambda loop: made.append(loop) or init(loop))
+    lists(world, member)
+    assert made == []
 
 
 def test_never_listed_account_cannot_tell_a_hidden_room_from_a_missing_one(cast) -> None:

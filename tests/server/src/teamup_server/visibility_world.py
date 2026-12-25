@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import atexit
 import hashlib
 import random
 import secrets
@@ -19,7 +18,6 @@ from pathlib import Path
 from uuid import uuid4
 
 import httpx
-from fastapi.testclient import TestClient
 from teamup_server.collaboration import Collaboration
 from teamup_server.gateway import Gateway
 from teamup_server.main import create_app
@@ -72,6 +70,29 @@ class _Current:
         return call
 
 
+class _Requests:
+    """Serves requests to an ASGI application on one event loop.
+
+    ``TestClient`` starts a thread and a loop for each request, and with them new worker
+    threads for every step of it. In the nightly matrix that took more time than the Server did.
+    """
+
+    def __init__(self, app) -> None:
+        self.app = app
+        self.loop = asyncio.new_event_loop()
+        self.close = weakref.finalize(self, self.loop.close)
+
+    def request(self, method: str, path: str, **options) -> httpx.Response:
+        if threading.current_thread() is threading.main_thread():
+            return self.loop.run_until_complete(self._request(method, path, options))
+        return asyncio.run(self._request(method, path, options))
+
+    async def _request(self, method: str, path: str, options: dict) -> httpx.Response:
+        transport = httpx.ASGITransport(self.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            return await client.request(method, path, **options)
+
+
 class _SharedGateway:
     """One published Gateway for every World in the process.
 
@@ -83,20 +104,11 @@ class _SharedGateway:
     def __init__(self) -> None:
         self.current = _Current()
         self.gateway = Gateway(self.current, Presence(self.current))
-        self.loop = asyncio.new_event_loop()
-        atexit.register(self.loop.close)
+        self.requests = _Requests(self.gateway.app)
 
     def request(self, collaboration: Collaboration, method: str, path: str, **options):
         self.current.collaboration = collaboration
-        # One event loop for all requests; ``TestClient`` starts a thread and a loop for each.
-        if threading.current_thread() is threading.main_thread():
-            return self.loop.run_until_complete(self._request(method, path, options))
-        return asyncio.run(self._request(method, path, options))
-
-    async def _request(self, method: str, path: str, options: dict) -> httpx.Response:
-        transport = httpx.ASGITransport(self.gateway.app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-            return await client.request(method, path, **options)
+        return self.requests.request(method, path, **options)
 
 
 @cache
@@ -155,7 +167,7 @@ class World:
             reconciliation_ledger_path=ledger_path, task_stall_after=self.stall_after,
             task_reminder_interval=self.stall_after,
         )
-        self.composed_client = TestClient(create_app(
+        self.composed_client = _Requests(create_app(
             self.db_path, self.legacy_keys, clock=self.clock, allow_private_room_creation=self.allow_private,
             reconciliation_ledger_path=ledger_path,
         )) if self.composed else None
