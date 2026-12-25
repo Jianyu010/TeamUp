@@ -262,7 +262,7 @@ def test_a_listed_file_that_gains_a_test_the_jobs_run_is_stale(tmp_path):
 def test_the_listed_macos_files_are_wholly_marked():
     policy = json.loads((ROOT / ".github/ci/policy.json").read_text(encoding="utf-8"))
     files = [entry for entry in policy["manual_tests"] if entry.endswith(".py")]
-    assert len(files) == 5
+    assert len(files) == 6
     for file in files:
         assert "macos" in unrun_tests.file_marks(ROOT / file), file
     assert "macos" not in unrun_tests.file_marks(ROOT / "tests/system/test_release_feed.py")
