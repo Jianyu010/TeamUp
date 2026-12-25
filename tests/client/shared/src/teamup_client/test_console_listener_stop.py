@@ -253,20 +253,60 @@ def test_a_copy_of_the_wake_socket_in_a_child_does_not_delay_the_stop(monkeypatc
     asyncio.run(scenario())
 
 
+def test_a_failed_shutdown_of_the_wake_socket_does_not_hold_the_stop(monkeypatch):
+    pairs = []
+    pair = socket.socketpair
+
+    def kept():
+        pairs.append(pair())
+        return pairs[-1]
+
+    def refused(self, how):
+        raise OSError(errno.ENOBUFS, "No buffer space available")
+
+    async def scenario():
+        with monkeypatch.context() as patch:
+            patch.setattr(socket, "socketpair", kept)
+            serving = console(Reader())
+            await serving.__aenter__()
+            patch.setattr(socket.socket, "shutdown", refused)
+            stopping = asyncio.create_task(serving.__aexit__(None, None, None))
+            done, _ = await asyncio.wait({stopping}, timeout=30)
+            for _, stop in pairs:
+                stop.close()
+            await stopping
+            assert done
+
+    asyncio.run(scenario())
+
+
 def test_a_listener_that_cannot_wait_for_connections_does_not_start(monkeypatch):
     """Running out of descriptors is a start error, not a Console that never answers."""
-    def exhausted():
+    pairs = []
+    pair = socket.socketpair
+
+    def kept():
+        pairs.append(pair())
+        return pairs[-1]
+
+    def exhausted(*_):
         raise OSError(errno.EMFILE, "Too many open files")
+
+    class Unusable(selectors.DefaultSelector):
+        register = exhausted
 
     async def scenario():
         async with _console.desktop_console("fixture") as open_console:
             before = set(threading.enumerate())
-            with monkeypatch.context() as patch:
-                patch.setattr(selectors, "DefaultSelector", exhausted)
-                with pytest.raises(ClientError) as refused:
-                    await open_console("fixture", Reader())
-            assert refused.value.code == "unavailable"
-            assert set(threading.enumerate()) == before
+            for selector in (exhausted, Unusable):
+                with monkeypatch.context() as patch:
+                    patch.setattr(socket, "socketpair", kept)
+                    patch.setattr(selectors, "DefaultSelector", selector)
+                    with pytest.raises(ClientError) as refused:
+                        await open_console("fixture", Reader())
+                assert refused.value.code == "unavailable"
+            assert set(threading.enumerate()) <= before
+            assert [end.fileno() for ends in pairs for end in ends] == [-1, -1]
             assert (await open_console("fixture", Reader())).startswith("http://127.0.0.1:")
 
     asyncio.run(asyncio.wait_for(scenario(), 40))

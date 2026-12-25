@@ -2330,6 +2330,7 @@ async def _running_listener(server):
                 # Unlike close(), this also wakes the thread when a forked child holds a copy.
                 with suppress(OSError):
                     stop.shutdown(socket.SHUT_RDWR)
+                stop.close()  # Wakes it too, should the shutdown fail: the join has no limit.
                 await asyncio.to_thread(_finish_listener, server, accepting)
 
 
