@@ -10,8 +10,9 @@ import socket
 import sqlite3
 import subprocess
 import sys
-from contextlib import closing, suppress
+from contextlib import closing, redirect_stderr, redirect_stdout, suppress
 from dataclasses import asdict, replace
+from io import StringIO
 from itertools import count, product
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -19,6 +20,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from scripts.ops.server_update import __main__ as command_line
 from scripts.ops.server_update import host as host_module
 from scripts.ops.server_update import manual_recovery
 from scripts.ops.server_update import worker as worker_module
@@ -876,6 +878,8 @@ def test_a_main_file_apart_from_its_displaced_sidecars_is_named_with_a_check(
             connection.execute("PRAGMA wal_autocheckpoint = 0")
             if tables:
                 connection.execute("CREATE TABLE more (value)")
+                connection.execute("CREATE TABLE messages (created_at TEXT)")
+                connection.execute("INSERT INTO messages VALUES ('2026-12-26T10:00:00Z')")
             connection.executemany("INSERT INTO records VALUES (?)", [("last",)] * 40)
             connection.commit()
             site._keep_as_after_a_crash(connection)
@@ -890,14 +894,20 @@ def test_a_main_file_apart_from_its_displaced_sidecars_is_named_with_a_check(
             assert "Another program" not in output and "is missing" not in output
             assert output.count(f"These files may belong together: {main}, {wal}\n") == 1
             assert "Delete none of them, and do not open one alone" in output
+            assert "The check cannot prove that the files belong together" in output
+            assert "rows that you know, and at the times of the last messages in each" in output
             command, = [line for line in output.splitlines() if line.startswith("(umask")]
             before = site.files()
             result = subprocess.run(["sh", "-c", command], check=True, capture_output=True, text=True)
             copies, *found = result.stdout.splitlines()
-            more = ["more: None rows alone, 0 together"] if tables else []
+            more = [
+                "messages, latest created_at: none alone, 2026-12-26T10:00:00Z together",
+                "messages, rows: none alone, 1 together", "more, rows: none alone, 0 together",
+            ]
             assert found == [
-                "alone: ok", "together: ok", *more, "records: 1 rows alone, 42 together",
-                "end of the tables with another number of rows",
+                "alone: ok", "together: ok", *more[:3 * tables],
+                "records, rows: 1 alone, 42 together",
+                "End of the differences. They do not prove that the files belong together.",
             ]
             assert _records(Path(copies) / "together.sqlite3") == rows
             assert Path(copies).stat().st_mode & 0o077 == 0
@@ -914,11 +924,56 @@ def test_a_main_file_apart_from_its_displaced_sidecars_is_named_with_a_check(
         for apply in (False, True, True):
             look(site.recover(apply=apply), aside)
 
+        def acknowledge(*options):
+            output = StringIO()
+            with (
+                monkeypatch.context() as patch, redirect_stdout(output), redirect_stderr(output)
+            ):
+                patch.setattr(host_module.Host, "version", lambda _: site.job["previous_version"])
+                patch.setattr(command_line.UpdateConfig, "read", lambda _: site.config)
+                patch.setattr(command_line.os, "umask", lambda _: None)
+                patch.setattr(sys, "argv", ["", "acknowledge-recovery", "--config", "x", *options])
+                return command_line.main(), output.getvalue()
+
+        before, job = site.files(), site.saved()  # the worker lock is new
+        status, output = acknowledge()
+        assert (status, "again with --files-checked" in output) == (1, True), output
+        look(output, aside)
+        assert (site.files(), site.saved()) == (before, job)
+        if closed:
+            wal.unlink()  # nothing is apart any more
+        status, output = acknowledge(*[] if closed else ["--files-checked"])
+        assert (status, output) == (0, "")
+        assert site.saved()["operator_recovered"] is True
+
     def in_folder(folder, **case):
         (folder / "a 'folder'").mkdir()
         check(folder, **case)
 
     every_case(in_folder, count=4, closed=(False, True), tables=(False, True))
+
+
+def test_the_check_says_when_a_copy_is_damaged(tmp_path):
+    """The copies can be unreadable, or fail only the integrity check."""
+    with closing(sqlite3.connect(tmp_path / "alone.sqlite3")) as connection, connection:
+        connection.execute("CREATE TABLE records (value)")
+        connection.executemany("INSERT INTO records VALUES (?)", [("x" * 500,)] * 100)
+        connection.execute("CREATE TABLE indexed (value)")
+        connection.execute("INSERT INTO indexed VALUES ('marker')")
+        connection.execute("CREATE INDEX by_value ON indexed (value)")
+    good = (tmp_path / "alone.sqlite3").read_bytes()
+    at = good.rindex(b"marker")  # in the index, so that every row can still be counted
+    for damaged in (b"no database" * 500, good[:at] + b"mARKER" + good[at + 6:]):
+        (tmp_path / "together.sqlite3").write_bytes(damaged)
+        script = Path(host_module.__file__).with_name("compare_copies.py")
+        result = subprocess.run(
+            [sys.executable, "-I", script, tmp_path], check=False, capture_output=True, text=True
+        )
+        assert (result.returncode, result.stderr) == (1, "")
+        first, second, last = result.stdout.splitlines()
+        assert first == "alone: ok"
+        assert second.startswith("together: this copy is damaged or cannot be read (")
+        assert last == "The files may not belong together. Keep every original file."
 
 
 def _a_new_database_beside_displaced_sidecars(folder, monkeypatch, failed_look):

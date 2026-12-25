@@ -13,6 +13,7 @@ import subprocess
 import tarfile
 import threading
 import uuid
+from collections.abc import Callable
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -22,6 +23,7 @@ from scripts.ops.snapshot_sqlite import entry_mode
 
 from . import artifact
 from .host import Host, HostFailure, UpdateConfig
+from .split_sets import describe_split, split_sets
 
 LOGGER = logging.getLogger(__name__)
 TERMINAL = {"completed", "failed", "rolled_back", "rollback_failed"}
@@ -436,7 +438,9 @@ class Worker:
         else:
             self._save(job, pending_notice=False)
 
-    def acknowledge_recovery(self) -> None:
+    def acknowledge_recovery(
+        self, *, files_checked: bool = False, report: Callable[[str], None] = print
+    ) -> None:
         job = self.jobs.load()
         if (
             job is None
@@ -445,6 +449,13 @@ class Worker:
             or self.host.version() != job["previous_version"]
         ):
             raise ValueError("the previous Server release has not been recovered")
+        directory = self.config.state_dir / job["job_id"]
+        if not files_checked and (split := split_sets(directory)):
+            describe_split(split, directory, report)
+            raise ValueError(
+                "there are database files that may belong together. The recovery is not"
+                " acknowledged. After the check, run this again with --files-checked"
+            )
         self._save(job, operator_recovered=True)
 
 

@@ -71,7 +71,7 @@ Set `TEAMUP_SERVER_UPDATE_SOCKET` in the application unit to the worker's config
    - **Known defects.** A member who was removed and invited again before the snapshot is expelled ([#825](https://github.com/Jianyu010/TeamUp/issues/825)). Check the member lists afterwards and invite such a member again. A removed member may still be recorded as the leader of a room ([#836](https://github.com/Jianyu010/TeamUp/issues/836); not reproduced).
 
    Then start the application service and check that it reports the previous version.
-5. Acknowledge the recovery, then start the worker. The acknowledgment checks that the `current` symlink and the live version match the job's prior release, and it preserves the original receipt.
+5. Acknowledge the recovery, then start the worker. The acknowledgment checks that the `current` symlink and the live version match the job's prior release, and it preserves the original receipt. It refuses while there are database files that may belong together; `restore-by-hand` names them, and **What the worker refuses and this command does** below describes the check.
 
    ```sh
    python3 -m scripts.ops.server_update acknowledge-recovery --config /absolute/config.json
@@ -94,7 +94,11 @@ Live sidecars with content but without a live main file are set aside in the sam
 
 Sidecars that were displaced without a main file stay under their displaced name, and no main file is put next to them. A live main file found then goes to `set-aside-<n>`. It can be a new database of another program. It can also be the candidate's, if a worker from before [#844](https://github.com/Jianyu010/TeamUp/issues/844) stopped during its restore, because that worker moved the sidecars first. Nothing in the files shows which.
 
-While a main file is or will be set aside and sidecars have no main file, every run of the command names these files with their full paths, also a dry run and a run after the recovery is prepared. Do not delete any of them, and do not open one alone: the main file alone can look complete without the last writes. For each pair the command prints a check to copy into a shell. The check copies the main file twice, once alone and once together with the sidecars, into a new private directory `check.<random>` in the job directory. It needs free space for these copies. It prints the result of SQLite's integrity check for both and the tables in which the number of rows differs. If `together` is `ok` and has every row that you expect, `together.sqlite3` in that directory is the complete database. After an error or with fewer rows, the files may not belong together; keep them all. Run the check before `acknowledge-recovery`, because the command refuses an acknowledged recovery and then names nothing.
+While a main file is or will be set aside and sidecars have no main file, every run of the command names these files with their full paths, also a dry run and a run after the recovery is prepared. Do not delete any of them, and do not open one alone: the main file alone can look complete without the last writes. For each pair the command prints a check to copy into a shell. The check copies the main file twice, once alone and once together with the sidecars, into a new private directory `check.<random>` in the job directory. It needs free space for these copies. It prints whether each copy passes SQLite's integrity check, the tables in which the number of rows differs, and the time of the last message in each copy.
+
+The check cannot prove that the files belong together. Files that do not can also give `ok` and more rows, while other rows are lost. Compare `alone.sqlite3` and `together.sqlite3` yourself: look for rows that you know, and at the times of the last messages in each. Open only copies, and keep all the original files. A damaged copy is a sign that the files do not belong together.
+
+While such files exist, `acknowledge-recovery` prints the same text and refuses. After the check, run it with `--files-checked`. `restore-by-hand` refuses an acknowledged recovery, so it does not name the files after that.
 
 At no moment, also not after a stop, does the restored database stand next to a sidecar that was there before it.
 

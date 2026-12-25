@@ -2,9 +2,7 @@
 
 import logging
 import os
-import shlex
 import shutil
-import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from itertools import count
@@ -13,28 +11,14 @@ from pathlib import Path
 from scripts.ops.snapshot_sqlite import entry_mode
 
 from .host import Host, UpdateConfig, file_digest, fsync_directory, has_content
+from .split_sets import MAIN, PARTIAL, WRITES, describe_split, split_sets
 from .worker import Jobs
 
 LOGGER = logging.getLogger(__name__)
-_WRITES = ("-wal", "-journal")
-_MAIN = "database.sqlite3"
 _CHUNK = 1024 * 1024
 _SPARE_BYTES = 16 * 1024 * 1024  # job records and SQLite's own small files
 # The file change counter, and the counter and library version of the last write.
 _REWRITTEN_HEADER = (slice(24, 28), slice(92, 100))
-# Opens two copies of one main file, without and with the sidecars, and counts the rows.
-_COMPARE = (
-    'import sqlite3, sys; names = ("alone", "together"); '
-    'found = [sqlite3.connect(f"{sys.argv[1]}/{name}.sqlite3") for name in names]; '
-    'print(*(f"{name}: " + db.execute("PRAGMA integrity_check").fetchone()[0]'
-    ' for name, db in zip(names, found)), sep="\\n"); '
-    'rows = [{table: db.execute(f"SELECT count(*) FROM [{table}]").fetchone()[0]'
-    ' for (table,) in db.execute("SELECT name FROM sqlite_master WHERE type = ?", ("table",))'
-    ".fetchall()} for db in found]; "
-    'print(*(f"{table}: {rows[0].get(table)} rows alone, {rows[1].get(table)} together"'
-    " for table in sorted({*rows[0], *rows[1]}) if rows[0].get(table) != rows[1].get(table)),"
-    ' "end of the tables with another number of rows", sep="\\n")'
-)
 
 
 @dataclass(frozen=True)
@@ -54,13 +38,13 @@ def _sidecar(database: Path, suffix: str) -> Path:
     return Path(f"{database}{suffix}")
 
 
-def _present(database: Path, suffixes=("", *_WRITES, "-shm")) -> list[str]:
+def _present(database: Path, suffixes=("", *WRITES, "-shm")) -> list[str]:
     return [s for s in suffixes if entry_mode(_sidecar(database, s)) is not None]
 
 
 def _has_writes(database: Path) -> bool:
     """Whether a WAL or a journal holds something that is not in the main file."""
-    return any(has_content(_sidecar(database, suffix)) for suffix in _WRITES)
+    return any(has_content(_sidecar(database, suffix)) for suffix in WRITES)
 
 
 def _equal(first: Path, second: Path, *, ignored=()) -> bool:
@@ -134,7 +118,7 @@ class ManualRecovery:
         self.snapshot = self.directory / "quiesced.sqlite3"
         self.prepared = self.directory / "restore.sqlite3"
         self.displaced = self.directory / "displaced.sqlite3"
-        self.partial = self.directory / "aside.partial"
+        self.partial = self.directory / PARTIAL
         self.fresh = self.directory / "restore.partial.sqlite3"
 
     def run(self, *, apply: bool, keep_live: bool = False) -> None:
@@ -151,7 +135,7 @@ class ManualRecovery:
         # Without a live database there is still something to restore.
         ready = job["phase"] == "recovery_ready" and files.live
         self._describe(files)
-        self._describe_split(split)
+        describe_split(split, self.directory, self.report)
         if not self.host.is_down():
             raise ValueError("the application service is listening. Stop it first")
         self.host.check_guard_owner(job)
@@ -175,7 +159,7 @@ class ManualRecovery:
         self.host.release_recovery_guard(job)
         LOGGER.info("Recovery of server update %s is prepared", job["job_id"])
         if (left := self._split_sets(self._look())) != split:
-            self._describe_split(left)  # the files have other paths now
+            describe_split(left, self.directory, self.report)  # the files have other paths now
         if kept:
             self.report("The live database was not changed. It keeps its newer writes.")
         self.report(
@@ -219,7 +203,7 @@ class ManualRecovery:
         writes = _has_writes(self.live)
         moved = _has_writes(self.displaced) or any(
             has_content(_sidecar(self.live, suffix))
-            for suffix in _present(self.displaced, _WRITES)
+            for suffix in _present(self.displaced, WRITES)
         )
         # Nor whether a live main file belongs to sidecars that were displaced alone.
         orphans = not displaced and _has_writes(self.displaced)
@@ -284,7 +268,7 @@ class ManualRecovery:
             self.report(f"The candidate's writes, if it made any, are in: {self._names(holder)}")
         if not files.live:
             self.report("There is no live database.")
-        stopped = [self.partial] if entry_mode(self.partial / _MAIN) is not None else []
+        stopped = [self.partial] if entry_mode(self.partial / MAIN) is not None else []
         for kept in sorted(self.directory.glob("set-aside-*")) + stopped:
             self.report(f"Kept by an earlier run: {kept}")
         for left in self._temporaries():
@@ -293,43 +277,8 @@ class ManualRecovery:
             self.report(f"Left by a stopped preparation, remove it if none is running: {left}")
 
     def _split_sets(self, files: _Files) -> list[tuple[Path, list[Path]]]:
-        """Each main file that was or will be set aside, with sidecars that have none."""
-        asides = [path / _MAIN for path in sorted(self.directory.glob("set-aside-*"))]
-        mains = [path for path in (*asides, self.partial / _MAIN) if entry_mode(path) is not None]
-        if files.live and files.foreign:
-            mains.append(self.live)
-        alone = [
-            [_sidecar(path, suffix) for suffix in _WRITES if has_content(_sidecar(path, suffix))]
-            for path in (self.live, self.displaced, *asides) if entry_mode(path) is None
-        ]
-        return [(main, sidecars) for sidecars in alone if sidecars for main in mains]
-
-    def _describe_split(self, split: list[tuple[Path, list[Path]]]) -> None:
-        for main, sidecars in split:
-            self.report(f"These files may belong together: {', '.join(map(str, (main, *sidecars)))}")
-            self.report(
-                "Delete none of them, and do not open one alone, before this check. The main"
-                " file alone can look complete without the last writes. The check works on"
-                " copies and leaves them in a new directory. Run it in a shell:"
-            )
-            self.report(self._check_command(main, sidecars))
-            self.report(
-                "If together is ok and has every row that you expect, together.sqlite3 there is"
-                " the complete database. After an error or with fewer rows, the files may not"
-                " belong together: keep them all."
-            )
-
-    def _check_command(self, main: Path, sidecars: list[Path]) -> str:
-        copies = [(main, "alone.sqlite3"), (main, "together.sqlite3")]
-        copies += [(path, f"together.sqlite3-{path.name.rpartition('-')[2]}") for path in sidecars]
-        steps = [
-            "umask 077",
-            f"d=$(mktemp -d {shlex.quote(f'{self.directory}/check.XXXXXX')})",
-            *(f'cp {shlex.quote(str(path))} "$d/{name}"' for path, name in copies),
-            'echo "$d"',
-            f'{shlex.quote(sys.executable)} -c {shlex.quote(_COMPARE)} "$d"',
-        ]
-        return f"({' && '.join(steps)})"
+        apart = files.live and files.foreign
+        return split_sets(self.directory, live=self.live, live_apart=apart)
 
     def _describe_plan(self, files: _Files, *, restore: bool, kept: bool, ready: bool) -> None:
         if not restore:
@@ -373,7 +322,7 @@ class ManualRecovery:
         # The restore tool verifies a copy and publishes a second one.
         peak, left = (0, 0) if self._is_prepared() else (2 * size, size)
         if files.foreign and files.live:  # without a live main file they are only moved
-            sidecars = _present(self.live, _WRITES)
+            sidecars = _present(self.live, WRITES)
             peak = max(peak, left + sum(_sidecar(self.live, s).lstat().st_size for s in sidecars))
         need = peak + _SPARE_BYTES
         removed = [
@@ -396,7 +345,7 @@ class ManualRecovery:
     def _temporaries(self) -> list[Path]:
         """What stopped runs left and nobody needs: copies whose original is in place."""
         copies = [self.fresh]
-        if entry_mode(self.partial / _MAIN) is None:
+        if entry_mode(self.partial / MAIN) is None:
             copies.append(self.partial)
         return [path for path in copies if entry_mode(path) is not None]
 
@@ -405,7 +354,7 @@ class ManualRecovery:
         return next(path for path in paths if entry_mode(path) is None)
 
     def _restore(self, keep_live: bool) -> bool:
-        if entry_mode(self.partial / _MAIN) is not None:
+        if entry_mode(self.partial / MAIN) is not None:
             self._finish_set(stopped=True)
         files = self._look()
         if self._keeps_newer_writes(files, keep_live):
@@ -456,13 +405,13 @@ class ManualRecovery:
             return
         self.partial.mkdir(mode=0o700)
         try:
-            for suffix in _present(self.live, _WRITES):
-                _copy(_sidecar(self.live, suffix), _sidecar(self.partial / _MAIN, suffix))
+            for suffix in _present(self.live, WRITES):
+                _copy(_sidecar(self.live, suffix), _sidecar(self.partial / MAIN, suffix))
             fsync_directory(self.partial)
         except OSError:
             shutil.rmtree(self.partial)  # it must not keep a full disk full
             raise
-        os.rename(self.live, self.partial / _MAIN)
+        os.rename(self.live, self.partial / MAIN)
         self._finish_set(stopped=False)
 
     def _finish_set(self, *, stopped: bool) -> None:
@@ -473,9 +422,9 @@ class ManualRecovery:
         """
         written = False
         if entry_mode(self.live) is None:
-            for suffix in _WRITES:
+            for suffix in WRITES:
                 source = _sidecar(self.live, suffix)
-                copy = _sidecar(self.partial / _MAIN, suffix)
+                copy = _sidecar(self.partial / MAIN, suffix)
                 here, copied = entry_mode(source) is not None, entry_mode(copy) is not None
                 if here and copied and _equal(source, copy):
                     os.replace(source, copy)
@@ -493,7 +442,7 @@ class ManualRecovery:
             raise ValueError("another program is writing to the live database. Stop it")
 
     def _move_sidecars(self, aside: Path) -> None:
-        for suffix in _present(self.live, _WRITES):
-            os.replace(_sidecar(self.live, suffix), _sidecar(aside / _MAIN, suffix))
+        for suffix in _present(self.live, WRITES):
+            os.replace(_sidecar(self.live, suffix), _sidecar(aside / MAIN, suffix))
         for directory in (aside, self.directory, self.live.parent):
             fsync_directory(directory)

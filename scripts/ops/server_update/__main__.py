@@ -36,6 +36,11 @@ def main() -> int:
         "acknowledge-recovery", help="Verify and acknowledge a manual recovery"
     )
     acknowledge.add_argument("--config", required=True, type=Path)
+    acknowledge.add_argument(
+        "--files-checked",
+        action="store_true",
+        help="Go on although database files that may belong together are still there",
+    )
     restore = subcommands.add_parser(
         "restore-by-hand", help="Finish a recovery that the worker could not finish"
     )
@@ -83,7 +88,7 @@ def main() -> int:
             with worker_lock(config.state_dir):
                 worker = Worker(config)
                 if args.operation == "acknowledge-recovery":
-                    worker.acknowledge_recovery()
+                    worker.acknowledge_recovery(files_checked=args.files_checked)
                 else:
                     job = worker.jobs.load() or {}
                     worker.host.ensure_paths(
