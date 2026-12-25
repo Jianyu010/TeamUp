@@ -58,6 +58,7 @@ from tests.scenarios._leadership import Crew
 from tests.scenarios._stack import Developer, allow, clean_env, command, tool
 from tests.scenarios._wake import wake_harnesses
 from tests.server.src.teamup_server.visibility_sweep import (
+    Unused,
     furnish,
     lists_naming_rooms,
     own_room,
@@ -1097,8 +1098,9 @@ def test_hidden_rooms_in_every_state_leak_nothing_to_any_outsider(ws):
     assert all(ids.values()), {kind: len(found) for kind, found in ids.items()}
     compared = 0
     for caller in (*m.never_listed, former, m.former_two):
+        unused = Unused(world)  # one per caller: what a sweep sends is the caller's own
         for _, target, room_id in hidden:
-            compared += sweep(world, caller, room_id, target)
+            compared += sweep(world, caller, room_id, target, unused)
             compared += sweep_other_names(world, caller, room_id, m.open_room)
         for label in ("open", "child closed", "closed", "purging", "purged"):
             target = m.rooms[label]
@@ -1106,6 +1108,7 @@ def test_hidden_rooms_in_every_state_leak_nothing_to_any_outsider(ws):
                 compared += sweep_commands(world, caller, target[key], target)
             if caller.account.session:
                 compared += sweep_wrong_tokens(world, caller, target["room_id"], target)
+        assert unused.recheck() > 50
         compared += sweep_server_ids(world, caller, ids)
         for label in ("open", "closed", "purging"):
             compared += sweep_through_own_room(
