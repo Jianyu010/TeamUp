@@ -165,6 +165,24 @@ test("the rule for the session's own account is applied again when another sessi
   assert.deepEqual(d.writes, [["/api/hidden-rooms", {session: "b"}, {name: "Quiet work", visible_to: ["alex"]}]]);
 });
 
+test("choosing another session cannot send more accounts than a new room can name", async (t) => {
+  const d = dialog(t, {sessions: [session, {...session, id: "b", member_id: "n", owner_username: "sam"}]});
+  await d.open();
+  d.el("name").value = "Quiet work";
+  for (const name of ["alex", ...Array.from({length: 50}, (_, index) => "user" + index)]) {
+    d.el("username").value = name;
+    d.el("add").click();
+  }
+  d.el("session").value = "b";  // Now alex is another account, the 51st.
+  await d.el("session").listeners.change();
+  await d.el("form").submit();
+  assert.deepEqual(d.writes, []);
+  assert.match(d.el("status").textContent, /at most 50 other accounts/);
+  d.el("accounts").find("Remove user7").click();
+  await d.el("form").submit();
+  assert.equal(d.writes[0][2].visible_to.length, 50);
+});
+
 test("one creation sends the typed accounts, without the creator's own, and opens the room", async (t) => {
   const d = dialog(t);
   await d.open();
@@ -282,6 +300,9 @@ test("nobody is offered to let their own account back in", async (t) => {
   await p.api.refresh();
   assert.equal(p.el("list").find("Let alex back in"), undefined);
   assert.equal(p.el("list").find("Let sam back in"), undefined);
+  // The Server refuses to remove a trusted account, and only a trusted one sees controls.
+  assert.equal(p.el("list").find("Remove sam"), undefined);
+  assert.notEqual(p.el("list").find("Remove dana"), undefined);
   assert.match(p.el("list").textContent, /Only a person of another trusted account can let your own account back in/);
   for (const name of ["alex", "sam"]) {
     p.el("username").value = name;

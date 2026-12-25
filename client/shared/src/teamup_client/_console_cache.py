@@ -280,18 +280,24 @@ class ConsoleCache:
                 self._db.execute("DELETE FROM views WHERE path = ? AND query = ?", (path, query))
 
     def forget_room(self, room):
-        """Delete the room's own pages, and take it out of the saved Workspace."""
-        self.discard("/api/room", "", room=room)
+        """Delete the room's own pages, and take it and its child rooms out of the saved Workspace.
+
+        Who cannot see a hidden room cannot see its children either, and each one names it.
+        """
+        def named(item):
+            return isinstance(item, dict) and room.lower() in (
+                str(item.get("id")).lower(), str(item.get("parent_room_id")).lower()
+            )
+
         with self._db:
+            self._db.execute("DELETE FROM views WHERE instr(lower(query), ?) > 0", (room.lower(),))
             for rowid, content in self._db.execute(
                 "SELECT rowid, content FROM views WHERE instr(lower(content), ?) > 0", (room.lower(),)
             ).fetchall():
                 view = json.loads(content)
                 rooms = view.get("rooms")
                 if isinstance(rooms, list):
-                    view["rooms"] = [
-                        item for item in rooms if not isinstance(item, dict) or str(item.get("id")).lower() != room.lower()
-                    ]
+                    view["rooms"] = [item for item in rooms if not named(item)]
                 kept = json.dumps(view, separators=(",", ":"))
                 if room.lower() in kept.lower():
                     self._db.execute("DELETE FROM views WHERE rowid = ?", (rowid,))

@@ -132,6 +132,7 @@ export function hiddenRoomDialog({get, node, renderSessionChoices, request, refr
     render();
   }
   const others = () => accounts.filter((account) => account !== creator?.owner_username);
+  const tooMany = "A new hidden room can name at most " + accountLimit + " other accounts. Add more after creating it.";
   function render() {
     const idle = !busy && !paused;
     for (const field of [chooser, name, username, add, rules, protocol, create]) field.disabled = !idle;
@@ -155,7 +156,7 @@ export function hiddenRoomDialog({get, node, renderSessionChoices, request, refr
     const own = value === creator?.owner_username;
     if (!accounts.includes(value)) {
       if (!own && others().length >= accountLimit) {
-        status.textContent = "A new hidden room can name at most " + accountLimit + " other accounts. Add more after creating it.";
+        status.textContent = tooMany;
         return false;
       }
       accounts.push(value);
@@ -216,6 +217,10 @@ export function hiddenRoomDialog({get, node, renderSessionChoices, request, refr
       return;
     }
     if (!take()) return;
+    if (others().length > accountLimit) {  // Another session was chosen, and its rule added a name.
+      status.textContent = tooMany;
+      return;
+    }
     const body = {name: name.value.trim(), visible_to: others()};
     if (rules.value.trim()) body.rules = rules.value.trim();
     if (protocol.value.trim()) body.protocol = protocol.value.trim();
@@ -322,7 +327,8 @@ export function roomVisibleTo({get, node, request, subject, nativeShell, availab
         back.disabled = busy || paused;
         actions.append(back);
       }
-      if (account.source !== "creator") {
+      // Only a trusted account sees these controls, and a trusted account cannot be removed.
+      if (account.source !== "creator" && !account.own) {
         const remove = control(node, "Remove", "Remove " + account.username, () => ask(account.username));
         remove.dataset.visibleTo = account.username;
         remove.disabled = busy || paused;

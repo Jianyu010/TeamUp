@@ -134,10 +134,16 @@ def test_a_hidden_room_is_managed_with_the_keyboard_and_in_a_narrow_window(ws):
                 # Someone acknowledging or editing the board does not disturb a typed name.
                 room_id = page.locator("#room-id").input_value()
                 page.keyboard.type("half a na")
-                with page.expect_response(lambda answer: "/api/room-visible-to" in answer.url):
+                reads = []
+
+                def second_read(answer):
+                    if "/api/room-visible-to" in answer.url:
+                        reads.append(answer)
+                    return len(reads) >= 2
+
+                # Waiting starts before the change, so that a quick answer is not missed.
+                with page.expect_response(second_read):
                     stack.api.read_and_ack_board(stack.reader, room_id)
-                with page.expect_response(lambda answer: "/api/room-visible-to" in answer.url):
-                    pass
                 expect(page.locator(USERNAME)).to_have_value("half a na")
                 page.locator(USERNAME).press("ControlOrMeta+a")
                 page.keyboard.press("Backspace")
@@ -161,7 +167,8 @@ def test_a_hidden_room_is_managed_with_the_keyboard_and_in_a_narrow_window(ws):
                 expect(page.locator(SETTINGS)).to_be_focused()
 
                 # A room someone else hides appears for a listed account, and leaves with the account.
-                page.locator("#back").click()
+                tab_to(page, "#back", back=True)
+                page.keyboard.press("Enter")
                 shared = stack.api.create_room(stack.writer, name="Shared by the writer", visible_to=["reader"])
                 unlisted = stack.api.create_room(stack.writer, name="Kept from the reader", visible_to=[])
                 card = page.locator(f"[data-room='{shared}']")

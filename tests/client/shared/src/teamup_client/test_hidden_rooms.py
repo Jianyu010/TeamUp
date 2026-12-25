@@ -792,6 +792,24 @@ def test_a_forgotten_room_leaves_the_saved_offline_workspace(tmp_path):
     assert len(saved(socket)) == 3
 
 
+def test_a_forgotten_parent_room_takes_its_child_rooms_but_no_other_room(tmp_path):
+    socket = tmp_path / "c.sock"
+    child = "00000000-0000-4000-8000-000000000005"
+    with open_console_cache(socket) as cache:
+        cache.issue("server", "alice")
+        cache.save("/api/workspace", "", {"rooms": [
+            {"id": child, "name": "Launch child", "parent_room_id": ROOM}, {"id": ROOM, "name": "Launch plan"},
+            {"id": OTHER, "name": "Lunch"},
+        ], "sessions": [{"id": "s1"}]})
+        # Nothing in this page names the room; only the request for it did.
+        cache.save("/api/tasks", f"room={ROOM.upper()}&session=s1", {"state": "ready", "tasks": []})
+    forget_saved_room(socket, ROOM)
+    with open_console_cache(socket) as cache:
+        [(path, content)] = cache._db.execute("SELECT path, content FROM views").fetchall()
+    assert path == "/api/workspace"
+    assert json.loads(content) == {"rooms": [{"id": OTHER, "name": "Lunch"}], "sessions": [{"id": "s1"}]}
+
+
 def test_the_check_erases_saved_pages_with_no_console_open_and_repairs_a_failure(tmp_path):
     async def scenario():
         async with running(tmp_path, GONE) as app:

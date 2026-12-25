@@ -206,6 +206,19 @@ test("a child room leads to its parent's list", async (t) => {
   assert.match(c.get("visible-to-list").textContent, /dana/);
 });
 
+test("the list is not read with a session that has left the room", async (t) => {
+  const c = await openConsole(t);
+  await c.open(HIDDEN, "visible-to");
+  assert.match(c.get("visible-to-list").textContent, /dana/);
+  const reads = () => c.server.requests.filter((path) => path.startsWith("/api/room-visible-to")).length;
+  const before = reads();
+  c.server.workspace.rooms[0] = {...c.server.workspace.rooms[0], memberships: []};  // The account still finds it.
+  await c.update();
+  assert.equal(c.state.room, HIDDEN);
+  assert.equal(reads(), before);
+  assert.equal(c.get("visible-to-list").textContent, "");
+});
+
 test("another account and a sign-out clear the list of accounts and what was typed", async (t) => {
   const c = await openConsole(t);
   await c.open(HIDDEN, "visible-to");
