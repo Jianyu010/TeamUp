@@ -1306,6 +1306,9 @@ def test_restore_conversion_keeps_retained_staging_note(tmp_path, monkeypatch):
 
 
 FULL_RETRY = 16
+# The values the Server runs with, read before ``retry_clock`` replaces them.
+SHIPPED_BOUND = private_paths.SIDECAR_RETRY_SECONDS
+SHIPPED_PAUSE = private_paths._SIDECAR_RETRY_PAUSE
 
 
 @pytest.fixture
@@ -2815,6 +2818,29 @@ def test_a_sidecar_denied_for_longer_than_the_bound_is_refused(
     assert outcome.category == "private_path_type"
     assert outcome.__notes__ == ["winerror=5"]
     assert (calls, retry_clock.pauses) == (FULL_RETRY + 1, FULL_RETRY)
+
+
+@pytest.mark.parametrize("gone_after", [0.02, 0.5, None], ids=["soon", "later", "never"])
+def test_the_shipped_retry_outlasts_a_deletion_and_ends_within_a_second(
+    tmp_path, monkeypatch, retry_clock, gone_after
+):
+    # The other tests choose their own bound and pause; this one keeps the real ones.
+    monkeypatch.setattr(private_paths, "SIDECAR_RETRY_SECONDS", SHIPPED_BOUND)
+    monkeypatch.setattr(private_paths, "_SIDECAR_RETRY_PAUSE", SHIPPED_PAUSE)
+
+    def finish_deletion(sidecar):
+        if gone_after is not None and retry_clock.now >= gone_after:
+            sidecar.unlink()
+
+    outcome, _ = _open_with(
+        tmp_path, monkeypatch, [5] * 10_000, on_call=finish_deletion
+    )
+    if gone_after is None:
+        assert isinstance(outcome, PrivatePathError)
+    else:
+        assert outcome is private_paths._SIDECAR_ABSENT
+    # One second, and room for the pause that crosses it.
+    assert retry_clock.now < 1.1
 
 
 def test_a_sidecar_is_not_opened_again_once_the_bound_has_passed(
