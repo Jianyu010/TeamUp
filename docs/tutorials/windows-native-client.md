@@ -197,7 +197,7 @@ Sessions using the same Server transport share a window and keep their own ident
 Earlier versions told you to put `TEAMUP_ANTIGRAVITY_CONVERSATION` in `mcp_config.json` and to add a `win-antigravity` static binding with the conversation UUID as `session_key`. With that setup:
 
 - Every Antigravity chat acts as the one member of the pinned conversation.
-- After that identity is retired, a new chat gets `member_retired` from TeamUp tools such as `teamup_register`, `teamup_binding_status` and `teamup_release_binding`. Reloading MCP does not help, and a retired conversation never registers again. `teamup_retire_identity` still succeeds and repeats the retirement receipt.
+- After that identity is retired, a new chat gets `member_retired` from TeamUp tools such as `teamup_register`, `teamup_binding_status` and `teamup_release_binding`. Reloading MCP does not help, and a retired conversation never registers again. `teamup_retire_identity` still succeeds and repeats the retirement receipt, unless the Client is signed in through the Console as an account that does not own the retired identity; then it answers `member_retired` too.
 - Until the owner acts, the old conversation's session stays approved, its member stays bound, and mentions can still wake it.
 
 To clean up, follow these steps in order. Step 1 must come first: while the pin is still in an entry that uses an installation key, the next `teamup_register` from any chat enrolls a new member under the pinned conversation.

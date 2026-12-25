@@ -201,7 +201,7 @@ npm start
 旧版本让你在 `mcp_config.json` 里写入 `TEAMUP_ANTIGRAVITY_CONVERSATION`，并添加一个以对话 UUID 作为 `session_key` 的 `win-antigravity` 静态绑定。这样配置后：
 
 - 所有 Antigravity 对话都会以被固定的那个对话的成员身份行事。
-- 该身份退役之后，新对话调用 `teamup_register`、`teamup_binding_status`、`teamup_release_binding` 等 TeamUp 工具都会得到 `member_retired`。重载 MCP 没有用，已退役的对话也不能再次登记。`teamup_retire_identity` 仍会成功，并再次返回退役回执。
+- 该身份退役之后，新对话调用 `teamup_register`、`teamup_binding_status`、`teamup_release_binding` 等 TeamUp 工具都会得到 `member_retired`。重载 MCP 没有用，已退役的对话也不能再次登记。`teamup_retire_identity` 仍会成功，并再次返回退役回执；但如果 Client 是通过控制台登录的，而登录账号不是该退役身份的所有者，它同样会返回 `member_retired`。
 - 在所有者处理之前，旧对话的会话仍是已批准状态，成员仍然绑定着，`@` 也仍然可以唤醒它。
 
 请按顺序完成下面的清理步骤。第 1 步必须最先做：只要固定的对话还留在使用安装密钥的配置项里，任何对话下一次调用 `teamup_register` 都会在被固定的对话名下登记出一个新成员。
