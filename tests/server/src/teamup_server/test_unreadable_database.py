@@ -182,7 +182,8 @@ def test_an_offline_command_names_the_category_without_a_traceback_or_a_path(tmp
     assert state(database, guarded=GUARDED_SERVER) == before
 
 
-def test_a_file_that_is_not_a_database_keeps_the_wal_beside_it(tmp_path):
+def beside_a_wal(tmp_path, contents):
+    """A main file made by ``contents`` beside a WAL that holds a commit of a real database."""
     source = tmp_path / "source"
     source.mkdir()
     valid = valid_database(source)
@@ -192,13 +193,34 @@ def test_a_file_that_is_not_a_database_keeps_the_wal_beside_it(tmp_path):
         writer.execute("CREATE TABLE only_in_the_wal (x)")
         # The pair is copied while the writer is open, so the copy keeps its WAL.
         shutil.copyfile(f"{valid}-wal", f"{database}-wal")
-    database.write_bytes(text(b""))
+        database.write_bytes(contents(valid.read_bytes()))
+    assert Path(f"{database}-wal").stat().st_size > 32
+    return database
+
+
+def test_a_file_that_is_not_a_database_keeps_the_wal_beside_it(tmp_path):
+    database = beside_a_wal(tmp_path, text)
     wal = Path(f"{database}-wal").read_bytes()
-    assert len(wal) > 32
 
     assert refusal(database, None) == "database_unreadable"
     assert database.read_bytes() == text(b"")
     assert Path(f"{database}-wal").read_bytes() == wal
+
+
+def test_sqlite_may_merge_the_wal_into_a_wrong_file_of_database_size(tmp_path):
+    def padded(valid):
+        return (text(valid) * (len(valid) // len(text(valid)) + 1))[: len(valid)]
+
+    database = beside_a_wal(tmp_path, padded)
+    before = database.read_bytes(), Path(f"{database}-wal").read_bytes()
+
+    assert refusal(database, None) == "database_unreadable"
+    if os.path.exists(f"{database}-wal"):
+        assert (database.read_bytes(), Path(f"{database}-wal").read_bytes()) == before
+    else:
+        # SQLite read the header from the WAL and checkpointed at the close: the
+        # WAL is gone because its commit is in the main file, not because it was dropped.
+        assert b"CREATE TABLE only_in_the_wal" in database.read_bytes()
 
 
 def test_what_sqlite_cannot_open_or_remove_is_unreadable(tmp_path):
