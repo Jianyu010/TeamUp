@@ -950,9 +950,8 @@ from the exact Console origin. The bridge always answers HTTP 200:
   host with a percent-encoded character or a space (`a%40b`, `a b`). One form is looser: a host with non-ASCII letters is
   passed through as the Client wrote it, without normalization.
 - `reason` is present only when `destination` is null:
-  `setup_required` (the profile does not exist yet; only the macOS host has
-  this state, and the WSL host answers `client_unavailable` until its Client
-  runs), `client_unavailable` (the
+  `setup_required` (the profile does not exist yet; the macOS and Windows WSL
+  hosts both report this state since #571), `client_unavailable` (the
   local Client could not be started or reached), `unauthorized` (a running
   Client answered HTTP 401 or 403: it no longer accepts this window's launch
   credential), `unsupported` (an older

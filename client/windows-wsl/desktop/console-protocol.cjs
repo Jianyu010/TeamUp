@@ -155,7 +155,7 @@ function createConsoleHandler(directory, getEndpoint, resetEndpoint = () => {}, 
     }
     // First run only (#571): report an absent profile. With a Client endpoint
     // the route stays unpublished, and a failed launch can be asked again.
-    if (settings && request.method === "GET" && target.pathname === "/api/connection" && !target.search) {
+    if (settings && request.method === "GET" && target.pathname === "/api/connection" && !request.url.includes("?")) {
       if (request.initiatorOrigin !== CONSOLE_ORIGIN) return failure(403, "forbidden");
       let endpoint;
       try { endpoint = await getEndpoint(); } catch { return failure(503, "unavailable"); }

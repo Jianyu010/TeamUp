@@ -338,6 +338,7 @@ test("an absent profile is reported as setup, and nothing is forwarded while it 
   assert.equal((await handle(consoleRequest("/api/connection", {method: "POST"}))).status, 404);
   assert.equal((await handle(consoleRequest("/api/connection/setup", {method: "POST"}))).status, 404);
   assert.equal((await connection("/api/connection?profile=other")).status, 404);
+  assert.equal((await connection("/api/connection?")).status, 404);
 
   // A failed launch can be asked again; it is not mistaken for "unmanaged".
   failing = true;
