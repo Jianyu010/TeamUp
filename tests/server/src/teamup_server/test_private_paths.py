@@ -8,6 +8,7 @@ import sys
 import time
 from contextlib import closing
 from pathlib import Path, PureWindowsPath
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -1304,6 +1305,38 @@ def test_restore_conversion_keeps_retained_staging_note(tmp_path, monkeypatch):
     ]
 
 
+FULL_RETRY = 16
+
+
+@pytest.fixture
+def retry_clock(monkeypatch):
+    """The time as ``private_paths`` sees it: only its own pauses pass it.
+
+    So a pause of the machine cannot end a retry early (#853). A retry that lasts
+    for the whole bound pauses ``FULL_RETRY`` times. One that never ends fails.
+    """
+    clock = SimpleNamespace(now=0.0, pauses=0, calls=0)
+
+    def monotonic():
+        clock.calls += 1
+        if clock.calls > 1000:
+            pytest.fail("the retry does not end")
+        return clock.now
+
+    def sleep(seconds):
+        clock.pauses += 1
+        clock.now += seconds
+        monotonic()
+
+    monkeypatch.setattr(
+        private_paths, "time", SimpleNamespace(monotonic=monotonic, sleep=sleep)
+    )
+    # Powers of two, so that the pauses add up to the bound exactly.
+    monkeypatch.setattr(private_paths, "_SIDECAR_RETRY_PAUSE", 1 / 1024)
+    monkeypatch.setattr(private_paths, "SIDECAR_RETRY_SECONDS", FULL_RETRY / 1024)
+    return clock
+
+
 def _sidecar_storage(tmp_path):
     from teamup_server.private_paths import WindowsStorageGuard
 
@@ -1336,7 +1369,9 @@ def _denied_then_real(monkeypatch, sidecar, denials, *, on_denied=None):
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows sharing semantics")
-def test_sidecar_denied_while_being_deleted_keeps_storage_open(tmp_path, monkeypatch):
+def test_sidecar_denied_while_being_deleted_keeps_storage_open(
+    tmp_path, monkeypatch, retry_clock
+):
     """A sidecar that briefly refuses access does not close the storage (#630)."""
     storage, sidecar = _sidecar_storage(tmp_path)
     try:
@@ -1361,10 +1396,8 @@ def test_sidecar_that_vanishes_after_access_denied_is_skipped(tmp_path, monkeypa
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows sharing semantics")
-def test_sidecar_denied_past_the_bound_still_refuses(tmp_path, monkeypatch):
-    from teamup_server import private_paths
-
-    monkeypatch.setattr(private_paths, "SIDECAR_RETRY_SECONDS", 0.1)
+def test_sidecar_denied_past_the_bound_still_refuses(tmp_path, monkeypatch, retry_clock):
+    # The storage and its files are real; the refusals and the time are not.
     storage, sidecar = _sidecar_storage(tmp_path)
     try:
         calls = _denied_then_real(monkeypatch, sidecar, 10_000)
@@ -1372,7 +1405,7 @@ def test_sidecar_denied_past_the_bound_still_refuses(tmp_path, monkeypatch):
             storage.verify()
         assert failure.value.category == "private_path_type"
         assert "winerror=5" in failure.value.__notes__
-        assert 1 < len(calls) < 10_000
+        assert (len(calls), retry_clock.pauses) == (FULL_RETRY + 1, FULL_RETRY)
     finally:
         storage.close()
 
@@ -2715,17 +2748,15 @@ def test_the_entries_windows_gives_the_root_of_a_drive():
 
 
 # The bounded retry of a sidecar that refuses to open (#630, #634), with an
-# opener made up here: it runs on every platform.
+# opener and a clock made up here: it runs on every platform.
 INVALID = -1
 
 
-def _open_with(tmp_path, monkeypatch, errors, *, on_call=None, bound=5.0):
+def _open_with(tmp_path, monkeypatch, errors, *, on_call=None):
     """Open a sidecar that fails with each of ``errors`` in turn, then opens.
 
-    The outcome and the number of opens.
+    The outcome and the number of opens. The caller uses ``retry_clock``.
     """
-    monkeypatch.setattr(private_paths, "SIDECAR_RETRY_SECONDS", bound)
-    monkeypatch.setattr(private_paths, "_SIDECAR_RETRY_PAUSE", 0.001)
     sidecar = tmp_path / "teamup.sqlite3-journal"
     sidecar.write_bytes(b"journal")
     calls = []
@@ -2746,19 +2777,21 @@ def _open_with(tmp_path, monkeypatch, errors, *, on_call=None, bound=5.0):
     return outcome, len(calls)
 
 
-def test_a_sidecar_that_opens_is_opened_once(tmp_path, monkeypatch):
+def test_a_sidecar_that_opens_is_opened_once(tmp_path, monkeypatch, retry_clock):
     assert _open_with(tmp_path, monkeypatch, []) == (1234, 1)
 
 
 @pytest.mark.parametrize("denials", [1, 2, 7])
 def test_a_sidecar_that_is_denied_is_opened_again_until_it_opens(
-    tmp_path, monkeypatch, denials
+    tmp_path, monkeypatch, retry_clock, denials
 ):
     assert _open_with(tmp_path, monkeypatch, [5] * denials) == (1234, denials + 1)
 
 
 @pytest.mark.parametrize("error", [2, 3])
-def test_a_sidecar_that_windows_cannot_find_is_absent(tmp_path, monkeypatch, error):
+def test_a_sidecar_that_windows_cannot_find_is_absent(
+    tmp_path, monkeypatch, retry_clock, error
+):
     # The name is still there for lexists, and the error alone decides.
     outcome, calls = _open_with(tmp_path, monkeypatch, [5, 5, error])
     assert outcome is private_paths._SIDECAR_ABSENT and calls == 3
@@ -2766,7 +2799,7 @@ def test_a_sidecar_that_windows_cannot_find_is_absent(tmp_path, monkeypatch, err
 
 @pytest.mark.parametrize("error", [5, 32])
 def test_a_sidecar_whose_name_is_gone_after_a_failed_open_is_absent(
-    tmp_path, monkeypatch, error
+    tmp_path, monkeypatch, retry_clock, error
 ):
     outcome, calls = _open_with(
         tmp_path, monkeypatch, [error] * 9, on_call=lambda sidecar: sidecar.unlink()
@@ -2774,22 +2807,27 @@ def test_a_sidecar_whose_name_is_gone_after_a_failed_open_is_absent(
     assert outcome is private_paths._SIDECAR_ABSENT and calls == 1
 
 
-def test_a_sidecar_denied_for_longer_than_the_bound_is_refused(tmp_path, monkeypatch):
-    outcome, calls = _open_with(tmp_path, monkeypatch, [5] * 1_000_000, bound=0.05)
+def test_a_sidecar_denied_for_longer_than_the_bound_is_refused(
+    tmp_path, monkeypatch, retry_clock
+):
+    outcome, calls = _open_with(tmp_path, monkeypatch, [5] * 10_000)
     assert isinstance(outcome, PrivatePathError)
     assert outcome.category == "private_path_type"
     assert outcome.__notes__ == ["winerror=5"]
-    assert 1 < calls < 1_000_000
+    assert (calls, retry_clock.pauses) == (FULL_RETRY + 1, FULL_RETRY)
 
 
-def test_a_sidecar_is_not_opened_again_once_the_bound_has_passed(tmp_path, monkeypatch):
-    outcome, calls = _open_with(tmp_path, monkeypatch, [5] * 9, bound=0.0)
+def test_a_sidecar_is_not_opened_again_once_the_bound_has_passed(
+    tmp_path, monkeypatch, retry_clock
+):
+    monkeypatch.setattr(private_paths, "SIDECAR_RETRY_SECONDS", 0.0)
+    outcome, calls = _open_with(tmp_path, monkeypatch, [5] * 9)
     assert isinstance(outcome, PrivatePathError) and calls == 1
     assert outcome.__notes__ == ["winerror=5"]
 
 
 @pytest.mark.parametrize("error", [1, 4, 6, 32, 33, 87, 1920])
-def test_only_access_denied_is_tried_again(tmp_path, monkeypatch, error):
+def test_only_access_denied_is_tried_again(tmp_path, monkeypatch, retry_clock, error):
     # 32 is a sharing violation, which a sidecar opened with full sharing never
     # gets from SQLite; it and every other error refuse at once.
     outcome, calls = _open_with(tmp_path, monkeypatch, [error] * 9)
@@ -3254,6 +3292,9 @@ def test_a_real_sidecar_being_deleted_is_retried_until_it_is_gone(
     tmp_path, monkeypatch, request
 ):
     """No open is faked: the sidecar really is delete-pending (#634)."""
+    # The time is real too. A bound that no pause of the machine reaches (#853)
+    # costs nothing, because the retry ends when the name goes.
+    monkeypatch.setattr(private_paths, "SIDECAR_RETRY_SECONDS", 60.0)
     # What a plain delete of an open file leaves on this volume, for the record.
     probe = tmp_path / "probe"
     probe.write_bytes(b"probe")
