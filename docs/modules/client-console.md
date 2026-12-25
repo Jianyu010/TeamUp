@@ -881,8 +881,13 @@ older refusals are unchanged and are checked first:
   Workspace, or a Keychain restore). A destination edit also changes the
   profile's `remember_scope`, so the older guard refuses it first, exactly as
   before #573: nothing is sent, and the offline admission the caller presented
-  is forgotten. The Console then holds no Workspace, so the route and the next
-  sign-in follow the current profile. The same older guard covers a managed
+  is forgotten. What follows depends on which Workspace was held. A saved
+  Workspace opened offline after a restart was held only through that
+  admission, so the Console then holds no Workspace, and the route and the next
+  sign-in follow the current profile. A Workspace kept for re-authentication
+  is still held: the route keeps reporting its destination, and a typed
+  sign-in is still refused with nothing sent, until the profile names its
+  Server again or the app is restarted. The same older guard covers a managed
   profile whose transport changed.
 
 Two destinations that are both withheld (null) are not taken for the same
