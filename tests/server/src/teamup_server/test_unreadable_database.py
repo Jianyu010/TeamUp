@@ -61,6 +61,9 @@ class Guard:
         self.closed += 1
 
 
+# What the Windows ``tmp_path`` fixture plants beside the database.
+MARKER = {FIRST_SETUP_MARKER} if sys.platform == "win32" else set()
+
 # Whether a file's mode keeps this process from it: not on Windows, where a
 # mode is only the read-only flag, and not for root, whom no mode binds.
 MODES_BIND = sys.platform != "win32" and os.geteuid() != 0
@@ -401,6 +404,48 @@ def test_a_failing_migration_is_not_relabelled(tmp_path, monkeypatch, step, kind
 
     assert type(raised.value) is kind
     assert guard.closed == 1
+
+
+class Elsewhere(Guard):
+    """A guard that serves another path than the one requested, as it may."""
+
+    def __init__(self, path):
+        super().__init__()
+        self.path = path
+
+    def acquire(self, path, *, create):
+        return SimpleNamespace(path=self.path, verify=lambda: None, close=self.close)
+
+
+def test_a_guarded_path_that_is_not_a_regular_file_keeps_the_guarded_name(tmp_path):
+    served = tmp_path / "served"
+    if hasattr(os, "mkfifo"):
+        os.mkfifo(served)
+    else:
+        served.mkdir()
+    guard = Elsewhere(served)
+
+    with pytest.raises(CollaborationError) as refused:
+        Collaboration(tmp_path / "requested", {}, storage_guard=guard, allow_create=True)
+
+    assert refused.value.code == "private_path_database_unreadable"
+    assert guard.closed == 1
+    assert sorted(os.listdir(tmp_path)) == sorted({"served", *MARKER})
+
+
+def corrupt_in_a_migration(*_arguments):
+    raise coded(sqlite3.DatabaseError, "a message SQLite never wrote", sqlite3.SQLITE_CORRUPT)
+
+
+def test_a_mapped_result_code_inside_a_migration_names_the_category(tmp_path, monkeypatch):
+    guard = Guard()
+    database = valid_database(tmp_path)
+    monkeypatch.setattr(core, "initialize_room_changes", corrupt_in_a_migration)
+
+    assert refusal(database, guard) == "private_path_database_unreadable"
+    assert guard.closed == 1
+    monkeypatch.undo()
+    Collaboration(database, {}).close()
 
 
 def test_the_guard_is_closed_once_when_a_damaged_page_refuses_the_open(tmp_path):
