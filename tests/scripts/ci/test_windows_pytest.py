@@ -262,6 +262,32 @@ def test_the_windows_steps_use_the_shared_options_and_fit_the_job_limit():
     assert windows.count("        timeout-minutes: 5\n") == 8
 
 
+def test_the_coverage_job_reads_every_outcome_file_a_job_writes():
+    """A Linux file left out would weaken the comparison without any error."""
+    workflow = (ROOT / ".github/workflows/pr.yml").read_text(encoding="utf-8")
+    parts = re.split(r"\n  (?=[a-z][a-z0-9-]*:\n)", workflow.split("\njobs:\n", 1)[1])
+    jobs = {part.strip().split(":", 1)[0]: part for part in parts}
+    reader = jobs.pop("windows-coverage")
+    linux, windows = reader.split("--linux ", 1)[1].split("--windows ", 1)
+    needs = re.findall(r"needs: \[(.+)\]", reader)[0].split(", ")
+    written: dict[str, list[str]] = {"linux": [], "windows": []}
+    writers = []
+    for name, job in jobs.items():
+        files = re.findall(r"(?:--outcomes-file=|--out )results/(\S+\.jsonl)", job)
+        # However a job names its file, the plugin or the artifact gives it away.
+        assert bool(files) == ("pytest_outcomes" in job) == ("name: outcomes-" in job), name
+        if not files:
+            continue
+        writers.append(name)
+        (artifact,) = re.findall(r"name: (outcomes-\S+)\n          path: results/\*\.jsonl\n", job)
+        platform = "windows" if "runs-on: windows" in job else "linux"
+        written[platform] += [f"outcomes/{artifact}/{file}" for file in files]
+    assert sorted(needs) == sorted(writers)
+    assert len(written["linux"]) == 7
+    assert sorted(linux.replace("\\", " ").split()) == sorted(written["linux"])
+    assert sorted(windows.replace("\\", " ").split()) == sorted(written["windows"])
+
+
 def test_the_fast_drive_holds_a_private_folder_for_later_steps(tmp_path, monkeypatch, capsys):
     env = tmp_path / "env"
     monkeypatch.setenv("GITHUB_ENV", str(env))

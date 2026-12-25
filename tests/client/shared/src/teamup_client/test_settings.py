@@ -1,4 +1,6 @@
 import asyncio
+import io
+import json
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -482,3 +484,74 @@ def test_the_helper_reports_fixed_codes_for_setup_refusals(monkeypatch, capsys):
         monkeypatch.setattr(sys, "stdin", type("Input", (), {"buffer": io.BytesIO(json.dumps(request).encode())})())
         settings.main()
         assert json.loads(capsys.readouterr().out) == {"error": "profile_location_unusable"}
+
+
+FILE_FIELDS = {
+    "identity_file": ("ssh", {"host": "office", "remote_port": "8765"}),
+    "ca_file": ("https", {"url": "https://team.example"}),
+}
+
+
+def assert_file_unavailable(field, path, monkeypatch, capsys):
+    """The helper answers the fixed code for ``path`` and never probes."""
+    provider, values = FILE_FIELDS[field]
+    request = {"op": "test", "provider": provider, "values": {**values, field: str(path)}}
+    monkeypatch.setattr(sys, "argv", ["settings", "/trusted/ssh.py"])
+    monkeypatch.setattr(settings.os, "umask", lambda mask: mask)
+    monkeypatch.setattr(sys, "stdin", type("Input", (), {"buffer": io.BytesIO(json.dumps(request).encode())})())
+    with (
+        patch("teamup_client._server_settings._probe") as probe,
+        patch.object(SSHProvider, "open") as forward,
+    ):
+        settings.main()
+    assert json.loads(capsys.readouterr().out) == {"error": "file_unavailable"}
+    probe.assert_not_called()
+    forward.assert_not_called()
+
+
+@pytest.mark.parametrize("field", FILE_FIELDS)
+def test_the_helper_answers_file_unavailable_for_a_path_without_a_known_home(
+    field, unresolved_home, tmp_path, monkeypatch, capsys
+):
+    # A file that really has the typed name, below the working directory, is
+    # not what the person meant and is never used (#808).
+    typed = Path(unresolved_home + "/key")
+    monkeypatch.chdir(tmp_path)
+    typed.parent.mkdir()
+    typed.touch()
+    assert_file_unavailable(field, typed, monkeypatch, capsys)
+
+
+@pytest.mark.parametrize("field", FILE_FIELDS)
+def test_the_helper_answers_file_unavailable_for_a_home_name_that_cannot_be_encoded(field, monkeypatch, capsys):
+    # JSON can carry half a surrogate pair. POSIX raises UnicodeEncodeError
+    # while it looks this user up (#808).
+    assert_file_unavailable(field, "~\ud800/key", monkeypatch, capsys)
+
+
+@pytest.mark.parametrize("field", FILE_FIELDS)
+def test_the_helper_answers_file_unavailable_for_a_name_that_is_too_long(field, tmp_path, monkeypatch, capsys):
+    assert_file_unavailable(field, tmp_path / ("k" * 1000), monkeypatch, capsys)
+
+
+@pytest.mark.parametrize("field", FILE_FIELDS)
+def test_the_helper_answers_file_unavailable_below_a_folder_it_cannot_search(field, tmp_path, monkeypatch, capsys):
+    # The file does not exist, so the answer is also right where mode 0 stops
+    # nobody (Windows, root). Elsewhere the check itself is refused.
+    folder = tmp_path / "locked"
+    folder.mkdir()
+    folder.chmod(0)
+    try:
+        assert_file_unavailable(field, folder / "key", monkeypatch, capsys)
+    finally:
+        folder.chmod(0o700)
+
+
+def test_a_key_or_certificate_path_still_expands_the_home_directory(tmp_path, monkeypatch):
+    for name in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(name, str(tmp_path))
+    (tmp_path / "ca.pem").touch()
+    values = {"url": "https://team.example", "ca_file": "~/ca.pem"}
+    with patch("teamup_client._server_settings._probe") as probe:
+        assert call("test", "https", values=values) == {"state": "ready"}
+    probe.assert_awaited_once_with("https://team.example", str(tmp_path / "ca.pem"))
