@@ -32,7 +32,7 @@ LAN 上用 `--host` 绑定内网地址，并提供 `--tls-cert` 和 `--tls-key`�
 ## 启动 Client
 
 1. 创建一个仅自己可访问的运行目录，权限为 `0700`。在目录下创建权限为 `0600` 的 Client JSON 配置。
-2. 每个 Claude Code 安装运行一次 `uv run --no-sync teamup-client init-install claude-code-local`，把生成的 JSON 片段加入 `installs`。固定脚本或专用会话可以用 `init-binding` 生成单独的静态绑定。
+2. 每个 Claude Code 安装运行一次 `uv run --no-sync teamup-client init-install claude-code-local`，把生成的 JSON 片段加入 `installs`。固定脚本或专用会话可以用 `init-binding` 生成单独的静态绑定。只要还在使用某个安装的会话，就请保留它的 `installs` 条目。删除或改名，或在缺少该条目时启动过一次 Client，都会使其会话的批准失效并释放对应成员，Client 会向标准错误输出写入一条警告。重新加回条目后，需要逐个重新批准会话。[移除安装的规则（英文）](mcp-client-v1.md#session-attachment)
 3. 启动 `uv run --no-sync teamup-client serve --config /private/path/client.json`。
 
 在 macOS 上，允许的私聊消息默认使用系统通知。若要为房间 @ 提及启用桌面提醒，或改用其他通知命令，可在 Client 配置中设置 `notify_command`。定向 @ 可主动查收，自动提交给会话需要会话接入和主人设置的唤醒许可。详见 [MCP–Client v1](mcp-client-v1.md#wake-delivery)。

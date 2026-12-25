@@ -32,7 +32,7 @@ For a LAN trial, use `--host` to bind to a private network address. Supply `--tl
 ## Start the Client
 
 1. Create a private runtime directory with mode `0700`. Create a Client JSON configuration in that directory with mode `0600`.
-2. Run `uv run --no-sync teamup-client init-install claude-code-local` once for each Claude Code installation. Add the generated JSON entry to `installs`. Use `init-binding` for a static binding for a script or dedicated session.
+2. Run `uv run --no-sync teamup-client init-install claude-code-local` once for each Claude Code installation. Add the generated JSON entry to `installs`. Use `init-binding` for a static binding for a script or dedicated session. Keep each `installs` entry for as long as you use its sessions. Removing or renaming it, or starting the Client once without it, ends the approval of its sessions and releases their members, and the Client writes a warning to its standard error. After adding the entry back, approve each session again. [Removed installations](mcp-client-v1.md#session-attachment)
 3. Start the Client with `uv run --no-sync teamup-client serve --config /private/path/client.json`.
 
 On macOS, allowed direct messages use the system notifier by default. Set `notify_command` in the Client configuration to enable desktop alerts for room mentions or to select a different notifier. Sessions can check for directed @mentions on demand. Automatic delivery to a session requires session onboarding and wake permission from its owner. See [MCP–Client v1](mcp-client-v1.md#wake-delivery).
