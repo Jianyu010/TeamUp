@@ -32,6 +32,7 @@
 | [Room tasks v1](room-tasks.md) | Room tasks, participants, progress, and stall tracking |
 | [Client console reads proposal](client-console-read-proposal.md) | Contract scope for room metadata, the public directory, and member presence, plus remaining proposals for the board and DM list |
 | [Maintenance Console](maintenance-console.md) | Operator grants, system metrics, room load, and redacted events |
+| [Server health](server-health.md) | What the Server logs when a maintenance pass or a write turn is slow or stuck |
 | [Planned Server maintenance notices](server-maintenance-notices.md) | Host-local publication, account-scoped reads, restart outcomes and expiry |
 | [Admin Console](admin-console.md) | Authenticated console navigation and account administration |
 | [Focused rooms](focused-rooms.md) | Room invitations, child leases and transferable leadership |
