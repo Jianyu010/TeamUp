@@ -15,10 +15,12 @@ from __future__ import annotations
 from pathlib import Path
 from uuid import uuid4
 
+import httpx
 import pytest
 
 from tests.server.src.teamup_server.visibility_sweep import (
     OTHER_ROUTES,
+    _same,
     furnish,
     lists,
     operator_routes,
@@ -69,6 +71,42 @@ def test_every_published_route_is_covered_or_declared() -> None:
         "Say in OTHER_ROUTES what each route has to do with rooms, and probe it if it takes one. "
         f"Missing: {sorted(other - set(declared))}; stale: {sorted(set(declared) - other)}"
     )
+
+
+class _Answers:
+    """Stands in for a World whose Server gives ``reply(sent_id)``."""
+
+    def __init__(self, reply) -> None:
+        self.reply = reply
+
+    def written(self) -> list[str]:
+        return []
+
+    def send(self, method: str, path: str, **options) -> httpx.Response:
+        body, headers = self.reply(path.rsplit("/", 1)[1])
+        return httpx.Response(404, text=body, headers=headers)
+
+
+@pytest.mark.parametrize("reply", [
+    lambda sent: ("gone", {}),
+    lambda sent: (f'{{"event_id":{sent},"limit":1}}', {"x-page": "1"}),  # of unequal length
+    lambda sent: (f"event {sent} of 1", {"location": f"/v1/inbox/{sent}", "x-size": "111"}),
+], ids=["no ID", "echoed in JSON", "echoed in a header"])
+def test_an_echoed_short_id_is_not_taken_for_a_difference(reply) -> None:
+    _same(_Answers(reply), "t", "GET", lambda v: f"/x/{v}", None, (str(2**40), "1"))
+
+
+@pytest.mark.parametrize("reply", [
+    lambda sent: ('{"count":2}' if sent == "1" else '{"count":0}', {}),
+    lambda sent: ("gone", {"x-size": "101" if sent == "1" else "100"}),
+    lambda sent: ("gone", {"x-room": "1"} if sent == "1" else {}),
+    lambda sent: ("gone", {"x-event": "1" if sent == "1" else "none"}),
+    lambda sent: ('{"a":1,"b":2}' if sent == "1" else '{"b":2,"a":1}', {}),
+    lambda sent: ("gone " if sent == "1" else "gone", {}),
+], ids=["number in the body", "number in a header", "a header more", "ID in a header", "order", "length"])
+def test_a_real_difference_for_a_short_id_is_found(reply) -> None:
+    with pytest.raises(AssertionError):
+        _same(_Answers(reply), "t", "GET", lambda v: f"/x/{v}", None, (str(2**40), "1"))
 
 
 def test_never_listed_account_cannot_tell_a_hidden_room_from_a_missing_one(cast) -> None:

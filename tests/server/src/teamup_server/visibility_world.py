@@ -603,6 +603,23 @@ class HiddenRoomModel:
         self.world.ack(self.side, self.child_id)
         return "child created"
 
+    def child_by(self, rng: random.Random) -> str:
+        """A member of a granted account creates a child of its own, and archives it."""
+        member = rng.choice([m for m in self.members if m.member_id in self.inside])
+        username = member.account.username
+        response = self.world.post(
+            member, f"/v1/rooms/{self.room_id}/children",
+            {"name": f"{member.name}'s room", "client_request_id": str(uuid4())},
+        )
+        held_out = username in self.fenced and username not in self.trusted
+        assert response.status_code == (403 if held_out else 200), (username, response.text, self.history)
+        if not held_out:
+            child_id = response.json()["room_id"]
+            self.world.ack(member, child_id)
+            self.world.ok(member, "POST", f"/v1/rooms/{child_id}/archive")
+            self.archived[child_id] = {member.member_id}
+        return f"child by {member.name} -> {response.status_code}"
+
     def trust_in_child(self, rng: random.Random) -> str:
         candidates = sorted(self.listed - self.child_trusted)
         if self.child_id is None or not candidates:
@@ -968,6 +985,15 @@ REVIVAL_HISTORIES = {
         *_CHILD_WITH_EVERYBODY, ("lose_child", ""), ("remove", "dave"), ("readmit", "dave"),
         ("revive_lost_child_by_removed", "dave"),
         ("restart", ""), ("remove", "dave"), ("revoke", "dave"),
+    ),
+    # Readmitted by an agent, dave leads no new child until a human lifts the fence.
+    "child created by a removed account": (
+        ("grant_by_agent", "dave"), ("join", "dave"), ("child_by", "dave"),
+        ("remove", "dave"), ("readmit", "dave"), ("child_by", "dave"),  # held out
+        ("restart", ""), ("grant_by_agent", "dave"), ("child_by", "dave"),  # still
+        ("grant_by_human", "dave"), ("child_by", "dave"),
+        ("remove", "dave"), ("readmit", "dave"), ("child_by", "dave"),  # again
+        ("remove", "dave"), ("revoke", "dave"),
     ),
     # A revoke keeps the fence: an agent lists the account again and it stays held out.
     "revoke of a fenced account": (
