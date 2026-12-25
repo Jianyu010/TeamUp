@@ -563,3 +563,119 @@ def test_the_answer_does_not_depend_on_line_endings_or_the_platform(tmp_path, mo
         if not errors
     ]
     assert len(read) == 2 and read[0] == read[1] and len(read[0]) > 10
+
+
+def test_a_here_document_or_an_expression_beside_a_test_command_is_an_error(tmp_path):
+    files = ["tests/server/test_a.py", "tests/web/a.test.cjs"]
+    for script, problem in (
+        ("python - <<'PY'\nprint('pytest tests/server')\nPY\n", "a here-document in a step"),
+        ("cat <<-EOF > notes\nEOF\npytest tests/server\n", "a here-document in a step"),
+        ("pytest tests/server ${{ matrix.more }}\n", "cannot tell what `pytest tests/server ${{"),
+        ("node --test tests/web ${{ inputs.only }}\n", "cannot tell what `node --test tests/web"),
+    ):
+        issue, *rest = _problems(tmp_path, files, _job(script))
+        assert issue.startswith(f"pr.yml job only: {problem}"), issue
+        assert rest == _unrun(files)
+    # Neither is an error where no test runner is named, and a here-string is neither.
+    quiet = _job("cat <<EOF > notes\n${{ github.sha }}\nEOF\n") + (
+        "      - run: pytest tests/server <<< ignored\n      - run: node --test tests/web\n"
+    )
+    assert _problems(tmp_path, files, quiet) == []
+
+
+@pytest.mark.parametrize("option", sorted(unrun_tests.DRY))
+def test_a_pytest_command_that_runs_no_test_does_not_count(tmp_path, option):
+    files = ["tests/server/test_a.py"]
+    assert _problems(tmp_path, files, _job(f"pytest tests/server {option}")) == _unrun(files)
+    assert _problems(tmp_path, files, _job(f"pytest {option} -q tests/server")) == _unrun(files)
+
+
+def test_a_wildcard_stays_within_one_path_segment(tmp_path):
+    run = [
+        "tests/brand/x.test.cjs", "tests/a/unit/test_x.py", "tests/a/unit/deep/test_y.py",
+        "tests/members/test_member_a.py",
+    ]
+    unrun = [
+        "tests/brand/deep/in/y.test.cjs",  # the shell's * does not cross a /
+        "tests/a/b/unit/test_z.py",
+        "tests/members/deep/test_member_b.py",
+        "tests/brand/x.test.mjs",
+    ]
+    workflow = _job(
+        "node --test tests/brand/*.test.cjs\npytest tests/*/unit tests/members/test_member_*.py\n"
+    )
+    assert _problems(tmp_path, [*run, *unrun], workflow) == _unrun(unrun)
+
+
+def test_a_workflow_value_written_below_the_jobs_applies_to_every_job(tmp_path):
+    workflow = (
+        "on: push\n\njobs:\n"
+        "  first:\n    steps:\n      - run: pytest tests/server\n"
+        "  second:\n    steps:\n      - run: pytest tests/client\n"
+        "env:\n  PYTEST_ADDOPTS: '-m \"not macos\"'\n"
+    )
+    root = _repository(tmp_path, [], workflow=workflow)
+    marked = "import pytest\npytestmark = pytest.mark.macos\ndef test_a(): pass\n"
+    files = ["tests/client/test_mac.py", "tests/server/test_mac.py"]
+    for file in files:
+        _file(root, file, marked)
+    assert unrun_tests.problems(root) == _unrun(files)
+
+
+def test_only_a_run_key_of_the_step_itself_is_a_script(tmp_path):
+    files = ["tests/action/test_a.py", "tests/input/test_b.py", "tests/nested/test_c.py"]
+    workflow = _job("pytest tests/server") + (
+        "      - uses: some/action@v1\n        with:\n          run: pytest tests/action\n"
+        "      - uses: some/other@v1\n        run: pytest tests/input\n"
+        "      - name: Not a script\n        env:\n          run: pytest tests/nested\n"
+    )
+    assert _problems(tmp_path, ["tests/server/test_a.py", *files], workflow) == _unrun(files)
+
+
+def test_a_command_is_read_across_continued_lines_and_without_its_redirections(tmp_path):
+    assert unrun_tests._shell("pytest \\\n  tests/a # not tests/b\necho 'x # y'; ls") == [
+        "pytest    tests/a ", "echo 'x # y'", " ls",
+    ]
+    unrun = [
+        "tests/cc/test_a.py",  # the value of an option on the line before
+        "tests/out/test_b.py", "tests/err/test_c.py", "tests/in/test_d.py",
+        "tests/log/a.test.cjs",
+    ]
+    workflow = _job(
+        "pytest tests/server --confcutdir \\\n  tests/cc \\\n  tests/plain > tests/out 2> tests/err"
+        " <tests/in >>tests/out\n"
+        "node --test \\\n  tests/web 2> tests/log\n"
+    )
+    run = ["tests/server/test_a.py", "tests/plain/test_p.py", "tests/web/a.test.cjs"]
+    assert _problems(tmp_path, [*run, *unrun], workflow) == _unrun(unrun)
+
+
+def test_a_variable_is_read_only_from_the_commands_that_list_files(tmp_path):
+    unrun = [
+        "tests/grepped/a.test.cjs", "tests/sorted/b.test.cjs", "tests/pruned/c.test.cjs",
+        "tests/named/d.test.cjs", "tests/format/e.test.cjs",
+    ]
+    workflow = _job(
+        "mapfile -t files < <(\n"
+        "  find tests/web -path tests/pruned -prune -o -name tests/named -print\n"
+        "  grep -rl describe tests/grepped\n"
+        "  sort tests/sorted\n"
+        "  printf tests/format tests/dash\n"
+        "  ls -1 tests/listed\n"
+        ")\n"
+        'node --test "${files[@]}"\n'
+    )
+    run = ["tests/web/a.test.cjs", "tests/dash/b.test.cjs", "tests/listed/c.test.cjs"]
+    assert _problems(tmp_path, [*run, *unrun], workflow) == _unrun(unrun)
+
+
+def test_the_local_check_passes_each_deselected_node_as_one_argument(tmp_path, monkeypatch):
+    node = f"{check.WINDOWS_OPS[0]}::test_a[one two ; three]"
+    _file(tmp_path, ".github/ci/policy.json", json.dumps(
+        {"windows_exclusions": {"pytest": {node: "no-equivalent: x", "tests/other.py::t": "x"}}}
+    ))
+    monkeypatch.setattr(check, "ROOT", tmp_path)
+    assert check.commands(True, "win32")[4] == [
+        "pytest", "-q", "-m", "not macos", "tests/integration", "tests/plugin/mcp",
+        *check.WINDOWS_OPS, f"--deselect={node}",
+    ]

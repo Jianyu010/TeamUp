@@ -65,6 +65,8 @@ _VALUE = re.compile(
     r"""\s*PYTEST_ADDOPTS:\s+(?:'((?:[^']|'')*)'|"((?:[^"\\]|\\.)*)"|([^\s'"|>#][^#]*?))"""
     r"""(?:\s+\#.*)?\s*"""
 )
+_HEREDOC = re.compile(r"(?<!<)<<-?\s*['\"\\]?\w")
+_RUNNER = re.compile(r"(?<![\w.])pytest(?!\w)|node\s+--test")
 _ASSIGN = re.compile(r"[A-Za-z_]\w*=(?!\().*", re.DOTALL)
 _REDIRECT = re.compile(r"\d*(?:&>>?|>>?|<<?)")
 _VARIABLE = re.compile(r"\$\{?(\w+)(?:\[[@*]\])?\}?")
@@ -81,7 +83,10 @@ FLAGS = {
     "--disable-warnings", "--runxfail", "--stepwise", "--sw",
 }
 # Options with which pytest runs no test.
-DRY = {"--collect-only", "--co", "--fixtures", "--markers", "--setup-plan", "--help", "--version"}
+DRY = {
+    "--collect-only", "--co", "--setup-only", "--setup-plan", "--fixtures", "--funcargs",
+    "--fixtures-per-test", "--markers", "--help", "-h", "--version", "-V",
+}
 _SHORT_FLAGS = re.compile(r"-(?:[qvxsl]+|r\w+)")
 # node options that take no value; the rule for the others is the one above.
 NODE_FLAGS = {"--test", "--test-only", "--watch"}
@@ -97,9 +102,11 @@ def _under(file: str, path: str) -> bool:
 
 
 def _matches(file: str, path: str) -> bool:
-    if any(char in path for char in "*?["):
-        return fnmatch.fnmatchcase(file, path)
-    return _under(file, path)
+    """Whether ``file`` is ``path`` or below it; a wildcard stays within one path segment."""
+    parts, wanted = file.split("/"), path.split("/")
+    return len(parts) >= len(wanted) and all(
+        fnmatch.fnmatchcase(part, pattern) for part, pattern in zip(parts, wanted, strict=False)
+    )
 
 
 def _ignored(file: str, is_glob: bool, value: str) -> bool:
@@ -318,6 +325,8 @@ def _pytest(arguments: list[str], suites: set[str]) -> Run | None:
                     )
                 ignored.append((name == "--ignore-glob", text))
         elif word.startswith("-") and len(word) > 1:
+            if word in DRY:
+                return None
             if _SHORT_FLAGS.fullmatch(word):
                 continue
             text = word[2:] or value(word in ("-m", "-k", "-p", "-o", "-c", "-W", "-n", "-r"))
@@ -383,11 +392,19 @@ def _addopts(lines: list[str]) -> list[str] | None:
 def _step(step: str) -> tuple[str | None, list[str]]:
     """A step's shell script, or None when it has none, and the step's other lines."""
     lines = step.split("\n")
+    keys = min(
+        (len(line) - len(line.lstrip()) for line in lines[1:] if line.strip()), default=0
+    )
+    if any(
+        re.match(r"\s*uses:", line) and (not number or len(line) - len(line.lstrip()) == keys)
+        for number, line in enumerate(lines)
+    ):
+        return None, lines
     for number, line in enumerate(lines):
-        match = re.match(r"\s*run:(?:\s+(.*))?$", line)
-        if not match:
+        match = re.match(r"(\s*)run:(?:\s+(.*))?$", line)
+        if not match or (number and len(match.group(1)) != keys):
             continue
-        inline = (match.group(1) or "").strip()
+        inline = (match.group(2) or "").strip()
         if inline and inline[0] not in "|>":
             return inline, lines[:number] + lines[number + 1 :]
         body = lines[number + 1 :]
@@ -405,14 +422,28 @@ def _step(step: str) -> tuple[str | None, list[str]]:
     return None, lines
 
 
+def _literal(words: list[str], command: str) -> None:
+    if any("${{" in word for word in words):
+        raise Unreadable(
+            f"cannot tell what `{command.strip()}` runs; "
+            "write its arguments out, without a ${{ }} expression"
+        )
+
+
 def _commands(script: str, suites: set[str], addopts: list[str]) -> list[Run]:
     """The test runs in one step's script."""
     text = _shell(script, split=False)[0]
-    found, understood = [], 0
+    if _HEREDOC.search(text) and _RUNNER.search(text):
+        raise Unreadable(
+            "a here-document in a step that names a test runner; "
+            "run the tests in a step of their own"
+        )
+    found: list[Run] = []
+    understood = 0
     for command in _shell(script):
         words = _words(command)
         if words is None:
-            if re.search(r"(?<![\w.])pytest(?!\w)|node\s+--test", command):
+            if _RUNNER.search(command):
                 raise Unreadable(f"cannot read the quoting of `{command.strip()}`")
             continue
         while words and words[0] in KEYWORDS:
@@ -426,6 +457,7 @@ def _commands(script: str, suites: set[str], addopts: list[str]) -> list[Run]:
         if not words or words[0] in INERT:
             continue
         if words[0] == "node" and "--test" in words:
+            _literal(words, command)
             found.append(_node(words[1:], text))
         runner = next(
             (at for at, word in enumerate(words) if word.rsplit("/", 1)[-1] == "pytest"), None
@@ -440,6 +472,7 @@ def _commands(script: str, suites: set[str], addopts: list[str]) -> list[Run]:
                 f"cannot tell whether `{command.strip()}` runs pytest; "
                 "start the command with pytest, python -m pytest or uv run"
             )
+        _literal(words, command)
         run = _pytest([*options, *words[runner + 1 :]], suites)
         if run:
             found.append(run)
@@ -465,6 +498,9 @@ def scan(workflow: str) -> tuple[list[Run], list[str]]:
     """
     text = _uncommented(workflow)
     head, jobs, body = text.partition("\njobs:\n")
+    below = re.search(r"^\S", body, re.MULTILINE)
+    if jobs and below:
+        head, body = head + "\n" + body[below.start() :], body[: below.start()]
     found: list[Run] = []
     errors: list[str] = []
     try:
