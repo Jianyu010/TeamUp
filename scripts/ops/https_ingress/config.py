@@ -101,7 +101,13 @@ def _port(values, name, default=None) -> int:
             raise ConfigError(f"{name} is required.")
         return default
     value = values[name]
-    if not value.isascii() or not value.isdigit() or not 1 <= int(value) <= 65535:
+    # The length is checked first: int() refuses very long digit strings.
+    if (
+        not value.isascii()
+        or not value.isdigit()
+        or len(value) > 5
+        or not 1 <= int(value) <= 65535
+    ):
         raise ConfigError(f"{name} must be a port number from 1 to 65535.")
     return int(value)
 

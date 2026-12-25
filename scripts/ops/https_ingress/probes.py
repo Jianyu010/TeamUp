@@ -138,7 +138,7 @@ def _version_body(status: int, body: bytes):
         return False, None
     try:
         data = json.loads(body)
-    except ValueError:
+    except (ValueError, RecursionError):
         return False, None
     if not isinstance(data, dict) or "version" not in data:
         return False, None

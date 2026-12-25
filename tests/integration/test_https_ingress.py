@@ -286,6 +286,10 @@ def test_output_and_state_hold_no_key_material_paths_or_peer_addresses(
         ({"TEAMUP_HTTPS_HOST": "10.0.0.5"}, "must be a DNS name"),
         ({"TEAMUP_HTTPS_PORT": "0"}, "TEAMUP_HTTPS_PORT must be a port number"),
         ({"TEAMUP_HTTPS_PORT": ""}, "TEAMUP_HTTPS_PORT is set but empty"),
+        ({"TEAMUP_HTTPS_PORT": "65536"}, "TEAMUP_HTTPS_PORT must be a port number"),
+        ({"TEAMUP_HTTPS_PORT": "4" * 5000}, "TEAMUP_HTTPS_PORT must be a port number"),
+        ({"TEAMUP_HTTPS_PUBLIC_PORT": "4" * 5000}, "TEAMUP_HTTPS_PUBLIC_PORT must be a port"),
+        ({"TEAMUP_UPSTREAM_PORT": "4" * 5000}, "TEAMUP_UPSTREAM_PORT must be a port number"),
         ({"TEAMUP_HTTPS_BIND": ""}, "TEAMUP_HTTPS_BIND is set but empty"),
         ({"TEAMUP_HTTPS_BIND": "0.0.0.0"}, "not all interfaces"),
         ({"TEAMUP_HTTPS_BIND": "::"}, "not all interfaces"),
@@ -615,11 +619,14 @@ def test_backend_failures_are_reported_apart_from_the_listener(deployment, capsy
         _, down = deployment.report(capsys)
         with backend(b"not teamup") as stranger:
             _, foreign = deployment.write(TEAMUP_UPSTREAM_PORT=stranger).report(capsys)
+        with backend(b"[" * 2000 + b"]" * 2000) as nested:
+            _, deep = deployment.write(TEAMUP_UPSTREAM_PORT=nested).report(capsys)
 
     assert stage_codes(down)["backend"] == "backend_unreachable"
     assert down["stages"]["listener"]["result"] == "ok"
     assert down["stages"]["route"]["result"] == "skipped"
     assert stage_codes(foreign)["backend"] == "backend_not_teamup"
+    assert stage_codes(deep)["backend"] == "backend_not_teamup"
 
 
 @private_key
