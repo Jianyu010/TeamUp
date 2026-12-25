@@ -11,6 +11,7 @@
 | [Server update worker](server-update-worker.md) | Trusted release artifacts, the local job interface, staged deployment, and recovery |
 | [macOS Client package](macos-client-package.md) | Client-only artifact, runtime entry points, and profile-preserving updates |
 | [Optional direct HTTPS](team-https.md) | Optional deployment with Caddy TLS termination, stable DNS, certificate pairing, and source distribution |
+| [HTTPS ingress readiness](https-ingress-readiness.md) | Contract for the single ingress configuration, the operator readiness command, and external sign-in evidence |
 | [v1 quickstart](quickstart.md) | Server, Client, and MCP setup and two-session acceptance checks |
 | [Client communication interfaces](communication.md) | Bound send, inbox reads, change signals and acknowledgment semantics |
 | [Client–Server v1](client-server-v1.md) | HTTPS, SSE, authentication, room membership and policies, heartbeats, directed notifications, and error semantics |
