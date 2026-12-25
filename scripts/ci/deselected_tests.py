@@ -60,9 +60,11 @@ def pytest_configure(config: Any) -> None:
         config.pluginmanager.register(_Recorder(path), "teamup-selection-recorder")
 
 
-def commands(root: Path, runs: list[unrun_tests.Run]) -> list[tuple[list[str], str]]:
-    """The pytest arguments and TEAMUP_SCENARIOS value of each different selection."""
-    groups: dict[tuple[str, tuple[str, ...]], set[str]] = {}
+def commands(
+    root: Path, runs: list[unrun_tests.Run]
+) -> list[tuple[list[str], str, list[unrun_tests.Run]]]:
+    """The pytest arguments, TEAMUP_SCENARIOS value and runs of each different selection."""
+    groups: dict[tuple[str, tuple[str, ...]], list[unrun_tests.Run]] = {}
     for run in runs:
         if run.kind != unrun_tests.PYTHON or not run.paths:
             continue
@@ -72,15 +74,15 @@ def commands(root: Path, runs: list[unrun_tests.Run]) -> list[tuple[list[str], s
         if run.deselected:
             options += ["-m", " and ".join(f"not {name}" for name in sorted(run.deselected))]
         key = (",".join(sorted(run.suites)), (*options, *run.selection))
-        groups.setdefault(key, set()).update(run.paths)
+        groups.setdefault(key, []).append(run)
     found = []
-    for (suites, options), paths in sorted(groups.items()):
+    for (suites, options), alike in sorted(groups.items()):
         expanded: set[str] = set()
-        for path in paths:
+        for path in {path for run in alike for path in run.paths}:
             # As the shell does, a pattern that matches nothing stays, and pytest refuses it.
             files = [item.relative_to(root).as_posix() for item in root.glob(path)]
             expanded.update(files or [path])
-        found.append(([*options, *sorted(expanded)], suites))
+        found.append(([*options, *sorted(expanded)], suites, alike))
     return found
 
 
@@ -129,16 +131,25 @@ def problems(root: Path = ROOT, policy: Path | None = None) -> tuple[list[str], 
     if not isinstance(manual, dict):
         return ["manual_tests must map a path or node ID to the reason no job runs it"], set()
     runs, issues = unrun_tests.workflow_runs(root, data)
+    excluded = data.get("windows_exclusions", {}).get("pytest", {})
     selected: set[str] = set()
     deselected: set[str] = set()
-    for arguments, suites in commands(root, runs):
+    for arguments, suites, alike in commands(root, runs):
         try:
             chosen, left = collect(root, arguments, suites)
         except RuntimeError as error:
             issues.append(str(error))
             continue
-        selected |= chosen
-        deselected |= left
+        # The Windows jobs' plugin deselects the listed exclusions, so only a command without
+        # it selects them.
+        dropped = {
+            node for node in chosen.intersection(excluded)
+            if not any(
+                run.covers(node.split("::", 1)[0]) for run in alike if not run.excluding
+            )
+        }
+        selected |= chosen - dropped
+        deselected |= left | dropped
     if issues:  # what was not collected would look unlisted or stale
         return issues, set()
     if not selected:
