@@ -47,7 +47,12 @@ test('native startup enables shared Settings and retains legacy fragment behavio
   const html=readFileSync(join(__dirname,'../../../../client/shared/src/teamup_client/console/index.html'),'utf8');
   assert.match(main, /loadURL\(CONSOLE_URL\)/);
   assert.match(html, /<button\b[^>]*id="open-settings"[^>]*\bhidden\b/);
-  assert.match(html, /<button\b[^>]*id="setup-options"[^>]*\bhidden\b/);
+  // The first-run connection screen (#571) stays hidden unless a host reports
+  // the setup state, and the native shell publishes no connection route.
+  assert.match(html, /<section\b[^>]*id="connection-setup"[^>]*\bhidden\b/);
+  const native=readFileSync(join(__dirname,'../../../../client/windows/native-desktop/console-protocol.cjs'),'utf8');
+  assert.doesNotMatch(native, /\/api\/connection/);
+  assert.doesNotMatch(main, /reopen|setup_required/);
   const start=renderer.lastIndexOf('if (desktop || key) {');
   assert.ok(start >= 0);
   const startup=renderer.slice(start);

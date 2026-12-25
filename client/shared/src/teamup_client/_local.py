@@ -306,6 +306,47 @@ def lock_endpoint(path, *, remove_stale_socket):
         os.close(fd)
 
 
+def endpoint_in_use(path):
+    """Whether a live process holds the lock of the Client endpoint at ``path``.
+
+    A Client reads and parses its profile, then takes this lock and holds it
+    until it exits, signed in or not, so the lock answers for a Client that has
+    no socket yet.
+    Nothing is created or changed: a socket directory or lock file that does not
+    exist is not in use, and one that is not private raises ``LocalError``. A
+    lock file left by a process that has exited is not in use.
+
+    The operating system does not report the holder of this kind of lock, so
+    the function asks for the lock shared and without waiting, and gives it
+    back at once. Call it only while no Client can start on ``path``, as when
+    its profile does not exist: a Client must read its profile before it asks
+    for the lock, and one that asked in that instant would be refused.
+    """
+    try:
+        private_directory(path.parent)
+        fd = private_file(path.with_name(f"{path.name}.lock"))
+    except FileNotFoundError:
+        return False
+    try:
+        if sys.platform == "win32":
+            os.lseek(fd, 0, os.SEEK_SET)
+            try:
+                msvcrt.locking(fd, msvcrt.LK_NBRLCK, 1)
+            except OSError:
+                return True
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            return False
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
 async def open_endpoint(path, *, limit):
     """Connect to the local Client IPC endpoint and authenticate the transport."""
     private_directory(path.parent)

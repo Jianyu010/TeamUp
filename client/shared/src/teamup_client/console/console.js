@@ -1,5 +1,5 @@
 import {roomShareDialog} from "/console-room-share.mjs";
-import {startSettings} from "/console-settings.mjs";
+import {startSettings, startSetup} from "/console-settings.mjs";
 import {directMessages, dmAvailable} from "/console-dms.mjs";
 import {maintenanceNoticePanel} from "/console-maintenance-notice.mjs";
 import {destinationPanel} from "/console-destination.mjs";
@@ -2139,6 +2139,10 @@ function visiblePane() {
   return JSON.stringify([state.page, state.room, state.roomView, state.reader, state.actor, state.focusActor]);
 }
 
+// First-run connection screen (#571). Once a connection is saved the host
+// starts its Client, and the next refresh shows sign-in.
+const connectionSetup = startSetup({onConnected: () => refresh()});
+
 const connectionMessages = {
   host_verification_failed: "OpenSSH could not verify the host key. Check the verified host key with your team operator.",
   authentication_failed: "OpenSSH could not sign in. Check the SSH user and available key or SSH agent.",
@@ -2163,21 +2167,19 @@ async function connectionRequest(path, body) {
 function renderManagedConnection(snapshot) {
   managedConnection = snapshot;
   connectionUnsupported = snapshot.state === "unmanaged";
-  const setup = get("ssh-setup");
   const needsSetup = snapshot.state === "setup_required";
-  const openingSetup = needsSetup && setup.hidden;
-  setup.hidden = !needsSetup;
   const managed = ["ready", "connecting", "disconnected"].includes(snapshot.state);
   get("connection-disconnect").hidden = !managed || snapshot.intent !== "connected";
   get("connection-reconnect").hidden = !managed || snapshot.intent !== "disconnected";
   const message = connectionMessages[snapshot.error] ?? "";
   if (needsSetup) {
     clientStartup.hidden = true;
-    if (!changingConnection) get("ssh-setup-status").textContent = message;
     signIn.hidden = true;
     get("cached-view").hidden = true;
     setConnection("Setup required", false);
-    if (openingSetup) get("ssh-host").focus();
+    connectionSetup.show();
+  } else {
+    connectionSetup.hide();
   }
   const error = get("connection-error");
   error.textContent = needsSetup ? "" : message;
@@ -2186,30 +2188,6 @@ function renderManagedConnection(snapshot) {
     showConnection({...state.workspace, connection: "connecting"});
   }
 }
-
-get("ssh-setup-form").addEventListener("submit", async (event) => {
-  event.preventDefault();
-  if (changingConnection) return;
-  changingConnection = true;
-  const submit = get("ssh-connect");
-  const status = get("ssh-setup-status");
-  submit.disabled = true;
-  status.textContent = "Verifying SSH connection…";
-  try {
-    const snapshot = await connectionRequest("/api/connection/setup", {
-      host: get("ssh-host").value.trim(),
-      remote_port: get("ssh-port").valueAsNumber,
-    });
-    renderManagedConnection(snapshot);
-    status.textContent = connectionMessages[snapshot.error] ?? "";
-  } catch {
-    status.textContent = "TeamUp could not complete setup. Check the SSH settings and try again.";
-  } finally {
-    submit.disabled = false;
-    changingConnection = false;
-    if (managedConnection?.state !== "setup_required") void refresh();
-  }
-});
 
 async function changeConnection(intent) {
   if (changingConnection) return;

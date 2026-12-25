@@ -1,6 +1,6 @@
 const { app, BrowserWindow, dialog, protocol, safeStorage, session } = require("electron");
 const { join } = require("node:path");
-const { CONSOLE_URL, createConsoleHandler, parseConsoleEndpoint } = require("./console-protocol.cjs");
+const { CONSOLE_URL, createConsoleHandler, parseLaunch } = require("./console-protocol.cjs");
 const { launchConsole, runtimePath } = require("./launcher-command.cjs");
 
 const assetDirectory = app.isPackaged
@@ -35,7 +35,7 @@ async function prepareConsole() {
         : "Check the installed TeamUp Client runtime and try opening TeamUp again.";
     throw new Error(detail || "TeamUp could not start the local Client console.");
   }
-  return parseConsoleEndpoint(stdout);
+  return parseLaunch(stdout);
 }
 
 function resetEndpoint(stale) {
@@ -114,6 +114,8 @@ if (!app.requestSingleInstanceLock()) {
         launcher, windowsLauncher, sshProvider, settingsCommand: true,
       }), input),
       restart: () => { app.relaunch(); app.quit(); },
+      // First run published the selected profile: ask the launcher again.
+      reopen: () => { endpointPromise = null; },
     });
 
     if (process.platform === "win32") app.setAppUserModelId("org.teamup.desktop");

@@ -422,17 +422,23 @@ def _parse(path, data, *, load_trust=True):
     )
 
 
+def private_socket_directory(path):
+    """The private directory that holds the sockets of a desktop-created original profile."""
+    canonical_path = path.parent.resolve() / path.name
+    digest = hashlib.sha256(os.fsencode(canonical_path)).hexdigest()[:16]
+    directory = canonical_path.parent / f".teamup-{digest}"
+    if len(os.fsencode(directory / "client.sock")) >= 104 or ":" in str(directory):
+        raise ConfigError("Choose a shorter TeamUp profile path without colons")
+    return directory
+
+
 def managed_profile(path, host, port):
     try:
         settings = SSHSettings.parse({"host": host, "remote_port": port})
     except ValueError as error:
         raise ConfigError(str(error)) from None
-    canonical_path = path.parent.resolve() / path.name
-    digest = hashlib.sha256(os.fsencode(canonical_path)).hexdigest()[:16]
-    directory = canonical_path.parent / f".teamup-{digest}"
+    directory = private_socket_directory(path)
     socket_path = directory / "client.sock"
-    if len(os.fsencode(socket_path)) >= 104 or ":" in str(directory):
-        raise ConfigError("Choose a shorter TeamUp profile path without colons")
     return {
         "server_url": f"http://127.0.0.1:{settings.remote_port}",
         "socket_path": str(socket_path),
@@ -463,6 +469,24 @@ def create_connection_profile(path: Path, origin: str, ssh: dict | None = None, 
     if ca_file:
         data["ca_file"] = ca_file
     _parse(path, data)
+    _write_config(path, data, create=True)
+
+
+def create_original_profile(path: Path, origin: str, ssh: dict | None = None, ca_file=None):
+    """Publish the original profile on first run (#571). Never replace a file.
+
+    Every transport keeps its sockets in the private directory that
+    connection-setup already uses, because the profile's own directory may
+    be shared with other files and other users' read access.
+    """
+    directory = private_socket_directory(path)
+    data: dict = {"server_url": server_origin(origin), "socket_path": str(directory / "client.sock"), "bindings": []}
+    if ssh:
+        data.update(managed_ssh=ssh, server_socket=str(directory / "server.sock"))
+    if ca_file:
+        data["ca_file"] = ca_file
+    _parse(path, data)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     _write_config(path, data, create=True)
 
 
