@@ -15,11 +15,11 @@ def test_admin_capabilities_follow_current_grants_and_session_purpose(tmp_path):
         enrollment = auth(login_token(client, "alice", PASSWORD))
         console = auth(console_token(client, "alice", PASSWORD))
         path = "/v1/auth/capabilities"
-        assert client.get(path, headers=enrollment).json() == {"admin": False}
+        assert client.get(path, headers=enrollment).json() == {"admin": False, "room_visibility": True}
         assert client.get(path, headers=console).status_code == 401
         assert client.get(path, headers=auth(credential("agent"))).status_code == 401
         owner.grant_console_read("alice")
-        assert client.get(path, headers=enrollment).json() == {"admin": True}
+        assert client.get(path, headers=enrollment).json() == {"admin": True, "room_visibility": True}
         assert client.get("/v1/console/capabilities", headers=console).json() == {
             "maintenance": False,
             "accounts": False,
@@ -32,7 +32,7 @@ def test_admin_capabilities_follow_current_grants_and_session_purpose(tmp_path):
             "server_updates": False,
         }
         owner.revoke_console_read("alice")
-        assert client.get(path, headers=enrollment).json() == {"admin": False}
+        assert client.get(path, headers=enrollment).json() == {"admin": False, "room_visibility": True}
         assert (
             client.get("/v1/console/capabilities", headers=console).status_code == 403
         )

@@ -134,6 +134,8 @@ def test_schema_room_dependencies_are_covered_by_purge(tmp_path: Path) -> None:
         "room_share_owner_fences",
         "room_pool_proposals",
         "room_trusted_pool",
+        "room_visible_to",
+        "room_visible_to_fences",
         "room_leadership",
         "room_activity",
         "room_log",
