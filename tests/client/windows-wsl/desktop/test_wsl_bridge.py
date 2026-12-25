@@ -73,7 +73,7 @@ def test_bridge_rejects_missing_runtime_without_printing_a_launch_credential(tmp
         text=True,
         check=False,
     )
-    assert completed.returncode == 1
+    assert completed.returncode == 83
     assert completed.stdout == ""
     assert "Install the TeamUp Client runtime in WSL" in completed.stderr
 
@@ -129,14 +129,14 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 def test_bridge_rejects_a_path_with_an_unknown_home(tmp_path):
     # #812: the desktop's own defaults start with "~/", so a WSL user without
     # a home reaches this without setting anything.
-    def bridge(python=("-I",), **changed):
+    def bridge(python=("-I",), extra=None, **changed):
         paths = {"launcher": tmp_path / "launch.py", "runtime": tmp_path / "runtime",
                  "config": tmp_path / "client.json", "state-dir": tmp_path / "state",
                  "ssh-provider": tmp_path / "ssh.py", **changed}
         return subprocess.run(
             [sys.executable, *python, str(BRIDGE),
              *(part for name, value in paths.items() for part in (f"--{name}", str(value)))],
-            env=minimal_env(home=tmp_path), capture_output=True, text=True, check=False,
+            env=minimal_env(extra, home=tmp_path), capture_output=True, text=True, check=False,
             timeout=PROCESS_START_TIMEOUT,
         )
 
@@ -151,10 +151,15 @@ def test_bridge_rejects_a_path_with_an_unknown_home(tmp_path):
     for prefix, python in cases.items():
         for name in ("launcher", "runtime", "config", "state-dir", "ssh-provider"):
             result = bridge(python, **{name: prefix + "x"})
-            assert (result.returncode, result.stdout) == (1, ""), (prefix, name)
+            assert (result.returncode, result.stdout) == (82, ""), (prefix, name)
             assert result.stderr == (
-                "TeamUp runtime and profile paths must be absolute WSL paths.\n"
+                "TeamUp could not find the home directory of the WSL user, which holds its "
+                "runtime and profile. Create it, or use absolute WSL paths.\n"
             )
+
+    # #858: an account can name a home directory that was never created.
+    result = bridge(runtime="~/runtime", extra={"HOME": str(tmp_path / "never-created")})
+    assert (result.returncode, result.stdout) == (82, "")
 
     result = bridge(runtime="~/runtime", config="~/client.json")
     assert result.returncode == 0, result.stderr

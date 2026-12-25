@@ -35,8 +35,8 @@ async function start(t, name, platform, replacements, hold = null) {
   const main = resolve(__dirname, "../../../../client", name, "desktop/main.cjs");
   const directory = await mkdtemp(join(tmpdir(), "teamup-first-run-host-"));
   t.after(() => rm(directory, {recursive: true, force: true}));
-  const run = {directory, hold, launches: 0, published: false, now: 1_000_000, helper: [], restarts: 0, errors: []};
-  const launch = () => { run.launches++; if (run.fails) throw new Error("the launcher failed"); if (run.hold) return new Promise(done => run.hold.push(done)); return {stdout: run.published ? address : setupAnswer}; };
+  const run = {directory, hold, launches: 0, published: false, now: 1_000_000, helper: [], restarts: 0, errors: [], notices: [], pageEvents: {}};
+  const launch = () => { run.launches++; if (run.fails) throw run.fails === true ? new Error("the launcher failed") : run.fails; if (run.hold) return new Promise(done => run.hold.push(done)); return {stdout: run.published ? address : setupAnswer}; };
   const helper = async input => {
     run.helper.push(input.op);
     if (input.op === "describe") return {providers};
@@ -65,7 +65,11 @@ async function start(t, name, platform, replacements, hold = null) {
   const electron = {
     app,
     BrowserWindow: class extends EventEmitter {
-      webContents = {on() {}, setWindowOpenHandler() {}};
+      webContents = {
+        on(event, listener) { run.pageEvents[event] = listener; },
+        setWindowOpenHandler() {},
+        async executeJavaScriptInIsolatedWorld(_world, [{code}]) { run.notices.push(code); },
+      };
       show() {}
       isDestroyed() { return false; }
       async loadURL() { run.loaded = true; this.emit("ready-to-show"); }
@@ -190,8 +194,9 @@ async function lateAnswerIsIgnored(t, fails, name, platform, replacements) {
   const current = run.send("/api/connection");
   while (run.hold.length < 2) await new Promise(done => setImmediate(done));
   assert.equal(run.launches, 3);
-  run.hold[0](fails ? Promise.reject(new Error("the launcher failed")) : {stdout: setupAnswer});
+  run.hold[0](fails ? Promise.reject(Object.assign(new Error("the launcher failed"), {code: 82})) : {stdout: setupAnswer});
   assert.equal((await (await replaced).json()).state, fails ? "unavailable" : "setup_required");
+  assert.deepEqual(run.notices, []);
   run.hold[1]({stdout: address});
   assert.notEqual((await (await current).json()).state, "setup_required");
   run.now += 60000;
@@ -231,6 +236,56 @@ async function profileExistsAsksAgain(t, name, platform, replacements) {
   assert.equal(run.restarts, 0);
 }
 
+// Why the Client could not start (#858): the window shows the host's own text
+// for a reason the launcher reports, and nothing of what the launcher printed.
+async function failedLaunchNamesTheReason(t, name, platform, replacements) {
+  const run = await start(t, name, platform, replacements);
+  await run.send("/api/connection");
+  const printed = "/Users/alice/private <img src=x onerror=alert(1)>";
+  const attempt = async failure => {
+    run.now += 10000;
+    run.fails = failure && Object.assign(new Error(printed), {stdout: printed, stderr: printed, ...failure});
+    run.published = true;
+    const answer = await run.send("/api/workspace");
+    if (failure) assert.deepEqual(await answer.json(), {state: "client_startup_failed"});
+    await new Promise(done => setImmediate(done));
+    return run.notices.splice(0);
+  };
+  const expected = {81: /socket is too long/, 82: /home directory/, 83: /runtime is missing/};
+  for (const [code, text] of Object.entries(expected)) {
+    const notices = await attempt({code: Number(code)});
+    assert.equal(notices.length, 1);
+    assert.match(notices[0], text);
+    assert.ok(!notices[0].includes("alice") && !notices[0].includes("<img"));
+    // The repeats of the page do not write the same text again.
+    assert.deepEqual(await attempt({code: Number(code)}), []);
+  }
+  // A page that is loaded again gets the text again.
+  run.pageEvents["did-finish-load"]();
+  await new Promise(done => setImmediate(done));
+  assert.match(run.notices.splice(0).join(), expected[83]);
+
+  // Every other failure brings the general message back, once.
+  const others = [{code: 1}, {code: 2}, {code: "81"}, {code: 4294967295}, {code: null, killed: true, signal: "SIGTERM"},
+    {code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER"}, {}];
+  if (platform === "win32") others.push({code: "ENOENT"});  // wsl.exe itself is missing.
+  for (const failure of others) {
+    assert.equal((await attempt({code: 81})).length, 1);
+    const notices = await attempt(failure);
+    assert.equal(notices.length, 1, JSON.stringify(failure));
+    assert.match(notices[0], /\(null\)$/);
+  }
+  assert.deepEqual(await attempt({code: 1}), []);
+  run.pageEvents["did-finish-load"]();
+  await new Promise(done => setImmediate(done));
+  assert.deepEqual(run.notices, []);
+
+  if (platform === "darwin") assert.match((await attempt({code: "ENOENT"})).join(), expected[83]);
+  // So does a launch that succeeds.
+  await attempt({code: 81});
+  assert.match((await attempt(null)).join(), /\(null\)$/);
+}
+
 const wsl = ({load, launch, helper}) => ({
   "./launcher-command.cjs": {
     launchConsole: async ({settingsCommand}) => settingsCommand ? ["settings-helper"] : launch(),
@@ -265,6 +320,8 @@ for (const [label, ...host] of [["WSL", "windows-wsl", "win32", wsl], ["macOS", 
     t => profileExistsAsksAgain(t, ...host));
   test(`the ${label} host starts the launcher once for the requests of a failed attempt`,
     t => failedLaunchIsShared(t, ...host));
+  test(`the ${label} host shows its own text for the reason the launcher reports`,
+    t => failedLaunchNamesTheReason(t, ...host));
   test(`the ${label} host ignores a late setup answer from a launch it replaced`,
     t => lateAnswerIsIgnored(t, false, ...host));
   test(`the ${label} host ignores a late failure of a launch it replaced`,

@@ -5,9 +5,28 @@ import os
 import sys
 from pathlib import Path
 
+# Exit statuses that name a reason the desktop window may show (#858).
+HOME_UNKNOWN = 82
+RUNTIME_MISSING = 83
+
+
+class BridgeError(Exception):
+    def __init__(self, message, status):
+        super().__init__(message)
+        self.status = status
+
 
 def absolute_path(value):
-    # Leaves a path with an unknown home as typed, so the check below refuses it.
+    if value.startswith("~"):
+        # Stays as typed when the user has no home; the entry of an account can
+        # also name a directory that was never created.
+        home = os.path.expanduser(value.split("/", 1)[0])
+        if not os.path.isabs(home) or not os.path.isdir(home):
+            raise BridgeError(
+                "TeamUp could not find the home directory of the WSL user, which holds its "
+                "runtime and profile. Create it, or use absolute WSL paths.",
+                HOME_UNKNOWN,
+            )
     path = Path(os.path.expanduser(value))
     if not path.is_absolute():
         raise ValueError("TeamUp runtime and profile paths must be absolute WSL paths.")
@@ -32,8 +51,9 @@ def main():
         if not all(
             path.is_file() and os.access(path, os.X_OK) for path in (python, client)
         ):
-            raise ValueError(
-                "Install the TeamUp Client runtime in WSL before opening TeamUp."
+            raise BridgeError(
+                "Install the TeamUp Client runtime in WSL before opening TeamUp.",
+                RUNTIME_MISSING,
             )
         extra = ["--ssh-provider", str(absolute_path(args.ssh_provider))] if args.ssh_provider else []
         if args.settings:
@@ -53,6 +73,9 @@ def main():
                 *extra,
             ],
         )
+    except BridgeError as error:
+        print(str(error), file=sys.stderr)
+        return error.status
     except (OSError, ValueError) as error:
         print(str(error), file=sys.stderr)
         return 1
