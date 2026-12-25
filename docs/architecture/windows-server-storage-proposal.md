@@ -181,12 +181,13 @@ Before the owner and trusted-account rules such a tree passed the ancestor
 check and was reported as `private_path_owner_mismatch`; both categories
 refuse it, and `verify` names the folder and the account.
 
-**The root of the drive has a rule of its own**
+**The root of a local volume has a rule of its own**
 ([#767](https://github.com/Jianyu010/TeamUp/issues/767)). The root is the last
-ancestor of every path on its drive, and it is inspected like the others: its
-owner, its entries, and the refusals below for a missing DACL, an unreadable
-one and a reparse point. Only the list of rights differs. The rule for an
-ancestor cannot be applied to a root unchanged, because Windows itself lets
+ancestor of every path, and it is inspected like the others: its owner, its
+entries, and the refusals below for a missing DACL, an unreadable one and a
+reparse point. For the root directory of a local volume only the list of
+rights differs. The rule for an ancestor cannot be applied to such a root
+unchanged, because Windows itself lets
 ordinary users add to one: the root of the system drive gives Authenticated
 Users "add a subfolder", and Modify on what is created there. The ancestor
 rule would therefore refuse every path on the system drive of every machine.
@@ -196,7 +197,7 @@ What has to hold at the root is narrower: nobody outside the trusted accounts
 may move or remove the folder that is already there, or rewrite the root's
 protection.
 
-- **Refused at the root**, for an account that is not trusted: delete a child
+- **Refused at the root of a volume**, for an account that is not trusted: delete a child
   (`0x40`), change the entries (`0x40000`) and take ownership (`0x80000`), and
   so `GENERIC_ALL` and full control, which include them. Delete-a-child on a
   folder lets its holder rename or delete anything directly in it, whatever
@@ -207,7 +208,7 @@ protection.
 - **Owner.** The same rule as for any ancestor: the account the process runs
   as, `SYSTEM`, `Administrators` or `TrustedInstaller`. An owner may rewrite
   the entries whatever they say.
-- **Tolerated at the root only**: add a file (`0x2`), add a subfolder (`0x4`)
+- **Tolerated at the root of a volume only**: add a file (`0x2`), add a subfolder (`0x4`)
   and delete (`0x10000`), and so `GENERIC_WRITE` and Modify (`0x1301BF`), which
   hold no right from the refused list. Adding a name cannot replace a folder
   that exists, since Windows refuses a second entry with the same name. A
@@ -217,7 +218,19 @@ protection.
   the full ancestor rule (trusted owner, no change right for anyone else) or,
   for the private root itself, to the owner-only rule. Delete on the root is
   the right to delete the root folder itself, and Windows does not delete or
-  rename the root of a volume.
+  rename the root directory of a volume.
+- **Which roots these are.** Only a root that Windows itself reports as the
+  mount point of a volume: the root is written with a drive letter, as in
+  `D:\`, and `GetVolumeNameForVolumeMountPointW` returns a volume for it. Every
+  other root a path can start from is an ordinary folder under another name,
+  which a holder of delete can rename and whose parent Windows does consult,
+  so it is held to the full ancestor rule, add and delete rights included:
+  a letter made with `subst`, a letter mapped to a network share, a share
+  root such as `\\server\share\`, a root written in the `\\?\` form, and the
+  root of a path with no drive letter, such as `\TeamUp\teamup.sqlite3`. When
+  Windows cannot say whether a root is a volume, it is not treated as one.
+  The stricter rule refuses the default entries of a system drive, so a path
+  must name its drive letter in the plain form to be accepted there.
 - **Everything else is as for an ancestor.** The same trusted accounts, each
   entry judged alone, a conditional grant counted as a grant, deny entries
   ignored, an unknown entry type refused, and an inherit-only entry counted
@@ -226,16 +239,34 @@ protection.
   untrusted account one of the three refused rights, so no exception is made
   for them.
 
-Before this rule the root was never inspected, neither its owner nor its
-entries: a private root directly under a drive root got no ancestor check at
-all, and a root that lets other accounts rename its children went unnoticed
-for every path on the drive. Limits that remain: the rule looks at whatever
-the path's drive letter or share names. A letter made with `subst`, or mapped
-to a network share, is treated as a drive root, and the folder behind it and
-that folder's own ancestors are not looked up. A volume mounted in a folder is
-never reached, because the mount point is a reparse point and is refused as
-one. A path that is not absolute has no root to inspect and is checked up to
-its first component only, as before.
+**Compatibility.** Before this rule the root was never inspected, neither
+its owner nor its entries: a private root directly under a drive root got no
+ancestor check at all, and a root that lets other accounts rename its
+children went unnoticed for every path on the drive. A Server whose storage
+is on a drive with such a root ran before and is refused now, at start-up and
+by `provision`, `verify`, snapshot and restore alike, as
+`private_path_acl_unsafe`. The data is not touched. One real case is a root
+owned by `NETWORK SERVICE` (`S-1-5-20`), an account that many unrelated
+services share: its owner can give itself the right to rename the first
+folder on the path. `teamup-server verify --path <root>` names the root and
+the account, for example
+`private_path_acl_unsafe: folder D:\ is owned by S-1-5-20 (NT AUTHORITY\NETWORK SERVICE)`.
+The operator has two remedies. Either move the storage to a location whose
+ancestors all pass, such as `%LOCALAPPDATA%\TeamUp-Server`. Or put the root
+right from an elevated prompt: `icacls D:\ /setowner Administrators` for an
+untrusted owner, and `icacls D:\ /remove:g <account>` for an entry that gives
+an untrusted account one of the refused rights, after checking with
+`icacls D:\` and `(Get-Acl D:\).Owner` what the root carries. TeamUp never
+changes the owner or the entries itself.
+
+Limits that remain. A root that is not a volume is judged as an ordinary
+folder, but the folder behind a `subst` letter or a share, and that folder's
+own ancestors, are not looked up. A volume mounted in a folder is never
+reached, because the mount point is a reparse point and is refused as one. A
+path that is not absolute has no root to inspect and is checked up to its
+first component only, as before. The account the process runs as is read
+once before the walk; if Windows cannot give it, the refusal is
+`private_path_acl_unavailable` and names no folder.
 
 An ancestor, the root included, with no DACL is refused:
 as `private_path_acl_unavailable` when Windows returns no DACL at all, and as
@@ -261,10 +292,12 @@ a database-opening command, an API response, a maintenance notice or a log
 line carries. `provision` and `verify` add the cause to the category on their
 own standard error when an ancestor is refused: the ancestor folder, and for
 an owner or an entry the account's SID, with its name when
-`LookupAccountSidW` returns one. That call may ask a domain controller about a
+`LookupAccountSidW` returns one, followed by one sentence that gives the
+remedy: a trusted owner or the removal of the account's right, or another
+location for the storage. That call may ask a domain controller about a
 domain account, so it is made only while one of these two commands builds its
 error line, never while the Server checks storage. For example
-`private_path_acl_unsafe: folder C:\Data can be changed by S-1-5-4 (NT AUTHORITY\INTERACTIVE)`.
+`private_path_acl_unsafe: folder C:\Data can be changed by S-1-5-4 (NT AUTHORITY\INTERACTIVE). Remove that account's right to change the folder (inspect it with icacls), or move the storage to a folder whose parents all pass.`
 These two commands are run by the operator, at a terminal, on a path the
 operator typed; the folder is a parent of that path, an entry's SID is already
 readable with `icacls <parent>` and the owner with `(Get-Acl <parent>).Owner`,

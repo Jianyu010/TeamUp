@@ -23,9 +23,27 @@ This section states only how backup, restore and migration fit that policy.
   `C:\ProgramData\TeamUp` is refused, because Windows lets every user add
   files to `C:\ProgramData`
   ([#662](https://github.com/Jianyu010/TeamUp/issues/662)).
-  Another location works when every parent folder, up to but not including
-  the drive root, is owned by your own account, `SYSTEM`, `Administrators` or
-  `TrustedInstaller`, and gives no other account a right to change it.
+  Another location works when every parent folder is owned by your own
+  account, `SYSTEM`, `Administrators` or `TrustedInstaller`, and gives no
+  other account a right to change it. The root of the drive is checked too
+  ([#767](https://github.com/Jianyu010/TeamUp/issues/767)), by a rule of its
+  own: its owner must be one of those accounts, and no other account may hold
+  "delete subfolders and files", "change permissions" or "take ownership" on
+  it. Other accounts may add folders to a drive root, as Windows allows by
+  default. This applies to a drive letter that names a local volume; a
+  `subst` letter, a mapped network drive or a `\\server\share` path is held to
+  the stricter rule for a parent folder.
+  **Upgrade note:** earlier versions never looked at the drive root. A Server
+  whose folder is on a drive that fails this rule, for example a root owned
+  by `NETWORK SERVICE`, now refuses to start with `private_path_acl_unsafe`;
+  nothing is deleted or changed. Run `verify` on the Server's folder to see
+  the folder and the account that refuse, and inspect the drive root with
+  `icacls D:\` and `(Get-Acl D:\).Owner`. Then either move the Server's folder
+  to a location that passes, such as `%LOCALAPPDATA%\TeamUp-Server`, or put
+  the drive root right from an elevated prompt:
+  `icacls D:\ /setowner Administrators` for the owner, and
+  `icacls D:\ /remove:g <account>` for an entry that gives another account
+  one of the three rights.
   A parent that names Domain Admins or another account directly is refused.
   Inspect the entries with `icacls <parent>` and the owner with
   `(Get-Acl <parent>).Owner` in PowerShell; `icacls` does not show the owner.
