@@ -44,16 +44,18 @@ class Server:
                 "version": 1, "server_generation": "g1", "commands": self.commands,
                 **({"room_visibility": True} if self.offers else {}),
             }
-        if (verb, path) == ("GET", f"/rooms/{ROOM}/membership-state"):
+        rooms = {self.room_id(operation): created for operation, created in self.rooms.items()}
+        room_id = path.split("/")[2] if verb == "GET" else None
+        if room_id in rooms and path.endswith("/membership-state"):
             return {
-                "server_generation": "g1", "member_id": MEMBER, "room_id": ROOM,
+                "server_generation": "g1", "member_id": MEMBER, "room_id": room_id,
                 "membership_id": MEMBERSHIP, "membership_revision": 1,
             }
-        if (verb, path) == ("GET", f"/rooms/{ROOM}"):
-            (created,) = self.rooms.values()
+        if room_id in rooms:
+            created = rooms[room_id]
             hidden = "visible_to" in created
             return {
-                "room_id": ROOM, "name": created["name"], "history_policy": "since_joining", "rules": "r",
+                "room_id": room_id, "name": created["name"], "history_policy": "since_joining", "rules": "r",
                 **({"visible_to_enabled": True, "visible_to": ["alice", *created["visible_to"]]} if hidden else {}),
             }
         if (verb, path) != ("POST", "/room-commands"):
@@ -61,14 +63,25 @@ class Server:
             return {"room_id": ROOM, "name": body["name"]}
         self.sent.append(body)
         failure, self.failure = self.failure, None
+        if failure is None and not self.offers and "visible_to" in body["parameters"] and (
+            body["operation_id"] not in self.rooms
+        ):
+            # The receipt comes first, then the request is refused as an unknown field is.
+            raise ClientError("invalid_request", "The request is invalid.")
         if failure is None or self.commit_first:
             self.rooms[body["operation_id"]] = body["parameters"]
         if failure is not None:
             raise ClientError(failure, "lost")
         return {
             "operation_id": body["operation_id"], "server_generation": "g1",
-            "receipt": {"kind": "create_room", "room_id": ROOM, "membership_id": MEMBERSHIP},
+            "receipt": {
+                "kind": "create_room", "room_id": self.room_id(body["operation_id"]), "membership_id": MEMBERSHIP,
+            },
         }
+
+    def room_id(self, operation_id):
+        """ROOM for the first room, and another ID for each later one."""
+        return f"00000000-0000-4000-8000-{3 + list(self.rooms).index(operation_id):012}"
 
 
 @asynccontextmanager
@@ -150,28 +163,92 @@ async def test_nothing_is_sent_while_the_server_offers_no_hidden_rooms(app):
     await app.create(name="Open")
 
 
-@scenario
-async def test_a_creation_with_a_lost_answer_stays_unknown_when_the_server_stops_offering(app):
-    app.server.failure, app.server.commit_first = "unavailable", True
+def lost(app, *, committed):
+    """The next command's answer is lost, after or before it took effect."""
+    app.server.failure, app.server.commit_first = "unavailable", committed
+
+
+async def lose_the_answer(app, *, committed):
+    """A hidden room is asked for, the answer is lost, and the Server stops offering them."""
+    lost(app, committed=committed)
     assert (await refused(app.create(**HIDDEN))).code == "command_outcome_unknown"
     app.server.offers = False
 
-    error = await refused(app.create(**HIDDEN))
 
-    assert error.code == "command_outcome_unknown"  # a room does exist
-    assert "the room may exist" in error.message
-    assert "no room was created" not in error.message
-    assert len(app.server.sent) == 1
-    # Another hidden room was never asked for, and is answered so.
-    assert (await refused(app.create(name="Other", visible_to=[]))).code == "unsupported_capability"
-    await app.reconnect()
-    assert len(app.server.sent) == 1
+def operations(app):
+    return [body["operation_id"] for body in app.server.sent]
 
-    # Once hidden rooms are offered again, the same request finds the room it made.
-    app.server.offers = True
+
+@scenario
+async def test_repeating_a_creation_that_took_effect_returns_its_room(app):
+    await lose_the_answer(app, committed=True)
     assert (await app.create(**HIDDEN))["room_id"] == ROOM
-    assert len(app.server.rooms) == 1
-    assert app.server.sent[0]["operation_id"] == app.server.sent[1]["operation_id"]
+    assert len(app.server.rooms) == 1 and len(operations(app)) == 2 and len(set(operations(app))) == 1
+    # It is settled: the next request is a new one, and is refused without being sent.
+    assert (await refused(app.create(**HIDDEN))).code == "unsupported_capability"
+    assert len(app.server.sent) == 2
+
+
+@scenario
+async def test_repeating_a_creation_that_never_took_effect_says_so_and_ends_it(app):
+    await lose_the_answer(app, committed=False)
+    error = await refused(app.create(**HIDDEN))
+    assert error.code == "unsupported_capability"
+    assert "your earlier request created no room" in error.message
+    assert "nothing was sent" not in error.message  # it was
+    assert app.server.rooms == {} and len(set(operations(app))) == 1
+    # Offered again, the same request is a new command and not the ended one.
+    app.server.offers = True
+    await app.create(**HIDDEN)
+    assert len(app.server.rooms) == 1 and len(set(operations(app))) == 2
+
+
+@pytest.mark.parametrize("committed", [True, False])
+def test_an_ordinary_creation_settles_a_lost_hidden_one_first(tmp_path, committed):
+    async def go():
+        async with running(tmp_path) as app:
+            await lose_the_answer(app, committed=committed)
+            await app.reconnect()  # sends only what was never sent
+            assert len(app.server.sent) == 1
+            # A different hidden room is refused here and settles nothing.
+            assert (await refused(app.create(name="Other", visible_to=[]))).code == "unsupported_capability"
+            assert len(app.server.sent) == 1
+
+            await app.create(name="Open")
+            first, repeated, ordinary = app.server.sent
+            assert repeated == first
+            assert ordinary["parameters"]["name"] == "Open" and "visible_to" not in ordinary["parameters"]
+            assert [room["name"] for room in app.server.rooms.values()] == ["Plan", "Open"][not committed:]
+            await app.create(name="Second")  # and nothing holds up the next one
+            assert len(app.server.sent) == 4
+
+            if committed:  # the first caller still gets its room, without another request
+                found = await app.create(**HIDDEN)
+                assert (found["room_id"], found["visible_to"]) == (ROOM, ["alice", "bobby"])
+                assert len(app.server.sent) == 4
+
+    asyncio.run(go())
+
+
+@scenario
+async def test_without_a_clear_answer_the_lost_creation_stays_and_nothing_is_created(app):
+    await lose_the_answer(app, committed=True)
+    lost(app, committed=True)
+    assert (await refused(app.create(name="Open"))).code == "command_pending"
+    lost(app, committed=True)
+    assert (await refused(app.create(**HIDDEN))).code == "command_outcome_unknown"
+    assert len(set(operations(app))) == 1 and len(app.server.sent) == 3
+    await app.create(name="Open")  # as soon as the Server answers
+    assert len(app.server.rooms) == 2
+
+
+@scenario
+async def test_another_refusal_of_the_repeated_creation_proves_nothing(app):
+    await lose_the_answer(app, committed=True)
+    app.server.failure = "forbidden"
+    error = await refused(app.create(**HIDDEN))
+    assert error.code == "command_outcome_unknown"
+    assert "created no room" not in error.message
 
 
 @pytest.mark.parametrize("noticed_by", ["reconnection", "the same request"])

@@ -543,20 +543,21 @@ class Coordinator:
         joined = {room["room_id"].lower() for room in rooms}
         notices.remember_hidden_rooms(scope, _hidden_rooms.hidden_ids(rooms))
         # Joined and not marked as hidden. Rooms elsewhere are looked up one at a time.
-        notices.remember_ordinary_rooms(scope, joined & notices.unplaced_rooms(scope))
-        for room_id in sorted((notices.hidden_rooms(scope) | notices.unplaced_rooms(scope)) - joined):
+        notices.remember_looked_up_rooms(scope, joined & notices.unplaced_rooms(scope))
+        hidden = notices.hidden_rooms(scope)
+        for room_id in sorted((hidden | notices.unplaced_rooms(scope)) - joined):
             room = await _hidden_rooms.look_up(get, room_id)
-            if room is None:
+            if room is None and room_id in hidden:
                 self._forget_room(session, room_id)
-            elif _hidden_rooms.hidden_ids([room]):
+            elif room is not None and _hidden_rooms.hidden_ids([room]):
                 notices.remember_hidden_rooms(scope, {room_id})
             else:
-                notices.remember_ordinary_rooms(scope, {room_id})
+                # Ordinary, or gone and never known to be hidden: what is stored stays.
+                notices.remember_looked_up_rooms(scope, {room_id})
         return True
 
     def _forget_room(self, session, room_id):
         # The mark goes last: whatever fails before that is done again by the next check.
-        self._notices.remember_hidden_rooms(session.scope, {room_id})
         if not self._notices.forget_room(
             session.scope, room_id, server_url=self.bindings.state_profile,
             member_id=session.member_id, identity=session.identity,

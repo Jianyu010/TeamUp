@@ -3,6 +3,7 @@
 import asyncio
 import json
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from typing import Protocol
@@ -205,6 +206,10 @@ def _blocked(command: StoredCommand) -> ClientError:
     )
 
 
+def _creates_hidden(command: StoredCommand) -> bool:
+    return command.request is not None and "visible_to" in command.request["parameters"]
+
+
 def _outcomes_unsupported() -> ClientError:
     return ClientError(
         "unsupported_capability",
@@ -338,9 +343,9 @@ class RoomCommands[ActiveBinding: Binding]:
                 ):
                     continue
                 kind = command.request["kind"]
-                if "visible_to" in command.request["parameters"] and not hidden_rooms:
+                if _creates_hidden(command) and not hidden_rooms:
                     # Never sent, and the Server offers no hidden rooms now: end it.
-                    self._refuse_stored_creation(command)
+                    self._refuse_unsent(command, _hidden_rooms.unsupported())
                     continue
                 if kind not in supported:
                     continue
@@ -412,10 +417,11 @@ class RoomCommands[ActiveBinding: Binding]:
                 self._block_if_denied(command, exc)
                 raise _blocked(command) from None
             raise
-        if "visible_to" in fields and not hidden_rooms:
+        unoffered = "visible_to" in fields and not hidden_rooms
+        if unoffered and (command is None or not command.attempts):
             # Never without the field either: that would create an ordinary room.
             if command is not None:
-                raise self._refuse_stored_creation(command)
+                raise self._refuse_unsent(command, _hidden_rooms.unsupported())
             raise _hidden_rooms.unsupported()
         if (
             kind == "finish_task"
@@ -478,6 +484,8 @@ class RoomCommands[ActiveBinding: Binding]:
             if pending is not None:
                 if pending.generation != generation:
                     self._store.block_command(pending.operation_id, redact=True)
+                elif _creates_hidden(pending) and not hidden_rooms:
+                    await self._settle_hidden_creation(binding, pending)
                 else:
                     self._check_queue(pending, membership, metadata)
             parameters = self._capture(kind, fields, membership, metadata)
@@ -502,7 +510,7 @@ class RoomCommands[ActiveBinding: Binding]:
         receipt = command.receipt
         if receipt is None:
             receipt = await self._dispatch(
-                binding, command, ephemeral_token=ephemeral_token, marked=marked
+                binding, command, ephemeral_token=ephemeral_token, marked=marked, unoffered=unoffered
             )
         self._check_binding(binding)
         if not self._store.command_result_current(command.operation_id):
@@ -664,24 +672,18 @@ class RoomCommands[ActiveBinding: Binding]:
         self._store.reject_command(command.operation_id, "unsupported_capability")
         return refusal
 
-    def _refuse_stored_creation(self, command: StoredCommand) -> ClientError:
-        """Answer for a stored hidden-room creation while the Server offers no hidden rooms.
+    async def _settle_hidden_creation(self, binding: ActiveBinding, pending: StoredCommand) -> None:
+        """End a stored hidden-room creation so that another creation can follow.
 
-        One that was sent may have created the room. It is kept as it is, so the same
-        request finds out once the Server offers hidden rooms again. One that was never
-        sent is recorded as refused, and other creations can go on.
+        The Server offers no hidden rooms now. One that was never sent is refused. One that
+        was sent is repeated: the Server answers with its receipt or refuses it. Without a
+        clear answer it stays pending, and so does the caller's.
         """
-        if command.receipt is not None:
-            return _result_unavailable()
-        if command.attempts:
-            return ClientError(
-                "command_outcome_unknown",
-                "An earlier request to create this hidden room was sent and its answer was "
-                "lost, so the room may exist. The Server does not offer hidden rooms now, so "
-                "nothing was sent again. Look for the room in your room list, or repeat the "
-                "same request once the Server offers hidden rooms again.",
-            )
-        return self._refuse_unsent(command, _hidden_rooms.unsupported())
+        if not pending.attempts:
+            self._refuse_unsent(pending, _hidden_rooms.unsupported())
+            return
+        with suppress(ClientError):
+            await self._dispatch(binding, pending, unoffered=True)
 
     def _block_if_denied(self, command: StoredCommand, failure: ClientError) -> None:
         if failure.code != "unavailable":
@@ -697,7 +699,11 @@ class RoomCommands[ActiveBinding: Binding]:
         automatic: bool = False,
         ephemeral_token: str | None = None,
         marked: bool = False,
+        unoffered: bool = False,
     ) -> dict:
+        """Send one command. ``unoffered``: a repeated hidden-room creation on a Server that
+        offers no hidden rooms now. It looks for the receipt first, so its refusal of the
+        request says that the room was never created."""
         self._check_binding(binding)
         if command.request is None or not (
             marked or self._store.mark_command_dispatch(command, automatic=automatic)
@@ -728,6 +734,11 @@ class RoomCommands[ActiveBinding: Binding]:
                 raise ClientError(
                     "command_outcome_unknown", "The room command outcome is unknown"
                 ) from None
+            if unoffered and exc.code == "invalid_request":
+                self._store.reject_command(
+                    command.operation_id, "unsupported_capability", repeated=True
+                )
+                raise _hidden_rooms.not_created() from None
             if command.attempts:
                 self._block_if_denied(command, exc)
                 raise _blocked(command) from None

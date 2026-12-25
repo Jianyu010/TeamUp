@@ -511,11 +511,14 @@ def test_rooms_an_older_client_stored_are_looked_up_once(tmp_path):
             with notices._db:
                 notices._db.execute("DELETE FROM room_kinds")  # as after the upgrade
             assert notices.unplaced_rooms(session.scope) == {ROOM, OTHER, third}
+            before = [*naming(notices, ROOM), "room_kinds"]
+            before.sort()
             await one_check(client, session, upstream)
-            assert naming(notices, ROOM, besides=("member_wake_permissions",)) == ["room_departure_notices"]
+            # It is gone, and nothing ever said that it was hidden: its notices are still owed.
+            assert naming(notices, ROOM) == before
             assert notices.room_name(session.scope, OTHER) == f"name of {OTHER}"
             assert notices.hidden_rooms(session.scope) == {third}
-            # The ordinary room is not asked about again, the hidden one is.
+            # Only the hidden one is asked about again.
             upstream.calls.clear()
             await one_check(client, session, upstream)
             asked = [query["after"] for _, path, _, query, _ in upstream.calls if path == "/room-directory"]
@@ -552,7 +555,8 @@ def test_a_failure_while_forgetting_is_repaired_by_the_next_check(tmp_path):
 
             app.client.set_room_commands(SimpleNamespace(invalidate_room=invalidate))
             await app.client._verify_member(app.session)
-            app.notices.remember_room(app.session.scope, ROOM, "Launch plan")  # not even marked
+            app.notices.remember_room(app.session.scope, ROOM, "Launch plan")
+            app.notices.remember_hidden_rooms(app.session.scope, {ROOM})
             await one_check(app.client, app.session, app.upstream)
             assert app.notices.hidden_rooms(app.session.scope) == {ROOM}
             await one_check(app.client, app.session, app.upstream)
@@ -653,11 +657,11 @@ def test_the_owner_does_not_act_through_a_session_that_ended_meanwhile(tmp_path,
 def test_what_is_known_about_rooms_moves_with_a_members_scope(tmp_path):
     with open_store(tmp_path / "c.sock") as notices:
         notices.remember_hidden_rooms("before", {ROOM})
-        notices.remember_ordinary_rooms("before", {OTHER})
+        notices.remember_looked_up_rooms("before", {OTHER})
         notices.migrate_scope_rows("before", "after")
         assert notices.hidden_rooms("after") == {ROOM} and notices.hidden_rooms("before") == set()
         # A room that was once said to be hidden stays so, whatever is remembered later.
-        notices.remember_ordinary_rooms("after", {ROOM})
+        notices.remember_looked_up_rooms("after", {ROOM})
         assert notices.hidden_rooms("after") == {ROOM}
         notices.remember_hidden_rooms("after", {OTHER})
         assert notices.hidden_rooms("after") == {ROOM, OTHER}

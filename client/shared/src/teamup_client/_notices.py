@@ -241,6 +241,7 @@ class NoticeStore:
             """)
             # Rooms the Server marked as hidden, so the Client can check whether the
             # account still sees them (room-visibility.md#callers). Never authorizes.
+            # 0: looked up, and no answer said that it is hidden.
             db.execute("""
                 CREATE TABLE IF NOT EXISTS room_kinds (
                     binding_scope TEXT NOT NULL,
@@ -1863,7 +1864,8 @@ class NoticeStore:
     def remember_hidden_rooms(self, scope, room_ids):
         self._remember_kind(scope, room_ids, 1)
 
-    def remember_ordinary_rooms(self, scope, room_ids):
+    def remember_looked_up_rooms(self, scope, room_ids):
+        """No answer said that these are hidden. A later one still can."""
         self._remember_kind(scope, room_ids, 0)
 
     def _remember_kind(self, scope, room_ids, hidden):
@@ -1881,9 +1883,9 @@ class NoticeStore:
         )}
 
     def unplaced_rooms(self, scope) -> set[str]:
-        """Rooms something is stored about, of which no answer has said whether they are hidden.
+        """Rooms something is stored about that were not looked up yet.
 
-        An older Client did not keep that, and an event can arrive before any such answer.
+        An older Client did not keep which are hidden, and an event can arrive before any answer.
         """
         tables = ("notices", "room_control_notices", "room_arrival_notices", "room_names")
         stored = " UNION ".join(

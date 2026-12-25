@@ -287,15 +287,22 @@ class RoomStore:
             )
         return True
 
-    def reject_command(self, operation_id: str, code: str, *, keep_draft: bool = False) -> None:
+    def reject_command(
+        self, operation_id: str, code: str, *, keep_draft: bool = False, repeated: bool = False
+    ) -> None:
+        """Record the Server's refusal.
+
+        ``repeated``: the command was sent before, and the refusal also proves that no
+        earlier attempt took effect.
+        """
         with self._db:
             self._db.execute(
                 """
                 UPDATE room_commands SET rejection = ?,
                     request = CASE WHEN ? THEN request ELSE NULL END
-                WHERE operation_id = ? AND attempts = 1 AND receipt IS NULL
+                WHERE operation_id = ? AND (attempts = 1 OR ?) AND receipt IS NULL
                 """,
-                (code, keep_draft, operation_id),
+                (code, keep_draft, operation_id, repeated),
             )
 
     def block_command(self, operation_id: str, *, redact: bool = False) -> None:
