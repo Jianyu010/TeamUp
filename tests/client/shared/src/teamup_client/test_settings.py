@@ -147,11 +147,16 @@ def test_invalid_probe_response_fails_closed(legacy):
 
 
 # First run (#571): the helper's `setup` operation publishes the original
-# profile with its sockets in a private directory beside it. That layout
-# refuses a path with a colon, so it cannot be published at a Windows path:
-# the WSL desktop runs the helper inside WSL. The refusals that come before
-# the layout run on every platform.
-posix_only = pytest.mark.skipif(sys.platform == "win32", reason="a Windows path cannot hold the profile's sockets")
+# profile with its sockets in a POSIX private-socket directory beside it. That
+# layout is not offered on native Windows: no host reaches first-run setup
+# there, and the helper refuses a drive-letter path for its colon. The WSL
+# desktop runs the helper inside WSL. The refusals that come before the layout
+# run on every platform.
+posix_only = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the POSIX private-socket layout is not offered on native Windows: no host reaches first-run setup there, "
+    "and a drive-letter path is refused for its colon",
+)
 
 
 @posix_only

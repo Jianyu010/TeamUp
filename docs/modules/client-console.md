@@ -662,8 +662,9 @@ When the original profile is selected, **Connect** sends
       not create the directory; the launcher and the Client create it, as
       they do today.
    e. It refuses with `client_running` when a live process holds the Client
-      lock in that directory (`client.sock.lock`). A Client takes this lock
-      before it reads its profile and keeps it until it exits, whether it is
+      lock in that directory (`client.sock.lock`). A Client reads and
+      parses its profile, then takes this lock and keeps it until it exits,
+      whether it is
       signed in and listening on `client.sock` or still waiting for sign-in
       with no socket. Such a Client was started for a profile that has since
       been deleted at this path. The launcher would attach the desktop to it,
@@ -672,8 +673,8 @@ When the original profile is selected, **Connect** sends
       through `endpoint_in_use`, which creates and changes nothing. The
       operating system does not report who holds this lock, so the function
       asks for it shared, without waiting, and gives it back at once. That
-      is safe here because no profile exists at the path, so no Client can be
-      starting on it. A lock file, socket file or cache left by a Client that
+      is safe here because no profile exists at the path: a Client must read
+      its profile before it asks for the lock, so none can be starting on it. A lock file, socket file or cache left by a Client that
       has exited is not a refusal.
    f. It probes the draft: the transport, then a TeamUp answer.
    g. For `setup` only, the Client configuration owner
@@ -728,7 +729,7 @@ operation, and every existing profile file stays byte-for-byte as it was.
 | `server_unavailable` | The destination did not answer as a TeamUp Server |
 | `host_verification_failed`, `authentication_failed`, `ssh_unavailable`, `socket_conflict`, `transport_unavailable` | The SSH probe failed |
 | `profile_exists` | Something exists at the original profile path. The helper maps the failed exclusive creation, and its earlier existence check, to this code and never replaces the file. Reopen TeamUp to use that profile. |
-| `client_running` | A live process holds the Client lock beside the profile path: a Client started for a deleted profile at the same path, signed in or still waiting for sign-in. The message says that TeamUp is still running in the background from an earlier setup and to restart the computer, which ends that Client; stopping the `teamup-client` process does the same. |
+| `client_running` | A live process holds the Client lock beside the profile path: a Client started for a deleted profile at the same path, signed in or still waiting for sign-in. The message says that TeamUp is still running in the background from an earlier setup and to log out of the computer or restart it, either of which ends that Client; stopping the `teamup-client` process does the same. |
 | `update_required` | The installed Client runtime predates `setup`. An older helper validates the draft and then answers `invalid_request` to the unknown operation, without probing or writing; the bridge maps exactly that answer to `update_required`. A helper that implements `setup` never answers `invalid_request`. |
 | `switching` | A save or select already committed and the desktop is relaunching |
 | `unavailable` (HTTP 503) | The helper could not be run or did not finish. If it was stopped after publication, the profile exists: a retry answers `profile_exists`, and reopening TeamUp uses it. |

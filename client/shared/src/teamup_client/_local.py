@@ -309,8 +309,9 @@ def lock_endpoint(path, *, remove_stale_socket):
 def endpoint_in_use(path):
     """Whether a live process holds the lock of the Client endpoint at ``path``.
 
-    A Client holds this lock from before it reads its profile until it exits,
-    signed in or not, so the lock answers for a Client that has no socket yet.
+    A Client reads and parses its profile, then takes this lock and holds it
+    until it exits, signed in or not, so the lock answers for a Client that has
+    no socket yet.
     Nothing is created or changed: a socket directory or lock file that does not
     exist is not in use, and one that is not private raises ``LocalError``. A
     lock file left by a process that has exited is not in use.
@@ -318,8 +319,8 @@ def endpoint_in_use(path):
     The operating system does not report the holder of this kind of lock, so
     the function asks for the lock shared and without waiting, and gives it
     back at once. Call it only while no Client can start on ``path``, as when
-    its profile does not exist: a Client that asked for the lock in that
-    instant would be refused.
+    its profile does not exist: a Client must read its profile before it asks
+    for the lock, and one that asked in that instant would be refused.
     """
     try:
         private_directory(path.parent)
