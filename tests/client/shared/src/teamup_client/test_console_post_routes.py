@@ -9,13 +9,15 @@ guard for that class of defect:
   module's code and tables at run time, plus `/api/<word>`, `/api/<word>/<id>` and
   `/api/<word>/<id>/<action>` for every word that module holds. A candidate counts
   as a route only when a running Console answers an authenticated POST to it with
-  anything but 404. Two Consoles are asked: one with every option on (offline
-  cache, managed connection, update hook, private socket) and a signed-in one.
+  anything but 404. Three Consoles are asked: one with every option on (offline
+  cache, managed connection, update hook, private socket), a signed-in one, and
+  one attached to a headless Client, whose private socket is session-checked.
 * `ROUTES` has one row per route: the documented request and the call it must
   make. A served route without a row fails, and so does a row nothing serves.
 * Every row is driven once with a valid request and must make exactly its call;
   it is refused without the launch credential, without the exact Origin, and
-  while the account session can't be confirmed.
+  while the account session can't be confirmed. The rows with an `unchecked`
+  reason are the contract's exceptions to that last check.
 
 What discovery does not find, so a route added in one of these ways needs its row
 added by hand:
@@ -29,7 +31,7 @@ added by hand:
   it wants another format;
 * a route that is only matched when the request carries a query;
 * a route that answers 404 to the probe's body, a JSON array;
-* a route served only while the Console is signed out: both are asked signed in;
+* a route served only while the Console is signed out: all are asked signed in;
 * a route decided in a helper module rather than in `teamup_client._console`, or
   whose path is composed at run time and kept only in an object's attribute;
 * a new `/api/<word>/<id>/<action>` family that answers 404 to an unknown action
@@ -38,7 +40,7 @@ added by hand:
   nested deeper than `{word: actions}`). Probed
   there are the unknown action `probe` and one member of each such set; trying
   every word is about 12,000 requests a listener, against a budget of seconds;
-* a route that stays 404 unless a Console option neither Console here turns on.
+* a route that stays 404 unless a Console option no Console here turns on.
 
 Windows serves no private listener, so the private-only rows are only checked
 there for their 404, and a new private-only route is caught by the other jobs.
@@ -53,7 +55,7 @@ from dataclasses import dataclass, field
 import httpx
 import pytest
 from teamup_client import _console
-from teamup_client._console import serve_console
+from teamup_client._console import desktop_console, serve_console
 from teamup_client._console_cache import open_console_cache
 from teamup_client.ipc import ClientError
 
@@ -75,11 +77,16 @@ ID = "/*"
 # Windows Consoles"): the sign-in route answers from the Client's state, unchecked.
 SIGN_IN_ROUTE = "POST /api/login is the sign-in itself: it cannot wait for a session"
 
+# The other exception ("Answer order for a checked write", #806).
+CONNECTION_CONTROL = "a local connection control works while the Server cannot be asked or has revoked the session"
+
 # Known exception, stated rather than skipped: the private Unix socket of a Console
 # that has its own sign-in but no offline cache is not session-checked at all (#759,
 # open; closing it is a contract change). The session-check pass therefore runs on
-# the loopback TCP listener, which is checked on every platform, and the private-only
-# rows are held only to the launch credential and the Origin.
+# the loopback TCP listener, which is checked on every platform, and on the private
+# socket of a Console attached to a headless Client, which is checked too (#675).
+# The rows that need an offline cache are served on neither, so they are held only
+# to the launch credential and the Origin.
 
 
 def call(name, *args, **kwargs):
@@ -97,6 +104,7 @@ class Route:
     headers: dict = field(default_factory=dict)
     answer: dict | None = None
     private_only: bool = False
+    needs_cache: bool = False
     signs_in: bool = False
     unchecked: str | None = None
 
@@ -200,20 +208,20 @@ ROUTES = (
     Route("/api/admin/session", (call("reader.admin_session"),), private_only=True),
     Route(
         "/api/connection", (call("connection.set_intent", "disconnected"),),
-        body={"intent": "disconnected"}, private_only=True,
+        body={"intent": "disconnected"}, private_only=True, unchecked=CONNECTION_CONTROL,
     ),
     Route(
         "/api/offline-forget", (call("cache.forget", GRANT),), headers={"X-TeamUp-Offline-Grant": GRANT},
-        answer={"state": "ready"}, private_only=True,
+        answer={"state": "ready"}, private_only=True, needs_cache=True,
     ),
     Route(
         "/api/password",
         (call("reader.change_password", {"current_password": "c" * 12, "new_password": "n" * 12}),),
-        body={"current_password": "c" * 12, "new_password": "n" * 12}, private_only=True,
+        body={"current_password": "c" * 12, "new_password": "n" * 12}, private_only=True, needs_cache=True,
     ),
     Route(
         "/api/connection/stop-for-update", (call("connection.shutdown"), call("finish_update")),
-        answer={"state": "stopping"}, private_only=True,
+        answer={"state": "stopping"}, private_only=True, unchecked=CONNECTION_CONTROL,
     ),
 )
 # Any route served on every listener and Console will do; see `near_misses`.
@@ -261,6 +269,26 @@ class Connection:
 
     async def shutdown(self):
         self._calls.append(call("connection.shutdown"))
+
+
+class UpdateHook:
+    """The `finish_update` hook, which the Console runs only after its answer."""
+
+    def __init__(self, calls):
+        self._calls = calls
+        self._ran = asyncio.Event()
+
+    def __call__(self):
+        self._calls.append(call("finish_update"))
+        self._ran.set()
+
+    async def settle(self, row, answer):
+        """Wait for the hook if the row reaches it. One that never runs is a missing call."""
+        if answer[0] == 200 and "finish_update" in names(row.reaches):
+            try:
+                await asyncio.wait_for(self._ran.wait(), 5)
+            except TimeoutError:
+                pass
 
 
 class WatchedCache:
@@ -370,6 +398,18 @@ class Observed:
             self.problems.setdefault(check, []).append(message)
 
 
+def connect(endpoint, prefix=""):
+    """The base URL, the launch secret and one client per listener of a started Console."""
+    url, _, socket = endpoint.partition("\n")
+    base, secret = url.split("/#")
+    listeners = {f"{prefix}loopback": httpx.AsyncClient(base_url=base, trust_env=False, timeout=10)}
+    if socket:
+        listeners[f"{prefix}private"] = httpx.AsyncClient(
+            base_url=base, transport=httpx.AsyncHTTPTransport(uds=socket), timeout=10,
+        )
+    return base, secret, listeners
+
+
 async def post(client, row, credentials):
     """Send the row's documented request with exactly these credential headers.
 
@@ -451,7 +491,7 @@ async def discover(listeners, credentials, calls, observed, *, expected=()):
 def refusals(base, secret):
     """Every way a request can lack the launch credential or the exact Origin.
 
-    Each is sent for every row on every listener of both Consoles: the handler
+    Each is sent for every row on every listener of every Console: the handler
     checks both in one place today, but only driving every route shows that no
     route is let past it.
     """
@@ -517,11 +557,7 @@ async def drive_full_console(directory, observed):
     """Discovery, the credential refusals and every row but the sign-in."""
     calls = []
     reader = Reader(calls)
-    updated = asyncio.Event()
-
-    def finish_update():
-        calls.append(call("finish_update"))
-        updated.set()
+    finish_update = UpdateHook(calls)
 
     with open_console_cache(directory / "client.sock") as cache:
         async with serve_console(
@@ -529,14 +565,8 @@ async def drive_full_console(directory, observed):
             offline_cache=WatchedCache(cache, calls), managed_connection=Connection(calls),
             finish_update=finish_update,
         ) as endpoint:
-            url, _, socket = endpoint.partition("\n")
-            base, secret = url.split("/#")
+            base, secret, listeners = connect(endpoint)
             credentials = {"Authorization": "Bearer " + secret, "Origin": base}
-            listeners = {"loopback": httpx.AsyncClient(base_url=base, trust_env=False, timeout=10)}
-            if socket:
-                listeners["private"] = httpx.AsyncClient(
-                    base_url=base, transport=httpx.AsyncHTTPTransport(uds=socket), timeout=10,
-                )
             try:
                 observed.expect("discovery", not calls, f"starting the Console made {calls[:]}; expected no call")
                 calls.clear()
@@ -562,13 +592,7 @@ async def drive_full_console(directory, observed):
                         continue
                     name = "private" if row.private_only else "loopback"
                     answer = await post(listeners[name], row, credentials)
-                    if answer[0] == 200 and "finish_update" in names(row.reaches):
-                        # The hook runs after the answer. A hook that never runs is
-                        # reported below like any other missing call.
-                        try:
-                            await asyncio.wait_for(updated.wait(), 5)
-                        except TimeoutError:
-                            pass
+                    await finish_update.settle(row, answer)
                     observed.expect(
                         "handler", answer == (200, row.expected_answer) and calls == list(row.reaches),
                         f"POST {row.path} with its documented request {row.query or ''} {row.body or ''} on the "
@@ -644,6 +668,88 @@ async def drive_signed_in_console(observed):
                 calls.clear()
 
 
+async def drive_attached_console(observed):
+    """Every write on the checked private socket while the session can't be confirmed.
+
+    The Console is opened as a running headless Client opens it (`desktop_console`,
+    a saved account, no sign-in), plus the two connection controls, which no
+    production start gives it today. Windows has only its loopback listener, which
+    is checked by the same rules and serves no connection control.
+    """
+    revoked = {"state": "sign_in_required", "reason": "session_revoked", "restore": "client_login"}
+    states = (
+        ("the Server unreachable", OSError("the Server is unreachable"), (503, {"state": "unavailable"})),
+        ("a revoked account session", ClientError("session_revoked", "revoked"), (409, revoked)),
+    )
+    controls = [row for row in ROUTES if row.unchecked == CONNECTION_CONTROL]
+    for state, failure, refusal in states:
+        calls = []
+        reader = Reader(calls)
+        finish_update = UpdateHook(calls)
+        async with desktop_console("profile") as open_console:
+            base, secret, listeners = connect(await open_console(
+                "profile", reader, account_checked=True, managed_connection=Connection(calls),
+                finish_update=finish_update,
+            ), "attached ")
+            credentials = {"Authorization": "Bearer " + secret, "Origin": base}
+            browser = listeners["attached loopback"]
+            name, client = list(listeners.items())[-1]  # the private socket where there is one
+            try:
+                if not any(name in served for served in observed.served.values()):
+                    await discover(listeners, credentials, calls, observed)
+                served = {route for route, where in observed.served.items() if name in where}
+                checked = [
+                    row for row in ROUTES if not (row.unchecked or row.needs_cache) and route_of(row, served)
+                ]
+
+                reader.answer = failure
+                await refuse(name, client, base, secret, calls, observed)
+                observed.expect(
+                    "session", not reader.checks,
+                    f"requests on the {name} listener without the launch credential or the Origin asked the "
+                    f"Server {reader.checks} time(s) with {state}; expected none",
+                )
+                for row in controls:
+                    answer = await post(browser, row, credentials)
+                    observed.expect(
+                        "controls", answer == (404, {"state": "not_found"}) and not calls,
+                        f"POST {row.path} on the attached loopback listener with {state} answered {answer} and "
+                        f"made {names(calls)}; expected 404 not_found and no call",
+                    )
+                    calls.clear()
+
+                # The first control runs before a revocation is known, and again after.
+                # The last one stops the Console.
+                for row in (*controls[:1], *checked, *controls):
+                    if row.unchecked and client is browser:
+                        continue
+                    before = reader.checks
+                    answer = await post(client, row, credentials)
+                    asked = reader.checks - before
+                    if row.unchecked:
+                        await finish_update.settle(row, answer)
+                        observed.expect(
+                            "controls",
+                            answer == (200, row.expected_answer) and not asked and calls == list(row.reaches),
+                            f"POST {row.path} on the {name} listener with {state} answered {answer}, asked the "
+                            f"Server {asked} time(s) and made {names(calls)}; expected (200, "
+                            f"{row.expected_answer}), no check and {names(row.reaches)}, because {row.unchecked}",
+                        )
+                    else:
+                        # A confirmed revocation ends the session, so only the first write asks.
+                        due = 0 if refusal[0] == 409 and row is not checked[0] else 1
+                        observed.expect(
+                            "session", answer == refusal and asked == due and not calls,
+                            f"POST {row.path} on the {name} listener with {state} answered {answer}, asked the "
+                            f"Server {asked} time(s) and made {names(calls)}; expected {refusal}, {due} check(s) "
+                            "and no call",
+                        )
+                    calls.clear()
+            finally:
+                for listener in listeners.values():
+                    await listener.aclose()
+
+
 @pytest.fixture(scope="module")
 def observed(tmp_path_factory):
     result = Observed()
@@ -651,6 +757,7 @@ def observed(tmp_path_factory):
     async def scenario():
         await drive_full_console(tmp_path_factory.mktemp("console"), result)
         await drive_signed_in_console(result)
+        await drive_attached_console(result)
 
     asyncio.run(scenario())
     return result
@@ -680,14 +787,15 @@ def test_every_post_route_the_console_serves_has_a_row(observed):
             f"but has no row in ROUTES. Add Route({route!r}, <the call it must make>, <query>, <body>) to "
             f"{__name__} with the request docs/modules/client-console.md documents for it."
         )
-    everywhere = {"loopback", "signed-in loopback"} | ({"private"} if HAS_PRIVATE_LISTENER else set())
+    private = {"private", "attached private"} if HAS_PRIVATE_LISTENER else set()
+    everywhere = {"loopback", "signed-in loopback", "attached loopback"} | private
     for route, members in sorted(rows.items()):
         for row in members:
-            listeners = {"private"} if row.private_only else everywhere
+            listeners = {"private"} if row.needs_cache else private if row.private_only else everywhere
             if observed.served[route] != listeners:
                 problems.append(
                     f"POST {row.path} is served on the listeners {sorted(observed.served[route])}, but its row "
-                    f"(private_only={row.private_only}) says {sorted(listeners)}."
+                    f"(private_only={row.private_only}, needs_cache={row.needs_cache}) says {sorted(listeners)}."
                 )
         if route.endswith(ID + ID):
             # The last segment is an action the handler checks against its own set.
@@ -716,15 +824,31 @@ def test_private_only_routes_answer_404_on_the_loopback_listener(observed):
 
 def test_every_route_refuses_a_request_without_the_launch_credential_or_the_origin(observed):
     report(observed, "credentials")
-    listeners = 3 if HAS_PRIVATE_LISTENER else 2
+    # The attached Console is driven twice, on the listener that its session check covers.
+    listeners = 5 if HAS_PRIVATE_LISTENER else 4
     assert observed.driven["credentials"] == listeners * (5 * len(ROUTES) + 4)
 
 
-def test_every_loopback_write_waits_for_its_own_account_session_check(observed):
+def test_every_checked_write_waits_for_its_own_account_session_check(observed):
     """client-console.md: on a checked listener every write gets its own check.
 
-    Scope: the loopback listener. The private socket is #759; see the note near the top of this file.
+    Scope: the loopback listener, and the private socket of a Console attached to a
+    headless Client. Other private sockets are #759; see the note near the top of this file.
     """
     report(observed, "session")
-    unchecked = [row.path for row in ROUTES if row.unchecked]
-    assert unchecked == ["/api/login"], f"only the sign-in route is exempt ({SIGN_IN_ROUTE}), not {unchecked}"
+    unchecked = {row.path: row.unchecked for row in ROUTES if row.unchecked}
+    assert unchecked == {
+        "/api/login": SIGN_IN_ROUTE,
+        "/api/connection": CONNECTION_CONTROL,
+        "/api/connection/stop-for-update": CONNECTION_CONTROL,
+    }, "only the contract's exceptions may answer without a check"
+
+
+def test_the_connection_controls_work_without_a_session_check_and_only_on_the_private_socket(observed):
+    """client-console.md, "Answer order for a checked write" (#806).
+
+    `test_every_route_refuses_...` holds both to the launch credential and the Origin
+    on the same Console, in the same two states.
+    """
+    report(observed, "controls")
+    assert observed.driven["controls"] == 2 * (2 + (3 if HAS_PRIVATE_LISTENER else 0))

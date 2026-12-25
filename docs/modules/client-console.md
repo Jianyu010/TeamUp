@@ -243,7 +243,7 @@ Enrollment-key workspaces have no account session and don't change. The private 
 
 #### Answer order for a checked write
 
-These rules apply to every checked listener in the table above. Once a revocation is known, every write answers `session_revoked` before its query or body is validated. The exceptions are `POST /api/login` and a route that the listener doesn't serve, which keeps its 404. Until then two answers come before the check and don't start one, as on any Console: a malformed request keeps its 400, and a request whose `X-TeamUp-Expected-Member` no longer matches the local session keeps `member_identity_changed`. Every other write is answered by the first rule that applies:
+These rules apply to every checked listener in the table above. Once a revocation is known, every write answers `session_revoked` before its query or body is validated. The exceptions are `POST /api/login`, a route that the listener doesn't serve, which keeps its 404, and the two connection controls named after the rules. Until then two answers come before the check and don't start one, as on any Console: a malformed request keeps its 400, and a request whose `X-TeamUp-Expected-Member` no longer matches the local session keeps `member_identity_changed`. Every other write is answered by the first rule that applies:
 
 1. **`session_revoked`** when the check that started after the write arrived confirms a revocation. This comes before rule 2 for the writes listed there.
 2. **`private_transport_unavailable`** when the profile [disables private operations](communication.md#profile-restriction-for-private-operations) and the write is one that such a profile always refuses itself. The answer doesn't depend on the Server, so it is the same when the check gets no answer. The writes are:
@@ -253,6 +253,8 @@ These rules apply to every checked listener in the table above. Once a revocatio
    - the human-account routes `POST /api/room-trusted-pool/confirm`, `/reject` and `/update`, `POST /api/room-visibility`, `POST /api/room-recover-leadership`, `POST /api/room-revive` and `POST /api/private-retention-approvals`.
 3. **`unavailable`** when the check gets no answer, for every other write except turning wake off.
 4. Otherwise the write runs and gives its usual answer. On a Console with an offline cache that can be the cache's own `offline`; rules 1 to 3 come before it.
+
+`POST /api/connection` and `POST /api/connection/stop-for-update` never make or wait for the session check, on any listener. They only stop or restart this Client's own connection, return no account data, and are needed most when the Server can't be asked or has revoked the session. They still require the launch credential and the exact Origin, and only the private socket serves them, never a browser listener ([#806](https://github.com/Jianyu010/TeamUp/issues/806)).
 
 For a write refused by rule 2 the Client sends the Server no request for the operation. A checked Console still makes the account-session check first, for this write as for any other, and a `login --renewable` Client may renew its account token when the check succeeds. Those requests carry the account credential and nothing from the write: no room, session, member, invitation or token. A Console that isn't checked sends nothing. Console DM routes are reads, so the read rules above apply to them, not this order.
 
