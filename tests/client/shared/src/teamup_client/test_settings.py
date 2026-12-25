@@ -147,8 +147,11 @@ def test_invalid_probe_response_fails_closed(legacy):
 
 
 # First run (#571): the helper's `setup` operation publishes the original
-# profile. The layout is POSIX-only; on Windows the helper runs inside WSL.
-posix_only = pytest.mark.skipif(sys.platform == "win32", reason="the helper runs in WSL on Windows")
+# profile with its sockets in a private directory beside it. That layout
+# refuses a path with a colon, so it cannot be published at a Windows path:
+# the WSL desktop runs the helper inside WSL. The refusals that come before
+# the layout run on every platform.
+posix_only = pytest.mark.skipif(sys.platform == "win32", reason="a Windows path cannot hold the profile's sockets")
 
 
 @posix_only
@@ -231,19 +234,24 @@ def test_a_failed_setup_probe_publishes_nothing_and_can_be_retried():
             }
 
 
-@posix_only
 def test_setup_never_replaces_an_existing_profile_and_refuses_before_probing():
     with short_socket_dir() as directory, patch("teamup_client._server_settings._probe") as probe:
         target = Path(directory) / "client.json"
         target.write_bytes(b'{"mine": true}')
         with pytest.raises(ProviderError, match="profile_exists"):
             call("setup", "http", values={"url": "http://127.0.0.1:8765"}, config=str(target))
-        dangling = Path(directory) / "link.json"
-        dangling.symlink_to(Path(directory) / "missing")
-        with pytest.raises(ProviderError, match="profile_exists"):
-            call("setup", "http", values={"url": "http://127.0.0.1:8765"}, config=str(dangling))
         probe.assert_not_called()
         assert target.read_bytes() == b'{"mine": true}'
+
+
+def test_setup_refuses_a_path_that_cannot_hold_the_private_sockets_before_probing():
+    with short_socket_dir() as directory, patch("teamup_client._server_settings._probe") as probe:
+        # Every Windows path has a drive colon; elsewhere a folder name supplies one.
+        folder = Path(directory) if sys.platform == "win32" else Path(directory) / "a:b"
+        with pytest.raises(ConfigError, match="shorter TeamUp profile path"):
+            call("setup", "http", values={"url": "http://127.0.0.1:8765"}, config=str(folder / "client.json"))
+        probe.assert_not_called()
+        assert list(Path(directory).iterdir()) == []
 
 
 @posix_only
@@ -274,6 +282,11 @@ def test_setup_refuses_a_relative_path_a_shared_socket_directory_and_a_running_c
         values = {"url": "http://127.0.0.1:8765"}
         with pytest.raises(ProviderError, match="invalid_configuration"):
             call("setup", "http", values=values, config="relative/client.json")
+        dangling = Path(directory) / "link.json"
+        dangling.symlink_to(Path(directory) / "missing")
+        with pytest.raises(ProviderError, match="profile_exists"):
+            call("setup", "http", values=values, config=str(dangling))
+        dangling.unlink()
         sockets = private_socket_directory(target)
         sockets.mkdir(mode=0o755)
         sockets.chmod(0o755)
