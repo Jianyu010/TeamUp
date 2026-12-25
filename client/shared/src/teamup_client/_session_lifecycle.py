@@ -431,6 +431,10 @@ class SessionLifecycle:
             (row["harness_instance_id"], row["session_key"]): row["harness"] for row in rows
         }
         report = []
+        owing = {
+            (row["harness_instance_id"], row["session_key"])
+            for row in self._notices.sessions_owing_release()
+        }
         identities.update(dict.fromkeys(self.bindings.retired, "retired"))
         identities.update(dict.fromkeys(self.bindings.pending_retirements, "retired"))
         for identity, session in self.bindings.sessions.items():
@@ -460,4 +464,7 @@ class SessionLifecycle:
                     ),
                 }
             )
+            if identity in owing:
+                # The Server may still report this session's member as bound.
+                report[-1]["server_release"] = "pending"
         return report

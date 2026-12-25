@@ -398,6 +398,49 @@ def test_binding_revocation_blocks_queued_work_even_after_reapproval(tmp_path, r
     asyncio.run(scenario())
 
 
+def test_owner_decisions_apply_in_the_order_received_except_behind_a_retirement_check(tmp_path):
+    """mcp-client-v1.md#session-attachment, Rejection, Decisions (#657)."""
+
+    async def scenario():
+        server = Server(MEMBER)
+        cfg = config()
+        cfg.bindings = ()
+        cfg.installs = (Install(BINDING.binding_key, BINDING.harness_instance_id),)
+        identity = (BINDING.harness_instance_id, BINDING.session_key)
+        params = {"harness_instance_id": identity[0], "session_key": identity[1]}
+
+        def decide(state):
+            return asyncio.ensure_future(
+                coordinator.execute(owner_key(cfg), "decide_session", {**params, "state": state})
+            )
+
+        with open_store(tmp_path / "teamup.sock") as notices:
+            notices.add_session(*identity, BINDING.member_token, "approved")
+            coordinator = build_coordinator(cfg, server, notices, None, None, {})
+            await coordinator.execute(
+                BINDING.binding_key, "register", PARAMS, {"id": identity[1], "kind": "codex"}
+            )
+            # Received together, in this order, and none waits for the Server.
+            calls = len(server.calls)
+            states = ["rejected", "approved", "rejected", "rejected", "approved", "rejected", "approved"]
+            answers = await asyncio.gather(*[decide(state) for state in states])
+            assert [answer["state"] for answer in answers] == states
+            assert notices.session(*identity)["state"] == "approved"
+            assert len(server.calls) == calls
+
+            # A session awaiting its retirement's confirmation: the Server is asked
+            # first, and while it confirms nothing the decision is refused.
+            coordinator.bindings.sessions[identity].retirement_generation = server.generation
+            for state in ("rejected", "approved"):
+                with pytest.raises(ClientError) as refused:
+                    await decide(state)
+                assert refused.value.code == "retirement_pending"
+            assert notices.session(*identity)["state"] == "approved"
+            assert len(server.calls) > calls
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("code", ["not_registered", "unavailable"])
 def test_automatic_binding_backoff_preserves_explicit_registration(tmp_path, monkeypatch, code):
     async def scenario():
