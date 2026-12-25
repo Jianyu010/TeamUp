@@ -437,6 +437,8 @@ The page states each refusal in plain words and never retries with a different r
 | `not_found`, tasks could not be read again | The Server refused this, and the tasks could not be read again to say why. Nothing was changed. |
 | `conflict` | The task changed before it could be closed. Its current state is shown; read it again before closing. The page refreshes the task first. |
 | `conflict`, task no longer listed as open after the refresh | This task is no longer open, or the selected session can no longer see it. Nothing was changed. |
+| `conflict`, task still open but hidden by the **Quiet for** filter after the refresh | The task changed before it could be closed and no longer matches the Quiet for filter, so its card is hidden. Nothing was changed; choose Any time to see its current state. |
+| `conflict`, tasks could not be read again | The task changed before it could be closed, and its current state could not be loaded. Nothing was changed; read the tasks again before closing. |
 | `unsupported_capability` | The Server does not record how tasks ended. Nothing was changed. |
 | `invalid_request` | Check the reason and try again. |
 | `command_outcome_unknown` and the other room command states | The existing room command wording. |

@@ -567,9 +567,17 @@ def test_an_unsettled_close_is_retried_before_the_agent_posts_in_the_room():
     for code in ("command_not_sent", "command_pending", "command_outcome_unknown"):
         for outcome in ("stale", "superseded"):
             hint = outcome_support_hint(finish, {**close, "outcome": outcome}, code)
-            assert "Retry this close with exactly the same arguments before you post" in hint
+            if code == "command_pending":
+                # A different command holds the queue: repeating this close settles nothing.
+                assert "Retry this close" not in hint and "same arguments" not in hint
+                assert "earlier command in this room is still unsettled" in hint
+                assert "Retry that earlier call with exactly the arguments it had" in hint
+                assert "do not post in the room first" in hint
+            else:
+                assert "Retry this close with exactly the same arguments before you post" in hint
+                assert "reworded outcome_reason" in hint
             assert "refused with command_pending" in hint
-            assert "read the task" in hint and "reworded outcome_reason" in hint
+            assert "read the" in hint and "task" in hint
             # It never suggests leaving the close and posting, or a plain finish.
             assert "say in the room" not in hint and "without outcome" not in hint
         # Not a close: nothing to say.

@@ -1,4 +1,5 @@
 import asyncio
+import json
 import sys
 from importlib.metadata import version
 from types import SimpleNamespace
@@ -1164,6 +1165,19 @@ def test_finish_carries_how_the_task_ended_and_refuses_malformed_closes():
             for body in malformed:
                 assert (await post("finish", json=body)).status_code == 400, body
             assert (await post("finish", content=b"{")).status_code == 400
+            # A body with no Content-Length (chunked) is refused whole: the route never
+            # decides from a header that a close has no body and finishes plainly.
+
+            async def chunks():
+                yield json.dumps(close).encode()
+
+            chunked = await client.post(
+                origin + f"api/tasks/{task}/finish", params=params, content=chunks(),
+                headers={**auth, "Content-Type": "application/json"},
+            )
+            assert chunked.request.headers.get("Transfer-Encoding") == "chunked"
+            assert "Content-Length" not in chunked.request.headers
+            assert (chunked.status_code, chunked.json()) == (400, {"state": "invalid_request"})
             # Join takes no body, and progress does not take a finish body.
             assert (await post("join", json=close)).status_code == 400
             assert (await post("progress", json=close)).status_code == 400

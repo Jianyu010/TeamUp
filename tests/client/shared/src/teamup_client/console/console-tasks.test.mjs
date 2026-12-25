@@ -4,6 +4,7 @@ import {
   EXACT_COUNT_TTL_MS,
   closingLeader,
   finishBody,
+  conflictRefusal,
   finishError,
   finishRefusal,
   finishRole,
@@ -1338,6 +1339,20 @@ test("a refused close is worded by what reading the task again shows", async () 
   }
 });
 
+test("a conflict is worded by whether the task could be read again and is still shown", () => {
+  const open = {...closable, task_id: "theirs", task_number: "2", title: "Abandoned task"};
+  assert.match(conflictRefusal(true, open, false), /Its current state is shown; read it again/);
+  // The re-read failed: never claim the current state is shown.
+  assert.match(conflictRefusal(false, open, false), /its current state could not be loaded/);
+  assert.doesNotMatch(conflictRefusal(false, open, false), /is shown/);
+  // Still open, but the Quiet for filter hides the card: say so, never "no longer open".
+  assert.match(conflictRefusal(true, open, true), /no longer matches the Quiet for filter/);
+  assert.doesNotMatch(conflictRefusal(true, open, true), /no longer open|is shown;/);
+  for (const gone of [undefined, {...open, status: "finished"}]) {
+    assert.match(conflictRefusal(true, gone, false), /no longer open/);
+  }
+});
+
 test("the page reads the tasks again after a refused close and says what it found", async () => {
   const lead = {id: "s1", member_id: "lead", label: "Lead"};
   const theirs = {...closable, task_id: "theirs", task_number: "2", title: "Abandoned task"};
@@ -1380,6 +1395,16 @@ test("the page reads the tasks again after a refused close and says what it foun
     await close("Abandoned task");
     assert.match(status.textContent, /no longer open, or the selected session can no longer see it/);
     assert.doesNotMatch(status.textContent, /current state is shown/);
+    // A conflict whose re-read fails does not claim the current state is shown.
+    listed = [other, theirs];
+    await panel.refresh({force: true});
+    answers.push({state: "conflict"});
+    broken = true;
+    await close("Abandoned task");
+    assert.match(status.textContent, /its current state could not be loaded/);
+    broken = false;
+    listed = [other];
+    await panel.refresh({force: true});
     // Leadership moved before the next close was answered.
     const pending = controls("Other task");
     pending.reason.value = "Nobody is continuing this";
@@ -1405,7 +1430,7 @@ test("the page reads the tasks again after a refused close and says what it foun
     broken = true;
     await close("Abandoned task");
     assert.match(status.textContent, /could not be read again to say why/);
-    assert.equal(writes.length, 5);
+    assert.equal(writes.length, 6);
   });
 });
 

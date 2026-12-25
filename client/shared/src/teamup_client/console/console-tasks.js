@@ -37,7 +37,19 @@ const closeRefused = {
     + "Nothing was changed.",
   owner: "The task is still open, but this operation is unavailable to the selected session. "
     + "Nothing was changed.",
+  conflictUnread: "The task changed before it could be closed, and its current state could not be "
+    + "loaded. Nothing was changed; read the tasks again before closing.",
+  filtered: "The task changed before it could be closed and no longer matches the Quiet for filter, "
+    + "so its card is hidden. Nothing was changed; choose Any time to see its current state.",
 };
+
+// How a `conflict` on a finish is worded once the tasks were read again: `read` is false when
+// that read failed, `task` is the task as now loaded, `hidden` whether the Quiet for filter hides it.
+export function conflictRefusal(read, task, hidden) {
+  if (!read) return closeRefused.conflictUnread;
+  if (!task || task.status !== "open") return closeRefused.gone;
+  return hidden ? closeRefused.filtered : closeErrors.conflict;
+}
 
 export function roomCommandError(state) {
   return Object.hasOwn(commandErrors, state) ? commandErrors[state] : undefined;
@@ -1095,8 +1107,9 @@ export function taskPanel(context) {
         status.textContent = roomCommandError(result.state)
           ?? (role && result.state === "not_found" ? finishRefusal(role, read, now, context.actor(),
             leadership) : undefined)
-          // A conflict on a task that has left the open list: there is no state to read again.
-          ?? (role && result.state === "conflict" && read && !now ? closeRefused.gone : undefined)
+          // `painted` holds every loaded open task; the Quiet for filter is applied when drawing.
+          ?? (role && result.state === "conflict" ? conflictRefusal(read, now,
+            Boolean(now) && quietTasks([now], quietFor, Date.now()).length === 0) : undefined)
           ?? (role ? finishError(result.state) : undefined)
           ?? errors[result.state] ?? errors.unavailable;
       }

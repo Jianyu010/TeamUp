@@ -693,6 +693,16 @@ def outcome_support_hint(name, arguments, code):
         # An unsettled close holds the room's queue, so a room post would be refused.
         if name != "teamup_finish_task" or arguments.get("outcome") not in ("stale", "superseded"):
             return ""
+        if code == "command_pending":
+            # Another command holds the queue; repeating this one cannot settle it.
+            return (
+                " An earlier command in this room is still unsettled, so this close was "
+                "not started. Retry that earlier call with exactly the arguments it had, "
+                "for example a close of this task sent with a different expected_version "
+                "or outcome_reason, and do not post in the room first: a post is refused "
+                "with command_pending too. When the earlier call has settled, read the "
+                "task and close it again if it is still open."
+            )
         return (
             " Retry this close with exactly the same arguments before you post in the "
             "room: until it settles, a post there is refused with command_pending. If "
