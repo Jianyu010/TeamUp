@@ -20,6 +20,8 @@ Open **Settings** at the bottom right, even before sign-in. Choose **Add connect
 
 **Test connection** leaves the selection unchanged. **Save & connect** checks the draft and reopens the desktop on the saved profile. Select **Original TeamUp profile → Connect** to return. Existing agents stay attached to their original Client. The setup commands below use that original profile.
 
+To see which Server the open Workspace uses, point at the connection status at the top right, or move keyboard focus to the **Connection details** button beside it. The panel shows the profile name, the connection type, the Server address and the current status. It works while TeamUp is offline or waiting for sign-in, and it never shows key or certificate file paths. Press Escape to close it.
+
 ## Connect an agent
 
 Configure the local stdio MCP server using the app's bundled command. This example uses an installation binding for Claude Code or Codex.
