@@ -7,8 +7,8 @@
     python -m scripts.ci.windows_pytest use-fast-drive [FOLDER] [--env NAME]...
 
 As a pytest plugin it deselects every ``windows_exclusions.pytest`` entry, as one
-``--deselect=<node ID>`` each would, and stops pytest when it cannot read the list or the list
-is empty. No shell carries the list, so none can lose it (#848).
+``--deselect=<node ID>`` each would, and stops pytest when the list is missing
+or malformed. No shell carries the list, so none can lose it (#848).
 ``run-excluded`` runs the listed IDs that fall under PATH (and not under an ignored glob),
 writing their outcome file; it writes an empty file when none do. It exits 0 whatever the
 listed tests did, and 1 when Python or pytest itself failed. ``coverage`` applies the shared
@@ -28,11 +28,12 @@ import posixpath
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from scripts.ci import pytest_outcomes, results
-from scripts.ci.gate import POLICY_PATH
+from scripts.ci.gate import POLICY_PATH, load_policy
 from scripts.ci.results import covered_by
 
 SUITE = "pytest"
@@ -45,9 +46,12 @@ PYTEST_OPTIONS = (
     "-v", "-rfEs", "--continue-on-collection-errors", "-o", "faulthandler_timeout=300",
     "-p", "no:cacheprovider",
 )
-# Seconds for the listed tests: a hang ends here, inside the step's 5-minute limit, which
-# would fail the job.
+# Seconds for all of run-excluded. The rest of the step's 5 minutes is for starting it, and for
+# stopping a hung test and reporting it: the step's own limit would fail the job.
 EXCLUDED_LIMIT = 240
+# Of these, the most for collecting. The tests keep enough to print the 120 s stack dump.
+COLLECT_LIMIT = 90
+LOADED = "teamup-listed-exclusions"  # config.stash key: how many entries the plugin loaded
 
 
 def _file(node: str) -> str:
@@ -153,30 +157,38 @@ def pytest_configure(config: Any) -> None:
     import pytest  # only here: the commands below run without pytest
 
     try:
-        nodes = results.windows_exclusions(SUITE, POLICY_PATH)
+        suites = load_policy(POLICY_PATH).get("windows_exclusions")
     except (OSError, ValueError) as error:
         raise pytest.UsageError(f"cannot read the Windows exclusions: {error}") from error
-    if not isinstance(nodes, dict) or not nodes:
-        raise pytest.UsageError(f"no windows_exclusions.{SUITE} entries in {POLICY_PATH}")
+    nodes = suites.get(SUITE) if isinstance(suites, dict) else None
+    if not isinstance(nodes, dict):  # an empty object is fine: nothing is excluded any more
+        raise pytest.UsageError(f"no windows_exclusions.{SUITE} object in {POLICY_PATH}")
+    config.stash[LOADED] = len(nodes)
     config.option.deselect = [*(config.option.deselect or []), *sorted(nodes)]
 
 
 def pytest_report_header(config: Any) -> str:
-    return f"listed Windows exclusions: {len(config.option.deselect)} deselected"
+    return f"listed Windows exclusions: {config.stash[LOADED]} loaded"
 
 
 def collected(paths: list[str], ignore_globs: list[str]) -> set[str]:
     """Node IDs pytest collects under the job's paths (ignoring the job's globs).
 
     Exit 1 (some modules failed to collect) keeps what was collected and shows why; any
-    other failure raises, so a broken collection never passes for "nothing to run".
+    other failure raises, so a broken collection never passes for "nothing to run". So does
+    one that takes longer than ``COLLECT_LIMIT``.
     """
     command = [
         sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider",
         "--continue-on-collection-errors", *(f"--ignore-glob={glob}" for glob in ignore_globs),
         *paths,
     ]
-    result = subprocess.run(command, capture_output=True, text=True, check=False)
+    try:
+        result = subprocess.run(
+            command, capture_output=True, text=True, check=False, timeout=COLLECT_LIMIT
+        )
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError(f"pytest --collect-only took over {COLLECT_LIMIT} s") from error
     nodes = {line.strip() for line in result.stdout.splitlines() if "::" in line}
     if result.returncode in (0, 5):
         return nodes
@@ -188,6 +200,7 @@ def collected(paths: list[str], ignore_globs: list[str]) -> set[str]:
 
 
 def _run_excluded(args: argparse.Namespace) -> int:
+    deadline = time.monotonic() + EXCLUDED_LIMIT
     wanted = sorted(
         node for node in listed(args.policy) if under(node, args.paths, args.ignore_glob)
     )
@@ -212,7 +225,7 @@ def _run_excluded(args: argparse.Namespace) -> int:
         sys.executable, "-m", "pytest", *PYTEST_OPTIONS, "-o", "faulthandler_timeout=120",
         "-p", "scripts.ci.pytest_outcomes", f"--outcomes-file={out}", *nodes,
     ]
-    code = _call(command, EXCLUDED_LIMIT)
+    code = _call(command, deadline - time.monotonic())
     finished, started = _progress(out)
     unfinished = [node for node in nodes if node not in finished]
     if code in (0, 1) and not unfinished:

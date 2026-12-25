@@ -338,19 +338,28 @@ def test_the_plugin_deselects_what_the_options_would(tmp_path, newline):
     plugin = _pytest(tmp_path, *PLUGIN)
     assert ran(plugin) == [f"{LISTED}::test_b[x y]", f"{LISTED}::test_c"]
     assert ran(plugin) == ran(_pytest(tmp_path, *(f"--deselect={node}" for node in nodes)))
-    assert "listed Windows exclusions: 2 deselected" in plugin.stdout
+    assert "listed Windows exclusions: 2 loaded" in plugin.stdout
 
 
 def test_the_plugin_keeps_a_deselect_option_of_the_command(tmp_path):
     _suite(tmp_path, THREE, [f"{LISTED}::test_a"])
     result = _pytest(tmp_path, *PLUGIN, f"--deselect={LISTED}::test_c")
     assert "2 passed, 2 deselected" in result.stdout
+    assert "listed Windows exclusions: 1 loaded" in result.stdout
+
+
+def test_an_empty_list_excludes_nothing(tmp_path):
+    _suite(tmp_path, THREE, [])
+    result = _pytest(tmp_path, *PLUGIN)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "listed Windows exclusions: 0 loaded" in result.stdout
+    assert "4 passed" in result.stdout
 
 
 @pytest.mark.parametrize(
-    "policy", [None, "", "{broken", "{}", '{"windows_exclusions": {"pytest": {}}}',
+    "policy", [None, "", "{broken", "{}", '{"windows_exclusions": {"nightly": {}}}',
                '{"windows_exclusions": {"pytest": ["a"]}}', '{"windows_exclusions": []}'],
-    ids=["missing", "blank", "broken", "no-key", "none-listed", "a-list", "no-object"],
+    ids=["missing", "blank", "broken", "no-key", "no-suite", "a-list", "no-object"],
 )
 def test_pytest_does_not_start_without_a_readable_list(tmp_path, policy):
     file = _suite(tmp_path, THREE, [])
@@ -404,6 +413,37 @@ def test_a_listed_test_that_hangs_is_stopped_with_a_warning(tmp_path, monkeypatc
     assert _excluded(tmp_path, monkeypatch, body, "test_a") == 0
     warning = f"::warning::Stopped after 5 s; listed tests without a result: {LISTED}::test_a"
     assert warning in capfd.readouterr().out
+
+
+def test_the_time_of_the_collection_comes_off_the_limit_of_the_tests(tmp_path, monkeypatch):
+    clock, limits = [1000.0], []
+
+    def collected(_paths, _globs):
+        clock[0] += 70
+        return {f"{LISTED}::test_a"}
+
+    def call(_command, limit):
+        limits.append(limit)
+
+    monkeypatch.setattr(windows_pytest.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(windows_pytest, "collected", collected)
+    monkeypatch.setattr(windows_pytest, "_call", call)
+    assert _excluded(tmp_path, monkeypatch, "", "test_a") == 0
+    assert limits == [windows_pytest.EXCLUDED_LIMIT - 70]
+
+
+def test_a_collection_that_hangs_fails_the_step_and_runs_nothing(tmp_path, monkeypatch, capfd):
+    monkeypatch.setattr(windows_pytest, "COLLECT_LIMIT", 1)
+    monkeypatch.setattr(windows_pytest, "_call", lambda *_: pytest.fail("ran the tests"))
+    assert _excluded(tmp_path, monkeypatch, "time.sleep(60)\ndef test_a(): pass\n", "test_a") == 1
+    assert "::error::Listed IDs not run: pytest --collect-only took over 1 s" in capfd.readouterr().out
+
+
+def test_the_limits_fit_the_step():
+    # 60 s of the step stay for its start and for ending a hung test; the tests get past
+    # their 120 s stack dump even after the longest collection.
+    assert windows_pytest.EXCLUDED_LIMIT <= 5 * 60 - 60
+    assert windows_pytest.EXCLUDED_LIMIT - windows_pytest.COLLECT_LIMIT > 120
 
 
 @pytest.mark.parametrize(
