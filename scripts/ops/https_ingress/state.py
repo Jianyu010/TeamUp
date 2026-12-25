@@ -9,6 +9,7 @@ import json
 import math
 import os
 import socket
+import stat
 from contextlib import contextmanager
 from pathlib import Path
 from time import monotonic, sleep
@@ -22,6 +23,8 @@ LOCK_NAME = "ingress.lock"
 LOCK_WAIT = 10
 # A log line dated further ahead than this is not believed.
 CLOCK_SLACK = 300
+# deploy/Caddyfile keeps this many rolled sign-in logs (roll_keep).
+ROLLED_KEPT = 2
 _STAGES = ("config", "certificate", "backend", "listener", "route", "external")
 
 
@@ -91,14 +94,42 @@ def _advertised(host: str, config: Config) -> bool:
     return name.lower() == config.host and int(port) == config.public_port
 
 
+def _log_lines(directory: Path):
+    """Lines of the current sign-in log and of the files Caddy rolled it into.
+
+    Caddy renames a full log to ``sign-ins-<time>-size.log`` and keeps two of them. Reading
+    them means a sign-in that rolled away before a check still counts. The times in
+    the lines decide what is new, so the order of the files does not matter.
+    """
+    stem, _, suffix = LOG_NAME.rpartition(".")
+
+    def regular(name):
+        try:
+            return stat.S_ISREG(os.lstat(directory / name).st_mode)
+        except OSError:
+            return False
+
+    try:
+        rolled = sorted(
+            name
+            for name in os.listdir(directory)
+            if name.startswith(f"{stem}-") and name.endswith(f".{suffix}") and regular(name)
+        )
+    except OSError:
+        return
+    # The names carry the time of the roll, so the last ones are the newest.
+    for name in (*rolled[-ROLLED_KEPT:], LOG_NAME):
+        try:
+            if regular(name):
+                yield from (directory / name).read_bytes().split(b"\n")
+        except OSError:
+            continue
+
+
 def read_evidence(config: Config, after: float, now: float, locality: Locality):
     """((time, peer) of outside sign-ins, count of local sign-ins) later than ``after``."""
     external, local = [], 0
-    try:
-        lines = (config.state_dir / LOG_NAME).read_bytes().split(b"\n")
-    except OSError:
-        return external, local
-    for line in lines:
+    for line in _log_lines(config.state_dir):
         try:
             entry = json.loads(line)
             request = entry["request"]

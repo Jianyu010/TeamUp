@@ -190,7 +190,10 @@ def check_listener(config: Config):
     if not served:
         return failed("port_conflict"), None, None
     served_sha256 = hashlib.sha256(served).hexdigest()
-    if expected is None or served != expected:
+    if expected is None:
+        # Nothing to compare with: the certificate stage names the same file.
+        return failed("certificate_unreadable", path=str(config.cert)), None, served_sha256
+    if served != expected:
         return failed("listener_certificate_differs"), None, served_sha256
     try:
         context = client_context(config)

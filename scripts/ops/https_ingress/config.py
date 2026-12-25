@@ -162,6 +162,11 @@ def _state_dir(values) -> Path | None:
             "and writable by nobody else.",
             "state_dir_unsafe",
         )
+    if info.st_mode & 0o700 != 0o700:
+        raise ConfigError(
+            "TEAMUP_HTTPS_STATE_DIR must be readable, writable and searchable by its owner.",
+            "state_dir_unsafe",
+        )
     return path
 
 

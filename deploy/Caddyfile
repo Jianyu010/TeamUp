@@ -6,17 +6,24 @@
 # Sign-in evidence for `python -m scripts.ops.https_ingress`, written only when
 # TEAMUP_HTTPS_STATE_DIR is set: one line per account login and nothing else.
 # See docs/modules/https-ingress-readiness.md.
-(teamup_sign_ins_off) {
+#
+# The site imports one of two snippets, chosen by the variable alone. Unset, the
+# import below names the empty snippet and the rest of its line is a comment. Set,
+# it names the second snippet, whose own name is the log path. Nothing here uses
+# snippet arguments, whose syntax differs between Caddy versions.
+(teamup_no_sign_in_log) {
 }
 
-(teamup_sign_ins_on) {
+({$TEAMUP_HTTPS_STATE_DIR:teamup_unset}/sign-ins.log) {
+	# Set but empty: too few arguments, and the configuration is rejected.
+	vars teamup_https_state_dir {$TEAMUP_HTTPS_STATE_DIR}
 	@teamup_not_sign_in not {
 		method POST
 		path /v1/auth/login
 	}
 	log_skip @teamup_not_sign_in
 	log {
-		output file {args[0]} {
+		output file {$TEAMUP_HTTPS_STATE_DIR}/sign-ins.log {
 			mode 0600
 			roll_size 1MiB
 			roll_keep 2
@@ -41,10 +48,6 @@
 	}
 }
 
-(teamup_sign_ins) {
-	import teamup_sign_ins_{args[1]} {args[2:]}
-}
-
 https://{$TEAMUP_HTTPS_HOST}:{$TEAMUP_HTTPS_PORT:443} {
 	bind {$TEAMUP_HTTPS_BIND:127.0.0.1}
 	vars teamup_https_bind {$TEAMUP_HTTPS_BIND:127.0.0.1}
@@ -55,9 +58,8 @@ https://{$TEAMUP_HTTPS_HOST}:{$TEAMUP_HTTPS_PORT:443} {
 	vars teamup_upstream_port {$TEAMUP_UPSTREAM_PORT}
 	tls {$TEAMUP_TLS_CERT} {$TEAMUP_TLS_KEY}
 
-	# Unset: the text after the default is a comment and no log is configured.
-	# Set: the log goes to <dir>/sign-ins.log. Set but empty: rejected.
-	import teamup_sign_ins {$TEAMUP_HTTPS_STATE_DIR:unset off #} on {$TEAMUP_HTTPS_STATE_DIR}/sign-ins.log
+	# Unset: no log is configured. Set: the log goes to <dir>/sign-ins.log.
+	import {$TEAMUP_HTTPS_STATE_DIR:teamup_no_sign_in_log #}/sign-ins.log
 
 	@teamup path /v1/* /console/ /dashboard/ /console/console.css /console/console.js /console/maintenance.js /console/accounts.js /console/server-updates.js
 	handle @teamup {

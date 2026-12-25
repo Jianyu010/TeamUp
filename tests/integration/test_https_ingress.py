@@ -374,14 +374,14 @@ def test_a_state_directory_that_is_absent_or_a_file_is_refused(deployment, capsy
 
 
 @stored
-@pytest.mark.parametrize("kind", ["symlink", "group_writable"])
+@pytest.mark.parametrize("kind", ["symlink", "group_writable", "owner_read_only"])
 def test_an_unsafe_state_directory_is_refused(deployment, capsys, tmp_path, kind):
     target = tmp_path / kind
     if kind == "symlink":
         target.symlink_to(deployment.state_dir, target_is_directory=True)
     else:
         target.mkdir()
-        target.chmod(0o770)
+        target.chmod(0o770 if kind == "group_writable" else 0o500)
 
     code, _, err = deployment.write(TEAMUP_HTTPS_STATE_DIR=target).run(capsys)
 
@@ -565,7 +565,7 @@ def test_an_unreadable_certificate_or_ca_file_is_named(deployment, capsys, pki, 
     assert no_cert["stages"]["certificate"] == {
         "result": "failed", "code": "certificate_unreadable", "path": str(missing),
     }
-    assert stage_codes(no_cert)["listener"] == "listener_certificate_differs"
+    assert no_cert["stages"]["listener"] == no_cert["stages"]["certificate"]
     assert no_ca["stages"]["certificate"]["code"] == "certificate_unreadable"
     assert no_ca["stages"]["listener"] == {
         "result": "failed", "code": "certificate_unreadable", "path": str(missing),
@@ -1151,19 +1151,27 @@ def test_todays_variable_set_leaves_the_caddyfile_without_a_log():
         lines = [line.split("#")[0].strip() for line in substituted(site, environ).splitlines()]
         return [line for line in lines if line]
 
-    assert "{$TEAMUP_HTTPS_STATE_DIR}" not in source.split("import teamup_sign_ins ")[0]
+    # No snippet-argument syntax: {args[N]} needs Caddy 2.7 and {args.N} is deprecated.
+    assert "{args" not in source
     off = directives(today)
-    assert "import teamup_sign_ins unset off" in off
+    assert "import teamup_no_sign_in_log" in off
     assert not any(line.startswith(("log", "servers", "protocols")) for line in off)
-    assert "teamup_sign_ins_off) {\n}" in source
+    assert "(teamup_no_sign_in_log) {\n}" in source
+    assert "(teamup_unset/sign-ins.log) {" in substituted(source, today)
 
-    on = directives(today | {"TEAMUP_HTTPS_STATE_DIR": "/var/lib/teamup/https"})
-    assert (
-        "import teamup_sign_ins /var/lib/teamup/https on /var/lib/teamup/https/sign-ins.log" in on
-    )
-    assert [line for line in on if not line.startswith("import teamup_sign_ins")] == [
-        line for line in off if not line.startswith("import teamup_sign_ins")
+    state_dir = "/var/lib/teamup/https"
+    with_log = today | {"TEAMUP_HTTPS_STATE_DIR": state_dir}
+    on = directives(with_log)
+    assert f"import {state_dir}/sign-ins.log" in on
+    assert f"({state_dir}/sign-ins.log) {{" in substituted(source, with_log)
+    assert f"output file {state_dir}/sign-ins.log {{" in substituted(source, with_log)
+    assert [line for line in on if not line.startswith("import ")] == [
+        line for line in off if not line.startswith("import ")
     ]
+    # Set but empty: the imported snippet's vars line has too few arguments.
+    empty = substituted(source, today | {"TEAMUP_HTTPS_STATE_DIR": ""})
+    assert "import /sign-ins.log" in empty and "(/sign-ins.log) {" in empty
+    assert "\tvars teamup_https_state_dir \n" in empty
     options = source[: source.index("}") + 1]
     assert options.split() == ["{", "admin", "off", "auto_https", "off", "}"]
 
@@ -1441,6 +1449,17 @@ def test_only_sign_in_lines_for_the_advertised_origin_are_evidence(
         log_line(OUTSIDE, 160.0, f"{HOST}:"),
         log_line(OUTSIDE, 160.0, f"{HOST}:{'4' * 5000}"),
         log_line(OUTSIDE, 160.0, "other.test:443"),
+        log_line(OUTSIDE, 160.0, "[2001:db8::1]"),
+        log_line(OUTSIDE, 160.0, "[2001:db8::1]:443"),
+        log_line(OUTSIDE, 160.0, f"[{HOST}]:443"),
+        log_line(OUTSIDE, 160.0, f"{HOST}:443:443"),
+        log_line(OUTSIDE, 160.0, f"{HOST}:-443"),
+        log_line(OUTSIDE, 160.0, f"{HOST}:\u0664\u0664\u0663"),
+        log_line(OUTSIDE, 160.0, name, status=10**400),
+        log_line(OUTSIDE, 160.0, name, status="200"),
+        log_line(OUTSIDE, 160.0, name).replace("160.0", "-" + "9" * 400),
+        log_line(OUTSIDE, 160.0, name).replace("160.0", "1e999"),
+        log_line(OUTSIDE, 160.0, name).replace("160.0", "-Infinity"),
         log_line(OUTSIDE, 160.0, name, status=401),
         log_line(OUTSIDE, 160.0, name, method="GET"),
         log_line(OUTSIDE, 160.0, name, uri="/v1/auth/login?next=1"),
@@ -1470,6 +1489,44 @@ def test_only_sign_in_lines_for_the_advertised_origin_are_evidence(
     )
     log.unlink()
     assert state.read_evidence(config, 100.0, 400.0, state.Locality(config)) == ([], 0)
+
+
+def test_sign_ins_in_rolled_logs_count_and_other_files_do_not(deployment, tmp_path, monkeypatch):
+    own_address(monkeypatch)
+    config = configured(deployment, tmp_path, TEAMUP_HTTPS_BIND="192.0.2.10")
+    name = f"{HOST}:{config.public_port}"
+    directory = config.state_dir
+
+    def write(file_name, *lines):
+        (directory / file_name).write_bytes("".join(lines).encode())
+
+    # Caddy v2.11.9 renames a full log to sign-ins-<UTC time>-size.log and keeps two.
+    write("sign-ins-2026-12-01T00-00-00.000-size.log", log_line(OUTSIDE, 105.0, name))
+    write("sign-ins-2026-12-02T00-00-00.000-size.log", log_line(OUTSIDE, 110.0, name))
+    write(
+        "sign-ins-2026-12-03T00-00-00.000-size.log",
+        log_line("2001:db8::1", 120.0, name), log_line("127.0.0.1", 125.0, name),
+    )
+    write(state.LOG_NAME, log_line(OUTSIDE, 130.0, name))
+    # Not the proxy's files: another name, a compressed roll, a directory, the state file.
+    write("sign-ins.log.bak", log_line(OUTSIDE, 140.0, name))
+    write("other-2026-12-03.log", log_line(OUTSIDE, 141.0, name))
+    write("sign-ins-2026-12-04T00-00-00.000-size.log.gz", log_line(OUTSIDE, 142.0, name))
+    (directory / "sign-ins-2026-12-05.log").mkdir()
+    write(state.STATE_NAME, log_line(OUTSIDE, 143.0, name))
+
+    found = state.read_evidence(config, 100.0, 400.0, state.Locality(config))
+
+    # The oldest roll is past the two that are kept, so it is not read.
+    assert found == ([(110.0, OUTSIDE), (120.0, "2001:db8::1"), (130.0, OUTSIDE)], 1)
+
+    # A sign-in that rolled away before the check still verifies.
+    (directory / state.LOG_NAME).unlink()
+    report, data = command.assess(
+        config, {"baseline_at": 100.0}, local_stages(), "leaf", 400.0
+    )
+    assert report["stages"]["external"]["result"] == "verified"
+    assert data["verified_at"] == 120.0
 
 
 def test_the_outside_sign_in_is_judged_from_the_prior_state_and_the_log(
@@ -1669,6 +1726,87 @@ def test_no_single_changed_value_in_a_stored_report_reaches_the_renderer(
                 json.dumps(candidate)
                 assert command._exit_code(candidate, True) in (0, 1, 3)
     assert tried > 500 and refused > tried // 2
+
+
+HOSTILE = (
+    None, True, False, 0, -1, 7, 200, 2**40, 10**400, -(10**400), 1.5, 1e308, -1e308,
+    float("nan"), float("inf"), float("-inf"), "", "x", "x" * 10_000, "9" * 5000,
+    f"{HOST}:{'9' * 5000}", "[::1]:443", ":", "::", "\x00", "\ud800", [], [[]], {}, {"a": {}},
+)
+
+
+def _paths(value, prefix=()):
+    if prefix:
+        yield prefix
+    if isinstance(value, dict):
+        for key, item in value.items():
+            yield from _paths(item, (*prefix, key))
+
+
+def _with(document, where, replacement):
+    copy = json.loads(json.dumps(document))
+    parent = copy
+    for key in where[:-1]:
+        parent = parent[key]
+    parent[where[-1]] = replacement
+    return copy
+
+
+def test_no_value_in_the_log_or_the_state_file_makes_check_or_status_fail(
+    deployment, tmp_path, monkeypatch
+):
+    """Anyone who can reach the port writes log lines; nothing in them may end a check."""
+    own_address(monkeypatch)
+    config = configured(deployment, tmp_path, TEAMUP_HTTPS_BIND="192.0.2.10")
+    name = f"{HOST}:{config.public_port}"
+    log = config.state_dir / state.LOG_NAME
+    stored = config.state_dir / state.STATE_NAME
+    good = json.loads(log_line(OUTSIDE, 1030.0, name))
+
+    lines = [
+        json.dumps(_with(good, where, value))
+        for where in _paths(good)
+        for value in HOSTILE
+    ]
+    lines += [json.dumps(value) for value in HOSTILE]
+    raw = [line.encode("utf-8", "surrogatepass") for line in lines]
+    raw += [b"\xff\xfe\x00", b"\x00" * 64, b"{" * 50_000, b"[" * 50_000, b'{"ts":' + b"9" * 5000]
+    log.write_bytes(b"\n".join(raw) + b"\r\n\n")
+    locality = state.Locality(config)
+
+    outside, local = state.read_evidence(config, 1000.0, 1040.0, locality)
+
+    assert len(raw) > 200
+    # Only a line that is still a whole sign-in for this origin is counted.
+    assert all(when == 1030.0 or peer != OUTSIDE for when, peer in outside)
+    assert len(outside) + local < len(raw) // 4
+    report, data = command.assess(config, {"baseline_at": 1000.0}, local_stages(), "leaf", 1040.0)
+    assert state._report(report)
+    command.render(report, config)
+
+    # The same values in every place of a stored state: it is used whole or not at all.
+    log.write_bytes(log_line(OUTSIDE, 1030.0, name).encode())
+    _, data = command.assess(config, {"baseline_at": 1000.0}, local_stages(), "leaf", 1040.0)
+    assert data["verified_peer"] == OUTSIDE
+    used = 0
+    for where in _paths(data):
+        for value in HOSTILE:
+            document = _with(data, where, value)
+            stored.write_bytes(json.dumps(document).encode("utf-8", "surrogatepass"))
+            loaded = state.load(config)
+            report, stored_at = command.run_status(config)
+            command.render(report, config, stored_at)
+            assert command._exit_code(report, True) in (0, 1, 3, 4)
+            json.dumps(report)
+            if loaded is not None:
+                used += 1
+                again, _ = command.assess(config, loaded, local_stages(), "leaf", 1050.0)
+                command.render(again, config)
+    assert used < len(HOSTILE) * 12
+    for junk in (b"\xff\xfe", b"\x00", b"9" * 5000, b"[" * 50_000, b'{"report":' * 20_000):
+        stored.write_bytes(junk)
+        assert state.load(config) is None
+        assert command.run_status(config)[1] is None
 
 
 def test_a_state_directory_that_cannot_be_used_ends_without_a_traceback(
