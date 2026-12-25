@@ -353,6 +353,33 @@ test("an absent profile is reported as setup, and nothing is forwarded while it 
   assert.deepEqual(await response.json(), {state: "not_found"});
 });
 
+test("with a Client endpoint the connection read answers 404 itself and the Client is not asked", async t => {
+  // The WSL host has never forwarded this route: it is not among the reads it
+  // proxies, and the managed-connection controls belong to the macOS host.
+  // First run (#571) adds the setup answer only; a signed-in Client's Console
+  // gets the same local 404 as before, which the renderer reads as "no
+  // managed connection" and goes on to the Workspace.
+  const received = [];
+  const client = http.createServer((request, response) => {
+    received.push(request.url);
+    response.writeHead(200, {"Content-Type": "application/json"});
+    response.end("{}");
+  });
+  client.listen(0, "127.0.0.1");
+  await once(client, "listening");
+  t.after(() => new Promise(done => client.close(done)));
+  const endpoint = {port: client.address().port, token};
+  for (const settings of [undefined, {handle: () => assert.fail("not a settings request")}]) {
+    const handle = createConsoleHandler(assets, async () => endpoint, undefined, settings);
+    const response = await handle(consoleRequest("/api/connection"));
+    assert.equal(response.status, 404);
+    assert.deepEqual(await response.json(), {state: "not_found"});
+    // The reads it does proxy still reach the Client.
+    assert.equal((await handle(consoleRequest("/api/workspace"))).status, 200);
+  }
+  assert.deepEqual(received, ["/api/workspace", "/api/workspace"]);
+});
+
 test("without the settings host the connection route does not exist", async () => {
   const handle = createConsoleHandler(assets, () => assert.fail("no launch"));
   assert.equal((await handle(consoleRequest("/api/connection"))).status, 404);

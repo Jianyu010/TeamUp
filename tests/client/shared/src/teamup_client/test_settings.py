@@ -326,7 +326,9 @@ def test_setup_refuses_a_relative_path_a_shared_socket_directory_and_a_running_c
                     call(op, "http", values=values, config=str(config))
                 assert refusal.value.code == code
             probe.assert_not_called()
-            assert not target.exists()
+            # Nothing was written at the refused path, through a link either,
+            # nor at the profile path.
+            assert not Path(config).exists() and not target.exists()
 
         refused("invalid_configuration", "relative/client.json")
         dangling = Path(directory) / "link.json"
@@ -347,19 +349,23 @@ def test_setup_refuses_a_relative_path_a_shared_socket_directory_and_a_running_c
         refused("profile_location_unusable")
         lock.unlink()
 
-        def earlier_client():
-            holder = subprocess.Popen(
-                [sys.executable, "-c", HOLD_THE_CLIENT_LOCK, str(client_socket)],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
-            )
-            assert holder.stdout.readline().strip() == "held"
-            return holder
-
         def stop(holder):
             holder.kill()
             holder.wait(timeout=30)
             holder.stdin.close()
             holder.stdout.close()
+
+        def earlier_client():
+            holder = subprocess.Popen(
+                [sys.executable, "-c", HOLD_THE_CLIENT_LOCK, str(client_socket)],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+            )
+            try:
+                assert holder.stdout.readline().strip() == "held"
+            except BaseException:
+                stop(holder)
+                raise
+            return holder
 
         # An earlier Client that waits for sign-in: it holds the Client lock and
         # its Console cache, and has no Client socket yet.
@@ -387,6 +393,61 @@ def test_setup_refuses_a_relative_path_a_shared_socket_directory_and_a_running_c
         assert not target.exists()
         assert call("setup", "http", values=values, config=str(target)) == {"state": "ready"}
         assert read_config(target).socket_path == client_socket
+
+
+def test_only_an_unknown_operation_makes_the_helper_answer_invalid_request(monkeypatch, capsys):
+    # The bridge reads `invalid_request` from `setup` as a helper that predates
+    # the operation (`update_required`). That holds only while a helper that
+    # has the operation gives every bad input another code.
+    import io
+    import json
+
+    monkeypatch.setattr(sys, "argv", ["settings", "/trusted/ssh.py"])
+    monkeypatch.setattr(settings.os, "umask", lambda mask: mask)
+
+    def answer(request):
+        raw = request if isinstance(request, bytes) else json.dumps(request).encode()
+        monkeypatch.setattr(sys, "stdin", type("Input", (), {"buffer": io.BytesIO(raw)})())
+        settings.main()
+        return json.loads(capsys.readouterr().out)
+
+    with short_socket_dir() as directory, patch("teamup_client._server_settings._probe") as probe:
+        config = str(Path(directory) / "client.json")
+        local = {"url": "http://127.0.0.1:8765"}
+        bad = [
+            b"not json",
+            {"op": "setup"},
+            {"op": "setup", "provider": "http", "values": local},
+            {"op": "setup", "provider": "http", "values": local, "config": 7},
+            {"op": "setup", "provider": "chat", "values": local, "config": config},
+            {"op": "setup", "provider": "http", "values": [], "config": config},
+            {"op": "setup", "provider": "http", "values": {}, "config": config},
+            {"op": "setup", "provider": "http", "values": {"url": 7}, "config": config},
+            {"op": "setup", "provider": "http", "values": {"url": "x" * 5000}, "config": config},
+            {"op": "setup", "provider": "http", "values": {"url": "not an origin"}, "config": config},
+            {"op": "setup", "provider": "http", "values": {"url": "http://example.com"}, "config": config},
+            {"op": "setup", "provider": "http", "values": {**local, "extra": "1"}, "config": config},
+            {"op": "setup", "provider": "https", "values": {"url": "http://team.example"}, "config": config},
+            {"op": "setup", "provider": "https", "config": config,
+             "values": {"url": "https://team.example", "ca_file": str(Path(directory) / "missing.pem")}},
+            {"op": "setup", "provider": "https", "config": config,
+             "values": {"url": "https://team.example", "ca_file": "relative.pem"}},
+            {"op": "setup", "provider": "ssh", "values": {"host": "-oProxyCommand=x", "remote_port": "8765"},
+             "config": config},
+            {"op": "setup", "provider": "ssh", "values": {"host": "office", "remote_port": "port"}, "config": config},
+            {"op": "setup", "provider": "ssh", "config": config,
+             "values": {"host": "office", "remote_port": "8765", "identity_file": str(Path(directory) / "no-key")}},
+        ]
+        for request in bad:
+            result = answer(request)
+            assert "error" in result and result["error"] != "invalid_request", (request, result)
+        probe.assert_not_called()
+        assert list(Path(directory).iterdir()) == []
+        # The one source of the code: an operation this helper does not have,
+        # which is how a helper without `setup` answers it.
+        assert answer({"op": "publish", "provider": "http", "values": local, "config": config}) == {
+            "error": "invalid_request"
+        }
 
 
 def test_the_helper_reports_fixed_codes_for_setup_refusals(monkeypatch, capsys):

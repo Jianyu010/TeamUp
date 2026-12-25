@@ -390,9 +390,19 @@ def test_first_run_setup_publishes_the_original_ssh_profile_and_the_launcher_ope
 
     # The desktop launcher now opens the Client, which waits for sign-in.
     opened = launch(ws, provider)
-    assert opened.returncode == 0, opened.stderr
-    pid = int(agent_socket.with_name(agent_socket.name + ".desktop").joinpath("client.pid").read_text())
+    pid_file = agent_socket.with_name(agent_socket.name + ".desktop").joinpath("client.pid")
+    pid = None
+
+    def exited():
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        return False
+
     try:
+        assert opened.returncode == 0, opened.stderr
+        pid = int(pid_file.read_text())
         with private_console(opened.stdout) as (console, _):
             assert console.get("/api/login").json()["state"] == "sign_in_required"
             assert console.get("/api/destination").json() == {
@@ -408,17 +418,19 @@ def test_first_run_setup_publishes_the_original_ssh_profile_and_the_launcher_ope
                 asyncio.run(handle({**draft, "op": op, "values": values}, provider))
         assert not profile.exists()
     finally:
-        with suppress(ProcessLookupError):
-            os.kill(pid, signal.SIGTERM)
-
-        def exited():
+        # Whatever failed above, no Client this test started is left running.
+        if pid is None:
+            with suppress(OSError, ValueError):
+                pid = int(pid_file.read_text())
+        if pid is not None:
+            with suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGTERM)
             try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                return True
-            return False
-
-        wait_for(exited, None, 10, "first-run Client shutdown")
+                wait_for(exited, None, 10, "first-run Client shutdown")
+            except BaseException:
+                with suppress(ProcessLookupError):
+                    os.kill(pid, signal.SIGKILL)
+                raise
     # What the Client left behind is not a running Client.
     assert agent_socket.with_name(agent_socket.name + ".lock").exists()
     assert asyncio.run(handle({**draft, "op": "test", "values": values}, provider)) == {"state": "ready"}

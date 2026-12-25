@@ -303,7 +303,14 @@ def run_launcher(profile, state):
             env=minimal_env(), check=False,
         )
         writer.close()
-        return result, reader.recv(4096).decode()
+        # A stream delivers the output in as many pieces as it likes: read to
+        # the end. The launcher has exited and this end is closed, so the end
+        # comes unless a process it left behind still holds the socket.
+        reader.settimeout(30)
+        chunks = []
+        while chunk := reader.recv(4096):
+            chunks.append(chunk)
+        return result, b"".join(chunks).decode()
     finally:
         reader.close()
         with suppress(OSError):
