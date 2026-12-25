@@ -16,7 +16,7 @@ from datetime import UTC, datetime, timedelta
 from errno import EDQUOT, EFBIG, ELOOP, ENOSPC
 from pathlib import Path
 from select import select
-from tempfile import TemporaryDirectory, TemporaryFile
+from tempfile import TemporaryDirectory
 from time import monotonic
 
 SOURCE_LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
@@ -37,6 +37,7 @@ MANIFEST = "manifest.json"
 MAX_MANIFEST_BYTES = 1024 * 1024
 SSH_TIMEOUT_SECONDS = 180
 CHUNK = 1024 * 1024
+MAX_RECEIPT_BYTES = 512
 NO_ROOM = (ENOSPC, EDQUOT, EFBIG)
 
 
@@ -89,29 +90,40 @@ def warn_unknown_ledgers(entries: dict) -> None:
 
 
 def run_capture(
-    command: list[str], stored, receipt, timeout_seconds: float
-) -> tuple[int, int]:
-    """Run the capture and store its response; return its exit status and full size.
+    command: list[str], stored, timeout_seconds: float
+) -> tuple[int, int, bytes]:
+    """Run the capture and store its response; return its status, full size and receipt.
 
     A disk that fills up does not stop the response: the receipt at its end tells
-    whether the part that found room holds the whole database. Everything ends at the
+    whether the part that found room holds the whole database. So the receipt itself
+    stays in memory, and one that is longer than any valid receipt is cut off. Everything ends at the
     deadline, and a process that SSH leaves behind with the output open is not waited for.
     """
     deadline = monotonic() + timeout_seconds
-    size, full = 0, False
+    size, full, receipt = 0, False, b""
     process = subprocess.Popen(
-        command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=receipt, bufsize=0
+        command,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=0,
     )
+    streams = [process.stdout, process.stderr]
     try:
-        while (remaining := deadline - monotonic()) > 0:
-            # Asked before the look at the pipe: all that SSH wrote is in there by then.
+        while streams and (remaining := deadline - monotonic()) > 0:
+            # Asked before the look at the pipes: all that SSH wrote is in there by then.
             ended = process.poll() is not None
-            if not select([process.stdout], [], [], 0 if ended else min(remaining, 0.1))[0]:
+            ready = select(streams, [], [], 0 if ended else min(remaining, 0.1))[0]
+            if not ready:
                 if ended:
                     break
                 continue
-            if not (chunk := process.stdout.read(CHUNK)):
-                break
+            if not (chunk := ready[0].read(CHUNK)):
+                streams.remove(ready[0])
+                continue
+            if ready[0] is process.stderr:
+                receipt = (receipt + chunk)[: MAX_RECEIPT_BYTES + 1]
+                continue
             size += len(chunk)
             rest = memoryview(chunk)
             while rest and not full:
@@ -121,12 +133,13 @@ def run_capture(
                     if exc.errno not in NO_ROOM:
                         raise
                     full = True
-        return process.wait(max(0, deadline - monotonic())), size
+        return process.wait(max(0, deadline - monotonic())), size, receipt
     finally:
         if process.poll() is None:
             process.kill()
             process.wait()
         process.stdout.close()
+        process.stderr.close()
 
 
 @contextmanager
@@ -216,19 +229,15 @@ def receive_snapshot(
         host,
         source,
     ]
-    with (
-        private_file(staging / name, create=True) as snapshot,
-        TemporaryFile(dir=staging) as receipt,
-    ):
+    with private_file(staging / name, create=True) as snapshot:
         try:
-            status, sent = run_capture(command, snapshot, receipt, timeout_seconds)
+            status, sent, receipt = run_capture(command, snapshot, timeout_seconds)
         except subprocess.TimeoutExpired:
             raise BackupError(f"SSH capture timed out for {source}") from None
         if status != 0:
             raise BackupError(f"SSH capture failed for {source}")
 
-        receipt.seek(0)
-        if not (match := RECEIPT.fullmatch(receipt.read(512))):
+        if not (match := RECEIPT.fullmatch(receipt)):
             raise BackupError(f"invalid SSH checksum receipt for {source}")
         if match[4] is not None and int(match[4]) >= sent:
             raise BackupError(f"invalid SSH checksum receipt for {source}")

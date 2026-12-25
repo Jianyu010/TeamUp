@@ -61,7 +61,56 @@ def serving_command(argv: list[str]) -> tuple[list[str], list[str]] | None:
     return argv[:end], argv[end:]
 
 
-def running_servers(database: Path) -> list[tuple[Path | None, list[str]]]:
+def only_ours_to_change(path: Path) -> bool:
+    """Whether no other user but root can change what this path leads to."""
+    for part in (path, *path.parents):
+        info = os.lstat(part)
+        if info.st_uid not in (0, os.geteuid()):
+            return False
+        shared = stat.S_IMODE(info.st_mode) & 0o022 and not info.st_mode & stat.S_ISVTX
+        if shared and not stat.S_ISLNK(info.st_mode):
+            return False
+    return True
+
+
+def running_command(process: Path, directory: Path, command: list[str]) -> list[str] | None:
+    """The command with absolute paths; None if it is not certain what it leads to.
+
+    An absolute path is what the user started. Anything else depended on the working
+    directory or the PATH of that moment. /proc names the program that runs, but not the
+    virtual environment through which it was found, so the path must lead to that program.
+    """
+    resolved = list(command)
+    try:
+        if not Path(command[0]).is_absolute():
+            if "/" in command[0]:
+                program = directory / command[0]
+            else:
+                variables = (process / "environ").read_bytes().split(b"\0")
+                [path] = [v[5:] for v in variables if v.startswith(b"PATH=")]
+                folders = [directory / folder for folder in os.fsdecode(path).split(":")]
+                program = next(
+                    folder / command[0]
+                    for folder in folders
+                    if os.access(folder / command[0], os.X_OK)
+                )
+            if not program.samefile(process / "exe") or not only_ours_to_change(program):
+                return None
+            resolved[0] = str(program)
+        # The last word is the script, unless a module was named or there is none.
+        if len(command) > 1 and command[-1] != "teamup_server.main":
+            script = Path(command[-1])
+            if not script.is_absolute():
+                script = directory / script
+                if not script.is_file() or not only_ours_to_change(script):
+                    return None
+                resolved[-1] = str(script)
+    except (OSError, StopIteration, ValueError):
+        return None
+    return resolved
+
+
+def running_servers(database: Path) -> list[tuple[Path | None, list[str] | None]]:
     """The ledger (None: no such option) and command of each running Server of this database.
 
     Only processes of the current user count: any other user could give a process the
@@ -89,7 +138,10 @@ def running_servers(database: Path) -> list[tuple[Path | None, list[str]]]:
             if options.db is None or not (directory / options.db).samefile(database):
                 continue
             ledger = options.reconciliation_ledger
-            found.append((None if ledger is None else directory / ledger, command))
+            found.append((
+                None if ledger is None else directory / ledger,
+                running_command(process, directory, command),
+            ))
         except (argparse.ArgumentError, OSError):
             continue  # It has ended, or it serves a database that is gone.
     return found
@@ -159,7 +211,11 @@ def copy_ledger(source: Path, copy: Path, deadline: float) -> str | None:
 def restore_test(
     command: list[str] | None, snapshot: Path, ledger: Path, deadline: float
 ) -> str | None:
-    """Let the Server's own release restore the pair, in the snapshot itself."""
+    """Let the Server's own release restore the pair, in the snapshot itself.
+
+    The command refuses with status 2. Any other failure, such as a crash on a full
+    disk, says nothing about the pair.
+    """
     remaining = deadline - monotonic()
     if command is None or not Path(command[0]).is_absolute() or remaining <= 0:
         return "untested"
@@ -177,7 +233,7 @@ def restore_test(
         )
     except (OSError, subprocess.TimeoutExpired):
         return "untested"
-    return None if result.returncode == 0 else "refused"
+    return {0: None, 2: "refused"}.get(result.returncode, "untested")
 
 
 def send(path: Path) -> str:
@@ -203,13 +259,17 @@ def capture(args: argparse.Namespace, staging: Path) -> list[str]:
 
     receipt = [f"TEAMUP_BACKUP_SHA256 {send(snapshot)}"]
     command = args.teamup_server and [str(args.teamup_server)]
-    if command is None and running:
-        command = running[0][1]
+    if command is None:
+        command = next((found for _, found in running if found is not None), None)
     if problem == UNKNOWN:
-        # The release refuses an empty ledger for a database that applied decisions.
-        copy.touch(mode=0o600)
-        if restore_test(command, snapshot, copy, deadline) == "refused":
-            problem = "needed"
+        if command is not None:
+            # The release refuses an empty ledger for a database that applied decisions.
+            try:
+                copy.touch(mode=0o600)
+                verdict = restore_test(command, snapshot, copy, deadline)
+            except OSError:
+                verdict = "untested"
+            problem = {None: UNKNOWN, "refused": "needed"}.get(verdict, verdict)
         return [*receipt, f"TEAMUP_BACKUP_LEDGER {problem}"]
     if not copy.exists():
         if source is None and problem is None and args.ledger is None:

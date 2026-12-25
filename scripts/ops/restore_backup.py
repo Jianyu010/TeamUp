@@ -7,7 +7,7 @@ import re
 import sqlite3
 import stat
 import sys
-from contextlib import closing
+from contextlib import closing, suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -148,9 +148,21 @@ def restore_database(
             ) from exc
 
 
+def _identity(path: Path) -> tuple[int, int]:
+    info = os.lstat(path)
+    return info.st_dev, info.st_ino
+
+
+def _withdraw(destination: Path, created: tuple[int, int] | None) -> None:
+    """Delete the published ledger again, if it is the file that this run created."""
+    with suppress(OSError):
+        if created is not None and _identity(destination) == created:
+            destination.unlink()
+
+
 def _publish_windows_ledger(
     source: Path, destination: Path, expected_digest: str
-) -> None:
+) -> tuple[int, int]:
     """The same with the private storage rules of the database restore."""
     from teamup_server.private_paths import (
         PrivatePathError,
@@ -161,7 +173,7 @@ def _publish_windows_ledger(
         require_windows_private,
     )
 
-    parent, published = destination.parent, False
+    parent, created = destination.parent, None
     try:
         require_windows_private(parent)
         require_windows_private(source, directory=False)
@@ -170,6 +182,7 @@ def _publish_windows_ledger(
             copy_verified_snapshot(source, staged, expected_digest)
             with staged.open("rb+") as file:
                 os.fsync(file.fileno())
+            created = _identity(staged)
             with (
                 closing(open_windows_parent(parent)) as guard,
                 closing(open_windows_publish_file(staged, private_identity(staged))) as file,
@@ -179,50 +192,61 @@ def _publish_windows_ledger(
                     file.rename_into(guard, destination.name)
                 except FileExistsError:
                     raise RestoreError("choose a new ledger destination") from None
-                published = True
                 file.verify()
                 guard.verify()
+        return created
     except BaseException as exc:
-        if published:
-            destination.unlink()
+        _withdraw(destination, created)
         if isinstance(exc, PrivatePathError):
             raise _restore_error(exc.category, exc) from None
         raise
 
 
-def publish_ledger(source: Path, destination: Path, expected_digest: str) -> None:
-    """Publish the ledger copy of a backup under a new name, whole or not at all."""
+def publish_ledger(
+    source: Path, destination: Path, expected_digest: str
+) -> tuple[int, int]:
+    """Publish the ledger copy of a backup under a new name, whole or not at all.
+
+    Return the identity of the new file, for a restore that fails later.
+    """
     if not re.fullmatch(r"[0-9a-f]{64}", expected_digest):
         raise RestoreError("SHA-256 must be 64 lowercase hexadecimal characters")
     if sys.platform == "win32":
-        _publish_windows_ledger(source, destination, expected_digest)
-        return
+        return _publish_windows_ledger(source, destination, expected_digest)
     parent = destination.parent.resolve(strict=True)
     info = parent.stat()
     if info.st_uid != os.geteuid() or info.st_mode & 0o077:
         raise RestoreError(
             "destination directory must be private and owned by the current user"
         )
-    with TemporaryDirectory(prefix=".teamup-restore-", dir=parent) as staging:
-        staged = Path(staging) / "verified.jsonl"
-        copy_verified_snapshot(source, staged, expected_digest)
-        with staged.open("rb") as file:
-            os.fsync(file.fileno())
-        try:
-            os.link(staged, parent / destination.name)
-        except FileExistsError:
-            raise RestoreError("choose a new ledger destination") from None
-    directory = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+    destination, created = parent / destination.name, None
     try:
-        os.fsync(directory)
-    finally:
-        os.close(directory)
+        with TemporaryDirectory(prefix=".teamup-restore-", dir=parent) as staging:
+            staged = Path(staging) / "verified.jsonl"
+            copy_verified_snapshot(source, staged, expected_digest)
+            with staged.open("rb") as file:
+                os.fsync(file.fileno())
+            created = _identity(staged)
+            try:
+                os.link(staged, destination)
+            except FileExistsError:
+                raise RestoreError("choose a new ledger destination") from None
+        directory = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+        return created
+    except BaseException:
+        _withdraw(destination, created)
+        raise
 
 
 def restore_pair(args: argparse.Namespace) -> None:
     """Restore the database, after the ledger that belongs to it if one is given."""
+    created = None
     if args.ledger is not None:
-        publish_ledger(args.ledger, args.ledger_destination, args.ledger_sha256)
+        created = publish_ledger(args.ledger, args.ledger_destination, args.ledger_sha256)
     try:
         restore_database(
             args.snapshot, args.destination, args.sha256, args.timeout_seconds
@@ -231,7 +255,7 @@ def restore_pair(args: argparse.Namespace) -> None:
         raise
     except BaseException:
         if args.ledger is not None:
-            args.ledger_destination.unlink()
+            _withdraw(args.ledger_destination, created)
         raise
 
 

@@ -4,6 +4,7 @@ Contract: docs/modules/server-backup.md, "Backing up the reconciliation ledger".
 """
 
 import hashlib
+import os
 import sqlite3
 import subprocess
 import sys
@@ -92,3 +93,87 @@ def test_a_database_restored_alone_names_the_stored_ledger(pair):
     (pair[0].parent / "restore/teamup.db").unlink()
     result, _ = restore(pair, with_ledger=False)
     assert (result.returncode, result.stderr) == (0, "")
+
+
+def test_an_interruption_right_after_the_publication_takes_the_ledger_back(pair, monkeypatch):
+    monkeypatch.syspath_prepend(str(SCRIPT.parent))
+    import restore_backup
+    from teamup_server import private_paths
+
+    owner, name = (
+        (private_paths.WindowsPublishFile, "rename_into") if sys.platform == "win32"
+        else (restore_backup.os, "link")
+    )
+    publish = getattr(owner, name)
+    destination = pair[0].parent / "restore/ledger.jsonl"
+
+    def interrupted(*args):
+        publish(*args)
+        assert destination.exists()
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(owner, name, interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        restore_backup.publish_ledger(pair[1], destination, hashlib.sha256(LEDGER).hexdigest())
+    assert list(destination.parent.iterdir()) == []
+
+
+@pytest.mark.parametrize("failure", ["fsync", "cleanup"])
+def test_a_failure_after_the_publication_takes_the_ledger_back(pair, monkeypatch, failure):
+    monkeypatch.syspath_prepend(str(SCRIPT.parent))
+    import restore_backup
+
+    destination = pair[0].parent / "restore/ledger.jsonl"
+
+    def fail(real):
+        def run(*args, **options):
+            result = real(*args, **options)
+            if destination.exists():
+                raise OSError("injected")
+            return result
+        return run
+
+    if failure == "cleanup":
+        cleanup = restore_backup.TemporaryDirectory
+        monkeypatch.setattr(cleanup, "cleanup", fail(cleanup.cleanup))
+    else:
+        monkeypatch.setattr(restore_backup.os, "fsync", fail(os.fsync))
+    digest = hashlib.sha256(LEDGER).hexdigest()
+    with pytest.raises(OSError, match="injected"):
+        restore_backup.publish_ledger(pair[1], destination, digest)
+    assert list(destination.parent.iterdir()) == []
+    monkeypatch.undo()
+    restore_backup.publish_ledger(pair[1], destination, digest)
+    assert destination.read_bytes() == LEDGER
+
+
+def test_only_the_file_of_this_run_is_taken_back(pair, monkeypatch):
+    monkeypatch.syspath_prepend(str(SCRIPT.parent))
+    import restore_backup
+
+    destination = pair[0].parent / "restore/ledger.jsonl"
+
+    def replaced(*_args):
+        destination.unlink()
+        destination.write_bytes(b"of somebody else")
+        raise restore_backup.RestoreError("injected")
+
+    monkeypatch.setattr(restore_backup, "restore_database", replaced)
+    arguments = restore_backup.argparse.Namespace(
+        ledger=pair[1], ledger_destination=destination,
+        ledger_sha256=hashlib.sha256(LEDGER).hexdigest(),
+        snapshot=pair[0], destination=destination.with_name("teamup.db"),
+        sha256="0" * 64, timeout_seconds=30,
+    )
+    keep = destination.with_name("keep")  # So that the new file cannot get the old number.
+    publish = restore_backup.publish_ledger
+
+    def publish_and_keep(*args):
+        created = publish(*args)
+        os.link(destination, keep)
+        return created
+
+    monkeypatch.setattr(restore_backup, "publish_ledger", publish_and_keep)
+    with pytest.raises(restore_backup.RestoreError, match="injected"):
+        restore_backup.restore_pair(arguments)
+    assert destination.read_bytes() == b"of somebody else"

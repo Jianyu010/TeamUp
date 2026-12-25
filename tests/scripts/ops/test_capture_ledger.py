@@ -46,11 +46,11 @@ def release(tmp_path):
         # A shebang cannot name an interpreter whose path has a space in it.
         path.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n')
         script.write_text(
-            "import sys, time\nfrom pathlib import Path\n"
+            "import os, sys, time\nfrom pathlib import Path\n"
             f"time.sleep({wait})\n"
             f"Path({str(tmp_path / 'called')!r}).write_text(' '.join(sys.argv[1:]))\n"
             f"assert Path(sys.argv[-1]).stat().st_mode & 0o777 == 0o600\n"
-            f"print('private detail', file=sys.stderr)\nraise SystemExit({status})\n"
+            f"print('private detail', file=sys.stderr)\nos.kill(os.getpid(), -{status}) if {status} < 0 else sys.exit({status})\n"
         )
         path.chmod(0o700)
         return path
@@ -58,8 +58,8 @@ def release(tmp_path):
     return make
 
 
-def capture(database, *options):
-    scratch = database.parent / "scratch"
+def capture(database, *options, scratch=None):
+    scratch = scratch or database.parent / "scratch"
     scratch.mkdir(exist_ok=True)
     result = subprocess.run(
         [sys.executable, str(OPS / "capture_backup.py"), "--source", str(database),
@@ -108,14 +108,58 @@ def test_a_pair_that_the_release_refuses_is_sent_with_that_verdict(database, tmp
     assert sent == ("refused", ENTRIES)
 
 
-def test_a_restore_test_that_cannot_run_or_finish_is_no_success(database, tmp_path, release):
-    ledger = tmp_path / "ledger.jsonl"
-    ledger.write_bytes(ENTRIES)
-    absent = tmp_path / "absent"
-    assert capture(database, "--ledger", ledger) == ("untested", ENTRIES)
-    assert capture(database, "--ledger", ledger, "--teamup-server", absent) == ("untested", ENTRIES)
-    slow = ("--teamup-server", release(wait=60), "--timeout-seconds", 2)
-    assert capture(database, "--ledger", ledger, *slow) == ("untested", ENTRIES)
+# What the restore test can come to, and what the receiver is told with and without a ledger.
+VERDICTS = {
+    "accepted": ("ok", "unknown"),
+    "refused": ("refused", "needed"),
+    "crashed": ("untested", "untested"),
+    "killed": ("untested", "untested"),
+    "cannot run": ("untested", "untested"),
+    "relative": ("untested", "untested"),
+    "too slow": ("untested", "untested"),
+    "no command": ("untested", "unknown"),
+}
+
+
+@pytest.mark.parametrize("known", [True, False], ids=["ledger", "no-answer"])
+@pytest.mark.parametrize("verdict", VERDICTS)
+def test_every_verdict_reaches_the_receiver(database, tmp_path, release, verdict, known):
+    options = {
+        "accepted": lambda: ["--teamup-server", release()],
+        "refused": lambda: ["--teamup-server", release(status=2)],
+        "crashed": lambda: ["--teamup-server", release(status=1)],
+        "killed": lambda: ["--teamup-server", release(status=-9)],
+        "cannot run": lambda: ["--teamup-server", tmp_path / "absent"],
+        "relative": lambda: ["--teamup-server", "teamup-server"],
+        "too slow": lambda: ["--teamup-server", release(wait=60), "--timeout-seconds", 2],
+        "no command": list,
+    }[verdict]()
+    if known:
+        ledger = tmp_path / "ledger.jsonl"
+        ledger.write_bytes(ENTRIES)
+        options += ["--ledger", ledger]
+    expected = VERDICTS[verdict][0 if known else 1]
+    assert capture(database, *options) == (expected, ENTRIES if known else b"")
+
+
+@pytest.mark.parametrize("known", [True, False], ids=["ledger", "no-answer"])
+def test_a_full_scratch_disk_still_sends_the_database(
+    small_disk, database, tmp_path, release, known
+):
+    with closing(sqlite3.connect(database)) as db, db:
+        db.execute("INSERT INTO sample VALUES (zeroblob(1500000))")
+    options = ["--teamup-server", release()]
+    if known:
+        ledger = tmp_path / "ledger.jsonl"
+        ledger.write_bytes(b"l" * 999 + b"\n" + b"l" * 1_500_000)
+        options += ["--ledger", ledger]
+    disk = os.statvfs(small_disk)
+    free = disk.f_bavail * disk.f_frsize
+    with (small_disk / "ballast").open("wb") as file:
+        file.write(b"b" * (free - database.stat().st_size - 300_000))
+        os.fsync(file.fileno())
+    state, copy = capture(database, *options, scratch=small_disk / "scratch")
+    assert (state, copy) == ("not_copied" if known else "unknown", b"")
 
 
 @pytest.mark.parametrize("tail", [b'{"seq":3', b"x" * (1024 * 1024 + 5)], ids=["short", "long"])
@@ -200,11 +244,15 @@ def host(capture_backup, tmp_path, monkeypatch):
     processes.mkdir()
     monkeypatch.setattr(capture_backup, "PROCESSES", processes)
 
-    def start(number, *argv, cwd=tmp_path):
+    def start(number, *argv, cwd=tmp_path, path=None, exe=None):
         process = processes / str(number)
         process.mkdir()
         (process / "cmdline").write_bytes(b"".join(os.fsencode(str(a)) + b"\0" for a in argv))
         (process / "cwd").symlink_to(cwd)
+        if path is not None:
+            (process / "environ").write_bytes(b"A=1\0PATH=" + os.fsencode(path) + b"\0")
+        if exe is not None:
+            (process / "exe").symlink_to(exe)
 
     return start
 
@@ -265,3 +313,72 @@ def test_the_setting_and_the_running_servers_must_agree(capture_backup, tmp_path
     assert choose(str(one), [None]) == (one, "differs")
     assert choose(None, [one, None]) == (one, "differs")
     assert choose(None, [one, two]) == (None, "differs")
+
+
+@pytest.fixture
+def venv(tmp_path):
+    """Two environments of one interpreter, as venvs are: links to the same program."""
+    base = tmp_path / "base"
+    base.write_text("#!/bin/sh\n")
+    base.chmod(0o755)
+    for name in ("venv", "other"):
+        (tmp_path / name / "bin").mkdir(parents=True, mode=0o755)
+        (tmp_path / name / "bin/python3").symlink_to(base)
+        (tmp_path / name / "bin/teamup-server").write_text("")
+    return tmp_path / "venv/bin", base
+
+
+MODULE = ("-m", "teamup_server.main")
+
+
+def commands(capture_backup, database):
+    return [command for _, command in capture_backup.running_servers(database)]
+
+
+def test_a_command_found_through_its_own_path_is_resolved(
+    capture_backup, database, host, venv, tmp_path, monkeypatch
+):
+    bin_, base = venv
+    monkeypatch.setenv("PATH", str(tmp_path / "other/bin"))  # Ours is never asked.
+    host(1, "python3", *MODULE, "--db", database, path=f"/absent:{bin_}:/usr/bin", exe=base)
+    assert commands(capture_backup, database) == [[str(bin_ / "python3"), *MODULE]]
+
+
+def test_a_relative_command_is_resolved_from_the_directory_of_the_process(
+    capture_backup, database, host, venv, tmp_path
+):
+    bin_, base = venv
+    host(1, "venv/bin/python3", "venv/bin/teamup-server", "--db", database, exe=base)
+    assert commands(capture_backup, database) == [
+        [str(bin_ / "python3"), str(bin_ / "teamup-server")]
+    ]
+
+
+@pytest.mark.parametrize("doubt", [
+    "no PATH", "not in PATH", "another program", "program gone", "shared folder",
+    "shared script", "script gone",
+])
+def test_a_command_that_is_not_certain_is_not_run_but_its_ledger_is_known(
+    capture_backup, database, host, venv, tmp_path, doubt
+):
+    bin_, base = venv
+    options = {"path": str(bin_), "exe": base}
+    command = ["python3", *MODULE]
+    if doubt == "no PATH":
+        del options["path"]
+    elif doubt == "not in PATH":
+        options["path"] = "/absent"
+    elif doubt == "another program":
+        options["exe"] = "/bin/sh"
+    elif doubt == "program gone":
+        options["exe"] = tmp_path / "gone"
+    elif doubt == "shared folder":
+        bin_.chmod(0o777)
+    elif doubt == "shared script":
+        command = [str(bin_ / "python3"), "venv/bin/teamup-server"]
+        bin_.chmod(0o777)
+    else:
+        command = [str(bin_ / "python3"), "gone/teamup-server"]
+    ledger = tmp_path / "ledger.jsonl"
+    host(1, *command, "--db", database, "--reconciliation-ledger", ledger, **options)
+    assert capture_backup.running_servers(database) == [(ledger, None)]

@@ -53,19 +53,22 @@ def ssh(monkeypatch):
         ]
         assert command[9:-1] == ["--", "teamup-backup"]
         assert stdin == subprocess.DEVNULL
-        assert stdout == subprocess.PIPE
+        assert stdout == stderr == subprocess.PIPE
         assert bufsize == 0
         response = responses[command[-1]]
         if response is None:
             raise subprocess.TimeoutExpired(command, 180, stderr=b"private detail")
         returncode, payload, diagnostic = response
-        stderr.write(diagnostic)
-        stderr.flush()
-        output = tempfile.TemporaryFile(buffering=0)  # noqa: SIM115 - the receiver closes it
-        output.write(payload)
-        output.seek(0)
+
+        def stream(data):
+            file = tempfile.TemporaryFile(buffering=0)  # noqa: SIM115 - the receiver closes it
+            file.write(data)
+            file.seek(0)
+            return file
+
         return SimpleNamespace(
-            stdout=output, poll=lambda: returncode, wait=lambda timeout: returncode
+            stdout=stream(payload), stderr=stream(diagnostic),
+            poll=lambda: returncode, wait=lambda timeout: returncode,
         )
 
     monkeypatch.setattr(pull_backup.subprocess, "Popen", start)
@@ -481,6 +484,7 @@ def test_a_response_that_broke_off_publishes_nothing(backup_root, ssh):
         (code, payload[:3], diagnostic),
         (code, payload, receipt(SNAPSHOTS["primary"])),
         (code, payload, diagnostic[:-5]),
+        (code, payload, diagnostic + b"x" * 100_000),
         (255, payload, diagnostic),
         with_ledger(digest="0" * 64),
         with_ledger("ok", None),
@@ -717,3 +721,97 @@ time.sleep({0 if ends else 120})
         assert list(backup_root.iterdir()) == []
     with pull_backup.private_directory(backup_root) as fd:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def pull_from(monkeypatch, root, payload, diagnostic, scratch, fill=None):
+    """Run the receiver with a real child that sends its receipt after everything else."""
+    response = scratch / "response"
+    response.write_bytes(payload)
+    script = f"""
+import os, shutil, sys
+with open({str(response)!r}, "rb") as file:
+    shutil.copyfileobj(file, sys.stdout.buffer)
+sys.stdout.flush()
+if {fill is not None}:  # The last bytes that the response itself left free.
+    file = os.open({str(fill)!r}, os.O_WRONLY | os.O_CREAT)
+    size = 1 << 20
+    while size:
+        try:
+            os.write(file, b"f" * size)
+            os.fsync(file)
+        except OSError:
+            size //= 2
+sys.stderr.write({diagnostic.decode()!r})
+"""
+    start = subprocess.Popen
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            pull_backup.subprocess, "Popen",
+            lambda _ssh, **streams: start([sys.executable, "-c", script], **streams),
+        )
+        return run_cli("pull", root, "primary")
+
+
+def test_a_really_full_disk_publishes_every_database_that_fits(
+    small_disk, tmp_path, monkeypatch, capsys
+):
+    """Whatever room is left, the outcome is a whole database or a loud failure."""
+    database, ledger = b"d" * 1_500_000, b"l" * 1_500_000
+    monkeypatch.setitem(SNAPSHOTS, "primary", database)
+    _, payload, diagnostic = with_ledger(ledger=ledger)
+    ballast = small_disk / "ballast"
+    outcomes = {}
+    for spare in (-200_000, 100_000, 750_000, 1_400_000, 2_000_000, 3_300_000):
+        root = small_disk / "backups"
+        root.mkdir(mode=0o700)
+        disk = os.statvfs(small_disk)
+        free = disk.f_bavail * disk.f_frsize
+        with ballast.open("wb") as file:
+            file.write(b"b" * (free - len(database) - spare))
+            os.fsync(file.fileno())
+        status = pull_from(monkeypatch, root, payload, diagnostic, tmp_path)
+        error = capsys.readouterr().err
+        generations = list(root.iterdir())
+        if generations:
+            [generation] = generations
+            assert (generation / "primary.sqlite3").read_bytes() == database
+            data = json.loads((generation / "manifest.json").read_text())
+            outcomes[spare] = data["sources"]["primary"]["ledger"]["problem"] or "complete"
+            assert status == (outcomes[spare] != "complete"), error
+        else:
+            assert status == 1
+            outcomes[spare] = "no room" if "no room" in error else error
+        ballast.unlink()
+        shutil.rmtree(root)
+    assert outcomes == {
+        -200_000: "no room", 100_000: "not_copied", 750_000: "not_copied",
+        1_400_000: "not_copied", 2_000_000: "not_copied", 3_300_000: "complete",
+    }
+
+
+def test_the_receipt_needs_no_room_on_the_full_disk(small_disk, tmp_path, monkeypatch, capsys):
+    database, ledger = b"d" * 1_500_000, b"l" * 6_000_000
+    monkeypatch.setitem(SNAPSHOTS, "primary", database)
+    _, payload, diagnostic = with_ledger(ledger=ledger)
+    root = small_disk / "backups"
+    root.mkdir(mode=0o700)
+    (small_disk / "ballast").write_bytes(b"b" * 2_000_000)
+    filler = small_disk / "filler"
+
+    status = pull_from(monkeypatch, root, payload, diagnostic, tmp_path, fill=filler)
+
+    assert filler.exists()
+    assert status == 1
+    assert "primary: not_copied" in capsys.readouterr().err
+    [generation] = root.iterdir()
+    assert (generation / "primary.sqlite3").read_bytes() == database
+
+
+def test_a_flood_of_diagnostics_is_read_but_not_kept(tmp_path):
+    script = "import sys; sys.stderr.write('x' * 5_000_000); sys.stdout.write('end')"
+    with (tmp_path / "stored").open("wb") as stored:
+        status, size, receipt_ = pull_backup.run_capture(
+            [sys.executable, "-c", script], stored, 60
+        )
+    assert (status, size) == (0, 3)
+    assert receipt_ == b"x" * (pull_backup.MAX_RECEIPT_BYTES + 1)
