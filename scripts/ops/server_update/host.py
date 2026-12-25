@@ -547,7 +547,7 @@ class Host:
     @staticmethod
     def _refuse_live(suffix: str) -> None:
         LOGGER.error(
-            "Live database%s was written after an earlier attempt displaced it."
+            "Live database%s is not known to belong to what an earlier attempt displaced."
             " To go on, use restore-by-hand",
             suffix,
         )

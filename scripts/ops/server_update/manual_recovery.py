@@ -2,7 +2,9 @@
 
 import logging
 import os
+import shlex
 import shutil
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from itertools import count
@@ -20,6 +22,19 @@ _CHUNK = 1024 * 1024
 _SPARE_BYTES = 16 * 1024 * 1024  # job records and SQLite's own small files
 # The file change counter, and the counter and library version of the last write.
 _REWRITTEN_HEADER = (slice(24, 28), slice(92, 100))
+# Opens two copies of one main file, without and with the sidecars, and counts the rows.
+_COMPARE = (
+    'import sqlite3, sys; names = ("alone", "together"); '
+    'found = [sqlite3.connect(f"{sys.argv[1]}/{name}.sqlite3") for name in names]; '
+    'print(*(f"{name}: " + db.execute("PRAGMA integrity_check").fetchone()[0]'
+    ' for name, db in zip(names, found)), sep="\\n"); '
+    'rows = [{table: db.execute(f"SELECT count(*) FROM [{table}]").fetchone()[0]'
+    ' for (table,) in db.execute("SELECT name FROM sqlite_master WHERE type = ?", ("table",))'
+    ".fetchall()} for db in found]; "
+    'print(*(f"{table}: {rows[0].get(table)} rows alone, {rows[1].get(table)} together"'
+    " for table in sorted({*rows[0], *rows[1]}) if rows[0].get(table) != rows[1].get(table)),"
+    ' "end of the tables with another number of rows", sep="\\n")'
+)
 
 
 @dataclass(frozen=True)
@@ -132,9 +147,11 @@ class ManualRecovery:
         self.report(f"Job directory: {self.directory}")
         self.host.ensure_paths(recovering_database=True)
         files = self._look()
+        split = self._split_sets(files)
         # Without a live database there is still something to restore.
         ready = job["phase"] == "recovery_ready" and files.live
         self._describe(files)
+        self._describe_split(split)
         if not self.host.is_down():
             raise ValueError("the application service is listening. Stop it first")
         self.host.check_guard_owner(job)
@@ -157,6 +174,8 @@ class ManualRecovery:
             self._save(phase="recovery_ready")
         self.host.release_recovery_guard(job)
         LOGGER.info("Recovery of server update %s is prepared", job["job_id"])
+        if (left := self._split_sets(self._look())) != split:
+            self._describe_split(left)  # the files have other paths now
         if kept:
             self.report("The live database was not changed. It keeps its newer writes.")
         self.report(
@@ -254,11 +273,11 @@ class ManualRecovery:
             holder = self.displaced
         else:
             holder = self.live
-        if files.in_place and not files.displaced and self.job.get("restore_database"):
-            self.report("The displaced database with the candidate's writes is missing.")
-        elif not files.displaced and _has_writes(self.displaced):
+        if not files.displaced and _has_writes(self.displaced):
             self.report(f"Displaced without a main database: {self._names(self.displaced)}")
-            self.report("Nothing shows which main database they belong to. They stay there.")
+            self.report("They can hold the candidate's writes. They stay there.")
+        elif files.in_place and not files.displaced and self.job.get("restore_database"):
+            self.report("The displaced database with the candidate's writes is missing.")
         elif entry_mode(holder) is None:
             self.report("The candidate's database is missing: there is no live or displaced one.")
         else:
@@ -272,6 +291,45 @@ class ManualRecovery:
             self.report(f"Unfinished copy of a stopped run; a restore removes it: {left}")
         for left in sorted(self.directory.glob(".teamup-*")):
             self.report(f"Left by a stopped preparation, remove it if none is running: {left}")
+
+    def _split_sets(self, files: _Files) -> list[tuple[Path, list[Path]]]:
+        """Each main file that was or will be set aside, with sidecars that have none."""
+        asides = [path / _MAIN for path in sorted(self.directory.glob("set-aside-*"))]
+        mains = [path for path in (*asides, self.partial / _MAIN) if entry_mode(path) is not None]
+        if files.live and files.foreign:
+            mains.append(self.live)
+        alone = [
+            [_sidecar(path, suffix) for suffix in _WRITES if has_content(_sidecar(path, suffix))]
+            for path in (self.live, self.displaced, *asides) if entry_mode(path) is None
+        ]
+        return [(main, sidecars) for sidecars in alone if sidecars for main in mains]
+
+    def _describe_split(self, split: list[tuple[Path, list[Path]]]) -> None:
+        for main, sidecars in split:
+            self.report(f"These files may belong together: {', '.join(map(str, (main, *sidecars)))}")
+            self.report(
+                "Delete none of them, and do not open one alone, before this check. The main"
+                " file alone can look complete without the last writes. The check works on"
+                " copies and leaves them in a new directory. Run it in a shell:"
+            )
+            self.report(self._check_command(main, sidecars))
+            self.report(
+                "If together is ok and has every row that you expect, together.sqlite3 there is"
+                " the complete database. After an error or with fewer rows, the files may not"
+                " belong together: keep them all."
+            )
+
+    def _check_command(self, main: Path, sidecars: list[Path]) -> str:
+        copies = [(main, "alone.sqlite3"), (main, "together.sqlite3")]
+        copies += [(path, f"together.sqlite3-{path.name.rpartition('-')[2]}") for path in sidecars]
+        steps = [
+            "umask 077",
+            f"d=$(mktemp -d {shlex.quote(f'{self.directory}/check.XXXXXX')})",
+            *(f'cp {shlex.quote(str(path))} "$d/{name}"' for path, name in copies),
+            'echo "$d"',
+            f'{shlex.quote(sys.executable)} -c {shlex.quote(_COMPARE)} "$d"',
+        ]
+        return f"({' && '.join(steps)})"
 
     def _describe_plan(self, files: _Files, *, restore: bool, kept: bool, ready: bool) -> None:
         if not restore:
@@ -287,7 +345,12 @@ class ManualRecovery:
             self.report("The restored database is in place and unchanged.")
         else:
             if files.foreign:
-                found = "Another program wrote to" if files.live else "Left without a main database"
+                if not files.live:
+                    found = "Left without a main database"
+                elif files.displaced:
+                    found = "Another program wrote to"
+                else:
+                    found = "Written by the candidate or by another program"
                 self.report(f"{found}: {self._names(self.live)}")
                 self.report(f"To do: move those files to {self._unused_name()}.")
             self.report("To do: put the verified snapshot in place of the live database.")
@@ -354,7 +417,7 @@ class ManualRecovery:
                 shutil.rmtree(path) if path == self.partial else os.unlink(path)
             self._prepare()
             if files.foreign:
-                LOGGER.warning("Live database was written during the recovery; setting it aside")
+                LOGGER.warning("Live database is not known to belong to the displaced files; setting it aside")
                 self._set_aside(files)
             elif files.same and not _has_writes(self.live):
                 # The displaced set is complete. Without the second name of its

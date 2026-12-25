@@ -864,6 +864,63 @@ def test_sidecars_without_a_main_file_are_not_the_candidates(
     assert _records(site.displaced) == ["before", "candidate"]
 
 
+def test_a_main_file_apart_from_its_displaced_sidecars_is_named_with_a_check(
+    every_case, monkeypatch, failed_look
+):
+    """A worker from before #844 stopped after it had displaced the first sidecar."""
+
+    def check(folder, closed, tables):
+        site = Site(folder / "a 'folder'")
+        _fail_the_recovery(site, monkeypatch, failed_look, "failed link")
+        with closing(sqlite3.connect(site.live)) as connection:
+            connection.execute("PRAGMA wal_autocheckpoint = 0")
+            if tables:
+                connection.execute("CREATE TABLE more (value)")
+            connection.executemany("INSERT INTO records VALUES (?)", [("last",)] * 40)
+            connection.commit()
+            site._keep_as_after_a_crash(connection)
+        rows = ["before", "candidate", *["last"] * 40]
+        assert _records(site.live) == rows
+        wal = Path(f"{site.displaced}-wal")
+        os.replace(f"{site.live}-wal", wal)
+        assert _records(site.live) == ["before"], "the rows must be only in the WAL"
+        aside = site.directory / "set-aside-1" / "database.sqlite3"
+
+        def look(output, main):
+            assert "Another program" not in output and "is missing" not in output
+            assert output.count(f"These files may belong together: {main}, {wal}\n") == 1
+            assert "Delete none of them, and do not open one alone" in output
+            command, = [line for line in output.splitlines() if line.startswith("(umask")]
+            before = site.files()
+            result = subprocess.run(["sh", "-c", command], check=True, capture_output=True, text=True)
+            copies, *found = result.stdout.splitlines()
+            more = ["more: None rows alone, 0 together"] if tables else []
+            assert found == [
+                "alone: ok", "together: ok", *more, "records: 1 rows alone, 42 together",
+                "end of the tables with another number of rows",
+            ]
+            assert _records(Path(copies) / "together.sqlite3") == rows
+            assert Path(copies).stat().st_mode & 0o077 == 0
+            shutil.rmtree(copies)
+            assert site.files() == before, "the check changed the originals"
+
+        look(site.recover(apply=False), site.live)
+        output = site.recover()
+        assert f"{aside}, {wal}" in output
+        look(output[output.index(f"These files may belong together: {aside}"):], aside)
+        if closed:  # the previous release has started and used the restored database
+            with closing(sqlite3.connect(site.live)) as connection, connection:
+                connection.execute("INSERT INTO records VALUES ('newer')")
+        for apply in (False, True, True):
+            look(site.recover(apply=apply), aside)
+
+    def in_folder(folder, **case):
+        (folder / "a 'folder'").mkdir()
+        check(folder, **case)
+
+    every_case(in_folder, count=4, closed=(False, True), tables=(False, True))
+
+
 def _a_new_database_beside_displaced_sidecars(folder, monkeypatch, failed_look):
     """A stop after the sidecar was displaced alone; then a program makes a new live database."""
     folder.mkdir()
@@ -893,7 +950,7 @@ def _a_new_database_beside_displaced_sidecars(folder, monkeypatch, failed_look):
     assert site.everything() == before
     plan = site.recover(apply=False)
     assert f"Displaced without a main database: {wal}" in plan
-    assert "candidate's writes" not in plan
+    assert "candidate's writes, if" not in plan and "writes will then be in" not in plan
     site.recover()
     assert _records(site.directory / "set-aside-1" / "database.sqlite3") == rows
     assert wal.read_bytes() == content and not site.displaced.exists()
@@ -1382,6 +1439,10 @@ def test_no_combination_of_files_mixes_or_loses_a_set(every_case, monkeypatch):
                 changes = _run_to(monkeypatch, files, run, step)
             except ValueError as error:
                 assert files.sets() == before, "changed, and then refused"
+                finished = case["live"] and case["record"] == "alone" and not (
+                    case["displaced"] or case["prepared"] or case["live wal"] or case["live journal"]
+                )
+                assert by == "command" or not finished, "the worker refused its own restore"
                 results.append(str(error))
                 return 0
             except Interrupted:
