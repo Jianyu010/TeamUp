@@ -108,9 +108,15 @@ def test_removing_an_installation_releases_its_sessions_members_across_restarts(
     server.stop()
     client.start()
     asyncio.run(asyncio.wait_for(removed_installation(), allow(60)))
+    # The Client says so on its standard error, once and without the session.
+    assert f"Installation '{REMOVED}' is not in the Client configuration, so 1 approved" in (
+        client.proc.text()
+    )
+    assert target not in client.proc.text()
     client.power_off()
     server.start()
     client.start()
+    assert "lost approval" not in client.proc.text()
     wait_for(
         lambda: not asyncio.run(bound_on_the_server()),
         timeout=40,

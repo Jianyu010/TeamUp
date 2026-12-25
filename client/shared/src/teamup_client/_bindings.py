@@ -12,6 +12,7 @@ import json
 import logging
 import secrets
 import sqlite3
+from collections import Counter
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
@@ -236,19 +237,20 @@ class BindingManager:
                 )
                 self._add_session(binding, saved)
         pending_sessions = set()
+        removed = []
         for row in notices.sessions():
             identity = (row["harness_instance_id"], row["session_key"])
             if identity in self.retired:
                 continue
             if identity[0] not in self._install_harnesses:
-                # Its installation was removed from the configuration, so no
-                # session can use the approval any more: it ends as a rejection
-                # does, and the member binding it holds is owed to the Server
-                # (mcp-client-v1.md#session-attachment). A row a static binding
-                # now names is left alone: the records under that identity are
-                # the static binding's.
+                # A row a static binding now names is left alone: the records
+                # under that identity are the static binding's.
                 if row["state"] == "approved" and not self.is_static(identity):
-                    self._reject(identity)
+                    removed.append(
+                        self._load_session(
+                            self._session_binding(row), saved_bindings.get(identity)
+                        )
+                    )
                 continue
             if row["state"] == "approved":
                 self._add_session(
@@ -256,6 +258,7 @@ class BindingManager:
                 )
             elif row["state"] == "pending":
                 pending_sessions.add(identity)
+        self._end_removed_approvals(removed)
         for identity, (kind, address) in notices.session_leases().items():
             if kind not in PERSISTED_LEASE_KINDS or not (
                 identity in self.sessions or identity in pending_sessions
@@ -316,7 +319,8 @@ class BindingManager:
     def _record_profile(self, identity: tuple[str, str]) -> str:
         return self._static_record_profiles.get(identity, self.state_profile)
 
-    def _add_session(self, binding: Binding, saved: dict | None = None) -> Session:
+    def _load_session(self, binding: Binding, saved: dict | None = None) -> Session:
+        """The session as the Client's records have it, without putting it in use."""
         if saved is not None and saved.get("member_token"):
             binding = Binding(
                 binding_key=binding.binding_key,
@@ -359,12 +363,8 @@ class BindingManager:
                 owner = retirement = None
             elif saved.get("member_id") and member is None:
                 member = saved["member_id"]
-        if member is not None:
-            scope = self._notices.canonical_member_scope(
-                self.state_profile, member, scope
-            )
         self.revision += 1
-        session = Session(
+        return Session(
             binding,
             scope,
             self.revision,
@@ -384,19 +384,26 @@ class BindingManager:
                 (binding.harness_instance_id, binding.session_key),
             ),
         )
+
+    def _add_session(self, binding: Binding, saved: dict | None = None) -> Session:
+        session = self._load_session(binding, saved)
+        if session.member_id is not None:
+            session.scope = self._notices.canonical_member_scope(
+                self.state_profile, session.member_id, session.scope
+            )
         if (
-            member is None
-            and not unbound
+            session.member_id is None
+            and not session.unbound
             and session.pending_bind is None
-            and displaced_info is None
+            and session.displaced_info is None
             and not self._signed_in_console
         ):
             session.identity_ready.set()
         self.sessions[session.identity] = session
         if (
             self._watching
-            and not unbound
-            and displaced_info is None
+            and not session.unbound
+            and session.displaced_info is None
             and self._start_session
         ):
             self._start_session(session)
@@ -2062,15 +2069,43 @@ class BindingManager:
             )
         return {"state": state}
 
+    def _end_removed_approvals(self, sessions: list[Session]) -> None:
+        """End the approval of sessions whose installation is no longer configured.
+
+        No session can use such an approval any more: it ends as a rejection does,
+        and the member binding it holds is owed to the Server. Like the owner's
+        rejection, it leaves a session with a pending retirement alone. The owner
+        is told once, by the start that ended the approvals
+        (mcp-client-v1.md#session-attachment).
+        """
+        try:
+            for session in sessions:
+                if not self.suspended(session):
+                    self._reject(session.identity)
+        finally:
+            # Also when a write fails: the next start no longer sees the sessions
+            # whose rejection is already recorded.
+            ended = Counter(
+                session.identity[0]
+                for session in sessions
+                if session.identity in self._decisions
+            )
+            for installation, count in ended.items():
+                logging.getLogger(__name__).warning(
+                    "Installation %r is not in the Client configuration, so %d approved "
+                    "session(s) lost approval. If you add it back, approve each session "
+                    "again with teamup-client sessions.",
+                    installation, count,
+                )
+
     def _reject(self, identity: tuple[str, str]) -> str:
         """Record a rejection and whether it owes the Server a release.
 
         Local state only. Returns ``pending`` when a release is owed after it,
         ``none`` when nothing is.
         """
-        # A release owed from before this decision stays owed: its records may
-        # show the member unbound while a refused credential is still watched.
-        already_owed = self._owes_release(identity)
+        row = self._notices.session(*identity)
+        approved = row is not None and row["state"] == "approved"
         if not self._notices.decide_session(*identity, "rejected"):
             raise ClientError("not_found", "Unknown session")
         # No wait separates this from the store's transaction above.
@@ -2081,16 +2116,19 @@ class BindingManager:
         active = self.sessions.pop(identity, None)
         if active is not None and self._stop_session is not None:
             self._stop_session(active)
-        release = "none"
-        if self._owes_release(identity):
-            release = "pending"
-            if not already_owed and self._holds_no_binding(identity):
+        if approved:
+            # The store recorded the release as owed with the decision.
+            owed = not self._holds_no_binding(identity)
+            if not owed:
                 self._notices.settle_session_release(
                     self._record_profile(identity), identity, None
                 )
-                release = "none"
+        else:
+            # A release owed from before this decision stays owed: its records may
+            # show the member unbound while a refused credential is still watched.
+            owed = self._owes_release(identity)
         self._release_owed.set()
-        return release
+        return "pending" if owed else "none"
 
     def _owes_release(self, identity: tuple[str, str]) -> bool:
         return any(

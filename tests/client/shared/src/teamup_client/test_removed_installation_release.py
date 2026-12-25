@@ -1,11 +1,15 @@
 """Removing an installation from the configuration releases its sessions' members (#778)."""
 
 import asyncio
+import sqlite3
+from contextlib import closing
 from uuid import uuid4
 
 import pytest
 from teamup_client import _bindings
 from teamup_client._config import Binding, Install
+from teamup_client._notices import NoticeStore
+from teamup_client._session_lifecycle import SessionLifecycle
 from teamup_client.ipc import ClientError
 
 from tests.client.shared.src.teamup_client.test_rejection_release import (
@@ -264,3 +268,272 @@ def test_a_session_row_that_a_static_binding_now_names_is_left_alone(tmp_path, m
 
     run(configured, tmp_path)
     run(replaced_by_static_bindings, tmp_path)
+
+
+def warnings(caplog):
+    """The owner-facing warnings written since the last call."""
+    found = [
+        record.getMessage() for record in caplog.records if record.name == _bindings.__name__
+    ]
+    caplog.clear()
+    return found
+
+
+def notice(installation, count):
+    return (
+        f"Installation '{installation}' is not in the Client configuration, so {count} approved "
+        "session(s) lost approval. If you add it back, approve each session again with "
+        "teamup-client sessions."
+    )
+
+
+async def two_enrolled(manager, install, server):
+    """Two approved sessions of one installation, each with its own member."""
+    await enrolled(manager, install, server)
+    second = (IDENTITY[0], str(uuid4()))
+    session = await manager.resolve(second, install, {"kind": "codex", "id": second[1]})
+    server.bound[session.binding.member_token] = OTHER_MEMBER
+    return second
+
+
+def test_every_session_of_a_removed_installation_is_released(tmp_path):
+    server = ReleaseServer()
+    seen = {}
+
+    async def configured(store):
+        seen["second"] = await two_enrolled(*manager_for(store, server), server)
+
+    async def removed(store):
+        manager, _ = manager_for(store, server, installs=())
+        both = sorted([IDENTITY, seen["second"]])
+        assert [state(store, identity) for identity in both] == ["rejected", "rejected"]
+        assert owing(store) == both
+        await worker_settles(manager, store)
+        assert server.bound == {}
+        assert sorted(member for member, _ in server.releases) == sorted([MEMBER, OTHER_MEMBER])
+
+    run(configured, tmp_path)
+    run(removed, tmp_path)
+
+
+def test_the_owner_is_told_once_which_installation_lost_how_many_approvals(tmp_path, caplog):
+    server = ReleaseServer()
+    secrets = set()
+
+    async def configured(store):
+        manager, install = manager_for(store, server, installs=(INSTALL, OTHER))
+        await two_enrolled(manager, install, server)
+        await manager.resolve(OTHER_IDENTITY, OTHER, {"kind": "codex", "id": OTHER_IDENTITY[1]})
+        # Neither of these had an approval to lose.
+        store.add_session(IDENTITY[0], "never-approved", "pending-token", "pending")
+        store.add_session("only-pending", "never-approved", "other-token", "pending")
+        for row in store.sessions():
+            secrets.update((row["member_token"], row["session_key"]))
+        assert warnings(caplog) == []
+
+    async def removed(store):
+        manager_for(store, server, installs=())
+        found = warnings(caplog)
+        assert found == [notice(OTHER_IDENTITY[0], 1), notice(IDENTITY[0], 2)]
+        assert not any(secret in text for text in found for secret in secrets)
+        assert MEMBER not in "".join(found)
+
+    async def nothing_more_to_end(store):
+        manager_for(store, server, installs=())
+        manager_for(store, server, installs=(INSTALL, OTHER))
+        assert warnings(caplog) == []
+
+    async def removed_again(store):
+        # Approved again and removed again: that approval is lost now.
+        manager, _ = manager_for(store, server)
+        manager.decide_session(IDENTITY, "approved")
+        manager_for(store, server, installs=())
+        assert warnings(caplog) == [notice(IDENTITY[0], 1)]
+
+    for step in (configured, removed, nothing_more_to_end, removed_again):
+        run(step, tmp_path)
+
+
+@pytest.mark.parametrize("failing", ["decide_session", "delete_session_lease"])
+def test_a_start_that_fails_partway_still_tells_the_owner_what_it_ended(
+    tmp_path, monkeypatch, caplog, failing
+):
+    server = ReleaseServer()
+
+    async def configured(store):
+        await two_enrolled(*manager_for(store, server), server)
+
+    async def fails_at_the_second_session(store):
+        real, calls = getattr(NoticeStore, failing), []
+
+        def busy(self, *args):
+            calls.append(args)
+            if len(calls) == 2:
+                raise sqlite3.OperationalError("database is locked")
+            return real(self, *args)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(NoticeStore, failing, busy)
+            with pytest.raises(sqlite3.OperationalError):
+                manager_for(store, server, installs=())
+        ended = len(owing(store))
+        assert ended == (1 if failing == "decide_session" else 2)
+        assert warnings(caplog) == [notice(IDENTITY[0], ended)]
+        manager_for(store, server, installs=())
+        assert len(owing(store)) == 2
+        assert warnings(caplog) == [notice(IDENTITY[0], 1)] * (2 - ended)
+
+    run(configured, tmp_path)
+    run(fails_at_the_second_session, tmp_path)
+
+
+def test_the_rejection_and_the_release_it_owes_are_recorded_in_one_transaction(tmp_path):
+    server = ReleaseServer()
+
+    async def configured(store):
+        await enrolled(*manager_for(store, server), server)
+
+    async def removed(store):
+        path = store._db.execute("PRAGMA database_list").fetchone()[2]
+        recorded = []
+
+        def committed(_statement):
+            # What a Client started after a crash at this point would find.
+            with closing(sqlite3.connect(path)) as reader:
+                recorded.append(
+                    reader.execute("SELECT state, server_release FROM sessions").fetchone()
+                )
+
+        store._db.set_trace_callback(committed)
+        manager_for(store, server, installs=())
+        store._db.set_trace_callback(None)
+        assert set(recorded) == {("approved", None), ("rejected", "pending")}
+
+    run(configured, tmp_path)
+    run(removed, tmp_path)
+
+
+def test_a_start_does_not_scan_every_owed_release_for_each_session_it_rejects(
+    tmp_path, monkeypatch
+):
+    server = ReleaseServer()
+    real, scans = NoticeStore.sessions_owing_release, []
+
+    def counted(self):
+        scans.append(None)
+        return real(self)
+
+    async def scenario(store):
+        monkeypatch.setattr(NoticeStore, "sessions_owing_release", counted)
+        grown = []
+        for sessions in (1, 20):
+            for number in range(sessions):
+                store.add_session(
+                    f"removed-{sessions}", f"s{number}", f"t{sessions}-{number}", "approved"
+                )
+            scans.clear()
+            manager_for(store, server, installs=())
+            grown.append(len(scans))
+        assert grown[0] == grown[1]
+        assert len(owing(store)) == 21
+
+    run(scenario, tmp_path)
+
+
+class RetirementServer(ReleaseServer):
+    """Also answers the member's own retirement routes."""
+
+    generation = "generation-1"
+    retirement = None
+    reachable = False
+
+    async def request(self, method, path, token, **kwargs):
+        if path == "/sync/capabilities":
+            return {"version": 1, "server_generation": self.generation}
+        if path not in {"/members/me/retirement", "/members/me/retire"}:
+            return await super().request(method, path, token, **kwargs)
+        self.requests.append((method, path))
+        if not self.reachable:
+            raise ClientError("unavailable", "no answer")
+        if method == "POST":
+            self.retire(token)
+        if self.retirement is None:
+            raise ClientError("not_found", "not retired")
+        return self.retirement
+
+    def retire(self, token):
+        self.retirement = {
+            "member_id": self.bound.pop(token), "role_description": "Retires.",
+            "retired": True, "server_generation": self.generation,
+        }
+
+
+@pytest.mark.parametrize(
+    ("reached_the_server", "taken_over"), [(False, False), (True, False), (False, True)]
+)
+def test_a_pending_retirement_survives_the_removal_and_completes(
+    tmp_path, caplog, reached_the_server, taken_over
+):
+    server = RetirementServer()
+    seen = {}
+
+    def lifecycle(manager, store):
+        return SessionLifecycle(manager, server, store)
+
+    async def configured(store):
+        manager, install = manager_for(store, server)
+        if taken_over:
+            # The member was another session's first, so its records, and with them the
+            # retirement, are kept under that session's scope and a later credential.
+            earlier = (IDENTITY[0], str(uuid4()))
+            first = await manager.resolve(earlier, install, {"kind": "codex", "id": earlier[1]})
+            server.bound[first.binding.member_token] = MEMBER
+            await manager.release_binding(first, not_retired, owner=True)
+            await manager.connect_binding(await resolve(manager, install), MEMBER, not_retired)
+            second = seen["second"] = (IDENTITY[0], str(uuid4()))
+            other = await manager.resolve(second, install, {"kind": "codex", "id": second[1]})
+            server.bound[other.binding.member_token] = OTHER_MEMBER
+            server.releases.clear()
+        else:
+            seen["second"] = await two_enrolled(manager, install, server)
+        session = manager.sessions[IDENTITY]
+        await manager.confirm_member(session, {"member_id": MEMBER}, "owner")
+        manager.begin_retirement(session, server.generation)
+        if reached_the_server:
+            server.retire(session.binding.member_token)  # Only its answer was lost.
+
+    async def removed(store):
+        manager, _ = manager_for(store, server, installs=())
+        # As after a refused owner rejection, nothing about this session changed.
+        assert state(store) == "approved" and IDENTITY not in manager.sessions
+        assert owing(store) == [seen["second"]]
+        # The session the member was taken over from lost its approval too.
+        assert warnings(caplog) == [notice(IDENTITY[0], 2 if taken_over else 1)]
+        await worker_settles(manager, store)
+        assert server.releases == [(OTHER_MEMBER, {"binding_epoch": 1, "owner_override": False})]
+        assert (MEMBER in server.bound.values()) is not reached_the_server
+        # Nothing asks about the retirement while the installation is absent.
+        assert not any("retire" in path for _, path in server.requests)
+
+    async def configured_again(store):
+        manager, _ = manager_for(store, server)
+        session, sessions = manager.sessions[IDENTITY], lifecycle(manager, store)
+        assert manager.suspended(session) and not session.unbound
+        assert next(
+            row["state"] for row in sessions.session_report() if row["session_key"] == SESSION
+        ) == "retirement_pending"
+        server.reachable = True
+        if reached_the_server:
+            assert await sessions.sync_retirement(session)
+        else:
+            # Asking the Server is not enough: the request has to be made again.
+            assert not await sessions.sync_retirement(session)
+            assert (await sessions.retire(session))["retired"] is True
+        assert IDENTITY in manager.retired and MEMBER not in server.bound.values()
+
+    async def removed_after_it_completed(store):
+        manager_for(store, server, installs=())
+        assert owing(store) == [] and warnings(caplog) == []
+
+    for step in (configured, removed, configured_again, removed_after_it_completed):
+        run(step, tmp_path)
