@@ -579,6 +579,16 @@ def test_a_program_that_writes_while_the_command_works(every_case, monkeypatch, 
 
                 patch.setattr(manual_recovery, "_copy", copy)
                 message = "is writing to the live database"
+            elif moment == "copied":
+                real_sync = manual_recovery.fsync_directory
+
+                def sync(path):
+                    if path.name == "aside.partial":
+                        write_once()
+                    real_sync(path)
+
+                patch.setattr(manual_recovery, "fsync_directory", sync)
+                message = "is writing to the live database"
             elif moment == "set named":
                 real_rename = os.rename
 
@@ -609,9 +619,10 @@ def test_a_program_that_writes_while_the_command_works(every_case, monkeypatch, 
                 message = "changed during the restore"
             with pytest.raises(ValueError, match=message):
                 command.run(apply=True)
-        if moment in ("copy", "set named"):
+        if moment in ("copy", "copied", "set named"):
             assert "late" in _records(site.live)
-        assert len(list(site.directory.glob("set-aside-*"))) == (moment != "copy")
+        named = moment not in ("copy", "copied")
+        assert len(list(site.directory.glob("set-aside-*"))) == named
         site.recover()
         databases = [
             site.live, site.displaced, *site.directory.glob("set-aside-*/*database.sqlite3"),
@@ -621,7 +632,7 @@ def test_a_program_that_writes_while_the_command_works(every_case, monkeypatch, 
         assert _records(site.displaced) == ["before", "candidate"]
         assert not site.guard.exists()
 
-    every_case(check, count=4, moment=("copy", "set named", "removal", "restore"))
+    every_case(check, count=5, moment=("copy", "copied", "set named", "removal", "restore"))
 
 
 def test_a_set_aside_file_is_never_changed(tmp_path, monkeypatch, failed_look):
@@ -652,6 +663,22 @@ def test_the_displaced_set_no_longer_shares_the_live_file(tmp_path, monkeypatch,
     assert not site.live.samefile(site.displaced)
     site.write_late(hot=False)
     assert site.displaced.read_bytes() == kept
+
+
+def test_the_live_name_goes_when_the_displaced_set_is_complete(
+    tmp_path, monkeypatch, failed_look
+):
+    """There is no other set, but the live name would still lead a writer to this one."""
+    site = Site(tmp_path)
+    _fail_the_recovery(site, monkeypatch, failed_look, "failed replace")
+    command = site.command()
+    command.host.restore_recovery_snapshot = _fail(Interrupted())
+    with pytest.raises(Interrupted):
+        command.run(apply=True)
+    assert not site.live.exists()
+    assert _records(site.displaced) == ["before", "candidate"]
+    site.recover()
+    _assert_recovered(site, "failed replace")
 
 
 def test_the_writes_of_a_candidate_that_closed_cleanly(every_case, monkeypatch, failed_look):
@@ -820,6 +847,7 @@ def test_a_database_that_the_candidate_never_used_stays(tmp_path, monkeypatch):
 def test_a_service_that_starts_after_the_first_look_is_noticed(tmp_path, monkeypatch, failed_look):
     site = Site(tmp_path)
     _fail_the_recovery(site, monkeypatch, failed_look, "failed link")
+    site.guard.unlink()
     command = site.command()
     answers = iter([True, False])
     command.host.is_down = lambda: next(answers)
