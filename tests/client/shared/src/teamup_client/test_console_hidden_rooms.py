@@ -152,6 +152,18 @@ def test_nothing_of_a_hidden_room_without_a_mark_is_saved(remembers):
     assert reader.for_offline_use(ROOM, page) is None and reader.for_offline_use(OPEN, page) == page
 
 
+@pytest.mark.parametrize("own", [
+    pytest.param(set(), id="no-session-of-this-account"),
+    pytest.param(ClientError("unavailable", "No answer"), id="account-unknown"),
+])
+def test_an_ordinary_listed_room_stays_saved_without_a_session_of_the_account(own):
+    reader = console(Server(), own=own, remembers=lambda _: False)
+    workspace = asyncio.run(reader.workspace())
+    assert set(rooms(reader.for_offline_use(None, workspace))) == {OPEN}
+    page = {"state": "ready"}
+    assert reader.for_offline_use(OPEN, page) == page and reader.for_offline_use(ROOM, page) is None
+
+
 @pytest.mark.parametrize(("owner", "own"), [
     ("owner-a", [True, None]), ("owner-c", [None, None]), (None, [None, None]),
     (ClientError("unavailable", "No answer"), [None, None]),

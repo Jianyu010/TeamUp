@@ -941,15 +941,19 @@ class ConsoleReader:
         except (ClientError, OSError):
             return frozenset()  # Unknown: no hidden room is shown from the directory.
 
+    def _name(self, rooms: list[dict]) -> set[str]:
+        """Note which rooms a list named, and answer which of them are hidden."""
+        hidden = _hidden_rooms.hidden_ids(rooms)
+        self._hidden_by_room.update({room["room_id"].lower(): room["room_id"].lower() in hidden for room in rooms})
+        return hidden
+
     def _remembered(self, session: ConsoleSession, rooms: list[dict]) -> bool:
         """Whether the Client will look after every hidden room of this answer.
 
         A listed room can be saved for offline use without anyone joining it, so it is
         remembered before it is shown (room-visibility.md#callers).
         """
-        hidden = _hidden_rooms.hidden_ids(rooms)
-        self._hidden_by_room.update({room["room_id"].lower(): room["room_id"].lower() in hidden for room in rooms})
-        if hidden:
+        if hidden := self._name(rooms):
             if self._lifecycle is None:
                 return False
             try:
@@ -994,6 +998,7 @@ class ConsoleReader:
                 for session in sorted(candidates, key=lambda item: item.id not in own):
                     try:
                         directory = await self._directory_pages(session)
+                        self._name(directory)  # Whoever read it: an ordinary room may be saved.
                         shown = session.id in own and self._remembered(session, directory)
                         return session, [
                             room for room in directory if shown or room.get("visible_to_enabled") is not True

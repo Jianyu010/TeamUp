@@ -801,6 +801,63 @@ def test_invalidation_reports_previously_selected_alternate_scope():
     asyncio.run(scenario())
 
 
+def test_a_withheld_room_is_not_saved_while_the_kept_chat_waits_for_its_generation(tmp_path):
+    """The Workspace is saved once before the generation is known; when that fails, it is the only save."""
+    from teamup_client._console import ConsoleSession
+    from teamup_client._console_cache import open_console_cache
+
+    class Reader(PreviewReader):
+        withheld = False
+
+        async def workspace(self, **options):
+            snapshot = await super().workspace(**options)
+            snapshot["rooms"][0]["history_policy"] = "retained"
+            snapshot["rooms"].append({"id": "withheld", "name": "Withheld", "memberships": []})
+            return snapshot
+
+        def for_offline_use(self, room_id, view):
+            if room_id is not None or not self.withheld:
+                return view
+            return {**view, "rooms": [room for room in view["rooms"] if room["id"] != "withheld"]}
+
+        async def room_preview_generation(self, identity, room):
+            if self.withheld:
+                raise ClientError("unavailable", "Try again")
+            return await super().room_preview_generation(identity, room)
+
+    async def scenario():
+        reader = Reader()
+        query = f"limit=20&room={reader.room_id}&session={reader.session}"
+
+        async def sign_in(*args):
+            return reader, "scope", "renewed-credential", "owner"
+
+        with open_console_cache(tmp_path / "client.sock") as cache:
+            def saved():
+                return {room["id"] for room in cache.view(grant, "scope", "/api/workspace", "")["rooms"]}
+
+            console, grant = await open_preview_workspace(cache, reader)
+            try:
+                page = await console.desktop_read(
+                    reader, "/api/room", query, grant, reader.room(reader.session, reader.room_id),
+                )
+            finally:
+                await console.close()
+            assert saved() == {reader.room_id, "withheld"}
+            reader.withheld = True
+            console = ConsoleSession(None, sign_in, "scope", cache)
+            try:
+                await console.login("owner", "fixture", private=True, remember_offline=True, grant=grant)
+                assert (await console.desktop_workspace(grant))["connection"] == "updating"
+                assert (await console.desktop_workspace(grant))["connection"] == "connecting"
+                assert cache.view(grant, "scope", "/api/room", query) == page
+                assert saved() == {reader.room_id}
+            finally:
+                await console.close()
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("change", [
     None, "room_id", "session", "member", "membership", "board_version", "acknowledged",
     "history_policy", "generation", "unconfirmed_generation", "missing_directory", "later_directory",
