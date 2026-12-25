@@ -33,6 +33,15 @@ def _profile_text(value, limit):
     return is_string(value, limit) and value == value.strip() and value.isprintable()
 
 
+def _username(value):
+    return is_string(value, 64) and value == value.strip()
+
+
+def _visible_to(value):
+    """Usernames for a hidden room (room-visibility.md#create); the Server checks each."""
+    return isinstance(value, list) and len(value) <= 50 and all(_username(item) for item in value)
+
+
 def _member_name(value):
     return _profile_text(value, 200) and len(value.split()) <= 3
 
@@ -138,6 +147,7 @@ OPERATIONS = {
             "visibility": lambda value: value in {"public", "private"},
             "retention_choice": lambda value: value in {"ordinary_backups", "indefinite_archive"},
             "retention_approval_id": is_uuid,
+            "visible_to": _visible_to,
         },
     ),
     "create_linked_room": Operation(
@@ -151,6 +161,7 @@ OPERATIONS = {
             "visibility": lambda value: value in {"public", "private"},
             "retention_choice": lambda value: value in {"ordinary_backups", "indefinite_archive"},
             "retention_approval_id": is_uuid,
+            "visible_to": _visible_to,
         },
     ),
     "list_child_rooms": Operation(
@@ -197,6 +208,10 @@ OPERATIONS = {
         {**LEADERSHIP, "member_id": is_uuid, "membership_id": _membership_id},
     ),
     "room_trusted_pool": Operation("GET", "/rooms/{room_id}/trusted-pool", ROOM),
+    "room_visible_to": Operation("GET", "/rooms/{room_id}/visible-to", ROOM),
+    "grant_room_visibility": Operation(
+        "POST", "/rooms/{room_id}/visible-to", {**ROOM, "username": _username}
+    ),
     "propose_trusted_pool_change": Operation(
         "POST",
         "/rooms/{room_id}/trusted-pool/proposals",
@@ -351,6 +366,11 @@ OWNER_OPERATIONS = {
         required={**IDENTITY, "senders": _uuids}, optional={"all_senders": _boolean},
     ),
     "leave_session_room": Operation(required={**IDENTITY, **ROOM}),
+    # `visible_to` is required, so this can never create a room that is not hidden.
+    "create_hidden_room": Operation(required={
+        **IDENTITY, "name": OPERATIONS["create_room"].required["name"], "visible_to": _visible_to,
+    }),
+    "session_room_visible_to": Operation(required={**IDENTITY, **ROOM}),
     "retire_session": Operation(required=IDENTITY),
     "release_session": Operation(required=IDENTITY, optional={"owner_override": _boolean}),
     "bind_session": Operation(
