@@ -31,6 +31,7 @@ NO_LEDGER = "none"
 _DISPLACED_NOTHING = "displaced-nothing"
 _STARTED = "reconciliation.started"
 _CHUNK = 1024 * 1024
+_KILL_SECONDS = 5
 # The file change counter, and the counter and library version of the last write.
 _REWRITTEN_HEADER = (slice(24, 28), slice(92, 100))
 _STAGING_ENVIRONMENT = {"PATH": os.defpath}
@@ -156,6 +157,23 @@ def fsync_directory(path: Path) -> None:
         os.close(descriptor)
 
 
+def _end(process: subprocess.Popen) -> None:
+    """Kill a command, but never wait for it without a limit.
+
+    ``subprocess.run`` would: sudo runs as root, so this worker may not kill it.
+    """
+    try:
+        process.kill()
+    except PermissionError:
+        LOGGER.warning("Process %s belongs to another user and goes on", process.pid)
+    try:
+        process.wait(timeout=_KILL_SECONDS)
+    except subprocess.TimeoutExpired:
+        LOGGER.warning("Process %s has not ended", process.pid)
+    if process.stdout is not None:
+        process.stdout.close()
+
+
 def file_digest(filename: Path) -> str:
     with filename.open("rb") as file:
         return hashlib.file_digest(file, "sha256").hexdigest()
@@ -271,17 +289,27 @@ class Host:
         )
 
     def _run(self, command, *, code: str, output: bool = False, env=None):
+        limit = self.config.command_timeout_seconds
         try:
-            return subprocess.run(
+            process = subprocess.Popen(
                 command,
                 stdin=subprocess.DEVNULL,
-                check=True,
                 stdout=subprocess.PIPE if output else None,
                 text=True,
-                timeout=self.config.command_timeout_seconds,
                 env=env,
             )
-        except (OSError, subprocess.SubprocessError) as exc:
+            try:
+                stdout, _ = process.communicate(timeout=limit)
+            except BaseException:
+                _end(process)
+                raise
+            if process.returncode:
+                raise subprocess.CalledProcessError(process.returncode, command)
+            return subprocess.CompletedProcess(command, 0, stdout)
+        except subprocess.TimeoutExpired as exc:
+            LOGGER.error("Host command for %s did not end within %s seconds", code, limit)
+            raise HostFailure(code) from exc
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
             LOGGER.warning("Host command for %s failed: %s", code, type(exc).__name__)
             raise HostFailure(code) from exc
 

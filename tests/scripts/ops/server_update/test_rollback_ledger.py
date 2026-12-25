@@ -12,9 +12,8 @@ import sqlite3
 import subprocess
 import sys
 import time
-from contextlib import closing
+from contextlib import closing, suppress
 from dataclasses import replace
-from importlib.metadata import version
 from itertools import product
 from pathlib import Path
 from types import SimpleNamespace
@@ -46,11 +45,25 @@ SOURCES = [
 PASSWORDS = {"operator": "operator password 1", "removed": "removed password 1"}
 
 
+VERSIONS = {"prior": "1.2.3.dev3", "next": "1.2.3.dev4"}
+STOP_SECONDS = 20  # the Server itself takes at most 5 for open requests
+_INSTALLED = []
+
+
+@pytest.fixture(autouse=True)
+def no_server_is_left():
+    """Whatever a test did, and wherever it failed."""
+    yield
+    for site in _INSTALLED:
+        site.kill()
+    _INSTALLED.clear()
+
+
 class Installation:
     """Real Server processes, started and stopped by the worker's own commands."""
 
     def __init__(self, folder, *, ledger, prior=None):
-        self.version = version("teamup-server")
+        _INSTALLED.append(self)
         self.state = folder / "state"
         self.state.mkdir(mode=0o700)
         root = folder / "install"
@@ -61,6 +74,10 @@ class Installation:
             script.parent.mkdir()
             script.write_text(
                 f"import sys\nsys.path[:0] = {SOURCES!r}\n"
+                # A checkout without tags, as in CI, has no version that a Server could report.
+                "from importlib import metadata\nreal = metadata.version\n"
+                f"metadata.version = lambda name: {VERSIONS[name]!r}"
+                " if name == 'teamup-server' else real(name)\n"
                 "from teamup_server.main import main\nmain()\n"
             )
             # A first line with #! cannot name an interpreter whose path has a space.
@@ -78,6 +95,7 @@ class Installation:
             self.ledger.touch(mode=0o600)
         self.guard = self.state / "recovery.pending"
         self.pid = folder / "server.pid"
+        self.log = folder / "server.log"
         with closing(socket.socket()) as listener:
             listener.bind(("127.0.0.1", 0))
             port = listener.getsockname()[1]
@@ -103,8 +121,8 @@ class Installation:
             f"release = Path({str(self.current)!r}).resolve()\n"
             f"options = {options!r}[release.name]\n"
             f"argv = [{str(self.current / '.venv/bin/teamup-server')!r}, *{arguments!r}, *options]\n"
-            "process = subprocess.Popen(argv, start_new_session=True, stdout=subprocess.DEVNULL,"
-            " stderr=subprocess.DEVNULL)\n"
+            f"log = open({str(self.log)!r}, 'ab')\n"
+            "process = subprocess.Popen(argv, start_new_session=True, stdout=log, stderr=log)\n"
             f"Path({str(self.pid)!r}).write_text(str(process.pid))\n"
             # Only Linux has /proc, and only Linux is supported; elsewhere this stands for it.
             f"entry = Path({str(self.processes)!r}, str(process.pid))\nentry.mkdir()\n"
@@ -119,10 +137,13 @@ class Installation:
             "if pid.exists():\n"
             "    number = int(pid.read_text())\n"
             "    asked = signal.SIGTERM\n"
+            f"    deadline = time.monotonic() + {STOP_SECONDS}\n"
             "    while True:\n"  # stopped when the process is gone, whatever its port answers
             "        try:\n            os.kill(number, asked)\n"
             "        except ProcessLookupError:\n            break\n"
             "        asked = 0\n        time.sleep(0.05)\n"
+            "        if time.monotonic() > deadline:\n"
+            f"            raise SystemExit(f'Server {{number}} did not stop in {STOP_SECONDS} seconds')\n"
             f"    Path({str(self.processes)!r}, str(number), 'cmdline').unlink()\n"
             "    pid.unlink()\n"
         )
@@ -154,14 +175,27 @@ class Installation:
         )
 
     def start(self):
-        subprocess.run(self.config.start_command, check=True)
+        subprocess.run(self.config.start_command, check=True, timeout=PROCESS_START_TIMEOUT)
         deadline = time.monotonic() + PROCESS_START_TIMEOUT
-        while host_module._version(self.config.health_url) is None:
-            assert time.monotonic() < deadline, "the Server did not start"
-            time.sleep(0.05)
+        while True:
+            try:
+                reply = httpx.get(self.config.health_url, trust_env=False)
+                break
+            except httpx.TransportError:
+                assert time.monotonic() < deadline, f"no Server: {self.log.read_text()[-2000:]}"
+                time.sleep(0.05)
+        # Another answer does not get better with time.
+        assert reply.json().get("version") in VERSIONS.values(), reply.text
 
     def stop(self):
-        subprocess.run(self.config.stop_command, check=True)
+        subprocess.run(self.config.stop_command, check=True, timeout=STOP_SECONDS + 10)
+
+    def kill(self):
+        """End what is left, without the test's own commands."""
+        if self.pid.exists():
+            with suppress(ProcessLookupError):
+                os.killpg(int(self.pid.read_text()), signal.SIGKILL)
+            self.pid.unlink()
 
     def login(self, name):
         reply = httpx.post(
@@ -188,8 +222,8 @@ class Installation:
         verify = worker.host.verify
 
         def check(wanted):
-            verify(self.version)
-            if wanted != self.version:
+            verify(wanted)
+            if wanted == VERSIONS["next"]:
                 assert self.login("removed") == 200
                 self.disable_removed()
                 assert self.login("removed") == 401
@@ -207,8 +241,8 @@ class Installation:
             monkeypatch.setattr(reconciliation, "PROCESSES", self.processes)
         worker.jobs.save({
             "job_id": "6f1c7a52-5f0e-4b7e-9d55-1c1f0b8f6a01", "state": "queued", "failure": None,
-            "release": {"version": "99.0.0", "commit": "a" * 40, "sha256": "0" * 64},
-            "previous_version": self.version, "observed_version": self.version,
+            "release": {"version": VERSIONS["next"], "commit": "a" * 40, "sha256": "0" * 64},
+            "previous_version": VERSIONS["prior"], "observed_version": VERSIONS["prior"],
         })
         return worker
 
@@ -1214,6 +1248,36 @@ def test_a_write_during_the_preparation_is_refused_before_any_change(every_case)
         assert not site.site.displaced.exists()
 
     every_case(check, count=4, by=("command", "worker"), during=("copy", "replay"))
+
+
+def test_a_host_command_that_does_not_end_is_given_up(every_case, monkeypatch, caplog):
+    """The worker may not kill sudo, which runs as root, and must not wait for it either."""
+
+    def check(folder, case):
+        site = Site(folder, "unused")
+        host = host_module.Host(replace(site.config, command_timeout_seconds=1))
+        monkeypatch.setattr(host_module, "_KILL_SECONDS", 1)
+        # With "pipe", a child of the command keeps the output open after the kill.
+        code = "import subprocess, sys, time\n" + (
+            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(8)'])\n"
+            if case == "pipe" else ""
+        ) + "time.sleep(8)\n"
+        with monkeypatch.context() as patch:
+            if case == "sudo":
+                def refuse(_):
+                    raise PermissionError
+
+                patch.setattr(subprocess.Popen, "kill", refuse)
+            caplog.clear()
+            begin = time.monotonic()
+            with pytest.raises(HostFailure, match="service_stop_failed") as failure:
+                host._run([sys.executable, "-c", code], code="service_stop_failed", output=True)
+        assert time.monotonic() - begin < 6
+        assert isinstance(failure.value.__cause__, subprocess.TimeoutExpired)
+        assert "service_stop_failed did not end within 1 seconds" in caplog.text
+        assert ("belongs to another user" in caplog.text) == (case == "sudo")
+
+    every_case(check, count=3, case=("killed", "sudo", "pipe"))
 
 
 def test_which_release_a_process_belongs_to(every_case, monkeypatch):

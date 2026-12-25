@@ -76,6 +76,8 @@ These refusals come while the Server still runs, and it keeps running. The journ
 
 **The ledger must keep what it held.** The ledger only grows. The worker stores the length and the digest of its whole lines in the job: before the update, when it sees the candidate, and once more before and after it stops the candidate. A replay needs a ledger that still begins with that content. If it is empty, shorter, changed or gone, the result is `rollback_failed` and the guard stays. Put the original file back and use `restore-by-hand`, which makes the same check. A copy of the ledger in another place can be named with `--ledger`. It is not checked, so make sure that it is complete.
 
+**No step waits without a limit.** A host command gets `command_timeout_seconds`, and the wait for a Server `health_timeout_seconds`. The journal names a command that did not end. The worker then goes on with the failure, also when it may not kill the command, because `sudo` runs as root.
+
 Change the option of the service only between updates.
 
 **Smoke check.** The candidate's smoke check runs on a disposable database and never gets the ledger. The worker does not start with a configuration whose `smoke_args` name it.
