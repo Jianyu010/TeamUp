@@ -384,15 +384,18 @@ _SIDECAR_ABSENT = object()
 def _name_is_gone(path: Path) -> bool:
     """Whether the system says there is nothing under this name, not even a link.
 
-    Any other failure to look is not that answer (#819). Windows raises
-    ``FileNotFoundError`` for further errors too, so there the number decides.
+    Any other failure to look is not that answer and is raised with its error
+    (#819). Windows raises ``FileNotFoundError`` for further errors too, so
+    there the number decides.
     """
     try:
         os.lstat(path)
-    except FileNotFoundError as failure:
-        return getattr(failure, "winerror", _ERROR_FILE_NOT_FOUND) in _NOT_FOUND_ERRORS
-    except (OSError, ValueError):
-        return False
+    except (OSError, ValueError) as failure:
+        missing = _ERROR_FILE_NOT_FOUND if isinstance(failure, FileNotFoundError) else None
+        error = getattr(failure, "winerror", missing)
+        if error in _NOT_FOUND_ERRORS:
+            return True
+        raise PrivatePathError("private_path_type", windows_error=error) from None
     return False
 
 
@@ -404,9 +407,11 @@ def _open_sidecar(path: Path, open_sidecar, invalid):
     other connections work. A sidecar being deleted refuses to open with
     access denied while its name is still visible, so access denied is
     retried for a short, bounded time (#630). Any other failure, and access
-    denied that outlasts the bound, still refuses the storage.
+    denied that outlasts the bound, still refuses the storage. The refusal is
+    unanswered only when every failure on the way was, the retries included.
     """
     deadline = time.monotonic() + SIDECAR_RETRY_SECONDS
+    unanswered = True
     while True:
         handle, error = open_sidecar(path)
         if handle != invalid:
@@ -414,10 +419,16 @@ def _open_sidecar(path: Path, open_sidecar, invalid):
         if error in _NOT_FOUND_ERRORS:
             return _SIDECAR_ABSENT
         # A dangling link is still there, so it is refused like any other link.
-        if _name_is_gone(path):
-            return _SIDECAR_ABSENT
+        unanswered = unanswered and error in _UNANSWERED_ERRORS
+        try:
+            if _name_is_gone(path):
+                return _SIDECAR_ABSENT
+        except PrivatePathError as failure:
+            unanswered = unanswered and failure.unanswered
         if error != _ERROR_ACCESS_DENIED or time.monotonic() >= deadline:
-            refusal = PrivatePathError("private_path_type", windows_error=error)
+            refusal = PrivatePathError(
+                "private_path_type", windows_error=error if unanswered else None
+            )
             refusal.add_note(f"winerror={error}")
             raise refusal
         time.sleep(_SIDECAR_RETRY_PAUSE)
@@ -752,6 +763,7 @@ if sys.platform == "win32":
             present = wintypes.BOOL()
             defaulted = wintypes.BOOL()
             acl = ctypes.c_void_p()
+            # A failure here counts as unsafe whatever its error: it is not passed on.
             if not _advapi32.GetSecurityDescriptorDacl(
                 descriptor, ctypes.byref(present), ctypes.byref(acl),
                 ctypes.byref(defaulted),
@@ -852,6 +864,7 @@ if sys.platform == "win32":
             present = wintypes.BOOL()
             defaulted = wintypes.BOOL()
             acl = ctypes.c_void_p()
+            # A failure here counts as unsafe whatever its error: it is not passed on.
             if not _advapi32.GetSecurityDescriptorDacl(
                 descriptor, ctypes.byref(present), ctypes.byref(acl),
                 ctypes.byref(defaulted),

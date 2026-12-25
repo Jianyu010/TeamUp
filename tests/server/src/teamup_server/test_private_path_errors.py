@@ -77,43 +77,78 @@ def _os_error(winerror):
     return failure
 
 
-def _open(tmp_path, monkeypatch, open_error, lookup):
-    """Open a sidecar that stays, when the open and the name lookup both fail."""
+def _open(tmp_path, monkeypatch, open_errors, lookup=0):
+    """Open a sidecar that stays; each open fails in turn and the last error repeats.
+
+    ``lookup`` is what looking up the name raises, or 0 when it finds the name.
+    """
     monkeypatch.setattr(private_paths, "SIDECAR_RETRY_SECONDS", 0.02)
     monkeypatch.setattr(private_paths, "_SIDECAR_RETRY_PAUSE", 0.001)
     sidecar = tmp_path / "teamup.sqlite3-wal"
     sidecar.write_bytes(b"wal")
     real = os.lstat
+    errors = list(open_errors)
+
+    def open_sidecar(path):
+        return INVALID, errors.pop(0) if len(errors) > 1 else errors[0]
 
     def lstat(path, *arguments, **options):
-        if str(path) == str(sidecar):
+        if lookup and str(path) == str(sidecar):
             raise lookup
         return real(path, *arguments, **options)
 
     with monkeypatch.context() as patch:
         patch.setattr(os, "lstat", lstat)
         try:
-            return private_paths._open_sidecar(
-                sidecar, lambda path: (INVALID, open_error), INVALID
-            )
+            return private_paths._open_sidecar(sidecar, open_sidecar, INVALID)
         except PrivatePathError as failure:
             return failure
 
 
-@pytest.mark.parametrize("lookup", [None, 5, 15, 32, 53, 67, 161, 1450, "value"])
-@pytest.mark.parametrize("open_error,unanswered", [
-    (1450, True), (8, True), (1816, True), (5, False), (32, False), (0, False),
-])
+@pytest.mark.parametrize("lookup", [None, 5, 8, 15, 32, 53, 67, 161, 303, 1450, "value"])
+@pytest.mark.parametrize("open_error", [1450, 8, 1816, 5, 32, 303, 0])
 def test_a_sidecar_is_not_absent_because_its_name_could_not_be_looked_up(
-    tmp_path, monkeypatch, open_error, unanswered, lookup
+    tmp_path, monkeypatch, open_error, lookup
 ):
     raised = ValueError("injected") if lookup == "value" else _os_error(lookup)
-    outcome = _open(tmp_path, monkeypatch, open_error, raised)
+    outcome = _open(tmp_path, monkeypatch, [open_error], raised)
     assert isinstance(outcome, PrivatePathError), "the sidecar was taken for absent"
     assert outcome.category == "private_path_type"
-    # The open decides the kind, whatever the lookup said.
-    assert outcome.unanswered is unanswered
+    # Unanswered only when both failures were resource errors.
+    assert outcome.unanswered is (open_error in UNANSWERED and lookup in UNANSWERED)
     assert outcome.__notes__ == [f"winerror={open_error}"]
+
+
+@pytest.mark.parametrize("open_errors,unanswered", [
+    ([1450], True), ([5, 1450], False), ([5, 5, 8], False), ([5], False),
+    ([32], False), ([303], False),
+])
+def test_an_unsafe_answer_on_any_try_makes_the_refusal_unsafe(
+    tmp_path, monkeypatch, open_errors, unanswered
+):
+    # The name is there each time, so only the opens fail.
+    outcome = _open(tmp_path, monkeypatch, open_errors)
+    assert isinstance(outcome, PrivatePathError), "the sidecar was taken for absent"
+    assert outcome.category == "private_path_type"
+    assert outcome.unanswered is unanswered
+    assert outcome.__notes__ == [f"winerror={open_errors[-1]}"]
+
+
+def test_an_unsafe_lookup_on_an_earlier_try_is_not_forgotten(tmp_path, monkeypatch):
+    # Only the lookups differ: access denied is retried, so make it a resource error.
+    monkeypatch.setattr(private_paths, "_ERROR_ACCESS_DENIED", 1450)
+    lookups = [5, 1450]
+    monkeypatch.setattr(private_paths, "SIDECAR_RETRY_SECONDS", 0.02)
+
+    def lstat(path):
+        raise _os_error(lookups.pop(0) if len(lookups) > 1 else lookups[0])
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "lstat", lstat)
+        with pytest.raises(PrivatePathError) as failure:
+            private_paths._open_sidecar(tmp_path / "wal", lambda path: (INVALID, 1450), INVALID)
+    assert lookups == [1450]
+    assert failure.value.unanswered is False
 
 
 @pytest.mark.parametrize("lookup", [2, 3])
@@ -121,7 +156,7 @@ def test_a_sidecar_is_not_absent_because_its_name_could_not_be_looked_up(
 def test_a_sidecar_whose_name_is_not_found_is_absent(
     tmp_path, monkeypatch, open_error, lookup
 ):
-    outcome = _open(tmp_path, monkeypatch, open_error, _os_error(lookup))
+    outcome = _open(tmp_path, monkeypatch, [open_error], _os_error(lookup))
     assert outcome is private_paths._SIDECAR_ABSENT
 
 
