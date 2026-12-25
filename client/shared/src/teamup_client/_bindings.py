@@ -2038,6 +2038,9 @@ class BindingManager:
         if state == "rejected":
             # A session an older Client rejected may not have been looked at yet.
             self._notices.resolve_upgraded_releases(self._may_hold_binding)
+        # A release owed from before this decision stays owed: its records may
+        # show the member unbound while a refused credential is still watched.
+        already_owed = self._owes_release(identity)
         if not self._notices.decide_session(*identity, state):
             raise ClientError("not_found", "Unknown session")
         # No wait separates this from the store's transaction above.
@@ -2059,7 +2062,7 @@ class BindingManager:
         release = "none"
         if self._owes_release(identity):
             release = "pending"
-            if self._holds_no_binding(identity):
+            if not already_owed and self._holds_no_binding(identity):
                 self._notices.settle_session_release(
                     self._record_profile(identity), identity, None
                 )

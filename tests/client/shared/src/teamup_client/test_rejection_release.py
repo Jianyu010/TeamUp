@@ -746,6 +746,8 @@ def test_one_session_that_always_fails_does_not_starve_the_sessions_behind_it(
     run(scenario, tmp_path)
     logged = {record.getMessage() for record in caplog.records}
     assert logged == {"Releasing rejected sessions failed (RuntimeError); retrying"}
+    # Neither the message nor a traceback carries the error's own text.
+    assert "secret-looking" not in caplog.text and "Traceback" not in caplog.text
 
 
 def test_a_decision_and_a_bound_credential_each_restart_the_quiet_period(tmp_path, monkeypatch):
@@ -1057,6 +1059,7 @@ def test_the_worker_survives_a_store_failure_while_deciding_the_upgraded_session
     run(scenario, tmp_path)
     logged = [record.getMessage() for record in caplog.records]
     assert logged == ["Releasing rejected sessions failed (OperationalError); retrying"]
+    assert "database is locked" not in caplog.text and "Traceback" not in caplog.text
 
 
 def test_a_release_the_server_answers_after_twelve_seconds_still_completes(tmp_path):
@@ -1115,8 +1118,13 @@ def test_a_refused_credential_beside_a_released_one_is_kept_for_its_quiet_period
         assert store.pending_bind(SERVER, IDENTITY) is None
         saved = store.session_member_binding(SERVER, IDENTITY)
         assert (saved["state"], saved["member_id"], saved["member_token"]) == ("unbound", other, token)
-        # The old credential is refused beside it, so one more quiet period passes.
-        clock.now += _bindings.REJECTED_RELEASE_QUIET_SECONDS
+        # The old credential is refused beside it, so the quiet period starts again:
+        # the first one has ended by now, and the release is still owed.
+        clock.now += 2
+        assert await manager.release_rejected(IDENTITY) == "pending"
+        clock.now += _bindings.REJECTED_RELEASE_QUIET_SECONDS - 3
+        assert await manager.release_rejected(IDENTITY) == "pending"
+        clock.now += 1
         assert await manager.release_rejected(IDENTITY) == "none"
         assert owing(store) == [] and server.bound == {}
 
@@ -1370,5 +1378,48 @@ def test_a_release_answer_that_is_not_an_object_leaves_the_release_owed(tmp_path
         # The Server did release, which the following attempts find out.
         assert await manager.release_rejected(IDENTITY) == "pending"
         assert await manager.release_rejected(IDENTITY) == "none"
+
+    run(scenario, tmp_path)
+
+
+@pytest.mark.parametrize("second_decision", ["rejected_again", "approved_then_rejected"])
+def test_rejecting_again_keeps_the_release_owed_for_a_credential_still_watched(
+    tmp_path, monkeypatch, second_decision
+):
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(_bindings, "monotonic", lambda: clock.now)
+    quiet = _bindings.REJECTED_RELEASE_QUIET_SECONDS
+
+    async def scenario(store):
+        server = ReleaseServer()
+        manager, install = manager_for(store, server)
+        own = (await resolve(manager, install)).binding.member_token
+        store.start_bind(SERVER, IDENTITY, MEMBER, "candidate")
+        server.bound["candidate"] = MEMBER
+        manager.decide_session(IDENTITY, "rejected")
+        # The candidate is released; the session's own credential, refused, is kept.
+        assert await manager.release_rejected(IDENTITY) == "pending"
+        assert store.session_member_binding(SERVER, IDENTITY)["state"] == "unbound"
+        clock.now += quiet - 1
+
+        if second_decision == "approved_then_rejected":
+            # The stated gap: an approval ends the watch, and by the Client's
+            # records the session rejected after it holds nothing.
+            manager.decide_session(IDENTITY, "approved")
+            assert manager.decide_session(IDENTITY, "rejected")["server_release"] == "none"
+            assert owing(store) == []
+            return
+        assert manager.decide_session(IDENTITY, "rejected") == {
+            "state": "rejected", "server_release": "pending",
+        }
+        assert owing(store) == [IDENTITY]
+        # The quiet period starts again with the decision.
+        clock.now += 2
+        assert await manager.release_rejected(IDENTITY) == "pending"
+        clock.now += quiet - 1
+        assert await manager.release_rejected(IDENTITY) == "pending"
+        server.bound[own] = MEMBER  # The enrollment lands, and is released.
+        assert await manager.release_rejected(IDENTITY) == "released"
+        assert server.bound == {} and owing(store) == []
 
     run(scenario, tmp_path)
