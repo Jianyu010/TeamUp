@@ -83,7 +83,11 @@ FORMS: list[dict] = [
 def _file(value):
     # An unknown home leaves the "~" in place, so the path is not absolute.
     path = Path(os.path.expanduser(value))
-    if not path.is_absolute() or not path.is_file():
+    try:
+        usable = path.is_absolute() and path.is_file()
+    except OSError:  # A folder that cannot be searched, or a name that is too long.
+        usable = False
+    if not usable:
         raise ProviderError("file_unavailable")
     return str(path)
 

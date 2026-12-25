@@ -480,18 +480,10 @@ FILE_FIELDS = {
 }
 
 
-@pytest.mark.parametrize("field", FILE_FIELDS)
-def test_the_helper_answers_file_unavailable_for_a_path_without_a_known_home(
-    field, unresolved_home, tmp_path, monkeypatch, capsys
-):
-    # A file that really has the typed name, below the working directory, is
-    # not what the person meant and is never used (#808).
-    typed = Path(unresolved_home + "/key")
-    monkeypatch.chdir(tmp_path)
-    typed.parent.mkdir()
-    typed.touch()
+def assert_file_unavailable(field, path, monkeypatch, capsys):
+    """The helper answers the fixed code for ``path`` and never probes."""
     provider, values = FILE_FIELDS[field]
-    request = {"op": "test", "provider": provider, "values": {**values, field: str(typed)}}
+    request = {"op": "test", "provider": provider, "values": {**values, field: str(path)}}
     monkeypatch.setattr(sys, "argv", ["settings", "/trusted/ssh.py"])
     monkeypatch.setattr(settings.os, "umask", lambda mask: mask)
     monkeypatch.setattr(sys, "stdin", type("Input", (), {"buffer": io.BytesIO(json.dumps(request).encode())})())
@@ -503,6 +495,37 @@ def test_the_helper_answers_file_unavailable_for_a_path_without_a_known_home(
     assert json.loads(capsys.readouterr().out) == {"error": "file_unavailable"}
     probe.assert_not_called()
     forward.assert_not_called()
+
+
+@pytest.mark.parametrize("field", FILE_FIELDS)
+def test_the_helper_answers_file_unavailable_for_a_path_without_a_known_home(
+    field, unresolved_home, tmp_path, monkeypatch, capsys
+):
+    # A file that really has the typed name, below the working directory, is
+    # not what the person meant and is never used (#808).
+    typed = Path(unresolved_home + "/key")
+    monkeypatch.chdir(tmp_path)
+    typed.parent.mkdir()
+    typed.touch()
+    assert_file_unavailable(field, typed, monkeypatch, capsys)
+
+
+@pytest.mark.parametrize("field", FILE_FIELDS)
+def test_the_helper_answers_file_unavailable_for_a_name_that_is_too_long(field, tmp_path, monkeypatch, capsys):
+    assert_file_unavailable(field, tmp_path / ("k" * 1000), monkeypatch, capsys)
+
+
+@pytest.mark.parametrize("field", FILE_FIELDS)
+def test_the_helper_answers_file_unavailable_below_a_folder_it_cannot_search(field, tmp_path, monkeypatch, capsys):
+    # The file does not exist, so the answer is also right where mode 0 stops
+    # nobody (Windows, root). Elsewhere the check itself is refused.
+    folder = tmp_path / "locked"
+    folder.mkdir()
+    folder.chmod(0)
+    try:
+        assert_file_unavailable(field, folder / "key", monkeypatch, capsys)
+    finally:
+        folder.chmod(0o700)
 
 
 def test_a_key_or_certificate_path_still_expands_the_home_directory(tmp_path, monkeypatch):

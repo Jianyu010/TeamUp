@@ -125,15 +125,18 @@ def write_profile(path, socket_path):
         json.dump({"socket_path": str(socket_path), "binding_key": PROFILE_KEY}, stream)
 
 
+@pytest.mark.parametrize("folder", ["as typed", "absolute"])
 def test_a_profile_path_without_a_known_home_is_refused_like_any_other(
-    unresolved_home, private_test_dir, monkeypatch
+    folder, unresolved_home, private_test_dir, monkeypatch
 ):
     # A usable profile that really has this name, below the working directory,
-    # is not what the owner meant and is never opened (#808).
+    # is not what the owner meant and is never opened (#808). It names its socket
+    # as each way of reading the path would expect, so nothing else refuses it.
     monkeypatch.chdir(private_test_dir)
     path = Path(unresolved_home + "/profile.json")
     path.parent.mkdir()
-    write_profile(path, path.parent / "client.sock")
+    parent = path.parent if folder == "as typed" else Path.cwd() / path.parent
+    write_profile(path, parent / "client.sock")
     with pytest.raises(ipc.ClientError) as error:
         ipc.profile_binding(str(path))
     assert error.value.code == "unauthorized"
