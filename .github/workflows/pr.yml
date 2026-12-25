@@ -1054,8 +1054,8 @@ jobs:
           tests/client/shared/src/teamup_client/console
           tests/client/shared/harnesses
           tests/client/windows/native-desktop
-          tests/client/windows-wsl/desktop/console-protocol.test.cjs
-          tests/client/windows-wsl/desktop/install-win.test.cjs
+          tests/client/windows/desktop
+          tests/client/windows-wsl/desktop
       - name: Keep JavaScript results
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
