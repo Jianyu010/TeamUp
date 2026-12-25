@@ -137,6 +137,8 @@ export function startSetup({onConnected}) {
   function showStatus(text, error = false) {
     status.textContent = text;
     status.dataset.error = String(error);
+    // The form is taller than a default window, so the reason would end below it.
+    if (error) status.scrollIntoView({block: "nearest"});
   }
   async function run(operation, working = "", origin) {
     if (busy) return;

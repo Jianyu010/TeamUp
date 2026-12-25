@@ -45,6 +45,8 @@ function element(tag, text) {
     replaceChildren(...nodes) { this.children = [...nodes]; },
     addEventListener(type, handler) { (this.listeners[type] ??= []).push(handler); },
     fire(type, event) { for (const handler of this.listeners[type] ?? []) handler(event); },
+    scrolls: 0,
+    scrollIntoView() { this.scrolls++; },
     focus() { if (!focusBlocked()) focused = this; },
     contains(node) { return node === this || this.children.some(child => child.contains(node)); },
     querySelector(selector) {
@@ -192,6 +194,7 @@ test("a failed check is reported in plain words and can be retried", async () =>
   const status = fx.node("setup-status");
   assert.equal(status.textContent, "No TeamUp Server answered at this address. Check the address and that the Server is running.");
   assert.equal(status.dataset.error, "true");
+  assert.equal(status.scrolls, 1);
   assert.equal(fx.connected, 0);
   // The controls work again. With focus nowhere on the screen, it goes to the button that was used.
   assert.equal(fx.node("setup-controls").disabled, false);
