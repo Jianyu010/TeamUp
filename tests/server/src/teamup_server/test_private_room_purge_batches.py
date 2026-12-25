@@ -1,0 +1,562 @@
+"""An expired private room is purged in bounded, resumable batches (#824).
+
+The world of every test is one database with a closed private room, its linked room, and
+unrelated rooms. ``_Service`` stops after each write transaction, so a test can look at
+the database, write to it, or "crash" at every batch boundary.
+"""
+
+from __future__ import annotations
+
+import re
+import shutil
+import sqlite3
+from contextlib import closing, contextmanager
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from threading import Thread
+from types import SimpleNamespace
+
+import pytest
+from teamup_core import collaboration as core
+from teamup_core.collaboration import Collaboration, CollaborationError
+from test_private_room_races import _create_private_room, _setup_account_and_member
+
+_START = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+_INDEXES = {name for name, _, _ in core._DELETE_INDEXES}
+
+
+class _Clock:
+    now = _START
+
+    def __call__(self) -> datetime:
+        return self.now
+
+
+class _Service(Collaboration):
+    """Records the cost of each write transaction and calls ``after_write`` behind it."""
+
+    def __init__(self, path: Path, clock: _Clock) -> None:
+        self.after_write = None
+        self.steps = 0
+        self.writes: list[tuple[int, int]] = []
+        self.page_limit = 0
+        super().__init__(path, {}, clock=clock)
+
+    def _count_steps(self) -> int:
+        self.steps += 1
+        return 0
+
+    def _configure(self, connection: sqlite3.Connection) -> None:
+        super()._configure(connection)
+        connection.set_progress_handler(self._count_steps, 1000)
+        if self.page_limit:
+            connection.execute(f"PRAGMA max_page_count = {self.page_limit}")
+
+    @contextmanager
+    def _transaction(self, *, write: bool = False):
+        with super()._transaction(write=write) as connection:
+            changes, steps = connection.total_changes, self.steps
+            yield connection
+            cost = connection.total_changes - changes, self.steps - steps
+        if write:
+            self.writes.append(cost)
+            if self.after_write is not None:
+                hook, self.after_write = self.after_write, None
+                try:
+                    hook()
+                finally:
+                    self.after_write = hook
+
+
+class _Crash(BaseException):
+    """Ends a sweep between two transactions, as a killed process would."""
+
+
+def _query(path: Path, sql: str, *values: object) -> list[tuple]:
+    with closing(sqlite3.connect(path)) as connection:
+        return connection.execute(sql, values).fetchall()
+
+
+def _purged(path: Path, room_id: str) -> bool:
+    return _query(path, "SELECT purged_at FROM rooms WHERE room_id = ?", room_id)[0][0] is not None
+
+
+@pytest.fixture(autouse=True)
+def _no_pause(monkeypatch):
+    monkeypatch.setattr(core, "sleep", lambda seconds: None)
+
+
+@pytest.fixture(scope="module")
+def built(tmp_path_factory) -> SimpleNamespace:
+    path = tmp_path_factory.mktemp("purge") / "teamup.db"
+    clock = _Clock()
+    svc = _Service(path, clock)
+    _, account, lead_id, lead = _setup_account_and_member(svc, "alice", "Alice")
+    _, _, peer_id, peer = _setup_account_and_member(svc, "bob", "Bob")
+    _, _, extra_id, extra = _setup_account_and_member(svc, "carol", "Carol")
+    room = _create_private_room(svc, lead, "Secret")
+    child = svc.create_linked_room(lead, room, "Secret child", "", "", "since_joining", "child")["room_id"]
+    svc.read_board(lead, child)
+    svc.confirm_board(lead, child, 1)
+    live = svc.create_room(lead, "Live", "", "")["room_id"]
+    svc.read_board(lead, live)
+    svc.confirm_board(lead, live, 1)
+    share = svc.create_room_share(lead, room, "00000000-0000-4000-8000-000000000001")
+    for member, token in ((peer_id, peer), (extra_id, extra)):
+        svc.invite_to_room(lead, room, member, f"invite-{member}")
+        svc.join_room(token, room)
+        svc.read_board(token, room)
+        svc.confirm_board(token, room, 1)
+    for target in (room, child, live):
+        for number in range(6):
+            svc.send_message(
+                lead, target, f"{target}-{number}", f"needle {number}",
+                **({"mention_member_ids": [peer_id, extra_id]} if target == room else {}),
+            )
+        for number in range(3):
+            task = svc.create_task(
+                lead, target, f"{target}-task-{number}", f"Task {number}", "Work",
+                [peer_id] if target == room else [],
+            )
+            if target == room:
+                svc.join_task(peer, room, task["task_id"])
+    membership = next(
+        row["membership_id"] for row in svc.list_rooms(peer, include_membership=True)
+        if row["room_id"] == room
+    )
+    with svc._transaction(write=True) as connection:
+        tasks = [row[0] for row in connection.execute("SELECT task_id FROM tasks ORDER BY room_id, task_number")]
+        connection.execute("INSERT INTO task_origins VALUES (?, ?)", (tasks[0], tasks[-1]))
+    # A closure for lost leadership is the kind that a trusted human could revive.
+    with svc._transaction(write=True) as connection:
+        svc._archive_room(connection, room, svc._now(), "trusted_leadership_lost")
+    svc.grant_console_read("alice")
+    svc.grant_transcript_read("alice", room)
+    console = svc.login("alice", "Pass!alice-long-123", purpose="console")["access_token"]
+    assert {row["room_id"] for row in svc.list_archived_rooms(lead, None, 10)["rooms"]} == {room, child}
+    svc.close()
+    return SimpleNamespace(
+        path=path, account=account, console=console, lead=lead, lead_id=lead_id, peer=peer,
+        peer_id=peer_id, room=room, child=child, live=live, share=share["share_token"],
+        membership=membership, closed=clock.now,
+    )
+
+
+@pytest.fixture
+def world(built, tmp_path) -> SimpleNamespace:
+    path = tmp_path / "teamup.db"
+    shutil.copyfile(built.path, path)
+    clock = _Clock()
+    clock.now = built.closed + timedelta(hours=24, seconds=1)
+    with closing(sqlite3.connect(path)) as connection, connection:  # Keep the live room open.
+        connection.execute(
+            "UPDATE rooms SET last_chat_at = ? WHERE room_id = ?",
+            (int(clock.now.timestamp() * 1_000_000), built.live),
+        )
+    return SimpleNamespace(**{**vars(built), "path": path, "clock": clock})
+
+
+def _add_unrelated_rows(world: SimpleNamespace, count: int) -> None:
+    """Fill the tables whose foreign keys point at messages and tasks.
+
+    Foreign keys are off here, so the rows need no messages of their own.
+    """
+    with closing(sqlite3.connect(world.path)) as connection, connection:
+        task = connection.execute(
+            "SELECT MIN(task_id) FROM tasks WHERE room_id = ?", (world.live,)
+        ).fetchone()[0]
+        numbers = [(number,) for number in range(1_000_000, 1_000_000 + count)]
+        pairs = [(number, number) for number, in numbers]
+        connection.executemany(
+            "INSERT INTO inbox_events (event_id, member_id, message_id, kind, acknowledged) "
+            f"VALUES (?, '{world.peer_id}', ?, 'message', 1)", pairs,
+        )
+        connection.executemany(
+            "INSERT INTO room_activity (activity_id, room_id, kind, actor_member_id, message_id) "
+            f"VALUES (?, '{world.live}', 'delivery', '{world.peer_id}', ?)", pairs,
+        )
+        connection.executemany(
+            "INSERT INTO task_retries VALUES "
+            f"('{world.peer_id}', 'progress', ?, '{task}', '')", numbers,
+        )
+
+
+def _add_room_rows(world: SimpleNamespace, messages: int, deliveries: int) -> None:
+    """Grow the closed room itself, with every delivery on three of its messages."""
+    with closing(sqlite3.connect(world.path)) as connection, connection:
+        connection.executemany(
+            "INSERT INTO messages (message_id, room_id, sender_member_id, client_message_id, text, created_at) "
+            f"VALUES (?, '{world.room}', '{world.lead_id}', ?, 'bulk', '2026-06-01T12:00:00Z')",
+            [(10_000 + number, f"bulk-{number}") for number in range(messages)],
+        )
+        connection.executemany(
+            "INSERT INTO inbox_events (event_id, member_id, message_id, kind, acknowledged) "
+            "VALUES (?, ?, ?, 'message', 1)",
+            [(200_000 + number, f"m{number}", 10_000 + number % 3) for number in range(deliveries)],
+        )
+
+
+def _drain(svc: Collaboration) -> int:
+    for passes in range(1, 200):
+        if not svc.sweep_private_rooms():
+            return passes
+    raise AssertionError("the purge never finishes")
+
+
+def _dump(path: Path) -> dict[str, list]:
+    """Every row of the database, without the random values that each start or write draws."""
+    dump = {}
+    with closing(sqlite3.connect(path)) as connection:
+        for (table,) in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+        ).fetchall():
+            if table == "server_sync_metadata":
+                continue
+            columns = [row[1] for row in connection.execute(f"PRAGMA table_info({table})")]
+            kept = ", ".join(column for column in columns if column != "group_key")
+            dump[table] = sorted(connection.execute(f"SELECT {kept} FROM {table}").fetchall(), key=repr)
+    return dump
+
+
+def _assert_consistent(world: SimpleNamespace) -> None:
+    """No dependent row without its owner, and no parent purged before its linked room."""
+    assert _query(world.path, "PRAGMA foreign_key_check") == []
+    oldest = _query(
+        world.path, "SELECT MIN(message_id) FROM messages WHERE room_id = ?", world.room
+    )[0][0]
+    first = _query(world.path, "SELECT MIN(task_number) FROM tasks WHERE room_id = ?", world.room)[0][0]
+    # The newest go first: what is left always starts at the beginning of the room.
+    assert oldest in (None, world.first_message)
+    assert first in (None, 1)
+    if _purged(world.path, world.room):
+        assert _purged(world.path, world.child)
+
+
+def _assert_gone(world: SimpleNamespace, svc: Collaboration) -> None:
+    """The closed room answers like an unknown one, and nothing can reopen or change it."""
+    for call in (
+        lambda: svc.revive_private_room(world.account, world.room, world.lead_id),
+        lambda: svc.revive_private_room_guidance(world.lead, world.room),
+        lambda: svc.read_board(world.lead, world.room),
+        lambda: svc.history(world.lead, world.room, 0, 20),
+        lambda: svc.search(world.lead, world.room, "needle", 0, 10),
+        lambda: svc.list_tasks(world.lead, world.room, "open", 0, 20),
+        lambda: svc.list_child_rooms(world.lead, world.room, None, 10),
+        lambda: svc.sync_room(world.peer, world.room, world.peer_id, world.membership, None),
+        lambda: svc.send_message(world.lead, world.room, "late", "late"),
+        lambda: svc.create_task(world.lead, world.room, "late", "Late", "Late", []),
+        lambda: svc.join_room(world.peer, world.room),
+        lambda: svc.redeem_room_share(world.peer, world.room, world.share),
+        lambda: svc.create_room_share(world.lead, world.room, "00000000-0000-4000-8000-000000000002"),
+        lambda: svc.invite_to_room(world.lead, world.room, world.peer_id, "late"),
+        lambda: svc.remove_room_member(world.lead, world.room, world.peer_id, world.membership),
+        lambda: svc.leave_room(world.peer, world.room),
+        lambda: svc.archive_room(world.lead, world.room),
+        lambda: svc.grant_transcript_read("alice", world.room),
+        lambda: svc.console_room_detail(world.console, world.room),
+        lambda: svc.console_transcript(world.console, world.room, None, 20),
+    ):
+        with pytest.raises(CollaborationError) as refused:
+            call()
+        assert refused.value.code in ("not_found", "forbidden", "conflict", "room_archived")
+    assert svc.list_archived_rooms(world.lead, None, 10)["rooms"] == []
+    assert world.room not in {row["room_id"] for row in svc.list_console_rooms(world.console)["rooms"]}
+
+
+def test_a_batch_is_bounded_by_rows_and_ignores_unrelated_rows(world, monkeypatch) -> None:
+    """The work of one transaction follows the batch size, not the room or the database."""
+    _add_unrelated_rows(world, 20_000)
+    _add_room_rows(world, messages=400, deliveries=900)
+    monkeypatch.setattr(core, "_PURGE_BATCH_ROWS", 100)
+    svc = _Service(world.path, world.clock)
+    svc.writes.clear()
+    _drain(svc)
+    assert _purged(world.path, world.room)
+    # Each removed row can add and remove one sync change; the tombstone adds its few rows.
+    assert max(changes for changes, _ in svc.writes) <= 3 * 100 + 60
+    # One scan of 20,000 rows takes at least 60,000 steps; without the indexes every
+    # deleted message needs two of them.
+    assert max(steps for _, steps in svc.writes) <= 60
+    assert len(svc.writes) >= 13
+
+
+def test_other_writers_and_readers_get_their_turn_between_batches(world, monkeypatch) -> None:
+    monkeypatch.setattr(core, "_PURGE_BATCH_ROWS", 10)
+    svc = _Service(world.path, world.clock)
+    turns = []
+
+    def other_member() -> None:
+        sent = svc.send_message(world.lead, world.live, f"turn-{len(turns)}", "hello")
+        read = svc.history(world.lead, world.live, 0, 200)["messages"]
+        if not _purged(world.path, world.room) and sent["message_id"] in {m["message_id"] for m in read}:
+            turns.append(sent)
+
+    def between() -> None:
+        worker = Thread(target=other_member)
+        worker.start()
+        worker.join(20)
+        assert not worker.is_alive()
+
+    svc.after_write = between
+    _drain(svc)
+    assert _purged(world.path, world.room)
+    assert len(turns) >= 5
+
+
+def test_the_purge_leaves_the_write_lock_free_after_each_batch(world, monkeypatch) -> None:
+    monkeypatch.setattr(core, "_PURGE_BATCH_ROWS", 10)
+    svc = _Service(world.path, world.clock)
+    pauses = []
+
+    def pause(seconds: float) -> None:
+        assert not svc._write_lock.locked()
+        pauses.append(seconds)
+
+    monkeypatch.setattr(core, "sleep", pause)
+    svc.writes.clear()
+    _drain(svc)
+    lifecycle_passes = 1
+    assert len(pauses) == len(svc.writes) - lifecycle_passes
+    assert all(0.01 <= seconds <= 0.5 for seconds in pauses)
+
+
+def test_a_crash_at_every_batch_boundary_resumes_and_changes_nothing(world, tmp_path, monkeypatch) -> None:
+    whole = tmp_path / "whole.db"
+    shutil.copyfile(world.path, whole)
+    _drain(_Service(whole, world.clock))
+    world.first_message = _query(
+        world.path, "SELECT MIN(message_id) FROM messages WHERE room_id = ?", world.room
+    )[0][0]
+    monkeypatch.setattr(core, "_PURGE_BATCH_ROWS", 7)
+
+    due = world.clock.now
+    boundaries = 0
+    while not _purged(world.path, world.room):
+        svc = _Service(world.path, world.clock)
+        lifecycle_done = []
+
+        def stop(lifecycle_done=lifecycle_done) -> None:
+            if lifecycle_done:
+                raise _Crash
+            lifecycle_done.append(True)
+
+        svc.after_write = stop
+        with pytest.raises(_Crash):
+            svc.sweep_private_rooms()
+        boundaries += 1
+        assert boundaries < 100
+        _assert_consistent(world)
+        reopened = _Service(world.path, world.clock)
+        # Even a clock that goes back before the deadline does not bring the room back.
+        started = _query(
+            world.path, "SELECT 1 FROM rooms WHERE room_id = ? AND (production_expires_us < 0 "
+            "OR purged_at IS NOT NULL)", world.room,
+        )
+        world.clock.now = due - timedelta(hours=1) if started else due
+        _assert_gone(world, reopened)
+        world.clock.now = due
+    assert boundaries > 15
+    assert _dump(world.path) == _dump(whole)
+    assert _drain(_Service(world.path, world.clock)) == 1
+
+
+def test_rows_added_between_batches_are_purged_too(world, monkeypatch) -> None:
+    """A member that retires during the purge writes to tables that are already empty."""
+    monkeypatch.setattr(core, "_PURGE_BATCH_ROWS", 10)
+    svc = _Service(world.path, world.clock)
+    retired = []
+
+    def retire() -> None:
+        left = _query(world.path, "SELECT COUNT(*) FROM operator_grants WHERE room_id = ?", world.room)
+        if not retired and left == [(0,)] and not _purged(world.path, world.room):
+            retired.append(True)
+            svc.retire_self(world.peer)
+
+    svc.after_write = retire
+    _drain(svc)
+    assert retired and _purged(world.path, world.room)
+    for table in ("retired_room_access", "room_departures", "room_log", "room_activity", "room_members"):
+        assert _query(world.path, f"SELECT COUNT(*) FROM {table} WHERE room_id = ?", world.room) == [(0,)], table
+
+
+def test_rooms_that_always_fail_do_not_hold_up_the_others(world, monkeypatch) -> None:
+    """More failing rooms than one pass has batches still leave every healthy room its turn."""
+    monkeypatch.setattr(core, "_PURGE_PASS_BATCHES", 2)
+    svc = _Service(world.path, world.clock)
+    failing = [_create_private_room(svc, world.lead, f"Failing {number}") for number in range(3)]
+    for room in failing:
+        svc.send_message(world.lead, room, room, "stuck")
+        svc.archive_room(world.lead, room)
+    with svc._transaction(write=True) as connection:
+        rooms = ", ".join(f"'{room}'" for room in failing)
+        connection.execute(
+            f"UPDATE rooms SET production_expires_us = 1 WHERE room_id IN ({rooms})"
+        )
+        connection.execute(
+            f"CREATE TRIGGER stuck BEFORE DELETE ON messages WHEN OLD.room_id IN ({rooms}) "
+            "BEGIN SELECT RAISE(ABORT, 'stuck'); END"
+        )
+    for _ in range(4):
+        svc.sweep_private_rooms()
+    assert _purged(world.path, world.child) and _purged(world.path, world.room)
+    assert not any(_purged(world.path, room) for room in failing)
+    # Only failing rooms are left: wait for the next tick instead of trying again at once.
+    assert not svc.sweep_private_rooms()
+    with svc._transaction(write=True) as connection:
+        connection.execute("DROP TRIGGER stuck")
+    for _ in range(3):
+        svc.sweep_private_rooms()
+    assert all(_purged(world.path, room) for room in failing)
+
+
+def _without_indexes(world: SimpleNamespace) -> None:
+    with closing(sqlite3.connect(world.path)) as connection:
+        for name in _INDEXES:
+            connection.execute(f"DROP INDEX {name}")
+
+
+def _index_pages(path: Path) -> dict[str, int]:
+    return {
+        name: page for name, page in _query(path, "SELECT name, rootpage FROM sqlite_master WHERE type = 'index'")
+        if name in _INDEXES
+    }
+
+
+def test_an_existing_database_gains_the_indexes_after_the_start(world) -> None:
+    _without_indexes(world)
+    version = _query(world.path, "PRAGMA user_version")
+    svc = _Service(world.path, world.clock)
+    assert _index_pages(world.path) == {}  # The start must not wait for the build.
+    svc.writes.clear()
+    svc.sweep_private_rooms()
+    pages = _index_pages(world.path)
+    assert set(pages) == _INDEXES
+    assert _query(world.path, "PRAGMA user_version") == version
+    assert _purged(world.path, world.room)
+    again = _Service(world.path, world.clock)
+    again.writes.clear()
+    again.sweep_private_rooms()
+    assert len(again.writes) == 1  # Only the lifecycle step.
+    assert _index_pages(world.path) == pages
+
+
+def test_an_interrupted_build_is_repeated(world) -> None:
+    _without_indexes(world)
+    svc = _Service(world.path, world.clock)
+    calls = []
+
+    def stop() -> None:
+        calls.append(True)
+        if len(calls) == 2:
+            raise _Crash
+
+    svc.after_write = stop
+    with pytest.raises(_Crash):
+        svc.sweep_private_rooms()
+    assert len(_index_pages(world.path)) == 1
+    assert not _purged(world.path, world.room)
+    _Service(world.path, world.clock).sweep_private_rooms()
+    assert set(_index_pages(world.path)) == _INDEXES
+    assert _purged(world.path, world.room)
+
+
+def test_a_full_disk_during_the_build_leaves_the_server_working(world, monkeypatch, caplog) -> None:
+    _without_indexes(world)
+    _add_unrelated_rows(world, 5_000)
+    svc = _Service(world.path, world.clock)
+    before = _dump(world.path)["messages"]
+    svc.page_limit = _query(world.path, "PRAGMA page_count")[0][0] + 4
+    svc.writes.clear()
+    assert not svc.sweep_private_rooms()
+    assert "database or disk is full" in caplog.text
+    assert _index_pages(world.path) == {}
+    assert _query(world.path, "PRAGMA integrity_check") == [("ok",)]
+    # Nothing is purged without the indexes, and the closed room stays closed.
+    assert _dump(world.path)["messages"] == before
+    with pytest.raises(CollaborationError):
+        svc.read_board(world.lead, world.room)
+    svc.send_message(world.lead, world.live, "still-working", "hello")
+    svc.page_limit = 0
+    assert not svc.sweep_private_rooms()
+    assert _index_pages(world.path) == {}  # Not on every maintenance tick.
+    monkeypatch.setattr(core, "monotonic", lambda now=core.monotonic: now() + 601)
+    _drain(svc)
+    assert set(_index_pages(world.path)) == _INDEXES
+    assert _purged(world.path, world.room)
+
+
+# Parents whose rows the core never deletes: SQLite then never looks for their children.
+_PERMANENT_PARENTS = {"rooms", "members", "dms"}
+# Children of an account. Deleting an account is rare, and each of these small tables is
+# scanned once for it.
+_ACCOUNT_CHILDREN = {
+    ("log_access_audit", "owner_id"),
+    ("transcript_access_audit", "owner_id"),
+    ("room_pool_proposals", "lead_owner_id"),
+    ("room_pool_proposals", "committed_by_owner_id"),
+    ("room_trusted_pool", "added_by_owner_id"),
+}
+
+
+def _unindexed_foreign_keys(connection: sqlite3.Connection) -> set[tuple[str, str, str]]:
+    """Every ``(parent, child, column)`` that a delete of the parent would scan for."""
+    missing = set()
+    tables = [row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
+    for table in tables:
+        leading = {
+            column[1] for column in connection.execute(f"PRAGMA table_info({table})")
+            if column[5] == 1
+        }
+        for _, name, _, _, partial in connection.execute(f"PRAGMA index_list({table})").fetchall():
+            if not partial:
+                leading.add(connection.execute(f"PRAGMA index_info({name})").fetchone()[2])
+        for key in connection.execute(f"PRAGMA foreign_key_list({table})"):
+            if key[3] not in leading:
+                missing.add((key[2], table, key[3]))
+    return missing
+
+
+def test_every_foreign_key_that_a_delete_checks_has_an_index(world) -> None:
+    source = "".join(path.read_text(encoding="utf-8") for path in Path(core.__file__).parent.glob("*.py"))
+    for parent in _PERMANENT_PARENTS:
+        assert not re.search(rf"(DELETE FROM|REPLACE INTO) {parent}\b", source), parent
+    with closing(sqlite3.connect(world.path)) as connection:
+        missing = {
+            key for key in _unindexed_foreign_keys(connection)
+            if key[0] not in _PERMANENT_PARENTS and key[1:] not in _ACCOUNT_CHILDREN
+        }
+        assert missing == set()
+        # The check sees a new foreign key, and does not accept a partial index for it.
+        connection.execute("CREATE TABLE added (message_id INTEGER REFERENCES messages(message_id), live INTEGER)")
+        connection.execute("CREATE INDEX added_live ON added (message_id) WHERE live = 1")
+        assert ("messages", "added", "message_id") in _unindexed_foreign_keys(connection)
+
+
+@pytest.mark.parametrize("indexed", [True, False])
+def test_sqlite_uses_the_indexes_for_its_own_foreign_key_lookups(world, indexed) -> None:
+    """EXPLAIN does not show these lookups, so count the steps of a delete without dependents."""
+    _add_unrelated_rows(world, 5_000)
+    if not indexed:
+        _without_indexes(world)
+    with closing(sqlite3.connect(world.path, isolation_level=None)) as connection:
+        connection.execute("PRAGMA foreign_keys = ON")
+        connection.execute("BEGIN")
+        for name in ("sync_message_delete", "sync_task_delete"):
+            connection.execute(f"DROP TRIGGER {name}")
+        connection.execute(
+            "INSERT INTO messages (message_id, room_id, sender_member_id, client_message_id, text, created_at) "
+            "VALUES (999999, ?, ?, 'x', 'x', 'x')", (world.live, world.lead_id),
+        )
+        connection.execute(
+            "INSERT INTO tasks SELECT 'lonely', 999, room_id, creator_member_id, 'lonely', "
+            "title, description, status, version, created_at, updated_at, started_at, "
+            "last_progress_at, finished_at FROM tasks LIMIT 1"
+        )
+        for statement in (
+            "DELETE FROM messages WHERE message_id = 999999", "DELETE FROM tasks WHERE task_id = 'lonely'",
+        ):
+            steps = []
+            connection.set_progress_handler(lambda steps=steps: steps.append(1), 100)
+            connection.execute(statement)
+            connection.set_progress_handler(None, 0)
+            assert (len(steps) < 20) is indexed, (statement, len(steps))
