@@ -79,6 +79,7 @@ The reviewer assigns a severity to each finding. `critical` maps to P0, `high` t
 - **Respond to P2 findings.** The PR author or owner can reply in the finding's thread with the fix or the reason for keeping the current behavior, mark the thread resolved, or post a reply starting with `F<n>: ...` in the PR conversation. Findings the reviewer marks as fixed also count as addressed.
 - While any required fixes or responses are outstanding, `3 · Review Findings` fails and `merge-gate` stays pending. The gate reports the outstanding findings.
 - The reviewer skips P0 and P1 findings whose threads were marked resolved before they were fixed. Only the owner can clear those findings by reviewing the PR and applying `ready`.
+- **A green `3 · Review Findings` on an outside (fork) PR is not evidence of a review.** The gate requests no OpenCode review there and does not read one that a maintainer started by hand; the PR conversation shows whether there is one. Commit statuses have no neutral state, so the status is `success` and its description starts with "No OpenCode review ran". What may merge does not depend on it: an outside PR needs `ready` or the [automatic guide route](contract.md#automatic-fork-merges).
 
 ### Merge freezes
 
@@ -267,4 +268,5 @@ review job. PR comments explain the result. Editing a comment or resolving
 a thread cannot grant approval. Any finding, including P2, keeps automatic
 merging blocked. Push a fix to request another review. Incomplete or
 unavailable feedback requires manual inspection. The `3 · Review Findings`
-status only covers the collaborator OpenCode ledger.
+status only covers the collaborator OpenCode ledger. On an outside PR it is
+always green, and [that is not evidence of a review](#ai-review-findings).

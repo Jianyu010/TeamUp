@@ -4,8 +4,10 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from threading import Barrier
+from types import SimpleNamespace
 
 import pytest
+from teamup_server import maintenance_notices
 from teamup_server.maintenance_notices import (
     MaintenanceNotices,
     MaintenanceNoticesUnavailable,
@@ -300,3 +302,91 @@ def test_opt_in_missing_finish_changes_only_existing_exact_notice(tmp_path):
         store.finish("job-1", "rolled_back", if_present=True)
     with pytest.raises(ValueError, match="outcome"):
         store.finish("missing", "bad", if_present=True)
+
+
+def _storage(store, monkeypatch):
+    """Every way the owner finds its files, the Windows ones on every platform."""
+
+    def guarded():
+        with store._guarded_path(create=False) as (path, _):
+            return path
+
+    def windows_path():
+        with monkeypatch.context() as patch:
+            patch.setattr(maintenance_notices, "sys", SimpleNamespace(platform="win32"))
+            return store._storage_path(create=False)
+
+    return guarded, windows_path
+
+
+def _fail_looks(patch, blocked, failure):
+    """Make every look at one path fail; Path.lstat() goes through os.stat."""
+
+    def failing(real):
+        def look(path, *arguments, **options):
+            if str(path) == str(blocked):
+                raise failure
+            return real(path, *arguments, **options)
+
+        return look
+
+    for name in ("stat", "lstat"):
+        patch.setattr(os, name, failing(getattr(os, name)))
+
+
+@pytest.mark.parametrize("error", [5, 1450, 53])
+def test_windows_does_not_take_a_failed_look_for_no_notice(tmp_path, monkeypatch, error):
+    """A failed look is unavailable (#844); only "not found" means no notice."""
+    store = MaintenanceNotices(tmp_path / "server.db", clock=lambda: NOW)
+    storage = _storage(store, monkeypatch)
+    assert [find() for find in storage] == [None, None]
+    announce(store)
+    if sys.platform == "win32":
+        failure = OSError(0, "injected", None, error)
+    else:
+        # Python raises FileNotFoundError for 53 as well as for 2 and 3.
+        failure = OSError(2 if error == 53 else 22, "injected")
+        failure.winerror = error
+    with monkeypatch.context() as patch:
+        _fail_looks(patch, tmp_path / "server.db.maintenance-notices.sqlite3", failure)
+        for find in storage:
+            with pytest.raises(MaintenanceNoticesUnavailable, match="private_path_type"):
+                find()
+
+
+def test_a_notice_that_cannot_be_looked_at_is_unavailable(tmp_path, monkeypatch):
+    store = MaintenanceNotices(tmp_path / "server.db", clock=lambda: NOW)
+    assert store.current() is None
+    pending = announce(store)
+    with monkeypatch.context() as patch:
+        _fail_looks(
+            patch, tmp_path / "server.db.maintenance-notices.sqlite3",
+            PermissionError(13, "injected"),
+        )
+        for operation in (
+            store.current,
+            lambda: announce(store, "other"),
+            lambda: store.finish("job-1", "completed", if_present=True),
+        ):
+            with pytest.raises(MaintenanceNoticesUnavailable):
+                operation()
+    assert store.current() == pending
+
+
+@pytest.mark.parametrize("suffix", ["-journal", "-wal", "-shm"])
+def test_a_journal_that_cannot_be_looked_at_is_still_checked(tmp_path, monkeypatch, suffix):
+    store = MaintenanceNotices(tmp_path / "server.db", clock=lambda: NOW)
+    journal = tmp_path / f"server.db.maintenance-notices.sqlite3{suffix}"
+    journal.write_bytes(b"unsafe")
+    storage = _storage(store, monkeypatch)
+
+    def check(path):
+        if path == journal:
+            raise PrivatePathError("private_path_owner_mismatch")
+
+    monkeypatch.setattr(maintenance_notices, "require_windows_sidecar", check)
+    with monkeypatch.context() as patch:
+        _fail_looks(patch, journal, PermissionError(13, "injected"))
+        for find in storage:
+            with pytest.raises(MaintenanceNoticesUnavailable, match="owner_mismatch"):
+                find()

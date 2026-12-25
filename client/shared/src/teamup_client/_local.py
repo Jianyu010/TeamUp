@@ -30,6 +30,27 @@ class LocalError(Exception):
     """An unusable or untrusted local endpoint."""
 
 
+def require_socket_path(path):
+    """Refuse a Client socket path that this system cannot bind or connect to.
+
+    The one rule for the length, for whoever is about to name, serve or call
+    the endpoint. Reading a profile does not apply it: a command that needs no
+    socket must still work, so that the profile can be inspected and corrected.
+    The path is measured as written, because that is what bind and connect get.
+    On native Windows the endpoint is an ordinary file, without this limit.
+    """
+    if sys.platform == "win32":
+        return
+    # sockaddr_un.sun_path holds the encoded path and a final NUL.
+    limit = (108 if sys.platform.startswith("linux") else 104) - 1
+    size = len(os.fsencode(path))
+    if size > limit:
+        raise LocalError(
+            f"Use a shorter Client directory: the socket path takes {size} bytes "
+            f"and this system allows at most {limit}"
+        )
+
+
 def _private_refusal(subject, error):
     """The refusal a caller sees: it names the fix and never the path."""
     if sys.platform != "win32":
@@ -279,6 +300,14 @@ def _remove_stale_socket(path):
 
 @contextmanager
 def lock_endpoint(path, *, remove_stale_socket):
+    """Hold the Client lock of the endpoint at ``path``.
+
+    ``remove_stale_socket`` is for a caller that will listen there. Only that
+    caller needs a path a socket can have, and it learns so before anything is
+    created. Others lock the endpoint just to change the profile.
+    """
+    if remove_stale_socket:
+        require_socket_path(path)
     private_directory(path.parent, create=True)
     fd = private_file(path.with_name(f"{path.name}.lock"), create=True)
     locked = False
@@ -318,9 +347,11 @@ def endpoint_in_use(path):
 
     The operating system does not report the holder of this kind of lock, so
     the function asks for the lock shared and without waiting, and gives it
-    back at once. Call it only while no Client can start on ``path``, as when
-    its profile does not exist: a Client must read its profile before it asks
-    for the lock, and one that asked in that instant would be refused.
+    back at once. A Client that asked for the lock in that instant would be
+    refused, so call this only where none is expected to start, as when its
+    profile does not exist. The answer is about this moment only: a Client that
+    read its profile just before the file was deleted, and has not asked for
+    the lock yet, is reported as not in use and can still start.
     """
     try:
         private_directory(path.parent)
@@ -377,6 +408,7 @@ async def open_endpoint(path, *, limit):
 
 @asynccontextmanager
 async def listen(path, handle):
+    require_socket_path(path)
     clients = set()
 
     if sys.platform == "win32":

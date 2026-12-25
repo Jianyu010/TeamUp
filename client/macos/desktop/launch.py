@@ -354,6 +354,18 @@ def ensure_desktop(config, client, state_dir, ssh_provider, setup, *, allow_stop
     )
 
 
+def absolute_path(path):
+    """A path from the command line, made absolute; an unknown home is refused."""
+    # os.path.expanduser leaves such a path as typed, where Path.expanduser raises.
+    # Without this check absolute() would then place it in the current directory.
+    path = Path(os.path.expanduser(path))
+    if str(path).startswith("~"):
+        raise LaunchError(
+            "TeamUp could not find the home directory of a path. Use an absolute path."
+        )
+    return path.absolute()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
@@ -370,12 +382,12 @@ def main():
             raise LaunchError(
                 "The Console URL must be handed to the launcher over a private pipe."
             )
-        path = args.config.expanduser().absolute()
+        path = absolute_path(args.config)
         path = path.parent.resolve() / path.name
         value = ensure_desktop(
             path,
-            args.client.expanduser().absolute(),
-            args.state_dir.expanduser().absolute(),
+            absolute_path(args.client),
+            absolute_path(args.state_dir),
             args.ssh_provider,
             args.connection_setup,
             allow_stop_for_update=args.allow_stop_for_update,

@@ -4,6 +4,9 @@ const {requestPrivateLogin, requestPrivatePassword, requestPrivateForget} = requ
 const grantPattern = /^[A-Za-z0-9_-]{43}$/;
 const restoreTimeout = 35_000;
 const restoreRetryDelay = 2_000;
+// Why a direct origin could not be used (#572). The same fixed classes as the
+// destination allowlist in settings.cjs, which is packaged at another path.
+const directFailures = new Set(["connection_failed", "certificate_untrusted", "server_unavailable"]);
 
 function createDesktopLogin(keychain, profile) {
   const endpoints = new WeakMap();
@@ -192,6 +195,8 @@ function createDesktopLogin(keychain, profile) {
         }, signal, current.grant);
         const {state, authenticated_scope, offline_grant} = result;
         const view = {state};
+        // Why the Server could not be reached (#572): a fixed class, or nothing.
+        if (state === "unavailable" && directFailures.has(result.failure)) view.failure = result.failure;
         if (state === "ready" && Object.hasOwn(result, "authenticated_scope")) {
           automaticSignInBlocked = false;
           current.terminal = false;

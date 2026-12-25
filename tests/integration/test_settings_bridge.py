@@ -1,4 +1,4 @@
-"""The desktop settings bridge against the real Client settings helper (#814).
+"""The desktop settings bridge against the real Client settings helper (#814, #572).
 
 The bridge's own tests replace the helper with a stub, so nothing there notices
 when the two disagree about a request. Here the real bridge runs in Node.js and
@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 
 from tests._env import PROCESS_START_TIMEOUT, allow, minimal_env, short_socket_dir
+from tests._tls import Authority, closed_port, listener
 
 BRIDGE = Path(__file__).resolve().parents[2] / "client/shared/desktop/settings.cjs"
 
@@ -139,3 +140,64 @@ def test_only_a_first_run_test_is_refused_where_a_profile_exists():
         assert launch({**draft, "id": "default"})["answer"] == {"error": "profile_exists"}
         assert launch(draft)["answer"] == {"state": "ready"}
         assert profile.read_bytes() == b'{"mine": true}'
+
+
+def test_a_failed_direct_check_names_what_failed(tmp_path):
+    # #572: the class comes from the helper's own probe and passes the bridge unchanged.
+    authority = Authority(tmp_path)
+    with (
+        desktop() as (profiles, launch),
+        listener(tls=authority.server_context()) as (untrusted, _),
+        listener(lambda _h: (502, b"<html>Bad gateway</html>")) as (other, _),
+    ):
+        for provider, url, failure in (
+            ("http", f"http://127.0.0.1:{closed_port()}", "connection_failed"),
+            ("https", f"https://127.0.0.1:{untrusted}", "certificate_untrusted"),
+            ("http", f"http://127.0.0.1:{other}", "server_unavailable"),
+        ):
+            draft = {"op": "test", "provider": provider, "fields": {"url": url}}
+            assert launch(draft)["answer"] == {"error": failure}
+        if sys.platform != "win32":  # Native Windows has no first-run setup.
+            assert launch({**draft, "id": "default"})["answer"] == {"error": failure}
+        assert contents(profiles) == {}
+
+
+@pytest.mark.parametrize("name", ["~teamup-no-such-user", "~\ud800"], ids=["unknown user", "cannot be encoded"])
+def test_a_file_below_a_home_that_cannot_be_found_is_unavailable(name):
+    # #808: the helper used to end with a traceback, which the bridge reports as `unavailable`.
+    with desktop() as (profiles, launch):
+        for provider, fields in (
+            ("https", {"url": "https://team.example.com", "ca_file": f"{name}/ca.pem"}),
+            ("ssh", {"host": "office", "remote_port": "8765", "identity_file": f"{name}/id_test"}),
+        ):
+            draft = {"op": "test", "provider": provider, "fields": fields}
+            assert launch(draft)["answer"] == {"error": "file_unavailable"}, provider
+        assert contents(profiles) == {}
+
+
+def test_the_ssh_offer_lists_what_the_helper_can_read_and_leaves_the_first_profile_alone():
+    # #572: `alternatives` and the `select` behind the offer's button.
+    with teamup_answer() as url, desktop() as (profiles, launch):
+        team = {"op": "save", "provider": "http", "name": "Team", "fields": {"url": url}}
+        ssh = {"op": "save", "provider": "ssh", "name": "Office",
+               "fields": {"host": "deploy@office", "remote_port": "8765"}}
+        saved = []
+        for draft in (team, ssh):
+            assert launch(draft)["answer"] == {"state": "switching"}
+            saved.append(launch())
+        first, office = saved
+        back = {"op": "select", "id": first["list"]["active"]}
+        assert launch(back)["answer"] == {"state": "switching"}
+        before = contents(profiles)
+
+        # The original profile was never created here, so it is not offered either.
+        offer = launch({"op": "alternatives"})["answer"]
+        assert offer == {"alternatives": [{"id": office["list"]["active"], "name": "Office", "transport": "ssh"}]}
+        assert launch({"op": "select", "id": offer["alternatives"][0]["id"]})["answer"] == {"state": "switching"}
+        assert launch()["config"] == office["config"]
+        assert contents(profiles) == before
+
+        # A saved connection whose profile file is gone is not offered.
+        launch(back)
+        Path(office["config"]).unlink()
+        assert launch({"op": "alternatives"})["answer"] == {"alternatives": []}

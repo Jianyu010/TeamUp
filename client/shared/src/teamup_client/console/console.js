@@ -1,8 +1,8 @@
 import {roomShareDialog} from "/console-room-share.mjs";
-import {startSettings, startSetup} from "/console-settings.mjs";
+import {startSettings, startSetup, connectionAlternatives, selectConnection} from "/console-settings.mjs";
 import {directMessages, dmAvailable} from "/console-dms.mjs";
 import {maintenanceNoticePanel} from "/console-maintenance-notice.mjs";
-import {destinationPanel} from "/console-destination.mjs";
+import {destinationPanel, signInProblem} from "/console-destination.mjs";
 import {
   OlderTranscriptRead, RoomDenials, RoomViewCache, isStaleFallbackBoard, mergeRecentTranscript, messageRow,
   readSavedTranscript, readTranscript, reconcileRecentTranscript, roomViewKey, sameBoard,
@@ -207,7 +207,7 @@ const maintenanceNotice = maintenanceNoticePanel({
 
 // Connection details beside the Live status (#573). The read is a plain fetch:
 // it must not change sign-in or connection state, whatever the answer is.
-destinationPanel({
+const destination = destinationPanel({
   read: async () => {
     const response = await fetch(new URL("/api/destination", location.href), {
       headers: key ? {Authorization: "Bearer " + key} : {},
@@ -225,7 +225,22 @@ destinationPanel({
   create: (tag) => document.createElement(tag),
   observe: (node, changed) => new MutationObserver(changed)
     .observe(node, {childList: true, characterData: true, subtree: true}),
+  // Connection problem notice (#572). Only a desktop with Settings can list
+  // and open saved connections; elsewhere the notice has no actions.
+  problem: {
+    notice: get("connection-problem"),
+    message: get("connection-problem-text"),
+    actions: get("connection-problem-actions"),
+    note: get("connection-problem-note"),
+    result: get("connection-problem-result"),
+    ...(desktop && location.hash !== "#no-host-settings" ? {
+      alternatives: connectionAlternatives,
+      select: selectConnection,
+      settings: () => get("open-settings").hidden ? null : () => get("open-settings").click(),
+    } : {}),
+  },
 });
+get("app-settings").addEventListener("close", () => destination.refreshOffers());
 
 function supports(capability) {
   return !state.workspace.capabilities || state.workspace.capabilities.includes(capability);
@@ -2088,13 +2103,17 @@ get("sign-in-form").addEventListener("submit", async (event) => {
       clearCachedViews();
       await refresh();
     } else if (Object.hasOwn(loginMessages, result.state)) {
-      status.textContent = loginMessages[result.state];
+      const problem = result.state === "unavailable" ? signInProblem(result.failure) : "";
+      if (problem) await destination.recheck();
+      status.textContent = problem ? signInProblem(result.failure, destination.problemShown) : loginMessages[result.state];
     } else {
       status.textContent = loginMessages.unavailable;
     }
   } catch {
     status.textContent = loginMessages.unavailable;
   } finally {
+    // The answer may have changed why the Server cannot be reached (#572).
+    void destination.recheck();
     submit.disabled = false;
     if (!signIn.hidden) signInPassword.focus();
   }
@@ -2105,6 +2124,11 @@ get("client-startup-retry").addEventListener("click", () => void refresh());
 
 let workspaceRequest = 0;
 let workspaceTimer;
+// A failed launch is repeated quickly a few times, then slowly: what the
+// profile needs, such as an SSH forward, may come up later.
+const quickStartupRetries = 3;
+const slowStartupInterval = 60000;
+let startupRetries = quickStartupRetries;
 
 function scheduleWorkspacePoll(delay) {
   clearTimeout(workspaceTimer);
@@ -2152,16 +2176,34 @@ const connectionMessages = {
   transport_unavailable: "TeamUp could not start the private SSH forward. Check the Client runtime and try again.",
 };
 
-async function connectionRequest(path, body) {
+// An error with `answered` means that the host replied, and could not start or reach the Client.
+async function connectionRequest(path, body, readTimeout = 6500) {
   const response = await fetch(new URL(path, location.href), {
     method: body ? "POST" : "GET",
     headers: body ? {"Content-Type": "application/json"} : undefined,
     body: body ? JSON.stringify(body) : undefined,
-    signal: AbortSignal.timeout(body ? 45000 : 6500),
+    signal: AbortSignal.timeout(body ? 45000 : readTimeout),
   });
   if (response.status === 404 && !body) return {state: "unmanaged"};
-  if (!response.ok) throw new Error("connection");
+  if (!response.ok) throw Object.assign(new Error("connection"), {answered: true});
   return response.json();
+}
+
+function showStartupFailure() {
+  showConnection({...state.workspace, connection: "connecting"});
+  get("cached-view").hidden = true;
+  setConnection("Client unavailable", false);
+  clientStartup.hidden = false;
+}
+
+// A profile is there now but its Client could not be started (#831).
+function leaveSetup() {
+  const focused = document.activeElement;
+  const moveFocus = !focused || focused === document.body || get("connection-setup").contains(focused);
+  managedConnection = undefined;
+  connectionSetup.hide();
+  showStartupFailure();
+  if (moveFocus) get("client-startup-retry").focus();
 }
 
 function renderManagedConnection(snapshot) {
@@ -2214,20 +2256,38 @@ get("connection-reconnect").addEventListener("click", () => changeConnection("co
 
 async function refresh({poll = false} = {}) {
   clearTimeout(workspaceTimer);
-  if (changingConnection || (!clientStartup.hidden && document.hidden)) return;
+  if (changingConnection) return;
+  if (!clientStartup.hidden && document.hidden) {
+    scheduleWorkspacePoll(slowStartupInterval);
+    return;
+  }
+  // The person came back or chose Try again after the quick repeats.
+  if (!poll && startupRetries === 0) startupRetries = quickStartupRetries;
   const request = ++workspaceRequest;
   let expire = false;
   try {
     if (desktop && !connectionUnsupported) {
-      const status = await connectionRequest("/api/connection").catch(() => null);
+      const inSetup = managedConnection?.state === "setup_required";
+      let status = await connectionRequest("/api/connection").catch(error => error.answered ? "failed" : null);
       if (request !== workspaceRequest) return;
-      if (status) renderManagedConnection(status);
+      if (inSetup && !status) {
+        // The launcher is slow. One longer read joins the launch that is under way.
+        connectionSetup.checking();
+        status = await connectionRequest("/api/connection", undefined, 60000).catch(() => "failed");
+        if (request !== workspaceRequest) return;
+      }
+      if (inSetup && status === "failed") {
+        leaveSetup();
+        return;
+      }
+      if (status && status !== "failed") renderManagedConnection(status);
       if (managedConnection?.state === "setup_required") return;
     }
     if (signOutReason) return;
     const params = poll && state.workspace?.workspace_poll_supported ? {poll: "1"} : undefined;
     const snapshot = await read("/api/workspace", params);
     if (request === workspaceRequest) {
+      void destination.recheck();
       clientStartup.hidden = true;
       const finishingUpdate = readOnly() && snapshot.connection === "live";
       if (snapshot.connection === "live") choosingSignIn = false;
@@ -2258,13 +2318,11 @@ async function refresh({poll = false} = {}) {
     }
   } catch (error) {
     if (request !== workspaceRequest) return;
+    void destination.recheck();
     browserWorkspaceAvailable = false;
     showAdminEntry();
     if (error.message === "client_startup_failed") {
-      showConnection({...state.workspace, connection: "connecting"});
-      get("cached-view").hidden = true;
-      setConnection("Client unavailable", false);
-      clientStartup.hidden = false;
+      showStartupFailure();
       return;
     }
     if (error.message === "sign_in_required") {
@@ -2315,9 +2373,15 @@ async function refresh({poll = false} = {}) {
     state.room = null;
     show("workspace");
   } finally {
-    if (!expire && !signOutReason && request === workspaceRequest
-        && managedConnection?.state !== "setup_required") {
-      scheduleWorkspacePoll(clientStartup.hidden && readOnly() ? 1000 : refreshInterval);
+    if (!expire && !signOutReason && request === workspaceRequest) {
+      if (clientStartup.hidden) startupRetries = quickStartupRetries;
+      // The setup screen is not polled: each read there can start the launcher.
+      if (managedConnection?.state === "setup_required") clearTimeout(workspaceTimer);
+      else if (clientStartup.hidden) scheduleWorkspacePoll(readOnly() ? 1000 : refreshInterval);
+      else if (startupRetries > 0) {
+        startupRetries--;
+        scheduleWorkspacePoll(refreshInterval);
+      } else scheduleWorkspacePoll(slowStartupInterval);
     }
   }
 }
@@ -2467,7 +2531,9 @@ get("room-settings-close")?.addEventListener("click", () => closeRoomSettingsDra
 roomSettingsBackdrop?.addEventListener("click", () => closeRoomSettingsDrawer());
 document.addEventListener("scroll", closeMovedSessionMenu, {capture:true, passive:true});
 window.addEventListener("focus", () => {
-  if (shouldRefreshOnFocus(clientStartup.hidden, stage.hidden, state.workspace)) refresh();
+  // A profile may have been created elsewhere while the setup screen is shown (#831).
+  if (managedConnection?.state === "setup_required" ||
+      shouldRefreshOnFocus(clientStartup.hidden, stage.hidden, state.workspace)) refresh();
 });
 window.addEventListener("blur", () => closeSessionMenu());
 let firstRoomClick = null;

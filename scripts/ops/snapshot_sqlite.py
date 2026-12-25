@@ -33,6 +33,19 @@ def _warn_retained(error) -> None:
         )
 
 
+def entry_mode(path: str | Path) -> int | None:
+    """The mode of what has this name on POSIX, a link included; None if nothing has.
+
+    Any other failure to look is raised, so it cannot pass for absent (#844).
+    Windows uses ``teamup_server.private_paths.name_is_absent`` instead, which
+    a standalone POSIX install does not have.
+    """
+    try:
+        return os.lstat(path).st_mode
+    except FileNotFoundError:
+        return None
+
+
 def copy_database(source: Path, snapshot: Path, timeout_seconds: float) -> None:
     deadline = monotonic() + timeout_seconds
 
@@ -83,6 +96,7 @@ def snapshot_database(
         from teamup_server.private_paths import (
             PrivatePathError,
             WindowsStorageGuard,
+            name_is_absent,
             open_windows_parent,
             open_windows_publish_file,
             private_identity,
@@ -100,7 +114,7 @@ def snapshot_database(
             if staging is None or published:
                 return True
             try:
-                if not staging.exists():
+                if name_is_absent(staging):
                     return True
                 require_windows_private(staging, directory=False)
                 if (
@@ -109,20 +123,20 @@ def snapshot_database(
                 ):
                     return False
                 staging.unlink()
-                return not staging.exists()
+                return name_is_absent(staging)
             except (OSError, PrivatePathError):
                 return False
 
         try:
             require_windows_private(parent)
-            if source.exists():
+            if not name_is_absent(source):
                 require_windows_private(source, directory=False)
                 source_guard = WindowsStorageGuard().acquire(source, create=False)
             destination = parent / destination.name
-            if os.path.lexists(destination):
+            if not name_is_absent(destination):
                 raise FileExistsError("destination already exists")
             if any(
-                os.path.lexists(str(destination) + suffix)
+                not name_is_absent(str(destination) + suffix)
                 for suffix in ("-journal", "-wal", "-shm")
             ):
                 raise FileExistsError("destination has an existing SQLite sidecar")
@@ -178,11 +192,11 @@ def snapshot_database(
             "destination directory must be private and owned by the current user"
         )
     destination = parent / destination.name
-    if os.path.lexists(destination):
+    if entry_mode(destination) is not None:
         raise FileExistsError("destination already exists")
 
     if any(
-        os.path.lexists(str(destination) + suffix)
+        entry_mode(str(destination) + suffix) is not None
         for suffix in ("-journal", "-wal", "-shm")
     ):
         raise FileExistsError("destination has an existing SQLite sidecar")
