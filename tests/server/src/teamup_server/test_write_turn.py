@@ -131,12 +131,12 @@ def test_the_running_turn_is_named_with_its_own_time_only(core, clock, lines):
         def __init__(self, lock):
             self.lock = lock
 
-        def __enter__(self):
+        def acquire(self, **options):
             if threading.current_thread() is thread:
                 asked.set()
-            self.lock.acquire()
+            return self.lock.acquire(**options)
 
-        def __exit__(self, *_):
+        def release(self):
             self.lock.release()
 
     core._write_lock = Asked(core._write_lock)

@@ -8,6 +8,7 @@ from collections.abc import AsyncGenerator, Callable
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from importlib.metadata import PackageNotFoundError, version
 from typing import Annotated, Literal
 from urllib.parse import unquote_to_bytes
@@ -38,6 +39,7 @@ from .maintenance_notices import MaintenanceNoticesUnavailable, Notice
 from .operational_events import OperationalEvents
 from .ops_metrics import ObservationSource, utc_timestamp
 from .presence import Presence
+from .request_slots import RequestSlots, SlotGate
 
 _PUBLIC_CODES = {"storage_closed": "unavailable"}
 
@@ -827,6 +829,8 @@ class Gateway:
     ):
         self._stopping = False
         self._streams: set[_Stream] = set()
+        self._slots = RequestSlots()
+        self._begin_stop = collaboration.begin_stop
         self._shared_check: asyncio.Task[None] | None = None
         self._shared_check_started = 0.0
         self._task_tracer_period = task_tracer_period
@@ -846,6 +850,9 @@ class Gateway:
                 while not stopped.is_set():
                     try:
                         await run_in_threadpool(collaboration.scan_task_reminders)
+                    except CollaborationError as exc:
+                        # A busy Server; the next scan starts from the same place.
+                        _LOGGER.warning("The task reminder scan was refused (%s)", exc.code)
                     except Exception:
                         _LOGGER.exception("The task reminder scan failed")
                     try:
@@ -866,6 +873,12 @@ class Gateway:
             openapi_url=None,
             redirect_slashes=False,
             lifespan=lifespan,
+        )
+        app.add_middleware(
+            SlotGate,
+            slots=self._slots,
+            unavailable=partial(_error, "unavailable"),
+            error_key=ERROR_CODE_KEY,
         )
         app.add_middleware(GatewayTraffic, observations=observations)
 
@@ -2115,6 +2128,17 @@ class Gateway:
                 raise CollaborationError("invalid_request")
             observe = await run_in_threadpool(collaboration.inbox_changes, token)
             return _InboxStream(self._event_frames(collaboration, token, observe))
+
+    def stop(self) -> None:
+        """End streams and answer waiting requests, so that the HTTP server can drain."""
+        self.stop_streams()
+        self._slots.stop()
+        self._begin_stop()
+
+    def stopped(self) -> None:
+        """Log what the stop did to the requests it met."""
+        if summary := self._slots.summary():
+            _LOGGER.warning("%s", summary)
 
     def stop_streams(self) -> None:
         """Complete open SSE responses before the HTTP server drains its requests."""

@@ -203,8 +203,9 @@ class _Server(uvicorn.Server):
             raise SystemExit(5)
 
     async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
-        self._gateway.stop_streams()
+        self._gateway.stop()
         await super().shutdown(sockets=sockets)
+        self._gateway.stopped()
 
 
 def _loopback(host: str) -> bool:
