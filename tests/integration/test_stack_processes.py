@@ -197,14 +197,16 @@ def test_closing_a_workspace_stops_every_process_and_names_a_survivor(monkeypatc
     other = listen(workspace, port)
     stubborn = workspace.spawn("stubborn", [sys.executable, "-c", "input()"])
 
+    end = stubborn.stop
+
     def survive():
+        end()  # Really end it: Windows cannot remove the folder of a running process.
         raise AssertionError("stubborn has not ended")
 
     with monkeypatch.context() as patch:
         patch.setattr(stubborn, "stop", survive)
         with pytest.raises(AssertionError, match="stubborn has not ended"):
             workspace.close()
-    stubborn.stop()
     assert not other.alive() and not tcp_ready(port)
     assert not workspace.root.exists()
 
