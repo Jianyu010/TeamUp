@@ -11,12 +11,13 @@ import shutil
 import stat
 import subprocess
 import sys
-import threading
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
-from errno import ELOOP
+from errno import EDQUOT, EFBIG, ELOOP, ENOSPC
 from pathlib import Path
+from select import select
 from tempfile import TemporaryDirectory, TemporaryFile
+from time import monotonic
 
 SOURCE_LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 HOST_ALIAS = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,252}")
@@ -35,6 +36,8 @@ FILE_FIELDS = {"file", "sha256", "size_bytes"}
 MANIFEST = "manifest.json"
 MAX_MANIFEST_BYTES = 1024 * 1024
 SSH_TIMEOUT_SECONDS = 180
+CHUNK = 1024 * 1024
+NO_ROOM = (ENOSPC, EDQUOT, EFBIG)
 
 
 class BackupError(ValueError):
@@ -91,42 +94,39 @@ def run_capture(
     """Run the capture and store its response; return its exit status and full size.
 
     A disk that fills up does not stop the response: the receipt at its end tells
-    whether the part that found room holds the whole database.
+    whether the part that found room holds the whole database. Everything ends at the
+    deadline, and a process that SSH leaves behind with the output open is not waited for.
     """
-    size = 0
-
-    def store(response) -> None:
-        nonlocal size
-        full = False
-        while chunk := response.read(1024 * 1024):
+    deadline = monotonic() + timeout_seconds
+    size, full = 0, False
+    process = subprocess.Popen(
+        command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=receipt, bufsize=0
+    )
+    try:
+        while (remaining := deadline - monotonic()) > 0:
+            # Asked before the look at the pipe: all that SSH wrote is in there by then.
+            ended = process.poll() is not None
+            if not select([process.stdout], [], [], 0 if ended else min(remaining, 0.1))[0]:
+                if ended:
+                    break
+                continue
+            if not (chunk := process.stdout.read(CHUNK)):
+                break
             size += len(chunk)
             rest = memoryview(chunk)
             while rest and not full:
                 try:
                     rest = rest[os.write(stored.fileno(), rest) :]
-                except OSError:
+                except OSError as exc:
+                    if exc.errno not in NO_ROOM:
+                        raise
                     full = True
-
-    reading, writing = os.pipe()
-    with (
-        os.fdopen(reading, "rb", buffering=0) as response,
-        os.fdopen(writing, "wb") as output,
-    ):
-        reader = threading.Thread(target=store, args=(response,), daemon=True)
-        reader.start()
-        try:
-            result = subprocess.run(
-                command,
-                stdin=subprocess.DEVNULL,
-                stdout=output,
-                stderr=receipt,
-                timeout=timeout_seconds,
-                check=False,
-            )
-        finally:
-            output.close()
-            reader.join()
-    return result.returncode, size
+        return process.wait(max(0, deadline - monotonic())), size
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        process.stdout.close()
 
 
 @contextmanager
@@ -180,8 +180,6 @@ def split_ledger(
     """
     name = ledger_name(source)
     start = os.fstat(snapshot.fileno()).st_size - size
-    if start <= 0:
-        raise BackupError(f"incomplete response received for {source}")
     problem = None if state == "ok" else state
     snapshot.seek(start)
     try:
@@ -231,6 +229,8 @@ def receive_snapshot(
 
         receipt.seek(0)
         if not (match := RECEIPT.fullmatch(receipt.read(512))):
+            raise BackupError(f"invalid SSH checksum receipt for {source}")
+        if match[4] is not None and int(match[4]) >= sent:
             raise BackupError(f"invalid SSH checksum receipt for {source}")
         stored = os.fstat(snapshot.fileno()).st_size
         if stored < sent - int(match[4] or 0):

@@ -63,15 +63,16 @@ def pull_through(monkeypatch, root, database, pause, options):
     """Run the real receiver; its SSH call runs the capture on this host."""
     scratch = private(root.parent / "scratch")
 
-    def run(_ssh, **streams):
+    def start(_ssh, **streams):
         capture = [
             sys.executable, "-c", PAUSED_CAPTURE, str(OPS), str(pause),
             "--source", str(database), "--scratch", str(scratch), *options,
         ]
-        return subprocess.run(capture, env=minimal_env(), **streams)  # noqa: PLW1510
+        return subprocess.Popen(capture, env=minimal_env(), **streams)
 
     monkeypatch.setattr(pull_backup, "subprocess", SimpleNamespace(
-        run=run, DEVNULL=subprocess.DEVNULL, TimeoutExpired=subprocess.TimeoutExpired,
+        Popen=start, PIPE=subprocess.PIPE, DEVNULL=subprocess.DEVNULL,
+        TimeoutExpired=subprocess.TimeoutExpired,
     ))
     return pull_backup.main([
         "pull", "--root", str(root), "--ssh-config", "/unused", "--host", "unused",

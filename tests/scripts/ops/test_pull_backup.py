@@ -4,9 +4,15 @@ import json
 import os
 import resource
 import shutil
+import signal
 import stat
 import subprocess
+import sys
+import tempfile
 from datetime import UTC, datetime, timedelta
+from errno import EIO, ENOSPC
+from time import monotonic
+from types import SimpleNamespace
 
 import pytest
 
@@ -33,7 +39,7 @@ def ssh(monkeypatch):
         source: (0, payload, receipt(payload)) for source, payload in SNAPSHOTS.items()
     }
 
-    def run(command, *, stdin, stdout, stderr, timeout, check):
+    def start(command, *, stdin, stdout, stderr, bufsize):
         assert command[:9] == [
             "/usr/bin/ssh",
             "-F",
@@ -47,17 +53,22 @@ def ssh(monkeypatch):
         ]
         assert command[9:-1] == ["--", "teamup-backup"]
         assert stdin == subprocess.DEVNULL
-        assert timeout > 0
-        assert check is False
+        assert stdout == subprocess.PIPE
+        assert bufsize == 0
         response = responses[command[-1]]
         if response is None:
-            raise subprocess.TimeoutExpired(command, timeout, stderr=b"private detail")
+            raise subprocess.TimeoutExpired(command, 180, stderr=b"private detail")
         returncode, payload, diagnostic = response
-        os.write(stdout.fileno(), payload)
-        os.write(stderr.fileno(), diagnostic)
-        return subprocess.CompletedProcess(command, returncode)
+        stderr.write(diagnostic)
+        stderr.flush()
+        output = tempfile.TemporaryFile(buffering=0)  # noqa: SIM115 - the receiver closes it
+        output.write(payload)
+        output.seek(0)
+        return SimpleNamespace(
+            stdout=output, poll=lambda: returncode, wait=lambda timeout: returncode
+        )
 
-    monkeypatch.setattr(pull_backup.subprocess, "run", run)
+    monkeypatch.setattr(pull_backup.subprocess, "Popen", start)
     return responses
 
 
@@ -566,7 +577,15 @@ def test_a_disk_that_fills_up_during_the_transfer_keeps_a_whole_database(
     ssh["primary"] = with_ledger(ledger=ledger)
     before = resource.getrlimit(resource.RLIMIT_FSIZE)
     limit = 300_000 if room == "database" else 100_000
-    resource.setrlimit(resource.RLIMIT_FSIZE, (limit, before[1]))
+    start = pull_backup.subprocess.Popen
+
+    def start_then_fill_up(*args, **streams):
+        resource.setrlimit(resource.RLIMIT_FSIZE, before)  # The far end has room.
+        process = start(*args, **streams)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (limit, before[1]))
+        return process
+
+    monkeypatch.setattr(pull_backup.subprocess, "Popen", start_then_fill_up)
     try:
         assert run_cli("pull", backup_root) == 1
     finally:
@@ -611,3 +630,90 @@ def test_a_retention_failure_does_not_hide_the_ledger_problem(
     assert run_cli("pull", backup_root) == 1
     error = capsys.readouterr().err
     assert "retention failed" in error and "primary: refused" in error
+
+
+def test_a_response_is_stored_whole_when_each_write_takes_only_a_part(
+    backup_root, ssh, monkeypatch
+):
+    ssh["primary"] = with_ledger()
+    write = os.write
+    monkeypatch.setattr(pull_backup.os, "write", lambda fd, data: write(fd, data[:7]))
+    assert run_cli("pull", backup_root) == 0
+    generation = backup_root / generation_name(NOW)
+    assert (generation / "primary.sqlite3").read_bytes() == SNAPSHOTS["primary"]
+    assert (generation / LEDGER_FILE).read_bytes() == LEDGER
+
+
+def test_a_broken_disk_is_not_called_a_full_one(backup_root, ssh, monkeypatch, capsys):
+    def broken(*_):
+        raise OSError(EIO, "private detail")
+
+    monkeypatch.setattr(pull_backup.os, "write", broken)
+    assert run_cli("pull", backup_root) == 1
+    error = capsys.readouterr().err
+    assert os.strerror(EIO) in error
+    assert "no room" not in error and "private detail" not in error
+    assert list(backup_root.iterdir()) == []
+
+
+def test_a_wrong_ledger_length_on_a_full_disk_is_an_invalid_receipt(
+    backup_root, ssh, monkeypatch, capsys
+):
+    def full(*_):
+        raise OSError(ENOSPC, "full")
+
+    code, payload, _ = with_ledger()
+    line = f"TEAMUP_BACKUP_LEDGER ok {'0' * 64} {len(payload) + 1}\n".encode()
+    ssh["primary"] = (code, payload, receipt(SNAPSHOTS["primary"]) + line)
+    monkeypatch.setattr(pull_backup.os, "write", full)
+    assert run_cli("pull", backup_root, "primary") == 1
+    assert "invalid SSH checksum receipt for primary" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("ends", [True, False], ids=["success", "timeout"])
+def test_a_process_that_ssh_leaves_behind_does_not_hold_the_job(
+    backup_root, tmp_path, monkeypatch, capsys, ends
+):
+    """A real child, whose own child keeps the output open for longer than any limit here."""
+    payload, left = SNAPSHOTS["pilot"], tmp_path / "left-behind"
+    script = f"""
+import pathlib, subprocess, sys, time
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], stderr=2)
+pathlib.Path({str(left)!r}).write_text(str(child.pid))
+sys.stdout.buffer.write({payload!r})
+sys.stdout.flush()
+sys.stderr.write({receipt(payload).decode()!r})
+sys.stderr.flush()
+time.sleep({0 if ends else 120})
+"""
+    start, started = subprocess.Popen, []
+
+    def ssh(_command, **streams):
+        started.append(start([sys.executable, "-c", script], **streams))
+        return started[-1]
+
+    monkeypatch.setattr(pull_backup.subprocess, "Popen", ssh)
+    limit = 30 if ends else 3
+    command = [
+        "pull", "--root", str(backup_root), "--ssh-config", "/unused", "--host", "unused",
+        "--source", "pilot", "--ssh-timeout-seconds", str(limit),
+    ]
+    began = monotonic()
+    try:
+        status = pull_backup.main(command)
+        took = monotonic() - began
+        os.kill(int(left.read_text()), 0)  # It is still there, so this proves something.
+        assert started[0].returncode is not None, "the receiver left SSH itself running"
+    finally:
+        os.kill(int(left.read_text()), signal.SIGKILL)
+        started[0].kill()
+    assert took < (limit if ends else 25)
+    assert status == (0 if ends else 1), capsys.readouterr().err
+    if ends:
+        copy = backup_root / generation_name(NOW) / "pilot.sqlite3"
+        assert copy.read_bytes() == payload
+    else:
+        assert "timed out" in capsys.readouterr().err
+        assert list(backup_root.iterdir()) == []
+    with pull_backup.private_directory(backup_root) as fd:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
