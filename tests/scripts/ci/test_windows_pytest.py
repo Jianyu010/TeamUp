@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import signal
 import subprocess
 import sys
 import textwrap
@@ -287,7 +289,7 @@ def _windows_process_substitutions(workflow: str) -> list[str]:
         if re.search(r"\bwindows\b", runner, re.IGNORECASE):
             found += [
                 line.strip() for line in job.splitlines()
-                if re.search(r"(?<![^\s<>|&;(])[<>]\(", line)
+                if re.search(r"(?<![^\s<>|&;(=])[<>]\(", line)
             ]
     return found
 
@@ -317,7 +319,7 @@ jobs:
 """
 
 
-@pytest.mark.parametrize("line", ["mapfile -t a < <(find x)", "diff <(a) b", "a | tee >(b)"])
+@pytest.mark.parametrize("line", ["mapfile -t a < <(find x)", "diff <(a) b", "a | tee >(b)", "x=<(ls)", "x=>(cmd)"])
 @pytest.mark.parametrize(
     "runner",
     ["windows-2025", "windows-latest  # why", "windows-11-arm", "[self-hosted, Windows]",
@@ -330,7 +332,7 @@ def test_a_process_substitution_is_refused_in_a_windows_job_only(runner, line):
     assert _windows_process_substitutions(WINDOWS_AND_LINUX.format("macos-15", line)) == []
 
 
-@pytest.mark.parametrize("line", ["grep -P '(?P<n>(a))' x", "ls  # not < <(ls)", "# < <(ls)"])
+@pytest.mark.parametrize("line", ["grep -P '(?P<n>(a))' x", 'x="<("', "ls  # not < <(ls)", "# < <(ls)"])
 def test_what_is_no_process_substitution_is_allowed(line):
     assert _windows_process_substitutions(WINDOWS_AND_LINUX.format("windows-2025", line)) == []
 
@@ -510,6 +512,46 @@ def test_a_stopped_run_takes_its_children_along_on_windows(monkeypatch):
     assert windows_pytest._call(["pytest"], 1) is None
     # First the tree: once the parent is gone, taskkill no longer finds its children.
     assert calls == [["pytest"], ["taskkill", "/T", "/F", "/PID", "4321"], "kill"]
+
+
+CHILD = """
+import subprocess, sys
+def child():
+    process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+    with open("pids", "a") as pids:
+        print(process.pid, file=pids)
+"""
+
+
+@pytest.fixture
+def children(tmp_path):
+    yield
+    for pid in (tmp_path / "pids").read_text().split():
+        os.kill(int(pid), signal.SIGTERM)
+
+
+@pytest.mark.usefixtures("children")
+@pytest.mark.parametrize(
+    ("body", "shown"),
+    [
+        ("def test_a():\n    child()\n    os._exit(7)\n", "\n::warning::pytest ended with 7 (0x7)"),
+        ("child()\ndef test_a(): pass\n", " PASSED "),
+    ],
+    ids=["test", "collection"],
+)
+def test_a_child_that_outlives_pytest_does_not_hold_the_step(tmp_path, body, shown):
+    """It inherits pytest's capture file, not the step's pipe, so ``tee`` ends with pytest."""
+    policy = _suite(tmp_path, CHILD + body, [f"{LISTED}::test_a"])
+    # Reading to the end of the output, as the step's tee does.
+    result = subprocess.run(
+        [sys.executable, "-m", "scripts.ci.windows_pytest", "--policy", str(policy),
+         "run-excluded", "--out", "x.jsonl", "suite"],
+        cwd=tmp_path, env=minimal_env({"PYTHONPATH": str(ROOT)}),
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False,
+        timeout=allow(2 * PROCESS_START_TIMEOUT),
+    )
+    assert result.returncode == 0, result.stdout
+    assert shown in result.stdout
 
 
 def test_the_limits_fit_the_step():

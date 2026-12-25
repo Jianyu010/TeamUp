@@ -255,7 +255,7 @@ def _call(command: list[str], limit: float) -> int | None:
         try:
             return process.wait(limit)
         except subprocess.TimeoutExpired:
-            if os.name == "nt":  # a child left alive would keep the step's pipe open
+            if os.name == "nt":  # its children too: nothing else ends them
                 subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)], check=False)
             process.kill()
             return None
