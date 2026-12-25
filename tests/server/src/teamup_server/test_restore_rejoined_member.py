@@ -5,27 +5,52 @@ See docs/modules/server-backup.md#which-removals-a-restore-replays.
 
 from __future__ import annotations
 
+import copy
 import random
 import shutil
 import sqlite3
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from secrets import token_urlsafe
 
 import pytest
-from teamup_core import collaboration
 from teamup_server.collaboration import Collaboration, CollaborationError
 from teamup_server.reconciliation_ledger import load_and_verify_ledger
 
 from tests.server.src.teamup_server.visibility_world import Clock, prepared_database
 
 
+class TickingClock(Clock):
+    """Two readings differ, as on a real Server."""
+
+    def __call__(self) -> datetime:
+        self.advance(microseconds=1)
+        return super().__call__()
+
+
+Key = tuple[str, str]  # room and member
+
+
+@dataclass
+class History:
+    """What one database has been through; a restore continues that of its backup."""
+
+    applied: set[int] = field(default_factory=set)  # ledger entries, by number
+    tied: set[int] = field(default_factory=set)  # those the room log holds with the same time
+    reconciled: int = 0
+    # The size of the ledger when each member was let in, and for the newest accepted
+    # invitation that the ledger knows, when it was issued.
+    let_in: dict[Key, int] = field(default_factory=dict)
+    invited: dict[Key, int] = field(default_factory=dict)
+
+
 @dataclass(frozen=True)
 class Backup:
     path: Path
-    decisions: int  # ledger entries written before it
-    memberships: dict[tuple[str, str], str]
+    memberships: dict[Key, str]
+    history: History
 
 
 class Deployment:
@@ -33,14 +58,17 @@ class Deployment:
 
     def __init__(self, root: Path) -> None:
         self.root = root
-        self.clock = Clock()
+        self.clock = TickingClock()
         self.ledger = root / "reconciliation.jsonl"
         self.ledger.touch()
         self.count = 0
+        self.recording = True  # False: started without --reconciliation-ledger
+        self.released = False  # True: writes the two times of a removal as releases before #825 did
+        self.history = History()
         self.live = root / "live.db"
         database, accounts = prepared_database()
         self.live.write_bytes(database)
-        self.serve(self.live)
+        self.open(self.live)
         self.members = {}
         for user in ("alice", "bobby", "carol"):
             token = token_urlsafe(32)
@@ -59,32 +87,52 @@ class Deployment:
             self.svc.confirm_board(self.members["alice"][1], room_id, 1)
             self.rooms[name] = room_id
 
-    def serve(self, database: Path) -> None:
+    def open(self, database: Path) -> None:
         self.live = database
-        self.svc = Collaboration(database, {}, clock=self.clock, reconciliation_ledger_path=self.ledger)
-        # The same Server after a start without --reconciliation-ledger.
-        self.unrecorded = Collaboration(database, {}, clock=self.clock)
+        self.recorder = Collaboration(database, {}, clock=self.clock, reconciliation_ledger_path=self.ledger)
+        self.silent = Collaboration(database, {}, clock=self.clock)
+        for svc in (self.recorder, self.silent):
+            svc._log_room_event = self._log_as_configured(svc._log_room_event)
 
-    def join(self, user: str, room: str) -> None:
-        self.clock.advance(seconds=1)
-        member_id, token = self.members[user]
-        if room == "private":
-            self.count += 1
-            self.svc.invite_to_room(
-                self.members["alice"][1], self.rooms[room], member_id, f"invite-{self.count}"
-            )
-        self.svc.join_room(token, self.rooms[room])
+    def _log_as_configured(self, log):
+        def write(*arguments, at=None, **fields):
+            return log(*arguments, at=None if self.released else at, **fields)
 
-    def remove(self, user: str, room: str, svc: Collaboration | None = None) -> None:
-        self.clock.advance(seconds=1)
-        key = (self.rooms[room], self.members[user][0])
-        (svc or self.svc).remove_room_member(
-            self.members["alice"][1], *key, memberships(self.live)[key]
-        )
+        return write
+
+    @property
+    def svc(self) -> Collaboration:
+        return self.recorder if self.recording else self.silent
+
+    def key(self, user: str, room: str) -> Key:
+        return self.rooms[room], self.members[user][0]
+
+    def invite(self, user: str, room: str) -> None:
+        self.count += 1
+        room_id, member_id = self.key(user, room)
+        self.svc.invite_to_room(self.members["alice"][1], room_id, member_id, f"invite-{self.count}")
+
+    def join(self, user: str, room: str, *, invite: bool = True) -> None:
+        key, issued = self.key(user, room), len(self.entries())
+        if room == "private" and invite:
+            self.invite(user, room)
+        self.svc.join_room(self.members[user][1], key[0])
+        self.history.let_in[key] = issued
+        if room == "private" and self.recording:
+            self.history.invited[key] = issued
+            self.history.applied.add(len(self.entries()))
+
+    def remove(self, user: str, room: str) -> None:
+        key = self.key(user, room)
+        self.svc.remove_room_member(self.members["alice"][1], *key, memberships(self.live)[key])
+        if self.recording:
+            self.history.applied.add(len(self.entries()))
+            if not self.released:
+                self.history.tied.add(len(self.entries()))
 
     def fail_to_remove(self, user: str, room: str) -> None:
         """The ledger entry is written, and then the transaction fails."""
-        record = self.svc._record_ledger
+        record = self.recorder._record_ledger
 
         def then_fail(kind, *decision):
             record(kind, *decision)
@@ -92,9 +140,16 @@ class Deployment:
                 raise CollaborationError("unavailable")
 
         with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(self.svc, "_record_ledger", then_fail)
+            patch.setattr(self, "recording", True)
+            patch.setattr(self.recorder, "_record_ledger", then_fail)
             with pytest.raises(CollaborationError, match="unavailable"):
                 self.remove(user, room)
+
+    def prune(self) -> None:
+        """Forget the room log, as a busy room does."""
+        with closing(sqlite3.connect(self.live)) as connection, connection:
+            connection.execute("DELETE FROM room_log")
+        self.history.tied.clear()
 
     def entries(self) -> list:
         with closing(sqlite3.connect(self.live)) as connection:
@@ -104,30 +159,34 @@ class Deployment:
     def backup(self) -> Backup:
         self.count += 1
         path = self.root / f"backup-{self.count}.db"
-        with closing(sqlite3.connect(self.live)) as live, closing(sqlite3.connect(path)) as copy:
-            live.backup(copy)
-        return Backup(path, len(self.entries()), memberships(path))
+        with closing(sqlite3.connect(self.live)) as live, closing(sqlite3.connect(path)) as target:
+            live.backup(target)
+        return Backup(path, memberships(path), copy.deepcopy(self.history))
 
-    def restore(self, backup: Backup) -> dict:
-        """Restore and reconcile it, and serve it from now on."""
+    def serve(self, backup: Backup) -> None:
+        """Serve a backup without reconciling it."""
         self.count += 1
         restored = self.root / f"restored-{self.count}.db"
         shutil.copy2(backup.path, restored)
-        summary = Collaboration(restored, {}, clock=self.clock).reconcile_restored_database(
-            ledger_path=self.ledger, require_ledger=True
-        )
-        self.serve(restored)
+        self.open(restored)
+        self.history = copy.deepcopy(backup.history)
+
+    def restore(self, backup: Backup) -> dict:
+        """Restore and reconcile it, and serve it from now on."""
+        self.serve(backup)
+        summary = self.silent.reconcile_restored_database(ledger_path=self.ledger, require_ledger=True)
+        self.history.reconciled = len(self.entries())
+        self.history.applied = set(range(1, self.history.reconciled + 1))
         return summary
 
     def inside(self, user: str, room: str) -> bool:
-        listed = {entry["room_id"] for entry in self.svc.list_rooms(self.members[user][1])}
-        return self.rooms[room] in listed
+        return self.key(user, room) in memberships(self.live)
 
-    def named(self, summary: dict) -> list[tuple[str, str]]:
+    def named(self, summary: dict) -> list[Key]:
         return [(entry["room_id"], entry["member_id"]) for entry in summary["members_to_check"]]
 
 
-def memberships(database: Path) -> dict[tuple[str, str], str]:
+def memberships(database: Path) -> dict[Key, str]:
     with closing(sqlite3.connect(database)) as connection:
         return {
             (room, member): membership for room, member, membership in connection.execute(
@@ -142,9 +201,8 @@ def test_only_a_removal_after_the_snapshot_is_replayed(tmp_path: Path, room: str
     world = Deployment(tmp_path)
     world.join("carol", "private")
     world.join("carol", "public")
-    steps = [world.join, world.remove, world.join, world.remove, world.join]
     backups = []
-    for step in steps:
+    for step in (world.join, world.remove, world.join, world.remove, world.join):
         step("bobby", room)
         backups.append(world.backup())
     kept = []
@@ -170,54 +228,140 @@ def test_a_removal_in_one_room_says_nothing_about_another(tmp_path: Path) -> Non
     assert (summary["applied_membership_revocations"], summary["members_to_check"]) == (1, [])
 
 
-@pytest.mark.parametrize("proof", ["invitation", "removal", "hidden", "attestation"])
-def test_a_later_decision_in_the_snapshot_proves_the_order(tmp_path: Path, monkeypatch, proof: str) -> None:
-    """The room log no longer names the ended membership."""
+@pytest.mark.parametrize(
+    ("room", "released", "then", "stays"),
+    [
+        ("public", False, None, True),  # the same time in the ledger and the room log
+        ("public", True, None, False),
+        ("public", False, "prune", False),
+        ("public", True, "reconcile", True),
+        ("private", True, None, True),  # the accepted invitation
+        ("private", False, "prune", True),
+    ],
+)
+def test_what_proves_that_a_member_rejoined(
+    tmp_path: Path, room: str, released: bool, then: str | None, stays: bool
+) -> None:
     world = Deployment(tmp_path)
-    room = "private" if proof == "invitation" else "public"
+    world.released = released
     world.join("bobby", room)
-    world.join("carol", "private")
     world.remove("bobby", room)
-    if proof == "attestation":
+    if then == "reconcile":
         world.restore(world.backup())
     world.join("bobby", room)
-    with closing(sqlite3.connect(world.live)) as connection, connection:
-        connection.execute("DELETE FROM room_log")
-        connection.execute("UPDATE room_invitations SET resolved_at = 'x' WHERE ?", (proof != "invitation",))
-    if proof == "removal":
-        world.remove("carol", "private")
-    elif proof == "hidden":
-        hidden = world.svc.create_room(
-            world.members["alice"][1], "hidden", "R", "P", visibility="private",
-            retention_choice="ordinary_backups", visible_to=["carol"],
-        )["room_id"]
-        world.svc.join_room(world.members["carol"][1], hidden)
-        world.rooms["hidden"] = hidden
-        world.svc.read_board(world.members["alice"][1], hidden)
-        world.svc.confirm_board(world.members["alice"][1], hidden, 1)
-        world.remove("carol", "hidden")
-        with closing(sqlite3.connect(world.live)) as connection, connection:
-            connection.execute("DELETE FROM room_log")
+    if then == "prune":
+        world.prune()
     summary = world.restore(world.backup())
-    assert world.inside("bobby", room)
-    assert summary["members_to_check"] == []
+    assert world.inside("bobby", room) == stays
+    assert world.named(summary) == ([] if stays else [world.key("bobby", room)])
 
 
-def test_without_proof_the_member_is_removed_and_named(tmp_path: Path) -> None:
+@pytest.mark.parametrize("room", ["private", "public"])
+def test_another_ending_of_the_membership_proves_nothing(tmp_path: Path, room: str) -> None:
+    """An older backup is served in between, and there the member is removed for good."""
+    world = Deployment(tmp_path)
+    world.recording = False
+    world.join("bobby", room)
+    world.join("carol", "public")
+    first = world.backup()
+    world.remove("bobby", room)
+    world.join("bobby", room)
+    world.recording = True
+    world.remove("carol", "public")  # a decision that both sides know, but not this one
+    second = world.backup()
+    world.serve(first)
+    world.remove("bobby", room)
+    summary = world.restore(second)
+    assert not world.inside("bobby", room)
+    assert world.named(summary) == [world.key("bobby", room)]
+
+
+def test_an_invitation_from_before_the_removal_proves_nothing(tmp_path: Path) -> None:
+    """It is accepted later, but in a backup that was served without reconciling it."""
+    world = Deployment(tmp_path)
+    world.invite("bobby", "private")
+    backup = world.backup()
+    world.join("bobby", "private", invite=False)
+    world.remove("bobby", "private")
+    world.serve(backup)
+    world.join("bobby", "private", invite=False)
+    summary = world.restore(world.backup())
+    assert world.named(summary) == [world.key("bobby", "private")]
+    assert not world.inside("bobby", "private")
+
+
+@pytest.mark.parametrize(("room", "somebody"), [("private", "carol"), ("public", "bobby")])
+def test_an_admission_of_another_member_or_to_another_room_proves_nothing(
+    tmp_path: Path, room: str, somebody: str
+) -> None:
+    """The database holds a newer entry, but never saw the removal before it."""
+    world = Deployment(tmp_path)
+    world.recording = False
+    world.join("bobby", room)
+    first = world.backup()
+    world.remove("bobby", room)
+    world.join("bobby", room)
+    second = world.backup()
+    world.recording = True
+    world.serve(first)
+    world.remove("bobby", room)
+    world.serve(second)
+    world.join(somebody, "private")
+    summary = world.restore(world.backup())
+    assert world.inside(somebody, "private") and not world.inside("bobby", room)
+    assert world.named(summary) == [world.key("bobby", room)]
+
+
+def test_an_acceptance_at_another_time_proves_nothing(tmp_path: Path) -> None:
+    """The ledger holds the acceptance of the same invitation in another history."""
+    world = Deployment(tmp_path)
+    world.released = True
+    world.join("bobby", "private")
+    world.remove("bobby", "private")
+    world.invite("bobby", "private")
+    invited = world.backup()
+    world.join("bobby", "private", invite=False)
+    world.serve(invited)
+    world.recording = False
+    world.join("bobby", "private", invite=False)
+    summary = world.restore(world.backup())
+    assert world.named(summary) == [world.key("bobby", "private")]
+    assert not world.inside("bobby", "private")
+
+
+def test_a_clock_that_went_back_proves_nothing(tmp_path: Path) -> None:
+    """The removal is newer in the ledger, although its time is older than the invitation."""
+    world = Deployment(tmp_path)
+    world.join("bobby", "private")
+    first = world.backup()
+    world.recording = False
+    world.remove("bobby", "private")
+    world.recording = True
+    world.join("bobby", "private")
+    second = world.backup()
+    world.serve(first)
+    world.clock.advance(minutes=-5)
+    world.remove("bobby", "private")
+    summary = world.restore(second)
+    assert not world.inside("bobby", "private")
+    assert world.named(summary) == [world.key("bobby", "private")]
+
+
+def test_without_proof_the_member_is_removed_and_named_once(tmp_path: Path) -> None:
     """The first membership ended, and the second began, without the ledger."""
     world = Deployment(tmp_path)
     world.join("carol", "private")
-    world.join("carol", "public")
     world.join("bobby", "public")
-    world.remove("carol", "public")  # the last decision before the snapshot
     backup = world.backup()
-    world.remove("bobby", "public", world.unrecorded)
+    world.recording = False
+    world.remove("bobby", "public")
     world.join("bobby", "public")
-    world.remove("bobby", "public")  # the first one after it
+    world.recording = True
+    world.remove("bobby", "public")
     world.remove("carol", "private")
     summary = world.restore(backup)
     assert not world.inside("bobby", "public") and not world.inside("carol", "private")
-    assert world.named(summary) == [(world.rooms["public"], world.members["bobby"][0])]
+    assert world.named(summary) == [world.key("bobby", "public")]
     assert summary["applied_membership_revocations"] == 2
 
     # The operator lets the member in again. Neither another run nor a restore
@@ -233,10 +377,8 @@ def test_without_proof_the_member_is_removed_and_named(tmp_path: Path) -> None:
 def test_an_entry_that_names_no_membership_is_applied_and_reported(tmp_path: Path) -> None:
     world = Deployment(tmp_path)
     world.join("bobby", "public")
-    room_id, member_id = world.rooms["public"], world.members["bobby"][0]
+    room_id, member_id = world.key("bobby", "public")
     world.svc._record_ledger("membership_revoked", {"room_id": room_id, "member_id": member_id}, "now")
-    with closing(sqlite3.connect(world.live)) as connection, connection:
-        connection.execute("UPDATE room_log SET detail = '{}'")
     summary = world.restore(world.backup())
     assert not world.inside("bobby", "public")
     assert world.named(summary) == [(room_id, member_id)]
@@ -248,8 +390,7 @@ def test_a_member_whose_own_removal_is_replayed_is_not_reported(tmp_path: Path) 
     world.join("bobby", "public")
     world.remove("bobby", "public")
     world.join("bobby", "public")
-    with closing(sqlite3.connect(world.live)) as connection, connection:
-        connection.execute("DELETE FROM room_log")
+    world.prune()
     backup = world.backup()
     world.remove("bobby", "public")
     summary = world.restore(backup)
@@ -257,37 +398,27 @@ def test_a_member_whose_own_removal_is_replayed_is_not_reported(tmp_path: Path) 
     assert summary["members_to_check"] == []
 
 
-def test_a_backup_served_without_reconciling_does_not_mislead(tmp_path: Path) -> None:
-    """The ledger then holds two removals of one membership, from two histories."""
+@pytest.mark.parametrize("room", ["private", "public"])
+def test_a_removal_whose_commit_failed_is_applied(tmp_path: Path, room: str) -> None:
     world = Deployment(tmp_path)
-    world.join("bobby", "public")
-    world.join("carol", "public")
-    first = world.backup()
-    world.remove("bobby", "public")
-    second = world.backup()
-    world.serve(first.path)
-    world.remove("carol", "public", world.unrecorded)
-    world.join("carol", "public")
-    world.remove("carol", "public")
-    world.remove("bobby", "public")
-    summary = world.restore(second)
-    assert not world.inside("carol", "public")
-    assert world.named(summary) == [(world.rooms["public"], world.members["carol"][0])]
-
-
-def test_a_removal_whose_commit_failed_is_applied(tmp_path: Path) -> None:
-    world = Deployment(tmp_path)
-    world.join("bobby", "public")
+    world.join("bobby", room)
     before = world.backup()
-    world.fail_to_remove("bobby", "public")
-    assert world.inside("bobby", "public")
+    world.fail_to_remove("bobby", room)
+    assert world.inside("bobby", room)
     after = world.backup()
-    world.remove("bobby", "public")
-    world.join("bobby", "public")
+    world.remove("bobby", room)  # the retry has an entry and a time of its own
+    failed, retried = [entry.payload for entry in world.entries() if entry.kind == "membership_revoked"]
+    assert failed["membership_id"] == retried["membership_id"]
+    assert failed["revoked_at"] < retried["revoked_at"]
+    world.join("bobby", room)
     rejoined = world.backup()
-    for backup, stays in ((before, False), (after, False), (rejoined, True)):
+    for backup in (before, after):
         summary = world.restore(backup)
-        assert (world.inside("bobby", "public"), summary["members_to_check"]) == (stays, [])
+        assert (world.inside("bobby", room), summary["members_to_check"]) == (False, [])
+    # The database holds no trace of the failed one. Only an invitation is newer than it.
+    summary = world.restore(rejoined)
+    assert world.inside("bobby", room) == (room == "private")
+    assert world.named(summary) == ([] if room == "private" else [world.key("bobby", room)])
 
 
 def test_a_disabled_account_and_a_used_invitation_are_final(tmp_path: Path) -> None:
@@ -311,67 +442,78 @@ def check_history(root: Path, seed: int) -> set[str]:
     """Play one random history and compare every restore with the model."""
     choice = random.Random(seed)
     world = Deployment(root)
-    # The model: a member of the snapshot is out if a recorded decision about it is newer
-    # than the snapshot, or names the very membership it holds. Everybody else stays.
-    decided: list[tuple[int, tuple[str, str], str]] = []
     backups: list[Backup] = []
     seen: set[str] = set()
+    # Mostly one member of one room, so that its histories cross often.
+    usual = choice.choice(("private", "public"))
 
-    def act(step, *arguments) -> None:
-        held = memberships(world.live)
-        size = len(world.entries())
-        step(*arguments)
-        for entry in world.entries()[size:]:
-            if entry.kind == "membership_revoked":
-                key = (entry.payload["room_id"], entry.payload["member_id"])
-                decided.append((entry.seq, key, held[key]))
-
-    for _ in range(choice.randint(12, 24)):
-        user, room = choice.choice(("bobby", "carol")), choice.choice(("private", "public"))
-        action = choice.choice(("move", "move", "move", "move", "fail", "gap", "backup", "backup", "prune", "restore"))
-        if action == "backup":
-            backups.append(world.backup())
-        elif action == "prune":
-            world.svc._room_log_cursor = ""
-            while world.svc.prune_room_log():
-                pass
-        elif action == "restore":
-            if backups:
-                compare(world, choice.choice(backups), decided, seen)
-        elif not world.inside(user, room):
-            act(world.join, user, room)
-        elif action == "gap":
-            act(world.remove, user, room, world.unrecorded)
+    def move() -> None:
+        user, room = ("bobby", usual) if choice.random() < 0.8 else ("carol", "private")
+        if not world.inside(user, room):
+            world.join(user, room)
+        elif choice.random() < 0.1:
+            world.fail_to_remove(user, room)
         else:
-            act(world.fail_to_remove if action == "fail" else world.remove, user, room)
-    for backup in [*backups, world.backup()]:
-        compare(world, backup, decided, seen)
+            world.remove(user, room)
+        if choice.random() < 0.1:
+            world.prune()
+
+    def restart() -> None:
+        world.recording = choice.random() < 0.6
+        world.released = choice.random() < 0.3
+
+    for _ in range(choice.randint(1, 3)):
+        restart()
+        for _ in range(choice.randint(2, 4)):
+            move()
+            if choice.random() < 0.7:
+                backups.append(world.backup())
+        if backups and choice.random() < 0.3:
+            compare(world, choice.choice(backups), seen)
+    # Then every backup is served once, in any order, and goes its own way.
+    for backup in choice.sample(backups, len(backups)):
+        world.serve(backup)
+        restart()
+        move()
+        backups.append(world.backup())
+    for backup in choice.sample(backups, len(backups)):
+        compare(world, backup, seen)
     return seen
 
 
-def compare(world: Deployment, backup: Backup, decided: list, seen: set[str]) -> None:
+def compare(world: Deployment, backup: Backup, seen: set[str]) -> None:
+    removals = [entry for entry in world.entries() if entry.kind == "membership_revoked"]
     named = world.named(world.restore(backup))
-    after = memberships(world.live)
-    for key, membership in backup.memberships.items():
-        about = [(seq, ended) for seq, whose, ended in decided if whose == key]
-        out = any(seq > backup.decisions or ended == membership for seq, ended in about)
-        if out:
-            assert key not in after
-            seen.add("named, newer" if key in named else "removed")
-        elif key in after:
-            assert (after[key], key in named) == (membership, False)
-            seen.add("rejoined" if about else "member")
-        else:  # only where nothing proves the order, and never silently
-            assert about and key in named
-            seen.add("named, older")
+    after, history = memberships(world.live), backup.history
     assert after.keys() <= backup.memberships.keys()
+    for key, held in backup.memberships.items():
+        about = [entry for entry in removals if (entry.payload["room_id"], entry.payload["member_id"]) == key]
+        if key in after:
+            # Right only if every removal was undone: this database applied it, or the
+            # member was let in after it. Neither can be said of the held membership.
+            for entry in about:
+                assert entry.payload["membership_id"] != held, "a removed membership came back"
+                assert entry.seq in history.applied or history.let_in[key] >= entry.seq, "silently kept"
+            assert (after[key], key in named) == (held, False)
+            seen.add("rejoined" if about else "member")
+        elif any(entry.payload["membership_id"] == held for entry in about):
+            assert key not in named
+            seen.add("removed")
+        else:
+            assert key in named
+            seen.add("named")
+            unproven = [
+                entry.seq for entry in about
+                if entry.seq > history.reconciled and entry.seq not in history.tied
+                and history.invited.get(key, 0) < entry.seq
+            ]
+            assert unproven, "every removal could be proven older"
 
 
-def test_generated_histories_agree_with_the_model(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setattr(collaboration, "_ROOM_LOG_KEEP", 3)
+def test_generated_histories_agree_with_the_model(tmp_path: Path) -> None:
     seen: set[str] = set()
-    for seed in range(1, 7):
+    for seed in range(8):
         root = tmp_path / str(seed)
         root.mkdir()
         seen |= check_history(root, seed)
-    assert seen >= {"member", "rejoined", "removed", "named, newer"}
+    assert seen == {"member", "rejoined", "removed", "named"}

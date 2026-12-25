@@ -427,19 +427,34 @@ A `membership_revoked` entry ends the one membership that its `membership_id` na
 |---|---|
 | no membership | Nothing. A join after the backup is not restored. |
 | the membership that the entry names | Ends it. This includes an entry whose own transaction failed, because the ledger is written first. |
-| another membership, and the entry is proven older than the snapshot | Keeps it. The member had joined again before the backup. |
+| another membership, and the entry is proven older | Keeps it. The member had joined again before the backup. |
 | another membership that has an entry of its own | Lets that entry decide. |
 | another membership, without such proof | Ends it and reports the member. The removal may be newer than the backup. |
 
-Proof comes only from the snapshot and the order of the ledger, never from a clock. An entry is older than the snapshot when the snapshot's room log names the ended membership, or when the snapshot already holds the result of that entry or of a later one: a membership that the room log records as ended, a finalized invitation, a hidden-room decision, or an earlier reconciliation. A decision is written to the ledger inside the database transaction that makes it, so everything before an applied entry was decided before it. The ledger format is unchanged, and ledgers written by earlier releases work the same way.
+An entry is proven older only by a value that the ledger and the snapshot both wrote for one and the same act:
 
-Proof can be missing when the Server ran for a time without `--reconciliation-ledger`, or when the room log was pruned and nothing later was recorded. The output then lists the members in `members_to_check`:
+- **The removal itself.** The room log's `member_left` entry has the same `membership_id`, and its `at` equals the entry's `revoked_at` exactly. A removal reads the clock once and writes that value to both.
+- **A later admission.** The member accepted an invitation to this room, the ledger holds that acceptance with the same invitation ID and time, it comes after the removal in the ledger, and the invitation was issued after the removal.
+- **An earlier reconciliation.** The snapshot records, by digest, that it was reconciled against this ledger up to this entry or a later one.
+
+Nothing else counts. In particular, a snapshot that knows some ending of the same membership proves nothing: if an older backup was served in between, the entry can come from that other history, and the removal must hold. Times are compared for equality of one act, never to show that something came later. In the second case the order comes from the ledger, and the clock can only withhold the proof.
+
+Two equal times cannot mislead, even with a coarse clock. A membership ends once in a database. A second entry with the same membership ID is either the retry of a removal whose commit failed, which is the same decision, or comes from another backup of the database, which takes a restore and a Server start in between. Only a clock that was set back to the very same microsecond could make those two equal.
+
+Proof is missing in these cases, and the member is then removed and reported:
+
+- The member rejoined a room without a recorded invitation, which is normal in a public or hidden room, and the removal was written by a release from before this rule, which read the clock twice, so the two times differ. The ledger format is unchanged; only the value of the room log's `at` is now the same.
+- The same kind of rejoin, and the room log was pruned since.
+- A removal was tried again after its commit had failed, and the member rejoined without an invitation. The failed one leaves no trace in the database.
+- The Server ran for a time without `--reconciliation-ledger`, or a backup was served without reconciling it.
+
+The output lists these members in `members_to_check`:
 
 ```json
 "members_to_check": [{"room_id": "…", "member_id": "…"}]
 ```
 
-These members were removed from the restored room. Look at each one, and invite again those who belong there. The list is printed once: a second run has nothing left to remove, and neither it nor a restore from a later backup of this database removes a member who was invited again.
+These members were removed from the restored room. Look at each one. Invite those who belong there again; in a public room they can also join by themselves. The list is printed once: a second run has nothing left to remove, and neither it nor a restore from a later backup of this database removes a member who was invited again.
 
 Disabled accounts and finalized invitations need no such rule. A disabled account's name and ID are never used again, and a new invitation has a new ID.
 
