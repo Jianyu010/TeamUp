@@ -43,7 +43,6 @@ GATE_LABELS = {
     "2 · Workflow Lint": "gate/workflow-lint-failed",
     "2 · Dependencies": "gate/dependencies-failed",
     "2 · Architecture": "gate/architecture-failed",
-    "3 · Linux UT · Server Members": "gate/linux-ut-server-members-failed",
     "3 · Linux UT · Server": "gate/linux-ut-server-failed",
     "3 · Linux UT · Client": "gate/linux-ut-client-failed",
     "3 · Linux UT": "gate/linux-ut-failed",

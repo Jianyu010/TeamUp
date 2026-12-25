@@ -1,4 +1,4 @@
-"""The four Linux unit jobs and their combined coverage (docs/ci/contract.md)."""
+"""The Linux unit jobs and their combined coverage (docs/ci/contract.md)."""
 
 from __future__ import annotations
 
@@ -11,10 +11,10 @@ from pathlib import Path
 import coverage
 import pytest
 
-from scripts.ci import linux_coverage, unrun_tests
+from scripts.ci import gate, linux_coverage, unrun_tests
 
 ROOT = Path(__file__).resolve().parents[3]
-UNIT = ("linux-ut-server-members", "linux-ut-server", "linux-ut-client", "linux-ut")
+UNIT = ("linux-ut-server", "linux-ut-client", "linux-ut")
 # Where the unit tests are; the macOS and native Windows directories have their own rules.
 UNIT_TREES = ("tests/server/", "tests/client/shared/", "tests/client/windows-wsl/", "tests/scripts/")
 
@@ -70,16 +70,45 @@ def test_the_coverage_job_waits_for_every_job_that_measures_coverage():
     assert set(needs.split(", ")) == measuring
 
 
-def test_the_coverage_job_is_skipped_only_on_a_draft():
+def test_the_coverage_job_is_skipped_only_on_a_draft_or_in_a_cancelled_run():
     jobs = _jobs()
     draft = "github.event_name != 'pull_request' || !github.event.pull_request.draft"
-    assert f"\n    if: ${{{{ always() && ({draft}) }}}}\n" in jobs["linux-coverage"]
+    assert f"\n    if: ${{{{ !cancelled() && ({draft}) }}}}\n" in jobs["linux-coverage"]
     assert "NEEDS: ${{ toJSON(needs) }}\n" in jobs["linux-coverage"]
-    assert "continue-on-error" not in jobs["linux-coverage"]
     # The unit jobs wait for nothing, so only a draft can skip them.
     for name in UNIT:
         assert f"\n    if: ${{{{ {draft} }}}}\n" in jobs[name]
         assert "\n    needs:" not in jobs[name]
+
+
+def test_no_unit_or_coverage_job_ignores_a_failure():
+    jobs = _jobs()
+    for name in (*UNIT, "linux-coverage"):
+        assert "continue-on-error" not in jobs[name], name
+        # The step that judges is one plain command, so its exit code is the step's.
+        steps = re.split(r"\n      - ", jobs[name])[1:]
+        (step,) = [step for step in steps if re.search(r"-m (pytest|scripts\.ci\.linux_cov)", step)]
+        assert not re.search(r"(?m)^\s*(if|shell):", step), name
+        command = " ".join(step.split("\n        run: ", 1)[1].removeprefix(">-").split())
+        assert command.startswith("uv run --no-sync python -m "), name
+        assert not re.search(r"[|;&<>`$()]", command), name
+
+
+@pytest.mark.parametrize("result", ["failure", "timed_out", "cancelled"])
+@pytest.mark.parametrize("coverage_result", ["failure", "cancelled", "skipped"])
+def test_the_gate_blocks_a_unit_job_that_did_not_pass(result, coverage_result):
+    required = gate.load_policy()["required_checks"]
+    assert {"3 · Linux UT", "3 · Linux Coverage"} <= set(required)
+    ended = {"3 · Linux UT": result, "3 · Linux Coverage": coverage_result}
+    runs = [
+        {"name": name, "status": "completed", "conclusion": ended.get(name, "success")}
+        for name in required
+    ]
+    problems = gate.tier1_problems(runs, required)
+    assert len(problems) == 2 and "`3 · Linux UT` concluded" in problems[0]
+    # A skipped coverage job alone is no pass either.
+    runs[required.index("3 · Linux UT")]["conclusion"] = "success"
+    assert len(gate.tier1_problems(runs, required)) == 1
 
 
 def test_the_coverage_minimum_is_not_lowered():

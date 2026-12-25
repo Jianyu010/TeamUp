@@ -339,12 +339,12 @@ The `3 · Windows …` pull request jobs (see [README.md](README.md)) must cover
 
 ### Linux unit coverage
 
-Four Linux unit jobs measure coverage of the same packages, and `3 · Linux Coverage` judges them together. [README.md](README.md) lists the jobs and what each runs.
+Three Linux unit jobs measure coverage of the same packages, and `3 · Linux Coverage` judges them together. [README.md](README.md) lists the jobs and what each runs.
 
 - **Parts.** A unit job with the workflow ID `<job>` runs pytest with `--cov --cov-report= --cov-fail-under=0` and `COVERAGE_FILE=results/<job>.coverage`, and uploads that file as the artifact `coverage-<job>`, with `overwrite: true` so that a rerun replaces it. A part has no minimum of its own, because one job alone covers less than the whole.
 - **Verdict.** `3 · Linux Coverage` needs all the unit jobs, downloads every `coverage-*` artifact and runs `python -m scripts.ci.linux_coverage --dir coverage`, with the `needs` context as JSON in `NEEDS`. It combines the parts and fails when the total is below `fail_under` in `[tool.coverage.report]`, with the comparison `pytest --cov` makes.
 - **Errors.** It also fails, and prints no total, when a unit job ended other than `success`, or when a part is missing, unreadable or without a measured line, holds the same measurements as another part, or belongs to no job in `needs`. A `fail_under` that is absent or zero is an error too.
-- **Skipping.** The job runs whatever the unit jobs' results are, a cancelled one included, so it never ends `skipped` because of them. It is skipped only on a draft, where the unit jobs are skipped as well. The gate reads `skipped` as no verdict, so a required check that was only skipped still blocks the merge.
+- **Skipping.** The job's condition is `!cancelled()`, so it runs after a unit job that failed or hit its time limit, and fails. It is skipped on a draft, where the unit jobs are skipped as well, and when the whole workflow run is cancelled, so that a superseded run does not hold up the newer one. A skip never lets a pull request through: the gate reads `skipped` as no verdict, so a required check that was only skipped blocks the merge, and a unit job that failed or was cancelled blocks it on its own. No unit job or step may ignore a failure: `test_linux_coverage.py` refuses `continue-on-error` and anything chained to the pytest command.
 
 ### Test files no job runs
 

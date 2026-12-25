@@ -339,7 +339,7 @@ def test_the_local_full_check_runs_the_linux_job_paths():
         return [run for run in found if run.kind == unrun_tests.PYTHON]
 
     units = [name for name in jobs if name.startswith("linux-ut")]
-    assert len(units) == len(of(*units)) == 4
+    assert len(units) == len(of(*units)) == 3
     # The Linux jobs are compared with the Linux commands wherever this test runs:
     # check.commands follows the platform, and 3 · Windows UT runs this file too.
     unit, system = (

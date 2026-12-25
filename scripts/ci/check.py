@@ -36,7 +36,7 @@ def commands(full: bool, platform: str = sys.platform) -> list[list[str]]:
     checks = [["ruff", "check", "."], ["mypy"], ["pytest", "-q", "tests/test_boundaries.py"]]
     if full:
         for suite in (
-            # The four Linux unit jobs in one command, so --cov applies the minimum to all of it.
+            # The Linux unit jobs in one command, so --cov applies the minimum to all of it.
             ["tests/server", "tests/client/shared", "tests/scripts/ci", *_operations(platform), "--cov"],
             ["tests/integration", "tests/plugin/mcp"],
             ["tests/system"],

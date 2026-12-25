@@ -166,7 +166,6 @@ The `gate/*` labels correspond to layer 2 and 3 checks. Each failure has one lab
 | --- | --- |
 | `gate/lint-failed` | `2 · Lint` (ruff) |
 | `gate/architecture-failed` | `2 · Architecture` (dependency direction) |
-| `gate/linux-ut-server-members-failed` | `3 · Linux UT · Server Members` |
 | `gate/linux-ut-server-failed` | `3 · Linux UT · Server` |
 | `gate/linux-ut-client-failed` | `3 · Linux UT · Client` |
 | `gate/linux-ut-failed` | `3 · Linux UT` |
@@ -248,10 +247,9 @@ Use the label names, colors, and descriptions in this table. Run `python3 -m scr
 | area/ci | C5DEF5 | CI, scenario suites, and dashboards |
 | gate/lint-failed | E99695 | Lint check failed |
 | gate/architecture-failed | E99695 | Dependency direction check failed |
-| gate/linux-ut-server-members-failed | E99695 | Linux Server member unit tests failed |
 | gate/linux-ut-server-failed | E99695 | Linux Server unit tests failed |
 | gate/linux-ut-client-failed | E99695 | Linux Client unit tests failed |
-| gate/linux-ut-failed | E99695 | Linux script, WSL and Node unit tests failed |
+| gate/linux-ut-failed | E99695 | Linux Server member, script, WSL and Node unit tests failed |
 | gate/linux-coverage-failed | E99695 | Linux unit coverage is too low or incomplete |
 | gate/linux-st-failed | E99695 | Linux system tests failed |
 | gate/ai-review-failed | E99695 | AI review failed |
