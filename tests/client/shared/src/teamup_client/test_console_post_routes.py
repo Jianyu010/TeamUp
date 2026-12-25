@@ -6,19 +6,31 @@ guard for that class of defect:
 
 * The routes are **discovered from the Console itself**. The handler has no route
   registry, so the candidates are every `/api/...` string held by the Console
-  module's code and tables at run time, and a candidate counts as a route only
-  when a running Console answers an authenticated POST to it with anything but
-  404. Routes that carry an identifier in the path are found the same way, by
-  probing `/api/<word>/<id>` and `/api/<word>/<id>/<word>`.
+  module's code and tables at run time, plus `/api/<word>`, `/api/<word>/<id>` and
+  `/api/<word>/<id>/<word>` for every word that module holds. A candidate counts
+  as a route only when a running Console answers an authenticated POST to it with
+  anything but 404. Two Consoles are asked: one with every option on (offline
+  cache, managed connection, update hook, private socket) and a signed-in one.
 * `ROUTES` has one row per route: the documented request and the call it must
   make. A served route without a row fails, and so does a row nothing serves.
 * Every row is driven once with a valid request and must make exactly its call;
   it is refused without the launch credential, without the exact Origin, and
   while the account session can't be confirmed.
 
-What discovery cannot see: a route added to another module, or one that a Console
-option this file doesn't turn on keeps answering 404. Windows serves no private
-listener, so the private-only rows are only checked there for their 404.
+What discovery does not find, so a route added in one of these ways needs its row
+added by hand:
+
+* a path composed at run time from a module constant or an f-string, matched with
+  `removeprefix`, or matched by a regular expression that carries an identifier;
+* a path more than two segments deeper than its first word (`/api/<word>/a/b/c`);
+* an identifier route that answers 404 to the probe's identifier (a UUID) because
+  it wants another format;
+* a route that is only matched when the request carries a query;
+* a route decided in a helper module rather than in `teamup_client._console`;
+* a route that stays 404 unless a Console option neither Console here turns on.
+
+Windows serves no private listener, so the private-only rows are only checked
+there for their 404, and a new private-only route is caught by the other jobs.
 """
 
 import asyncio
@@ -57,7 +69,6 @@ SIGN_IN_ROUTE = "POST /api/login is the sign-in itself: it cannot wait for a ses
 # open; closing it is a contract change). The session-check pass therefore runs on
 # the loopback TCP listener, which is checked on every platform, and the private-only
 # rows are held only to the launch credential and the Origin.
-NOT_SESSION_CHECKED = "the private socket of a signed-in Console without an offline cache: #759"
 
 
 def call(name, *args, **kwargs):
@@ -99,7 +110,9 @@ def task(action, body=None):
     )
 
 
-# Bodies are the ones docs/modules/client-console.md documents for each route.
+# Each body is one the route accepts: the shape docs/modules/client-console.md gives
+# where it gives one, otherwise the fields the handler validates (the share token
+# and the retention policy digest have no example value in that document).
 # Rows run in this order; the last three end or stop the Console they run on.
 ROUTES = (
     Route(
@@ -300,42 +313,83 @@ class Observed:
             self.problems.setdefault(check, []).append(message)
 
 
-async def post(client, row, *, headers=None, path=None):
-    """Send the row's documented request; a handler that raises answers nothing."""
-    request = {"params": row.query, "headers": {**row.headers, **(headers or {})}}
+async def post(client, row, credentials):
+    """Send the row's documented request with exactly these credential headers.
+
+    The clients carry no default headers, so a header left out of `credentials`
+    is absent on the wire. A handler that raises answers nothing.
+    """
+    request = {"params": row.query, "headers": {**row.headers, **credentials}}
     if row.body is not None:
         request["json"] = row.body
     try:
-        response = await client.post(path or row.path, **request)
+        response = await client.post(row.path, **request)
         return response.status_code, response.json()
     except (httpx.HTTPError, ValueError) as error:
         return None, f"no answer ({type(error).__name__})"
 
 
-async def discover(listeners, observed):
-    """Ask the running Console which candidate paths it serves for POST."""
+async def discover(listeners, credentials, calls, observed, *, harmless=()):
+    """Ask a running Console which candidate paths it serves for POST."""
     texts, observed.groups = console_constants()
     words = sorted(text for text in texts if re.fullmatch(r"[a-z][a-z0-9-]*", text))
-    candidates = {text: text for text in texts if text.startswith("/api/")}
+    candidates = {}
     for word in words:
+        candidates[f"/api/{word}"] = f"/api/{word}"
         candidates[f"/api/{word}/{TASK}"] = f"/api/{word}{ID}"
         candidates[f"/api/{word}/{TASK}/probe"] = f"/api/{word}{ID}{ID}"
+    candidates.update({text: text for text in texts if text.startswith("/api/")})
     limit = asyncio.Semaphore(16)
+    routed = []
 
     async def probe(name, client, path):
         # A JSON array is no route's body, so a served route answers 400 before it
         # reaches anything, and only an unknown path answers 404.
         async with limit:
             try:
-                status = (await client.post(path, json=[])).status_code
+                status = (await client.post(path, json=[], headers=credentials)).status_code
             except httpx.HTTPError:
                 status = None  # the handler raised: the path is routed, so it needs a row
         if status != 404:
             observed.served.setdefault(candidates[path], set()).add(name)
+            routed.append((name, client, path))
 
     await asyncio.gather(*(
         probe(name, client, path) for name, client in listeners.items() for path in candidates
     ))
+    reached = [name for name in names(calls) if name not in harmless]
+    calls.clear()
+    if reached:
+        # Ask again one at a time, so the failure names the path that made the call.
+        reached = []
+        for name, client, path in sorted(routed, key=lambda item: (item[0], item[2])):
+            await client.post(path, json=[], headers=credentials)
+            made = [made for made in names(calls) if made not in harmless]
+            if made:
+                reached.append(f"POST {path} on the {name} listener made {made}")
+            calls.clear()
+    observed.expect(
+        "discovery", not reached,
+        "a discovery probe must be refused before any call, but " + "; ".join(reached or ["one was not"]),
+    )
+
+
+def refusals(base, secret):
+    """Every way a request can lack the launch credential or the exact Origin.
+
+    Each is sent for every row on every listener: the handler checks both in one
+    place today, but only driving every route shows that no route is let past it.
+    """
+    port = int(base.rsplit(":", 1)[1])
+    bearer, origin = {"Authorization": "Bearer " + secret}, {"Origin": base}
+    unauthorized, forbidden = (401, {"state": "unauthorized"}), (403, {"state": "forbidden"})
+    return (
+        ("no Authorization header", unauthorized, origin),
+        ("another bearer value", unauthorized, {"Authorization": "Bearer " + "x" * len(secret), **origin}),
+        ("no Origin header", forbidden, bearer),
+        ("a foreign Origin", forbidden, {**bearer, "Origin": "https://example.com"}),
+        ("another loopback port as Origin", forbidden, {**bearer, "Origin": f"http://127.0.0.1:{port ^ 1}"}),
+    )
 
 
 def route_of(row, served):
@@ -378,33 +432,23 @@ async def drive_full_console(directory, observed):
                     base_url=base, transport=httpx.AsyncHTTPTransport(uds=socket), timeout=10,
                 )
             try:
-                for client in listeners.values():
-                    client.headers.update(credentials)
-                await discover(listeners, observed)
-                observed.expect(
-                    "discovery", all(name == "cache.forget" for name in names(calls)),
-                    f"a discovery probe made {names(calls)}: a probe must be refused before any reader call",
-                )
-                calls.clear()
+                # Forgetting the offline grant asks no reader and takes no body.
+                await discover(listeners, credentials, calls, observed, harmless=("cache.forget",))
 
                 for name, client in listeners.items():
                     for row in ROUTES:
-                        for missing, refusal, headers in (
-                            ("the launch credential", (401, {"state": "unauthorized"}), {"Authorization": ""}),
-                            ("its Origin", (403, {"state": "forbidden"}), {"Origin": ""}),
-                            ("the Console's Origin", (403, {"state": "forbidden"}), {"Origin": "https://example.com"}),
-                        ):
-                            answer = await post(client, row, headers=headers)
+                        for sent, refusal, headers in refusals(base, secret):
+                            answer = await post(client, row, headers)
                             observed.expect(
                                 "credentials", answer == refusal and not calls,
-                                f"POST {row.path} on the {name} listener without {missing} answered {answer} "
+                                f"POST {row.path} on the {name} listener with {sent} answered {answer} "
                                 f"and made {names(calls)}; expected {refusal} and no call",
                             )
                             calls.clear()
 
                 for row in ROUTES:
                     if row.private_only:
-                        answer = await post(listeners["loopback"], row)
+                        answer = await post(listeners["loopback"], row, credentials)
                         observed.expect(
                             "private-only", answer == (404, {"state": "not_found"}) and not calls,
                             f"POST {row.path} is private-only but the loopback listener answered {answer} "
@@ -414,9 +458,14 @@ async def drive_full_console(directory, observed):
                     if row.signs_in or (row.private_only and "private" not in listeners):
                         continue
                     name = "private" if row.private_only else "loopback"
-                    answer = await post(listeners[name], row)
+                    answer = await post(listeners[name], row, credentials)
                     if answer[0] == 200 and "finish_update" in names(row.reaches):
-                        await asyncio.wait_for(updated.wait(), 5)
+                        # The hook runs after the answer. A hook that never runs is
+                        # reported below like any other missing call.
+                        try:
+                            await asyncio.wait_for(updated.wait(), 1)
+                        except TimeoutError:
+                            pass
                     observed.expect(
                         "handler", answer == (200, row.expected_answer) and calls == list(row.reaches),
                         f"POST {row.path} with its documented request {row.query or ''} {row.body or ''} on the "
@@ -444,21 +493,23 @@ async def drive_signed_in_console(observed):
     async with serve_console(None, sign_in=sign_in) as url:
         base, secret = url.split("/#")
         credentials = {"Authorization": "Bearer " + secret, "Origin": base}
-        async with httpx.AsyncClient(base_url=base, trust_env=False, timeout=10, headers=credentials) as client:
+        async with httpx.AsyncClient(base_url=base, trust_env=False, timeout=10) as client:
             login = next(row for row in ROUTES if row.signs_in)
-            answer = await post(client, login)
+            answer = await post(client, login, credentials)
             observed.expect(
                 "handler", answer == (200, login.expected_answer) and calls == list(login.reaches),
                 f"POST {login.path} with its documented request {login.body} answered {answer} and made "
                 f"{calls}; expected (200, {login.expected_answer}) and exactly {list(login.reaches)}",
             )
             calls.clear()
+            # A route that only an account-based Console serves is found here.
+            await discover({"signed-in loopback": client}, credentials, calls, observed)
             checked = [row for row in ROUTES if not row.private_only]
 
             reader.answer = OSError("the Server is unreachable")
             for row in checked:
                 before = reader.checks
-                answer = await post(client, row)
+                answer = await post(client, row, credentials)
                 asked = reader.checks - before
                 if row.unchecked:
                     observed.expect(
@@ -479,7 +530,7 @@ async def drive_signed_in_console(observed):
             for row in checked:
                 if row.unchecked:
                     continue
-                answer = await post(client, row)
+                answer = await post(client, row, credentials)
                 observed.expect(
                     "session", answer == (409, signed_out) and not calls,
                     f"POST {row.path} with a revoked account session answered {answer} and made "
@@ -559,13 +610,13 @@ def test_private_only_routes_answer_404_on_the_loopback_listener(observed):
 
 def test_every_route_refuses_a_request_without_the_launch_credential_or_the_origin(observed):
     report(observed, "credentials")
-    assert observed.driven["credentials"] == 3 * len(ROUTES) * (2 if HAS_PRIVATE_LISTENER else 1)
+    assert observed.driven["credentials"] == 5 * len(ROUTES) * (2 if HAS_PRIVATE_LISTENER else 1)
 
 
 def test_every_loopback_write_waits_for_its_own_account_session_check(observed):
     """client-console.md: on a checked listener every write gets its own check.
 
-    Scope: the loopback listener. See NOT_SESSION_CHECKED for the private socket.
+    Scope: the loopback listener. The private socket is #759; see the note near the top of this file.
     """
     report(observed, "session")
     unchecked = [row.path for row in ROUTES if row.unchecked]
