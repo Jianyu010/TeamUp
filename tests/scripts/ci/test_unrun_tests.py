@@ -541,18 +541,50 @@ def test_the_local_full_check_on_windows_runs_what_the_windows_unit_job_runs():
     linux = check.commands(True, "linux")
     windows = check.commands(True, "win32")
     assert linux == check.commands(True, "darwin")
-    assert [len(linux), linux[:3], linux[4:]] == [len(windows), windows[:3], windows[4:]]
+    assert linux[:3] == windows[:3]
     assert [arg for arg in windows[3] if arg.startswith("tests/")] == [
         "tests/server", "tests/client/shared", "tests/scripts/ci", *check.WINDOWS_OPS,
     ]
-    # The listed exclusions in those files are deselected, as the Windows job does.
+
+
+def test_the_local_full_check_leaves_out_the_listed_exclusions_on_windows_only():
+    """Each suite of check --full does, as each Windows job does (#876)."""
+    workflow = (ROOT / ".github/workflows/pr.yml").read_text(encoding="utf-8")
+    jobs = [run for run in unrun_tests.runs(workflow) if run.excluding]
     policy = json.loads((ROOT / ".github/ci/policy.json").read_text(encoding="utf-8"))
-    listed = [
-        f"--deselect={node}"
-        for node in policy["windows_exclusions"]["pytest"]
-        if node.split("::")[0] in check.WINDOWS_OPS
-    ]
-    assert listed and [arg for arg in windows[3] if arg.startswith("--deselect=")] == listed
+    files = {node.split("::", 1)[0] for node in policy["windows_exclusions"]["pytest"]}
+    # The list also names files that no Windows job runs, for the coverage check.
+    excluded = {file for file in files if any(run.covers(file) for run in jobs)}
+    assert excluded
+
+    def suites(platform: str) -> list[unrun_tests.Run]:
+        return [unrun_tests.Run(unrun_tests.PYTHON, [
+            arg for arg in args if arg.startswith("tests/")
+        ], excluding="scripts.ci.windows_pytest" in args)
+            for args in check.commands(True, platform)[3:]]
+
+    windows = suites("win32")
+    assert all(run.excluding for run in windows)
+    assert excluded == {file for file in files if any(run.covers(file) for run in windows)}
+    assert not any(run.excluding for run in (*suites("linux"), *suites("darwin")))
+
+
+def test_a_suite_of_the_local_check_does_not_collect_a_listed_exclusion_on_windows():
+    policy = json.loads((ROOT / ".github/ci/policy.json").read_text(encoding="utf-8"))
+    listed = {
+        node for node in policy["windows_exclusions"]["pytest"]
+        if node.startswith("tests/contract/")
+    }
+    (args,) = [args for args in check.commands(True, "win32") if "tests/contract" in args]
+    result = subprocess.run(
+        [sys.executable, "-m", *args, "--collect-only", "-p", "no:cacheprovider"],
+        cwd=ROOT, capture_output=True, text=True, encoding="utf-8", check=False,
+    )
+    assert result.returncode == 0, result.stdout[-2000:] + result.stderr[-2000:]
+    collected = {line for line in result.stdout.splitlines() if "::" in line}
+    assert listed and not listed & collected
+    # Other tests of the same files are still there.
+    assert {node.split("::")[0] for node in listed} <= {node.split("::")[0] for node in collected}
 
 
 def test_the_answer_does_not_depend_on_line_endings_or_the_platform(tmp_path, monkeypatch):
@@ -683,18 +715,6 @@ def test_a_variable_is_read_only_from_the_commands_that_list_files(tmp_path):
     )
     run = ["tests/web/a.test.cjs", "tests/dash/b.test.cjs", "tests/listed/c.test.cjs"]
     assert _problems(tmp_path, [*run, *unrun], workflow) == _unrun(unrun)
-
-
-def test_the_local_check_passes_each_deselected_node_as_one_argument(tmp_path, monkeypatch):
-    node = f"{check.WINDOWS_OPS[0]}::test_a[one two ; three]"
-    _file(tmp_path, ".github/ci/policy.json", json.dumps(
-        {"windows_exclusions": {"pytest": {node: "no-equivalent: x", "tests/other.py::t": "x"}}}
-    ))
-    monkeypatch.setattr(check, "ROOT", tmp_path)
-    assert check.commands(True, "win32")[3] == [
-        "pytest", "-q", "-m", "not macos", "tests/server", "tests/client/shared",
-        "tests/scripts/ci", *check.WINDOWS_OPS, f"--deselect={node}", "--cov",
-    ]
 
 
 def test_a_trailing_slash_names_the_same_directory(tmp_path):

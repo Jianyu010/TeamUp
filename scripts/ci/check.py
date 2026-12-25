@@ -1,7 +1,6 @@
 """Run the fast contributor checks or add the model-free PR test suites."""
 
 import argparse
-import json
 import os
 import subprocess
 import sys
@@ -19,31 +18,22 @@ WINDOWS_OPS = (
 )
 
 
-def _operations(platform: str) -> list[str]:
-    """The operations and WSL desktop tests, as 3 · Linux UT or 3 · Windows UT runs them."""
-    if platform != "win32":
-        return ["tests/client/windows-wsl", "tests/scripts/ops"]
-    policy = json.loads((ROOT / ".github/ci/policy.json").read_text(encoding="utf-8"))
-    listed = [
-        f"--deselect={node}"
-        for node in policy["windows_exclusions"]["pytest"]
-        if node.split("::", 1)[0] in WINDOWS_OPS
-    ]
-    return [*WINDOWS_OPS, *listed]
-
-
 def commands(full: bool, platform: str = sys.platform) -> list[list[str]]:
     checks = [["ruff", "check", "."], ["mypy"], ["pytest", "-q", "tests/test_boundaries.py"]]
     if full:
+        windows = platform == "win32"
+        operations = WINDOWS_OPS if windows else ("tests/client/windows-wsl", "tests/scripts/ops")
+        # The Windows jobs leave out the listed exclusions with the same plugin.
+        exclusions = ["-p", "scripts.ci.windows_pytest"] if windows else []
         for suite in (
             # The Linux unit jobs in one command, so --cov applies the minimum to all of it.
-            ["tests/server", "tests/client/shared", "tests/scripts/ci", *_operations(platform), "--cov"],
+            ["tests/server", "tests/client/shared", "tests/scripts/ci", *operations, "--cov"],
             ["tests/integration", "tests/plugin/mcp"],
             ["tests/system"],
             ["tests/contract"],
             ["tests/install"],
         ):
-            checks.append(["pytest", "-q", "-m", "not macos", *suite])
+            checks.append(["pytest", "-q", "-m", "not macos", *exclusions, *suite])
     return checks
 
 
