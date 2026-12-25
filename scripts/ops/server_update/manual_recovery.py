@@ -10,7 +10,7 @@ from pathlib import Path
 
 from scripts.ops.snapshot_sqlite import entry_mode
 
-from .host import Host, UpdateConfig, file_digest, fsync_directory
+from .host import Host, UpdateConfig, file_digest, fsync_directory, has_content
 from .worker import Jobs
 
 LOGGER = logging.getLogger(__name__)
@@ -45,10 +45,7 @@ def _present(database: Path, suffixes=("", *_WRITES, "-shm")) -> list[str]:
 
 def _has_writes(database: Path) -> bool:
     """Whether a WAL or a journal holds something that is not in the main file."""
-    return any(
-        _sidecar(database, suffix).lstat().st_size > 0
-        for suffix in _present(database, _WRITES)
-    )
+    return any(has_content(_sidecar(database, suffix)) for suffix in _WRITES)
 
 
 def _equal(first: Path, second: Path, *, ignored=()) -> bool:
@@ -123,6 +120,7 @@ class ManualRecovery:
         self.prepared = self.directory / "restore.sqlite3"
         self.displaced = self.directory / "displaced.sqlite3"
         self.partial = self.directory / "aside.partial"
+        self.fresh = self.directory / "restore.partial.sqlite3"
 
     def run(self, *, apply: bool, keep_live: bool = False) -> None:
         job = self.job
@@ -198,10 +196,14 @@ class ManualRecovery:
         )
         # Until then, the live files are the candidate's only while none of its
         # sidecars was displaced and no other main file has taken the live name.
+        # Without a live main file, nothing shows whose the live sidecars are.
         writes = _has_writes(self.live)
-        moved = bool(_present(self.displaced, _WRITES))
-        foreign = displaced and not in_place and (
-            (live and not same) or (writes and (moved or not live))
+        moved = _has_writes(self.displaced) or any(
+            has_content(_sidecar(self.live, suffix))
+            for suffix in _present(self.displaced, _WRITES)
+        )
+        foreign = not in_place and (
+            (live and displaced and not same) or (writes and (moved or not live))
         )
         return _Files(live, displaced, same, published, in_place, foreign, unsure)
 
@@ -238,9 +240,10 @@ class ManualRecovery:
         return True
 
     def _is_recorded(self, files: _Files) -> bool:
-        # A restore that was not recorded as finished always leaves a displaced file.
+        # A restore that was not recorded as finished leaves a displaced file, unless
+        # its record says that there was none to displace.
         finished = files.displaced or self.job["phase"] == "recovery_ready"
-        return finished and self.host.is_restored_file(self.job)
+        return self.host.is_restored_file(self.job, displaced_nothing=not finished)
 
     def _describe(self, files: _Files) -> None:
         if files.displaced and (
@@ -260,6 +263,8 @@ class ManualRecovery:
         stopped = [self.partial] if entry_mode(self.partial / _MAIN) is not None else []
         for kept in sorted(self.directory.glob("set-aside-*")) + stopped:
             self.report(f"Kept by an earlier run: {kept}")
+        for left in self._temporaries():
+            self.report(f"Unfinished copy of a stopped run; a restore removes it: {left}")
         for left in sorted(self.directory.glob(".teamup-*")):
             self.report(f"Left by a stopped preparation, remove it if none is running: {left}")
 
@@ -277,7 +282,8 @@ class ManualRecovery:
             self.report("The restored database is in place and unchanged.")
         else:
             if files.foreign:
-                self.report(f"Another program wrote to: {self._names(self.live)}")
+                found = "Another program wrote to" if files.live else "Left without a main database"
+                self.report(f"{found}: {self._names(self.live)}")
                 self.report(f"To do: move those files to {self._unused_name()}.")
             self.report("To do: put the verified snapshot in place of the live database.")
             self.report(f"The candidate's writes will then be in {self.displaced}, with its sidecars.")
@@ -295,11 +301,15 @@ class ManualRecovery:
         size = self.snapshot.lstat().st_size
         # The restore tool verifies a copy and publishes a second one.
         peak, left = (0, 0) if self._is_prepared() else (2 * size, size)
-        if files.foreign:
+        if files.foreign and files.live:  # without a live main file they are only moved
             sidecars = _present(self.live, _WRITES)
             peak = max(peak, left + sum(_sidecar(self.live, s).lstat().st_size for s in sidecars))
         need = peak + _SPARE_BYTES
-        free = shutil.disk_usage(self.directory).free
+        removed = [
+            file for path in self._temporaries()
+            for file in (path.iterdir() if path == self.partial else (path,))
+        ]
+        free = shutil.disk_usage(self.directory).free + sum(f.lstat().st_size for f in removed)
         self.report(f"Needs up to {_megabytes(need)} of free space; {_megabytes(free)} are free.")
         if free < need:
             raise ValueError(
@@ -311,6 +321,13 @@ class ManualRecovery:
         return entry_mode(self.prepared) is not None and _is_snapshot(
             self.prepared, self.snapshot
         )
+
+    def _temporaries(self) -> list[Path]:
+        """What stopped runs left and nobody needs: copies whose original is in place."""
+        copies = [self.fresh]
+        if entry_mode(self.partial / _MAIN) is None:
+            copies.append(self.partial)
+        return [path for path in copies if entry_mode(path) is not None]
 
     def _unused_name(self) -> Path:
         paths = (self.directory / f"set-aside-{number}" for number in count(1))
@@ -325,8 +342,14 @@ class ManualRecovery:
         if not files.in_place:
             # A missing prepared database would make a foreign one look restored,
             # so there is a verified one before the live files change.
+            for path in self._temporaries():  # first, because the space check counts on it
+                shutil.rmtree(path) if path == self.partial else os.unlink(path)
             self._prepare()
             if files.foreign:
+                if files.live and not files.displaced:
+                    # Only sidecars were displaced. They keep the main file they belong to.
+                    os.link(self.live, self.displaced)
+                    fsync_directory(self.directory)
                 LOGGER.warning("Live database was written during the recovery; setting it aside")
                 self._set_aside(files)
             elif files.same and not _has_writes(self.live):
@@ -349,11 +372,8 @@ class ManualRecovery:
         if entry_mode(self.prepared) is None:
             self.host.prepare_restored_database(self.job, self.prepared)
             return
-        fresh = self.directory / "restore.partial.sqlite3"
-        if entry_mode(fresh) is not None:
-            os.unlink(fresh)
-        self.host.prepare_restored_database(self.job, fresh)
-        os.replace(fresh, self.prepared)
+        self.host.prepare_restored_database(self.job, self.fresh)
+        os.replace(self.fresh, self.prepared)
         fsync_directory(self.directory)
 
     def _set_aside(self, files: _Files) -> None:
@@ -367,8 +387,6 @@ class ManualRecovery:
             aside.mkdir(mode=0o700)
             self._move_sidecars(aside)
             return
-        if entry_mode(self.partial) is not None:
-            shutil.rmtree(self.partial)  # copies only, because it has no main file
         self.partial.mkdir(mode=0o700)
         try:
             for suffix in _present(self.live, _WRITES):

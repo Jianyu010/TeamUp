@@ -4,12 +4,14 @@ import errno
 import json
 import logging
 import os
+import shutil
 import socket
 import sqlite3
 import subprocess
 import sys
 from contextlib import closing, suppress
 from dataclasses import asdict, replace
+from itertools import count, product
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -96,6 +98,7 @@ class Site:
             "wal": self._crash_with_wal,
             "journal": self._crash_with_journal,
             "closed": self._close_cleanly,
+            "unused": lambda: None,
         }[mode]()
         self.mode = mode
 
@@ -190,8 +193,18 @@ class Site:
 
     def files(self):
         """Every database file and link, with its content and identity."""
-        paths = [*self.live.parent.glob("live.db*"), *self.directory.rglob("*")]
-        return {path: (path.lstat().st_ino, path.read_bytes()) for path in paths if path.is_file()}
+        return self._read([*self.live.parent.glob("live.db*"), *self.directory.rglob("*")])
+
+    def everything(self):
+        """Also the guard, the jobs and whatever else a run may touch."""
+        return self._read([*self.live.parent.glob("live.db*"), *self.state.rglob("*"), self.current])
+
+    @staticmethod
+    def _read(paths):
+        return {
+            path: (path.lstat().st_ino, os.readlink(path) if path.is_symlink() else path.read_bytes())
+            for path in paths if path.is_symlink() or path.is_file()
+        }
 
     def sets(self):
         """The sets that hold writes, without the snapshot and its copies."""
@@ -232,6 +245,17 @@ def _publish_raises(monkeypatch, site, error, *, blocked=None):
         if Path(target) == site.live or source == blocked:
             raise error
         return real(source, target, **options)
+
+    monkeypatch.setattr(os, "replace", change)
+
+
+def _publish_raises_after(monkeypatch, site):
+    real = os.replace
+
+    def change(source, target, **options):
+        real(source, target, **options)
+        if Path(target) == site.live:
+            raise Interrupted
 
     monkeypatch.setattr(os, "replace", change)
 
@@ -311,6 +335,8 @@ def _assert_recovered(site, state):
     assert _records(site.live) == ["before"]
     assert [path.name for path in site.live.parent.glob("live.db*")] == ["live.db"]
     assert _records(site.displaced) == ["before", "candidate"]
+    record = (site.directory / "restored-file").read_text()
+    assert record == f"{site.live.stat().st_ino}\n"  # without "displaced-nothing"
     others = {
         name: rows
         for name, rows in site.sets().items()
@@ -358,9 +384,9 @@ def test_a_stop_after_any_change_can_be_repeated(every_case, monkeypatch, failed
                 assert ["before", "candidate"] in site.sets().values()
                 site.recover()
                 _assert_recovered(site, state)
-                before = site.files()
+                before = site.everything()
                 site.recover()
-                assert site.files() == before
+                assert site.everything() == before
             except BaseException as error:
                 error.add_note(f"stop after change {step} of {total}")
                 raise
@@ -443,12 +469,12 @@ def test_a_look_at_the_state_changes_nothing(every_case, monkeypatch, failed_loo
     def check(folder, mode, state):
         site = Site(folder, mode)
         _fail_the_recovery(site, monkeypatch, failed_look, state)
-        before, job, guard = site.files(), site.saved(), site.guard.exists()
+        before = site.everything()
         with monkeypatch.context() as patch:
             for name in ("replace", "link", "unlink", "rename", "mkdir"):
                 patch.setattr(os, name, _fail(AssertionError("changed")))
             output = site.recover(apply=False)
-        assert (site.files(), site.saved(), site.guard.exists()) == (before, job, guard)
+        assert site.everything() == before
         assert "Nothing was changed" in output
         displaced = state not in ("failed look", "failed prepare", "failed link", "failed move")
         holder = site.displaced if displaced else site.live
@@ -546,7 +572,7 @@ def test_a_failed_look_is_refused_before_any_change(every_case, monkeypatch, fai
     def check(folder, state, place, error):
         site = Site(folder)
         _fail_the_recovery(site, monkeypatch, failed_look, state)
-        before, job = site.files(), site.saved()
+        before = site.everything()
         blocked = {
             "prepared": site.directory / "restore.sqlite3",
             "guard": site.guard,
@@ -560,7 +586,7 @@ def test_a_failed_look_is_refused_before_any_change(every_case, monkeypatch, fai
             with pytest.raises(OSError, match="injected"):
                 site.recover(apply=apply)
         monkeypatch.undo()
-        assert (site.files(), site.saved()) == (before, job)
+        assert site.everything() == before
         site.close()
 
     every_case(
@@ -734,11 +760,11 @@ def test_what_the_command_refuses(every_case, monkeypatch, failed_look):
             site.guard.write_text("another job\n")
             message = "different deployment"
         worker.jobs.save(job)
-        before = site.files()
+        before = site.everything()
         for apply in (False, True):
             with pytest.raises(ValueError, match=message):
                 site.recover(apply=apply)
-        assert (site.files(), site.saved()) == (before, job)
+        assert site.everything() == before
 
     every_case(
         check,
@@ -789,11 +815,11 @@ def test_a_record_that_does_not_fit_is_refused(every_case, monkeypatch, failed_l
         if phase == "recovery_ready":
             site.worker().host.switch(site.previous.resolve())
         (site.directory / "restored-file").write_text(f"{site.live.stat().st_ino}\n")
-        before, job = site.files(), site.saved()
+        before = site.everything()
         for options in ({"apply": False}, {}, {"keep_live": True})[: 2 if alone else 3]:
             with pytest.raises(ValueError, match=message):
                 site.recover(**options)
-            assert (site.files(), site.saved()) == (before, job)
+            assert site.everything() == before
         if not alone:  # the way on that the message names
             record = site.directory / "restored-file"
             record.rename(record.with_name("restored-file.old"))
@@ -840,10 +866,10 @@ def test_keeping_the_live_database_is_only_for_a_restored_one(
     def check(folder, state):
         site = Site(folder)
         _fail_the_recovery(site, monkeypatch, failed_look, state)
-        before = site.files()
+        before = site.everything()
         with pytest.raises(ValueError, match="This is another state"):
             site.recover(keep_live=True)
-        assert site.files() == before
+        assert site.everything() == before
         site.close()
 
     every_case(check, count=3, state=("refused", "failed look", "published"))
@@ -869,11 +895,11 @@ def test_the_space_is_checked_before_the_first_change(every_case, monkeypatch, f
         monkeypatch.setattr(
             manual_recovery.shutil, "disk_usage", lambda _: SimpleNamespace(free=free[0])
         )
-        before, job = site.files(), site.saved()
+        before = site.everything()
         for apply in (False, True):
             with pytest.raises(ValueError, match="not enough free space.* needed, .* free"):
                 site.recover(apply=apply)
-            assert (site.files(), site.saved()) == (before, job)
+            assert site.everything() == before
         free[0] = need
         assert "Needs up to 17 MB of free space" in site.recover(apply=False)
         peak = [0]
@@ -906,6 +932,80 @@ def _allocated(site):
         if path.is_file() and not path.is_symlink():
             files[path.stat().st_ino] = path.stat().st_size
     return sum(files.values())
+
+
+def test_the_space_check_after_a_stop_counts_only_what_is_left_to_copy(
+    every_case, monkeypatch, failed_look
+):
+    """Files that only move cost nothing, and an unfinished copy is removed first."""
+
+    def check(folder, left):
+        site = Site(folder)
+        _fail_the_recovery(site, monkeypatch, failed_look, "refused")
+        snapshot = (site.directory / "quiesced.sqlite3").stat().st_size
+        sidecars = Path(f"{site.live}-wal").stat().st_size
+        fresh, partial = (site.directory / name for name in ("restore.partial.sqlite3", "aside.partial"))
+        named, need, credit = [], sidecars, 0
+        if left == "moved main":
+            real_rename = os.rename
+
+            def rename(source, target):
+                real_rename(source, target)
+                raise Interrupted
+
+            with monkeypatch.context() as patch, pytest.raises(Interrupted):
+                patch.setattr(os, "rename", rename)
+                site.recover()
+            assert (partial / "database.sqlite3").exists() and Path(f"{site.live}-wal").exists()
+            need = 0
+        elif left == "no main":
+            for path in (site.live, site.displaced, Path(f"{site.displaced}-wal")):
+                path.unlink()
+            need = 0
+        elif left == "copies":
+            partial.mkdir()
+            (partial / "database.sqlite3-wal").write_bytes(b"x" * sidecars)
+            named, credit = [partial], sidecars
+        else:
+            fresh.write_bytes(b"x" * snapshot)
+            named, credit = [fresh], snapshot
+            if left == "nothing prepared":
+                (site.directory / "restore.sqlite3").unlink()
+                need = max(2 * snapshot, snapshot + sidecars)
+        need += manual_recovery._SPARE_BYTES
+        used, before = _allocated(site), site.everything()
+        free, peak = [need - credit - 1], [0]
+        monkeypatch.setattr(
+            manual_recovery.shutil, "disk_usage", lambda _: SimpleNamespace(free=free[0])
+        )
+        with pytest.raises(ValueError, match="not enough free space"):
+            site.recover()
+        assert site.everything() == before
+        free[0] += 1
+        output = site.recover(apply=False)
+        assert [line for line in site.lines if "Unfinished copy" in line] == [
+            f"Unfinished copy of a stopped run; a restore removes it: {path}" for path in named
+        ], output
+
+        def measured(real):
+            def change(*arguments, **options):
+                peak[0] = max(peak[0], _allocated(site) - used)
+                return real(*arguments, **options)
+
+            return change
+
+        with monkeypatch.context() as patch:
+            for name in ("replace", "link", "unlink", "rename", "fsync"):
+                patch.setattr(os, name, measured(getattr(os, name)))
+            site.recover()
+        assert peak[0] <= free[0]
+        assert _records(site.live) == ["before"]
+        assert not fresh.exists() and not partial.exists()
+        site.close()
+
+    every_case(
+        check, count=5, left=("moved main", "no main", "copies", "unfinished", "nothing prepared")
+    )
 
 
 def test_a_disk_that_fills_up_is_not_left_full(tmp_path, monkeypatch, failed_look):
@@ -943,12 +1043,12 @@ def test_a_damaged_job_is_refused(every_case, monkeypatch, failed_look):
             job = {"empty": {}, "list": [], "relative path": {**job, "candidate": "next"}}[damage]
         with closing(sqlite3.connect(site.state / "jobs.sqlite3")) as connection, connection:
             connection.execute("UPDATE jobs SET details = ?", (json.dumps(job),))
-        before = site.files()
+        before = site.everything()
         message = "no verified snapshot" if damage == "snapshot_digest" else "job is damaged"
         for apply in (False, True):
             with pytest.raises(ValueError, match=message):
                 site.recover(apply=apply)
-        assert site.files() == before
+        assert site.everything() == before
 
     every_case(
         check,
@@ -972,16 +1072,50 @@ def test_missing_databases_are_named(tmp_path, monkeypatch, failed_look):
     assert "displaced database with the candidate's writes is missing" in site.recover()
 
 
+def test_a_restore_that_had_nothing_to_displace_is_recognized(every_case, monkeypatch, failed_look):
+    """The live database was missing. The run stopped after it had put the restored one in place."""
+
+    def check(folder, used, by):
+        site = Site(folder)
+        _fail_the_recovery(site, monkeypatch, failed_look, "failed link")
+        for path in folder.glob("live.db*"):
+            path.unlink()
+        with monkeypatch.context() as patch, pytest.raises(Interrupted):
+            _publish_raises_after(patch, site)
+            if by == "command":
+                site.recover()
+            else:
+                site.worker().host.restore_recovery_snapshot(site.saved())
+        assert site.saved()["phase"] == "recovering"
+        if used:
+            with closing(sqlite3.connect(site.live)) as connection, connection:
+                connection.execute("INSERT INTO records VALUES ('newer')")
+        before = site.files()
+        site.worker().host.restore_recovery_snapshot(site.saved())  # the worker sees it too
+        assert site.files() == before
+        text = site.recover(apply=False)
+        assert ("was used. It stays as it is" in text) == used
+        assert "No record shows" not in text
+        site.recover()
+        assert site.files() == before
+        assert _records(site.live) == ["before", *["newer"] * used]
+
+    every_case(check, count=4, used=(False, True), by=("command", "worker"))
+
+
 def test_a_database_that_the_candidate_never_used_stays(tmp_path, monkeypatch):
-    site = Site(tmp_path)
+    site = Site(tmp_path, "unused")
     worker = site.worker()
     worker.host.switch(site.previous.resolve())
     monkeypatch.setattr(worker.host, "version", lambda: None)
     worker.host.stop = _fail(HostFailure("service_stop_failed"))
     worker.run_pending()
-    before = site.files()
+    Path(site.directory / "quiesced.sqlite3").write_bytes(b"a restore would fail")
+    live = (site.live.stat().st_ino, site.live.read_bytes())
     assert "stays as it is" in site.recover()
-    assert site.files() == before
+    assert (site.live.stat().st_ino, site.live.read_bytes()) == live
+    assert _records(site.live) == ["before"]
+    assert set(site.sets()) == {"live"}
     assert not site.guard.exists()
 
 
@@ -1059,3 +1193,199 @@ def test_log_entries_name_no_path_and_no_content(tmp_path, monkeypatch, failed_l
     assert str(tmp_path) not in caplog.text
     assert "outside" not in caplog.text
     site.close()
+
+
+class Files:
+    """Any combination of files in the live location and in the job directory."""
+
+    def __init__(self, site):
+        self.site = site
+        self.snapshot = (site.directory / "quiesced.sqlite3").read_bytes()
+        self.job = {**site.job, "state": "rollback_failed", "restore_database": True}
+
+    def build(self, case):
+        site = self.site
+        for path in [*site.live.parent.glob("live.db*"), *site.directory.iterdir(), site.guard]:
+            if path.is_dir():
+                shutil.rmtree(path)
+            elif path.name != "quiesced.sqlite3":
+                path.unlink(missing_ok=True)
+        if case["displaced"]:
+            site.displaced.write_bytes(b"displaced main")
+        if case["live"] == "displaced":
+            os.link(site.displaced, site.live)
+        elif case["live"]:
+            site.live.write_bytes({"own": b"live main", "restored": self.snapshot}[case["live"]])
+        for database, where in ((site.live, "live"), (site.displaced, "displaced")):
+            for suffix in ("wal", "journal"):
+                if (size := case[f"{where} {suffix}"]) is not None:
+                    Path(f"{database}-{suffix}").write_bytes(f"{where} {suffix}".encode() * size)
+        if case["shm"]:
+            Path(f"{site.live}-shm").write_bytes(b"shared memory")
+        if case["prepared"]:
+            content = self.snapshot if case["prepared"] == "good" else b"damaged"
+            (site.directory / "restore.sqlite3").write_bytes(content)
+        if case["partial"]:
+            partial = site.directory / "aside.partial"
+            partial.mkdir()
+            if case["live wal"]:
+                (partial / "database.sqlite3-wal").write_bytes(b"live wal")
+            if case["partial"] == "moved":
+                (partial / "database.sqlite3").write_bytes(b"moved main")
+        if case["record"]:
+            number = site.live.stat().st_ino if case["record"] != "other" else 1
+            note = " displaced-nothing" if case["record"] == "alone" else ""
+            (site.directory / "restored-file").write_text(f"{number}{note}\n")
+        site.worker().host.switch(site.candidate.resolve())
+        site.worker().jobs.save({**self.job, "phase": "recovering"})
+
+    def sets(self):
+        """Main file, WAL and journal of every set."""
+        directory = self.site.directory
+        mains = [self.site.live, self.site.displaced, directory / "aside.partial" / "database.sqlite3"]
+        mains += [path / "database.sqlite3" for path in directory.glob("set-aside-*")]
+        found = {
+            main: tuple(
+                path.read_bytes() if path.exists() else None
+                for path in (Path(f"{main}{suffix}") for suffix in ("", "-wal", "-journal"))
+            )
+            for main in mains
+        }
+        return {main: files for main, files in found.items() if files != (None, None, None)}
+
+    def writes(self):
+        return {content for files in self.sets().values() for content in files if content} - {
+            self.snapshot
+        }
+
+    def check_sets(self, case):
+        """Sidecars stand together, and next to a main file, only as they were found."""
+        for main, (database, *sidecars) in self.sets().items():
+            origins = {content.split()[0] for content in sidecars if content}
+            assert len(origins) < 2, f"two sets are mixed in {main}"
+            if main == self.site.live:
+                assert not origins or case["record"] in ("matches", "alone"), "beside the restored one"
+            elif main == self.site.displaced and origins == {b"displaced"} and (
+                case["live"] and case["record"] not in ("matches", "alone")
+            ):
+                assert database is not None, "displaced sidecars lost their main file"
+            if main != self.site.live and origins and database is not None:
+                # One main file belongs to both sets while it has two names, or when only
+                # the sidecars of its set had been displaced.
+                shared = case["live"] == "displaced" or (case["live"] and not case["displaced"])
+                fits = {
+                    b"live": (b"live main", b"moved main", self.snapshot),
+                    b"displaced": (b"displaced main",),
+                }
+                assert shared or database in fits[origins.pop()], f"foreign sidecars in {main}"
+
+
+def _run_to(monkeypatch, files, run, step):
+    """Run it up to a change. No sidecar may stand at the live path when a file gets there."""
+    live, changes = files.site.live, [0]
+
+    def patched(real):
+        def change(source, *target, **options):
+            if target and Path(target[0]) == live:
+                beside = [s for s in SUFFIXES[1:] if Path(f"{live}{s}").exists()]
+                assert not beside, f"published next to {beside}"
+            real(source, *target, **options)
+            changes[0] += 1
+            if changes[0] == step:
+                raise Interrupted
+
+        return change
+
+    with monkeypatch.context() as patch:
+        for name in ("replace", "link", "unlink", "rename"):
+            patch.setattr(os, name, patched(getattr(os, name)))
+        run()
+    return changes[0]
+
+
+def test_no_combination_of_files_mixes_or_loses_a_set(every_case, monkeypatch):
+    """Whatever is found, and wherever a run stops, for the command and for the worker."""
+    others = [
+        {"shm": shm, "prepared": prepared, "partial": partial, "record": record}
+        for shm, prepared, partial, record in product(
+            (False, True), (None, "good", "damaged"), (None, "copies", "moved"),
+            (None, "matches", "alone", "other"),
+        )
+    ]
+    names = ("live", "live wal", "live journal", "displaced", "displaced wal", "displaced journal")
+    sizes = (None, 0, 1)
+    found = [
+        dict(zip(names, values, strict=True)) for values in product(
+            (None, "own", "displaced", "restored"), sizes, sizes, (False, True), sizes, sizes,
+        )
+    ]
+    ended = {}
+
+    def possible(case):
+        return not (
+            case["live"] == "displaced" and not case["displaced"]
+            or case["live"] is None and case["record"] in ("matches", "alone")
+            or case["live"] is not None and case["partial"] == "moved"
+        )
+
+    def check(folder, by):
+        site = Site(folder, "unused")
+        files, number, results = Files(site), count(), ended.setdefault(by, [])
+        stopped = count()  # a stop after every change, for a third of the cases
+
+        def run():
+            if by == "command":
+                site.recover()
+            else:
+                site.worker().host.restore_recovery_snapshot(files.job)
+
+        def attempt(case, step):
+            files.build(case)
+            writes, before = files.writes(), files.sets()
+            try:
+                changes = _run_to(monkeypatch, files, run, step)
+            except ValueError as error:
+                assert files.sets() == before, "changed, and then refused"
+                results.append(str(error))
+                return 0
+            except Interrupted:
+                assert writes <= files.writes(), "lost"
+                try:
+                    _run_to(monkeypatch, files, run, None)
+                except ValueError as error:
+                    assert by == "worker", error
+                    return 0
+                changes = 0
+            assert writes <= files.writes(), "lost"
+            files.check_sets(case)
+            # Without restore.sqlite3, the worker takes a second main file for the restored one.
+            taken = by == "worker" and case["displaced"] and not case["prepared"]
+            assert site.live.read_bytes() == files.snapshot or taken or (
+                case["record"] in ("matches", "alone")
+            )
+            results.append("done")
+            return changes
+
+        for base in found:
+            case = base | others[next(number) * 7 % len(others)]
+            if by == "worker":
+                case |= {"partial": None, "record": None}
+                case |= {"prepared": case["prepared"] and "good"}
+            if not possible(case):
+                case |= {"partial": None, "record": None}
+            if not possible(case):
+                continue
+            try:
+                changes = attempt(case, None)
+                for step in range(1, changes + 1) if next(stopped) % 3 == 0 else ():
+                    attempt(case, step)
+            except BaseException as error:
+                error.add_note(f"{case}")
+                raise
+
+    every_case(check, count=2, by=("command", "worker"))
+    assert ended["command"].count("done") > 1000
+    # Only a live database with the recorded number that is not the restored one is left alone.
+    refusals = {error for error in ended["command"] if error != "done"}
+    assert all("recorded" in error for error in refusals), refusals
+    assert set(ended["worker"]) == {"done", "live database changed during recovery"}

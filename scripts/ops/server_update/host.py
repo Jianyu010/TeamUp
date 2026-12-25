@@ -26,6 +26,7 @@ from . import artifact
 LOGGER = logging.getLogger(__name__)
 _RESTORE_BACKUP = Path(__file__).resolve().parents[1] / "restore_backup.py"
 RESTORED_FILE = "restored-file"
+_DISPLACED_NOTHING = "displaced-nothing"
 _STAGING_ENVIRONMENT = {"PATH": os.defpath}
 
 
@@ -462,23 +463,32 @@ class Host:
         linked = entry_mode(displaced) is not None
         same = live and linked and os.path.samestat(database.lstat(), displaced.lstat())
         # A previous attempt may already have published the restored database.
-        published = live and linked and not same and not prepared
+        published = live and not prepared and not same and (
+            linked or self.is_restored_file(job, displaced_nothing=True)
+        )
         if not prepared and not published:
             self.prepare_restored_database(job, restore)
         # Every look comes before the first change, so that a refusal changes
         # nothing. The main file is linked before a sidecar moves, so that either
         # the live or the displaced set is complete at any time (#844).
         changes = []
-        if live and not linked:
+        if live and not linked and not published:
             changes.append((os.link, database, displaced))
         elif live and not same and not published:
             self._refuse_live("")
+        # Writes that are not the displaced set's own must not join it: it has its own
+        # already, or the live main file that they belong to is gone.
+        closed = linked and not live or any(
+            has_content(Path(f"{displaced}{suffix}")) for suffix in ("-wal", "-journal")
+        )
         for suffix in ("-wal", "-journal", "-shm"):
             source = Path(f"{database}{suffix}")
             target = Path(f"{displaced}{suffix}")
             if entry_mode(source) is None:
                 continue
-            if entry_mode(target) is None and not published:
+            if suffix != "-shm" and closed and has_content(source):
+                self._refuse_live(suffix)
+            elif entry_mode(target) is None and not published:
                 changes.append((os.replace, source, target))
             elif suffix == "-shm" or source.lstat().st_size == 0:
                 # A reader such as the backup leaves these; they hold no writes.
@@ -488,7 +498,9 @@ class Host:
         for change, *paths in changes:
             change(*paths)
         if not published:
-            _record_file(job_dir / RESTORED_FILE, restore)
+            _record_file(
+                job_dir / RESTORED_FILE, restore, displaced_nothing=not (live or linked)
+            )
             fsync_directory(job_dir)
             fsync_directory(database.parent)
             os.replace(restore, database)
@@ -513,13 +525,18 @@ class Host:
             code="snapshot_failed",
         )
 
-    def is_restored_file(self, job: dict) -> bool:
-        """Whether the live database is the file that this job put in place."""
+    def is_restored_file(self, job: dict, *, displaced_nothing: bool = False) -> bool:
+        """Whether the live database is the file that this job put in place.
+
+        With ``displaced_nothing``, only if no main database file was there before.
+        """
         try:
             recorded = (self.config.state_dir / job["job_id"] / RESTORED_FILE).read_text()
-            return recorded == f"{self.config.database.lstat().st_ino}\n"
+            number = self.config.database.lstat().st_ino
         except FileNotFoundError:
             return False
+        alone = f"{number} {_DISPLACED_NOTHING}\n"
+        return recorded == alone or (not displaced_nothing and recorded == f"{number}\n")
 
     @staticmethod
     def _refuse_live(suffix: str) -> None:
@@ -556,10 +573,15 @@ def _publish_symlink(path: Path, target: Path) -> None:
     fsync_directory(path.parent)
 
 
-def _record_file(record: Path, target: Path) -> None:
+def has_content(path: Path) -> bool:
+    return entry_mode(path) is not None and path.lstat().st_size > 0
+
+
+def _record_file(record: Path, target: Path, *, displaced_nothing: bool) -> None:
     """Identify a file before it is published; a torn record matches no file."""
+    note = f" {_DISPLACED_NOTHING}" if displaced_nothing else ""
     with record.open("w") as file:
-        file.write(f"{target.lstat().st_ino}\n")
+        file.write(f"{target.lstat().st_ino}{note}\n")
         file.flush()
         os.fsync(file.fileno())
 
