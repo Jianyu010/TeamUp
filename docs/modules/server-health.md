@@ -115,15 +115,15 @@ The answer needs no sign-in, so it contains that one word and nothing else: no n
 | Sign | `slow` | `stuck` |
 | --- | --- | --- |
 | **A write turn is running** | Through the probe, see below | When this one turn has been running for 30 seconds |
-| **Storage error:** the database is full, locked by another process, read-only, damaged or cannot be read or written | At once | When 30 seconds have passed since the first error, and nothing was committed after it. This needs no further request. |
+| **Storage error:** the database is full, locked by another process, read-only, damaged or cannot be read or written | At once | When 30 seconds have passed since the first error that is not over yet. This needs no further request. |
 | **No room for signed-in requests:** all their [slots](#limits-on-waiting) for reads or for writes are taken | When none of these requests has finished for 1 second | When none has finished for 30 seconds |
 | **The probe waits for a worker thread** | After 1 second | After 30 seconds, even if maintenance still commits |
 | **The probe has a thread, but no result, or it failed** | After 1 second, or at once if it failed | After 30 seconds, if nothing was committed in that time either |
 
 - **No fault of the Server** are answers such as 401, 403, 404, 409 and 422. They do not count as storage errors.
 - **Bad credentials cause no alarm.** Slots that are full of sign-ins or of requests that are not signed in do not count, so a stranger cannot cause one.
-- **Recovery** is automatic. The first commit ends a storage error. A finished request ends the lack of room. The answer can stay `slow` for up to 5 seconds longer, until the next probe.
-- **A full database** is the exception: only the write test below ends this error, because a full database can still commit changes that need no new space.
+- **Recovery** is automatic. Each kind of storage error is remembered by itself, and the first commit ends all of them except a full database. A finished request ends the lack of room. The answer can stay `slow` for up to 5 seconds longer, until the next probe.
+- **A full database** ends only with the write test below, whatever other errors came before or after it, because a full database can still commit changes that need no new space.
 
 **The probe** takes a worker thread like any request, reads from the database, then takes a write turn and locks the database for writing. It releases both without writing anything, so a Server without traffic stays `ok` and the check causes no writes to disk.
 
@@ -131,14 +131,15 @@ The answer needs no sign-in, so it contains that one word and nothing else: no n
 - The probe waits for its write turn as long as it takes, like maintenance.
 - The answer itself needs no worker thread, no database and no slot. It comes within about 1 second, also while the probe is stuck.
 
-**The write test.** After a storage error somebody must write to find out whether it is over. A second maintenance loop does this every 5 seconds, and only while there is an error: it takes 64 KiB of new space in the database, gives it back and commits. Nothing remains in the data. The first test that succeeds can leave the file up to 100 KiB larger, and later writes use that space. A health request never causes such a write.
+**The write test.** After a storage error somebody must write to find out whether it is over. A second maintenance loop does this every 5 seconds, and only while there is an error: it takes 64 KiB of new space in the database, gives it back and commits. It waits at most 0.1 seconds for a lock that another process holds, so it does not keep other writes waiting: not getting the lock is an answer too. Nothing remains in the data. The first test that succeeds can leave the file up to 100 KiB larger, and later writes use that space. A health request never causes such a write.
 
-**The log** gets one line from `teamup_server.health` each time the answer or its reason changes, noticed when somebody asks. It contains no names. Which write turn is stuck is in the [maintenance report](#slow-maintenance-passes).
+**The log** gets one line from `teamup_server.health` when the answer or its reason changes, noticed when somebody asks. The same line comes at most once a minute. If the answer changed to it more often, the next line says how many times. The answer itself is never held back. The lines contain no names. Which write turn is stuck is in the [maintenance report](#slow-maintenance-passes).
 
 ```text
 Health is slow: storage error (SQLITE_FULL)
 Health is stuck: storage error (SQLITE_FULL)
 Health is ok
+Health is slow: no slot for signed-in requests (14 times since the last such line)
 ```
 
 **Not shown:** a maintenance pass that is stuck while it holds no write turn. The answer stays `ok`, because requests are still served. Only the [maintenance report](#slow-maintenance-passes) in the log shows it.
@@ -161,7 +162,7 @@ The check only reports. Do not let it restart the Server: a restart begins unfin
 
 - `probe_storage()` reads, then takes a write turn and SQLite's write lock, and writes nothing. It returns nothing and raises when any of that fails. It can wait as long as another write holds the turn; a stop ends that wait.
 - `seconds_since_commit()` returns the seconds since a write was last committed, or `None` if none was. A turn that failed or wrote nothing does not count.
-- `storage_error()` returns SQLite's name of the first storage error that no commit has followed, and the seconds since then, or `None`. The name is `storage_closed` if the storage guard has closed the storage.
+- `storage_error()` returns SQLite's name of the oldest storage error that is not over yet, and the seconds since then, or `None`. The name is `storage_closed` if the storage guard has closed the storage.
 - `retry_storage()` runs the write test if there is a storage error and does nothing otherwise. It always returns `False`, so it can be scheduled like a maintenance pass, and logs no error, because the health check reports it.
 
 `write_turn()`, `seconds_since_commit()` and `storage_error()` never wait.
