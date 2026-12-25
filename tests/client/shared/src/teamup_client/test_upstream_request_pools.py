@@ -14,6 +14,16 @@ LIMIT = _upstream.POOL_CONNECTIONS
 MESSAGES = "/rooms/00000000-0000-4000-8000-000000000001/messages"
 
 
+@pytest.fixture(autouse=True)
+def no_idle_expiry(monkeypatch):
+    """The contract lets the Client replace a connection that was idle for over 2 s.
+
+    A stalled machine reaches that at any point, so these tests rule it out: every extra
+    connection is a missed reuse. tests/contract/test_idle_connection_limits.py holds the 2 s.
+    """
+    monkeypatch.setattr(_upstream, "IDLE_REUSE_SECONDS", 3600)
+
+
 class LocalServer:
     """Real sockets, because the limit lives in the Client's own connection pools."""
 
@@ -89,7 +99,7 @@ class HeldClock:
             await asyncio.sleep(0)
 
 
-async def burst(upstream, path, count):
+async def burst(local, upstream, path, count):
     """Send requests together. If one fails, end the others before the pools close.
 
     A request that is still connecting when its pool closes keeps its connection open, and
@@ -97,14 +107,24 @@ async def burst(upstream, path, count):
     """
     async with asyncio.TaskGroup() as group:
         tasks = [group.create_task(upstream.request("GET", path, "token")) for _ in range(count)]
+        await until(local, lambda: all(task.done() for task in tasks))
     return [task.result() for task in tasks]
 
 
-async def until(ready):
-    give_up = time.monotonic() + 20  # Real time, because a test may hold the loop's clock.
+async def until(local, ready):
+    """Wait for ``ready``, and fail after 20 s in which the server got no new request.
+
+    This is real time, because the loop's clock may be held. One step of the loop counts
+    for at most 0.1 s, so a stall of any length cannot use the 20 s up.
+    """
+    arrived, stuck, last = len(local.paths), 0.0, time.monotonic()
     while not ready():
-        assert time.monotonic() < give_up, "The requests never got this far"
         await asyncio.sleep(0)
+        now = time.monotonic()
+        stuck, last = stuck + min(now - last, 0.1), now
+        if len(local.paths) != arrived:
+            arrived, stuck = len(local.paths), 0.0
+        assert stuck < 20, f"No new request after {arrived}, and the test still waits"
 
 
 def test_a_stuck_pool_answers_before_the_shortest_caller_gives_up():
@@ -121,7 +141,7 @@ def test_a_moving_queue_is_not_cut_off_at_the_wait_limit():
                 group.create_task(upstream.request("GET", "/rooms", "token"))
             # The last requests wait through seven turns, 2.8 times the limit in total.
             for turn in range(1, 9):
-                await until(lambda turn=turn: len(local.paths) >= turn * LIMIT)
+                await until(local, lambda turn=turn: len(local.paths) >= turn * LIMIT)
                 await clock.advance(0.4 * _upstream.POOL_WAIT_SECONDS)
                 local.answer_held()
         assert len(local.paths) == 8 * LIMIT
@@ -129,18 +149,15 @@ def test_a_moving_queue_is_not_cut_off_at_the_wait_limit():
     asyncio.run(scenario())
 
 
-def test_a_burst_on_one_pool_reuses_its_connections(monkeypatch):
-    # The contract lets a connection idle for over 2 s be replaced, however often the test
-    # machine stalls that long. Rule that out, so every extra connection is a missed reuse.
-    monkeypatch.setattr(_upstream, "IDLE_REUSE_SECONDS", 3600)
-
+def test_a_burst_on_one_pool_reuses_its_connections():
     async def scenario():
         count = 3 * LIMIT
         async with connected() as (local, upstream):
+            HeldClock(local)
             local.release.set()
             for _ in range(4):
                 # One token, so every request lands on the same pool.
-                assert await burst(upstream, "/rooms", count) == [{"ok": True}] * count
+                assert await burst(local, upstream, "/rooms", count) == [{"ok": True}] * count
         assert local.opened <= LIMIT, f"{local.opened} connections for {4 * count} requests"
 
     asyncio.run(scenario())
@@ -166,7 +183,7 @@ def test_a_request_that_never_gets_a_connection_was_not_sent(
             clock = HeldClock(local)
             for _ in range(LIMIT):
                 group.create_task(upstream.request("GET", "/held", "token"))
-            await until(lambda: len(local.paths) == LIMIT)
+            await until(local, lambda: len(local.paths) == LIMIT)
             late = group.create_task(refused(upstream))
             await clock.advance(_upstream.POOL_WAIT_SECONDS)
             assert late.done(), "The request still waits after the limit"
@@ -181,17 +198,17 @@ def test_a_request_that_never_gets_a_connection_was_not_sent(
 def test_cancelled_requests_free_their_connections():
     async def scenario():
         async with connected() as (local, upstream):
-            tasks = [
-                asyncio.create_task(upstream.request("GET", "/held", "token"))
-                for _ in range(2 * LIMIT)
-            ]
-            await until(lambda: len(local.paths) == LIMIT)
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            HeldClock(local)
+            async with asyncio.TaskGroup() as group:
+                tasks = [
+                    group.create_task(upstream.request("GET", "/held", "token"))
+                    for _ in range(2 * LIMIT)
+                ]
+                await until(local, lambda: len(local.paths) == LIMIT)
+                for task in tasks:
+                    task.cancel()
             local.release.set()
-            async with asyncio.timeout(20):
-                await burst(upstream, "/after", 2 * LIMIT)
+            await burst(local, upstream, "/after", 2 * LIMIT)
         assert local.paths.count("/v1/after") == 2 * LIMIT
 
     asyncio.run(scenario())
