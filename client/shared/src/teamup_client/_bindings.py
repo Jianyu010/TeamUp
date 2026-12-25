@@ -119,10 +119,40 @@ class Session:
     workers: list = field(default_factory=list)
     pending_bind: tuple[str, str] | None = field(default=None, repr=False)
     reconcile_hold: bool = False
+    # The stored credential belongs to another Server address, so it is not here (#854).
+    withheld: bool = False
 
     @property
     def identity(self) -> tuple[str, str]:
         return self.binding.harness_instance_id, self.binding.session_key
+
+
+def server_addresses(config) -> tuple[str, str, tuple[str, ...]]:
+    """The profile, the address credentials belong to, and other names of that address."""
+    server_socket = getattr(config, "server_socket", None)
+    managed = getattr(config, "managed_ssh", None) is not None
+    profile = (
+        config.remember_scope
+        if managed
+        else hashlib.sha256(f"{config.server_url}\0{server_socket or ''}".encode()).hexdigest()
+    )
+    # Managed SSH also derives its profile from secure_private, which names no Server.
+    aliases = (
+        (replace(config, secure_private=not config.secure_private).remember_scope,)
+        if managed
+        else ()
+    )
+    return profile, config.server_url if server_socket is None else profile, aliases
+
+
+def move_server(notices, config, source: str) -> int:
+    """Apply the owner's statement that ``source`` and the configured address are one Server."""
+    return notices.move_server(
+        source,
+        server_addresses(config)[1],
+        [BindingManager._session_binding(row) for row in notices.sessions()],
+        config.bindings,
+    )
 
 
 PreUnbindHook = Callable[[WakeTarget], Awaitable[None]]
@@ -155,16 +185,7 @@ class BindingManager:
         self.account_owner: str | None = None
         self.registration_token = config.account_token or config.enrollment_key
         self.owner_key = owner_key(config)
-        server_socket = getattr(config, "server_socket", None)
-        profile = f"{self.server_url}\0{server_socket or ''}"
-        self.server_profile = (
-            config.remember_scope
-            if getattr(config, "managed_ssh", None) is not None
-            else hashlib.sha256(profile.encode()).hexdigest()
-        )
-        self.state_profile = (
-            self.server_url if server_socket is None else self.server_profile
-        )
+        self.server_profile, self.state_profile, self._server_aliases = server_addresses(config)
         self._upstream = upstream
         self._notices = notices
         self._dsh_state = getattr(config, "dsh_state", None)
@@ -259,6 +280,13 @@ class BindingManager:
             elif row["state"] == "pending":
                 pending_sessions.add(identity)
         self._end_removed_approvals(removed)
+        if withheld := sum(session.withheld for session in self.sessions.values()):
+            logging.getLogger(__name__).warning(
+                "%d agent session(s) hold a credential for another Server address, so it is "
+                "not sent to this one. If this is the same Server at a new address, stop the "
+                "Client and run teamup-client server-moved.",
+                withheld,
+            )
         for identity, (kind, address) in notices.session_leases().items():
             if kind not in PERSISTED_LEASE_KINDS or not (
                 identity in self.sessions or identity in pending_sessions
@@ -319,8 +347,19 @@ class BindingManager:
     def _record_profile(self, identity: tuple[str, str]) -> str:
         return self._static_record_profiles.get(identity, self.state_profile)
 
+    def _own_credential(self, binding: Binding) -> str | None:
+        """The session's own credential, or None when it belongs to another address."""
+        identity = (binding.harness_instance_id, binding.session_key)
+        return self._notices.use_credential(
+            binding,
+            self.state_profile,
+            aliases=self._server_aliases,
+            configured=self.is_static(identity),
+        )
+
     def _load_session(self, binding: Binding, saved: dict | None = None) -> Session:
         """The session as the Client's records have it, without putting it in use."""
+        withheld = False
         if saved is not None and saved.get("member_token"):
             binding = Binding(
                 binding_key=binding.binding_key,
@@ -330,6 +369,10 @@ class BindingManager:
                 codex_install=binding.codex_install,
                 harness=binding.harness,
             )
+        elif self._own_credential(binding) is None:
+            # The session never holds the stored credential, so nothing can send it.
+            withheld = True
+            binding = replace(binding, member_token=secrets.token_urlsafe(32))
         scope = (
             saved["scope"]
             if saved is not None and saved.get("scope")
@@ -340,10 +383,10 @@ class BindingManager:
             None,
             None,
         )
-        unbound = False
+        unbound = withheld
         displaced_info = None
         epoch = 1
-        wake_connected = True
+        wake_connected = not withheld
         if saved is not None:
             epoch = int(saved.get("binding_epoch") or 1)
             wake_connected = bool(saved.get("wake_connected", True))
@@ -383,6 +426,7 @@ class BindingManager:
                 ),
                 (binding.harness_instance_id, binding.session_key),
             ),
+            withheld=withheld,
         )
 
     def _add_session(self, binding: Binding, saved: dict | None = None) -> Session:
@@ -464,7 +508,21 @@ class BindingManager:
         )
 
     @staticmethod
-    def unbound_error() -> ClientError:
+    def unbound_error(session: Session) -> ClientError:
+        if session.withheld:
+            # Only a static binding has a key of its own, and it cannot register anew.
+            join = (
+                "a static binding needs its owner to join this Server"
+                if session.binding.binding_key
+                else "to join this Server as a new member, call teamup_register"
+            )
+            return ClientError(
+                "binding_unbound",
+                "This session's TeamUp credential belongs to another Server address, so the "
+                f"Client did not send it to this one; {join}. If this is the same Server at a "
+                "new address, stop and ask the owner to stop the Client and run: "
+                "teamup-client server-moved --config <path>",
+            )
         return ClientError(
             "binding_unbound",
             "This session has no active TeamUp member binding. Call "
@@ -503,7 +561,7 @@ class BindingManager:
         if session.displaced_info is not None:
             raise self.displaced_error(session.displaced_info)
         if session.unbound:
-            raise self.unbound_error()
+            raise self.unbound_error(session)
         if session.inconsistent:
             raise self.member_changed_error()
         if not session.identity_ready.is_set() or (
@@ -604,7 +662,7 @@ class BindingManager:
         if session.displaced_info is not None:
             raise self.displaced_error(session.displaced_info)
         if session.unbound:
-            raise self.unbound_error()
+            raise self.unbound_error(session)
         if revision != session.revision:
             raise unavailable()
         if owner_id is not None:
@@ -677,7 +735,7 @@ class BindingManager:
         if session.displaced_info is not None:
             return self.displaced_error(session.displaced_info)
         if session.unbound:
-            return self.unbound_error()
+            return self.unbound_error(session)
         binding = session.binding
         try:
             info = await self._upstream.request(
@@ -711,7 +769,7 @@ class BindingManager:
             raise unavailable()
         if kind == "released":
             self._apply_local_unbound(session, member_id.lower(), epoch)
-            return self.unbound_error()
+            return self.unbound_error(session)
         self._apply_local_displacement(session, info)
         assert session.displaced_info is not None
         return self.displaced_error(session.displaced_info)
@@ -820,7 +878,7 @@ class BindingManager:
         if session.displaced_info is not None:
             raise self.displaced_error(session.displaced_info)
         if session.unbound:
-            raise self.unbound_error()
+            raise self.unbound_error(session)
         binding = session.binding
         try:
             profile = await self._upstream.request(
@@ -1109,7 +1167,8 @@ class BindingManager:
         if row is None:
             state = "approved" if install.auto_approve else "pending"
             row = self._notices.add_session(
-                *identity, secrets.token_urlsafe(32), state, session_ref["kind"]
+                *identity, secrets.token_urlsafe(32), state, session_ref["kind"],
+                server_url=self.state_profile,
             )
             if row["state"] == "pending":
                 await self._notifier.show(
@@ -1427,7 +1486,7 @@ class BindingManager:
         if not session.unbound:
             return
         if self.is_static(session.identity):
-            raise self.unbound_error()
+            raise self.unbound_error(session)
         fresh_token = secrets.token_urlsafe(32)
         updated_binding = Binding(
             binding_key=session.binding.binding_key,
@@ -1441,7 +1500,7 @@ class BindingManager:
         session.scope = binding_scope(self.state_profile, updated_binding)
         session.member_id = None
         session.owner_id = None
-        session.unbound = False
+        session.unbound = session.withheld = False
         session.displaced_info = None
         session.wake_connected = True
         session.binding_epoch = 1
@@ -1734,7 +1793,7 @@ class BindingManager:
             return confirmed
         session.binding, session.scope = binding, scope
         session.identity_ready.clear()
-        session.unbound = False
+        session.unbound = session.withheld = False
         session.displaced_info = None
         session.member_id = session.owner_id = session.retirement_generation = None
         session.inconsistent = False
@@ -1780,7 +1839,7 @@ class BindingManager:
                 await self.read_member(session, sync_retirement)
             except ClientError as exc:
                 if exc.code == "not_registered":
-                    raise self.unbound_error() from None
+                    raise self.unbound_error(session) from None
                 raise
             self.require_binding(session)
             member_id = session.member_id
@@ -1841,7 +1900,7 @@ class BindingManager:
                 if recovered is None and session.pending_bind is None:
                     if session.displaced_info is not None:
                         raise self.displaced_error(session.displaced_info)
-                    raise self.unbound_error()
+                    raise self.unbound_error(session)
             if (
                 session.pending_bind is not None
                 and session.pending_bind[0] != target_id
@@ -2056,7 +2115,7 @@ class BindingManager:
             # A session an older Client rejected may not have been looked at yet.
             self._notices.resolve_upgraded_releases(self._may_hold_binding)
             return {"state": state, "server_release": self._reject(identity)}
-        if not self._notices.decide_session(*identity, state):
+        if not self._notices.decide_session(*identity, state, server_url=self.state_profile):
             raise ClientError("not_found", "Unknown session")
         # No wait separates this from the store's transaction above.
         self._decisions[identity] = self._decisions.get(identity, 0) + 1
@@ -2198,7 +2257,13 @@ class BindingManager:
         profile = self._record_profile(identity)
         saved = self._notices.session_member_binding(profile, identity)
         intent = self._notices.pending_bind(profile, identity)
-        token = saved["member_token"] if saved is not None else owed["member_token"]
+        token = (
+            saved["member_token"]
+            if saved is not None
+            else self._own_credential(self._session_binding(owed))
+        )
+        if token is None:
+            return "pending"  # Owed to the Server at another address, never to this one.
         if self.account_token is None:
             return "pending"  # Only a signed-in account may release a binding.
         released = None
@@ -2415,7 +2480,7 @@ class BindingManager:
         if session.displaced_info is not None:
             raise self.displaced_error(session.displaced_info)
         if session.unbound:
-            raise self.unbound_error()
+            raise self.unbound_error(session)
         if session.inconsistent:
             raise self.member_changed_error()
         if session.pending_bind is not None or session.reconcile_hold:

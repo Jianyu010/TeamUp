@@ -1,5 +1,6 @@
 import asyncio
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -135,6 +136,8 @@ def test_forwarded_servers_at_the_same_url_have_independent_retirement_state(tmp
         socket = tmp_path / "teamup.sock"
         first = config(server_socket=tmp_path / "gateway-a.sock")
         second = config(server_socket=tmp_path / "gateway-b.sock")
+        # The same session with a credential of its own for the other Server (#854).
+        second.bindings = (replace(BINDING, member_token="other-member-token"),)
         first_server = Server(MEMBER)
         first_server.drop_retirement_reply = True
 

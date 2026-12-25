@@ -11,6 +11,18 @@ from ._protocol import frame
 _GRANT_EVENTS_KEPT = 500  # Per member; see grant_room_wake.
 _WITHHELD_KEPT = 1000  # Withheld rows per scope; see withhold_outside.
 
+# Every table that keeps rows per Server address in a ``server_url`` column.
+_SERVER_TABLES = (
+    "credential_servers", "retired_sessions", "member_canonical_scopes",
+    "session_member_bindings", "pending_member_binds", "member_wake_permissions",
+    "member_wake_owner_marks", "member_wake_grant_events",
+)
+
+
+def _credential_id(member_token):
+    return hashlib.sha256(member_token.encode()).hexdigest()
+
+
 def binding_scope(server_profile, binding):
     # The stable binding survives rotation of its local handle, but a new member
     # token or server does not inherit an earlier member's notifications.
@@ -382,6 +394,14 @@ class NoticeStore:
                         CHECK (state IN ('bound', 'unbound', 'displaced')),
                     displaced_by TEXT,
                     PRIMARY KEY (server_url, harness_instance_id, session_key)
+                ) WITHOUT ROWID
+            """)
+            # The Server addresses a session's own credential may be sent to (#854).
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS credential_servers (
+                    credential TEXT NOT NULL,
+                    server_url TEXT NOT NULL,
+                    PRIMARY KEY (credential, server_url)
                 ) WITHOUT ROWID
             """)
             db.execute("""
@@ -1504,14 +1524,108 @@ class NoticeStore:
             "harness": row[2],
         }
 
-    def add_session(self, harness_instance_id, session_key, member_token, state, harness=None):
+    def _assign_credential(self, member_token, server_url):
+        """Inside the caller's transaction."""
+        self._db.execute(
+            "INSERT OR IGNORE INTO credential_servers (credential, server_url) VALUES (?, ?)",
+            (_credential_id(member_token), server_url),
+        )
+
+    def _credential_belongs(self, binding, server_url):
+        return self._db.execute(
+            "SELECT 1 FROM credential_servers WHERE credential = ? AND server_url = ? "
+            # The scope is a digest of the address and the credential, and its row is
+            # written only after the Server there named this credential's member.
+            "UNION ALL SELECT 1 FROM binding_members WHERE binding_scope = ?",
+            (_credential_id(binding.member_token), server_url, binding_scope(server_url, binding)),
+        ).fetchone() is not None
+
+    def known_servers(self):
+        """Every Server address this store holds records of."""
+        return {
+            row[0]
+            for table in _SERVER_TABLES
+            for row in self._db.execute(f"SELECT DISTINCT server_url FROM {table}")
+            if not row[0].startswith("static:")
+        }
+
+    def use_credential(self, binding, server_url, *, aliases=(), configured=False):
+        """The session's own credential if it may be sent to this address, else None.
+
+        The one way from a stored session credential to a request
+        (mcp-client-v1.md#session-attachment, #854). ``aliases`` are other names of
+        the same address. ``configured`` is a static binding, whose credential the
+        owner wrote beside the address.
+        """
+        same = {server_url, *aliases}
+        if not any(self._credential_belongs(binding, address) for address in same):
+            others = self.known_servers() - same
+            if others and (
+                not configured
+                or any(self._credential_belongs(binding, address) for address in others)
+            ):
+                return None
         with self._db:
-            self._db.execute(
+            self._assign_credential(binding.member_token, server_url)
+        return binding.member_token
+
+    def move_server(self, source, target, bindings, static_bindings):
+        """Let what belongs to ``source`` also be used at ``target``, in one transaction."""
+        moved = 0
+        with self._db:
+            for binding, static in [(b, False) for b in bindings] + [
+                (b, True) for b in static_bindings
+            ]:
+                identity = (binding.harness_instance_id, binding.session_key)
+                old, new = (
+                    ("static:" + binding_scope(address, binding) if static else address)
+                    for address in (source, target)
+                )
+                belongs = self._credential_belongs(binding, source)
+                if not belongs and self.session_member_binding(old, identity) is None:
+                    continue
+                moved += 1
+                # A credential made here while the session was withheld and that no
+                # member was recorded for would hide the one that is moved.
+                self._db.execute(
+                    "DELETE FROM session_member_bindings WHERE server_url = ? AND "
+                    "harness_instance_id = ? AND session_key = ? AND member_id IS NULL",
+                    (new, *identity),
+                )
+                if belongs:
+                    self._assign_credential(binding.member_token, target)
+                if static:
+                    for table in ("session_member_bindings", "pending_member_binds"):
+                        self._copy_server_rows(table, old, new, identity)
+            for table in _SERVER_TABLES:
+                self._copy_server_rows(table, source, target)
+        return moved
+
+    def _copy_server_rows(self, table, source, target, identity=None):
+        columns = ", ".join(
+            row[1] for row in self._db.execute(f"PRAGMA table_info({table})")
+            if row[1] != "server_url"
+        )
+        condition = " AND harness_instance_id = ? AND session_key = ?" if identity else ""
+        self._db.execute(
+            f"INSERT OR IGNORE INTO {table} (server_url, {columns}) "
+            f"SELECT ?, {columns} FROM {table} WHERE server_url = ?{condition}",
+            (target, source, *(identity or ())),
+        )
+
+    def add_session(
+        self, harness_instance_id, session_key, member_token, state, harness=None, *, server_url=None
+    ):
+        """``server_url`` is the address a newly generated credential belongs to."""
+        with self._db:
+            added = self._db.execute(
                 "INSERT INTO sessions (harness_instance_id, session_key, member_token, state, harness) "
                 "VALUES (?, ?, ?, ?, ?) "
                 "ON CONFLICT (harness_instance_id, session_key) DO NOTHING",
                 (harness_instance_id, session_key, member_token, state, harness),
             )
+            if server_url is not None and added.rowcount:
+                self._assign_credential(member_token, server_url)
         return self.session(harness_instance_id, session_key)
 
     def set_session_harness(self, harness_instance_id, session_key, harness):
@@ -1522,8 +1636,20 @@ class NoticeStore:
                 (harness, harness_instance_id, session_key),
             )
 
-    def decide_session(self, harness_instance_id, session_key, state):
+    def decide_session(self, harness_instance_id, session_key, state, *, server_url=None):
         with self._db:
+            pending = self._db.execute(
+                "SELECT member_token FROM sessions WHERE harness_instance_id = ? "
+                "AND session_key = ? AND state = 'pending'",
+                (harness_instance_id, session_key),
+            ).fetchone()
+            if pending is not None and state == "approved" and server_url is not None:
+                # Never used before its approval, so it belongs to this address alone.
+                self._db.execute(
+                    "DELETE FROM credential_servers WHERE credential = ?",
+                    (_credential_id(pending[0]),),
+                )
+                self._assign_credential(pending[0], server_url)
             # Rejecting an approved session owes the Server a release of its member
             # binding, and an approval cancels that, in the same transaction as the
             # decision (mcp-client-v1.md#session-attachment). A session that was
