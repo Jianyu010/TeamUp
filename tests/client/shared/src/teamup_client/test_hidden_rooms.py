@@ -900,6 +900,28 @@ def test_the_check_erases_saved_pages_with_no_console_open_and_repairs_a_failure
     asyncio.run(scenario())
 
 
+def test_the_check_erases_the_saved_pages_of_a_child_room_with_those_of_its_parent(tmp_path):
+    async def scenario():
+        gone = {**GONE, ("GET", f"/rooms/{CHILD}"): ClientError("not_found", "x")}
+        async with running(tmp_path, gone) as app:
+            socket = tmp_path / "c.sock"
+            save_workspace(socket, [{"id": ROOM}, {"id": CHILD, "parent_room_id": ROOM}, {"id": OTHER}])
+            with open_console_cache(socket) as cache:
+                for room in (ROOM, CHILD, OTHER):
+                    for path in ("/api/room", "/api/tasks", "/api/task-events"):
+                        cache.save(path, f"room={room}&session=s1", {"state": "ready"})
+            app.client.set_saved_room_eraser(lambda room: forget_saved_room(socket, room))
+            # The Server marks a child of a hidden room as hidden in every list, so the Client remembers both.
+            app.client._remember_rooms(app.session, "list_rooms", {"rooms": [
+                {"room_id": room, "name": "Plan", "visible_to_enabled": True} for room in (ROOM, CHILD)]})
+            await one_check(app.client, app.session, app.upstream)
+            assert saved_workspace(socket)["rooms"] == [{"id": OTHER}]
+            views = saved(socket)
+            assert len(views) == 4 and not any(room in view for view in views for room in (ROOM, CHILD))
+
+    asyncio.run(scenario())
+
+
 def test_a_room_the_console_only_listed_is_forgotten_with_its_saved_entry(tmp_path):
     async def scenario():
         async with running(tmp_path, GONE) as app:
