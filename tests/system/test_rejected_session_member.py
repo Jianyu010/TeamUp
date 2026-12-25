@@ -2,20 +2,204 @@
 
 Everything runs through published entry points: the Server and Client processes,
 the owner CLI and the MCP tools. The Server's own answers decide each assertion.
+A door between the Client and the Server decides when a chosen request or its answer
+passes, so that each order of a rejection, a call and the release is made, not met.
 """
 
 import asyncio
 import json
-from contextlib import closing
+import select
+import socket
+import threading
+import time
+from contextlib import closing, suppress
 from uuid import uuid4
+
+import pytest
 
 from tests.scenarios._binding_handoff import Installation
 from tests.scenarios._scenario_browser import account_cli
-from tests.scenarios._stack import Api, Server, allow, new_secret, wait_for
+from tests.scenarios._stack import Api, Server, allow, new_secret
 
 
-def stack(ws, name):
-    return account_stack(ws, name)[:2]
+class Hold:
+    """One request that the door stops, before the Server gets it or before its answer."""
+
+    def __init__(self, matches, at, drop):
+        self.matches, self.at, self.drop = matches, at, drop
+        self.arrived, self.go = threading.Event(), threading.Event()
+
+
+class Door:
+    """Carries the Client's HTTP requests to the Server, one at a time per connection."""
+
+    def __init__(self, port):
+        self.port = port
+        self.tokens = {}  # Session key to the member credential it registered with.
+        self.passed = []  # (method, path, token, status, whether the Client got the answer)
+        self.holds = []
+        self.began = time.monotonic()
+        self.events = []
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        self.url = f"http://127.0.0.1:{self.listener.getsockname()[1]}"
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def close(self):
+        for hold in self.holds:
+            hold.go.set()
+        self.listener.close()
+
+    def note(self, event):
+        self.events.append(f"{time.monotonic() - self.began:8.3f} s  {event}")
+
+    def story(self):
+        """What passed the door last, without any credential."""
+        return "\nAt the door:\n" + "\n".join(self.events[-60:])
+
+    def hold(self, method, path, token=None, *, at="request", drop=False):
+        """Stop the next such request. ``token`` is the credential it must carry."""
+        hold = Hold(
+            lambda *seen: seen[:2] == (method, path) and token in (None, seen[2]), at, drop
+        )
+        self.holds.append(hold)
+        return hold
+
+    async def until(self, reached, what, seconds=60):
+        """Poll, so that a wait that ends too late can say what happened instead."""
+        deadline = time.monotonic() + allow(seconds)
+        while not (value := reached()):
+            assert time.monotonic() < deadline, f"no {what} in {allow(seconds)} s{self.story()}"
+            await asyncio.sleep(0.02)
+        return value
+
+    def answers(self, method, path, token=None):
+        return [
+            (status, delivered) for *request, sent_token, status, delivered in list(self.passed)
+            if request == [method, path] and token in (None, sent_token)
+        ]
+
+    def _accept(self):
+        with suppress(OSError):
+            while True:
+                client, _ = self.listener.accept()
+                threading.Thread(target=self._serve, args=(client,), daemon=True).start()
+
+    def _serve(self, client):
+        with client, suppress(OSError):
+            # A Server that is down refuses this, and the Client's connection just ends.
+            server = socket.create_connection(("127.0.0.1", self.port))
+            with server, client.makefile("rb") as requests, server.makefile("rb") as answers:
+                while self._exchange(client, server, requests, answers):
+                    pass
+
+    def _exchange(self, client, server, requests, answers):
+        head, first, headers = self._head(requests)
+        if not head:
+            return False
+        body = requests.read(int(headers.get("content-length", 0)))
+        method, target, _ = first.split(" ", 2)
+        path = target.partition("?")[0].removeprefix("/v1")
+        token = headers.get("authorization", "").removeprefix("Bearer ")
+        if (method, path) == ("POST", "/members"):
+            enrolled = json.loads(body)
+            self.tokens[enrolled["session_key"]] = enrolled["member_token"]
+        hold = next((h for h in self.holds if h.matches(method, path, token)), None)
+        if hold is not None:
+            self.holds.remove(hold)
+            if hold.at == "request":
+                self._stop(hold, f"{method} {path}")
+        server.sendall(head + body)
+        head, first, headers = self._head(answers)
+        if not head:
+            return False
+        status = int(first.split(" ")[1])
+        if headers.get("content-type", "").startswith("text/event-stream"):
+            self._stream(client, server, answers, head)
+            return False
+        body = self._body(answers, headers, status)
+        if hold is not None and hold.at == "answer":
+            self._stop(hold, f"answer {status} to {method} {path}")
+        # A Client that gave up on the answer has closed its connection by now.
+        gone = bool(select.select([client], [], [], 0)[0]) and not client.recv(1, socket.MSG_PEEK)
+        delivered = not gone and (hold is None or not hold.drop)
+        if delivered:
+            client.sendall(head + body)
+        self.passed.append((method, path, token, status, delivered))
+        thread = next((key for key, value in list(self.tokens.items()) if value == token), None)
+        self.note(
+            f"{method} {path} of {thread or 'the account'}: {status}"
+            + ("" if delivered else ", and the Client did not get this answer")
+        )
+        return delivered
+
+    def _stop(self, hold, what):
+        self.note(f"held: {what}")
+        hold.arrived.set()
+        hold.go.wait()
+        self.note(f"let go: {what}")
+
+    @staticmethod
+    def _head(stream):
+        lines = []
+        while (line := stream.readline()) not in (b"\r\n", b""):
+            lines.append(line)
+        if not line or not lines:
+            return b"", "", {}
+        first, *fields = (item.decode("latin-1").strip() for item in lines)
+        headers = {
+            name.strip().lower(): value.strip()
+            for name, _, value in (field.partition(":") for field in fields)
+        }
+        return b"".join([*lines, line]), first, headers
+
+    @staticmethod
+    def _body(stream, headers, status):
+        if headers.get("transfer-encoding", "").lower() != "chunked":
+            assert "content-length" in headers or status in (204, 304), headers
+            return stream.read(int(headers.get("content-length", 0)))
+        parts = []
+        while True:
+            size = stream.readline()
+            parts += [size, stream.read(int(size, 16) + 2)]
+            if int(size, 16) == 0:
+                return b"".join(parts)
+
+    @staticmethod
+    def _stream(client, server, answers, head):
+        def copy():
+            with suppress(OSError):
+                client.sendall(head)
+                while data := answers.read1(65536):
+                    client.sendall(data)
+            with suppress(OSError):
+                client.shutdown(socket.SHUT_RDWR)
+
+        copying = threading.Thread(target=copy, daemon=True)
+        copying.start()
+        with suppress(OSError):
+            while client.recv(65536):
+                pass
+        with suppress(OSError):
+            server.shutdown(socket.SHUT_RDWR)
+        copying.join()
+
+
+@pytest.fixture
+def stack(ws):
+    """A Server and a Client that reaches it through a door."""
+    doors = []
+
+    def start(name):
+        server, client, _ = account_stack(ws, name)
+        doors.append(Door(server.port))
+        config = json.loads(client.config_path.read_text())
+        config["server_url"] = doors[-1].url
+        client.config_path.write_text(json.dumps(config))
+        return server, client, doors[-1]
+
+    yield start
+    for door in doors:
+        door.close()
 
 
 def account_stack(ws, name):
@@ -41,11 +225,24 @@ async def session_row(client, thread):
     return next(row for row in rows if row["session_key"] == thread)
 
 
-async def released(client, thread):
-    """Wait until the Client no longer owes the Server this session's release."""
-    async with asyncio.timeout(allow(30)):
-        while "server_release" in await session_row(client, thread):
-            await asyncio.sleep(0.05)
+def release_path(member_id):
+    return f"/account/members/{member_id}/release"
+
+
+async def released(client, door, member_id, thread):
+    """Wait until the Server made the release and the Client, told so, owes it no longer.
+
+    A Client that does not get the Server's answer keeps the release owed for a quiet
+    period of minutes, as the contract says. This says so instead of waiting for it.
+    """
+    answers = await door.until(
+        lambda: door.answers("POST", release_path(member_id)), "release at the Server"
+    )
+    assert answers == [(200, True)], f"(status, delivered) is {answers}{door.story()}"
+    deadline = time.monotonic() + allow(30)
+    while "server_release" in (row := await session_row(client, thread)):
+        assert time.monotonic() < deadline, f"still owed after its answer: {row}{door.story()}"
+        await asyncio.sleep(0.05)
 
 
 async def enter_room(call, room, *, join):
@@ -55,8 +252,8 @@ async def enter_room(call, room, *, join):
     await call("ack_board", room_id=room, version=board["version"])
 
 
-def test_rejecting_a_session_releases_its_member_and_survives_restarts(ws):
-    server, client = stack(ws, "owner657")
+def test_rejecting_a_session_releases_its_member_and_survives_restarts(stack):
+    server, client, door = stack("owner657")
     target, witness_thread, successor = str(uuid4()), str(uuid4()), str(uuid4())
     seen = {}
 
@@ -96,7 +293,7 @@ def test_rejecting_a_session_releases_its_member_and_survives_restarts(ws):
 
             # The worker makes the release; the Server then no longer counts the
             # session as the member's holder.
-            await released(client, target)
+            await released(client, door, member_id, target)
             after = await server_view(witness, member_id)
             assert not after["bound"] and not after["wake_connected"]
             assert after["bound_session_key"] is None
@@ -145,8 +342,8 @@ def test_rejecting_a_session_releases_its_member_and_survives_restarts(ws):
     asyncio.run(asyncio.wait_for(after_restart(), allow(90)))
 
 
-def test_a_release_the_server_could_not_take_is_owed_until_it_is_made(ws):
-    server, client = stack(ws, "owed657")
+def test_a_release_the_server_could_not_take_is_owed_until_it_is_made(stack):
+    server, client, door = stack("owed657")
     target, witness_thread = str(uuid4()), str(uuid4())
     seen = {}
 
@@ -169,6 +366,7 @@ def test_a_release_the_server_could_not_take_is_owed_until_it_is_made(ws):
         return (await session_row(client, target)).get("server_release")
 
     async def inspect():
+        await released(client, door, seen["member_id"], target)
         async with client.session(thread=witness_thread) as witness:
             await witness("register", name="Witness", description="Asks the Server.")
             view = await server_view(witness, seen["member_id"])
@@ -183,88 +381,159 @@ def test_a_release_the_server_could_not_take_is_owed_until_it_is_made(ws):
     client.start()
     still_owed = asyncio.run(owed())
     server.start()
-    wait_for(lambda: asyncio.run(owed()) is None, timeout=40, what="the owed release")
-    asyncio.run(asyncio.wait_for(inspect(), allow(60)))
+    asyncio.run(asyncio.wait_for(inspect(), allow(150)))
     # While the Server could not be asked, the Client said the release was owed.
     assert seen["decision"] == {"state": "rejected", "server_release": "pending"}
     assert seen["row"]["server_release"] == still_owed == "pending"
 
 
-def test_rejecting_while_the_session_is_sending_leaves_no_bound_member(ws):
-    _, client = stack(ws, "race657")
-    witness_thread = str(uuid4())
-    threads = [str(uuid4()) for _ in range(4)]
+UNAPPROVED = "not_found: Unknown or unapproved session"
+UNAVAILABLE = "not_found: Local session is unavailable"
+UNREADABLE = "command_result_unavailable: The command committed but its result is unavailable"
+CHECK, CAPABILITIES = ("GET", "/members/me"), ("GET", "/sync/capabilities")
+MEMBERSHIP, MESSAGE = ("GET", "/rooms/{room}/membership-state"), ("POST", "/room-commands")
+RESULT = ("GET", "/rooms/{room}/messages")
+
+
+@pytest.mark.parametrize(
+    ("request_held", "at", "until", "answer", "posted"),
+    [
+        # The owner rejects while the send is stopped here. It goes on before the release
+        # reaches the Server ("rejected"), or after the Server made it ("released").
+        pytest.param(CHECK, "request", "rejected", UNAPPROVED, False, id="check-then-release"),
+        pytest.param(CHECK, "request", "released", UNAPPROVED, False, id="release-then-check"),
+        pytest.param(CHECK, "answer", "released", UNAPPROVED, False, id="release-then-checked"),
+        pytest.param(
+            CAPABILITIES, "answer", "released", UNAVAILABLE, False, id="release-then-capabilities"
+        ),
+        pytest.param(
+            MEMBERSHIP, "answer", "released", UNAVAILABLE, False, id="release-then-membership"
+        ),
+        # Between the release's read of the binding and the release itself.
+        pytest.param(MESSAGE, "request", "rejected", UNAVAILABLE, True, id="message-then-release"),
+        pytest.param(MESSAGE, "request", "released", UNAPPROVED, False, id="release-then-message"),
+        # The Server took the message, and the Client hides that from the rejected session.
+        pytest.param(MESSAGE, "answer", "released", UNAVAILABLE, True, id="release-then-posted"),
+        pytest.param(RESULT, "answer", "released", UNREADABLE, True, id="release-then-result"),
+    ],
+)
+def test_rejecting_while_the_session_is_sending_leaves_no_bound_member(
+    stack, request_held, at, until, answer, posted
+):
+    _, client, door = stack("race657")
+    thread, witness_thread = str(uuid4()), str(uuid4())
 
     async def exercise():
-        async with client.session(thread=witness_thread) as witness:
+        async with (
+            client.session(thread=witness_thread) as witness,
+            client.session(thread=thread) as rejected,
+        ):
             await witness("register", name="Witness", description="Asks the Server.")
             room = (await witness("create_room", name="Race 657"))["room_id"]
             await enter_room(witness, room, join=False)
-            for index, thread in enumerate(threads):
-                async with client.session(thread=thread) as rejected:
-                    member_id = (
-                        await rejected(
-                            "register", name=f"Racer {index}", description="Is rejected."
-                        )
-                    )["member_id"]
-                    await enter_room(rejected, room, join=True)
+            member_id = (
+                await rejected("register", name="Racer", description="Is rejected.")
+            )["member_id"]
+            await enter_room(rejected, room, join=True)
+            before = await server_view(witness, member_id)
+            method, path = request_held
+            held = door.hold(method, path.format(room=room), door.tokens[thread], at=at)
 
-                    async def attempt(number, call=rejected, tag=index):
-                        try:
-                            await call(
-                                "send_message",
-                                room_id=room,
-                                client_message_id=f"race-{tag}-{number}",
-                                text=f"race-{tag}-{number}",
-                            )
-                        except AssertionError as refused:
-                            return str(refused)
-                        return None
+            async def attempt():
+                try:
+                    return await rejected(
+                        "send_message", room_id=room, client_message_id="race", text="race",
+                        error=answer.partition(":")[0],
+                    )
+                except AssertionError as other:
+                    return str(other)
 
-                    sends = [asyncio.create_task(attempt(number)) for number in range(6)]
-                    # Let a different number of sends start before each rejection.
-                    await asyncio.sleep(0.004 * index)
-                    decision = json.loads(
-                        await client.owner("sessions", "reject", client.name, thread)
-                    )
-                    outcomes = await asyncio.gather(*sends)
-                    await released(client, thread)
-                    view = await server_view(witness, member_id)
-                    assert not view["bound"] and not view["wake_connected"]
-                    assert decision == {"state": "rejected", "server_release": "pending"}
-                    posted = {
-                        message["text"]
-                        for message in (
-                            await witness("read_messages", room_id=room, limit=100)
-                        )["messages"]
-                    }
-                    for number, refusal in enumerate(outcomes):
-                        text = f"race-{index}-{number}"
-                        if refusal is None or "command_result_unavailable: " in refusal:
-                            # A send the Server took before the rejection stands, whether
-                            # the session saw its result or the Client hid it.
-                            assert text in posted
-                        else:
-                            assert any(
-                                code in refusal
-                                for code in (
-                                    "unauthorized: The owner declined this session",
-                                    "not_found: Local session is unavailable",
-                                    "binding_unbound: ",
-                                )
-                            ), refusal
-                    # Nothing is accepted for the member once the rejection has answered.
-                    await rejected(
-                        "send_message", room_id=room, client_message_id=f"late-{index}",
-                        text=f"late-{index}", error="unauthorized",
-                    )
-                    later = {
-                        message["text"]
-                        for message in (
-                            await witness("read_messages", room_id=room, limit=100)
-                        )["messages"]
-                    }
-                    assert later == posted
+            send = asyncio.create_task(attempt())
+            await door.until(held.arrived.is_set, "request to hold")
+            release = door.hold("POST", release_path(member_id))
+            decision = json.loads(
+                await client.owner("sessions", "reject", client.name, thread)
+            )
+            door.note(f"the owner's rejection answered {decision}")
+            await door.until(release.arrived.is_set, "release request")
+            if until == "released":
+                release.go.set()
+                await released(client, door, member_id, thread)
+            held.go.set()
+            found = {"answer": await send}
+            door.note(f"the send answered {found['answer']}")
+            release.go.set()
+            await released(client, door, member_id, thread)
+            # Nothing is accepted for the member once the rejection has answered.
+            await rejected(
+                "send_message", room_id=room, client_message_id="late", text="late",
+                error="unauthorized",
+            )
+            view = await server_view(witness, member_id)
+            messages = (await witness("read_messages", room_id=room, limit=100))["messages"]
+            found |= {
+                "posted": [message["text"] for message in messages],
+                "bound": view["bound"],
+                "wake_connected": view["wake_connected"],
+                "releases": view["binding_epoch"] - before["binding_epoch"],
+                "decision": decision,
+            }
+            assert before["bound"], before
+            assert found == {
+                "answer": answer,
+                "posted": ["race"] if posted else [],
+                "bound": False,
+                "wake_connected": False,
+                "releases": 1,
+                "decision": {"state": "rejected", "server_release": "pending"},
+            }, f"found {found}{door.story()}"
+
+    client.start()
+    asyncio.run(asyncio.wait_for(exercise(), allow(120)))
+
+
+def test_a_release_whose_answer_is_lost_stays_owed_and_is_made_once(stack):
+    _, client, door = stack("lost657")
+    thread, witness_thread = str(uuid4()), str(uuid4())
+
+    async def exercise():
+        async with (
+            client.session(thread=witness_thread) as witness,
+            client.session(thread=thread) as rejected,
+        ):
+            await witness("register", name="Witness", description="Asks the Server.")
+            member_id = (
+                await rejected("register", name="Rejected role", description="Is rejected.")
+            )["member_id"]
+            before = await server_view(witness, member_id)
+            assert before["bound"], before
+            lost = door.hold("POST", release_path(member_id), at="answer", drop=True)
+            await client.owner("sessions", "reject", client.name, thread)
+            await door.until(lost.arrived.is_set, "answer to the release")
+            reads = "GET", "/members/me", door.tokens[thread]
+            read = len(door.answers(*reads))
+            lost.go.set()
+            # The retry reads the credential, finds it refused, and sends no second release.
+            answers = await door.until(
+                lambda: door.answers(*reads)[read:], "retry of the release"
+            )
+            row, view = await session_row(client, thread), await server_view(witness, member_id)
+            found = {
+                "retry": answers,
+                "release": door.answers("POST", release_path(member_id)),
+                "row": (row["state"], row.get("server_release")),
+                "bound": view["bound"],
+                "wake_connected": view["wake_connected"],
+                "releases": view["binding_epoch"] - before["binding_epoch"],
+            }
+            assert found == {
+                "retry": [(401, True)],
+                "release": [(200, False)],
+                "row": ("rejected", "pending"),
+                "bound": False,
+                "wake_connected": False,
+                "releases": 1,
+            }, f"found {found}{door.story()}"
 
     client.start()
     asyncio.run(asyncio.wait_for(exercise(), allow(120)))
