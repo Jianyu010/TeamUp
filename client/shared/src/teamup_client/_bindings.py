@@ -2193,8 +2193,13 @@ class BindingManager:
             scope = self._notices.canonical_member_scope(
                 self.state_profile,
                 member_id,
+                # The saved scope belongs to the saved member. A credential kept
+                # beside another member's release must not carry that scope over.
                 saved["scope"]
-                if saved is not None and saved.get("scope") and credential == token
+                if saved is not None
+                and saved.get("scope")
+                and credential == token
+                and saved["member_id"] in (None, member_id)
                 else binding_scope(
                     self.state_profile,
                     replace(self._session_binding(owed), member_token=credential),

@@ -1123,7 +1123,9 @@ def test_a_refused_credential_beside_a_released_one_is_kept_for_its_quiet_period
     run(scenario, tmp_path)
 
 
-@pytest.mark.parametrize("enrollment_lands", ["inside_the_quiet_period", "after_it"])
+@pytest.mark.parametrize(
+    "enrollment_lands", ["inside_the_quiet_period", "after_it", "approved_first"]
+)
 def test_a_lost_enrollment_beside_a_bind_whose_answer_was_lost(tmp_path, monkeypatch, enrollment_lands):
     """The reviewer's trace: reject, release; approve; an enrollment is lost in transit
     and a connect is applied with its answer lost; reject, release; the enrollment lands."""
@@ -1150,10 +1152,24 @@ def test_a_lost_enrollment_beside_a_bind_whose_answer_was_lost(tmp_path, monkeyp
         assert server.bound == {} and owing(store) == [IDENTITY]
         assert store.session_member_binding(SERVER, IDENTITY)["member_token"] == "enrolling"
 
+        if enrollment_lands == "approved_first":
+            # The stated gap: the approved session's record says unbound, so the Client
+            # never asks about the credential it kept, and the Server keeps the binding.
+            manager.decide_session(IDENTITY, "approved")
+            server.bound["enrolling"] = late_member
+            server.requests.clear()
+            approved = manager.sessions[IDENTITY]
+            assert (await manager.binding_status(approved, not_retired))["state"] == "unbound"
+            assert ("GET", "/members/me") not in server.requests
+            assert server.bound == {"enrolling": late_member} and owing(store) == []
+            return
         if enrollment_lands == "inside_the_quiet_period":
             server.bound["enrolling"] = late_member
             assert await manager.release_rejected(IDENTITY) == "released"
             assert server.bound == {} and owing(store) == []
+            # Each member keeps a local scope of its own.
+            scopes = [store.canonical_member_scope(SERVER, member, "unused") for member in (MEMBER, late_member)]
+            assert "unused" not in scopes and scopes[0] != scopes[1]
             return
         clock.now += _bindings.REJECTED_RELEASE_QUIET_SECONDS
         assert await manager.release_rejected(IDENTITY) == "none"
