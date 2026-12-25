@@ -1,15 +1,18 @@
 """Windows pull request pytest jobs and their coverage (docs/ci/contract.md).
 
-    python3 -m scripts.ci.windows_pytest deselect
+    python -m pytest -p scripts.ci.windows_pytest PATH...
     python3 -m scripts.ci.windows_pytest run-excluded --out results/x.excluded.jsonl \
         [--ignore-glob GLOB] PATH...
     python3 -m scripts.ci.windows_pytest coverage --linux FILE... --windows FILE...
     python -m scripts.ci.windows_pytest use-fast-drive [FOLDER] [--env NAME]...
 
-``deselect`` prints one ``--deselect=<node ID>`` per ``windows_exclusions.pytest`` entry.
+As a pytest plugin it deselects every ``windows_exclusions.pytest`` entry, as one
+``--deselect=<node ID>`` each would, and stops pytest when the list is missing
+or malformed. No shell carries the list, so none can lose it (#848).
 ``run-excluded`` runs the listed IDs that fall under PATH (and not under an ignored glob),
-writing their outcome file; it writes an empty file when none do. ``coverage`` applies the
-shared ``results.windows_coverage`` rule to the outcome files. ``use-fast-drive`` points the
+writing their outcome file; it writes an empty file when none do. It exits 0 whatever the
+listed tests did, and 1 when Python or pytest itself failed. ``coverage`` applies the shared
+``results.windows_coverage`` rule to the outcome files. ``use-fast-drive`` points the
 job's later steps at a private temporary folder on ``D:``, after giving that drive's root an
 owner the Server trusts; ``--env`` names further variables to point there. It runs only in
 GitHub Actions. Standard library only.
@@ -19,16 +22,18 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import json
 import os
 import posixpath
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from scripts.ci import pytest_outcomes, results
-from scripts.ci.gate import POLICY_PATH
+from scripts.ci.gate import POLICY_PATH, load_policy
 from scripts.ci.results import covered_by
 
 SUITE = "pytest"
@@ -41,6 +46,12 @@ PYTEST_OPTIONS = (
     "-v", "-rfEs", "--continue-on-collection-errors", "-o", "faulthandler_timeout=300",
     "-p", "no:cacheprovider",
 )
+# Seconds for all of run-excluded. The rest of the step's 5 minutes is for starting it, and for
+# stopping a hung test and reporting it: the step's own limit would fail the job.
+EXCLUDED_LIMIT = 240
+# Of these, the most for collecting. The tests keep enough to print the 120 s stack dump.
+COLLECT_LIMIT = 90
+LOADED = "teamup-listed-exclusions"  # config.stash key: how many entries the plugin loaded
 
 
 def _file(node: str) -> str:
@@ -141,35 +152,55 @@ def uncovered(
     return rows
 
 
-def _deselect(args: argparse.Namespace) -> int:
-    for node in sorted(listed(args.policy)):
-        print(f"--deselect={node}")
-    return 0
+def pytest_configure(config: Any) -> None:
+    """Deselect the listed exclusions in the run that loads this module with ``-p``."""
+    import pytest  # only here: the commands below run without pytest
+
+    try:
+        suites = load_policy(POLICY_PATH).get("windows_exclusions")
+    except (OSError, ValueError) as error:
+        raise pytest.UsageError(f"cannot read the Windows exclusions: {error}") from error
+    nodes = suites.get(SUITE) if isinstance(suites, dict) else None
+    if not isinstance(nodes, dict):  # an empty object is fine: nothing is excluded any more
+        raise pytest.UsageError(f"no windows_exclusions.{SUITE} object in {POLICY_PATH}")
+    config.stash[LOADED] = len(nodes)
+    config.option.deselect = [*(config.option.deselect or []), *sorted(nodes)]
+
+
+def pytest_report_header(config: Any) -> str:
+    return f"listed Windows exclusions: {config.stash[LOADED]} loaded"
 
 
 def collected(paths: list[str], ignore_globs: list[str]) -> set[str]:
     """Node IDs pytest collects under the job's paths (ignoring the job's globs).
 
     Exit 1 (some modules failed to collect) keeps what was collected and shows why; any
-    other failure raises, so a broken collection never passes for "nothing to run".
+    other failure raises, so a broken collection never passes for "nothing to run". So does
+    one that takes longer than ``COLLECT_LIMIT``.
     """
     command = [
         sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider",
         "--continue-on-collection-errors", *(f"--ignore-glob={glob}" for glob in ignore_globs),
         *paths,
     ]
-    result = subprocess.run(command, capture_output=True, text=True, check=False)
+    try:
+        result = subprocess.run(
+            command, capture_output=True, text=True, check=False, timeout=COLLECT_LIMIT
+        )
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError(f"pytest --collect-only took over {COLLECT_LIMIT} s") from error
     nodes = {line.strip() for line in result.stdout.splitlines() if "::" in line}
     if result.returncode in (0, 5):
         return nodes
     sys.stderr.write(result.stdout[-4000:] + result.stderr[-4000:])
     if result.returncode == 1 and nodes:
-        print("::warning::Some test modules failed to collect; their listed IDs are not run.")
+        print("\n::warning::Some test modules failed to collect; their listed IDs are not run.")
         return nodes
     raise RuntimeError(f"pytest --collect-only exited {result.returncode}")
 
 
 def _run_excluded(args: argparse.Namespace) -> int:
+    deadline = time.monotonic() + EXCLUDED_LIMIT
     wanted = sorted(
         node for node in listed(args.policy) if under(node, args.paths, args.ignore_glob)
     )
@@ -181,7 +212,7 @@ def _run_excluded(args: argparse.Namespace) -> int:
     try:
         present = collected(args.paths, args.ignore_glob) if wanted else set()
     except RuntimeError as error:
-        print(f"::error::Listed IDs not run: {error}")
+        print(f"\n::error::Listed IDs not run: {error}")
         return 1
     for node in sorted(set(wanted) - present):
         print(f"Not collected here, so not run: {node}")
@@ -194,7 +225,57 @@ def _run_excluded(args: argparse.Namespace) -> int:
         sys.executable, "-m", "pytest", *PYTEST_OPTIONS, "-o", "faulthandler_timeout=120",
         "-p", "scripts.ci.pytest_outcomes", f"--outcomes-file={out}", *nodes,
     ]
-    return subprocess.call(command)
+    code = _call(command, deadline - time.monotonic())
+    finished, started = _progress(out)
+    unfinished = [node for node in nodes if node not in finished]
+    if code in (0, 1) and not unfinished:
+        return 0
+    # A process that ends early leaves the test's name without a newline, and the runner reads
+    # a command only at the start of a line.
+    print()
+    if code is None:
+        print(f"::warning::Stopped after {EXCLUDED_LIMIT} s; listed tests without a result: "
+              + ", ".join(unfinished))
+        return 0
+    shown = f"{code} (0x{code & 0xFFFFFFFF:x})"
+    # 3 to 5 are pytest's own errors. Any other end with some tests done and some not came
+    # from the listed test that was running.
+    if code not in (3, 4, 5) and started and unfinished:
+        print(f"::warning::pytest ended with {shown} while a listed test ran; "
+              "without a result: " + ", ".join(unfinished))
+        return 0
+    print(f"::error::pytest itself ended with {shown} while running the listed exclusions.")
+    return 1
+
+
+def _call(command: list[str], limit: float) -> int | None:
+    """The command's exit code, or None when it and its children were stopped at the limit."""
+    sys.stdout.flush()
+    with subprocess.Popen(command) as process:
+        try:
+            return process.wait(limit)
+        except subprocess.TimeoutExpired:
+            if os.name == "nt":  # its children too: nothing else ends them
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)], check=False)
+            process.kill()
+            return None
+
+
+def _progress(out: Path) -> tuple[set[str], bool]:
+    """The node IDs whose teardown is recorded, and whether any phase is.
+
+    A line that a crash cut short is passed over.
+    """
+    lines = out.read_text(encoding="utf-8", errors="replace").splitlines()
+    finished = set()
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if row["when"] == "teardown":
+            finished.add(row["nodeid"])
+    return finished, bool(lines)
 
 
 def _coverage(args: argparse.Namespace) -> int:
@@ -328,7 +409,6 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--policy", type=Path, default=POLICY_PATH)
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("deselect").set_defaults(run=_deselect)
     excluded = commands.add_parser("run-excluded")
     excluded.add_argument("--out", required=True)
     excluded.add_argument("--ignore-glob", action="append", default=[])

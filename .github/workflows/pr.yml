@@ -349,6 +349,35 @@ jobs:
           retention-days: 30
           if-no-files-found: error
 
+  linux-st-console:
+    name: 3 · Linux ST · Console
+    needs: [lint, architecture]
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        run: python -m pip install uv==0.11.14
+      - name: Sync the locked workspace
+        run: uv sync --frozen --all-packages
+      - name: Console against a real Server and Client
+        run: uv run --no-sync python -m pytest -q tests/system/test_console_*.py -p scripts.ci.pytest_outcomes --outcomes-file=results/linux-st-console.jsonl
+      - name: Keep outcomes
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: outcomes-linux-st-console
+          path: results/*.jsonl
+          overwrite: true
+          retention-days: 30
+          if-no-files-found: error
+
   linux-st-cross:
     name: 3 · Linux ST · 跨组件
     needs: [lint, architecture]
@@ -367,7 +396,7 @@ jobs:
       - name: Sync the locked workspace
         run: uv sync --frozen --all-packages
       - name: Server, Client daemons and MCP end to end
-        run: uv run --no-sync python -m pytest -q tests/system -p scripts.ci.pytest_outcomes --outcomes-file=results/linux-st-cross.jsonl
+        run: uv run --no-sync python -m pytest -q --ignore-glob='tests/system/test_console_*.py' tests/system -p scripts.ci.pytest_outcomes --outcomes-file=results/linux-st-cross.jsonl
       - name: Keep outcomes
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
@@ -473,13 +502,11 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p results
-          mapfile -t deselect < <(uv run --no-sync python -m scripts.ci.windows_pytest deselect | tr -d '\r')
           uv run --no-sync python -m pytest -v -rfEs --continue-on-collection-errors -o faulthandler_timeout=300 \
-            --junitxml=results/windows-server-members.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes --outcomes-file=results/windows-server-members.jsonl \
-            "${deselect[@]}" tests/server/src/teamup_server/test_member_*.py 2>&1 | tee results/windows-server-members.log
-      - name: Run the listed exclusions (never fails the job)
+            --junitxml=results/windows-server-members.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes -p scripts.ci.windows_pytest --outcomes-file=results/windows-server-members.jsonl \
+            tests/server/src/teamup_server/test_member_*.py 2>&1 | tee results/windows-server-members.log
+      - name: Run the listed exclusions (their results never fail the job)
         if: ${{ !cancelled() }}
-        continue-on-error: true
         timeout-minutes: 5
         run: |
           set -o pipefail
@@ -537,13 +564,11 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p results
-          mapfile -t deselect < <(uv run --no-sync python -m scripts.ci.windows_pytest deselect | tr -d '\r')
           uv run --no-sync python -m pytest -v -rfEs --continue-on-collection-errors -o faulthandler_timeout=300 \
-            --junitxml=results/windows-server.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes --outcomes-file=results/windows-server.jsonl \
-            "${deselect[@]}" --ignore-glob='*test_member_*.py' tests/server 2>&1 | tee results/windows-server.log
-      - name: Run the listed exclusions (never fails the job)
+            --junitxml=results/windows-server.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes -p scripts.ci.windows_pytest --outcomes-file=results/windows-server.jsonl \
+            --ignore-glob='*test_member_*.py' tests/server 2>&1 | tee results/windows-server.log
+      - name: Run the listed exclusions (their results never fail the job)
         if: ${{ !cancelled() }}
-        continue-on-error: true
         timeout-minutes: 5
         run: |
           set -o pipefail
@@ -596,13 +621,11 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p results
-          mapfile -t deselect < <(uv run --no-sync python -m scripts.ci.windows_pytest deselect | tr -d '\r')
           uv run --no-sync python -m pytest -v -rfEs --continue-on-collection-errors -o faulthandler_timeout=300 \
-            --junitxml=results/windows-client.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes --outcomes-file=results/windows-client.jsonl \
-            "${deselect[@]}" tests/client/shared 2>&1 | tee results/windows-client.log
-      - name: Run the listed exclusions (never fails the job)
+            --junitxml=results/windows-client.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes -p scripts.ci.windows_pytest --outcomes-file=results/windows-client.jsonl \
+            tests/client/shared 2>&1 | tee results/windows-client.log
+      - name: Run the listed exclusions (their results never fail the job)
         if: ${{ !cancelled() }}
-        continue-on-error: true
         timeout-minutes: 5
         run: |
           set -o pipefail
@@ -655,14 +678,12 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p results
-          mapfile -t deselect < <(uv run --no-sync python -m scripts.ci.windows_pytest deselect | tr -d '\r')
           uv run --no-sync python -m pytest -v -rfEs --continue-on-collection-errors -o faulthandler_timeout=300 \
-            --junitxml=results/windows-unit.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes --outcomes-file=results/windows-unit.jsonl \
-            "${deselect[@]}" tests/scripts/ci \
+            --junitxml=results/windows-unit.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes -p scripts.ci.windows_pytest --outcomes-file=results/windows-unit.jsonl \
+            tests/scripts/ci \
             tests/scripts/ops/test_check_windows_migration.py tests/scripts/ops/test_restore_backup.py tests/scripts/ops/test_snapshot_sqlite.py 2>&1 | tee results/windows-unit.log
-      - name: Run the listed exclusions (never fails the job)
+      - name: Run the listed exclusions (their results never fail the job)
         if: ${{ !cancelled() }}
-        continue-on-error: true
         timeout-minutes: 5
         run: |
           set -o pipefail
@@ -722,13 +743,11 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p results
-          mapfile -t deselect < <(uv run --no-sync python -m scripts.ci.windows_pytest deselect | tr -d '\r')
           uv run --no-sync python -m pytest -v -rfEs --continue-on-collection-errors -o faulthandler_timeout=300 \
-            --junitxml=results/windows-st.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes --outcomes-file=results/windows-st.jsonl \
-            "${deselect[@]}" tests/integration tests/plugin/mcp 2>&1 | tee results/windows-st.log
-      - name: Run the listed exclusions (never fails the job)
+            --junitxml=results/windows-st.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes -p scripts.ci.windows_pytest --outcomes-file=results/windows-st.jsonl \
+            tests/integration tests/plugin/mcp 2>&1 | tee results/windows-st.log
+      - name: Run the listed exclusions (their results never fail the job)
         if: ${{ !cancelled() }}
-        continue-on-error: true
         timeout-minutes: 5
         run: |
           set -o pipefail
@@ -749,6 +768,69 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: outcomes-windows-st
+          path: results/*.jsonl
+          overwrite: true
+          retention-days: 30
+          if-no-files-found: error
+
+  windows-st-console:
+    name: 3 · Windows ST · Console
+    needs: [lint, architecture]
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        run: python -m pip install uv==0.11.14
+      - name: Sync the locked workspace
+        run: uv sync --frozen --all-packages
+      - name: Keep the tests' files on the faster drive
+        run: uv run --no-sync python -m scripts.ci.windows_pytest use-fast-drive
+      - name: Run the tests, without the listed exclusions
+        timeout-minutes: 20
+        env:
+          # A tool call or wake wait still running after 4 s logs the Server's and
+          # Client's stacks: function names and lines, never values (#640).
+          TEAMUP_TEST_SERVER_STALL_DUMP: "1"
+          # Uploaded with the logs, so a stall in a test that passes is kept too.
+          TEAMUP_TEST_STALL_DUMP_LOG: ${{ github.workspace }}/results/windows-st-console.stalls.log
+        run: |
+          set -euo pipefail
+          mkdir -p results
+          uv run --no-sync python -m pytest -v -rfEs --continue-on-collection-errors -o faulthandler_timeout=300 \
+            --junitxml=results/windows-st-console.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes -p scripts.ci.windows_pytest --outcomes-file=results/windows-st-console.jsonl \
+            tests/system/test_console_*.py 2>&1 | tee results/windows-st-console.log
+      - name: Run the listed exclusions (their results never fail the job)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        run: |
+          set -o pipefail
+          uv run --no-sync python -m scripts.ci.windows_pytest run-excluded \
+            --out results/windows-st-console.excluded.jsonl tests/system/test_console_*.py 2>&1 | tee results/windows-st-console.excluded.log
+      - name: Keep logs and JUnit
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-st-console-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            results/*.xml
+            results/*.log
+          retention-days: 30
+          if-no-files-found: warn
+      - name: Keep outcomes
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: outcomes-windows-st-console
           path: results/*.jsonl
           overwrite: true
           retention-days: 30
@@ -787,18 +869,16 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p results
-          mapfile -t deselect < <(uv run --no-sync python -m scripts.ci.windows_pytest deselect | tr -d '\r')
           uv run --no-sync python -m pytest -v -rfEs --continue-on-collection-errors -o faulthandler_timeout=300 \
-            --junitxml=results/windows-st-cross.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes --outcomes-file=results/windows-st-cross.jsonl \
-            "${deselect[@]}" tests/system 2>&1 | tee results/windows-st-cross.log
-      - name: Run the listed exclusions (never fails the job)
+            --junitxml=results/windows-st-cross.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes -p scripts.ci.windows_pytest --outcomes-file=results/windows-st-cross.jsonl \
+            --ignore-glob='tests/system/test_console_*.py' tests/system 2>&1 | tee results/windows-st-cross.log
+      - name: Run the listed exclusions (their results never fail the job)
         if: ${{ !cancelled() }}
-        continue-on-error: true
         timeout-minutes: 5
         run: |
           set -o pipefail
           uv run --no-sync python -m scripts.ci.windows_pytest run-excluded \
-            --out results/windows-st-cross.excluded.jsonl tests/system 2>&1 | tee results/windows-st-cross.excluded.log
+            --out results/windows-st-cross.excluded.jsonl --ignore-glob='tests/system/test_console_*.py' tests/system 2>&1 | tee results/windows-st-cross.excluded.log
       - name: Keep logs and JUnit
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
@@ -852,16 +932,14 @@ jobs:
         run: |
           set -uo pipefail
           mkdir -p results
-          mapfile -t deselect < <(uv run --no-sync python -m scripts.ci.windows_pytest deselect | tr -d '\r')
           status=0
           uv run --no-sync python -m pytest -v -rfEs --continue-on-collection-errors -o faulthandler_timeout=300 \
-            --junitxml=results/windows-contract.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes --outcomes-file=results/windows-contract.jsonl \
-            "${deselect[@]}" tests/contract 2>&1 | tee results/windows-contract.log || status=1
+            --junitxml=results/windows-contract.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes -p scripts.ci.windows_pytest --outcomes-file=results/windows-contract.jsonl \
+            tests/contract 2>&1 | tee results/windows-contract.log || status=1
           uv run --no-sync python tests/contract/backend_parity/run_matrix.py --release 2>&1 | tee results/windows-contract-matrix.log || status=1
           exit "$status"
-      - name: Run the listed exclusions (never fails the job)
+      - name: Run the listed exclusions (their results never fail the job)
         if: ${{ !cancelled() }}
-        continue-on-error: true
         timeout-minutes: 5
         run: |
           set -o pipefail
@@ -914,13 +992,11 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p results
-          mapfile -t deselect < <(uv run --no-sync python -m scripts.ci.windows_pytest deselect | tr -d '\r')
           uv run --no-sync python -m pytest -v -rfEs --continue-on-collection-errors -o faulthandler_timeout=300 \
-            --junitxml=results/windows-install.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes --outcomes-file=results/windows-install.jsonl \
-            "${deselect[@]}" tests/install 2>&1 | tee results/windows-install.log
-      - name: Run the listed exclusions (never fails the job)
+            --junitxml=results/windows-install.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes -p scripts.ci.windows_pytest --outcomes-file=results/windows-install.jsonl \
+            tests/install 2>&1 | tee results/windows-install.log
+      - name: Run the listed exclusions (their results never fail the job)
         if: ${{ !cancelled() }}
-        continue-on-error: true
         timeout-minutes: 5
         run: |
           set -o pipefail
@@ -988,7 +1064,7 @@ jobs:
 
   windows-coverage:
     name: 3 · Windows Coverage
-    needs: [linux-ut-server, linux-ut-client, linux-ut, linux-st, linux-st-cross, contract, install, windows-server-members, windows-server, windows-client, windows-unit, windows-st, windows-st-cross, windows-contract, windows-install]
+    needs: [linux-ut-server, linux-ut-client, linux-ut, linux-st, linux-st-console, linux-st-cross, contract, install, windows-server-members, windows-server, windows-client, windows-unit, windows-st, windows-st-console, windows-st-cross, windows-contract, windows-install]
     # Runs only when every upstream job finished; otherwise ends skipped, which the gate
     # treats as no verdict (docs/ci/contract.md, "Pull request Windows coverage").
     if: ${{ always() && !contains(needs.*.result, 'cancelled') && !contains(needs.*.result, 'skipped') }}
@@ -1009,12 +1085,13 @@ jobs:
         run: |
           python3 -m scripts.ci.windows_pytest coverage \
             --linux outcomes/outcomes-linux-ut-server/linux-ut-server.jsonl outcomes/outcomes-linux-ut-client/linux-ut-client.jsonl outcomes/outcomes-linux-ut/linux-ut.jsonl \
-            outcomes/outcomes-linux-st/linux-st.jsonl outcomes/outcomes-linux-st-cross/linux-st-cross.jsonl outcomes/outcomes-linux-contract/linux-contract.jsonl outcomes/outcomes-linux-install/linux-install.jsonl \
+            outcomes/outcomes-linux-st/linux-st.jsonl outcomes/outcomes-linux-st-console/linux-st-console.jsonl outcomes/outcomes-linux-st-cross/linux-st-cross.jsonl outcomes/outcomes-linux-contract/linux-contract.jsonl outcomes/outcomes-linux-install/linux-install.jsonl \
             --windows outcomes/outcomes-windows-server-members/windows-server-members.jsonl outcomes/outcomes-windows-server-members/windows-server-members.excluded.jsonl \
             outcomes/outcomes-windows-server/windows-server.jsonl outcomes/outcomes-windows-server/windows-server.excluded.jsonl \
             outcomes/outcomes-windows-client/windows-client.jsonl outcomes/outcomes-windows-client/windows-client.excluded.jsonl \
             outcomes/outcomes-windows-unit/windows-unit.jsonl outcomes/outcomes-windows-unit/windows-unit.excluded.jsonl \
             outcomes/outcomes-windows-st/windows-st.jsonl outcomes/outcomes-windows-st/windows-st.excluded.jsonl \
+            outcomes/outcomes-windows-st-console/windows-st-console.jsonl outcomes/outcomes-windows-st-console/windows-st-console.excluded.jsonl \
             outcomes/outcomes-windows-st-cross/windows-st-cross.jsonl outcomes/outcomes-windows-st-cross/windows-st-cross.excluded.jsonl \
             outcomes/outcomes-windows-contract/windows-contract.jsonl outcomes/outcomes-windows-contract/windows-contract.excluded.jsonl \
             outcomes/outcomes-windows-install/windows-install.jsonl outcomes/outcomes-windows-install/windows-install.excluded.jsonl

@@ -32,7 +32,7 @@ The desktop app ships the Client's console assets and serves them inside the san
 
 When the selected profile is absent, TeamUp shows the [first-run connection screen](#first-run-connection-571), which offers HTTPS, SSH and Local on macOS and Windows (WSL2). The rest of this section describes the SSH forward that TeamUp.app manages on macOS. For SSH, the TeamUp port defaults to 8765 and targets IPv4 loopback on the SSH host. Enter a host or OpenSSH alias and, if needed, a user, an SSH port and an identity file. OpenSSH reads the current user's SSH configuration and uses known host keys and available credentials in batch mode. An unknown or changed key, authentication failure, and an unreachable remote TeamUp listener produce distinct setup errors. An operator provisions the SSH access, verified host key, and TeamUp account.
 
-The Client profile owner creates a private profile after a successful verified probe over a disposable forward. The first-run screen publishes it through the settings bridge. The installed runtime's desktop-only `connection-setup` command, which the macOS host still serves at `POST /api/connection/setup` although no shipped renderer calls it (see [Compatibility](#compatibility)), does the same for a host and TeamUp port only: it validates the destination and atomically creates the selected file using exclusive publication. The operation may be repeated after failure, and concurrent setup cannot replace the first saved profile. Existing profiles use their configured transport. A managed profile has `managed_ssh: {"host":"<OpenSSH destination>","remote_port":8765}` and a dedicated `server_socket`. The transport and destination are part of the remembered login scope. Open a managed profile in TeamUp.app. The terminal login and direct Server operations in `teamup-client members` are available with user-managed profiles. Agent IPC continues to use the profile's existing Client socket.
+The Client profile owner creates a private profile after a successful verified probe over a disposable forward. The first-run screen publishes it through the settings bridge. The installed runtime's desktop-only `connection-setup` command, which the macOS host still serves at `POST /api/connection/setup` although no shipped renderer calls it (see [Compatibility](#compatibility)), does the same for a host and TeamUp port only: it validates the destination and atomically creates the selected file using exclusive publication, with a [new private directory](#the-private-directory-of-an-original-profile-762) for its sockets. The operation may be repeated after failure, and concurrent setup cannot replace the first saved profile. Existing profiles use their configured transport. A managed profile has `managed_ssh: {"host":"<OpenSSH destination>","remote_port":8765}` and a dedicated `server_socket`. The transport and destination are part of the remembered login scope. Open a managed profile in TeamUp.app. The terminal login and direct Server operations in `teamup-client members` are available with user-managed profiles. Agent IPC continues to use the profile's existing Client socket.
 
 The running Client owns the desired intent in a private file beside its IPC socket, defaults to `connected` for a new managed profile, and atomically persists changes under the Client's existing profile socket lock. The macOS provider starts a dedicated foreground OpenSSH process for the profile. It verifies the host key, disables interactive authentication and inherited forwarding, and adds one private Unix socket forward using its own OpenSSH control socket. Its private ownership record lets a subsequent launch remove a known stale socket after confirming that it has no listener. The Client holds a private input pipe for the provider's lifetime. Closing it asks the provider to stop its SSH child and clean up the forward it created. The provider returns `ready` after the forward returns TeamUp build metadata or the compatible account-capabilities denial. It reports a fixed error code on failure. Raw OpenSSH output and process and socket identities stay inside the transport boundary. An independent forward is unaffected.
 
@@ -729,37 +729,17 @@ When the original profile is selected, **Connect** sends
       starts with the `~name` of an unknown user (`invalid_configuration`).
    c. It refuses with `profile_exists` if anything exists at the path,
       a dangling link included.
-   d. It names the profile's sockets in a private `.teamup-<digest>/`
-      directory beside the profile, the layout `connection-setup` already
-      uses, with the digest taken from the resolved parent directory and the
-      file name. It refuses with `profile_location_unusable` when that
-      location cannot hold the sockets: the socket path would be too long, the
-      path contains a colon, or the directory or the Client lock file in it
-      already exists and is not private to the current user. It refuses with
+   d. It checks that the location can hold the profile and its
+      [private directory](#the-private-directory-of-an-original-profile-762).
+      It refuses with `profile_location_unusable` when the socket path in that
+      directory would be too long or the path contains a colon. It refuses with
       the same code when the current user cannot create the profile there: the
       profile's directory, or the nearest existing one above it when it is
       missing, is not a directory or gives this user no permission to create
-      entries, or an existing socket directory gives none. The helper does
-      not create the directory; the launcher and the Client create it, as
-      they do today.
-   e. It refuses with `client_running` when a live process holds the Client
-      lock in that directory (`client.sock.lock`). A Client reads and
-      parses its profile, then takes this lock and keeps it until it exits,
-      whether it is
-      signed in and listening on `client.sock` or still waiting for sign-in
-      with no socket. Such a Client was started for a profile that has since
-      been deleted at this path. The launcher would attach the desktop to it,
-      and the window would show the Server of the deleted profile, not the
-      one just entered. The lock owner (`teamup_client._local`) answers this
-      through `endpoint_in_use`, which creates and changes nothing. The
-      operating system does not report who holds this lock, so the function
-      asks for it shared, without waiting, and gives it back at once. No
-      profile exists at the path, and a Client must read its profile before it
-      asks for the lock, so no new Client can begin to start here. One small
-      window remains: a Client that read the profile just before it was
-      deleted, and has not asked for the lock yet, is not seen, and it can
-      still start for the deleted profile. A lock file, socket file or cache left by a Client that
-      has exited is not a refusal.
+      entries.
+   e. It does not look for a Client that an earlier profile at this path
+      started. The launcher finds a Client only through the socket that the
+      profile names, so it cannot attach the desktop to that one.
    f. It probes the draft: the transport, then a TeamUp answer.
    g. For `setup` only, the Client configuration owner
       (`teamup_client._config`) publishes the original profile by exclusive
@@ -794,10 +774,49 @@ When the original profile is selected, **Connect** sends
    date: the next request runs the launcher at once. The answer to the renderer
    is still `profile_exists`.
 
-Other state that a deleted profile left in that directory (the offline cache
-and a saved connection intent) is inherited, as with `connection-setup`. The
-Keychain item is keyed by the profile path and is submitted only when the
-remembered scope matches the new destination.
+##### The private directory of an original profile (#762)
+
+An original profile names its sockets in a private directory beside it,
+`.teamup-<16 hexadecimal digits>/`. The Client keeps its lock, its caches, the
+connection intent and the last sign-out reason there too.
+
+- **New for each profile.** The digits are random, and a name that already
+  exists is not used. Every publication of an original profile, by `setup` for
+  all three transports and by `connection-setup`, draws a new name. A profile
+  that is set up again after its file was deleted or moved therefore starts
+  with no cache, connection intent or sign-out reason from the earlier one.
+- **An earlier directory is left alone.** Publication never opens, adopts,
+  changes or deletes a directory of an earlier profile. A profile file that was
+  only moved still names its directory and keeps working. A directory whose
+  profile was deleted stays on disk, old message text included, until the
+  person deletes it.
+- **Existing profiles are not migrated.** `socket_path` in the profile file is
+  the only record of the directory. Nothing derives the directory from the
+  profile's path, so a profile from an earlier build keeps the one it names.
+- **The profile file is the only thing published.** The Client configuration
+  owner only chooses the name. The launcher or the Client creates the directory
+  with mode `0700` on first start and refuses one that is a link, belongs to
+  another user or is open to others, as before. So a setup that loses the race
+  to publish, or stops at any point, leaves no directory behind.
+- **Same length as before.** `/.teamup-<16 digits>/client.sock` takes 37 bytes,
+  as it did when the digits were a digest of the path. The resolved directory
+  of the profile can take 66 bytes on macOS and 70 on Linux; see
+  [Socket path length](mcp-client-v1.md#socket-path-length).
+
+An agent whose `TEAMUP_SOCKET` names the socket of a deleted profile does not
+follow to the new one. Its installation entry was in the deleted profile, so it
+needs a new entry in any case; set `TEAMUP_SOCKET` to the new `socket_path` at
+the same time. A Client of the deleted profile that still runs keeps serving the
+agents attached to it until it exits. No launcher starts it again.
+
+The Keychain item is keyed by the profile path and is submitted only when its
+remembered scope matches the new profile's. For HTTPS the scope is the
+destination, so a remembered sign-in still works after the same Server is set up
+again. For managed SSH the scope also contains `server_socket`, which is in the
+new private directory. A remembered sign-in is therefore not submitted after a
+profile was deleted and set up again, even for the same SSH Server: the sign-in
+form reports `scope_changed` and the person signs in once more. This is accepted,
+because it is rare and nothing is sent to a Server that was not confirmed.
 
 The renderer then refreshes. The launcher finds the profile and starts its
 Client, and the window shows the existing sign-in screen. Nothing else changes for a shared Server: the person
@@ -819,7 +838,7 @@ operation, and every existing profile file stays byte-for-byte as it was.
 | --- | --- |
 | `invalid_request` | Malformed request, unknown provider or field, or `id: "default"` where it is not accepted |
 | `invalid_configuration` | The draft fails the provider's validation, or the profile path is not absolute or names an unknown user after `~` |
-| `profile_location_unusable` | The profile's location cannot be used. It cannot hold the private sockets: the socket path would be too long, the path contains a colon, or a leftover socket directory or Client lock file there is not private to the current user. Or the profile cannot be created there: a directory is not writable, something else has its place, or the write failed. The message says that TeamUp cannot use the place where it keeps its profile and never shows the path. |
+| `profile_location_unusable` | The profile's location cannot be used. It cannot hold the private sockets: the socket path would be too long or the path contains a colon. Or the profile cannot be created there: a directory is not writable, something else has its place, or the write failed. The message says that TeamUp cannot use the place where it keeps its profile and never shows the path. |
 | `invalid_provider` | The helper does not know the provider |
 | `file_unavailable` | A key or certificate file is missing, unreadable or not an absolute path. A leading `~` is expanded first; a path whose home directory cannot be found, such as `~name` for an unknown user, counts as not absolute |
 | `connection_failed` | HTTPS and Local: the address could not be reached, or the connection broke off before an answer (#572) |
@@ -827,7 +846,7 @@ operation, and every existing profile file stays byte-for-byte as it was.
 | `server_unavailable` | The destination was reached but did not give a usable TeamUp answer |
 | `host_verification_failed`, `authentication_failed`, `ssh_unavailable`, `socket_conflict`, `transport_unavailable` | The SSH probe failed |
 | `profile_exists` | Something exists at the original profile path. The helper maps the failed exclusive creation, and its earlier existence check, to this code and never replaces the file. **Try again** starts that profile's Client without a restart (#831). If it cannot be started, the startup message takes the place of the screen. |
-| `client_running` | A live process holds the Client lock beside the profile path: a Client started for a deleted profile at the same path, signed in or still waiting for sign-in. The message says that TeamUp is still running in the background from an earlier setup and to restart the computer, which ends that Client; stopping the `teamup-client` process does the same. |
+| `client_running` | Only from a Client runtime that predates #762, which on Windows (WSL2) is installed separately: a Client started for a deleted profile at the same path still runs. The message says that TeamUp is still running in the background from an earlier setup and to restart the computer, which ends that Client. The current helper never answers it. |
 | `update_required` | The installed Client runtime predates `setup`. An older helper validates the draft and then answers `invalid_request` to the unknown operation, without probing or writing; the bridge maps exactly that answer to `update_required`. A helper that implements `setup` never answers `invalid_request`. |
 | `switching` | A save or select already committed and the desktop is relaunching |
 | `unavailable` (HTTP 503) | The helper could not be run or did not finish. If it was stopped after publication, the profile exists: a retry answers `profile_exists`, and **Try again** starts its Client. |
@@ -895,16 +914,17 @@ Settings.
 - Helper and configuration owner (`test_settings.py`): `setup` publishes each
   transport with the private socket layout, never replaces a file, and refuses
   a relative path, an unknown `~name`, a location that cannot hold the sockets
-  or cannot be written (a missing directory below an unwritable one included),
-  and an earlier
-  Client holding the lock, signed in or not; what an exited Client leaves is
-  not refused; a first-run `test` reports the same refusals. The lock owner
+  or cannot be written (a missing directory below an unwritable one included).
+  Setting up again at the same path draws a new private directory, leaves the
+  earlier one byte for byte as it was and is not refused while the earlier
+  Client runs; of several processes that publish at once one wins and no
+  directory is left (#762). The lock owner
   (`test_local_private_paths.py`): `endpoint_in_use` sees a live holder, not
   one that exited, and creates nothing. Over real OpenSSH
   (`tests/system/test_managed_ssh_connection.py`): an unverified host
   publishes nothing, the launcher opens sign-in on the published profile, and
-  with that profile deleted the real Client waiting at sign-in is reported
-  as `client_running` until it exits.
+  with that profile deleted while its Client waits at sign-in, a new setup
+  opens its own Client.
 - Bridge and helper together (`tests/integration/test_settings_bridge.py`): the
   real bridge renames and re-saves a saved connection through the real helper
   process, and every profile, session and login file stays byte-for-byte as it
@@ -926,7 +946,7 @@ Settings.
 
 The Electron main process owns one catalog per base profile and atomically replaces its private file. Each native entry identifies an immutable Client destination. The default entry refers to the preexisting Client file. A changed destination gets a new file and socket. Managed SSH accepts optional `ssh_port` and `identity_file` in addition to `host` and `remote_port`. Those options are passed as separate arguments, validated before launch and included in credential scoping. The Windows Electron build runs the same adapter inside WSL and uses WSL paths. Host facilities encrypt saved provider secrets with Electron safeStorage and refuse to persist a secret without protected storage.
 
-The host invokes `python -I -m teamup_client.settings` from its configured runtime over private standard streams. Its operations are `describe`, `test`, `create`, `setup`, `summary` and a host-only `serve` operation. `summary` takes profile paths from the host and returns each profile's [display-safe destination](#client-read-get-apidestination), or null; see [the offer](#the-saved-ssh-connection-offer). A `config` path that `create`, `setup` or a first-run `test` uses and that is not absolute after `~` is expanded is refused with `invalid_configuration` and nothing is written. `setup` is `create` for the original profile: the same draft validation and probe, then exclusive publication with the profile's sockets in a private `.teamup-<digest>/` directory beside it. `test` with `first_run: true` and a `config` path is the first-run test: it also reports what `setup` would refuse at that path and publishes nothing. Any other `test` only probes and ignores `config`. Only the host allocates the profile file ID. Field descriptions are data. The service validates the complete draft against the selected provider. Activation relaunches the desktop against the saved selection. Existing agents remain attached to their original Client.
+The host invokes `python -I -m teamup_client.settings` from its configured runtime over private standard streams. Its operations are `describe`, `test`, `create`, `setup`, `summary` and a host-only `serve` operation. `summary` takes profile paths from the host and returns each profile's [display-safe destination](#client-read-get-apidestination), or null; see [the offer](#the-saved-ssh-connection-offer). A `config` path that `create`, `setup` or a first-run `test` uses and that is not absolute after `~` is expanded is refused with `invalid_configuration` and nothing is written. `setup` is `create` for the original profile: the same draft validation and probe, then exclusive publication with the profile's sockets in a [new private directory](#the-private-directory-of-an-original-profile-762) beside it. `test` with `first_run: true` and a `config` path is the first-run test: it also reports what `setup` would refuse at that path and publishes nothing. Any other `test` only probes and ignores `config`. Only the host allocates the profile file ID. Field descriptions are data. The service validates the complete draft against the selected provider. Activation relaunches the desktop against the saved selection. Existing agents remain attached to their original Client.
 
 ### Workspace capabilities and room pages
 
