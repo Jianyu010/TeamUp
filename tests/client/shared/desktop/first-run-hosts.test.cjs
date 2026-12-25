@@ -27,20 +27,23 @@ function execFileStub(run) {
     const {stdout, stderr = ""} = run();
     done(null, stdout, stderr);
   };
-  execFile[promisify.custom] = async () => ({stderr: "", ...run()});
+  execFile[promisify.custom] = async () => ({stderr: "", ...await run()});
   return execFile;
 }
 
-async function start(t, name, platform, replacements) {
+async function start(t, name, platform, replacements, hold = null) {
   const main = resolve(__dirname, "../../../../client", name, "desktop/main.cjs");
   const directory = await mkdtemp(join(tmpdir(), "teamup-first-run-host-"));
   t.after(() => rm(directory, {recursive: true, force: true}));
-  const run = {directory, launches: 0, published: false, helper: [], restarts: 0, errors: []};
-  const launch = () => { run.launches++; return {stdout: run.published ? address : setupAnswer}; };
+  const run = {directory, hold, launches: 0, published: false, now: 1_000_000, helper: [], restarts: 0, errors: []};
+  const launch = () => { run.launches++; if (run.fails) throw new Error("the launcher failed"); if (run.hold) return new Promise(done => run.hold.push(done)); return {stdout: run.published ? address : setupAnswer}; };
   const helper = async input => {
     run.helper.push(input.op);
     if (input.op === "describe") return {providers};
-    if (input.op === "setup") run.published = true;
+    if (input.op === "setup") {
+      if (run.published) return {error: "profile_exists"};
+      run.published = true;
+    }
     return {state: "ready"};
   };
   const app = Object.assign(new EventEmitter(), {
@@ -76,7 +79,7 @@ async function start(t, name, platform, replacements) {
     shell: {},
   };
   const load = createRequire(main);
-  const fakes = {electron, ...replacements({load, launch, helper, directory})};
+  const fakes = {electron, "node:perf_hooks": {performance: {now: () => run.now}}, ...replacements({load, launch, helper, directory})};
   runInNewContext(await readFile(main, "utf8"), {
     __dirname: dirname(main), require: id => fakes[id] ?? load(id), setImmediate, Promise,
     process: {platform, arch: platform === "darwin" ? "arm64" : "x64", resourcesPath: directory, env: {
@@ -122,33 +125,159 @@ async function firstRunReopensInPlace(t, name, platform, replacements) {
   return {run, after, body};
 }
 
+// A profile created outside the window, for example from a terminal (#831).
+async function findsAProfileCreatedElsewhere(t, name, platform, replacements) {
+  const run = await start(t, name, platform, replacements);
+  const setup = async () => (await (await run.send("/api/connection")).json()).state === "setup_required";
+  assert.equal(await setup(), true);
+  assert.equal(run.launches, 1);
+  // Quick focus events share a launch: at most one a second.
+  run.now += 1000;
+  for (let event = 0; event < 5; event++) {
+    assert.equal(await setup(), true);
+    run.now += 199;
+  }
+  assert.equal(run.launches, 2);
+  // So do reads that arrive together.
+  run.now += 1000;
+  assert.deepEqual(await Promise.all([setup(), setup(), setup()]), [true, true, true]);
+  assert.equal(run.launches, 3);
+
+  // The next read finds a profile created 2 seconds after an ordinary answer.
+  run.published = true;
+  run.now += 2000;
+  assert.equal(await setup(), false);
+  assert.equal(run.launches, 4);
+  // The endpoint that was found is kept.
+  run.now += 60000;
+  assert.equal(await setup(), false);
+  assert.equal(run.launches, 4);
+  assert.equal(run.restarts, 0);
+}
+
+// The renderer gives a read up after 6.5 seconds and asks again 5 seconds later:
+// where every launch takes 8 seconds, the first answer must still be there. An
+// answer the read may just have missed is kept too, one it surely got is not.
+async function slowAnswerServesTheNextPoll(t, took, kept, name, platform, replacements) {
+  const held = [];
+  const run = await start(t, name, platform, replacements, held);
+  while (!held.length) await new Promise(done => setImmediate(done));
+  run.now += took;
+  held[0]({stdout: setupAnswer});
+  run.hold = null;
+  await new Promise(done => setImmediate(done));
+  run.now += kept - 1;
+  assert.equal((await (await run.send("/api/connection")).json()).state, "setup_required");
+  assert.equal(run.launches, 1);
+  // It is not kept for good.
+  run.published = true;
+  run.now += 1;
+  assert.notEqual((await (await run.send("/api/connection")).json()).state, "setup_required");
+  assert.equal(run.launches, 2);
+}
+
+// A setup answer or a failure from a launch that has been replaced must not
+// limit the endpoint that came after it.
+async function lateAnswerIsIgnored(t, fails, name, platform, replacements) {
+  const run = await start(t, name, platform, replacements);
+  await run.send("/api/connection");
+  await run.send("/api/settings", {op: "list"});
+  run.now += 10000;
+  run.hold = [];
+  const replaced = run.send("/api/connection");
+  run.published = true;
+  assert.deepEqual(await (await run.send("/api/settings", draft)).json(), {error: "profile_exists"});
+  const current = run.send("/api/connection");
+  while (run.hold.length < 2) await new Promise(done => setImmediate(done));
+  assert.equal(run.launches, 3);
+  run.hold[0](fails ? Promise.reject(new Error("the launcher failed")) : {stdout: setupAnswer});
+  assert.equal((await (await replaced).json()).state, fails ? "unavailable" : "setup_required");
+  run.hold[1]({stdout: address});
+  assert.notEqual((await (await current).json()).state, "setup_required");
+  run.now += 60000;
+  run.hold = null;
+  assert.notEqual((await (await run.send("/api/connection")).json()).state, "setup_required");
+  assert.equal(run.launches, 3);
+}
+
+// The requests of one attempt share a failed launch; the next attempt does not.
+async function failedLaunchIsShared(t, name, platform, replacements) {
+  const run = await start(t, name, platform, replacements);
+  await run.send("/api/connection");
+  run.now += 10000;
+  run.fails = run.published = true;
+  for (const attempt of [2, 3]) {
+    assert.equal((await run.send("/api/connection")).status, 503);
+    assert.deepEqual(await (await run.send("/api/workspace")).json(), {state: "client_startup_failed"});
+    assert.equal((await (await run.send("/api/destination")).json()).reason, "client_unavailable");
+    assert.equal(run.launches, attempt);
+    run.now += 1000;
+  }
+  run.fails = false;
+  assert.notEqual((await run.send("/api/connection")).status, 503);
+  assert.equal(run.launches, 4);
+}
+
+// Connect learned that the profile exists: the next read does not wait.
+async function profileExistsAsksAgain(t, name, platform, replacements) {
+  const run = await start(t, name, platform, replacements);
+  assert.equal((await (await run.send("/api/connection")).json()).state, "setup_required");
+  await run.send("/api/settings", {op: "list"});
+  run.published = true;
+  assert.deepEqual(await (await run.send("/api/settings", draft)).json(), {error: "profile_exists"});
+  assert.equal(run.launches, 1);
+  assert.notEqual((await (await run.send("/api/connection")).json()).state, "setup_required");
+  assert.equal(run.launches, 2);
+  assert.equal(run.restarts, 0);
+}
+
+const wsl = ({load, launch, helper}) => ({
+  "./launcher-command.cjs": {
+    launchConsole: async ({settingsCommand}) => settingsCommand ? ["settings-helper"] : launch(),
+    runtimePath: async file => file,
+  },
+  "../../shared/desktop/settings.cjs": {
+    ...load("../../shared/desktop/settings.cjs"),
+    runHelper: (_command, input) => helper(input),
+  },
+});
+const macos = ({load, launch, helper, directory}) => ({
+  "node:os": {...require("node:os"), userInfo: () => ({homedir: directory})},
+  "node:child_process": {execFile: execFileStub(launch)},
+  "../../shared/desktop/settings.cjs": {
+    ...load("../../shared/desktop/settings.cjs"),
+    runHelper: (_command, input) => helper(input),
+  },
+  "./console-login.cjs": {createDesktopLogin: () => ({restore: async () => {}, setPaused() {}})},
+  "./keychain.cjs": {createKeychain: () => ({})},
+  "./admin-window.cjs": {createAdminWindow: () => ({})},
+  "./updates/update-service.cjs": {createUpdateService: () => ({})},
+});
+
+for (const [label, ...host] of [["WSL", "windows-wsl", "win32", wsl], ["macOS", "macos", "darwin", macos]]) {
+  test(`the ${label} host finds a profile created elsewhere without a launch for every read`,
+    t => findsAProfileCreatedElsewhere(t, ...host));
+  for (const [took, kept] of [[5900, 1000], [6500, 10000], [8000, 10000]]) {
+    test(`the ${label} host keeps the setup answer of a launch of ${took} ms for ${kept} ms`,
+      t => slowAnswerServesTheNextPoll(t, took, kept, ...host));
+  }
+  test(`the ${label} host asks the launcher at once after profile_exists`,
+    t => profileExistsAsksAgain(t, ...host));
+  test(`the ${label} host starts the launcher once for the requests of a failed attempt`,
+    t => failedLaunchIsShared(t, ...host));
+  test(`the ${label} host ignores a late setup answer from a launch it replaced`,
+    t => lateAnswerIsIgnored(t, false, ...host));
+  test(`the ${label} host ignores a late failure of a launch it replaced`,
+    t => lateAnswerIsIgnored(t, true, ...host));
+}
+
 test("the WSL host reads the launcher's setup answer and asks the launcher again after the first-run save", async t => {
-  const {after, body} = await firstRunReopensInPlace(t, "windows-wsl", "win32", ({load, launch, helper}) => ({
-    "./launcher-command.cjs": {
-      launchConsole: async ({settingsCommand}) => settingsCommand ? ["settings-helper"] : launch(),
-      runtimePath: async file => file,
-    },
-    "../../shared/desktop/settings.cjs": {
-      ...load("../../shared/desktop/settings.cjs"),
-      runHelper: (_command, input) => helper(input),
-    },
-  }));
+  const {after, body} = await firstRunReopensInPlace(t, "windows-wsl", "win32", wsl);
   // With a Client endpoint the WSL host does not publish this route.
   assert.equal(after.status, 404);
   assert.deepEqual(body, {state: "not_found"});
 });
 
 test("the macOS host asks the launcher again after the first-run save", async t => {
-  await firstRunReopensInPlace(t, "macos", "darwin", ({load, launch, helper, directory}) => ({
-    "node:os": {...require("node:os"), userInfo: () => ({homedir: directory})},
-    "node:child_process": {execFile: execFileStub(launch)},
-    "../../shared/desktop/settings.cjs": {
-      ...load("../../shared/desktop/settings.cjs"),
-      runHelper: (_command, input) => helper(input),
-    },
-    "./console-login.cjs": {createDesktopLogin: () => ({restore: async () => {}, setPaused() {}})},
-    "./keychain.cjs": {createKeychain: () => ({})},
-    "./admin-window.cjs": {createAdminWindow: () => ({})},
-    "./updates/update-service.cjs": {createUpdateService: () => ({})},
-  }));
+  await firstRunReopensInPlace(t, "macos", "darwin", macos);
 });
