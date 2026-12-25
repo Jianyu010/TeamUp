@@ -45,7 +45,7 @@ VISIBLE_TO = {
         "and of your own account, can find, join or read it. Nobody else can tell it "
         "exists. Pass [] to hide it from every account but your own. Leaving it out, or "
         "passing null, makes a room that is not hidden. Hiding cannot be undone, and an "
-        "account can be removed later only by a trusted human in the Console."
+        "account can be removed later only by a trusted human, with teamup-client rooms revoke."
     ),
 }
 DESCRIPTION = {"type": ["string", "null"], "minLength": 1, "maxLength": 8_000}
@@ -356,7 +356,7 @@ TOOLS = [
         "is in the room's trusted pool may do this (can_grant in teamup_room_visible_to). "
         "It gives no role in the room and invites nobody: tell the account's members, or "
         "invite one with teamup_invite_to_room. Do it only when your human asks. It cannot "
-        "be undone from here: only a trusted human can remove an account, in the Console. "
+        "be undone from here: only a trusted human can remove an account, with teamup-client rooms revoke. "
         "It does not let an account back in after one of its members was removed from the "
         "room, even if the account was also removed from the list since: that takes a new "
         "grant by a trusted human. A new named invitation lets in only the member it names. "
@@ -760,16 +760,19 @@ async def unread_hint(
 HIDDEN_ROOM_TOOLS = ("teamup_room_visible_to", "teamup_grant_room_visibility")
 
 
-def hidden_room_support_hint(name, arguments, code):
+def hidden_room_support_hint(name, arguments, code, message):
     """Say what an invalid_request may mean when the local Client predates hidden rooms.
 
     A Server that does not offer hidden rooms is reported by a current Client as
     unsupported_capability, in its own plain words. An older local Client knows
     neither the new tools nor ``visible_to`` and rejects them as a bare
     invalid_request, which a current Client also returns for wrong arguments, so this
-    is worded as a possibility.
+    is worded as a possibility. A Server's refusal arrives explained and gets no guess.
     """
-    if code != "invalid_request" or not isinstance(arguments, dict):
+    if (
+        code != "invalid_request" or not isinstance(arguments, dict)
+        or not message.endswith("method or parameters")
+    ):
         return ""
     if name not in HIDDEN_ROOM_TOOLS and "visible_to" not in arguments:
         return ""
@@ -1048,7 +1051,7 @@ def create_mcp(
                         "launch and the existing installation key."
                     )
             detail += outcome_support_hint(name, arguments, error.code)
-            detail += hidden_room_support_hint(name, arguments, error.code)
+            detail += hidden_room_support_hint(name, arguments, error.code, error.message)
             return CallToolResult(
                 isError=True,
                 content=[

@@ -55,6 +55,9 @@ class Notices:
     def remember_room(self, *_args, **_kwargs):
         return None
 
+    def remember_hidden_rooms(self, *_args, **_kwargs):
+        return None
+
     def room_name(self, *_args, **_kwargs):
         return None
 

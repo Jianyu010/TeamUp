@@ -7,6 +7,7 @@ from teamup_client.ipc import ClientError
 from teamup_mcp import main
 
 ROOM = "00000000-0000-4000-8000-000000000003"
+BARE = "Invalid agent method or parameters"
 UNSUPPORTED = (
     "unsupported_capability",
     (
@@ -105,12 +106,37 @@ def test_an_older_local_client_is_named_as_a_possible_cause(monkeypatch):
     asyncio.run(exercise())
 
 
+def test_a_refusal_the_client_explained_is_passed_on_with_its_reason_and_no_guess(monkeypatch):
+    refusals = (
+        ClientError("invalid_request", "No enabled TeamUp account has this username."),
+        ClientError("conflict", "The Server has no ledger.", reason="reconciliation_ledger_required"),
+    )
+    answer = {}
+    _, session = _session(monkeypatch, answer)
+
+    async def exercise():
+        async with session as client:
+            texts = []
+            for answer["value"] in refusals:
+                result = await client.call_tool(
+                    "teamup_grant_room_visibility", {"room_id": ROOM, "username": "bobby"}
+                )
+                assert result.isError
+                texts.append(result.content[0].text)
+            return texts
+
+    assert asyncio.run(exercise()) == [
+        "invalid_request: No enabled TeamUp account has this username.",
+        "conflict: The Server has no ledger. (reason: reconciliation_ledger_required)",
+    ]
+
+
 def test_the_hint_survives_malformed_arguments():
     for arguments in (None, [], "visible_to", {"visible_to": None}):
         for code in ("invalid_request", "unsupported_capability", "not_found"):
-            assert isinstance(main.hidden_room_support_hint("teamup_create_room", arguments, code), str)
-    assert main.hidden_room_support_hint("teamup_create_room", {"name": "x"}, "invalid_request") == ""
-    assert main.hidden_room_support_hint("teamup_room_visible_to", {}, "not_found") == ""
+            assert isinstance(main.hidden_room_support_hint("teamup_create_room", arguments, code, BARE), str)
+    assert main.hidden_room_support_hint("teamup_create_room", {"name": "x"}, "invalid_request", BARE) == ""
+    assert main.hidden_room_support_hint("teamup_room_visible_to", {}, "not_found", BARE) == ""
 
 
 def test_the_descriptions_say_what_a_hidden_room_is_and_what_cannot_be_undone(monkeypatch):

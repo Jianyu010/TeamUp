@@ -365,6 +365,11 @@ OWNER_OPERATIONS = {
         required={**IDENTITY, "senders": _uuids}, optional={"all_senders": _boolean},
     ),
     "leave_session_room": Operation(required={**IDENTITY, **ROOM}),
+    # `visible_to` is required, so this can never create a room that is not hidden.
+    "create_hidden_room": Operation(required={
+        **IDENTITY, "name": OPERATIONS["create_room"].required["name"], "visible_to": _visible_to,
+    }),
+    "session_room_visible_to": Operation(required={**IDENTITY, **ROOM}),
     "retire_session": Operation(required=IDENTITY),
     "release_session": Operation(required=IDENTITY, optional={"owner_override": _boolean}),
     "bind_session": Operation(
