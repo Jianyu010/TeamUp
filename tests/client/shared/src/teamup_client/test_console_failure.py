@@ -341,6 +341,28 @@ def test_only_a_wait_for_the_server_that_reaches_the_limit_is_a_connection_failu
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("destination,failed", [
+    (HTTPS, {"failure": "connection_failed"}), (SSH, {}), (SOCKET, {}), (None, {}),
+])
+def test_only_a_direct_destination_gets_a_class_at_the_time_limit(monkeypatch, destination, failed):
+    monkeypatch.setattr(_console, "CONSOLE_LOGIN_SECONDS", 0)  # Reached at the first wait.
+
+    async def never(*_arguments, **_options):
+        await asyncio.Event().wait()
+
+    upstream = _upstream.Upstream([SimpleNamespace(request=never)], None)
+
+    async def sign_in(username, password, remember_scope):
+        await upstream.login(username, password)
+
+    async def scenario():
+        session = ConsoleSession(None, sign_in, None, destination=destination)
+        assert await session.login("alice", "a password") == {"state": "unavailable", **failed}
+        assert session.destination_status() == {"destination": destination, **failed}
+
+    asyncio.run(scenario())
+
+
 def test_a_local_timeout_during_a_request_is_not_the_limit_of_the_sign_in():
     async def local_error(*_arguments, **_options):
         raise TimeoutError("a local file operation")
@@ -452,7 +474,8 @@ def test_the_newest_answer_is_kept_for_each_server():
     # Editing the profile again and again does not grow this without end.
     for number in range(10, 40):
         session._note_exchange({**other, "origin": f"https://{number}.example.com"}, number)
-    assert len(session._answered) == 8
+    # What is dropped is the oldest.
+    assert sorted(session._answered.values()) == list(range(32, 40))
 
 
 def test_a_check_that_hangs_during_an_answered_sign_in_records_nothing_when_it_fails():
@@ -493,6 +516,76 @@ def test_a_sign_in_that_is_answered_ends_the_failure_of_the_check_before_it():
         )
         assert await session.login("alice", "a password", remember_scope="scope") == {"state": "wrong_credentials"}
         assert session.destination_status() == {"destination": HTTPS}
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("ended_by", ["error", "time limit"])
+def test_a_profile_edited_during_the_account_check_names_the_server_the_sign_in_used(monkeypatch, ended_by):
+    other = {"transport": "https", "origin": "https://other.example.com"}
+    current = [HTTPS]
+
+    async def verify():
+        current[0] = other
+
+    async def never(*_arguments, **_options):
+        limits[0].reschedule(asyncio.get_running_loop().time())
+        await asyncio.Event().wait()
+
+    limits, timeout = [], asyncio.timeout
+
+    def recorded(delay):
+        limits.append(timeout(delay))
+        return limits[-1]
+
+    upstream = _upstream.Upstream([SimpleNamespace(request=never)], None)
+
+    async def sign_in(username, password, remember_scope, **_options):
+        if ended_by == "error":
+            raise _upstream.unavailable("connection_failed")
+        await upstream.login(username, password)
+
+    async def scenario():
+        session = ConsoleSession(
+            None, sign_in, "scope", verify_saved_account=verify, destination=lambda: HTTPS,
+            current_destination=lambda: current[0],
+        )
+        monkeypatch.setattr(asyncio, "timeout", recorded)
+        assert await session.login("alice", "a password", remember_scope="scope") == {
+            "state": "unavailable", "failure": "connection_failed",
+        }
+        assert session.destination_status() == {"destination": other, "failure": "connection_failed"}
+        current[0] = HTTPS
+        assert session.destination_status() == {"destination": HTTPS}
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("ended_by", ["error", "time limit"])
+@pytest.mark.parametrize("newer", ["answered", "failed"])
+def test_only_a_newer_answer_withholds_the_class_of_a_sign_in(monkeypatch, newer, ended_by):
+    if ended_by == "time limit":
+        monkeypatch.setattr(_console, "CONSOLE_LOGIN_SECONDS", 0)  # Reached at the first wait.
+    sessions = []
+    error = _upstream.unavailable("connection_failed") if newer == "failed" else None
+    failure = {"failure": "connection_failed"} if newer == "failed" else {}
+
+    async def overtaken(*_arguments, **_options):
+        # A newer exchange with the same Server ends while this one runs.
+        sessions[0]._note_exchange(HTTPS, next(sessions[0]._exchanges), error)
+        if ended_by == "error":
+            raise httpx.ConnectError("refused")
+        await asyncio.Event().wait()
+
+    upstream = _upstream.Upstream([SimpleNamespace(request=overtaken)], None)
+
+    async def sign_in(username, password, remember_scope):
+        await upstream.login(username, password)
+
+    async def scenario():
+        sessions.append(ConsoleSession(None, sign_in, None, destination=HTTPS))
+        assert await sessions[0].login("alice", "a password") == {"state": "unavailable", **failure}
+        assert sessions[0].destination_status() == {"destination": HTTPS, **failure}
 
     asyncio.run(scenario())
 

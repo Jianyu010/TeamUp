@@ -46,7 +46,7 @@ The [macOS Client package](macos-client-package.md) ships the matching Client ru
 
 ### Client startup recovery
 
-The packaged Console stays open if the local launcher cannot establish a Client endpoint. A rejected launch returns HTTP 503 `client_startup_failed` on the macOS bridge's `GET /api/workspace` route. The Console shows a local startup message with **Try again** and retries while its window is visible. A successful Client response clears the message and resumes the established Workspace or sign-in flow. The desktop release check remains available during Client startup recovery, including for a legacy enrollment-key profile with an unavailable Server.
+The packaged Console stays open if the local launcher cannot establish a Client endpoint. A rejected launch returns HTTP 503 `client_startup_failed` on the macOS bridge's `GET /api/workspace` route. The Console shows a local startup message with **Try again**. It repeats the launch by itself three times, 5 seconds apart, and then every 60 seconds while its window is visible, so that a profile whose SSH forward comes up later is still picked up. It also tries again when the window gets the focus or the person chooses **Try again**. Three quick repeats are available again after a launch succeeded, after the setup screen was shown, and when the person asks after they were used up. On macOS and Windows (WSL2) a failed launch answers every request of the following second, so that the requests of one attempt start the launcher once. The message names what a person can do: stop a Client that was started in a terminal, check the profile file, any SSH connection the profile uses and the Client installation, or add another connection in Settings. A successful Client response clears the message and resumes the established Workspace or sign-in flow. The desktop release check remains available during Client startup recovery, including for a legacy enrollment-key profile with an unavailable Server.
 
 ### Desktop Client updates on macOS
 
@@ -602,6 +602,31 @@ compete with the screen), and `GET /api/destination` answers
 slower first launch shows the usual connecting state until the next poll. The native Windows shell does not publish
 `/api/connection` and never shows this screen.
 
+A profile can also be created outside the window while the screen is shown, for
+example from a terminal (#831). The setup answer is therefore not kept for good:
+the macOS and Windows (WSL2) hosts reuse it for 1 second after the launcher gave
+it, for the requests that belong to the same attempt, and the first request after
+that runs the launcher again. Requests that arrive while the launcher runs share
+that launch. A launch that took 6 seconds or longer may have answered too late
+for the read that asked, so its setup answer is reused for 10 seconds. That is
+longer than the renderer's 5 second poll, and the next read still gets it.
+
+The renderer does not poll while the screen is shown, so a window left open
+starts no launcher. It reads `/api/connection` again when the window gets the
+focus and when the person chooses **Try again**. When the answer is no longer
+`setup_required`, the screen closes and the window continues with the profile
+that is now there; no restart is needed. Two other outcomes are told apart:
+
+- **The launch failed** (HTTP 503). A profile can be there and still not open: it
+  is not valid JSON, it is a link to nothing, or its Client was started in a
+  terminal and gives the desktop no Console. The screen closes and the
+  [startup message](#client-startup-recovery) takes its place. **Try again**
+  there leads back to the setup screen if the profile is gone.
+- **The launch is slow** (no answer in 6.5 seconds). The screen stays, says that
+  TeamUp is still checking, and reads once more with a limit of 60 seconds. That
+  read joins the launch that is under way. If it gets no answer either, the
+  startup message is shown. A slow launch is never answered with another one.
+
 #### The screen
 
 The renderer shows the screen only for `setup_required`. It builds the choices
@@ -620,7 +645,10 @@ separate feature (#574).
 
 A choice appears only when its form is listed. When the list is empty, because
 the helper could not be run, the screen says to install or update the TeamUp
-Client runtime and offers **Try again**.
+Client runtime and offers **Try again**. It is also offered after
+`profile_exists`. **Try again** reads the setup state first, and loads the
+connection types again only if the screen is still needed and has none. What was
+typed stays.
 
 The screen has no username or password field and sends nothing to
 `/api/login`. It does not render a form field of type `password`.
@@ -715,6 +743,10 @@ When the original profile is selected, **Connect** sends
    The bridge never writes the catalog for this operation: the original entry
    is already the one the process runs, also when the catalog still names an
    unsupported record as selected.
+   On `profile_exists`, for **Connect** or **Test connection**, the bridge
+   calls the same reopen hook, because the host's setup answer is then out of
+   date: the next request runs the launcher at once. The answer to the renderer
+   is still `profile_exists`.
 
 Other state that a deleted profile left in that directory (the offline cache
 and a saved connection intent) is inherited, as with `connection-setup`. The
@@ -748,11 +780,11 @@ operation, and every existing profile file stays byte-for-byte as it was.
 | `certificate_untrusted` | HTTPS: the certificate of the address could not be verified (#572) |
 | `server_unavailable` | The destination was reached but did not give a usable TeamUp answer |
 | `host_verification_failed`, `authentication_failed`, `ssh_unavailable`, `socket_conflict`, `transport_unavailable` | The SSH probe failed |
-| `profile_exists` | Something exists at the original profile path. The helper maps the failed exclusive creation, and its earlier existence check, to this code and never replaces the file. Reopen TeamUp to use that profile. |
+| `profile_exists` | Something exists at the original profile path. The helper maps the failed exclusive creation, and its earlier existence check, to this code and never replaces the file. **Try again** starts that profile's Client without a restart (#831). If it cannot be started, the startup message takes the place of the screen. |
 | `client_running` | A live process holds the Client lock beside the profile path: a Client started for a deleted profile at the same path, signed in or still waiting for sign-in. The message says that TeamUp is still running in the background from an earlier setup and to restart the computer, which ends that Client; stopping the `teamup-client` process does the same. |
 | `update_required` | The installed Client runtime predates `setup`. An older helper validates the draft and then answers `invalid_request` to the unknown operation, without probing or writing; the bridge maps exactly that answer to `update_required`. A helper that implements `setup` never answers `invalid_request`. |
 | `switching` | A save or select already committed and the desktop is relaunching |
-| `unavailable` (HTTP 503) | The helper could not be run or did not finish. If it was stopped after publication, the profile exists: a retry answers `profile_exists`, and reopening TeamUp uses it. |
+| `unavailable` (HTTP 503) | The helper could not be run or did not finish. If it was stopped after publication, the profile exists: a retry answers `profile_exists`, and **Try again** starts its Client. |
 
 Two saves at once are serialized by the bridge's queue. The first to succeed
 publishes the profile; the other is refused by the helper with `profile_exists`
@@ -1295,7 +1327,8 @@ they saw before. Which send failures count as `not_sent` or `outcome_unknown`
 2. **`POST /api/login`** keeps state `unavailable` and HTTP 503 and adds the
    optional field: `{"state":"unavailable","failure":"certificate_untrusted"}`.
    The field is absent for a local failure, for a profile that is not direct
-   and on a Console that cannot sign in. The macOS bridge, which rebuilds this
+   and on a Console that cannot sign in. It is also absent when a
+   newer exchange with that Server was already answered (see item 3). The macOS bridge, which rebuilds this
    answer, copies `failure` only when it is one of the three classes. The
    Windows (WSL2) bridge and the browser receive the Client's body as it is.
 3. **`GET /api/destination`** adds the same optional field beside
@@ -1321,8 +1354,9 @@ they saw before. Which send failures count as `not_sent` or `outcome_unknown`
    after it was recorded, and only while the route reports the destination the
    exchange was about: after a profile edit with no Workspace held, the route
    names the new Server at once and the old Server's class is not shown beside
-   it. A sign-in during which the profile was edited gets no class in either
-   answer. The Client outlives the window, and a class from an
+   it. A sign-in is about the Server of the profile it reads after the
+   saved-account check. If the profile is edited after that, the sign-in gets no
+   class in either answer. The Client outlives the window, and a class from an
    earlier evening must not greet the next launch. When there is no class the
    key is absent, never null. The route still makes no upstream request, is not
    session-checked, and carries no account or room data. A Console that has
@@ -1410,7 +1444,12 @@ connections": HTTP 503 `unavailable` when the helper cannot be run or its answer
 not read, and HTTP 200 `{"error":"unavailable"}` for any other helper error or
 an answer that is not a list of the requested length. Because operations share
 one queue, the bridge ends a `summary` helper after 10 seconds, so that it cannot
-hold up a `select` for as long as a connection test may take. It sends at most
+hold up a `select` for as long as a connection test may take. On Windows (WSL2)
+the bridge can end only `wsl.exe`, which does not reliably end the helper inside
+WSL, so on macOS and Linux the helper also ends itself 10 seconds after it has
+read a `summary` request. On Windows (WSL2) the 10 seconds cover the helper, not
+starting WSL itself: the path translation before it, which starts WSL when it is
+not running, has its own limits. The bridge sends at most
 60,000 bytes of paths, in catalog order after the original configuration, because
 the helper refuses a request over 65,536 bytes; later entries are not offered. `summary`
 expands `~` in each path, as `create` and `setup` do, and answers null for a

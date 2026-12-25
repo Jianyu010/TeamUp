@@ -639,8 +639,22 @@ test("two first-run saves at once publish one profile", async t => {
   const {send, state, directory} = await firstRun(t);
   const results = await Promise.all([send(draft), send({...draft, fields: {url: "https://other.example", ca_file: ""}})]);
   assert.deepEqual(results, [{state: "ready"}, {error: "profile_exists"}]);
-  assert.equal(state.reopened, 1);
+  // Once for the save, once because the profile was found there (#831).
+  assert.equal(state.reopened, 2);
   assert.deepEqual(await readdir(directory), []);
+});
+
+test("a first-run test that finds a profile lets the host look again (#831)", async t => {
+  const {send, state} = await firstRun(t);
+  for (const [refusal, reopened] of [["client_running", 0], ["profile_exists", 1]]) {
+    state.refusal = refusal;
+    assert.deepEqual(await send({...draft, op: "test"}), {error: refusal});
+    assert.equal(state.reopened, reopened);
+  }
+  // A host without the hook still reports it.
+  const other = await firstRun(t, {reopen: undefined});
+  other.state.refusal = "profile_exists";
+  assert.deepEqual(await other.send({...draft, op: "test"}), {error: "profile_exists"});
 });
 
 test("a host that cannot reopen in place relaunches once after a first-run save", async t => {
@@ -886,7 +900,8 @@ test("a catalog too large for one helper request still offers the connections th
   const file = await onlyCatalog(directory);
   const catalog = JSON.parse(await readFile(file, "utf8"));
   for (let i = 0; i < 1500; i++) {
-    const config = "/home/test/profiles/" + String(i).padStart(16, "0") + "/\u00e9/client.json";
+    // The helper's limit counts bytes: each of these characters is three.
+    const config = "/home/test/" + "\u56e2\u961f".repeat(30) + "/" + String(i).padStart(16, "0") + "/client.json";
     catalog.profiles.push({id: "id" + i, name: "SSH " + i, provider: "ssh", mode: "native", fields: {host: "office"}, config});
     summaries.set(config, sshOriginal);
   }
@@ -894,7 +909,7 @@ test("a catalog too large for one helper request still offers the connections th
   const running = await open();
   asked.length = 0;
   const {alternatives} = await running.send({op: "alternatives"});
-  assert.ok(alternatives.length > 500 && alternatives.length < 1500);
+  assert.ok(alternatives.length > 200 && alternatives.length < 1500);
   assert.equal(alternatives[0].id, "default");
   assert.ok(Buffer.byteLength(JSON.stringify(asked.at(-1))) < 65536);
 });

@@ -342,3 +342,57 @@ def test_an_existing_profile_is_never_reported_as_setup(tmp_path):
     link.symlink_to(tmp_path / "missing.json")
     result, output = run_launcher(link, state)
     assert (result.returncode, output) == (1, "")
+
+
+# Runs a launcher in a process whose user has no home: no HOME, no account entry.
+WITHOUT_A_HOME = """
+import os, pwd, runpy, sys
+def unknown(_):
+    raise KeyError
+pwd.getpwuid = unknown
+os.environ.pop("HOME", None)
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+UNKNOWN_HOMES = {"~teamup-no-such-user/": ["-I"], "~/": ["-I", "-c", WITHOUT_A_HOME]}
+
+
+def launch_at(directory, paths, python=("-I",)):
+    """Run the launcher in ``directory``, which is also its home."""
+    # The launcher hands its answer over a pipe, so capture_output is enough.
+    return subprocess.run(
+        [sys.executable, *python, str(LAUNCHER),
+         *(part for name, value in paths.items() for part in (f"--{name}", str(value)))],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, check=False,
+        cwd=directory, env=minimal_env(home=directory),
+    )
+
+
+def test_a_path_with_an_unknown_home_is_refused_and_nothing_is_created(tmp_path):
+    # #812: also when the profile is absent, before any first-run answer.
+    paths = {"config": tmp_path / "client.json", "client": tmp_path / "client",
+             "state-dir": tmp_path / "state", "ssh-provider": tmp_path / "ssh.py"}
+    for prefix, python in UNKNOWN_HOMES.items():
+        for name in paths:
+            result = launch_at(tmp_path, {**paths, name: prefix + "x"}, python)
+            assert (result.returncode, result.stdout) == (1, ""), (prefix, name, result.stderr)
+            assert result.stderr == (
+                "TeamUp could not find the home directory of a path. Use an absolute path.\n"
+            )
+            assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("prefix", ["~/", ""], ids=["home", "relative"])
+def test_a_home_or_relative_path_still_names_the_same_place(tmp_path, prefix):
+    # The profile and the state directory are found; only the runtime is missing.
+    with short_socket_dir() as sockets:
+        profile = tmp_path / "client.json"
+        profile.write_text(json.dumps({"socket_path": str(sockets / "client.sock")}))
+        profile.chmod(0o600)
+        result = launch_at(tmp_path, {
+            "config": prefix + "client.json", "client": prefix + "no-client",
+            "state-dir": prefix + "state",
+        })
+    assert (result.returncode, result.stdout) == (1, "")
+    assert "runtime is missing" in result.stderr
+    assert sorted(entry.name for entry in tmp_path.iterdir()) == ["client.json", "state"]

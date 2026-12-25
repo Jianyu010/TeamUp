@@ -1839,10 +1839,7 @@ def test_outside_approval_is_reported_without_failing_ci_diagnostics(path) -> No
     gh.paths = [path]
     statuses = _l1(gh)
     assert statuses[LIMITS] == ("success", "within the automation limits")
-    assert statuses[FINDINGS] == (
-        "success",
-        "Fork feedback appears in PR comments when available. The OpenCode ledger does not apply.",
-    )
+    assert statuses[FINDINGS][0] == "success"
     assert UNTRUSTED == (
         "Outside changes need `ready` unless admitted for automatic guide review."
     )
@@ -1850,6 +1847,57 @@ def test_outside_approval_is_reported_without_failing_ci_diagnostics(path) -> No
         "success",
         "outside contribution waits for a maintainer's `ready`",
     )
+
+
+@pytest.mark.parametrize("labels", [[], [LABEL], [ci_gate.fork_policy.LABEL]])
+@pytest.mark.parametrize("path", ["src/example.py", "docs/tutorials/a.md"])
+def test_an_outside_pr_says_first_that_no_review_ran(path, labels) -> None:
+    gh = FakeGitHub(
+        {
+            "author_association": "CONTRIBUTOR",
+            "labels": [{"name": name} for name in labels],
+        }
+    )
+    gh.entries = [{"filename": path, "status": "modified", "changes": 1}]
+    gh.review_list = []
+    state, text = _l1(gh)[FINDINGS]
+    assert state == "success"  # a commit status has no neutral state
+    assert text.startswith("No OpenCode review ran")
+    # GitHub cuts at 140, which would drop the end of the sentence.
+    assert text.endswith("not evidence of a review.") and len(text) <= 140
+
+
+def test_only_an_outside_pr_says_that_no_review_ran() -> None:
+    gh = FakeGitHub()
+    assert "No OpenCode review ran" not in _l1(gh)[FINDINGS][1]
+    gh = FakeGitHub()
+    gh.review_list = []
+    assert _l1(gh)[FINDINGS][0] == "pending"
+
+
+@pytest.mark.parametrize("labels", [[], [LABEL]])
+@pytest.mark.parametrize("state", ["success", "failure"])
+def test_the_findings_status_of_an_outside_pr_never_decides_the_gate(
+    monkeypatch, labels, state
+) -> None:
+    """``merge-gate`` is the same whatever the informational status says."""
+    fields = {
+        "author_association": "CONTRIBUTOR",
+        "labels": [{"name": name} for name in labels],
+    }
+    plain, changed = FakeGitHub(fields), FakeGitHub(fields)
+    plain.labeler = changed.labeler = "maintainer"
+    auto(plain, 7, REQUIRED, "run")
+    real = ci_gate.layer1_verdicts
+    monkeypatch.setattr(
+        ci_gate,
+        "layer1_verdicts",
+        lambda *args: {**real(*args), FINDINGS: (state, "another text")},
+    )
+    auto(changed, 7, REQUIRED, "run")
+    assert changed.layer1[FINDINGS] == (state, "another text")
+    assert changed.posted == plain.posted
+    assert plain.posted[-1][1] == ("success" if labels else "pending")
 
 
 def test_exhausted_review_reruns_fail_the_limits() -> None:
