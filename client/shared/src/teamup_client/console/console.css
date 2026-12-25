@@ -528,6 +528,7 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
 .archived-message time { font-size: 12px; color: var(--muted); }
 .archived-message p { white-space: pre-wrap; }
 .archive-notices { margin-top: 12px; }
+#room-archive-dialog select { max-width: 100%; }
 #archived-notices { overflow-wrap: anywhere; font-size: 12px; }
 
 #leadership-description span { overflow-wrap: anywhere; }
