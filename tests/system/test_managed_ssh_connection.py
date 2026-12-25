@@ -398,7 +398,28 @@ def test_first_run_setup_publishes_the_original_ssh_profile_and_the_launcher_ope
             assert console.get("/api/destination").json() == {
                 "destination": {"transport": "ssh", "host": ssh.host, "port": server.port},
             }
+        # That Client waits for sign-in: it holds the Client lock and has no
+        # socket yet. With its profile deleted, neither a first-run test nor a
+        # save may answer ready, or the desktop would attach to this Client.
+        assert not agent_socket.exists()
+        profile.unlink()
+        for op in ("test", "setup"):
+            with pytest.raises(ProviderError, match="client_running"):
+                asyncio.run(handle({**draft, "op": op, "values": values}, provider))
+        assert not profile.exists()
     finally:
         with suppress(ProcessLookupError):
             os.kill(pid, signal.SIGTERM)
-        wait_for(lambda: not agent_socket.exists(), None, 10, "first-run Client shutdown")
+
+        def exited():
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return True
+            return False
+
+        wait_for(exited, None, 10, "first-run Client shutdown")
+    # What the Client left behind is not a running Client.
+    assert agent_socket.with_name(agent_socket.name + ".lock").exists()
+    assert asyncio.run(handle({**draft, "op": "test", "values": values}, provider)) == {"state": "ready"}
+    assert not profile.exists()
