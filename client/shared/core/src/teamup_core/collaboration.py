@@ -26,7 +26,7 @@ from itertools import batched, pairwise
 from pathlib import Path
 from secrets import token_bytes
 from threading import BoundedSemaphore, Condition, Lock
-from time import monotonic, time
+from time import monotonic, sleep, time
 from typing import NoReturn, Protocol
 from uuid import UUID
 
@@ -297,6 +297,57 @@ _VISIBLE_TASK = """
 """
 _ROOM_IDLE_MICROS = 24 * 60 * 60 * 1_000_000
 _ROOM_ARCHIVE_BATCH = 100
+# Purge of expired private rooms (room-archive.md#purge-in-bounded-batches-824).
+_PURGE_BATCH_ROWS = 1_000
+_PURGE_FINAL_MEMBERS = 250
+_PURGE_PASS_BATCHES = 100
+_PURGE_PASS_SECONDS = 2.0
+_PURGE_PAUSE_SECONDS = (0.01, 0.5)
+# SQLite looks up these child columns for every deleted message or task.
+_DELETE_INDEXES = (
+    ("inbox_events_by_message", "inbox_events", "message_id"),
+    ("room_activity_by_message", "room_activity", "message_id"),
+    ("task_retries_by_task", "task_retries", "task_id"),
+)
+_DELETE_INDEX_RETRY_SECONDS = 600.0
+_DELETE_INDEX_BUSY_RETRY_SECONDS = 60.0
+# The dependents of a message and of a task, by the column that names their owner.
+_MESSAGE_DEPENDENTS = tuple(
+    (table, "message_id")
+    for table in ("inbox_events", "room_message_additional_mentions", "room_system_lines")
+)
+_TASK_DEPENDENTS = (
+    ("task_origins", "successor_task_id"),
+    ("task_origins", "source_task_id"),
+    *(
+        (table, "task_id")
+        for table in (
+            "task_assignments", "task_outcomes", "task_reminders", "task_retries",
+            "task_events", "task_participants", "task_addressees",
+        )
+    ),
+)
+# Emptied in batches once the messages and tasks are gone.
+_PURGE_ROOM_TABLES = (
+    "liveness_alert_marks", "liveness_alerts", "liveness_memberships",
+    "room_shares", "room_share_fences", "room_share_owner_fences",
+    "room_invitations", "room_invitation_requests", "room_pool_proposals",
+    "room_departures", "retired_room_access", "operator_grants", "room_log",
+    "room_membership_revisions",  # One row for everybody who ever joined.
+)
+# Removed together with the tombstone: what decides who belongs to the room.
+_PURGE_FINAL_TABLES = (
+    "room_trusted_pool", "room_leadership", "room_changes", "room_change_heads",
+    "room_membership_revisions", "room_members",
+)
+# Primary keys of the purged tables that have no rowid.
+_PURGE_KEYS = {
+    "room_changes": "room_id, position, collection, entity_id",
+    "room_membership_revisions": "room_id, member_id",
+    "retired_room_access": "member_id, room_id",
+    "liveness_memberships": "room_id, member_id",
+    "liveness_alert_marks": "room_id, recipient_member_id",
+}
 _HEARTBEAT_MICROS = 45_000_000
 _HANDOFF_WINDOW_MICROS = 120_000_000
 _LEADERSHIP_BATCH = 100
@@ -737,6 +788,26 @@ _RETENTION_SCHEMA = (
     "ALTER TABLE rooms ADD COLUMN expired_through_message_id INTEGER",
     "ALTER TABLE dms ADD COLUMN expired_through_message_id INTEGER",
 )
+
+
+def _create_delete_index(connection: sqlite3.Connection, name: str, table: str, column: str) -> None:
+    connection.execute(f"CREATE INDEX IF NOT EXISTS {name} ON {table} ({column})")
+
+
+def _delete_index_state(
+    connection: sqlite3.Connection, name: str, table: str, column: str
+) -> bool | None:
+    """Whether SQLite can use the index for its foreign-key lookups; ``None`` if there is no such index."""
+    if connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?", (name,)
+    ).fetchone() is None:
+        return None
+    complete = any(
+        index["name"] == name and not index["partial"]
+        for index in connection.execute(f"PRAGMA index_list({table})")
+    )
+    first = connection.execute(f"PRAGMA index_xinfo({name})").fetchone()
+    return complete and (first["name"], first["coll"]) == (column, "BINARY")
 
 
 def _has_table(connection: sqlite3.Connection, name: str) -> bool:
@@ -2414,6 +2485,10 @@ class Collaboration:
         self._scan_cursor = ""
         self._roles_cursor = ""
         self._private_sweep_cursor = ""
+        self._delete_indexes_ready = False
+        self._delete_indexes_retry_at = 0.0
+        # Rooms whose last purge batch failed, the longest-waiting first.
+        self._failed_purges: dict[str, None] = {}
         # A leader online but unwakeable in a room this long loses leadership (leadership.md).
         self._deaf_grace_micros = (leadership_deaf_grace or _LEADER_DEAF_GRACE_SECONDS) * 1_000_000
         self._room_log_cursor = ""
@@ -2839,6 +2914,9 @@ class Collaboration:
                         "leadership_epoch": state["leadership_epoch"] + 1,
                     },
                 )
+            if version == 0:
+                for index in _DELETE_INDEXES:
+                    _create_delete_index(connection, *index)
             initialize_room_changes(connection, self._db_path.stat(), self._new_id)
             connection.execute(
                 "DELETE FROM room_command_receipts WHERE server_generation <> ?",
@@ -4320,13 +4398,7 @@ class Collaboration:
         _validate_username(username)
         with self._transaction(write=True) as connection:
             owner_id = self._account(connection, username)["owner_id"]
-            if (
-                connection.execute(
-                    "SELECT 1 FROM rooms WHERE room_id = ?", (room_id,)
-                ).fetchone()
-                is None
-            ):
-                raise CollaborationError("not_found")
+            self._console_room(connection, room_id)
             connection.execute(
                 """
                 INSERT INTO operator_grants (owner_id, scope, room_id)
@@ -4768,8 +4840,13 @@ class Collaboration:
                 (SELECT last_id FROM id_counters WHERE counter = 'message_id')
             FROM room_members AS rm JOIN rooms AS r ON r.room_id = rm.room_id
             WHERE rm.member_id = ? AND rm.acked_board_version = r.version
+                -- Nothing may grant access to an expired private room (#824).
+                AND NOT (
+                    r.visibility = 'private' AND r.archived_at IS NOT NULL
+                    AND COALESCE(r.production_expires_us <= ?, 0)
+                )
             """,
-            (member_id,),
+            (member_id, _utc_micros(self._now_datetime())),
         )
         connection.execute(
             "UPDATE members SET retired = 1 WHERE member_id = ?", (member_id,)
@@ -5545,7 +5622,8 @@ class Collaboration:
             f"""
             SELECT COUNT(*) AS pending_inbox_events,
                 MIN(teamup_expiry_micros(m.created_at)) AS oldest_micros
-            FROM inbox_events AS e JOIN messages AS m USING (message_id)
+            -- The plus keeps the plan on the few pending events, not on all of a room's.
+            FROM inbox_events AS e JOIN messages AS m ON m.message_id = +e.message_id
             JOIN rooms AS r ON r.room_id = m.room_id
             WHERE e.acknowledged = 0 AND r.archived_at IS NULL {room_filter}
             """,
@@ -9524,9 +9602,10 @@ class Collaboration:
             ),
         ).fetchone()
         connection.execute("DELETE FROM member_joined_events WHERE room_id = ?", (room_id,))
+        # The plus keeps the plan on the few outstanding wakes, not on all of the room's events.
         connection.execute(
             "UPDATE inbox_events SET wake_attempt_epoch = NULL WHERE wake_attempt_epoch > 0 "
-            "AND message_id IN (SELECT message_id FROM messages WHERE room_id = ?)", (room_id,),
+            "AND +message_id IN (SELECT message_id FROM messages WHERE room_id = ?)", (room_id,),
         )
         notified = [member["member_id"] for member in members]
         if is_private:
@@ -9737,82 +9816,210 @@ class Collaboration:
             return True
         return False
 
-    @staticmethod
     def _purge_expired_private_room(
-        connection: sqlite3.Connection, room_id: str, now_text: str
+        self, connection: sqlite3.Connection, room_id: str
     ) -> None:
-        """Purge all production content and projections for an expired private room (#291, #315)."""
-        connection.execute(
-            "DELETE FROM inbox_events WHERE message_id IN (SELECT message_id FROM messages WHERE room_id = ?)",
-            (room_id,),
-        )
-        connection.execute(
-            "DELETE FROM room_message_additional_mentions WHERE message_id IN (SELECT message_id FROM messages WHERE room_id = ?)",
-            (room_id,),
-        )
-        connection.execute(
-            "DELETE FROM room_system_lines WHERE message_id IN (SELECT message_id FROM messages WHERE room_id = ?)",
-            (room_id,),
-        )
-        for table in ("liveness_alert_marks", "liveness_alerts", "liveness_memberships"):
-            connection.execute(f"DELETE FROM {table} WHERE room_id = ?", (room_id,))
-        connection.execute("DELETE FROM messages WHERE room_id = ?", (room_id,))
-        connection.execute(
+        """Purge an expired private room completely in the caller's transaction."""
+        while not self._purge_private_room_batch(connection, room_id):
+            pass
+
+    def _purge_private_room_batch(
+        self, connection: sqlite3.Connection, room_id: str
+    ) -> bool:
+        """Remove the next ``_PURGE_BATCH_ROWS`` rows; return whether the purge is complete (#824).
+
+        Every batch starts from the top of the same order, so it needs no saved position.
+        The order and the guarantees are in room-archive.md#purge-in-bounded-batches-824.
+        """
+        now_dt = self._now_datetime()
+        room = connection.execute(
             """
-            DELETE FROM task_origins
-            WHERE successor_task_id IN (SELECT task_id FROM tasks WHERE room_id = ?)
-               OR source_task_id IN (SELECT task_id FROM tasks WHERE room_id = ?)
+            SELECT 1 FROM rooms
+            WHERE room_id = ? AND visibility = 'private' AND archived_at IS NOT NULL
+                AND purged_at IS NULL AND production_expires_us <= ?
             """,
-            (room_id, room_id),
-        )
-        for table in (
-            "task_assignments",
-            "task_outcomes",
-            "task_reminders",
-            "task_retries",
-            "task_events",
-            "task_participants",
-            "task_addressees",
-        ):
-            connection.execute(
-                f"DELETE FROM {table} WHERE task_id IN (SELECT task_id FROM tasks WHERE room_id = ?)",
-                (room_id,),
-            )
-        connection.execute("DELETE FROM tasks WHERE room_id = ?", (room_id,))
-        for table in (
-            "room_shares",
-            "room_share_fences",
-            "room_share_owner_fences",
-            "room_invitations",
-            "room_invitation_requests",
-            "room_pool_proposals",
-            "room_trusted_pool",
-            "room_leadership",
-            "room_activity",
-            "room_log",
-            "room_departures",
-            "retired_room_access",
-            "room_changes",
-            "room_change_heads",
-            "room_membership_revisions",
-            "operator_grants",
-            "room_members",
-        ):
-            connection.execute(f"DELETE FROM {table} WHERE room_id = ?", (room_id,))
+            (room_id, _utc_micros(now_dt)),
+        ).fetchone()
+        if room is None:
+            return True
+        # A negative deadline has passed whatever the clock says, so nothing can revive
+        # or reopen the room once its first batch is committed.
         connection.execute(
-            "DELETE FROM room_control_notices WHERE room_id = ? AND kind != 'private_room_closed'",
+            "UPDATE rooms SET production_expires_us = -production_expires_us "
+            "WHERE room_id = ? AND production_expires_us > 0",
             (room_id,),
         )
+        left = _PURGE_BATCH_ROWS
+
+        def _drain(table: str, condition: str, value: str, skip: int = 0) -> None:
+            nonlocal left
+            if left > 0:
+                key = _PURGE_KEYS.get(table, "rowid")
+                left -= connection.execute(
+                    f"DELETE FROM {table} WHERE ({key}) IN "
+                    f"(SELECT {key} FROM {table} WHERE {condition} LIMIT ? OFFSET ?)",
+                    (value, left, skip),
+                ).rowcount
+
+        def _drain_owners(
+            table: str, key: str, order: str, dependents: tuple[tuple[str, str], ...]
+        ) -> None:
+            """Remove owner rows from the newest, each after its dependents."""
+            while left > 0:
+                owners = [
+                    row[0]
+                    for row in connection.execute(
+                        f"SELECT {key} FROM {table} WHERE room_id = ? ORDER BY {order} DESC LIMIT ?",
+                        (room_id, left),
+                    )
+                ]
+                if not owners:
+                    return
+                selected = json.dumps(owners)
+                for dependent, column in dependents:
+                    _drain(dependent, f"{column} IN (SELECT value FROM json_each(?))", selected)
+                _drain(table, f"{key} IN (SELECT value FROM json_each(?))", json.dumps(owners[:left]))
+
+        # The sync triggers log a change for each removed message and task, so this also
+        # removes what the previous batch logged. The last batch clears its own below.
+        _drain("room_changes", "room_id = ?", room_id)
+        # Before the messages, or each deleted message would first update these rows.
+        _drain("room_activity", "room_id = ?", room_id)
+        _drain_owners("messages", "message_id", "message_id", _MESSAGE_DEPENDENTS)
+        _drain_owners("tasks", "task_id", "task_number", _TASK_DEPENDENTS)
+        for table in _PURGE_ROOM_TABLES:
+            _drain(table, "room_id = ?", room_id)
+        _drain("room_control_notices", "room_id = ? AND kind != 'private_room_closed'", room_id)
+        _drain("room_members", "room_id = ?", room_id, skip=_PURGE_FINAL_MEMBERS)
+        if left <= 0:
+            return False
+        for table in _PURGE_FINAL_TABLES:
+            connection.execute(f"DELETE FROM {table} WHERE room_id = ?", (room_id,))
         connection.execute(
             """
             UPDATE rooms
             SET name = '', rules = '', protocol = '', archive_roster = NULL,
                 frozen_trusted_pool = NULL, leadership_grace_deadline_us = NULL,
-                purged_at = ?
+                production_expires_us = ABS(production_expires_us), purged_at = ?
             WHERE room_id = ?
             """,
-            (now_text, room_id),
+            (_rfc3339(now_dt), room_id),
         )
+        return True
+
+    @staticmethod
+    def _expired_private_rooms(connection: sqlite3.Connection, now_us: int) -> list[str]:
+        """The rooms due for purge by expiry and ID, except that a linked room precedes its parent."""
+        due = connection.execute(
+            """
+            SELECT r.room_id, c.parent_room_id
+            FROM rooms AS r LEFT JOIN child_rooms AS c USING (room_id)
+            WHERE r.visibility = 'private' AND r.archived_at IS NOT NULL
+                AND r.purged_at IS NULL AND r.production_expires_us <= ?
+            ORDER BY ABS(r.production_expires_us), r.room_id
+            """,
+            (now_us,),
+        ).fetchall()
+        children: dict[str, list[str]] = {}
+        for row in due:
+            children.setdefault(row["parent_room_id"], []).append(row["room_id"])
+        ordered: dict[str, None] = {}
+
+        def place(room_id: str) -> None:
+            for child in children.get(room_id, ()):
+                place(child)
+            ordered[room_id] = None
+
+        for row in due:
+            if row["room_id"] not in ordered:
+                place(row["room_id"])
+        return list(ordered)
+
+    def _ensure_delete_indexes(self) -> bool:
+        """Add the missing indexes to an existing database; return whether all of them exist (#824).
+
+        This runs after the Server starts to serve: the update worker rolls back a
+        Server that does not answer in time, and a build at production size takes seconds.
+        """
+        if self._delete_indexes_ready:
+            return True
+        if monotonic() < self._delete_indexes_retry_at:
+            return False
+        retry = _DELETE_INDEX_RETRY_SECONDS
+        try:
+            with self._transaction() as connection:
+                states = {
+                    index: _delete_index_state(connection, *index) for index in _DELETE_INDEXES
+                }
+            # An operator may have created them by hand, so the name alone proves nothing.
+            wrong = [index for index, usable in states.items() if usable is False]
+            for name, table, column in wrong:
+                _LOGGER.error(
+                    "Index %s is not a complete index on %s (%s). Expired private rooms stay "
+                    "closed but are not purged until it is dropped; the Server then builds it",
+                    name, table, column,
+                )
+            if wrong:
+                self._delete_indexes_retry_at = monotonic() + retry
+                return False
+            for name, table, column in _DELETE_INDEXES:
+                if states[name, table, column]:
+                    continue
+                # Load the table into the system's cache first, without the write lock.
+                with self._transaction() as connection:
+                    connection.execute(f"SELECT SUM({column}) FROM {table} NOT INDEXED").fetchone()
+                with self._transaction(write=True) as connection:
+                    started = monotonic()
+                    _create_delete_index(connection, name, table, column)
+                _LOGGER.info("Built index %s in %.1f s", name, monotonic() - started)
+                sleep(_PURGE_PAUSE_SECONDS[1])
+        except sqlite3.Error as error:
+            if _sqlite_busy(error):
+                retry = _DELETE_INDEX_BUSY_RETRY_SECONDS
+            _LOGGER.exception(
+                "Could not build the indexes that a purge needs; expired private rooms "
+                "stay closed but are not purged, and the build is tried again in %d s",
+                retry,
+            )
+            self._delete_indexes_retry_at = monotonic() + retry
+            return False
+        self._delete_indexes_ready = True
+        return True
+
+    def _purge_expired_private_rooms(self) -> bool:
+        """Run one bounded pass of purge batches; return whether a room that did not fail is left."""
+        if not self._ensure_delete_indexes():
+            return False
+        with self._transaction() as connection:
+            due = self._expired_private_rooms(connection, _utc_micros(self._now_datetime()))
+        self._failed_purges = {room: None for room in list(self._failed_purges) if room in due}
+        healthy = [room for room in due if room not in self._failed_purges]
+        queue = deque([*healthy, *self._failed_purges])
+        stop_at = monotonic() + _PURGE_PASS_SECONDS
+        for _ in range(_PURGE_PASS_BATCHES):
+            if not queue or monotonic() >= stop_at:
+                break
+            room_id = queue[0]
+            started = monotonic()
+            # Forget an earlier failure now; a new one puts the room last again.
+            self._failed_purges.pop(room_id, None)
+            try:
+                with self._transaction(write=True) as connection:
+                    started = monotonic()
+                    complete = self._purge_private_room_batch(connection, room_id)
+            except sqlite3.Error:
+                self._failed_purges[room_id] = None
+                complete = True
+                _LOGGER.exception(
+                    "Failed to purge expired private room %s; continuing with remaining rooms",
+                    room_id,
+                )
+            if complete:
+                queue.popleft()
+            # The write lock is not fair: leave it free long enough for a waiting writer.
+            shortest, longest = _PURGE_PAUSE_SECONDS
+            sleep(min(max(monotonic() - started, shortest), longest))
+        return any(room not in self._failed_purges for room in queue)
 
     def sweep_private_rooms(self) -> bool:
         """Evaluate private-room leadership grace deadlines and purge expired production copies (#291, #315, #317)."""
@@ -9821,7 +10028,6 @@ class Collaboration:
         with self._transaction(write=True) as connection:
             now_dt = self._now_datetime()
             now_us = _utc_micros(now_dt)
-            now_text = _rfc3339(now_dt)
             evaluated: set[str] = set()
             # 1. Always prioritize active private rooms whose grace deadline is already due.
             overdue_grace = connection.execute(
@@ -9859,35 +10065,10 @@ class Collaboration:
                 self._private_sweep_cursor = batch[-1]["room_id"]
             else:
                 self._private_sweep_cursor = ""
-            # 3. Purge expired closed private rooms with per-room savepoint isolation.
-            expired_private = connection.execute(
-                """
-                SELECT room_id FROM rooms
-                WHERE visibility = 'private' AND archived_at IS NOT NULL
-                    AND purged_at IS NULL AND production_expires_us IS NOT NULL
-                    AND production_expires_us <= ?
-                ORDER BY production_expires_us, room_id LIMIT ?
-                """,
-                (now_us, _ROOM_ARCHIVE_BATCH),
-            ).fetchall()
-            failed_purges = 0
-            for row in expired_private:
-                connection.execute("SAVEPOINT purge_expired_private_room")
-                try:
-                    self._purge_expired_private_room(connection, row["room_id"], now_text)
-                    connection.execute("RELEASE SAVEPOINT purge_expired_private_room")
-                except sqlite3.Error:
-                    connection.execute("ROLLBACK TO SAVEPOINT purge_expired_private_room")
-                    connection.execute("RELEASE SAVEPOINT purge_expired_private_room")
-                    failed_purges += 1
-                    _LOGGER.exception(
-                        "Failed to purge expired private room %s; continuing with remaining rooms",
-                        row["room_id"],
-                    )
-            expired_more = len(expired_private) == _ROOM_ARCHIVE_BATCH and failed_purges < len(expired_private)
-            more_due = overdue_more or active_more or expired_more
+            more_due = overdue_more or active_more
         self._notify(notified)
-        return more_due
+        # 3. Purge expired closed private rooms, each batch in its own transaction.
+        return self._purge_expired_private_rooms() or more_due
 
     def revive_private_room(
         self,
@@ -10486,6 +10667,12 @@ class Collaboration:
         applied_membership_revocations = 0
         applied_invitation_decisions = 0
         applied_credential_revocations = 0
+        if not self._ensure_delete_indexes():
+            raise ReconciliationLedgerError(
+                "Reconciliation blocked: the database lacks an index that purging expired "
+                "private rooms needs. The log names the cause. Nothing was changed; correct "
+                "it and run the command again"
+            )
         with self._transaction(write=True) as connection:
             now_dt = self._now_datetime()
             now_us = _utc_micros(now_dt)
@@ -10584,17 +10771,8 @@ class Collaboration:
                     if cur.rowcount:
                         applied_credential_revocations += 1
 
-            expired_rooms = connection.execute(
-                """
-                SELECT room_id FROM rooms
-                WHERE visibility = 'private' AND archived_at IS NOT NULL
-                    AND purged_at IS NULL AND production_expires_us IS NOT NULL
-                    AND production_expires_us <= ?
-                """,
-                (now_us,),
-            ).fetchall()
-            for row in expired_rooms:
-                self._purge_expired_private_room(connection, row["room_id"], now_text)
+            for expired_room in self._expired_private_rooms(connection, now_us):
+                self._purge_expired_private_room(connection, expired_room)
                 purged_rooms += 1
             cur = connection.execute(
                 """
