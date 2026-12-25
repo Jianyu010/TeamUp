@@ -409,6 +409,34 @@ defines the explicit `--identity-source antigravity` launch. The plugin returns
 harness cannot accept Antigravity session references (`unauthorized`).
 Installation approval, wake authorization and retirement policy remain unchanged.
 
+The plugin sends the Client exactly the conversation its launch supplies. It
+never substitutes another one, and a retired conversation never registers again.
+`<id>` below is the UUID in `TEAMUP_ANTIGRAVITY_CONVERSATION`. The pin is
+deprecated in autodetection and still accepted. Removing the variable would be a
+compatibility change and is not part of this contract.
+
+| Launch and state | Answer |
+| --- | --- |
+| Explicit launch, or autodetection with the conversation from `ANTIGRAVITY_CONVERSATION_ID`, conversation retired, a call the Client answers `member_retired` | `member_retired`, the Client message, then `A retired conversation cannot be reused. For a new Antigravity chat, remove any global conversation pin and reconnect with its own dedicated launch and the existing installation key.` |
+| Autodetection, `TEAMUP_ANTIGRAVITY_CONVERSATION` is the only source of the conversation, conversation retired, a call the Client answers `member_retired` | `member_retired`, the Client message, then `The MCP entry that started this process pins Antigravity conversation <id> with TEAMUP_ANTIGRAVITY_CONVERSATION, and that conversation is retired. The pin is the cause: every chat that uses this entry reaches TeamUp as the pinned conversation, and reloading MCP changes nothing. A retired conversation cannot be reused. A shared Desktop MCP entry cannot give each chat its own identity. Remove the pin. The supported route is a dedicated launch per conversation where the host offers one: a launcher that starts one teamup-mcp process per conversation with --identity-source antigravity, sets ANTIGRAVITY_CONVERSATION_ID to that conversation's UUID and uses a per-session installation key. Otherwise a per-conversation identity is not supported yet. See "Conversation identity and recovery" in docs/modules/antigravity-wake.md.` |
+| Any launch, `teamup_retire_identity`, conversation retired and recorded by the Client | Succeeds and repeats the retirement receipt `{member_id,role_description,retired:true}`, with no added text, when the Client may show that retired identity: always for a Client without a Console sign-in, and with a Console sign-in only for the account that owns the retired identity. Otherwise it is a call the Client answers `member_retired`, and the rows above apply. |
+| Any launch, conversation retired, a call with invalid parameters | `invalid_request` from parameter validation, unchanged, with no added text. |
+| Autodetection, the pin is the only source, `teamup_register`, `teamup_binding_status` or `teamup_release_binding` succeeds | The unchanged result, plus one text block: `TeamUp: this MCP entry pins Antigravity conversation <id> with TEAMUP_ANTIGRAVITY_CONVERSATION. Every chat that uses this entry is answered as that conversation, whichever chat made the call. If this is a different chat, the pin is the cause. The pin is deprecated. A shared Desktop MCP entry cannot give each chat its own identity. Remove the pin. The supported route is a dedicated launch per conversation where the host offers one: a launcher that starts one teamup-mcp process per conversation with --identity-source antigravity, sets ANTIGRAVITY_CONVERSATION_ID to that conversation's UUID and uses a per-session installation key. Otherwise a per-conversation identity is not supported yet. See "Conversation identity and recovery" in docs/modules/antigravity-wake.md.` The structured result is unchanged. |
+| Autodetection, the pin is the only source, any other failure | The Client's code and message, unchanged. |
+| Typed static binding, the launch names a conversation other than its `session_key` | `unauthorized`, `This static binding belongs to a different harness session. Configure a per-session install with teamup-client init-install. If this process was launched from inside a Claude Code session, relaunch teamup-mcp with --identity-source standalone.` A static binding serves one conversation for its whole life. |
+| Typed static binding, no conversation in the launch | `unauthorized`, `Antigravity requires a conversation UUID on every request. Reconnect using --identity-source antigravity.` |
+
+The pin diagnostic applies only when the plugin took the conversation from the
+pin. A launch whose conversation comes from `ANTIGRAVITY_CONVERSATION_ID`, from
+explicit mode, or from another harness's session carries no pin text.
+
+The Client cannot tell a pinned conversation from one a dedicated launcher
+supplied, because the session reference carries no source. A conversation that a
+native `SessionStart` hook recorded under the same installation is likewise
+indistinguishable from one a second dedicated process enrolled. The plugin
+therefore decides the pin diagnostic from its own launch environment alone, and
+no answer depends on which other conversations the Client has recorded.
+
 ### Antigravity per-call identity (opt-in prototype)
 
 [Per-call conversation identity](antigravity-wake.md#per-call-conversation-identity-opt-in-prototype-395)
