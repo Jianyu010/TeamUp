@@ -219,6 +219,10 @@ class BindingManager:
         self._binding_changes = asyncio.Lock()
         # Set while a rejected session may still hold a member binding on the Server.
         self._release_owed = asyncio.Event()
+        # Counts each session's decisions, so a release attempt can tell that the
+        # owner decided again while it waited. In memory: an attempt ends with the
+        # process, so no attempt ever compares against a count from an earlier run.
+        self._decisions: dict[tuple[str, str], int] = {}
         # When the Server first refused every credential of a rejected session.
         self._refused_since: dict[tuple[str, str], float] = {}
         self._release_owed.set()
@@ -2033,6 +2037,8 @@ class BindingManager:
             self._on_invalidate_binding(session)
         if not self._notices.decide_session(*identity, state):
             raise ClientError("not_found", "Unknown session")
+        # No wait separates this from the store's transaction above.
+        self._decisions[identity] = self._decisions.get(identity, 0) + 1
         self._refused_since.pop(identity, None)
         if state == "approved":
             if session is None:
@@ -2100,13 +2106,19 @@ class BindingManager:
         Nothing waits for it and it holds no lock while it waits for the Server.
         The owner may decide again at any time, so after every wait it reads the
         session's state again and, unless the session is still rejected and owes
-        its release, gives up without touching local state.
+        its release by the same decision as when the attempt began, gives up
+        without touching local state. What it read from the Server belongs to
+        that decision only: the session may have bound again since.
         """
-        stands = partial(self._owes_release, identity)
         # A bind that began before the rejection finishes first, so its candidate
         # credential is seen below. No bind can begin for a rejected session.
         async with self._binding_changes:
             pass
+        decision = self._decisions.get(identity, 0)
+
+        def stands() -> bool:
+            return self._decisions.get(identity, 0) == decision and self._owes_release(identity)
+
         owed = next(
             (
                 row
@@ -2215,14 +2227,15 @@ class BindingManager:
 
     async def release_rejected_sessions(self) -> None:
         """Retry every owed release until the Server has none left to make."""
-        # Sessions an older Client rejected never had their binding released.
-        self._notices.resolve_upgraded_releases(self._may_hold_binding)
         delay = REJECTED_RELEASE_RETRY_SECONDS
         while True:
             await self._release_owed.wait()
             self._release_owed.clear()
             owed = False
             try:
+                # Sessions an older Client rejected never had their binding released.
+                # Decided once; a later pass finds nothing left to decide.
+                self._notices.resolve_upgraded_releases(self._may_hold_binding)
                 for row in self._notices.sessions_owing_release():
                     identity = (row["harness_instance_id"], row["session_key"])
                     if identity[0] not in self._install_harnesses:

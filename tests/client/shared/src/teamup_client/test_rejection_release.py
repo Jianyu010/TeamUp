@@ -44,6 +44,8 @@ class ReleaseServer:
         self.receipts = {}  # detached member token -> the Server's release receipt
         self.jitter = None  # a random.Random: every request yields a random number of times
         self.release_seconds = 0  # how long the Server takes to answer a release
+        self.answer_gate = asyncio.Event()  # cleared: a release is applied, its answer held
+        self.answer_gate.set()
 
     @property
     def epoch(self):
@@ -97,6 +99,7 @@ class ReleaseServer:
             if self.lose_release_answer == "dropped":
                 raise ClientError("unavailable", "the request is still in transit")
             receipt = self.land(member_id, body["binding_epoch"])
+            await self.answer_gate.wait()
             if self.lose_release_answer == "applied":
                 raise ClientError("unavailable", "the answer was lost")
             return receipt
@@ -914,6 +917,105 @@ def test_an_approval_during_an_attempt_stops_it_before_anything_is_sent_or_settl
             assert server.bound == {}
 
     run(scenario, tmp_path)
+
+
+def test_an_answer_to_an_earlier_rejection_settles_nothing_for_a_later_one(tmp_path):
+    """Rejected, released, approved, bound again, rejected again: then the first answer arrives."""
+
+    async def scenario(store):
+        server = ReleaseServer()
+        manager, install = manager_for(store, server)
+        session = await resolve(manager, install)
+        await manager.connect_binding(session, MEMBER, not_retired)
+        manager.decide_session(IDENTITY, "rejected")
+        server.answer_gate.clear()
+        attempt = asyncio.create_task(manager.release_rejected(IDENTITY))
+        while server.bound:  # Applied on the Server; the answer is on its way.
+            await asyncio.sleep(0)
+        manager.decide_session(IDENTITY, "approved")
+        live = manager.sessions[IDENTITY]
+        assert (await manager.binding_status(live, not_retired))["state"] == "unbound"
+        assert (await manager.connect_binding(live, MEMBER, not_retired))["binding_epoch"] == 4
+        credential = live.binding.member_token
+        assert manager.decide_session(IDENTITY, "rejected")["server_release"] == "pending"
+
+        server.answer_gate.set()
+        # The answer belongs to the first rejection. This one still owes its release.
+        assert await attempt == "pending"
+        assert owing(store) == [IDENTITY] and server.bound == {credential: MEMBER}
+        saved = store.session_member_binding(SERVER, IDENTITY)
+        assert (saved["state"], saved["member_token"], saved["binding_epoch"]) == (
+            "bound", credential, 4,
+        )
+
+        # The next pass starts from what the Server holds now.
+        assert await manager.release_rejected(IDENTITY) == "released"
+        assert server.releases[-1] == (MEMBER, {"binding_epoch": 4, "owner_override": False})
+        assert server.bound == {} and owing(store) == []
+        saved = store.session_member_binding(SERVER, IDENTITY)
+        assert (saved["state"], saved["member_token"], saved["binding_epoch"]) == (
+            "unbound", credential, 5,
+        )
+
+    run(scenario, tmp_path)
+
+
+def test_settling_a_release_changes_nothing_unless_the_session_is_rejected_and_owes_it(tmp_path):
+    async def scenario(store):
+        server = ReleaseServer()
+        manager, install = manager_for(store, server)
+        session = await resolve(manager, install)
+        await manager.connect_binding(session, MEMBER, not_retired)
+        token = session.binding.member_token
+        before = store.session_member_binding(SERVER, IDENTITY)
+        store.start_bind(SERVER, IDENTITY, MEMBER, "candidate")
+        receipt = (MEMBER, before["scope"], 9)
+
+        # Approved: not this decision's release to record.
+        assert not store.settle_session_release(SERVER, IDENTITY, token, receipt)
+        assert store.session_member_binding(SERVER, IDENTITY) == before
+        assert store.pending_bind(SERVER, IDENTITY) is not None
+        # Rejected with nothing owed: the same.
+        manager.decide_session(IDENTITY, "rejected")
+        assert store.settle_session_release(SERVER, IDENTITY, token)
+        assert not store.settle_session_release(SERVER, IDENTITY, token, receipt)
+        assert store.session_member_binding(SERVER, IDENTITY) == before
+
+    run(scenario, tmp_path)
+
+
+def test_the_worker_survives_a_store_failure_while_deciding_the_upgraded_sessions(
+    tmp_path, monkeypatch, caplog
+):
+    monkeypatch.setattr(_bindings, "REJECTED_RELEASE_RETRY_SECONDS", 0.01)
+    monkeypatch.setattr(_bindings, "REJECTED_RELEASE_RETRY_LIMIT_SECONDS", 0.02)
+
+    async def scenario(store):
+        server = ReleaseServer()
+        manager, install = manager_for(store, server)
+        await enrolled(manager, install, server)
+        real, failures = store.resolve_upgraded_releases, []
+
+        def failing_once(decide):
+            if not failures:
+                failures.append(1)
+                raise sqlite3.OperationalError("database is locked")
+            return real(decide)
+
+        monkeypatch.setattr(store, "resolve_upgraded_releases", failing_once)
+        manager.decide_session(IDENTITY, "rejected")
+        worker = asyncio.create_task(manager.release_rejected_sessions())
+        try:
+            async with asyncio.timeout(2):
+                while owing(store):
+                    await asyncio.sleep(0.005)
+            assert failures and server.bound == {} and not worker.done()
+        finally:
+            worker.cancel()
+
+    run(scenario, tmp_path)
+    logged = [record.getMessage() for record in caplog.records]
+    assert logged == ["Releasing rejected sessions failed (OperationalError); retrying"]
 
 
 def test_a_release_the_server_answers_after_twelve_seconds_still_completes(tmp_path):
