@@ -600,6 +600,20 @@ compete with the screen), and `GET /api/destination` answers
 slower first launch shows the usual connecting state until the next poll. The native Windows shell does not publish
 `/api/connection` and never shows this screen.
 
+A profile can also be created outside the window while the screen is shown, for
+example from a terminal (#831). The setup answer is therefore not kept for good:
+the macOS and Windows (WSL2) hosts reuse it for 10 seconds after the launcher
+gave it, and the first request after that runs the launcher again. Requests that
+arrive together share one launch. The period is longer than the renderer's 5
+second poll, so an answer that came too late for one read still serves the next.
+
+The renderer does not poll while the screen is shown, so a window left open
+starts no launcher. It reads `/api/connection` again when the window gets the
+focus and when the person chooses **Try again**. Only a read that got no answer,
+because the launcher failed or took longer than 6.5 seconds, is repeated by the
+usual poll. When the answer is no longer `setup_required`, the screen closes and
+the window continues with the profile that is now there; no restart is needed.
+
 #### The screen
 
 The renderer shows the screen only for `setup_required`. It builds the choices
@@ -618,7 +632,10 @@ separate feature (#574).
 
 A choice appears only when its form is listed. When the list is empty, because
 the helper could not be run, the screen says to install or update the TeamUp
-Client runtime and offers **Try again**.
+Client runtime and offers **Try again**. It is also offered after
+`profile_exists`. **Try again** reads the setup state first, and loads the
+connection types again only if the screen is still needed and has none. What was
+typed stays.
 
 The screen has no username or password field and sends nothing to
 `/api/login`. It does not render a form field of type `password`.
@@ -713,6 +730,10 @@ When the original profile is selected, **Connect** sends
    The bridge never writes the catalog for this operation: the original entry
    is already the one the process runs, also when the catalog still names an
    unsupported record as selected.
+   On `profile_exists`, for **Connect** or **Test connection**, the bridge
+   calls the same reopen hook, because the host's setup answer is then out of
+   date: the next request runs the launcher at once. The answer to the renderer
+   is still `profile_exists`.
 
 Other state that a deleted profile left in that directory (the offline cache
 and a saved connection intent) is inherited, as with `connection-setup`. The
@@ -746,11 +767,11 @@ operation, and every existing profile file stays byte-for-byte as it was.
 | `certificate_untrusted` | HTTPS: the certificate of the address could not be verified (#572) |
 | `server_unavailable` | The destination was reached but did not give a usable TeamUp answer |
 | `host_verification_failed`, `authentication_failed`, `ssh_unavailable`, `socket_conflict`, `transport_unavailable` | The SSH probe failed |
-| `profile_exists` | Something exists at the original profile path. The helper maps the failed exclusive creation, and its earlier existence check, to this code and never replaces the file. Reopen TeamUp to use that profile. |
+| `profile_exists` | Something exists at the original profile path. The helper maps the failed exclusive creation, and its earlier existence check, to this code and never replaces the file. **Try again** opens that profile without a restart (#831). |
 | `client_running` | A live process holds the Client lock beside the profile path: a Client started for a deleted profile at the same path, signed in or still waiting for sign-in. The message says that TeamUp is still running in the background from an earlier setup and to restart the computer, which ends that Client; stopping the `teamup-client` process does the same. |
 | `update_required` | The installed Client runtime predates `setup`. An older helper validates the draft and then answers `invalid_request` to the unknown operation, without probing or writing; the bridge maps exactly that answer to `update_required`. A helper that implements `setup` never answers `invalid_request`. |
 | `switching` | A save or select already committed and the desktop is relaunching |
-| `unavailable` (HTTP 503) | The helper could not be run or did not finish. If it was stopped after publication, the profile exists: a retry answers `profile_exists`, and reopening TeamUp uses it. |
+| `unavailable` (HTTP 503) | The helper could not be run or did not finish. If it was stopped after publication, the profile exists: a retry answers `profile_exists`, and **Try again** uses it. |
 
 Two saves at once are serialized by the bridge's queue. The first to succeed
 publishes the profile; the other is refused by the helper with `profile_exists`
@@ -1408,7 +1429,10 @@ connections": HTTP 503 `unavailable` when the helper cannot be run or its answer
 not read, and HTTP 200 `{"error":"unavailable"}` for any other helper error or
 an answer that is not a list of the requested length. Because operations share
 one queue, the bridge ends a `summary` helper after 10 seconds, so that it cannot
-hold up a `select` for as long as a connection test may take. It sends at most
+hold up a `select` for as long as a connection test may take. On Windows (WSL2)
+the bridge can end only `wsl.exe`, which does not reliably end the helper inside
+WSL, so on macOS and Linux the helper also ends itself 10 seconds after it has
+read a `summary` request. The bridge sends at most
 60,000 bytes of paths, in catalog order after the original configuration, because
 the helper refuses a request over 65,536 bytes; later entries are not offered. `summary`
 expands `~` in each path, as `create` and `setup` do, and answers null for a

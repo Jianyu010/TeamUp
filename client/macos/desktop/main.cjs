@@ -100,12 +100,21 @@ function resetEndpoint(stale) {
   if (endpointPromise === stale) endpointPromise = null;
 }
 
+// A profile can be created outside this window while the setup screen is shown
+// (#831), so the launcher's setup answer is reused only this long. It outlasts
+// the renderer's 5 second poll: a late answer still serves the next read.
+const setupReuse = 10000;
+let setupExpires = Infinity;
+
 function getEndpoint() {
   if (preparingUpdate || unconfirmedUpdate) return Promise.resolve(null);
-  if (!endpointPromise) {
+  if (!endpointPromise || Date.now() >= setupExpires) {
     const pending = prepareConsole();
     endpointPromise = pending;
-    pending.catch(() => resetEndpoint(pending));
+    setupExpires = Infinity;
+    pending.then(endpoint => {
+      if (endpoint.setupStatus && endpointPromise === pending) setupExpires = Date.now() + setupReuse;
+    }, () => resetEndpoint(pending));
   }
   return endpointPromise;
 }
@@ -125,6 +134,7 @@ function setupConnection(settings) {
     if (!before.setupStatus) return readConnection(before);
     const endpoint = await prepareConsole(settings);
     endpointPromise = Promise.resolve(endpoint);
+    setupExpires = Infinity;
     return readConnection(endpoint);
   })().finally(() => { setupPending = null; });
   return setupPending;
@@ -373,8 +383,8 @@ if (!app.requestSingleInstanceLock()) {
       base: baseProfile, directory: stateDirectory, storage: safeStorage, actions,
       invoke: input => runHelper([join(runtime, "python"), "-IB", "-m", "teamup_client.settings", sshProvider], input),
       restart: () => { app.relaunch(); app.quit(); },
-      // First run published the profile this process already selected: ask
-      // the launcher again in place of the cached setup state.
+      // The profile this process selected exists now, published by first run
+      // or found there: ask the launcher again in place of the setup state.
       reopen: () => { endpointPromise = null; },
     });
     profile = settings.config ?? baseProfile;

@@ -35,12 +35,15 @@ async function start(t, name, platform, replacements) {
   const main = resolve(__dirname, "../../../../client", name, "desktop/main.cjs");
   const directory = await mkdtemp(join(tmpdir(), "teamup-first-run-host-"));
   t.after(() => rm(directory, {recursive: true, force: true}));
-  const run = {directory, launches: 0, published: false, helper: [], restarts: 0, errors: []};
+  const run = {directory, launches: 0, published: false, now: 1_000_000, helper: [], restarts: 0, errors: []};
   const launch = () => { run.launches++; return {stdout: run.published ? address : setupAnswer}; };
   const helper = async input => {
     run.helper.push(input.op);
     if (input.op === "describe") return {providers};
-    if (input.op === "setup") run.published = true;
+    if (input.op === "setup") {
+      if (run.published) return {error: "profile_exists"};
+      run.published = true;
+    }
     return {state: "ready"};
   };
   const app = Object.assign(new EventEmitter(), {
@@ -79,6 +82,7 @@ async function start(t, name, platform, replacements) {
   const fakes = {electron, ...replacements({load, launch, helper, directory})};
   runInNewContext(await readFile(main, "utf8"), {
     __dirname: dirname(main), require: id => fakes[id] ?? load(id), setImmediate, Promise,
+    Date: {now: () => run.now},
     process: {platform, arch: platform === "darwin" ? "arm64" : "x64", resourcesPath: directory, env: {
       TEAMUP_DESKTOP_CONFIG: join(directory, "client.json"),
       TEAMUP_DESKTOP_STATE_DIR: directory,
@@ -122,33 +126,84 @@ async function firstRunReopensInPlace(t, name, platform, replacements) {
   return {run, after, body};
 }
 
+// A profile created outside the window, for example from a terminal (#831).
+async function findsAProfileCreatedElsewhere(t, name, platform, replacements) {
+  const run = await start(t, name, platform, replacements);
+  const setup = async () => (await (await run.send("/api/connection")).json()).state === "setup_required";
+  assert.equal(await setup(), true);
+  assert.equal(run.launches, 1);
+  // Reads at the renderer's poll interval reuse the answer.
+  run.now += 5000;
+  assert.equal(await setup(), true);
+  assert.equal(run.launches, 1);
+  // Afterwards the launcher is asked again, once for reads that arrive together.
+  run.now += 5000;
+  assert.deepEqual(await Promise.all([setup(), setup(), setup()]), [true, true, true]);
+  assert.equal(run.launches, 2);
+  assert.equal(await setup(), true);
+  assert.equal(run.launches, 2);
+
+  run.published = true;
+  run.now += 10000;
+  assert.equal(await setup(), false);
+  assert.equal(run.launches, 3);
+  // The endpoint that was found is kept.
+  run.now += 60000;
+  assert.equal(await setup(), false);
+  assert.equal(run.launches, 3);
+  assert.equal(run.restarts, 0);
+}
+
+// Connect learned that the profile exists: the next read does not wait.
+async function profileExistsAsksAgain(t, name, platform, replacements) {
+  const run = await start(t, name, platform, replacements);
+  assert.equal((await (await run.send("/api/connection")).json()).state, "setup_required");
+  await run.send("/api/settings", {op: "list"});
+  run.published = true;
+  assert.deepEqual(await (await run.send("/api/settings", draft)).json(), {error: "profile_exists"});
+  assert.equal(run.launches, 1);
+  assert.notEqual((await (await run.send("/api/connection")).json()).state, "setup_required");
+  assert.equal(run.launches, 2);
+  assert.equal(run.restarts, 0);
+}
+
+const wsl = ({load, launch, helper}) => ({
+  "./launcher-command.cjs": {
+    launchConsole: async ({settingsCommand}) => settingsCommand ? ["settings-helper"] : launch(),
+    runtimePath: async file => file,
+  },
+  "../../shared/desktop/settings.cjs": {
+    ...load("../../shared/desktop/settings.cjs"),
+    runHelper: (_command, input) => helper(input),
+  },
+});
+const macos = ({load, launch, helper, directory}) => ({
+  "node:os": {...require("node:os"), userInfo: () => ({homedir: directory})},
+  "node:child_process": {execFile: execFileStub(launch)},
+  "../../shared/desktop/settings.cjs": {
+    ...load("../../shared/desktop/settings.cjs"),
+    runHelper: (_command, input) => helper(input),
+  },
+  "./console-login.cjs": {createDesktopLogin: () => ({restore: async () => {}, setPaused() {}})},
+  "./keychain.cjs": {createKeychain: () => ({})},
+  "./admin-window.cjs": {createAdminWindow: () => ({})},
+  "./updates/update-service.cjs": {createUpdateService: () => ({})},
+});
+
+for (const [label, ...host] of [["WSL", "windows-wsl", "win32", wsl], ["macOS", "macos", "darwin", macos]]) {
+  test(`the ${label} host finds a profile created elsewhere without a launch for every read`,
+    t => findsAProfileCreatedElsewhere(t, ...host));
+  test(`the ${label} host asks the launcher at once after profile_exists`,
+    t => profileExistsAsksAgain(t, ...host));
+}
+
 test("the WSL host reads the launcher's setup answer and asks the launcher again after the first-run save", async t => {
-  const {after, body} = await firstRunReopensInPlace(t, "windows-wsl", "win32", ({load, launch, helper}) => ({
-    "./launcher-command.cjs": {
-      launchConsole: async ({settingsCommand}) => settingsCommand ? ["settings-helper"] : launch(),
-      runtimePath: async file => file,
-    },
-    "../../shared/desktop/settings.cjs": {
-      ...load("../../shared/desktop/settings.cjs"),
-      runHelper: (_command, input) => helper(input),
-    },
-  }));
+  const {after, body} = await firstRunReopensInPlace(t, "windows-wsl", "win32", wsl);
   // With a Client endpoint the WSL host does not publish this route.
   assert.equal(after.status, 404);
   assert.deepEqual(body, {state: "not_found"});
 });
 
 test("the macOS host asks the launcher again after the first-run save", async t => {
-  await firstRunReopensInPlace(t, "macos", "darwin", ({load, launch, helper, directory}) => ({
-    "node:os": {...require("node:os"), userInfo: () => ({homedir: directory})},
-    "node:child_process": {execFile: execFileStub(launch)},
-    "../../shared/desktop/settings.cjs": {
-      ...load("../../shared/desktop/settings.cjs"),
-      runHelper: (_command, input) => helper(input),
-    },
-    "./console-login.cjs": {createDesktopLogin: () => ({restore: async () => {}, setPaused() {}})},
-    "./keychain.cjs": {createKeychain: () => ({})},
-    "./admin-window.cjs": {createAdminWindow: () => ({})},
-    "./updates/update-service.cjs": {createUpdateService: () => ({})},
-  }));
+  await firstRunReopensInPlace(t, "macos", "darwin", macos);
 });

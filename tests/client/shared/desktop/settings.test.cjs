@@ -639,8 +639,22 @@ test("two first-run saves at once publish one profile", async t => {
   const {send, state, directory} = await firstRun(t);
   const results = await Promise.all([send(draft), send({...draft, fields: {url: "https://other.example", ca_file: ""}})]);
   assert.deepEqual(results, [{state: "ready"}, {error: "profile_exists"}]);
-  assert.equal(state.reopened, 1);
+  // Once for the save, once because the profile was found there (#831).
+  assert.equal(state.reopened, 2);
   assert.deepEqual(await readdir(directory), []);
+});
+
+test("a first-run test that finds a profile lets the host look again (#831)", async t => {
+  const {send, state} = await firstRun(t);
+  for (const [refusal, reopened] of [["client_running", 0], ["profile_exists", 1]]) {
+    state.refusal = refusal;
+    assert.deepEqual(await send({...draft, op: "test"}), {error: refusal});
+    assert.equal(state.reopened, reopened);
+  }
+  // A host without the hook still reports it.
+  const other = await firstRun(t, {reopen: undefined});
+  other.state.refusal = "profile_exists";
+  assert.deepEqual(await other.send({...draft, op: "test"}), {error: "profile_exists"});
 });
 
 test("a host that cannot reopen in place relaunches once after a first-run save", async t => {

@@ -19,6 +19,11 @@ const sshProvider = app.isPackaged ? join(process.resourcesPath, "ssh.py") : joi
 const base = process.env.TEAMUP_DESKTOP_CONFIG || "~/.config/teamup/client.json";
 let settings;
 let endpointPromise;
+// A profile can be created outside this window while the setup screen is shown
+// (#831), so the launcher's setup answer is reused only this long. It outlasts
+// the renderer's 5 second poll: a late answer still serves the next read.
+const setupReuse = 10000;
+let setupExpires = Infinity;
 let mainWindow;
 let opening;
 let consoleSession;
@@ -43,10 +48,13 @@ function resetEndpoint(stale) {
 }
 
 function getEndpoint() {
-  if (!endpointPromise) {
+  if (!endpointPromise || Date.now() >= setupExpires) {
     const pending = prepareConsole();
     endpointPromise = pending;
-    pending.catch(() => resetEndpoint(pending));
+    setupExpires = Infinity;
+    pending.then(endpoint => {
+      if (endpoint.setupStatus && endpointPromise === pending) setupExpires = Date.now() + setupReuse;
+    }, () => resetEndpoint(pending));
   }
   return endpointPromise;
 }
@@ -114,7 +122,8 @@ if (!app.requestSingleInstanceLock()) {
         launcher, windowsLauncher, sshProvider, settingsCommand: true,
       }), input),
       restart: () => { app.relaunch(); app.quit(); },
-      // First run published the selected profile: ask the launcher again.
+      // The selected profile exists now, published by first run or found
+      // there: ask the launcher again.
       reopen: () => { endpointPromise = null; },
     });
 

@@ -72,7 +72,7 @@ function element(tag, text) {
   return el;
 }
 
-function screen(answer) {
+function screen(answer, onConnected = async () => {}) {
   const nodes = new Map();
   for (const [id, tag] of Object.entries({
     "connection-setup": "section", "connection-setup-form": "form", "setup-controls": "fieldset",
@@ -101,7 +101,7 @@ function screen(answer) {
     const result = await answer(body, requests.length);
     return Response.json(result.body ?? result, {status: result.status ?? 200});
   };
-  const setup = startSetup({onConnected: async () => { connected++; }});
+  const setup = startSetup({onConnected: async () => { connected++; await onConnected(setup); }});
   const settle = async () => { for (let i = 0; i < 6; i++) await new Promise(resolve => setTimeout(resolve, 0)); };
   const choices = () => node("setup-types").all("label").map(label => ({
     radio: label.querySelector("input"), name: label.querySelector("span").textContent,
@@ -318,6 +318,81 @@ test("without a Client runtime the screen says so and can try again", async () =
   await broken.settle();
   assert.equal(broken.node("setup-retry").hidden, false);
   assert.equal(broken.node("setup-status").dataset.error, "true");
+});
+
+test("after profile_exists, Try again reads the setup state and keeps what was typed (#831)", async () => {
+  let found = false;
+  const fx = screen(body => body.op === "list" ? list() : {error: "profile_exists"},
+    async setup => { if (found) setup.hide(); });
+  fx.setup.show();
+  await fx.settle();
+  const retry = fx.node("setup-retry"), status = fx.node("setup-status");
+  for (const submit of [fx.connect, fx.testConnection]) {
+    fx.fill({url: "https://team.example"});
+    assert.equal(retry.hidden, true);
+    await submit();
+    assert.equal(retry.hidden, false);
+    assert.match(status.textContent, /already exists.*Choose Try again/);
+    const [asked, read] = [fx.requests.length, fx.connected];
+    // Still nothing there: the form and its values stay.
+    retry.fire("click");
+    await fx.settle();
+    assert.equal(fx.connected, read + 1);
+    assert.equal(fx.requests.length, asked);
+    assert.equal(fx.fields()[0].box.value, "https://team.example");
+    assert.equal(status.textContent, "");
+    assert.equal(retry.hidden, true);
+  }
+  await fx.connect();
+  const asked = fx.requests.length;
+  found = true;
+  retry.fire("click");
+  await fx.settle();
+  assert.equal(fx.node("connection-setup").hidden, true);
+  assert.equal(fx.requests.length, asked);
+});
+
+// #831: refresh() and the focus listener, run from the Console source.
+test("the setup screen reads on focus, is not polled, and repeats only an unanswered read", async () => {
+  const source = readFileSync(new URL("console.js", consoleDirectory), "utf8");
+  const cut = (from, to) => {
+    const start = source.indexOf(from), end = source.indexOf(to, start);
+    assert.ok(start > 0 && end > start, from);
+    return source.slice(start, end);
+  };
+  const polls = [], reads = [];
+  let answer, focus;
+  const context = {
+    workspaceTimer: 0, clearTimeout() {}, changingConnection: false, clientStartup: {hidden: true},
+    document: {hidden: false}, workspaceRequest: 0, desktop: true, connectionUnsupported: false,
+    managedConnection: undefined, signOutReason: "", state: {workspace: {}}, stage: {hidden: true},
+    refreshInterval: 5000, readOnly: () => true, shouldRefreshOnFocus: () => false,
+    scheduleWorkspacePoll: delay => polls.push(delay),
+    connectionRequest: async path => { reads.push(path); if (!answer) throw new Error("connection"); return answer; },
+    renderManagedConnection: status => { context.managedConnection = status; },
+    read: async path => { reads.push(path); throw new Error("client_startup_failed"); },
+    destination: {recheck() {}}, showAdminEntry() {}, showConnection() {}, setConnection() {},
+    get: () => ({}), window: {addEventListener: (_type, listener) => { focus = listener; }},
+  };
+  vm.runInNewContext(cut("async function refresh(", "let copyFeedback;") +
+    cut('window.addEventListener("focus"', 'window.addEventListener("blur"'), context);
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const step = async next => { answer = next; reads.length = polls.length = 0; focus(); await settle(); };
+
+  answer = {state: "setup_required", intent: "disconnected"};
+  await context.refresh();
+  assert.deepEqual([reads, polls], [["/api/connection"], []]);
+  await step(answer);
+  assert.deepEqual([reads, polls], [["/api/connection"], []]);
+  // The launcher failed or was slow: ask again at the ordinary interval.
+  await step(null);
+  assert.deepEqual([reads, polls], [["/api/connection"], [5000]]);
+  // The profile is there now: the window goes on to the Workspace.
+  await step({state: "unmanaged"});
+  assert.deepEqual(reads, ["/api/connection", "/api/workspace"]);
+  // Outside setup the focus rule is unchanged.
+  await step({state: "unmanaged"});
+  assert.deepEqual(reads, []);
 });
 
 test("showing the screen again does not reload it, and hiding clears what was typed", async () => {

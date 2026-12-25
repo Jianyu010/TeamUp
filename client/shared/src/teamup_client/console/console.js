@@ -2236,11 +2236,13 @@ async function refresh({poll = false} = {}) {
   if (changingConnection || (!clientStartup.hidden && document.hidden)) return;
   const request = ++workspaceRequest;
   let expire = false;
+  let unanswered = false;
   try {
     if (desktop && !connectionUnsupported) {
       const status = await connectionRequest("/api/connection").catch(() => null);
       if (request !== workspaceRequest) return;
       if (status) renderManagedConnection(status);
+      unanswered = !status;
       if (managedConnection?.state === "setup_required") return;
     }
     if (signOutReason) return;
@@ -2336,9 +2338,11 @@ async function refresh({poll = false} = {}) {
     state.room = null;
     show("workspace");
   } finally {
-    if (!expire && !signOutReason && request === workspaceRequest
-        && managedConnection?.state !== "setup_required") {
-      scheduleWorkspacePoll(clientStartup.hidden && readOnly() ? 1000 : refreshInterval);
+    // The setup screen is not polled: each read there can start the launcher.
+    // Only a read without an answer is repeated.
+    const setup = managedConnection?.state === "setup_required";
+    if (!expire && !signOutReason && request === workspaceRequest && (!setup || unanswered)) {
+      scheduleWorkspacePoll(!setup && clientStartup.hidden && readOnly() ? 1000 : refreshInterval);
     }
   }
 }
@@ -2488,7 +2492,9 @@ get("room-settings-close")?.addEventListener("click", () => closeRoomSettingsDra
 roomSettingsBackdrop?.addEventListener("click", () => closeRoomSettingsDrawer());
 document.addEventListener("scroll", closeMovedSessionMenu, {capture:true, passive:true});
 window.addEventListener("focus", () => {
-  if (shouldRefreshOnFocus(clientStartup.hidden, stage.hidden, state.workspace)) refresh();
+  // A profile may have been created elsewhere while the setup screen is shown (#831).
+  if (managedConnection?.state === "setup_required" ||
+      shouldRefreshOnFocus(clientStartup.hidden, stage.hidden, state.workspace)) refresh();
 });
 window.addEventListener("blur", () => closeSessionMenu());
 let firstRoomClick = null;

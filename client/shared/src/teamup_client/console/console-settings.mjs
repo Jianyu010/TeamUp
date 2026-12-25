@@ -13,7 +13,7 @@ const messages = {
   access_denied: "Access denied. Check the account, membership and history permissions.",
   secure_storage_unavailable: "Protected credential storage is unavailable.",
   invalid_request: "Check your input and try again.",
-  profile_exists: "A TeamUp profile already exists on this computer. Quit TeamUp and open it again to use it.",
+  profile_exists: "A TeamUp profile already exists on this computer. Choose Try again to use it.",
   client_running: "TeamUp is still running in the background from an earlier setup, so it cannot connect yet. Restart this computer, then open TeamUp and connect again.",
   profile_location_unusable: "TeamUp cannot use the place where it keeps its profile on this computer. Ask the person who set up TeamUp here to check that folder, then try again.",
   update_required: "Update the TeamUp Client runtime, then try again.",
@@ -151,6 +151,7 @@ export function startSetup({onConnected}) {
     try { await operation(); }
     catch (error) {
       showStatus(report(error, chosen?.id), true);
+      if (error.message === "profile_exists") retry.hidden = false;
     } finally {
       busy = false;
       controls.disabled = saved.disabled = false;
@@ -183,6 +184,7 @@ export function startSetup({onConnected}) {
       boxes.push(box);
     }
     inputs.replaceChildren(...labels);
+    retry.hidden = true;
     showStatus("");
   }
 
@@ -227,28 +229,39 @@ export function startSetup({onConnected}) {
     choose(providers[0].provider);
   }
 
-  function load() {
+  async function list() {
     loaded = true;
-    return run(async () => {
-      try {
-        data = await request("list");
-      } catch (error) {
-        loaded = false;
-        retry.hidden = false;
-        controls.hidden = true;
-        throw error;
-      }
-      populate();
-      // Focus starts at the first control, in reading order.
-    }, "Loading connection types…", () =>
-      (saved.hidden ? null : savedList.querySelector("button")) ?? types.querySelector("input") ?? retry);
+    try {
+      data = await request("list");
+    } catch (error) {
+      loaded = false;
+      retry.hidden = false;
+      controls.hidden = true;
+      throw error;
+    }
+    populate();
   }
+  // Focus starts at the first control, in reading order.
+  const first = () =>
+    (saved.hidden ? null : savedList.querySelector("button")) ?? types.querySelector("input") ?? retry;
+  const load = () => run(list, "Loading connection types…", first);
+
+  // The profile may have been created elsewhere meanwhile (#831): read the
+  // setup state first, which hides this screen when it is no longer needed.
+  const again = () => run(async () => {
+    await onConnected();
+    if (section.hidden) return;
+    if (controls.hidden) return list();
+    retry.hidden = true;
+    showStatus("");
+  }, "Checking again…", first);
 
   function submit(op, origin) {
     if (!data || !chosen || !form.reportValidity()) return;
     const fields = Object.fromEntries(boxes.map(box => [box.name, box.value.trim()]));
     const name = fields.name;
     delete fields.name;
+    retry.hidden = true;
     // A first-run test names the original entry, as the save does, so the
     // host also reports what Connect would refuse.
     const target = named() ? (op === "test" ? {} : {name}) : {id: "default"};
@@ -262,7 +275,7 @@ export function startSetup({onConnected}) {
 
   form.onsubmit = event => { event.preventDefault(); submit("save", get("setup-connect")); };
   get("setup-test").onclick = () => submit("test", get("setup-test"));
-  retry.onclick = () => { void load(); };
+  retry.onclick = () => { void again(); };
 
   return {
     show() {
