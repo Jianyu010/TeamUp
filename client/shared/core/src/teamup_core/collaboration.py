@@ -9854,15 +9854,13 @@ class Collaboration:
                     drain(dependent, f"{column} IN (SELECT value FROM json_each(?))", selected)
                 drain(table, f"{key} IN (SELECT value FROM json_each(?))", json.dumps(owners[:left]))
 
+        # The sync triggers log a change for each removed message and task, so this also
+        # removes what the previous batch logged. The last batch clears its own below.
         drain("room_changes", "room_id = ?", room_id)
         # Before the messages, or each deleted message would first update these rows.
         drain("room_activity", "room_id = ?", room_id)
-        if left > 0:
-            drain_owners("messages", "message_id", "message_id", _MESSAGE_DEPENDENTS)
-            drain_owners("tasks", "task_id", "task_number", _TASK_DEPENDENTS)
-            # The sync triggers logged at most one change for each row removed above, and
-            # the log was empty before.
-            connection.execute("DELETE FROM room_changes WHERE room_id = ?", (room_id,))
+        drain_owners("messages", "message_id", "message_id", _MESSAGE_DEPENDENTS)
+        drain_owners("tasks", "task_id", "task_number", _TASK_DEPENDENTS)
         for table in _PURGE_ROOM_TABLES:
             drain(table, "room_id = ?", room_id)
         drain("room_control_notices", "room_id = ? AND kind != 'private_room_closed'", room_id)

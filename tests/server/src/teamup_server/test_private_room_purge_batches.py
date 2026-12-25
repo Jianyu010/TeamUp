@@ -153,6 +153,11 @@ def world(built, tmp_path) -> SimpleNamespace:
             "UPDATE rooms SET last_chat_at = ? WHERE room_id = ?",
             (int(clock.now.timestamp() * 1_000_000), built.live),
         )
+        # A linked room closes in the same transition, but a moment after its parent.
+        connection.execute(
+            "UPDATE rooms SET production_expires_us = production_expires_us + 1 WHERE room_id = ?",
+            (built.child,),
+        )
     return SimpleNamespace(**{**vars(built), "path": path, "clock": clock})
 
 
@@ -321,6 +326,8 @@ def test_the_purge_leaves_the_write_lock_free_after_each_batch(world, monkeypatc
 
 
 def test_a_crash_at_every_batch_boundary_resumes_and_changes_nothing(world, tmp_path, monkeypatch) -> None:
+    _add_room_rows(world, messages=25, deliveries=0)
+    deadline = _query(world.path, "SELECT production_expires_us FROM rooms WHERE room_id = ?", world.room)
     whole = tmp_path / "whole.db"
     shutil.copyfile(world.path, whole)
     _drain(_Service(whole, world.clock))
@@ -328,15 +335,19 @@ def test_a_crash_at_every_batch_boundary_resumes_and_changes_nothing(world, tmp_
         world.path, "SELECT MIN(message_id) FROM messages WHERE room_id = ?", world.room
     )[0][0]
     monkeypatch.setattr(core, "_PURGE_BATCH_ROWS", 10)
+    contents = " + ".join(
+        f"(SELECT COUNT(*) FROM {table} WHERE room_id = :room)"
+        for table in ("room_changes", "room_activity", "messages")
+    )
+    with closing(sqlite3.connect(world.path)) as connection:
+        complete = connection.execute(f"SELECT {contents}", {"room": world.room}).fetchone()
     due = world.clock.now
     boundaries = 0
     while True:
         svc = _Service(world.path, world.clock)  # The restart after the crash.
         _assert_consistent(world)
-        started = _query(
-            world.path, "SELECT 1 FROM rooms WHERE room_id = ? AND (production_expires_us < 0 "
-            "OR purged_at IS NOT NULL)", world.room,
-        )
+        with closing(sqlite3.connect(world.path)) as connection:
+            started = connection.execute(f"SELECT {contents}", {"room": world.room}).fetchone() != complete
         # Even a clock that goes back before the deadline does not bring the room back.
         world.clock.now = due - timedelta(hours=1) if started else due
         _assert_gone(world, svc)
@@ -357,7 +368,22 @@ def test_a_crash_at_every_batch_boundary_resumes_and_changes_nothing(world, tmp_
         assert boundaries < 100
     assert boundaries > 12
     assert _dump(world.path) == _dump(whole)
+    assert _query(
+        world.path, "SELECT production_expires_us FROM rooms WHERE room_id = ?", world.room
+    ) == deadline
     assert _drain(_Service(world.path, world.clock)) == 1
+
+
+def test_a_batch_leaves_a_room_alone_that_is_not_due(world) -> None:
+    """Another purge can finish the room, or never had it, between the search and the batch."""
+    svc = _Service(world.path, world.clock)
+    _drain(svc)
+    before = _dump(world.path)
+    world.clock.now += timedelta(minutes=5)
+    with svc._transaction(write=True) as connection:
+        assert svc._purge_private_room_batch(connection, world.room)
+        assert svc._purge_private_room_batch(connection, world.live)
+    assert _dump(world.path) == before
 
 
 def test_rows_added_between_batches_are_purged_too(world, monkeypatch) -> None:
