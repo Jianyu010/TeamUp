@@ -559,6 +559,7 @@ Only the desktop Console origin may use the desktop settings bridge. Requests ar
 | `save` | Verifies a named draft before persisting and selecting it. An edit carries its previous profile ID. Changed destinations get a separate account and binding scope. |
 | `save` with `id: "default"` | First run only. Verifies a draft and publishes it as the original profile, which must be absent. See [First-run connection](#first-run-connection-571). |
 | `select` | Selects a saved ID. A switch opens a fresh view and preserves the previous profile. Native Clients keep serving their bindings. A prior session cannot authorize the new destination. |
+| `remove` | Deletes one record from the catalog and nothing else: an unsupported record, or a named connection [whose profile file is proven to be gone](#a-saved-connection-whose-profile-file-is-gone-763). |
 | `alternatives` | Returns the other saved native connections as `{id, name, transport}`, for the [saved SSH connection offer](#the-saved-ssh-connection-offer). It changes nothing. |
 | Provider messaging | The desktop settings endpoint rejects read and send. Messages belong to the authenticated Client IPC session. |
 | `password`, `forget`, `update`, `browse` | Invoke an advertised local host action. The key picker returns a path only. |
@@ -566,6 +567,87 @@ Only the desktop Console origin may use the desktop settings bridge. Requests ar
 A private profile store owns connection metadata and selection. The Client configuration owner alone publishes native Client files, each with a separate socket. Existing configuration files are never rewritten by the manager. Editing a destination must not transfer a login, offline grant, active receipt or binding to another host. A stale edit fails. A catalog that cannot be loaded stops startup with an error and remains untouched. A transient read failure, including an interrupted fetch or undecodable response, preserves the last confirmed transcript and cursor. Access denial clears them. An unreachable profile can be replaced from Settings. Store saved credentials outside public profile data. Never return credentials, private key contents or raw network errors to the renderer. The profile and account are independent of reported connectivity.
 
 SSH accepts a host or alias, optional user, SSH port and identity file path, and the TeamUp loopback port. Missing optional fields preserve the user's OpenSSH configuration. Require noninteractive authentication and strict host verification. HTTPS uses certificate verification. HTTP is limited to loopback.
+
+### A saved connection whose profile file is gone (#763)
+
+**Use case.** The file of a named connection was deleted by hand. Its record
+stayed in Settings, could not be removed and kept its name, and **Save &
+connect** reported success without writing a file.
+
+**Provider and callers.** The settings helper (`teamup_client.settings`) decides
+whether the file is gone. The settings bridge asks it before `remove` and before
+a `save` that edits a named connection, and is its only caller. The shared
+renderer on the macOS and Windows (WSL2) desktops sends both operations.
+
+The helper operation `missing` takes the `config` path of the connection and the
+`original` path, both from the bridge and never from the renderer. It only reads:
+it creates, changes and deletes nothing.
+
+| Answer | When |
+| --- | --- |
+| `{"state":"present"}` | Something is at the path: a file, a folder, or a link, also one that leads nowhere |
+| `{"state":"missing","client_running":false}` | The file is proven to be gone |
+| `{"state":"missing","client_running":true}` | It is gone, but a live process holds the Client lock beside it (`teamup_client._local.endpoint_in_use`) |
+| `{"error":"profile_unconfirmed"}` | Neither could be established |
+
+"File not found" alone proves nothing, because a disk that is not connected gives
+the same error. The file counts as gone only when the system reports exactly "not
+found" for it and one of these is there:
+
+- the `profiles` folder, as a folder that can be looked into; or
+- no `profiles` folder at all, but the original profile's file.
+
+The folder around `profiles` is not enough: where a disk is mounted, an empty
+folder stays behind when the disk is gone. A connection folder or `profiles`
+folder that is a link to nothing, that is not a folder, or that this user may not
+look into gives `profile_unconfirmed`. So does a Client lock that cannot be
+checked. A Client whose whole connection folder was deleted while it ran cannot
+be seen, because its lock file went too.
+
+**Remove.** For a named connection the bridge deletes the catalog record only on
+`missing` without a running Client. Otherwise nothing changes, and the answer is:
+
+| Code | The person can |
+| --- | --- |
+| `profile_present` | Keep the connection. Its profile, with a login or approved sessions, is still there |
+| `profile_unconfirmed` | Connect the disk or restore access to the folder, then try again |
+| `profile_in_use` | Restart the computer, which ends that Client, then try again |
+| `update_required` | Update the Client runtime: it predates `missing` |
+
+Removing a connection that is not the current one answers `{"state":"removed"}`.
+Removing the current one selects the original profile and answers
+`{"state":"switching"}`. The original profile cannot be removed. Nothing on disk
+is deleted: what a connection's Client left in its folder, old message text
+included, stays there until the person deletes it. The renderer says so before
+and after, without showing a path. A host that offers no connection types (native
+Windows) removes unsupported records only.
+
+**Save.** Saving a named connection whose file is gone creates the profile again,
+also when no field changed, after the same probe as for a new connection. As for
+an original profile (#762), the new profile gets a folder of its own and adopts
+nothing from the earlier one, so a Client of the earlier profile that still runs
+does not prevent it. The record is replaced and keeps its name, with no
+"(previous)" copy. The person signs in again and approves agent sessions again.
+When the file is present, a save works as before. When that cannot be
+established, a save without a changed field is refused with
+`profile_unconfirmed`, and one with a changed field creates the new profile and
+keeps the earlier record as "(previous)".
+
+**Compatibility.** The catalog format does not change. On Windows (WSL2) the
+Client runtime is installed separately. One that predates `missing` answers
+`invalid_configuration`; a save then works as it did before.
+
+`missing` has the time limit of `summary`, 10 seconds, in the bridge and in the
+helper itself.
+
+**Verification.** `test_settings.py`: every answer of `missing` with real files,
+links, permissions and a process that holds the lock. `settings.test.cjs`: what
+the bridge makes of each answer, for `remove` and `save`.
+`tests/integration/test_settings_bridge.py`: the real bridge with the real helper
+removes and saves again, and every other file stays byte for byte as it was.
+`first-run-hosts.test.cjs`: the macOS and Windows (WSL2) main modules pass
+`missing` on and relaunch. `console-settings.test.mjs`: the button, the question
+and the messages.
 
 ### First-run connection (#571)
 
@@ -820,8 +902,9 @@ selected. Unsupported records are not listed; they stay removable in Settings.
 When a named entry is selected, the form asks for a connection name and
 **Connect** sends an ordinary named `save` without an `id`, which adds a new
 entry with the existing failure codes, `invalid_name` included. The entry whose
-file is missing stays in the catalog untouched and keeps its name; Settings
-cannot remove a native entry, so the new connection needs another name.
+file is missing stays in the catalog untouched and keeps its name. In Settings
+the person can [save it again or remove it](#a-saved-connection-whose-profile-file-is-gone-763),
+which frees the name.
 
 #### Compatibility
 
@@ -900,7 +983,7 @@ Settings.
 
 The Electron main process owns one catalog per base profile and atomically replaces its private file. Each native entry identifies an immutable Client destination. The default entry refers to the preexisting Client file. A changed destination gets a new file and socket. Managed SSH accepts optional `ssh_port` and `identity_file` in addition to `host` and `remote_port`. Those options are passed as separate arguments, validated before launch and included in credential scoping. The Windows Electron build runs the same adapter inside WSL and uses WSL paths. Host facilities encrypt saved provider secrets with Electron safeStorage and refuse to persist a secret without protected storage.
 
-The host invokes `python -I -m teamup_client.settings` from its configured runtime over private standard streams. Its operations are `describe`, `test`, `create`, `setup`, `summary` and a host-only `serve` operation. `summary` takes profile paths from the host and returns each profile's [display-safe destination](#client-read-get-apidestination), or null; see [the offer](#the-saved-ssh-connection-offer). A `config` path that `create`, `setup` or a first-run `test` uses and that is not absolute after `~` is expanded is refused with `invalid_configuration` and nothing is written. `setup` is `create` for the original profile: the same draft validation and probe, then exclusive publication with the profile's sockets in a [new private directory](#the-private-directory-of-an-original-profile-762) beside it. `test` with `first_run: true` and a `config` path is the first-run test: it also reports what `setup` would refuse at that path and publishes nothing. Any other `test` only probes and ignores `config`. Only the host allocates the profile file ID. Field descriptions are data. The service validates the complete draft against the selected provider. Activation relaunches the desktop against the saved selection. Existing agents remain attached to their original Client.
+The host invokes `python -I -m teamup_client.settings` from its configured runtime over private standard streams. Its operations are `describe`, `test`, `create`, `setup`, `summary`, [`missing`](#a-saved-connection-whose-profile-file-is-gone-763) and a host-only `serve` operation. `summary` takes profile paths from the host and returns each profile's [display-safe destination](#client-read-get-apidestination), or null; see [the offer](#the-saved-ssh-connection-offer). A `config` path that `create`, `setup` or a first-run `test` uses and that is not absolute after `~` is expanded is refused with `invalid_configuration` and nothing is written. `setup` is `create` for the original profile: the same draft validation and probe, then exclusive publication with the profile's sockets in a [new private directory](#the-private-directory-of-an-original-profile-762) beside it. `test` with `first_run: true` and a `config` path is the first-run test: it also reports what `setup` would refuse at that path and publishes nothing. Any other `test` only probes and ignores `config`. Only the host allocates the profile file ID. Field descriptions are data. The service validates the complete draft against the selected provider. Activation relaunches the desktop against the saved selection. Existing agents remain attached to their original Client.
 
 ### Workspace capabilities and room pages
 
@@ -1274,6 +1357,7 @@ the five SSH rows and `server_unavailable`:
 `invalid_configuration`, `invalid_provider`, `invalid_name`,
 `file_unavailable`, `unsupported_connection`, `secure_storage_unavailable`,
 `profile_exists`, `profile_location_unusable`, `client_running`,
+`profile_present`, `profile_unconfirmed`, `profile_in_use`,
 `update_required` and `switching`, all with HTTP 200. `unavailable` comes in two forms: HTTP 200 when the helper ran
 and met a local I/O failure, and HTTP 503 when the bridge could not complete
 the operation (the helper could not be run or its answer not read, or the
