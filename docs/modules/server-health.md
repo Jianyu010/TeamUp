@@ -72,7 +72,7 @@ A sign-in or password change that is refused this way does not count as a failed
 - **Sign-in and enrollment** are `POST /v1/auth/login`, and `POST /v1/members` with an enrollment key or an unknown credential.
 - **All others** have no credential, an unknown, expired or displaced one, or an enrollment key, and use any other route.
 - Each group has slots of its own. So however many requests with bad credentials arrive, they take no place from signed-in requests, nor from people who sign in.
-- The version (`GET /v1/version`) and the Console's own files need no slot and are never refused, except during a stop. They use neither the database nor password checks.
+- The version (`GET /v1/version`) and the Console's own files need no slot and are never refused, except during a stop. They use neither the database nor password checks. The [health check](#health-check) needs no slot either, because it must answer when nothing else does, and one shared probe bounds its work.
 - **Too many sign-ins or enrollments at once** can still shut out each other. The surplus gets 503, and a person who signs in with the app then reads "TeamUp could not complete sign-in. Check the Server connection and try again." Trying again after a few seconds is right, and does not count as a failed attempt. The [limits on password checks](account-login-v1.md) apply as before: too many of those give 429 and "Too many sign-in attempts. Try again later."
 - Finding out whether a credential is signed in costs a read, so the Gateway does it only when it matters. While its route's group (sign-in and enrollment, or all others) has a free slot, a request takes that without being asked. Once none is free, the Gateway asks Collaboration about the credential, on a thread of its own and for all such requests together, and remembers a positive answer for 30 seconds. A signed-in request therefore never waits behind the other groups. This only chooses the slot. Every request is still authorized as before, so a credential revoked a moment ago gains nothing from it.
 - Requests that may need a write turn and requests that only read are counted apart, so some slots always remain for the other kind. A stuck write can therefore turn away writes, never reads.
@@ -122,9 +122,9 @@ The answer needs no sign-in, so it contains that one word and nothing else: no n
 - The probe has waited 30 seconds for a worker thread.
 - The probe has a thread but no result for 30 seconds, and in the last 30 seconds no other write turn ended. As long as writes finish, however slowly, the Server is `slow`, not `stuck`.
 
-A probe that fails, for example because the storage failed, counts as one without a result. The next call after the 5 seconds starts another, and the waiting time runs on until one succeeds.
+A probe that fails, for example because the storage failed, counts as one without a result. The next call after the 5 seconds starts another, and the waiting time runs on until one succeeds. Each failure is logged with the kind of error only, for example `The health probe failed (storage_closed)`.
 
-The limits are fixed and have no settings. A Server that is stopping answers 503 `unavailable`, like every other request.
+The limits are fixed and have no settings. A Server that is stopping answers 503 `unavailable`, as it does for every request that arrives then. A health request that is already under way still gets its answer.
 
 ### Watching a Server
 

@@ -14,6 +14,8 @@ from anyio.to_thread import run_sync
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from .health import PATH as HEALTH_PATH
+
 
 class Limits(NamedTuple):
     slots: int
@@ -43,10 +45,12 @@ _WRITING_READS = re.compile(
     r"/v1/(?:rooms/[^/]+/board|console/rooms/[^/]+/transcript|console/maintenance/logs)"
 )
 _SIGNING_IN = frozenset({"/v1/auth/login", "/v1/members"})
-# They use neither the database nor password checks, so they need no slot. Their
+# The health check must answer when nothing else does; one probe at a time serves
+# all who ask (health.py). The others use neither the database nor password checks. All
 # handlers are coroutines; only opening a file takes a worker thread, briefly.
 _NO_SLOT = frozenset({
-    "/v1/version", "/console/", "/dashboard/", "/console/console.css", "/console/console.js",
+    HEALTH_PATH, "/v1/version",
+    "/console/", "/dashboard/", "/console/console.css", "/console/console.js",
     "/console/accounts.js", "/console/server-updates.js", "/console/maintenance.js",
 })
 

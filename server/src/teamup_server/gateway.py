@@ -31,7 +31,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
 from starlette.types import Send
 
-from . import admin_updates
+from . import admin_updates, health
 from .collaboration import Collaboration, CollaborationError, ObserveInbox
 from .gateway_observations import ERROR_CODE_KEY, GatewayObservations, GatewayTraffic
 from .host_observations import HOST_METRIC_NAMES, HostObservations
@@ -190,6 +190,10 @@ _SearchText = Annotated[
 
 class _BuildVersion(BaseModel):
     version: str | None
+
+
+class _Health(BaseModel):
+    status: health.Status
 
 
 class _Body(BaseModel):
@@ -952,6 +956,19 @@ class Gateway:
         async def server_version(response: Response) -> _BuildVersion:
             _no_store(response)
             return _BuildVersion(version=build_version)
+
+        checks = health.Health(
+            collaboration.probe_storage, collaboration.write_turn,
+            collaboration.seconds_since_write_turn,
+        )
+
+        @app.get(health.PATH, responses={503: {"model": _Health}})
+        async def server_health(response: Response) -> _Health:
+            _no_store(response)
+            status = await checks.status()
+            if status == "stuck":
+                response.status_code = 503
+            return _Health(status=status)
 
         @app.post("/v1/auth/login", dependencies=[Depends(_require_utf8)])
         def login(body: _Login) -> dict:

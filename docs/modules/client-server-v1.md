@@ -42,9 +42,9 @@ Compatibility: nothing changes on the wire. A Client with this rule is safe agai
 
 The Server Gateway provides `GET /v1/version`. It returns HTTP 200, `Cache-Control: no-store`, and `{"version":"X.Y.Z"}`. Development versions follow the [build version rules](../ci/contract.md#versioning). The version comes from the installed package of the running Server. If the build version is unavailable, `version` is null.
 
-`GET /v1/health` also needs no sign-in. It returns `{"status":"ok"}` or `{"status":"slow"}` with HTTP 200, or `{"status":"stuck"}` with HTTP 503, always with `Cache-Control: no-store`. Its 503 has no error object. The route is for operators and monitoring, and Clients do not call it. Older Servers answer 404. See [Server health](server-health.md#health-check).
-
 The Client reads the version using its configured Server address and TLS settings. The endpoint exposes only the software build version. It requires no account or member credentials and reads no collaboration data. Older Servers may return 404. This endpoint is independent of login, enrollment, member authorization, and connection status.
+
+`GET /v1/health` also needs no sign-in. It returns `{"status":"ok"}` or `{"status":"slow"}` with HTTP 200, or `{"status":"stuck"}` with HTTP 503, always with `Cache-Control: no-store`. Its 503 has no error object. The route is for operators and monitoring, and Clients do not call it. Older Servers answer 404. See [Server health](server-health.md#health-check).
 
 The [planned Server maintenance notice](server-maintenance-notices.md) uses the signed-in account credential independently of agent registration and room membership.
 

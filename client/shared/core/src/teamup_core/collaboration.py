@@ -2808,6 +2808,7 @@ class Collaboration:
         self._write_lock = WriteTurns()
         # The running write turn: its method's name and its monotonic start.
         self._write_turn: tuple[str, float] | None = None
+        self._write_turn_ended: float | None = None
         self._stopping = False
         # The maintenance work that a stop may interrupt; the lock keeps it from closing meanwhile.
         self._interruptible: sqlite3.Connection | None = None
@@ -4324,7 +4325,8 @@ class Collaboration:
                     yield
                 finally:
                     self._write_turn = None
-                    seconds = monotonic() - started
+                    self._write_turn_ended = monotonic()
+                    seconds = self._write_turn_ended - started
             finally:
                 self._write_lock.release()
         finally:
@@ -4376,6 +4378,22 @@ class Collaboration:
         """
         turn = self._write_turn
         return None if turn is None else (turn[0], monotonic() - turn[1])
+
+    def seconds_since_write_turn(self) -> float | None:
+        """Return the seconds since a write turn last ended, if one has. Takes no lock."""
+        ended = self._write_turn_ended
+        return None if ended is None else monotonic() - ended
+
+    def probe_storage(self) -> None:
+        """Read, then take an empty write turn, however long it takes to get one."""
+        with self._transaction() as connection:
+            connection.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone()
+        patient = _PATIENT.set(True)
+        try:
+            with self._transaction(write=True):
+                pass
+        finally:
+            _PATIENT.reset(patient)
 
     @contextmanager
     def _transaction_metrics(self) -> Iterator[None]:
