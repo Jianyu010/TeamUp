@@ -579,40 +579,51 @@ whether the file is gone. The settings bridge asks it before `remove` and before
 a `save` that edits a named connection, and is its only caller. The shared
 renderer on the macOS and Windows (WSL2) desktops sends both operations.
 
-The helper operation `missing` takes the `config` path of the connection and the
-`original` path, both from the bridge and never from the renderer. It only reads:
-it creates, changes and deletes nothing.
+The helper operation `missing` takes the `config` path of the connection, from
+the bridge and never from the renderer. It only reads: it creates, changes and
+deletes nothing.
 
 | Answer | When |
 | --- | --- |
-| `{"state":"present"}` | Something is at the path: a file, a folder, or a link, also one that leads nowhere |
-| `{"state":"missing","client_running":false}` | The file is proven to be gone |
-| `{"state":"missing","client_running":true}` | It is gone, but a live process holds the Client lock beside it (`teamup_client._local.endpoint_in_use`) |
-| `{"error":"profile_unconfirmed"}` | Neither could be established |
+| `{"state":"present"}` | A file is at the path |
+| `{"state":"blocked"}` | Something else is there: a folder or a link at the path, or a file or a link in the place of the connection's folder |
+| `{"state":"missing","client":…}` | The file is proven to be gone. `client` is `"none"`, `"running"` when a live process holds the Client lock beside it (`teamup_client._local.endpoint_in_use`), or `"not_private"` when that cannot be asked because other users can open the folder or the lock file |
+| `{"state":"undecided"}` | There is no file, but nothing shows that the place answers either |
+| `{"error":"profile_unconfirmed"}` | The system refused the look, for example for lack of permission |
 
-"File not found" alone proves nothing, because a disk that is not connected gives
-the same error. The file counts as gone only when the system reports exactly "not
-found" for it and one of these is there:
+"Not found" alone proves nothing, because a disk that is not connected gives the
+same error. The file counts as gone only when the `profiles` folder is there and
+holds at least one folder, as it does while any named connection has one. When
+`profiles` is missing, is a link to nothing or holds no folder, the state is
+`undecided`: the folders were deleted, or they are on a disk that is not
+connected, and an empty folder stays behind where a disk was mounted. One case
+looks proven and is not: a connection added while the disk was away puts its
+folder in that empty place. A Client whose whole connection folder was deleted
+while it ran cannot be seen, because its lock file went too.
 
-- the `profiles` folder, as a folder that can be looked into; or
-- no `profiles` folder at all, but the original profile's file.
-
-The folder around `profiles` is not enough: where a disk is mounted, an empty
-folder stays behind when the disk is gone. A connection folder or `profiles`
-folder that is a link to nothing, that is not a folder, or that this user may not
-look into gives `profile_unconfirmed`. So does a Client lock that cannot be
-checked. A Client whose whole connection folder was deleted while it ran cannot
-be seen, because its lock file went too.
-
-**Remove.** For a named connection the bridge deletes the catalog record only on
-`missing` without a running Client. Otherwise nothing changes, and the answer is:
+**Remove.** For a named connection the bridge deletes the catalog record at once
+on `missing` with `client` `"none"`. Otherwise nothing changes, and the answer
+is:
 
 | Code | The person can |
 | --- | --- |
+| `profile_undecided` | Decide, see below |
 | `profile_present` | Keep the connection. Its profile, with a login or approved sessions, is still there |
-| `profile_unconfirmed` | Connect the disk or restore access to the folder, then try again |
+| `profile_blocked` | Move away what is in the place of the profile, then try again |
+| `profile_not_private` | Make the folder and its files private to the account, then try again |
+| `profile_unconfirmed` | Restore access to the folder or check the disk, then try again. Also the answer when the helper fails or reaches its time limit |
 | `profile_in_use` | Restart the computer, which ends that Client, then try again |
 | `update_required` | Update the Client runtime: it predates `missing` |
+
+On `profile_undecided` the renderer asks once more. It says that TeamUp cannot
+tell whether the connection was deleted or is on a disk that is not connected,
+that removing it only takes it off the list and deletes no file, and what
+follows if the disk comes back: TeamUp does not find the connection again. No
+operation adds an existing profile file to the catalog, so the person adds the
+connection as a new one, signs in and sets up the agents again. After a yes the
+renderer repeats `remove` with `"confirm_undecided": true`. The host asks the
+helper again and accepts the field only as the literal `true` and only for
+`undecided`; every other answer is refused as in the table.
 
 Removing a connection that is not the current one answers `{"state":"removed"}`.
 Removing the current one selects the original profile and answers
@@ -622,20 +633,27 @@ included, stays there until the person deletes it. The renderer says so before
 and after, without showing a path. A host that offers no connection types (native
 Windows) removes unsupported records only.
 
-**Save.** Saving a named connection whose file is gone creates the profile again,
-also when no field changed, after the same probe as for a new connection. As for
-an original profile (#762), the new profile gets a folder of its own and adopts
-nothing from the earlier one, so a Client of the earlier profile that still runs
-does not prevent it. The record is replaced and keeps its name, with no
-"(previous)" copy. The person signs in again and approves agent sessions again.
-When the file is present, a save works as before. When that cannot be
-established, a save without a changed field is refused with
-`profile_unconfirmed`, and one with a changed field creates the new profile and
-keeps the earlier record as "(previous)".
+**Save.** Saving a named connection whose file is proven to be gone creates the
+profile again, also when no field changed, after the same probe as for a new
+connection. As for an original profile (#762), the new profile gets a folder of
+its own and adopts nothing from the earlier one, so neither a Client of the
+earlier profile that still runs nor the permissions of its folder prevent it. The
+record is replaced and keeps its name, with no "(previous)" copy. The person
+signs in again and approves agent sessions again.
+
+In every other state a save with a changed field creates the new profile and
+keeps the earlier record as "(previous)". A save without a changed field works as
+before when the file is present. It is refused with `profile_undecided`,
+`profile_blocked` or `profile_unconfirmed` on those answers, because it would
+report success without a profile. For `profile_undecided` the person connects the
+disk, or removes the connection and adds it again. When the helper fails or
+reaches its time limit on `missing`, the save goes on as if the file were
+present, so that a slow look never stops the save of a working connection.
 
 **Compatibility.** The catalog format does not change. On Windows (WSL2) the
 Client runtime is installed separately. One that predates `missing` answers
-`invalid_configuration`; a save then works as it did before.
+`invalid_configuration`; a save then works as it did before, and Remove answers
+`update_required`.
 
 `missing` has the time limit of `summary`, 10 seconds, in the bridge and in the
 helper itself.
@@ -1357,7 +1375,8 @@ the five SSH rows and `server_unavailable`:
 `invalid_configuration`, `invalid_provider`, `invalid_name`,
 `file_unavailable`, `unsupported_connection`, `secure_storage_unavailable`,
 `profile_exists`, `profile_location_unusable`, `client_running`,
-`profile_present`, `profile_unconfirmed`, `profile_in_use`,
+`profile_present`, `profile_blocked`, `profile_not_private`,
+`profile_undecided`, `profile_unconfirmed`, `profile_in_use`,
 `update_required` and `switching`, all with HTTP 200. `unavailable` comes in two forms: HTTP 200 when the helper ran
 and met a local I/O failure, and HTTP 503 when the bridge could not complete
 the operation (the helper could not be run or its answer not read, or the
