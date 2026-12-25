@@ -19,7 +19,9 @@ from test_contract import (
 STUCK_SECONDS = 60
 # The real main(), with short limits. The first enrollment never leaves its write turn.
 STUCK_SERVER = f"""
-import sys, time
+import signal, sys, time
+from pathlib import Path
+from threading import Thread
 from teamup_server import main
 from teamup_server.collaboration import Collaboration
 
@@ -30,24 +32,28 @@ def enroll(self, *args, **kwargs):
 
 Collaboration.enroll = enroll
 main._STORAGE_CLOSE_TIMEOUT_SECONDS = main._STORAGE_CLOSE_WAIT_SECONDS = 1.0
+
+def interrupt_when_asked():
+    asked = Path(sys.argv[sys.argv.index("--db") + 1]).with_name("interrupt")
+    while not asked.exists():
+        time.sleep(0.05)
+    signal.raise_signal(signal.SIGINT)
+
+if sys.platform == "win32":
+    Thread(target=interrupt_when_asked, daemon=True).start()
 main.main()
 """
 
 
 def interrupt(process):
+    """Ctrl+C. Windows cannot send it to one process, so that process raises it itself."""
+    if sys.platform == "win32":
+        process.stderr_log.with_name("interrupt").touch()
+        return
     process.send_signal(signal.SIGINT)
 
 
-@pytest.mark.parametrize(
-    "stop",
-    [
-        stop_server,
-        pytest.param(
-            interrupt,
-            marks=pytest.mark.skipif(sys.platform == "win32", reason="no SIGINT to one process"),
-        ),
-    ],
-)
+@pytest.mark.parametrize("stop", [stop_server, interrupt])
 def test_a_stop_that_cannot_close_the_storage_exits_with_5(tmp_path, monkeypatch, stop):
     monkeypatch.setattr(
         test_contract, "server_command",
