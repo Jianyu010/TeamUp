@@ -7,10 +7,13 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from itertools import count
 from pathlib import Path
+from time import sleep
 
 from scripts.ops.snapshot_sqlite import entry_mode
 
 from .host import (
+    LOOK_AGAIN_SECONDS,
+    LOOKS,
     Host,
     UpdateConfig,
     file_digest,
@@ -178,10 +181,23 @@ class ManualRecovery:
             describe_split(left, self.directory, self.live, self.report)
         if kept:
             self.report("The live database was not changed. It keeps its newer writes.")
-        self.report(
-            "Done. Start the application service, check that it reports version"
-            f" {job['previous_version']}, then run acknowledge-recovery."
+        start = (
+            "Start the application service, check that it reports version"
+            f" {job['previous_version']}, then run acknowledge-recovery"
         )
+        beside = [str(path) for paths in left.alone for path in paths if path.parent == self.live.parent]
+        if beside:
+            self.report(
+                "Not finished. Do not start the application service: it can use or delete"
+                f" {', '.join(beside)}, which is not known to belong to the live database."
+                f" Move it to a new directory in {self.directory} and run this command again."
+            )
+        elif left.alone:
+            self.report(
+                f"Not finished: check the files that are named above. {start} --files-checked."
+            )
+        else:
+            self.report(f"Done. {start}.")
 
     def _save(self, **changes) -> None:
         self.job.update(changes)
@@ -397,8 +413,14 @@ class ManualRecovery:
             if entry_mode(self.partial) is not None:  # its originals have changed or are gone
                 os.rename(self.partial, self._unused_name())
                 fsync_directory(self.directory)
-            self._prepare()
-            if self.host.file_states(self.job) != found:  # the copy takes time
+            for _ in range(LOOKS):
+                self._prepare()  # it takes time, except when there is nothing left to do
+                if not self.host.has_changed(found, self.host.file_states(self.job)):
+                    break
+                sleep(LOOK_AGAIN_SECONDS)
+                found = self.host.file_states(self.job)
+                files = self._look()
+            else:
                 raise ValueError("another program is writing to the live database. Stop it")
             if files.foreign:
                 LOGGER.warning("Live database is not known to belong to the displaced files; setting it aside")
@@ -410,7 +432,7 @@ class ManualRecovery:
                 fsync_directory(self.live.parent)
             shared = _sidecar(self.live, "-shm")
             if entry_mode(self.live) is None and entry_mode(shared) is not None:
-                os.unlink(shared)  # it belonged to the set that has moved
+                shared.unlink(missing_ok=True)  # it belonged to the set that has moved
         if files.published or not files.in_place:
             self.host.restore_recovery_snapshot(self.job)
         if self._used():

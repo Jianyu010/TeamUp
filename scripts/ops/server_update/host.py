@@ -177,6 +177,11 @@ def _wait_for_version(url: str, expected: str, timeout: int, process=None) -> No
     raise HostFailure("health_failed")
 
 
+_SET = ("", "-wal", "-journal")
+LOOKS = 3  # until two of them after a preparation find the same
+LOOK_AGAIN_SECONDS = 0.5
+
+
 @dataclass(frozen=True)
 class _Sets:
     """What a restore found, and the changes that follow from it."""
@@ -193,10 +198,7 @@ def _state(path: Path) -> tuple[int, int, int] | None:
     if entry_mode(path) is None:
         return None
     entry = path.lstat()
-    # A new link changes no content; reading the live database changes only -shm.
-    if path.name.endswith("-shm"):
-        return entry.st_ino, 0, 0
-    return entry.st_ino, entry.st_size, entry.st_mtime_ns
+    return entry.st_ino, entry.st_size, entry.st_mtime_ns  # a new link changes none of them
 
 
 class Host:
@@ -485,16 +487,26 @@ class Host:
         if not prepared and not before.published:
             self.prepare_restored_database(job, restore)
             # The copy takes time, and what was found may not be there any more.
-            if self._look_at_sets(job, prepared=prepared) != before:
+            for _ in range(LOOKS):
+                last, before = before, self._look_at_sets(job, prepared=prepared)
+                if not self.has_changed(last.files, before.files):
+                    break
+                sleep(LOOK_AGAIN_SECONDS)
+            else:
                 self._refuse_live("")
+        written = {f"{database}{s}" for s, state in zip(_SET, before.files, strict=False) if state}
         moved = [
-            source.name.removeprefix(database.name)
-            for change, source, *_ in before.changes if change is os.replace
+            source.name.removeprefix(database.name) for change, source, *_ in before.changes
+            if change is os.replace and str(source) in written
         ]
         if before.together and moved:
             record_set(displaced, moved, database)
-        for change, *paths in before.changes:
-            change(*paths)
+        for change, source, *target in before.changes:
+            try:
+                change(source, *target)
+            except FileNotFoundError:  # a reader takes its empty files away when it closes
+                if str(source) in written:
+                    raise
         if not before.published:
             _record_file(
                 job_dir / RESTORED_FILE, restore,
@@ -517,13 +529,31 @@ class Host:
                 self._refuse_live(suffix)
 
     def file_states(self, job: dict) -> tuple[tuple[int, int, int] | None, ...]:
-        """What tells whether the live or the displaced files changed between two looks."""
+        """The live and the displaced files that hold content.
+
+        A mere reader, such as the backup, leaves an empty WAL and a ``-shm``.
+        """
         displaced = self.config.state_dir / job["job_id"] / "displaced.sqlite3"
         return tuple(
-            _state(Path(f"{main}{suffix}"))
-            for main in (self.config.database, displaced)
-            for suffix in ("", "-wal", "-journal", "-shm")
+            _state(path) if not suffix or has_content(path) else None
+            for main in (self.config.database, displaced) for suffix in _SET
+            for path in (Path(f"{main}{suffix}"),)
         )
+
+    def has_changed(self, before: tuple, after: tuple) -> bool:
+        """Compare two looks; refuse if another program wrote a sidecar or replaced a main file.
+
+        Another difference can settle: the last reader that closes moves a WAL into its
+        main file.
+        """
+        for suffix, old, new in zip(_SET * 2, before, after, strict=True):
+            if old == new:
+                continue
+            if suffix and new is not None:
+                self._refuse_live(suffix)
+            if not suffix and (old is None or new is None or old[0] != new[0]):
+                self._refuse_live("")
+        return before != after
 
     def _look_at_sets(self, job: dict, *, prepared: bool) -> "_Sets":
         """Decide every change before the first one, so that a refusal changes nothing.
@@ -566,7 +596,7 @@ class Host:
                 self._refuse_live(suffix)
             elif entry_mode(target) is None and not published:
                 changes.append((os.replace, source, target))
-            elif suffix == "-shm" or source.lstat().st_size == 0:
+            elif suffix == "-shm" or not has_content(source):
                 # A reader such as the backup leaves these; they hold no writes.
                 changes.append((os.unlink, source))
             else:
@@ -680,7 +710,10 @@ def is_recorded_set(main: Path, suffix: str) -> bool:
 
 
 def has_content(path: Path) -> bool:
-    return entry_mode(path) is not None and path.lstat().st_size > 0
+    try:
+        return entry_mode(path) is not None and path.lstat().st_size > 0
+    except FileNotFoundError:  # a reader has just closed
+        return False
 
 
 def _record_file(record: Path, target: Path, *, displaced_nothing: bool) -> None:
