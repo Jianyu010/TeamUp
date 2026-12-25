@@ -506,6 +506,8 @@ class HiddenRoomModel:
         else:
             expected = (200, None)
             self.listed.discard(username)  # the fence stays: only a human's grant lifts it
+            if self.lost is not None:
+                self.lost.trusted.discard(username)  # whoever lists the account again
         reason = response.json().get("error", {}).get("reason") if response.status_code != 200 else None
         assert (response.status_code, reason) == expected, (username, response.text)
         return f"revoke {username} -> {expected}"
@@ -753,6 +755,20 @@ class HiddenRoomModel:
         self.child_fenced, self.child_trusted = set(own_fences), trusted
         return "revive lost child under its parent"
 
+    def claim_lost_child(self, rng: random.Random) -> str:
+        """An account without trust in the closed child tries to lead what comes after it."""
+        username = rng.choice(MODEL_USERS)
+        if self.lost is None or username in self.lost.trusted:
+            return "claim lost child: nothing to refuse"
+        member = next(m for m in self.members if m.account.username == username)
+        response = self.world.post(
+            member.account, f"/v1/account/rooms/{self.lost.room_id}/revive", {"member_id": member.member_id}
+        )
+        assert response.status_code == (403 if username in self.listed else 404), (
+            username, response.text, self.history
+        )
+        return f"claim lost child {username} -> refused"
+
     def _parent_is_open(self, lost: LostChild) -> bool:
         return self.world.rows(
             "SELECT parent_room_id FROM child_rooms WHERE room_id = ?", lost.room_id
@@ -768,6 +784,15 @@ class HiddenRoomModel:
             row[0] for row in self.world.rows(
                 f"SELECT a.username FROM {table} AS t JOIN accounts AS a USING (owner_id) "
                 "WHERE t.room_id = ?", room_id,
+            )
+        }
+
+    def _frozen_trust(self, room_id: str) -> set[str]:
+        """The accounts that a closed room would still trust in a revival."""
+        return {
+            row[0] for row in self.world.rows(
+                "SELECT a.username FROM rooms AS r, json_each(r.frozen_trusted_pool) AS p "
+                "JOIN accounts AS a ON a.owner_id = p.value WHERE r.room_id = ?", room_id,
             )
         }
 
@@ -811,6 +836,8 @@ class HiddenRoomModel:
             assert self._stored("room_visible_to_fences", self.child_id) == self.child_fenced, self.history
             assert self._stored("room_trusted_pool", self.child_id) == self.child_trusted, self.history
         assert self._stored("room_trusted_pool", room_id) == self.trusted, self.history
+        if self.lost is not None:
+            assert self._frozen_trust(self.lost.room_id) == self.lost.trusted, self.history
         # Stored state: one row per listed account, and nobody inside from an unlisted account.
         assert world.rows(
             """
@@ -885,6 +912,9 @@ _ROOT_DECIDES = (
     ("remove", "dave"),  # still listed, and fenced
     ("grant_by_agent", "bobby"),  # was never on the child's list
 )
+_REVOKED_AND_LISTED_AGAIN = (
+    ("leave", "carol"), ("revoke", "carol"), ("grant_by_agent", "carol"), ("claim_lost_child", "carol"),
+)
 REVIVAL_HISTORIES = {
     "child as a root": (
         *_CHILD_WITH_EVERYBODY, ("remove_from_child", "erin"), ("lose_child", ""), *_ROOT_DECIDES,
@@ -906,6 +936,21 @@ REVIVAL_HISTORIES = {
     ),
     "fence lifted before the child": (
         *_CHILD_WITH_EVERYBODY, ("remove", "dave"), ("revive", ""), ("grant_by_human", "dave"),
+        ("revive_lost_child_as_root", ""),
+    ),
+    # An agent's grant gives no trust back that a revoke took.
+    "listed again, then the child as a root": (
+        *_CHILD_WITH_EVERYBODY, ("lose_child", ""), *_REVOKED_AND_LISTED_AGAIN,
+        ("restart", ""), ("claim_lost_child", "carol"),
+        ("revive_lost_child_as_root", ""),
+    ),
+    "listed again, then the child under its parent": (
+        *_CHILD_WITH_EVERYBODY, ("lose_child", ""), *_REVOKED_AND_LISTED_AGAIN,
+        ("revive_lost_child_under_parent", ""), ("join_child", "carol"),
+        ("trust_in_child", "carol"),  # a trusted human trusts the account anew
+    ),
+    "listed again in the revived root": (
+        *_CHILD_WITH_EVERYBODY, ("revive", ""), ("join", "carol"), *_REVOKED_AND_LISTED_AGAIN,
         ("revive_lost_child_as_root", ""),
     ),
 }

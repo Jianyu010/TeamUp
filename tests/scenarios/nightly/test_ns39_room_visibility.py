@@ -6,13 +6,14 @@
   hidden room and for an unused ID. A member of a listed account finds and joins the
   room through its real Client. A revoked account is back to the unused-ID answers.
 - NS-40: seeded random histories of grants, revokes, joins, departures, removals,
-  retirements, enrollments, trust changes and Server restarts, checked against a model
-  after every step: a member sees the room exactly when its account is listed.
+  retirements, enrollments, trust changes, revivals and Server restarts, checked against a
+  model after every step: a member sees the room exactly when its account is listed, and
+  an agent's grant gives a revoked account no trust back in a closed child.
 - NS-41: a database written by the release before hidden rooms is served by this
   Server: its old members get the answers that release gave, a real Client signs in
   to an old account and reads old history, and a hidden room made afterwards is hidden.
 - NS-44: the same comparison as NS-39 for hidden rooms in every state (open, closed,
-  lease expired, waiting for the purge, purged, revived) and for every kind of outsider
+  lease expired, waiting for the purge, stopped in the middle of it, purged, revived) and for every kind of outsider
   (two members of a never-listed account, a member without an account, a revoked account
   and its members), over room IDs in bodies and under other names, durable commands,
   event, notice and reminder IDs, wrong tokens and every list.
@@ -23,14 +24,17 @@ from __future__ import annotations
 import asyncio
 import json
 import secrets
-from contextlib import AsyncExitStack, asynccontextmanager
+import sqlite3
+from contextlib import AsyncExitStack, asynccontextmanager, closing
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 from uuid import uuid4
 
 import httpx
 import pytest
+from teamup_core import collaboration
 from teamup_server.collaboration import Collaboration
 
 from tests._private import private_data_dir
@@ -744,12 +748,14 @@ def test_hidden_rooms_in_every_state_leak_nothing_to_any_outsider(ws):
     own = world.ok(former, "GET", "/v1/presence")["members"]
     assert {row["member_id"] for row in own} == {former.member_id}
 
+    _stop_in_mid_purge(m)
+
     # 3. Every room, for every outsider: the answer for an ID that was never used.
     hidden = [
         (label, target, target[key]) for label, target in m.rooms.items()
         for key in ("room_id", "child_id") if key in target
     ]
-    assert len(hidden) == 25
+    assert len(hidden) == 27
     stored = room_rows(world.db_path, [room_id for *_, room_id in hidden])
     ids = _server_ids(m)
     assert all(ids.values()), {kind: len(found) for kind, found in ids.items()}
@@ -758,7 +764,7 @@ def test_hidden_rooms_in_every_state_leak_nothing_to_any_outsider(ws):
         for _, target, room_id in hidden:
             compared += sweep(world, caller, room_id, target)
             compared += sweep_other_names(world, caller, room_id, m.open_room)
-        for label in ("open", "child closed", "closed", "purged"):
+        for label in ("open", "child closed", "closed", "purging", "purged"):
             target = m.rooms[label]
             for key in ("room_id", "child_id"):
                 compared += sweep_commands(world, caller, target[key], target)
@@ -796,6 +802,43 @@ def test_hidden_rooms_in_every_state_leak_nothing_to_any_outsider(ws):
     again = world.command(former, replayed, *command, room_id=m.rooms["open"]["child_id"])
     assert (again.status_code, again.json()) == (200, left.json())
     world.core.close()
+
+
+def _stop_in_mid_purge(m: _Matrix) -> None:
+    """A family whose 24 hours are over, and whose purge has removed a part of each room."""
+    world, lead, former = m.world, m.lead, m.former
+    target = m.add("purging", lead)
+    rooms = (target["child_id"], target["room_id"])
+    for room_id in rooms:
+        for number in range(3):
+            world.ok(lead, "POST", f"/v1/rooms/{room_id}/messages", {
+                "client_message_id": str(uuid4()), "text": f"Secret purging {number}",
+            })
+    world.ok(former, "POST", f"/v1/rooms/{target['child_id']}/leave")
+    world.remove(lead, target["room_id"], former)
+    m.revoke("purging", lead)
+    for room_id in rooms:
+        world.ok(lead, "POST", f"/v1/rooms/{room_id}/archive")
+    with closing(sqlite3.connect(world.db_path)) as connection, connection:
+        # Their day is over now, without a sweep that would also purge the other rooms.
+        connection.execute(
+            "UPDATE rooms SET production_expires_us = ? WHERE room_id IN (?, ?)",
+            (int(world.clock.now.timestamp() * 1_000_000) - 1, *rooms),
+        )
+    held = "SELECT COUNT(*) FROM messages WHERE room_id = ?"
+    full = {room_id: world.rows(held, room_id)[0][0] for room_id in rooms}
+    with patch.object(collaboration, "_PURGE_BATCH_ROWS", 1):
+        for room_id in rooms:
+            while world.rows(held, room_id)[0][0] == full[room_id]:
+                with world.core._transaction(write=True) as connection:
+                    assert not world.core._purge_private_room_batch(connection, room_id)
+    for room_id in rooms:
+        assert world.rows(held, room_id)[0][0] > 0
+        assert world.rows(
+            "SELECT production_expires_us < 0, purged_at, frozen_visible_to IS NOT NULL FROM rooms WHERE room_id = ?",
+            room_id,
+        ) == [(1, None, 1)]
+    world.start()  # as after a crash
 
 
 def _revive_children(m: _Matrix) -> None:

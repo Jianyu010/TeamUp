@@ -9,6 +9,7 @@ HTTP API.
 
 from __future__ import annotations
 
+import shutil
 import sqlite3
 from contextlib import closing
 from dataclasses import dataclass
@@ -636,3 +637,182 @@ def test_an_ordinary_private_room_is_revived_as_before(world: World) -> None:
 
     assert _stored(world, "room_trusted_pool", successor) == {"alice", "carol"}
     assert _addressees(world, successor) == {"for carol": {carol.member_id}}
+
+
+# --- A revoke ends the trust that closed rooms still record ---------------------------
+
+
+def _frozen_pool(world: World, room_id: str) -> set[str]:
+    return {
+        row[0] for row in world.rows(
+            "SELECT a.username FROM rooms AS r, json_each(r.frozen_trusted_pool) AS p "
+            "JOIN accounts AS a ON a.owner_id = p.value WHERE r.room_id = ?", room_id,
+        )
+    }
+
+
+def _snapshot(world: World, name: str) -> Path:
+    target = world.root / name
+    with closing(sqlite3.connect(world.db_path)) as live, closing(sqlite3.connect(target)) as copy:
+        live.backup(copy)
+    return target
+
+
+def _restore(world: World, snapshot: Path) -> None:
+    """Put ``snapshot`` in the Server's place, reconciled with the surviving ledger."""
+    world.core.close()
+    for suffix in ("", "-wal", "-shm"):
+        world.db_path.with_name(world.db_path.name + suffix).unlink(missing_ok=True)
+    shutil.copyfile(snapshot, world.db_path)
+    ledger = world.root / "reconciliation.jsonl"
+    core = Collaboration(world.db_path, {}, clock=world.clock)
+    core.reconcile_restored_database(ledger_path=ledger, require_ledger=True)
+    core.close()
+    world.start()
+
+
+def _assert_no_trust_comes_back(world: World, family: Family, member: Member) -> None:
+    """The leader's agent lists ``member``'s account again; the closed child gives it nothing."""
+    username = member.account.username
+    assert username not in _frozen_pool(world, family.child)
+    assert "bobby" in _frozen_pool(world, family.child)
+    _grant(world, family.lead, family.root, member)
+    assert username in _listed(world, family.root)
+    refused = world.post(
+        member.account, f"/v1/account/rooms/{family.child}/revive", {"member_id": member.member_id}
+    )
+    assert _error(refused) == (403, "forbidden", None)
+
+    child_two = _revive(world, family, family.bob)["successor_room_id"]
+
+    assert _stored(world, "room_trusted_pool", child_two) == {"bobby"}
+    world.ack(family.bob, child_two)
+    world.join(member, child_two)  # listed again, so it may take part ...
+    seat = world.post(
+        member.account, f"/v1/account/rooms/{child_two}/visible-to", {"username": "dave"}
+    )
+    assert _error(seat)[:2] == (403, "forbidden")  # ... without any authority
+    # A trusted human trusts the account anew, and that works.
+    _trust(world, family.bob, child_two, member)
+    assert _stored(world, "room_trusted_pool", child_two) == {"bobby", username}
+
+
+@pytest.mark.parametrize(
+    "then",
+    ["", "restart", "before listing", "before trust", "before closure", "before revoke", "after revoke"],
+)
+def test_an_agent_grant_gives_a_revoked_account_no_trust_back(world: World, then: str) -> None:
+    """Live, after a restart, and after a restore from a snapshot of every earlier moment."""
+    erin = world.member(world.account("erin"), "Erin")
+    snapshots: dict[str, Path] = {}
+
+    def trust_erin(family: Family) -> None:
+        snapshots["before listing"] = _snapshot(world, "1.db")
+        _grant(world, family.lead, family.root, erin)
+        snapshots["before trust"] = _snapshot(world, "2.db")
+        _trust(world, family.bob, family.child, erin)
+        snapshots["before closure"] = _snapshot(world, "3.db")
+
+    family = _family(world, before_closure=trust_erin)
+    snapshots["before revoke"] = _snapshot(world, "4.db")
+    assert _frozen_pool(world, family.child) == {"bobby", "erin"}
+    world.ok(
+        family.lead.account, "POST", f"/v1/account/rooms/{family.root}/visible-to/revoke",
+        {"username": "erin"},
+    )
+    snapshots["after revoke"] = _snapshot(world, "5.db")
+    if then == "restart":
+        world.start()
+    elif then:
+        _restore(world, snapshots[then])
+
+    _assert_no_trust_comes_back(world, family, erin)
+
+
+def test_a_repeated_revoke_and_restore_change_no_frozen_pool(world: World) -> None:
+    family = _family(world, before_closure=lambda f: _trust(world, f.bob, f.child, f.carol, f.dave))
+    _revoke(world, family, family.carol)
+    assert _frozen_pool(world, family.child) == {"bobby", "dave"}
+    before = world.rows("SELECT * FROM rooms ORDER BY room_id")
+    world.ok(
+        family.lead.account, "POST", f"/v1/account/rooms/{family.root}/visible-to/revoke",
+        {"username": "carol"},
+    )
+    assert world.rows("SELECT * FROM rooms ORDER BY room_id") == before
+    for name in ("once.db", "twice.db"):
+        _restore(world, _snapshot(world, name))
+        assert _frozen_pool(world, family.child) == {"bobby", "dave"}
+
+
+def test_a_revoke_in_a_revived_root_ends_the_trust_in_the_old_roots_child(world: World) -> None:
+    family = _both_closed(world)
+    root_two = _revive_room(world, family.root, family.lead)["successor_room_id"]
+    world.ack(family.lead, root_two)
+    assert "carol" in _frozen_pool(world, family.child)
+    snapshot = _snapshot(world, "revived.db")
+    world.ok(
+        family.lead.account, "POST", f"/v1/account/rooms/{root_two}/visible-to/revoke", {"username": "carol"}
+    )
+    live = _frozen_pool(world, family.child)
+    _restore(world, snapshot)
+    assert live == _frozen_pool(world, family.child) == {"bobby"}
+    _grant(world, family.lead, root_two, family.carol)  # by the leader agent
+    refused = world.post(
+        family.carol.account, f"/v1/account/rooms/{family.child}/revive",
+        {"member_id": family.carol.member_id},
+    )
+    assert _error(refused) == (403, "forbidden", None)
+    child_two = _revive_room(world, family.child, family.bob)["successor_room_id"]
+    assert _stored(world, "room_trusted_pool", child_two) == {"bobby"}
+
+
+def test_a_revoke_reaches_no_other_familys_closed_child(world: World) -> None:
+    family = _family(world, before_closure=lambda f: _trust(world, f.bob, f.child, f.carol))
+    other = world.hidden_room(family.lead, name="Other plan", visible_to=["carol"])
+    world.ok(
+        family.lead.account, "POST", f"/v1/account/rooms/{other}/visible-to/revoke", {"username": "carol"}
+    )
+    assert _frozen_pool(world, family.child) == {"bobby", "carol"}
+
+
+def test_a_forced_removal_keeps_trust_that_only_a_human_can_free(world: World) -> None:
+    """The fence, not the frozen pool, holds the account out, and no agent lifts it."""
+    family = _family(world, before_closure=lambda f: _trust(world, f.bob, f.child, f.carol))
+    world.remove(family.lead, family.root, family.carol)
+    _grant(world, family.lead, family.root, family.carol)
+    assert _frozen_pool(world, family.child) == {"bobby", "carol"}
+    assert _stored(world, "room_visible_to_fences", family.root) == {"carol"}
+    snapshot = _snapshot(world, "fenced.db")
+    child_two = _revive(world, family, family.bob)["successor_room_id"]
+    assert _stored(world, "room_trusted_pool", child_two) == {"bobby"}
+
+    _restore(world, snapshot)
+    _grant(world, family.lead.account, family.root, family.carol)  # a trusted human lifts it
+    child_two = _revive(world, family, family.bob)["successor_room_id"]
+    assert _stored(world, "room_trusted_pool", child_two) == {"bobby", "carol"}
+
+
+def test_a_revoke_leaves_a_child_alone_whose_purge_has_begun(world: World, monkeypatch) -> None:
+    family = _family(world, before_closure=lambda f: _trust(world, f.bob, f.child, f.carol))
+    world.ok(family.carol, "POST", f"/v1/rooms/{family.root}/leave")
+    ((deadline,),) = world.rows("SELECT production_expires_us FROM rooms WHERE room_id = ?", family.child)
+    while world.clock.now.timestamp() * 1_000_000 <= deadline:
+        world.clock.advance(minutes=30)
+        world.core.record_leadership_heartbeat(family.lead.token)
+    monkeypatch.setattr("teamup_core.collaboration._PURGE_BATCH_ROWS", 3)
+    with world.core._transaction(write=True) as connection:
+        assert not world.core._purge_private_room_batch(connection, family.child)
+    before = world.rows("SELECT * FROM rooms WHERE room_id = ?", family.child)
+    assert world.rows("SELECT production_expires_us FROM rooms WHERE room_id = ?", family.child) == [(-deadline,)]
+
+    world.ok(
+        family.lead.account, "POST", f"/v1/account/rooms/{family.root}/visible-to/revoke", {"username": "carol"}
+    )
+
+    assert world.rows("SELECT * FROM rooms WHERE room_id = ?", family.child) == before
+    while world.core.sweep_private_rooms():
+        pass
+    assert world.rows(
+        "SELECT purged_at IS NOT NULL, frozen_trusted_pool, frozen_visible_to FROM rooms WHERE room_id = ?",
+        family.child,
+    ) == [(1, None, None)]
