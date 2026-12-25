@@ -1,0 +1,211 @@
+"""The four Linux unit jobs and their combined coverage (docs/ci/contract.md)."""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import tomllib
+from pathlib import Path
+
+import coverage
+import pytest
+
+from scripts.ci import linux_coverage, unrun_tests
+
+ROOT = Path(__file__).resolve().parents[3]
+UNIT = ("linux-ut-server-members", "linux-ut-server", "linux-ut-client", "linux-ut")
+# Where the unit tests are; the macOS and native Windows directories have their own rules.
+UNIT_TREES = ("tests/server/", "tests/client/shared/", "tests/client/windows-wsl/", "tests/scripts/")
+
+
+def _jobs() -> dict[str, str]:
+    workflow = (ROOT / ".github/workflows/pr.yml").read_text(encoding="utf-8")
+    workflow = re.sub(r"(?m)^\s*#.*\n", "", workflow)
+    parts = re.split(r"\n  (?=[a-z][a-z0-9-]*:\n)", workflow.split("\njobs:\n", 1)[1])
+    return {part.strip().split(":", 1)[0]: part for part in parts}
+
+
+def _pytest_run(job: str) -> unrun_tests.Run:
+    (run,) = [run for run in unrun_tests.runs(_jobs()[job]) if run.kind == unrun_tests.PYTHON]
+    return run
+
+
+def test_every_unit_test_file_is_in_exactly_one_unit_job():
+    runs = {job: _pytest_run(job) for job in UNIT}
+    files = [
+        path.relative_to(ROOT).as_posix()
+        for tree in UNIT_TREES
+        for pattern in unrun_tests.PATTERNS[unrun_tests.PYTHON]
+        for path in (ROOT / tree).rglob(pattern)
+    ]
+    assert len(files) > 100
+    # Files that do not exist yet land in one job too, wherever they are added.
+    files += [
+        "tests/server/src/teamup_server/test_member_new.py",
+        "tests/server/src/teamup_server/test_new.py",
+        "tests/server/src/teamup_server/new_test.py",
+        "tests/server/src/teamup_server/new/test_member_new.py",
+        "tests/server/new/test_member_new.py",
+        "tests/server/test_member_new.py",
+        "tests/client/shared/new/test_member_new.py",
+        "tests/client/windows-wsl/new/test_new.py",
+        "tests/scripts/new/test_new.py",
+    ]
+    for file in files:
+        assert len([job for job, run in runs.items() if run.covers(file)]) == 1, file
+
+
+def test_the_coverage_job_waits_for_every_job_that_measures_coverage():
+    jobs = _jobs()
+    measuring = {name for name, job in jobs.items() if "--cov" in job}
+    assert measuring == set(UNIT)
+    for name in measuring:
+        job = jobs[name]
+        assert f"COVERAGE_FILE: results/{name}.coverage\n" in job
+        assert f"name: coverage-{name}\n          path: results/{name}.coverage\n" in job
+        assert "--cov --cov-report= --cov-fail-under=0\n" in job
+        assert "\n    timeout-minutes: 15\n" in job
+    (needs,) = re.findall(r"\n    needs: \[(.+)\]\n", jobs["linux-coverage"])
+    assert set(needs.split(", ")) == measuring
+
+
+def test_the_coverage_job_is_skipped_only_on_a_draft():
+    jobs = _jobs()
+    draft = "github.event_name != 'pull_request' || !github.event.pull_request.draft"
+    assert f"\n    if: ${{{{ always() && ({draft}) }}}}\n" in jobs["linux-coverage"]
+    assert "NEEDS: ${{ toJSON(needs) }}\n" in jobs["linux-coverage"]
+    assert "continue-on-error" not in jobs["linux-coverage"]
+    # The unit jobs wait for nothing, so only a draft can skip them.
+    for name in UNIT:
+        assert f"\n    if: ${{{{ {draft} }}}}\n" in jobs[name]
+        assert "\n    needs:" not in jobs[name]
+
+
+def test_the_coverage_minimum_is_not_lowered():
+    config = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert config["tool"]["coverage"]["report"]["fail_under"] >= 48
+
+
+def _part(folder: Path, job: str, source: Path, lines: list[int]) -> Path:
+    path = folder / f"coverage-{job}" / f"{job}.coverage"
+    path.parent.mkdir(parents=True)
+    data = coverage.CoverageData(basename=str(path))
+    data.add_lines({str(source): lines})
+    data.write()
+    data.close()
+    return path
+
+
+@pytest.fixture
+def parts(tmp_path, monkeypatch):
+    """Two jobs that each run four of ten lines, and a minimum neither reaches alone."""
+    source = tmp_path / "module.py"
+    source.write_text("".join(f"x{n} = {n}\n" for n in range(1, 11)), encoding="utf-8")
+    config = tmp_path / "pyproject.toml"
+    config.write_text("[tool.coverage.report]\nfail_under = 80\n", encoding="utf-8")
+    monkeypatch.setattr(linux_coverage, "CONFIG", config)
+    folder = tmp_path / "coverage"
+    _part(folder, "one", source, [1, 2, 3, 4])
+    _part(folder, "two", source, [5, 6, 7, 8])
+    return folder
+
+
+def _judge(monkeypatch, folder: Path, **results: str) -> int:
+    needs = {job: {"result": result, "outputs": {}} for job, result in results.items()}
+    monkeypatch.setenv("NEEDS", json.dumps(needs))
+    return linux_coverage.main(["--dir", str(folder)])
+
+
+def test_the_parts_together_reach_a_minimum_none_reaches_alone(parts, monkeypatch, capsys):
+    assert _judge(monkeypatch, parts, one="success", two="success") == 0
+    assert "80.00% (fail_under=80, 2 parts)" in capsys.readouterr().out
+
+
+def test_a_total_below_the_minimum_fails(parts, monkeypatch, capsys):
+    shutil.rmtree(parts / "coverage-two")
+    _part(parts, "two", parts.parent / "module.py", [4, 5, 6, 7])
+    assert _judge(monkeypatch, parts, one="success", two="success") == 1
+    assert "is 70.00%, below fail_under=80" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("result", ["failure", "cancelled", "skipped"])
+def test_a_unit_job_that_did_not_pass_fails_even_with_every_part_present(
+    parts, monkeypatch, capsys, result
+):
+    assert _judge(monkeypatch, parts, one="success", two=result) == 1
+    output = capsys.readouterr().out
+    assert f"two ended {result}" in output
+    assert "fail_under" not in output  # no total is printed
+
+
+def _missing(part: Path, other: Path) -> None:
+    part.unlink()
+
+
+def _zero_bytes(part: Path, other: Path) -> None:
+    part.write_bytes(b"")
+
+
+def _garbage(part: Path, other: Path) -> None:
+    part.write_bytes(b"not a database, but long enough to look like one\n" * 20)
+
+
+def _nothing_measured(part: Path, other: Path) -> None:
+    part.unlink()
+    data = coverage.CoverageData(basename=str(part))
+    data.add_lines({"module.py": []})
+    data.write()
+    data.close()
+
+
+def _copied(part: Path, other: Path) -> None:
+    shutil.copyfile(other, part)
+
+
+def _same_measurements(part: Path, other: Path) -> None:
+    source = part.parents[2] / "module.py"
+    shutil.rmtree(part.parent)
+    _part(part.parents[1], "two", source, [4, 3, 2, 1])
+
+
+def _extra(part: Path, other: Path) -> None:
+    _part(part.parents[1], "three", part.parents[2] / "module.py", [9])
+
+
+def _wrong_name(part: Path, other: Path) -> None:
+    part.rename(part.with_name("one.coverage"))
+
+
+@pytest.mark.parametrize(
+    ("damage", "problem"),
+    [
+        (_missing, "two left no coverage file"),
+        (_zero_bytes, "two: the coverage file holds no measured line"),
+        (_garbage, "two: unreadable coverage file"),
+        (_nothing_measured, "two: the coverage file holds no measured line"),
+        (_copied, "two and one hold the same measurements"),
+        (_same_measurements, "two and one hold the same measurements"),
+        (_extra, "three.coverage belongs to no job in NEEDS"),
+        (_wrong_name, "one.coverage belongs to no job in NEEDS"),
+    ],
+)
+def test_a_part_that_cannot_be_counted_on_fails(parts, monkeypatch, capsys, damage, problem):
+    damage(parts / "coverage-two/two.coverage", parts / "coverage-one/one.coverage")
+    assert _judge(monkeypatch, parts, one="success", two="success") == 1
+    output = capsys.readouterr().out
+    assert problem in output
+    assert "fail_under" not in output
+
+
+def test_no_downloaded_parts_or_no_jobs_fail(tmp_path, monkeypatch, capsys):
+    assert _judge(monkeypatch, tmp_path / "absent", one="success") == 1
+    assert "one left no coverage file" in capsys.readouterr().out
+    assert _judge(monkeypatch, tmp_path / "absent") == 1
+    assert "no unit job is named" in capsys.readouterr().out
+
+
+def test_a_configuration_without_a_minimum_fails(parts, monkeypatch, capsys):
+    (parts.parent / "pyproject.toml").write_text("[tool.coverage.report]\n", encoding="utf-8")
+    assert _judge(monkeypatch, parts, one="success", two="success") == 1
+    assert "sets no fail_under" in capsys.readouterr().out
