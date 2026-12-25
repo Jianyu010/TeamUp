@@ -550,15 +550,15 @@ async def _manage_member(args):
 
 
 def _named_accounts(usernames):
-    if len(usernames) > 50 or not all(is_string(name, 64) and name == name.strip() for name in usernames):
+    if not OWNER_OPERATIONS["create_hidden_room"].required["visible_to"](usernames):
         raise ConfigError("Name at most 50 TeamUp accounts by their sign-in usernames")
     return usernames
 
 
 #: What the running Client also refuses, in words for the person who typed it.
 _HIDDEN_ROOM_INPUT = {
-    "harness_instance_id": "Harness instance ID must be 1 to 128 characters",
-    "session_key": "Session ID must be 1 to 128 characters",
+    "harness_instance_id": "Harness instance ID must be 1 to 128 characters and not only spaces",
+    "session_key": "Session ID must be 1 to 128 characters and not only spaces",
     "name": "Room name must be 1 to 200 characters and not only spaces",
 }
 

@@ -219,6 +219,7 @@ def test_a_refused_revoke_is_explained(cli, capsys):
 @pytest.mark.parametrize("arguments", [
     ("grant", "not-a-room", "bobby"), ("grant", ROOM, " "), ("revoke", ROOM, " bobby"),
     ("visible-to", *IDENTITY, "not-a-room"), ("create-hidden", *IDENTITY, "Plan", "--visible-to", ""),
+    ("create-hidden", *IDENTITY, "Plan", *["--visible-to", "bobby"] * 51), ("grant", ROOM, "x" * 65),
 ])
 def test_bad_arguments_are_refused_before_anything_is_sent(cli, arguments):
     assert cli.run(*arguments) == 1
@@ -792,7 +793,8 @@ def test_a_forgotten_room_leaves_the_saved_offline_workspace(tmp_path):
     assert len(saved(socket)) == 3
 
 
-def test_a_forgotten_parent_room_takes_its_child_rooms_but_no_other_room(tmp_path):
+@pytest.mark.parametrize("child_first", [True, False])
+def test_a_forgotten_parent_room_takes_its_child_rooms_but_no_other_room(tmp_path, child_first):
     socket = tmp_path / "c.sock"
     child = "00000000-0000-4000-8000-000000000005"
     with open_console_cache(socket) as cache:
@@ -803,7 +805,8 @@ def test_a_forgotten_parent_room_takes_its_child_rooms_but_no_other_room(tmp_pat
         ], "sessions": [{"id": "s1"}]})
         # Nothing in this page names the room; only the request for it did.
         cache.save("/api/tasks", f"room={ROOM.upper()}&session=s1", {"state": "ready", "tasks": []})
-    forget_saved_room(socket, ROOM)
+    for room in (child, ROOM) if child_first else (ROOM, child):
+        forget_saved_room(socket, room)
     with open_console_cache(socket) as cache:
         [(path, content)] = cache._db.execute("SELECT path, content FROM views").fetchall()
     assert path == "/api/workspace"
