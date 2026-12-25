@@ -182,7 +182,6 @@ def server_moved(notices, config, source: str | None) -> dict:
             "other_addresses": [
                 {"address": other, "label": notices.server_label(other)} for other in sorted(others)
             ],
-            "set_aside": notices.set_aside_bindings(),
         }
     if source not in others:
         named = [other for other in others if notices.server_label(other) == source]
@@ -202,10 +201,10 @@ def server_moved(notices, config, source: str | None) -> dict:
                 )
         else:
             raise ConfigError("Several addresses have that label. Pass the address instead.")
-    moved, aside = notices.move_server(source, address.key, sessions, config.bindings)
+    moved = notices.move_server(source, address.key, sessions, config.bindings)
     return {
         "server": address.label, "from": notices.server_label(source) or source,
-        "sessions": moved, "set_aside": aside,
+        "sessions": moved,
     }
 
 
@@ -231,6 +230,7 @@ class BindingManager:
         dsh_state_reader=None,
     ):
         self.server_url = config.server_url
+        self.server_label = server_address(config).label
         self.secure_private = getattr(config, "secure_private", True) is True
         self._signed_in_console = signed_in_console and config.account_token is not None
         self.account_token = config.account_token
@@ -349,7 +349,8 @@ class BindingManager:
             logging.getLogger(__name__).warning(
                 "%d agent session(s) hold a credential for another Server address, so it is "
                 "not sent to this one. If this is the same Server at a new address, stop the "
-                "Client and run teamup-client server-moved.",
+                "Client and run teamup-client server-moved, or free single sessions with "
+                "teamup-client sessions release.",
                 withheld,
             )
         for identity, (kind, address) in notices.session_leases().items():
@@ -580,12 +581,15 @@ class BindingManager:
         )
 
     @staticmethod
-    def moved_error() -> ClientError:
+    def held_error(session: Session) -> ClientError:
+        """The Server holds this session's place under a credential that is not in use here."""
         return ClientError(
             "conflict",
-            "This Server already has a member for this session under an earlier credential, so "
-            "it is probably the same Server at a new address. Stop and ask the owner to stop "
-            "the Client and run: teamup-client server-moved --config <path>",
+            "This Server already holds a binding for this session under another credential. Stop "
+            "and ask the owner to release it with: teamup-client sessions --config <path> release "
+            f"{session.identity[0]} {session.identity[1]}. Then connect to the member that the "
+            "command names, or register. If the Server only has a new address and many agents are "
+            "affected, the owner can stop the Client and run teamup-client server-moved first.",
         )
 
     @staticmethod
@@ -601,8 +605,9 @@ class BindingManager:
                 "binding_unbound",
                 "This session's TeamUp credential belongs to another Server address, so the "
                 f"Client did not send it to this one; {join}. If this is the same Server at a "
-                "new address, stop and ask the owner to stop the Client and run: "
-                "teamup-client server-moved --config <path>",
+                "new address, stop and ask the owner to run teamup-client sessions release for "
+                "this session, or teamup-client server-moved for all of them with the Client "
+                "stopped.",
             )
         return ClientError(
             "binding_unbound",
@@ -858,7 +863,7 @@ class BindingManager:
     def _detach(
         self,
         session: Session,
-        member_id: str,
+        member_id: str | None,
         epoch: int,
         displacement: dict | None = None,
     ) -> None:
@@ -1055,21 +1060,25 @@ class BindingManager:
             raise unavailable()
         return await self.verify_member(session, self._sync_retirement)
 
-    async def _enroll_withheld(self, session, params, check) -> dict:
-        """Join this Server anew, or stay withheld with the same new credential."""
+    async def _join(self, session, params, check) -> dict:
+        """Enroll. A withheld session stays withheld until a Server confirms its credential."""
+        joining = session.withheld
         self.reset_unbound_session_for_enroll(session)
         try:
             return await self._enroll(session, params, check)
         except BaseException as exc:
+            refused = isinstance(exc, ClientError) and exc.code == "conflict"
             if self._notices.binding_member(session.scope) is None:
-                session.unbound = session.withheld = True
-                session.wake_connected = False
-                session.identity_ready.clear()
-            if isinstance(exc, ClientError) and exc.code == "conflict":
-                self._notices.refuse_binding(
+                # The Server does not hold this credential, so the next attempt makes another.
+                dropped = refused and self._notices.refuse_binding(
                     self._record_profile(session.identity), session.identity
                 )
-                raise self.moved_error() from None
+                if joining or dropped:
+                    session.unbound, session.withheld = True, joining
+                    session.wake_connected = False
+                    session.identity_ready.clear()
+            if refused:
+                raise self.held_error(session) from None
             raise
 
     async def _enroll(self, session, params, check) -> dict:
@@ -1126,16 +1135,11 @@ class BindingManager:
             try:
                 profile = await self.read_member(session, check)
             except ClientError as exc:
-                if exc.code == "binding_unbound" and not passive:
-                    if session.withheld:
-                        profile = await self._enroll_withheld(session, params, check)
-                    else:
-                        self.reset_unbound_session_for_enroll(session)
-                        profile = await self._enroll(session, params, check)
-                elif exc.code not in {"not_registered", "unauthorized"}:
+                if exc.code not in {"not_registered", "unauthorized"} and (
+                    exc.code != "binding_unbound" or passive
+                ):
                     raise
-                else:
-                    profile = await self._enroll(session, params, check)
+                profile = await self._join(session, params, check)
             if (
                 self._watching
                 and not session.workers
@@ -1941,7 +1945,9 @@ class BindingManager:
     ) -> dict:
         async with self._binding_changes, session.verification:
             account = self._account_bearer(session, owner)
-            if owner_override and not owner:
+            if owner:
+                return await self._release_place(session, sync_retirement, account, owner_override)
+            if owner_override:
                 raise ClientError(
                     "unauthorized", "Only the Client owner may override a cooldown"
                 )
@@ -1954,35 +1960,70 @@ class BindingManager:
             self.require_binding(session)
             member_id = session.member_id
             assert member_id is not None
-            # Owner release targets the captured epoch to prevent a delayed CLI
-            # action from releasing a different session after another handoff.
-            body: dict
-            if owner:
-                route = f"/account/members/{member_id}/release"
-                body = {
-                    "binding_epoch": session.binding_epoch,
-                    "owner_override": owner_override,
-                }
-            else:
-                route = "/members/me/release"
-                body = {"member_token": session.binding.member_token}
-            try:
-                await self._hold(session)
-                receipt = await self._upstream.request(
-                    "POST", route, account, member_auth=False, body=body
-                )
-                epoch = receipt.get("binding_epoch")
-                if (
-                    receipt.get("member_id") != member_id
-                    or receipt.get("released") is not True
-                    or not is_integer(epoch, 1)
-                ):
-                    raise unavailable()
-            except (ClientError, OSError, asyncio.CancelledError) as exc:
-                await self._restore_after_rejection(session, sync_retirement, exc)
-                raise
-            self._apply_local_unbound(session, member_id, epoch)
+            receipt = await self._request_release(
+                session, sync_retirement, account, member_id, "/members/me/release",
+                {"member_token": session.binding.member_token},
+            )
+            self._apply_local_unbound(session, member_id, receipt["binding_epoch"])
             return receipt
+
+    async def _request_release(self, session, check, account, member_id, route, body) -> dict:
+        try:
+            await self._hold(session)
+            receipt = await self._upstream.request(
+                "POST", route, account, member_auth=False, body=body
+            )
+            if (
+                receipt.get("member_id") != member_id
+                or receipt.get("released") is not True
+                or not is_integer(receipt.get("binding_epoch"), 1)
+            ):
+                raise unavailable()
+        except (ClientError, OSError, asyncio.CancelledError) as exc:
+            await self._restore_after_rejection(session, check, exc)
+            raise
+        return receipt
+
+    async def _release_place(self, session, check, account, owner_override) -> dict:
+        """Free the session's place at the Server, whatever this Client has recorded.
+
+        The one way back from every state (mcp-client-v1.md#session-attachment, #854): the
+        Server says which member it holds for the session, and the next registration or
+        connection starts with a new credential. Nothing local changes before the Server
+        has answered, and a repeat after an interruption finishes the local part.
+        """
+        listing = await self._upstream.request(
+            "GET", "/account/members", account, member_auth=False
+        )
+        if not isinstance(listing.get("members"), list):
+            raise unavailable()
+        held = next((
+            member for member in listing["members"]
+            if (member.get("bound_harness"), member.get("bound_session_key")) == session.identity
+        ), None)
+        receipt: dict = {"member_id": None, "released": False}
+        if held is not None:
+            # The listed epoch keeps a delayed command from releasing a later binding.
+            receipt = await self._request_release(
+                session, check, account, held["member_id"],
+                f"/account/members/{held['member_id']}/release",
+                {"binding_epoch": held["binding_epoch"], "owner_override": owner_override},
+            )
+        self.require_approved(session)
+        self._notices.bring_members(
+            self.state_profile, self._stored_binding(session), self.is_static(session.identity),
+            {member["member_id"] for member in listing["members"]},
+        )
+        member_id = receipt["member_id"] or session.member_id
+        if session.pending_bind is not None:
+            self._clear_intent(session, session.pending_bind[1])
+        session.withheld = False
+        self._detach(session, member_id, receipt.get("binding_epoch", session.binding_epoch))
+        if held is not None:
+            self._emit(BindingTransition(
+                "released", member_id, session.scope, session.binding_epoch, session.identity
+            ))
+        return receipt
 
     async def connect_binding(
         self,
@@ -2092,8 +2133,8 @@ class BindingManager:
                     self._clear_intent(session, token)
                 if held is not None:
                     await self._restore_after_rejection(held, sync_retirement, exc)
-                if session.withheld and isinstance(exc, ClientError) and exc.code == "conflict":
-                    raise self.moved_error() from None
+                if isinstance(exc, ClientError) and exc.code == "conflict":
+                    raise self.held_error(session) from None
                 raise
             epoch = result.get("binding_epoch")
             if result.get("member_id") != target_id or not is_integer(epoch, 1):
@@ -2611,14 +2652,17 @@ class BindingManager:
             return {"senders": [], "all_senders": True}
         return {"senders": senders}
 
+    def _stored_binding(self, session: Session) -> Binding:
+        """The session with its own credential, also when another one is in use."""
+        if self.is_static(session.identity):
+            return self._static_bindings[session.binding.binding_key]
+        return self._session_binding(self._notices.session(*session.identity))
+
     def withheld_report(self, session: Session) -> dict:
         """Why a session is withheld, for the owner's list. It holds no credential."""
-        static = self.is_static(session.identity)
-        if static:
-            binding = self._static_bindings[session.binding.binding_key]
-        else:
-            binding = self._session_binding(self._notices.session(*session.identity))
-        addresses = self._notices.credential_servers(binding, static) - {
+        addresses = self._notices.credential_servers(
+            self._stored_binding(session), self.is_static(session.identity)
+        ) - {
             self.state_profile, *self._server_aliases,
         }
         return {

@@ -33,6 +33,12 @@ def test_owner_session_binding_commands(monkeypatch, capsys, tmp_path, arguments
 
     async def call(socket, key, operation, params):
         assert socket == config.socket_path and key == main.owner_key(config)
+        if operation == "server_address":
+            assert method == "release_session" and params == {}
+            return {"server": "https://server.example"}
+        # The address is on the screen before anything is released.
+        shown = "Server: https://server.example\n" if method == "release_session" else ""
+        assert capsys.readouterr().err == shown
         assert operation == method
         assert params == {"harness_instance_id": "install", "session_key": "thread", **fields}
         return {"ok": True}

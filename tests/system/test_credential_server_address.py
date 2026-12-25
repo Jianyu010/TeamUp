@@ -236,9 +236,9 @@ def test_the_owner_keeps_the_members_of_a_server_that_moved(ws, relays):
         listed = json.loads(await client.owner("server-moved"))
         assert listed == {"server": relay.url, "other_addresses": [
             {"address": server.url, "label": server.url},
-        ], "set_aside": []}
+        ]}
         assert json.loads(await client.owner("server-moved", "--from", server.url + "/")) == {
-            "server": relay.url, "from": server.url, "sessions": 1, "set_aside": 0,
+            "server": relay.url, "from": server.url, "sessions": 1,
         }
 
     async def same_member():
@@ -294,7 +294,7 @@ def test_a_move_keeps_a_member_that_joined_at_the_new_address(ws, relays, releas
 
     async def move():
         moved = json.loads(await client.owner("server-moved", "--from", server.url))
-        assert (moved["sessions"], moved["set_aside"]) == (1, 0)  # Only the other session.
+        assert moved["sessions"] == 1  # Only the other session.
 
     async def works():
         async with client.session(thread=agent) as call:
@@ -375,3 +375,68 @@ def test_a_registration_without_an_answer_is_never_cut_off_by_a_move(ws, relays,
     client.start()
     run(works)
     client.power_off()
+
+
+def test_the_owner_frees_a_place_and_the_member_keeps_what_it_had(ws, relays):
+    """The way back for one session, also when the answer to the release was lost."""
+    server, client, _ = account_stack(ws, "owner854f")
+    relay = relays(server)
+    agent, other = str(uuid4()), str(uuid4())
+    seen = {}
+    release = "sessions", "release", client.name, agent
+
+    async def first():
+        async with (
+            client.session(thread=agent) as call, client.session(thread=other) as peer,
+        ):
+            seen["member"] = (await call("register", name="First", description="Works."))["member_id"]
+            seen["room"] = (await call("create_room", name="Room 854"))["room_id"]
+            await peer("register", name="Other", description="Works.")
+            await peer("join_room", room_id=seen["room"])
+            for each in (call, peer):
+                board = await each("get_board", room_id=seen["room"])
+                await each("ack_board", room_id=seen["room"], version=board["version"])
+
+    async def freed():
+        async with (
+            client.session(thread=agent) as call, client.session(thread=other) as peer,
+        ):
+            refusal = await call("register", name="Again", description="Again.", error="conflict")
+            assert f"release {client.name} {agent}" in refusal
+            relay.lose = f"POST /v1/account/members/{seen['member']}/release ".encode()
+            with pytest.raises(AssertionError):
+                await client.owner(*release)
+            relay.lose = None
+            assert relay.lost
+            # The Server has done it. The same command again finishes the Client's part.
+            assert json.loads(await client.owner(*release)) == {
+                "member_id": None, "released": False,
+            }
+            await client.owner("sessions", "release", client.name, other)
+            members = (await peer("binding_status"))["account_members"]
+            assert {row["name"]: row["bound"] for row in members} == {"First": False, "Other": False}
+            peer_id = next(row["member_id"] for row in members if row["name"] == "Other")
+            await peer("connect_binding", member_id=peer_id)
+            await peer(
+                "send_message", room_id=seen["room"], client_message_id="while-away",
+                text="Read this", mention_member_id=seen["member"],
+            )
+            await call("connect_binding", member_id=seen["member"])
+            assert [r["room_id"] for r in (await call("list_rooms"))["rooms"]] == [seen["room"]]
+            assert (await call("binding_status"))["bound_member"]["member_id"] == seen["member"]
+            deadline = asyncio.get_running_loop().time() + allow(20)
+            while len(unread := (await call("notifications"))["notifications"]) < 2:
+                assert asyncio.get_running_loop().time() < deadline, f"only {unread} is left"
+                await asyncio.sleep(0.1)
+            # One that the Client had stored under the earlier address, and one from meanwhile.
+            assert unread[0]["kind"] == "member_joined" and unread[1]["message_id"] == 1
+
+    client.start()
+    run(first)
+    client.power_off()
+    credentials = stored_credentials(client)
+    configure(client, server_url=relay.url)
+    client.start()
+    run(freed)
+    client.power_off()
+    sent_none_of(relay, credentials)

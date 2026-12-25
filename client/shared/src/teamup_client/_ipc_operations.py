@@ -339,6 +339,7 @@ MINT_TICKET = Operation(
 )
 OWNER_OPERATIONS = {
     "sessions": Operation(),
+    "server_address": Operation(),
     "decide_session": Operation(
         required={
             **IDENTITY,

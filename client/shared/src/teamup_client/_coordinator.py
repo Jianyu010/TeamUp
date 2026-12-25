@@ -463,6 +463,8 @@ class Coordinator:
             if warning := self.bindings.launcher_warning():
                 report["launcher_warning"] = warning
             return report
+        if method == "server_address":
+            return {"server": self.bindings.server_label}
         identity = (params["harness_instance_id"], params["session_key"])
         if retired := self.bindings.retired.get(identity):
             if method == "retire_session" and self.lifecycle.visible_retired(retired):

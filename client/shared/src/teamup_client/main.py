@@ -508,6 +508,13 @@ async def _owner(args):
         elif args.decision == "release":
             method = "release_session"
             params["owner_override"] = args.force_cooldown
+            try:
+                server = (await call(socket_path, key, "server_address", {}))["server"]
+            except ClientError as error:
+                if error.code != "invalid_request":
+                    raise
+                server = "unknown, because the running Client is older than this command"
+            print(f"Server: {server}", file=sys.stderr, flush=True)
         elif args.decision == "retire":
             method = "retire_session"
         else:

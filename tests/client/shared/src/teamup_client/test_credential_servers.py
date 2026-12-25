@@ -107,7 +107,7 @@ async def confirmed(store, address=A, *, static=False):
 
 def forget_addresses(store):
     """The store as a Client without the record leaves it."""
-    for table in ("credential_servers", "server_addresses", "set_aside_bindings"):
+    for table in ("credential_servers", "server_addresses"):
         store._db.execute(f"DROP TABLE {table}")
     store._db.commit()
 
@@ -421,7 +421,7 @@ def test_a_moved_server_keeps_members_at_both_addresses(scenario, static, earlie
                     )
             target = config(B, bindings=bindings)
             moved = server_moved(store, target, A)
-            assert (moved["sessions"], moved["set_aside"]) == (1, 0)
+            assert moved["sessions"] == 1
             assert server_moved(store, target, A)["sessions"] == 0  # Repeatable.
             for address in (B, A):
                 server = Server(**{token: MEMBER})
@@ -495,7 +495,7 @@ def test_the_owner_command_names_addresses_and_refuses_unknown_ones(capsys):
 
         code, output = command()
         assert code == 0 and json.loads(output.out) == {
-            "server": B, "other_addresses": [{"address": A, "label": A}], "set_aside": [],
+            "server": B, "other_addresses": [{"address": A, "label": A}]
         }
         code, output = command("--from", C)
         assert code == 1 and "no records of that Server address" in output.err
@@ -530,7 +530,7 @@ def test_a_move_never_replaces_or_loses_a_member_that_works_at_the_target(scenar
             store.set_wake(*IDENTITY, ["b"], [], server_url=B, member_id=MEMBER)
             working = session.binding.member_token
             moved = server_moved(store, config(B), A)
-            assert (moved["sessions"], moved["set_aside"]) == (0, 0)
+            assert moved["sessions"] == 0
             assert store.wake(*IDENTITY, server_url=B, member_id=MEMBER)["rooms"] == ["b"]
         with open_store(path) as store:
             manager = manager_for(store, server, B)
@@ -560,52 +560,6 @@ def test_a_retirement_moves_unless_a_member_works_at_the_target(scenario, joined
             manager = manager_for(store, Server(), B)
             assert (IDENTITY in manager.sessions) is joined
             assert (IDENTITY in manager.retired) is not joined
-
-    scenario(body)
-
-
-@pytest.mark.parametrize(("ours", "ours_known", "theirs", "theirs_known", "replaced"), [
-    # A binding that ended gives way to a member that works at the other address.
-    ("unbound", True, "bound", True, True),
-    ("displaced", True, "bound", True, True),
-    ("displaced", True, "bound", False, False),
-    ("displaced", True, "displaced", True, False),
-    # One that no Server confirmed may still be the one that the Server holds: its answer
-    # was lost. It would then be the only way back to its member, so it never gives way.
-    ("bound", False, "bound", True, False),
-    ("bound", False, "bound", False, False),
-    ("bound", False, "unbound", True, False),
-    ("bound", True, "bound", True, False),
-])
-def test_what_a_move_replaces(scenario, ours, ours_known, theirs, theirs_known, replaced):
-    async def body(path):
-        with open_store(path) as store:
-            store.add_session(*IDENTITY, "own", "approved", server_url=A)
-            for address, token, state, known in (
-                (A, "theirs", theirs, theirs_known), (B, "ours", ours, ours_known),
-            ):
-                store.save_session_member_binding(
-                    address, IDENTITY, member_id=MEMBER if known else None, member_token=token,
-                    scope=token, state=state,
-                )
-            assert server_moved(store, config(B), A)["set_aside"] == replaced
-            token = store.session_member_binding(B, IDENTITY)["member_token"]
-            assert token == ("theirs" if replaced else "ours")
-            if replaced:
-                session = manager_for(store, Server(), B).sessions[IDENTITY]
-                assert not session.withheld and session.binding.member_token == "theirs"
-            answer = server_moved(store, config(B), None)
-            assert answer["set_aside"] == ([{
-                "harness_instance_id": IDENTITY[0], "session_id": IDENTITY[1],
-                "member_id": MEMBER if ours_known else None, "state": ours,
-            }] if replaced else [])
-            assert '"ours"' not in json.dumps(answer)
-            # A credential that was brought here and ended here does not come back.
-            store.save_session_member_binding(
-                B, IDENTITY, member_id=MEMBER, member_token=token, scope=token, state="displaced",
-            )
-            if replaced:
-                assert server_moved(store, config(B), A)["sessions"] == 0
 
     scenario(body)
 
@@ -775,28 +729,6 @@ def test_static_records_are_not_addresses(scenario):
     scenario(body)
 
 
-@pytest.mark.parametrize("record", ["pending", "retired", "member"])
-def test_each_kind_of_record_at_the_target_of_a_move_stands_alone(scenario, record):
-    async def body(path):
-        with open_store(path) as store:
-            store.add_session(*IDENTITY, "own", "approved")
-            store.save_session_member_binding(
-                A, IDENTITY, member_id=MEMBER, member_token="theirs", scope="theirs",
-            )
-            if record == "pending":
-                store.start_bind(B, IDENTITY, MEMBER, "candidate")
-            elif record == "retired":
-                retire(store, B)
-            else:
-                store.confirm_binding_member(
-                    binding_scope(B, Binding("", "own", *IDENTITY)), MEMBER, "owner"
-                )
-            assert server_moved(store, config(B), A)["sessions"] == 0
-            assert store.session_member_binding(B, IDENTITY) is None
-
-    scenario(body)
-
-
 def test_a_session_that_never_registered_keeps_its_credential_with_a_new_key_file(
     scenario, tmp_path
 ):
@@ -812,61 +744,6 @@ def test_a_session_that_never_registered_keeps_its_credential_with_a_new_key_fil
             )
             session = manager.sessions[IDENTITY]
             assert not session.withheld and session.binding.member_token == "own"
-
-    scenario(body)
-
-
-@pytest.mark.parametrize("ended", ["here", "there"])
-def test_a_move_does_not_bring_back_what_ended(scenario, ended):
-    async def body(path):
-        with open_store(path) as store:
-            store.add_session(*IDENTITY, "own", "approved", server_url=A)
-            store.save_session_member_binding(
-                A, IDENTITY, member_id=MEMBER, member_token="same", scope="same",
-            )
-            if ended == "here":  # An earlier Client had used it here until it was displaced.
-                ours = {"member_id": MEMBER, "member_token": "same", "state": "displaced"}
-            else:  # The member was retired there while the session tried to join here.
-                retire(store, A)
-                ours = {"member_id": None, "member_token": "joining", "state": "bound"}
-            store.save_session_member_binding(B, IDENTITY, scope="ours", **ours)
-            moved = server_moved(store, config(B), A)
-            assert (moved["sessions"], moved["set_aside"]) == (0, 0)
-            assert store.session_member_binding(B, IDENTITY)["state"] == ours["state"]
-
-    scenario(body)
-
-
-def test_a_credential_that_a_move_brought_once_does_not_come_back(scenario):
-    async def body(path):
-        with open_store(path) as store:
-            store.add_session(*IDENTITY, "own", "approved", server_url=A)
-            row = {"member_id": MEMBER, "scope": "scope"}
-            store.save_session_member_binding(A, IDENTITY, member_token="theirs", **row)
-            assert server_moved(store, config(B), A)["sessions"] == 1
-            store.save_session_member_binding(
-                B, IDENTITY, member_token="later", state="unbound", **row
-            )
-            assert server_moved(store, config(B), A)["sessions"] == 0
-
-    scenario(body)
-
-
-@pytest.mark.parametrize("known", [False, True])
-def test_the_sessions_own_unanswered_credential_gives_way_only_to_a_member(scenario, known):
-    """The Server at B may hold it. A member confirmed at A shows that it does not."""
-
-    async def body(path):
-        with open_store(path) as store:
-            store.add_session(*IDENTITY, "own", "approved", server_url=B)
-            store.save_session_member_binding(
-                A, IDENTITY, member_id=MEMBER if known else None, member_token="theirs",
-                scope="scope",
-            )
-            assert server_moved(store, config(B), A)["sessions"] == known
-            session = manager_for(store, Server(), B).sessions[IDENTITY]
-            assert not session.withheld
-            assert session.binding.member_token == ("theirs" if known else "own")
 
     scenario(body)
 
@@ -910,5 +787,35 @@ def test_a_move_brings_an_unanswered_credential_to_an_empty_place(scenario, reco
             assert session.pending_bind == (
                 (MEMBER, "candidate") if record == "pending" else None
             )
+
+    scenario(body)
+
+
+@pytest.mark.parametrize("record", ["unanswered", "unbound", "displaced", "pending", "retired", "member"])
+def test_a_move_fills_empty_places_only(scenario, record):
+    """What is recorded at the target may be all that leads back to a member there."""
+
+    async def body(path):
+        with open_store(path) as store:
+            store.add_session(*IDENTITY, "own", "approved")
+            store.save_session_member_binding(
+                A, IDENTITY, member_id=MEMBER, member_token="theirs", scope="theirs",
+            )
+            if record == "pending":
+                store.start_bind(B, IDENTITY, MEMBER, "candidate")
+            elif record == "retired":
+                retire(store, B)
+            elif record == "member":
+                store.confirm_binding_member(
+                    binding_scope(B, Binding("", "own", *IDENTITY)), MEMBER, "owner"
+                )
+            else:
+                store.save_session_member_binding(
+                    B, IDENTITY, member_id=None, member_token="ours", scope="ours",
+                    state="bound" if record == "unanswered" else record,
+                )
+            before = list(store._db.iterdump())
+            assert server_moved(store, config(B), A)["sessions"] == 0
+            assert list(store._db.iterdump()) == before
 
     scenario(body)

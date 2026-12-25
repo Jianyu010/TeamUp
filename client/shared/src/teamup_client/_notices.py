@@ -3,7 +3,6 @@ import json
 import os
 import sqlite3
 from contextlib import contextmanager
-from dataclasses import replace
 from typing import NamedTuple
 
 from ._local import private_file
@@ -425,21 +424,6 @@ class NoticeStore:
                     label TEXT,
                     server TEXT
                 ) WITHOUT ROWID
-            """)
-            # Session bindings that server-moved replaced. Never deleted.
-            db.execute("""
-                CREATE TABLE IF NOT EXISTS set_aside_bindings (
-                    server_url TEXT NOT NULL,
-                    harness_instance_id TEXT NOT NULL,
-                    session_key TEXT NOT NULL,
-                    member_id TEXT,
-                    member_token TEXT NOT NULL,
-                    scope TEXT NOT NULL,
-                    binding_epoch INTEGER NOT NULL,
-                    wake_connected INTEGER NOT NULL,
-                    state TEXT NOT NULL,
-                    displaced_by TEXT
-                )
             """)
             db.execute("""
                 CREATE TABLE IF NOT EXISTS pending_member_binds (
@@ -1668,11 +1652,10 @@ class NoticeStore:
     def move_server(self, source, target, bindings, static_bindings):
         """Let what belongs to ``source`` also be used at ``target``, in one transaction.
 
-        A binding that has not ended at the target stays: a Server may hold it even when no
-        answer confirmed it, and it is then the only way back to that member. Returns how
-        many sessions changed and how many ended bindings were set aside.
+        It fills empty places only: a session that has any record at the target keeps it.
+        Returns how many sessions changed.
         """
-        moved = aside = 0
+        moved = 0
         with self._db:
             retired, retired_here = self.retired_sessions(source), self.retired_sessions(target)
             for binding, static in [
@@ -1680,45 +1663,21 @@ class NoticeStore:
             ]:
                 identity = (binding.harness_instance_id, binding.session_key)
                 old, new = (self._record(a, binding, static) for a in (source, target))
-                ours = self.session_member_binding(new, identity)
-                theirs = self._binding_at(source, old, binding)
-                if ours is None and (
+                if (
                     identity in retired_here
+                    or self.session_member_binding(new, identity) is not None
                     or self.pending_bind(new, identity) is not None
                     or self.binding_member(binding_scope(target, binding)) is not None
                 ):
                     continue
                 if identity in retired:
-                    if ours is None:
-                        self._copy_server_rows(
-                            "retired_sessions", source, target, _OF_SESSION, identity
-                        )
-                        moved += 1
+                    self._copy_server_rows("retired_sessions", source, target, _OF_SESSION, identity)
+                elif (theirs := self._binding_at(source, old, binding)) is not None:
+                    self._bring(source, target, old, new, binding, theirs)
+                else:
                     continue
-                if theirs is None or (
-                    # The session's own credential may be the unanswered one here.
-                    ours is None and theirs["member_token"] != binding.member_token
-                    and not self.binding_confirmed(theirs)
-                    and self.credential_belongs(binding, target)
-                ):
-                    continue
-                if ours is not None:
-                    if ours["state"] == "bound" or not self._better(theirs, ours, binding, target):
-                        continue
-                    self._set_aside(new, identity)
-                    aside += 1
-                self._bring(source, target, old, new, binding, theirs)
                 moved += 1
-        return moved, aside
-
-    def _better(self, theirs, ours, binding, target):
-        """Whether a binding works, and is not one that was at the target before."""
-        token = theirs["member_token"]
-        return (
-            theirs["state"] == "bound" and self.binding_confirmed(theirs)
-            and token != ours["member_token"]
-            and not self.credential_belongs(replace(binding, member_token=token), target)
-        )
+        return moved
 
     def _binding_at(self, address, record, binding):
         """What a session is bound with at an address, or None."""
@@ -1741,8 +1700,27 @@ class NoticeStore:
         self._copy_server_rows("pending_member_binds", old, new, _OF_SESSION, identity)
         self._save_binding_row(new, identity, saved)
         member = saved["member_id"] or (self.binding_member(saved["scope"]) or (None,))[0]
-        if member is None:
-            return
+        if member is not None:
+            self._bring_member(source, target, member)
+
+    def bring_members(self, target, binding, static, listed):
+        """Keep what is stored for the members this session had at the Server's other addresses.
+
+        ``listed`` are the members that the Server, asked by the owner, says the account has.
+        """
+        identity = (binding.harness_instance_id, binding.session_key)
+        with self._db:
+            for source in sorted(self.known_servers() - {target}):
+                saved = self.session_member_binding(self._record(source, binding, static), identity)
+                scopes = {binding_scope(source, binding), saved and saved["scope"]}
+                named = {saved and saved["member_id"]} | {
+                    (self.binding_member(scope) or (None,))[0] for scope in scopes
+                }
+                for member in (named & listed):
+                    self._bring_member(source, target, member)
+
+    def _bring_member(self, source, target, member):
+        """Its unread notices, which the canonical scope names, and its wake grants."""
         member = (member.lower(),)
         self._copy_server_rows("member_canonical_scopes", source, target, "member_id = ?", member)
         grants = (
@@ -1758,12 +1736,12 @@ class NoticeStore:
                 self._copy_server_rows(table, source, target, "member_id = ?", member)
 
     def refuse_binding(self, record, identity):
-        """Forget a new credential that the Server answered it does not take."""
+        """Forget a new credential that the Server does not take; return whether one was saved."""
         with self._db:
-            self._db.execute(
+            return self._db.execute(
                 f"DELETE FROM session_member_bindings WHERE server_url = ? AND {_OF_SESSION}",
                 (record, *identity),
-            )
+            ).rowcount > 0
 
     def _save_binding_row(self, record, identity, row):
         """Inside the caller's transaction."""
@@ -1775,28 +1753,6 @@ class NoticeStore:
                 "state", "displaced_by",
             ))),
         )
-
-    def _set_aside(self, record, identity):
-        for statement in (
-            (
-                f"INSERT INTO set_aside_bindings (server_url, {_SAVED_BINDING}) "
-                f"SELECT server_url, {_SAVED_BINDING} FROM"
-            ),
-            "DELETE FROM",
-        ):
-            self._db.execute(
-                f"{statement} session_member_bindings WHERE server_url = ? AND {_OF_SESSION}",
-                (record, *identity),
-            )
-
-    def set_aside_bindings(self):
-        """The sessions and members of bindings that a move replaced, without credentials."""
-        rows = self._db.execute(
-            "SELECT harness_instance_id, session_key, member_id, state FROM set_aside_bindings "
-            "ORDER BY rowid"
-        )
-        fields = ("harness_instance_id", "session_id", "member_id", "state")
-        return [dict(zip(fields, row, strict=True)) for row in rows]
 
     def _copy_server_rows(self, table, source, target, condition, values):
         columns = ", ".join(
