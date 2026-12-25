@@ -114,6 +114,26 @@ def test_a_slow_turn_that_fails_is_logged_and_keeps_its_error(core, lines):
     assert usernames(core) == []
 
 
+def test_the_record_is_cleared_before_the_next_writer_can_begin(core):
+    at_release = []
+
+    class Lock:
+        def __init__(self, lock):
+            self.lock = lock
+
+        def acquire(self, **options):
+            return self.lock.acquire(**options)
+
+        def release(self):
+            at_release.append(core.write_turn())
+            self.lock.release()
+
+    core._write_lock = Lock(core._write_lock)
+    core.create_account("alice", PASSWORD)
+    # Cleared any later, it could erase the record of the turn that follows.
+    assert at_release == [None]
+
+
 def test_a_slow_read_is_not_a_write_turn(core, clock, lines):
     with core._transaction():
         clock.now += 60

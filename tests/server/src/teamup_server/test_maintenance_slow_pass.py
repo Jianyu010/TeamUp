@@ -314,6 +314,26 @@ def test_a_failed_start_leaves_nothing_running(clock, threads, monkeypatch, refu
         clock.pass_over()
 
 
+def test_an_interrupted_start_stops_the_loop_that_already_runs(clock, threads, monkeypatch):
+    component = Maintenance(lambda: False, timedelta(milliseconds=1))
+
+    def start(thread):
+        Thread.start(thread)
+        if thread.name == WORKER:
+            raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(maintenance.Thread, "start", start)
+        with pytest.raises(KeyboardInterrupt):
+            component.start()
+    worker = next(thread for thread in threads if thread.name == WORKER)
+    worker.join(5)
+    try:
+        assert not worker.is_alive()
+    finally:
+        component._stopping.set()
+
+
 def test_a_failing_slow_pass_says_so_and_the_next_pass_starts_from_zero(clock, lines):
     first, second = Blocked(RuntimeError("broken")), Blocked()
     passes = iter([first.maintain_rooms, second.maintain_rooms])

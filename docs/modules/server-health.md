@@ -40,7 +40,7 @@ A turn that took 10 seconds or longer, the time after which the Client gives up 
 Write turn _purge_expired_private_rooms took 27 s
 ```
 
-A turn that never ends has no such line. The maintenance report above names it while it runs. An idle Server starts a pass every 15 seconds and each pass needs a write turn, so a stuck turn is normally reported within about half a minute, even if it belongs to a request.
+A turn that never ends has no such line. The maintenance report above names it while it runs, except for the work at startup (`_initialize`): maintenance has not started then, so a Server that is stuck there logs nothing. An idle Server starts a pass every 15 seconds and each pass needs a write turn, so a stuck turn is normally reported within about half a minute, even if it belongs to a request.
 
 `Collaboration.write_turn()` is the public interface behind that report. It returns the name of the current turn and the seconds it has been running, or `None` when no turn is running. It never waits, neither for the write turn nor for any other lock, so it answers while the turn is stuck. The answer is a snapshot: the turn may have ended when the caller reads it.
 

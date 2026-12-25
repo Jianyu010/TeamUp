@@ -1,0 +1,291 @@
+"""How long a write waits for its turn, and what a stop does to it (server-health.md)."""
+
+import json
+import logging
+import threading
+import time
+from contextlib import contextmanager
+from shutil import copyfile
+from uuid import uuid4
+
+import pytest
+import teamup_core.collaboration as core_module
+from teamup_server.collaboration import Collaboration, CollaborationError
+from visibility_world import PASSWORD, World
+
+WAIT = 30
+ENDLESS = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT COUNT(*) FROM n"
+
+
+@pytest.fixture
+def core(tmp_path):
+    core = Collaboration(tmp_path / "team.sqlite3", {})
+    yield core
+    assert core.close(timeout=WAIT)
+
+
+@contextmanager
+def held_turn(core):
+    entered, release = threading.Event(), threading.Event()
+
+    def stuck():
+        with core._transaction(write=True):
+            entered.set()
+            assert release.wait(WAIT)
+
+    thread = threading.Thread(target=stuck, daemon=True)
+    thread.start()
+    try:
+        assert entered.wait(WAIT)
+        yield release
+    finally:
+        release.set()
+        thread.join(WAIT)
+
+
+@contextmanager
+def in_thread(call):
+    """Run ``call`` beside the test; yields its outcome and the event that it ended."""
+    outcome, ended = [], threading.Event()
+
+    def run():
+        try:
+            outcome.append(call())
+        except CollaborationError as error:
+            outcome.append(error)
+        ended.set()
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    yield outcome, ended
+    thread.join(WAIT)
+    assert not thread.is_alive()
+
+
+def usernames(core):
+    return [account["username"] for account in core.list_accounts()]
+
+
+def test_a_write_gives_up_after_its_time_and_never_happens(core, monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(core_module, "monotonic", lambda: now[0])
+    monkeypatch.setattr(core_module, "_STOP_CHECK_SECONDS", 0.001)
+    with held_turn(core), in_thread(lambda: core.create_account("late", PASSWORD)) as (out, ended):
+        while core._storage_active < 2:
+            time.sleep(0.001)
+        now[0] += 3.9
+        assert not ended.wait(0.2)
+        now[0] += 0.2
+        assert ended.wait(WAIT)
+    (error,) = out
+    assert isinstance(error, CollaborationError) and error.code == "unavailable"
+    assert 2 <= error.retry_after <= 8
+    assert usernames(core) == []
+
+
+def test_a_write_that_gets_its_turn_in_time_goes_on(core):
+    with (
+        held_turn(core) as release,
+        in_thread(lambda: core.create_account("alice", PASSWORD)) as (out, ended),
+    ):
+        assert not ended.wait(0.1)
+        release.set()
+        assert ended.wait(WAIT)
+    assert out == [None]
+    assert usernames(core) == ["alice"]
+
+
+def test_maintenance_waits_for_its_turn_without_giving_up(core, monkeypatch, caplog):
+    monkeypatch.setattr(core_module, "_WRITE_WAIT_SECONDS", 0.0)
+    with held_turn(core) as release, in_thread(core.maintain_rooms) as (out, ended):
+        assert not ended.wait(0.6)
+        release.set()
+        assert ended.wait(WAIT)
+    assert out == [False]
+    assert caplog.records == []
+    # Only maintenance is patient: the exception ends with it.
+    assert core_module._PATIENT.get() is False
+
+
+@pytest.mark.parametrize("patient", [False, True])
+def test_a_stop_ends_every_wait_for_the_turn(core, monkeypatch, caplog, patient):
+    monkeypatch.setattr(core_module, "_WRITE_WAIT_SECONDS", 1000.0)
+    call = core.maintain_rooms if patient else lambda: core.create_account("late", PASSWORD)
+    with held_turn(core), in_thread(call) as (out, ended):
+        while core._storage_active < 2:
+            time.sleep(0.001)
+        core.begin_stop()
+        assert ended.wait(WAIT)
+    if patient:
+        assert out == [False]
+        assert caplog.records == []
+    else:
+        assert out[0].code == "unavailable" and out[0].retry_after is not None
+    assert usernames(core) == []
+
+
+def test_a_stop_interrupts_only_work_that_allows_it(core):
+    def endless(allowed):
+        with core._transaction(write=True) as connection:
+            connection.execute("INSERT INTO account_admin_grants (owner_id) SELECT 'x' WHERE 0")
+            if not allowed:
+                started.set()
+                limit = ENDLESS.replace("FROM n)", "FROM n WHERE i < 3000000)", 1)
+                return connection.execute(limit).fetchone()[0]
+            with core._interruptible_work(connection):
+                started.set()
+                connection.execute(ENDLESS).fetchone()
+
+    started = threading.Event()
+    with in_thread(lambda: endless(False)) as (out, ended):
+        assert started.wait(WAIT)
+        core.begin_stop()
+        assert ended.wait(WAIT)
+    assert out == [3000000]
+
+    core._stopping = False
+    started.clear()
+    with in_thread(lambda: endless(True)) as (out, ended):
+        assert started.wait(WAIT)
+        while not ended.wait(0.05):
+            core.begin_stop()
+    assert out[0].code == "storage_closed"
+    with pytest.raises(CollaborationError, match="storage_closed"):  # Nor may new work begin.
+        endless(True)
+    assert core._interruptible is None
+
+
+class LosesCommit(Collaboration):
+    """Fails like a stop at the last moment: after the ledger entry, before the commit."""
+
+    lose = False
+
+    @contextmanager
+    def _transaction(self, *, write=False):
+        with super()._transaction(write=write) as connection:
+            yield connection
+            if write and self.lose:
+                type(self).lose = False
+                raise CollaborationError("storage_closed")
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch):
+    monkeypatch.setattr("visibility_world.Collaboration", LosesCommit)
+    world = World(tmp_path)
+    world.lead = world.member(world.account("alice"), "lead")
+    world.peer = world.member(world.account("bobby"), "peer")
+    world.room = world.hidden_room(world.lead, visible_to=["bobby", "carol"])
+    world.join(world.peer, world.room)
+    yield world
+    LosesCommit.lose = False
+    world.core.close()
+
+
+def _ledger(world, kind):
+    path = world.root / "reconciliation.jsonl"
+    lines = path.read_text().splitlines() if path.exists() else []
+    return [entry for entry in map(json.loads, lines) if entry["kind"] == kind]
+
+
+def _remove_command(world):
+    ((membership_id,),) = world.rows(
+        "SELECT membership_id FROM room_members WHERE room_id = ? AND member_id = ?",
+        world.room, world.peer.member_id,
+    )
+    operation = str(uuid4())
+    lead_membership = world.rows(
+        "SELECT membership_id FROM room_members WHERE room_id = ? AND member_id = ?",
+        world.room, world.lead.member_id,
+    )[0][0]
+    ((epoch,),) = world.rows(
+        "SELECT leadership_epoch FROM room_leadership WHERE room_id = ?", world.room
+    )
+    return lambda: world.command(
+        world.lead, operation, "remove_member",
+        {"target_member_id": world.peer.member_id, "target_membership_id": membership_id,
+         "membership_id": lead_membership, "expected_leadership_epoch": epoch},
+        world.room,
+    )
+
+
+def _revoke(world):
+    return lambda: world.post(
+        world.lead.account, f"/v1/account/rooms/{world.room}/visible-to/revoke",
+        {"username": "carol"},
+    )
+
+
+def _state(path):
+    core = Collaboration(path, {})
+    try:
+        with core._transaction() as connection:
+            return {
+                table: [tuple(r) for r in connection.execute(f"SELECT {columns} FROM {table} ORDER BY 1, 2")]
+                for table, columns in (
+                    ("room_members", "room_id, member_id"),
+                    ("room_visible_to", "room_id, owner_id"),
+                    ("room_visible_to_fences", "room_id, owner_id"),
+                )
+            }
+    finally:
+        core.close()
+
+
+@pytest.mark.parametrize(
+    ("make", "kind"),
+    [(_remove_command, "membership_revoked"), (_revoke, "visible_to_revoked")],
+)
+def test_a_decision_answered_503_after_its_ledger_entry_can_be_repeated(world, tmp_path, make, kind):
+    request = make(world)
+    world.start()  # Also puts everything so far into a file that can be copied.
+    world.core.close()
+    backup = tmp_path / "backup.sqlite3"
+    copyfile(world.db_path, backup)
+    world.start()
+
+    LosesCommit.lose = True
+    lost = request()
+    assert lost.status_code == 503 and lost.json()["error"]["code"] == "unavailable"
+    assert "retry-after" not in lost.headers
+    assert len(_ledger(world, kind)) == 1
+    before = _state(backup)
+    assert _state(world.db_path) == before
+
+    world.start()  # The next start accepts the ledger that is ahead of the database.
+    repeated = request()
+    assert repeated.status_code == 200, repeated.text
+    assert len(_ledger(world, kind)) == 2
+
+    # A restore replays both entries and ends in the state that the Server has now.
+    world.core.close()
+    restored = Collaboration(backup, {}, clock=world.clock)
+    restored.reconcile_restored_database(ledger_path=world.root / "reconciliation.jsonl")
+    assert restored.close()
+    assert _state(backup) == _state(world.db_path) != before
+
+
+def test_a_command_refused_for_its_turn_can_be_repeated_with_its_id(world, monkeypatch):
+    monkeypatch.setattr(core_module, "_WRITE_WAIT_SECONDS", 0.05)
+    request = _remove_command(world)
+    with held_turn(world.core):
+        refused = request()
+        assert refused.status_code == 503 and "retry-after" in refused.headers
+        assert _ledger(world, "membership_revoked") == []
+    first, second = request(), request()
+    assert first.status_code == second.status_code == 200
+    assert first.json() == second.json()
+    assert len(_ledger(world, "membership_revoked")) == 1
+
+
+def test_the_log_of_an_ordinary_failure_is_kept(core, monkeypatch, caplog):
+    caplog.set_level(logging.ERROR)
+
+    def sweep_child_rooms():
+        raise CollaborationError("conflict")
+
+    monkeypatch.setattr(core, "sweep_child_rooms", sweep_child_rooms)
+    core.maintain_rooms()
+    assert [r.getMessage() for r in caplog.records] == [
+        "The sweep_child_rooms maintenance sweep failed"
+    ]

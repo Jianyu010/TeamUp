@@ -966,3 +966,41 @@ def test_a_snapshot_from_any_moment_of_the_purge_is_restored_purged(world, tmp_p
             assert lost <= {world.peer_id} and not (noted and lost)
         outcomes.add((noted, done))
     assert outcomes == {(True, False), (False, False), (False, True)}
+
+
+def test_a_stop_rolls_back_the_running_batch_and_the_next_start_resumes(world, monkeypatch, caplog) -> None:
+    monkeypatch.setattr(core, "_PURGE_BATCH_ROWS", 10)
+    svc = _Service(world.path, world.clock)
+    svc._ensure_delete_indexes()
+    real, batches = svc._purge_private_room_batch, []
+    before = {}
+
+    def stuck(connection, room_id):
+        batches.append(room_id)
+        if len(batches) < 3:
+            return real(connection, room_id)
+        before.update(_dump(world.path))
+        real(connection, room_id)  # Rolled back with the statement that is interrupted.
+        stopper.start()
+        return connection.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) "
+            "SELECT COUNT(*) FROM n"
+        ).fetchone()
+
+    def stop() -> None:
+        while pass_running:
+            svc.begin_stop()
+
+    pass_running, stopper = [True], Thread(target=stop, daemon=True)
+    monkeypatch.setattr(svc, "_purge_private_room_batch", stuck)
+    assert svc.maintain_rooms() is False
+    pass_running.clear()
+    stopper.join(30)
+    assert len(batches) == 3
+    assert _dump(world.path) == before
+    assert [r for r in caplog.records if r.levelname in ("WARNING", "ERROR")] == []
+    assert svc.close(timeout=30)
+
+    svc = _Service(world.path, world.clock)
+    _drain(svc)
+    _assert_gone(world, svc)
