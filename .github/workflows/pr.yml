@@ -964,39 +964,19 @@ jobs:
           node-version: '22.12.0'
       - name: Run the focused JavaScript tests
         timeout-minutes: 25
-        run: |
-          set -euo pipefail
-          mkdir -p results
-          for directory in \
-            tests/client/shared/desktop \
-            tests/client/shared/src/teamup_client/console \
-            tests/client/shared/harnesses \
-            tests/client/windows/native-desktop; do
-            test -d "$directory" || { echo "missing test directory: $directory" >&2; exit 1; }
-          done
-          for file in \
-            tests/client/windows-wsl/desktop/console-protocol.test.cjs \
-            tests/client/windows-wsl/desktop/install-win.test.cjs; do
-            test -f "$file" || { echo "missing test file: $file" >&2; exit 1; }
-          done
-          mapfile -t files < <(
-            find \
-              tests/client/shared/desktop \
-              tests/client/shared/src/teamup_client/console \
-              tests/client/shared/harnesses \
-              tests/client/windows/native-desktop \
-              -type f \( -name '*.test.cjs' -o -name '*.test.mjs' -o -name '*.test.js' \)
-            printf '%s\n' \
-              tests/client/windows-wsl/desktop/console-protocol.test.cjs \
-              tests/client/windows-wsl/desktop/install-win.test.cjs
-          )
-          test "${#files[@]}" -gt 0 || { echo "no JavaScript tests found" >&2; exit 1; }
-          node --test \
-            --test-reporter=spec \
-            --test-reporter-destination=stdout \
-            --test-reporter=junit \
-            --test-reporter-destination=results/windows-javascript.xml \
-            "${files[@]}" 2>&1 | tee results/windows-javascript.log
+        # Not bash: Git Bash sometimes dies here before the tests start (#794).
+        shell: pwsh
+        run: >-
+          node scripts/ci/node_tests.mjs --test
+          --test-reporter=spec --test-reporter-destination=stdout
+          --test-reporter=spec --test-reporter-destination=results/windows-javascript.log
+          --test-reporter=junit --test-reporter-destination=results/windows-javascript.xml
+          tests/client/shared/desktop
+          tests/client/shared/src/teamup_client/console
+          tests/client/shared/harnesses
+          tests/client/windows/native-desktop
+          tests/client/windows-wsl/desktop/console-protocol.test.cjs
+          tests/client/windows-wsl/desktop/install-win.test.cjs
       - name: Keep JavaScript results
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4

@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import signal
 import sqlite3
 import sys
 from pathlib import Path
@@ -23,6 +24,9 @@ from .communication import ProviderError
 from .ipc import _expand_home
 
 FORMS = _server_settings.FORMS
+# The desktop ends a `summary` helper after this long, but from Windows it can
+# end only wsl.exe, not this process inside WSL. So the helper has the same limit.
+SUMMARY_SECONDS = 10
 
 
 def validate(form: dict, values: dict) -> None:
@@ -126,7 +130,17 @@ def main():
         raw = sys.stdin.buffer.readline(65537)
         if len(raw) > 65536:
             raise ValueError
-        result = asyncio.run(handle(json.loads(raw), Path(sys.argv[1])))
+        request = json.loads(raw)
+        limited = request["op"] == "summary" and sys.platform != "win32"
+        if limited:
+            # The default action ends the process even inside a blocked read.
+            signal.signal(signal.SIGALRM, signal.SIG_DFL)
+            signal.setitimer(signal.ITIMER_REAL, SUMMARY_SECONDS)
+        try:
+            result = asyncio.run(handle(request, Path(sys.argv[1])))
+        finally:
+            if limited:
+                signal.setitimer(signal.ITIMER_REAL, 0)
     except (TransportError, ProviderError) as exc:
         result = {"error": exc.code}
     except (ConfigError, ValueError, KeyError, TypeError):

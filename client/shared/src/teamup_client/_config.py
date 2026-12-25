@@ -18,7 +18,7 @@ if sys.platform != "win32":
     import fcntl
 
 from ._connection import SSHSettings
-from ._local import LocalError, lock_endpoint, private_file
+from ._local import LocalError, lock_endpoint, private_file, require_socket_path
 from ._protocol import decode_json, is_secret, is_string, is_uuid
 from .wake_driver import HARNESS_KINDS
 
@@ -427,13 +427,22 @@ def _parse(path, data, *, load_trust=True):
     )
 
 
+def _require_new_socket_path(path):
+    """Refuse to create a profile whose Client could not open its socket."""
+    try:
+        require_socket_path(path)
+    except LocalError as error:
+        raise ConfigError(str(error)) from None
+
+
 def private_socket_directory(path):
     """The private directory that holds the sockets of a desktop-created original profile."""
     canonical_path = path.parent.resolve() / path.name
     digest = hashlib.sha256(os.fsencode(canonical_path)).hexdigest()[:16]
     directory = canonical_path.parent / f".teamup-{digest}"
-    if len(os.fsencode(directory / "client.sock")) >= 104 or ":" in str(directory):
-        raise ConfigError("Choose a shorter TeamUp profile path without colons")
+    if ":" in str(directory):
+        raise ConfigError("Choose a TeamUp profile path without colons")
+    _require_new_socket_path(directory / "client.sock")
     return directory
 
 
@@ -496,10 +505,9 @@ def create_managed_profile(path, host, port):
 
 def create_connection_profile(path: Path, origin: str, ssh: dict | None = None, ca_file=None):
     """Publish a separate native profile. Never migrate credentials across destinations."""
+    _require_new_socket_path(path.parent / "client.sock")
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     data: dict = {"server_url": server_origin(origin), "socket_path": str(path.parent / "client.sock"), "bindings": []}
-    if sys.platform != "win32" and len(os.fsencode(data["socket_path"])) >= 104:
-        raise ConfigError("Use a shorter Client directory")
     if ssh:
         data.update(managed_ssh=ssh, server_socket=str(path.parent / "server.sock"))
     if ca_file:

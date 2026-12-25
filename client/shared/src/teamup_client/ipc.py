@@ -6,7 +6,7 @@ from os import PathLike
 from os.path import expanduser
 from pathlib import Path
 
-from ._local import LocalError, open_endpoint
+from ._local import LocalError, open_endpoint, require_socket_path
 from ._protocol import REQUEST_LIMIT, RESPONSE_LIMIT, decode_json, frame
 
 HANDOFF_REFUSAL_REASONS = frozenset(
@@ -77,6 +77,7 @@ def _encode(socket_path, binding_key, method, params, session):
         path = Path(socket_path)
         if not path.is_absolute():
             raise ValueError
+        require_socket_path(path)
         envelope = {
             "version": 1,
             "binding_key": binding_key,
@@ -88,6 +89,9 @@ def _encode(socket_path, binding_key, method, params, session):
         request = frame(envelope)
         if len(request) > REQUEST_LIMIT:
             raise ValueError
+    except LocalError as error:
+        # No Client can listen there, so callers handle it as an absent one.
+        raise ClientError("unavailable", str(error)) from None
     except (TypeError, ValueError, RecursionError):
         raise ClientError(
             "invalid_request", "Invalid IPC request or socket path"
