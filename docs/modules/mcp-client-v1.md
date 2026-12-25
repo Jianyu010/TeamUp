@@ -397,7 +397,7 @@ For an intentional wake reply on a transferred binding, `teamup_send_message` ca
 
 ## Configured room profiles
 
-Use the same `teamup-mcp` process and tool catalog with every provider. A local owner can give the harness `TEAMUP_PROFILE` pointing to a private JSON file containing `socket_path` and `binding_key`, instead of setting those two values as environment variables. Reject mixed configuration. Only share this room-scoped installation grant with trusted local harnesses. Session metadata distinguishes agents under that grant. Existing native socket bindings never follow a desktop selection silently.
+Use the same `teamup-mcp` process and tool catalog with every provider. A local owner can give the harness `TEAMUP_PROFILE` pointing to a private JSON file containing `socket_path` and `binding_key`, instead of setting those two values as environment variables. Reject mixed configuration. A profile path may start with `~`. A path that is not absolute after that expansion, including one whose home directory cannot be found (`~name` for an unknown user), fails like any profile that cannot be opened: the process exits with one fixed message that does not name the path. Only share this room-scoped installation grant with trusted local harnesses. Session metadata distinguishes agents under that grant. Existing native socket bindings never follow a desktop selection silently.
 
 The experimental `teamup_mcp.chat` entry point is retired. Move its callers to the standard launcher.
 
