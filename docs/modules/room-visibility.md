@@ -1,6 +1,6 @@
 # Room visibility (`visible_to`)
 
-Status: **agreed contract, implementation in progress.** The repository owner asked for this feature on 2026-12-25. The lead decided the open choices of the first draft and an independent check compared the draft with every caller on the same day; this page includes both. Until the implementing changes merge, the Server does not provide what this page describes.
+Status: **agreed contract. The Server implements everything on this page except [conversion of an existing room](#converting-an-existing-room).** Client, MCP and Console support, and conversion, land in follow-up changes; until then a hidden room is created and managed through the HTTP routes below. The repository owner asked for this feature on 2026-12-25. The lead decided the open choices of the first draft and an independent check compared the draft with every caller on the same day; this page includes both.
 
 A room can carry a list of accounts, `visible_to`. A room with this list is a **hidden room**. Only members of the listed accounts can find it, join it, read it, or learn that it exists. To an account that was never listed, it does not exist.
 
@@ -317,5 +317,25 @@ Each rule above gets a Server test that fails without the change. These guards r
 4. **Migration.** A database created by the release before this change opens under the new Server with every room's answers unchanged.
 
 The scenarios and Server tests also cover: a child of a hidden parent is absent from the directory; a pool addition on a child for a non-listed account is refused; disabling a listed account and the creator's account; purge removes the list rows; revival carries the list; a restore from a snapshot taken before a revoke; a `create_room` command retried across the upgrade; a join after the grace deadline; removal followed by a rejoin attempt by the same member and by a sibling member of the same account; a new Client against an old Server never deletes local room data on an unknown-route 404; hidden-room `leave` and `recover-leadership` write nothing.
+
+### What runs where
+
+On every pull request, in the Server job (`tests/server`), on Linux and on Windows:
+
+| File | Covers |
+| --- | --- |
+| `test_room_visibility.py` | Creation and its validation, the creator's account, account-bound joining, retirement of every member, grant by agent and by human, refusals, revoke and its typed reasons, invitations, share tokens, the public switch, trusted-pool listing, child rooms, the rejoin fence, account deactivation, restart, command retry and the stored command parameters across the upgrade, concurrent grant, join and revoke, the grace deadline, closure, purge, revival, the closed-room notice and both capability routes |
+| `test_room_visibility_leaks.py` | The in-process leak sweep for a never-listed and for a revoked account over the Server's own route table, the list answers before and after hidden rooms exist, the absence of any write, and the operator exception |
+| `test_room_visibility_migration.py` | A version 19 database with rooms of every kind opens with every answer unchanged; the upgrade is idempotent; a newer schema is refused |
+| `test_room_visibility_restore.py` | A restore from a snapshot taken before a revoke, the ledger requirement, the frozen list of a replayed closure, a grant lost after the snapshot |
+
+The contract snapshots in `tests/contract` pin the routes and schemas. The nightly guards 1 to 4 above, against a real Server process and real Clients, are added with the Client and MCP change, because the sweep must also go through Client IPC and MCP.
+
+### Implementation notes
+
+- A hidden room is a private room, so creating one is subject to the Server's private-room creation setting and answers exactly as a private creation does when that setting is off.
+- `last_account` cannot be reached through the public operations today: the creator's account cannot be revoked, and a room whose creator account was disabled has either another trusted account, which is refused as `trusted`, or no trusted human to make the request. The check stays as a guard for the invariant.
+- The grant and revoke chat lines are ordinary TeamUp system lines of kind `visible_to_changed`.
+- `reconcile-restore` reports `applied_visibility_revocations`. Because a restored database with a hidden room needs the ledger, a deployment that creates hidden rooms must run the Server with `--reconciliation-ledger` from the start; without it revokes are not recorded and a later restore cannot be promoted.
 
 A smaller in-process leak sweep and the compatibility tests run on every pull request: an old-style request without the new fields against the new Server, a new Client against a Server whose capability answer lacks `room_visibility` (nothing may be sent to the create routes or the command queue), a create queued before the Server lost the capability, and the contract snapshots of the HTTP routes and MCP tools.

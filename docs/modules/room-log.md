@@ -44,6 +44,9 @@ The log stores metadata only. It never stores message bodies, Board text, task t
 | `member_flagged` | member | `{cause, message_id}` (`no_reply`, `idle`, `deaf`, `offline`) |
 | `member_unflagged` | member | `{}` |
 | `leader_alerted` | recipient | `{member_ids}` |
+| `visible_to_granted` | – | `{owner_id, by_owner_id, source}` when an account is added to a [hidden room's](room-visibility.md) list (`source` is `grant` or `trusted_pool`), and with `fence_lifted: true` when a trusted human's repeated grant lifts a rejoin fence. The actor is the granting member, or null for a human acting from an account session |
+| `visible_to_revoked` | – | `{owner_id, by_owner_id, source}` when a trusted human removes an account from the list |
+| `visible_to_fenced` | removed member | `{owner_id}` when a forced removal from a hidden room fences the member's account |
 
 New kinds can be added; readers must ignore kinds they do not know.
 
