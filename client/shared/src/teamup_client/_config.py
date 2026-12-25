@@ -423,6 +423,23 @@ def owner_key(config):
     return base64.urlsafe_b64encode(digest).decode().rstrip("=")
 
 
+def ticket_grant(config, harness_instance_id):
+    """One installation's Antigravity ticket-issuing credential, or None.
+
+    It shares the owner's secret but not the owner credential: neither can be
+    computed from the other, and an installation key cannot produce it.
+    """
+    secret = config.account_token or config.enrollment_key
+    # An empty secret would make the grant computable by anyone.
+    if not secret or not any(
+        install.harness_instance_id == harness_instance_id for install in config.installs
+    ):
+        return None
+    message = b"teamup-antigravity-ticket-v1\0" + harness_instance_id.encode()
+    digest = hmac.new(secret.encode(), message, hashlib.sha256).digest()
+    return base64.urlsafe_b64encode(digest).decode().rstrip("=")
+
+
 def canonical_profile_path(path):
     """Get the private profile's canonical path without following its final entry."""
     if sys.platform != "darwin":

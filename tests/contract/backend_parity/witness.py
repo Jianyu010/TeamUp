@@ -43,19 +43,63 @@ ERRORS = {
     "teamup_core.collaboration": ("CollaborationError", CORE / "collaboration.py"),
     "teamup_client._config": ("ConfigError", CLIENT / "_config.py"),
 }
+# A rejection earns credit only while it leaves the frame that ran the operation.
+# Each entry names the class, its source, and for each method the local variable
+# that holds the operation name.
+OPERATIONS = {
+    "client": (
+        "teamup_client._coordinator",
+        "Coordinator",
+        CLIENT / "_coordinator.py",
+        {"execute": "method", "room_command": "method"},
+    ),
+    "server": (
+        "teamup_core.collaboration",
+        "Collaboration",
+        CORE / "collaboration.py",
+        {"submit_room_command": "kind"},
+    ),
+}
+# Every rejection a negative node must observe, all of them, each as
+# (code, operation, actor) or (code, operation, actor, (parameter, value)).
+# The actor is "client<n>" for the n-th distinct Client installation the node
+# launched, counted by its --config path so a restart keeps its number. The
+# number follows the order in which the fixture starts its Clients, not the
+# order of its names: `peers_for` starts alice, carol, bob. The actor is SERVER
+# for a rejection leaving the Server's own command entry, which identifies no
+# caller. The optional pair names one request parameter and its value, for a
+# node that also makes the same call where a rejection is only incidental.
+SERVER = "server"
 DENIALS = {
-    "identity_and_replay": {"member_identity_changed"},
-    "board_cas": {"forbidden"},
-    "task_serialization": {"conflict"},
-    "wake_and_invitations": {"binding_displaced", "forbidden"},
-    "secure_private": {"not_found"},
-    "private_denied": {"private_transport_unavailable"},
-    "migration": {"server_generation_changed"},
-    "crash_recovery": {
-        "command_blocked",
-        "command_outcome_unknown",
-        "board_changed",
+    "identity_and_replay": {("member_identity_changed", "send_message", "client1")},
+    # The publish racing the handoff may also be forbidden. Only the publish
+    # after the handoff must be, so the stale leader's own request is named.
+    "board_cas": {
+        ("forbidden", "publish_board", "client1", ("rules", "Stale leader")),
     },
+    # Only the changed-intent retry separates this node from the positive one,
+    # whose join and finish race may legally end in the same join conflict.
+    "task_serialization": {
+        ("conflict", "create_task", "client1"),
+        ("conflict", "join_task", "client3"),
+    },
+    "wake_and_invitations": {
+        ("forbidden", "join_room", "client2"),
+        ("binding_displaced", "list_rooms", "client2"),
+    },
+    "secure_private": {
+        ("not_found", "read_dm", "client2"),
+        ("not_found", "read_messages", "client2"),
+        ("not_found", "read_messages", "client3"),
+    },
+    # Both nodes refuse the private send. Only the negative one does so while
+    # the same Client finds the Server unreachable.
+    "private_denied": {
+        ("private_transport_unavailable", "send_dm", "client1"),
+        ("unavailable", "binding_status", "client1"),
+    },
+    "migration": {("server_generation_changed", "create_task", SERVER)},
+    "crash_recovery": {("command_outcome_unknown", "create_task", "client1")},
 }
 LAUNCHES = {
     "teamup_client.main",
@@ -73,8 +117,13 @@ def _real_instance(value, module, name, path):
     )
 
 
+def _label(denial):
+    # Name the bound parameter, never its value.
+    return "@".join((*denial[:3], *(part[0] for part in denial[3:])))
+
+
 @contextmanager
-def _trace(folder):
+def _trace(folder, actor=None):
     seen = set()
 
     def mark(label):
@@ -100,27 +149,48 @@ def _trace(folder):
             ):
                 mark(label)
 
-    def raised(code, offset, exc):
+    def unwound(code, offset, exc):
+        if code.co_name not in operations:
+            return
         spec = ERRORS.get(type(exc).__module__)
-        if not spec:
+        if not spec or not _real_instance(exc, type(exc).__module__, *spec):
             return
-        origin = Path(code.co_filename).resolve()
-        if not (origin.is_relative_to(CORE) or origin.is_relative_to(CLIENT)):
-            return
-        if not _real_instance(exc, type(exc).__module__, *spec):
-            return
-        reason = getattr(exc, "code", None)
-        if reason in denials:
-            mark(reason)
+        frame = sys._getframe(1)
+        receiver = frame.f_locals.get("self")
+        for origin, (module, name, path, names) in OPERATIONS.items():
+            if (
+                code.co_name in names
+                and Path(code.co_filename).resolve() == path
+                and _real_instance(receiver, module, name, path)
+                and getattr(getattr(type(receiver), code.co_name), "__code__", None)
+                is code
+            ):
+                found = (
+                    getattr(exc, "code", None),
+                    frame.f_locals.get(names[code.co_name]),
+                    actor,
+                )
+                # The Server entry counts only inside a Server process.
+                if (actor == SERVER) != (origin == "server"):
+                    continue
+                params = frame.f_locals.get("params")
+                # Only predefined labels leave the process.
+                for denial in denials:
+                    if denial[:3] == found and all(
+                        isinstance(params, dict) and params.get(key) == value
+                        for key, value in denial[3:]
+                    ):
+                        mark(_label(denial))
 
     methods = set().union(*(route[3] for route in ROUTES.values()))
+    operations = set().union(*(spec[3] for spec in OPERATIONS.values()))
     denials = set().union(*DENIALS.values())
     monitor = sys.monitoring
     slot = next(i for i in (3, 4, 2, 1, 0, 5) if monitor.get_tool(i) is None)
     monitor.use_tool_id(slot, "teamup-release")
     callbacks = {
         monitor.events.PY_START: start,
-        monitor.events.RAISE: raised,
+        monitor.events.PY_UNWIND: unwound,
     }
     try:
         for event, callback in callbacks.items():
@@ -135,9 +205,9 @@ def _trace(folder):
 
 
 def _launch():
-    folder, module = sys.argv[1:3]
-    del sys.argv[1:3]
-    with _trace(Path(folder)):
+    folder, actor, module = sys.argv[1:4]
+    del sys.argv[1:4]
+    with _trace(Path(folder), actor):
         runpy.run_module(module, run_name="__main__", alter_sys=True)
 
 
@@ -146,6 +216,7 @@ def observe(provider, case, function):
     with TemporaryDirectory() as directory:
         folder = Path(directory)
         original = subprocess.Popen.__init__
+        clients = []
 
         def capture(self, args, *rest, **kw):
             if (
@@ -155,7 +226,24 @@ def observe(provider, case, function):
                 and args[2] in LAUNCHES
             ):
                 bootstrap = f"import sys;sys.path.insert(0,{str(ROOT)!r});from tests.contract.backend_parity.witness import _launch;_launch()"
-                args = [args[0], "-c", bootstrap, directory, *args[2:]]
+                actor = SERVER
+                if args[2] == "teamup_client.main":
+                    options = [str(arg) for arg in args[3:]]
+                    # A launch that names no installation acts for none.
+                    actor = "client0"
+                    for at, option in enumerate(options):
+                        if option == "--config":
+                            named = options[at + 1 : at + 2]
+                        elif option.startswith("--config="):
+                            named = [option.partition("=")[2]]
+                        else:
+                            continue
+                        if named and named[0]:
+                            if named[0] not in clients:
+                                clients.append(named[0])
+                            actor = f"client{clients.index(named[0]) + 1}"
+                        break
+                args = [args[0], "-c", bootstrap, directory, actor, *args[2:]]
             original(self, args, *rest, **kw)
 
         with patch.object(subprocess.Popen, "__init__", capture), _trace(folder):
@@ -169,5 +257,9 @@ def _validate(provider, case, function, labels):
         raise AssertionError(
             f"Missing production execution {missing}, observed {labels}"
         )
-    if function == "test_negative" and not labels & DENIALS[case]:
-        raise AssertionError(f"No production rejection for {case}, observed {labels}")
+    if function == "test_negative":
+        absent = {_label(denial) for denial in DENIALS[case]} - labels
+        if absent:
+            raise AssertionError(
+                f"No production rejection {sorted(absent)} for {case}, observed {labels}"
+            )

@@ -3,10 +3,13 @@ import json
 import os
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 from contextlib import ExitStack, closing, nullcontext
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -15,6 +18,7 @@ from test_codex_wake import CodexDeveloper
 from test_loop import (
     _STALL_WATCH,
     ROOT,
+    Developer,
     _launch_env,
     client_is_ready,
     endpoint_snapshot,
@@ -23,7 +27,13 @@ from test_loop import (
 )
 from test_wake import harness_states
 
-from tests._env import minimal_env
+from tests._env import (
+    SOCKET_PATH_LIMIT,
+    assert_socket_path_fits,
+    minimal_env,
+    real_home_values,
+    short_socket_dir,
+)
 
 
 def test_database_readers_escape_uri_delimiters(tmp_path):
@@ -302,3 +312,67 @@ def test_stall_watch_dumps_once_then_cancels_a_late_ready_client(tmp_path):
     stderr = "".join(lines)
     assert "stall-watch armed: 1.0s" in stderr
     assert stderr.count("Timeout (") == 1
+
+
+@pytest.fixture
+def long_temporary_root(tmp_path, monkeypatch):
+    """Make the temporary root too long to hold a Unix socket, as a deep TMPDIR is (#440)."""
+    padding = max(8, SOCKET_PATH_LIMIT + 6 - len(os.fsencode(str(tmp_path))) - 1)
+    root = tmp_path / ("x" * padding)
+    root.mkdir()
+    for name in ("TMPDIR", "TEMP", "TMP"):
+        monkeypatch.setenv(name, str(root))
+    monkeypatch.setattr(tempfile, "tempdir", None)
+    assert Path(tempfile.gettempdir()).resolve() == root.resolve()
+    assert len(os.fsencode(str(root))) >= SOCKET_PATH_LIMIT
+    return root
+
+
+def test_a_socket_directory_stays_short_private_and_unique_under_a_long_temporary_root(
+    long_temporary_root,
+):
+    with short_socket_dir("tu-guard-") as first, short_socket_dir("tu-guard-") as second:
+        assert first != second
+        assert first.is_dir() and second.is_dir()
+        developer = Developer(first, "alice", 1)
+        # The deepest path a fixture puts below its directory.
+        deepest = first / "state" / ("f" * 24) / "client.sock"
+        assert_socket_path_fits(developer.socket_path)
+        assert_socket_path_fits(deepest)
+        if sys.platform != "win32":
+            for folder in (first, second):
+                assert stat.S_IMODE(folder.stat().st_mode) == 0o700
+                assert folder.stat().st_uid == os.getuid()
+                assert not folder.resolve().is_relative_to(long_temporary_root.resolve())
+                for home in real_home_values().values():
+                    real = Path(home).resolve()
+                    # A home that is a filesystem root contains every path; the helper exempts it too.
+                    assert real == Path(real.anchor) or not folder.resolve().is_relative_to(real)
+            deepest.parent.mkdir(parents=True)
+            with socket.socket(socket.AF_UNIX) as listener:
+                listener.bind(str(deepest))
+    assert not first.exists() and not second.exists()
+
+
+def test_a_socket_directory_is_removed_when_its_test_fails(long_temporary_root):
+    with pytest.raises(RuntimeError, match="fixture failed"), short_socket_dir() as directory:
+        (directory / "client.sock").touch()
+        raise RuntimeError("fixture failed")
+    assert not directory.exists()
+
+
+def test_a_fixture_socket_that_would_not_bind_is_named(long_temporary_root):
+    if sys.platform == "win32":
+        # The endpoint is a file that names a loopback port; no limit applies.
+        assert Developer(long_temporary_root, "alice", 1).socket_path.parent.is_dir()
+        return
+    with pytest.raises(AssertionError, match="short_socket_dir"):
+        Developer(long_temporary_root, "alice", 1)
+
+
+def test_the_zcode_bridge_fixture_runs_under_a_long_temporary_root(long_temporary_root):
+    from test_zcode_wake_merge import (
+        test_zcode_client_delivers_consecutive_mentions_by_platform as fake_bridge_scenario,
+    )
+
+    fake_bridge_scenario()

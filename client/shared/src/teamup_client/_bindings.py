@@ -25,7 +25,7 @@ from ._binding_types import (
     TransitionListener,
     WakeTarget,
 )
-from ._config import Binding, ConfigError, owner_key
+from ._config import Binding, ConfigError, owner_key, ticket_grant
 from ._console_data import ConsoleSession
 from ._notices import binding_scope
 from ._protocol import is_integer, is_string, is_uuid
@@ -188,6 +188,12 @@ class BindingManager:
         self._installs = {install.binding_key: install for install in config.installs}
         self._install_harnesses = {
             install.harness_instance_id for install in config.installs
+        }
+        # A grant issues Antigravity call tickets for its installation, nothing else.
+        self._ticket_grants = {
+            grant: install.harness_instance_id
+            for install in config.installs
+            if (grant := ticket_grant(config, install.harness_instance_id)) is not None
         }
         self.leases: dict[tuple[str, str], Lease] = {}
         self.sessions: dict[tuple[str, str], Session] = {}
@@ -488,6 +494,18 @@ class BindingManager:
 
     def install_harnesses(self) -> set[str]:
         return set(self._install_harnesses)
+
+    def ticket_installation(self, key: str) -> str | None:
+        """The installation a ticket grant may issue Antigravity tickets for."""
+        # Each comparison takes the same time whatever the key. Returning at the
+        # match shows only which installation an already valid grant belongs to;
+        # a key that matches nothing is compared against every grant.
+        if not isinstance(key, str) or not key.isascii():
+            return None  # A grant is ASCII; anything else matches none and cannot be encoded.
+        for grant, installation in self._ticket_grants.items():
+            if secrets.compare_digest(key.encode(), grant.encode()):
+                return installation
+        return None
 
     def static_identities(self) -> dict[tuple[str, str], str]:
         return dict.fromkeys(self._static.values(), "approved")
@@ -981,6 +999,10 @@ class BindingManager:
                 )
             return identity, None
         install = self._installs.get(key)
+        if install is None and self.ticket_installation(key) is not None:
+            raise ClientError(
+                "unauthorized", "This credential only issues Antigravity call tickets."
+            )
         if install is None:
             now = monotonic()
             if self._launcher_warning_until is None or now >= self._launcher_warning_until:

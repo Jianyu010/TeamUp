@@ -1569,7 +1569,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/room-invitations/accept":
             params = self._params(query)
             self._focused_room_scope(params)
-            body = self._action_body(required=False) or {}
+            # The body is optional: a request without one names no invitation.
+            named = int(self.headers.get("Content-Length", "0")) != 0
+            body = self._action_body(required=named) or {}
             fields = set(body)
             if (
                 not fields <= {"invitation_id", "invitation_token"}
@@ -1577,6 +1579,8 @@ class Handler(BaseHTTPRequestHandler):
                 or ("invitation_token" in body and not is_string(body["invitation_token"], 256))
             ):
                 raise ValueError
+            if body:
+                self._private()
             return self._reader.accept_room_invitation(
                 params["session"], params["room"], body
             )

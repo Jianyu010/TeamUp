@@ -2,15 +2,20 @@
 
 import argparse
 import asyncio
+import http.client
 import json
 import math
 import os
+import re
 import socket
 import sys
 import time
+import urllib.error
+import urllib.request
 from datetime import UTC, datetime
 from pathlib import Path
 
+from .agents import DEFAULT_BASE_URL, DEFAULT_MODEL, PROVIDER
 from .run import Failure
 from .scenarios import SCENARIOS, Scenario
 
@@ -81,6 +86,119 @@ def metrics_for(scenario: Scenario, run) -> list[dict]:
     return out
 
 
+# The refusal text is published in the result rows and the weekly-failure issue. A
+# relay may echo a credential in it: a prefixed key or a bearer token, in any letter
+# case, or any unbroken run of 32 or more key characters. A dot is a key character:
+# keys and tokens are often dotted, and a run cut at its dots would show the rest.
+KEY = r"A-Za-z0-9_\-+/=."
+KEY_SHAPED = re.compile(
+    rf"(?<![A-Za-z0-9])(?i:sk|pk|rk|ghp|gho|ghs)[-_][{KEY}]{{6,}}"
+    r"|\b(?i:Bearer)\s+\S+"
+    rf"|[{KEY}]{{32,}}"
+)
+BEARER = re.compile(r"\b(?i:Bearer)\s+(\S+)")
+
+# The relay's words on 2026-12-20, which do not have to repeat the model's name.
+DENIAL = re.compile(
+    r"not allowed to access model|can only access models", re.IGNORECASE
+)
+
+# What can join an id to a key. `=` is left out on the left so that `model=<id>`
+# counts, and a dot joins only when a key character follows or precedes it, so that
+# a sentence may end after the id.
+GLUE = r"A-Za-z0-9_\-+/"
+LEFT = rf"(?<![{GLUE}])(?<![{GLUE}]\.)"
+RIGHT = rf"(?![{GLUE}=]|\.[{GLUE}=])"
+
+
+def standalone(model: str) -> re.Pattern:
+    """`model` in any letter case where it stands as a token of its own, alone or
+    as opencode writes it, `csi-provider/<id>`. Glued to anything else that could be
+    a key, it may be part of one."""
+    return re.compile(
+        rf"{LEFT}((?:{re.escape(PROVIDER)}/)?{re.escape(model)}){RIGHT}",
+        re.IGNORECASE,
+    )
+
+
+def names(model: str) -> re.Pattern:
+    """Whether a text names `model`: standalone, or behind one name-like path segment
+    such as `csi-provider/<id>` or `models/<id>`.
+
+    This only decides that a 400 or 404 is about the model. It spares nothing from
+    redaction, so a wrong yes costs a refusal report whose text is still redacted.
+    """
+    return re.compile(
+        rf"{LEFT}(?:[A-Za-z][A-Za-z0-9_.\-]{{0,31}}/)?{re.escape(model)}{RIGHT}",
+        re.IGNORECASE,
+    )
+
+
+def redacted(text: str, *, keep: str) -> str:
+    """`text` without key-shaped runs.
+
+    Redaction comes first: a key is replaced whole even when it contains `keep`, the
+    model id. The id is public and survives only where it stands as its own token.
+    Behind any path prefix but the provider's own it is not spared, since the prefix
+    could be part of a key.
+    """
+    if not keep:
+        return KEY_SHAPED.sub("<redacted>", text)
+    exactly = standalone(keep)
+    # A bearer token goes whole, whatever delimiters it holds, unless it is the id.
+    text = BEARER.sub(
+        lambda found: found[0] if exactly.fullmatch(found[1]) else "<redacted>", text
+    )
+    # With one capturing group, the odd pieces are the standalone occurrences.
+    return "".join(
+        piece if index % 2 else KEY_SHAPED.sub("<redacted>", piece)
+        for index, piece in enumerate(exactly.split(text))
+    )
+
+
+def relay_refusal(model: str, base_url: str) -> str | None:
+    """Why the relay denies access to `model`, or None when it does not say so.
+
+    Only an access denial counts: 401 or 403, or a 400 or 404 whose message names the
+    model or uses the relay's own words for a key that may not use it. A rate limit, any other 4xx, a 5xx and an unreachable or broken relay are
+    left to the scenarios, so this check cannot turn a working week red.
+    """
+    body = {
+        "model": model,
+        "max_tokens": 1,
+        "messages": [{"role": "user", "content": "ping"}],
+    }
+    # The agents reach the relay directly, so an ambient proxy must not answer for it.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        request = urllib.request.Request(
+            f"{base_url.rstrip('/')}/chat/completions",
+            json.dumps(body).encode(),
+            {"Content-Type": "application/json"},
+        )
+        with opener.open(request, timeout=60):
+            return None
+    except urllib.error.HTTPError as error:
+        with error:
+            if error.code not in (400, 401, 403, 404):
+                return None
+            try:
+                text = error.read(4096).decode(errors="replace")
+            except (OSError, http.client.HTTPException):
+                return None
+        try:
+            reason = json.loads(text)["error"]["message"]
+        except (ValueError, KeyError, TypeError):
+            reason = text
+        reason = " ".join(str(reason).split())
+        named = names(model).search(reason) or DENIAL.search(reason)
+        if error.code in (400, 404) and not named:
+            return None
+        return f"HTTP {error.code}: {redacted(reason, keep=model)[:400]}"
+    except (OSError, ValueError, http.client.HTTPException):
+        return None
+
+
 async def run_one(scenario: Scenario, options: dict) -> dict:
     started = time.time()
     row = {"id": scenario.id, "title": scenario.title, "status": "pass", "detail": ""}
@@ -115,8 +233,8 @@ async def suite(args) -> bool:
         "dry_run": args.dry_run,
         "max_turns": args.max_turns,
         "max_seconds": 180 if args.dry_run else 0,
-        "model": os.environ.get("TEAMUP_AGENT_MODEL", "DeepSeek-V4.1-Flash-1017"),
-        "base_url": os.environ.get("TEAMUP_LLM_BASE_URL", "http://127.0.0.1:18081/v1"),
+        "model": os.environ.get("TEAMUP_AGENT_MODEL", DEFAULT_MODEL),
+        "base_url": os.environ.get("TEAMUP_LLM_BASE_URL", DEFAULT_BASE_URL),
         "turn_timeout": 240,
         "settle": 1 if args.dry_run else 8,
         "transcripts": str(results / "weekly/transcripts"),
@@ -155,6 +273,26 @@ async def suite(args) -> bool:
         partial.replace(args.out)
 
     write()
+    refusal = None
+    if not args.dry_run and not all(scenario.skip for scenario in chosen):
+        refusal = await asyncio.to_thread(
+            relay_refusal, options["model"], options["base_url"]
+        )
+    if refusal:
+        # No agent can take a turn, so every scenario would fail on its first judgment
+        # with a detail that hides the cause. Report the cause once per scenario instead.
+        detail = (
+            f"model preflight: the relay refused model {options['model']!r} ({refusal})"
+        )
+        print(f"::error::{detail}", flush=True)
+        for scenario in chosen:
+            row = {"id": scenario.id, "title": scenario.title, "duration_s": 0.0}
+            if scenario.skip:
+                rows.append(row | {"status": "skip", "detail": scenario.skip})
+            else:
+                rows.append(row | {"status": "error", "detail": detail})
+        write()
+        return not any(row["status"] in ("fail", "error") for row in rows)
     try:
         await scenarios(chosen, options, rows, metrics, started, write)
     finally:
