@@ -2417,6 +2417,26 @@ def _sqlite_busy(error: sqlite3.Error) -> bool:
     )
 
 
+def _open_refusal(error: BaseException) -> str | None:
+    """The category for a SQLite failure of the first open, or ``None`` for any other error.
+
+    The contract is "A database file that cannot be read" in server-backup.md.
+    """
+    if not isinstance(error, sqlite3.Error):
+        return None
+    if _sqlite_busy(error):
+        return "database_busy"
+    unreadable = (
+        sqlite3.SQLITE_NOTADB,
+        sqlite3.SQLITE_CORRUPT,
+        sqlite3.SQLITE_CANTOPEN,
+        sqlite3.SQLITE_IOERR,
+    )
+    if getattr(error, "sqlite_errorcode", 0) & 0xFF in unreadable:
+        return "database_unreadable"
+    return None
+
+
 class Collaboration:
     """Public operations and post-commit inbox subscriptions.
 
@@ -2468,13 +2488,17 @@ class Collaboration:
                 storage_guard=storage_guard,
                 allow_create=allow_create,
             )
-        except BaseException:
+        except BaseException as error:
             storage = getattr(self, "_storage", None)
             if storage is not None:
                 self._storage = None
                 self._storage_closed = True
                 storage.close()
-            raise
+            refusal = _open_refusal(error)
+            if refusal is None:
+                raise
+            prefix = "private_path_" if storage_guard is not None else ""
+            raise CollaborationError(prefix + refusal) from error
 
     def _initialize(
         self,
@@ -2652,6 +2676,11 @@ class Collaboration:
                 if wal.exists() and wal.stat().st_size:
                     raise CollaborationError("database_uninitialized_with_wal")
                 raise CollaborationError("private_path_database_uninitialized")
+        if self._db_path.exists() and not self._db_path.is_file():
+            # A directory here fails the create below with an error that depends
+            # on the platform and names the path.
+            prefix = "private_path_" if self._storage is not None else ""
+            raise CollaborationError(f"{prefix}database_unreadable")
         with suppress(FileExistsError):
             os.close(
                 os.open(self._db_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
