@@ -1173,6 +1173,8 @@ MISREAD = [
     # The word itself may be split.
     ("|", "pyt\\\nest te\\\nsts/a\\\n#b", 13, "a `#` that continues the word"),
     ("|", "py''test tests/a\\\n#b", 11, "a `#` that continues the word"),
+    (">-", "echo x # c\n\necho PYTEST_ADDOPTS=-x >> $GITHUB_ENV", 11,
+     "an empty or deeper line in a folded block"),
     ("|", "$RUNNER tests/a\\\n#b", 11, "a `#` that continues the word"),
 ]
 
@@ -1189,6 +1191,7 @@ def test_a_line_break_the_check_would_misread_is_an_error(tmp_path, block, scrip
 @pytest.mark.parametrize(("block", "script", "line", "problem"), MISREAD)
 def test_the_same_line_break_is_fine_where_no_test_can_run(tmp_path, block, script, line, problem):
     plain = re.sub(r"tests/|te\\\nsts/", "docs/", script)
+    plain = plain.replace("PYTEST_ADDOPTS", "OTHER")
     plain = re.sub("pytest|pyt\\\\\nest|py''test", "ls", plain)
     other = _job(plain).replace("run: |", f"run: {block}") + "      - run: pytest tests/a\n"
     assert _problems(tmp_path, ABC, other) == _unrun(ABC[1:])

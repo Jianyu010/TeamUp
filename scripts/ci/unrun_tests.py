@@ -58,8 +58,8 @@ _JOB = re.compile(r"^  (?=[\w-]+:\s*$)", re.MULTILINE)
 _STEP = re.compile(r"^\s*- (?=[\w-]+:)", re.MULTILINE)
 # A key whose value is a block: the blanks and dashes before it, and the block's kind.
 _BLOCK = re.compile(r"((?:\s|- )*)[^\s-].*?:\s+([|>])([-+\d]*)\s*")
-# A block without any of these runs no test file, whatever else it does.
-_TESTS = re.compile(r"pytest|--test|tests/")
+# A block without any of these runs no test file and sets no option of a later pytest.
+_TESTS = re.compile(r"pytest|PYTEST_ADDOPTS|--test|tests/")
 # Stands around the reason a script cannot be read, inside that script; no workflow has it.
 _DOUBT = "\0"
 _NEVER = re.compile(r"^\s*if:\s*(?:\$\{\{\s*)?false(?:\s*\}\})?\s*$", re.MULTILINE)
