@@ -551,6 +551,12 @@ class World:
         working = {place.by(token) for token in in_use} - {None, held} - place.retired
         if working:  # Another owner's member: this account may not cut the agent off from it.
             await self.unchanged("not_found")
+            if session.pending_bind and session.pending_bind[1] in place.ended:
+                # Its next call reports that its last connection was taken over, as it did before.
+                with pytest.raises(ClientError) as refused:
+                    await self.manager.register(session, PROFILE)
+                assert refused.value.code == "binding_displaced"
+                return None
             if reconnect and held is not None:  # A refused connection does not end it either.
                 with suppress(ClientError):
                     await self.manager.connect_binding(
@@ -664,8 +670,11 @@ def test_every_state_has_the_same_way_back(tmp_path, monkeypatch):
     # Moved by mistake: two Servers took the same credential, each for a member of its own.
     (("register", "lost"), ("configure", "else"), ("moved", "a"), ("register", "answered"),
      ("configure", "a")),
+    # The unanswered connection was taken over, and the older credential works again.
+    (("connect", "lost"), ("displaced",), ("configure", "key"), ("register", "answered"),
+     ("configure", "a")),
 ], ids=["released_twice", "two_accounts", "ended_bind", "retired_bind", "retired_elsewhere",
-        "two_servers"])
+        "two_servers", "taken_over"])
 def test_states_further_away(tmp_path, monkeypatch, events):
     async def body(world):
         await world.manager.resolve(IDENTITY, INSTALL, {"kind": "codex", "id": IDENTITY[1]})
