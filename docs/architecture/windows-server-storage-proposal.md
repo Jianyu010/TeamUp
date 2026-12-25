@@ -229,24 +229,33 @@ protection.
   other root is not known to be one that cannot be renamed, so it is held to
   the full ancestor rule, add and delete rights included. Some of these are an
   ordinary folder under another name, which a holder of delete can rename: a
-  letter made with `subst`, a letter mapped to a network share, and a share
+  letter made with `subst` for a folder, a letter mapped to a network share, and a share
   root such as `\\server\share\`. Others may be a volume written in a form
   that is not looked up: a root in the `\\?\` form, and the root of a path with
   no drive letter, such as `\TeamUp\teamup.sqlite3`. And a local volume that is
   not registered with the Windows Mount Manager, as some disk drivers create,
-  has a letter but no volume name, and gets the stricter rule too: this is a
-  known limit. The stricter rule refuses the default entries of a system
+  has a letter but no volume name, and gets the stricter rule or is refused:
+  this is a known limit, and was not tested. A `subst` letter for the root of
+  a volume, such as `N:\`, is that root, and Windows reports the volume for
+  it, so the rule for a volume applies. The stricter rule refuses the default entries of a system
   drive, so a path must name its drive letter in the plain form to be accepted
   there.
-- **When Windows cannot answer.** The errors `ERROR_INVALID_FUNCTION` (1),
-  `ERROR_NOT_SUPPORTED` (50), `ERROR_INVALID_PARAMETER` (87) and
-  `ERROR_NOT_A_REPARSE_POINT` (4390) mean that the root is not a mount point,
-  and the full ancestor rule applies. Any other error means that the question
-  was not answered. The path is then refused as `private_path_acl_unavailable`
-  for that root, as when its DACL cannot be read, and no account is blamed.
-  The effect is also the same as for an unreadable DACL: a command or a start
-  is refused, and a serving Server treats it as a failed storage check, which
-  stays final until restart.
+- **When Windows cannot answer.** Only `ERROR_INVALID_PARAMETER` (87) means
+  that the root is not a mount point, and the full ancestor rule applies. Any
+  other error means that the question was not answered, for example
+  `ERROR_FILE_NOT_FOUND` (2) for a letter that is not in use. The path is then
+  refused as `private_path_acl_unavailable` for that root, as when its DACL
+  cannot be read, and no account is blamed. The effect is also the same as for
+  an unreadable DACL: a command or a start is refused, and a serving Server
+  treats it as a failed storage check, which stays final until restart.
+- **What was observed** on Windows Server 2025 (10.0.26100), elevated and with
+  a filtered token: the call returns a volume for NTFS, ReFS, Dev Drive and
+  FAT32 volumes on a drive letter, and for a `subst` of a volume root. It
+  fails with 87 for a `subst` of a folder or share, a mapped letter and a
+  share. The default roots of NTFS, ReFS and Dev Drive volumes pass the rule
+  above. A FAT32 root has no DACL and is refused as
+  `private_path_acl_unavailable`. The Microsoft documentation lists no error
+  codes for this call, so other releases may differ; an unlisted code refuses.
 - **Everything else is as for an ancestor.** The same trusted accounts, each
   entry judged alone, a conditional grant counted as a grant, deny entries
   ignored, an unknown entry type refused, and an inherit-only entry counted
@@ -282,8 +291,9 @@ the owner. The operator's remedies, safest first:
    entry, last and with care. `icacls D:\ /remove:g *<SID>` takes away every
    grant of that account on the root, and the change reaches existing files
    and folders that inherit from it, so other programs on the drive can lose
-   access. When it was the only entry, as with `Everyone` full control, an
-   empty DACL is left and nobody can open the drive. So trusted access is
+   access. When it is the only entry, as with `Everyone` full control,
+   `icacls` refuses to remove it, because nobody could open the drive
+   afterwards. So trusted access is
    granted first: full control for `SYSTEM` and `Administrators`, and read and
    execute for the account the Server runs as, which has to read the owner and
    entries of the root and does not hold the rights of `Administrators` when it

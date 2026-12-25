@@ -31,12 +31,12 @@ This section states only how backup, restore and migration fit that policy.
   "delete subfolders and files", "change permissions" or "take ownership" on
   it. Other accounts may add folders to a drive root, as Windows allows by
   default. This applies to a drive letter that names a local volume; a
-  `subst` letter, a mapped network drive or a `\\server\share` path is held to
+  `subst` letter for a folder, a mapped network drive or a `\\server\share` path is held to
   the stricter rule for a parent folder. So is a path without a drive letter,
   such as `\TeamUp`, or in the `\\?\` form: write the path in full, starting
   with the drive letter. A local volume that is not registered with the
   Windows Mount Manager, as some disk drivers create, is held to the stricter
-  rule too.
+  rule or refused.
   **Upgrade note:** earlier versions never looked at the drive root. A Server
   whose folder is on a drive that fails this rule, for example a root owned
   by `NETWORK SERVICE`, now refuses to start with `private_path_acl_unsafe`;
@@ -57,8 +57,8 @@ This section states only how backup, restore and migration fit that policy.
      refused and you cannot move the folder. Removing it takes away every
      grant that account has on the root, also from existing files and folders
      that inherit it, so other programs on the drive can lose access. If it is
-     the only entry, such as Everyone with full control, nobody can open the
-     drive afterwards. So grant trusted access first, from an elevated prompt,
+     the only entry, such as Everyone with full control, `icacls` refuses to
+     remove it, because nobody could open the drive afterwards. So grant trusted access first, from an elevated prompt,
      and stop if a command fails:
      `icacls D:\ /grant "*S-1-5-18:(OI)(CI)F"` (SYSTEM),
      `icacls D:\ /grant "*S-1-5-32-544:(OI)(CI)F"` (Administrators), and
