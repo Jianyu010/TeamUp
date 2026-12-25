@@ -17,7 +17,15 @@ import pytest
 
 from tests.scenarios._binding_handoff import Installation
 from tests.scenarios._scenario_browser import account_cli
-from tests.scenarios._stack import Api, Server, allow, new_secret, wait_for
+from tests.scenarios._stack import (
+    Api,
+    Developer,
+    Server,
+    allow,
+    new_secret,
+    tool,
+    wait_for,
+)
 from tests.system.test_rejected_session_member import account_stack
 
 
@@ -554,3 +562,30 @@ def test_a_member_retired_while_its_session_is_withheld_is_archived(ws, relays, 
     run(after_a_restart)
     client.power_off()
     sent_none_of(relay, credentials)
+
+
+def test_a_binding_of_another_account_that_nobody_pinned_still_answers(ws):
+    """The Server refuses this account's request to pin it with 409, not the credential."""
+    server = Server(ws, {}).start()
+    first, second = (account_token(server, f"owner854{name}") for name in ("p", "q"))
+    client = Developer(ws, "static", server, credentials=False)
+    configure(client, account_token=first)
+    binding = client.bindings[0]
+    with closing(Api(server.url, trust_env=False)) as api:
+        member = api.call("POST", "/v1/members", second, json={
+            "name": "Theirs", "description": "Works.", "member_token": binding["member_token"],
+            "harness_instance_id": binding["harness_instance_id"],
+            "session_key": binding["session_key"],
+        })["member_id"]
+
+    async def answers():
+        async with client.agent() as agent:
+            for _ in range(2):
+                status = await tool(agent, "binding_status")
+                assert status["state"] == "bound"
+                assert status["bound_member"]["member_id"] == member
+                assert (await tool(agent, "list_rooms"))["rooms"] == []
+
+    client.start()  # On Windows this waits for the status to answer.
+    run(answers)
+    client.stop()

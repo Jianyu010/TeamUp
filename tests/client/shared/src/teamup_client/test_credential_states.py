@@ -186,6 +186,7 @@ class Network:
             return {
                 "member_id": member, "owner_id": row[4], "binding_epoch": row[2],
                 "wake_connected": row[0] is not None, "role_description": "Agent",
+                "binding_pinned": None,  # As from before pins, so each check asks to record it.
             }
 
         if path == "/members/me":
@@ -552,10 +553,11 @@ class World:
         if working:  # Another owner's member: this account may not cut the agent off from it.
             await self.unchanged("not_found")
             if session.pending_bind and session.pending_bind[1] in place.ended:
-                # Its next call reports that its last connection was taken over, as it did before.
-                with pytest.raises(ClientError) as refused:
-                    await self.manager.register(session, PROFILE)
-                assert refused.value.code == "binding_displaced"
+                # Its next call finds that its last connection has ended, as before the release.
+                if place.ended[session.pending_bind[1]][2] == "displaced":
+                    with pytest.raises(ClientError) as refused:
+                        await self.manager.register(session, PROFILE)
+                    assert refused.value.code == "binding_displaced"
                 return None
             if reconnect and held is not None:  # A refused connection does not end it either.
                 with suppress(ClientError):
@@ -673,8 +675,11 @@ def test_every_state_has_the_same_way_back(tmp_path, monkeypatch):
     # The unanswered connection was taken over, and the older credential works again.
     (("connect", "lost"), ("displaced",), ("configure", "key"), ("register", "answered"),
      ("configure", "a")),
+    # The same, but the owner had released it, and the answer to that was lost.
+    (("connect", "lost"), ("release", "lost"), ("configure", "key"), ("register", "answered"),
+     ("configure", "a")),
 ], ids=["released_twice", "two_accounts", "ended_bind", "retired_bind", "retired_elsewhere",
-        "two_servers", "taken_over"])
+        "two_servers", "taken_over", "released_unanswered"])
 def test_states_further_away(tmp_path, monkeypatch, events):
     async def body(world):
         await world.manager.resolve(IDENTITY, INSTALL, {"kind": "codex", "id": IDENTITY[1]})

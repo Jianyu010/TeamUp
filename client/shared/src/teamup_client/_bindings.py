@@ -1051,7 +1051,9 @@ class BindingManager:
                     member_auth=False,
                 )
             except ClientError as exc:
-                if exc.code != "unauthorized":
+                # The Server has just accepted the credential. A refusal here means that the
+                # member belongs to another account, which alone can pin it.
+                if exc.code not in {"unauthorized", "conflict", "member_retired"}:
                     raise
         if session.reconcile_hold:
             session.reconcile_hold = False
