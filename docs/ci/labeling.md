@@ -178,12 +178,14 @@ The `gate/*` labels correspond to layer 2 and 3 checks. Each failure has one lab
 | `gate/dependencies-failed` | `2 · Dependencies` (lockfile consistency) |
 | `gate/contract-failed` | `3 · Contract` |
 | `gate/install-failed` | `3 · Install` |
+| `gate/linux-st-console-failed` | `3 · Linux ST · Console` |
 | `gate/linux-st-cross-failed` | `3 · Linux ST · 跨组件` |
 | `gate/windows-ut-server-members-failed` | `3 · Windows UT · Server Members` |
 | `gate/windows-ut-server-failed` | `3 · Windows UT · Server` |
 | `gate/windows-ut-client-failed` | `3 · Windows UT · Client` |
 | `gate/windows-ut-failed` | `3 · Windows UT` |
 | `gate/windows-st-failed` | `3 · Windows ST` |
+| `gate/windows-st-console-failed` | `3 · Windows ST · Console` |
 | `gate/windows-st-cross-failed` | `3 · Windows ST · 跨组件` |
 | `gate/windows-contract-failed` | `3 · Windows Contract` |
 | `gate/windows-install-failed` | `3 · Windows Install` |
@@ -259,12 +261,14 @@ Use the label names, colors, and descriptions in this table. Run `python3 -m scr
 | gate/dependencies-failed | E99695 | Lockfile disagrees with dependency declarations |
 | gate/contract-failed | E99695 | Contract tests failed |
 | gate/install-failed | E99695 | Install smoke tests failed |
+| gate/linux-st-console-failed | E99695 | Console system tests failed |
 | gate/linux-st-cross-failed | E99695 | Cross-component system tests failed |
 | gate/windows-ut-server-members-failed | E99695 | Windows Server member unit tests failed |
 | gate/windows-ut-server-failed | E99695 | Windows Server unit tests failed |
 | gate/windows-ut-client-failed | E99695 | Windows Client unit tests failed |
 | gate/windows-ut-failed | E99695 | Windows CI script tests failed |
 | gate/windows-st-failed | E99695 | Windows system tests failed |
+| gate/windows-st-console-failed | E99695 | Windows Console system tests failed |
 | gate/windows-st-cross-failed | E99695 | Windows cross-component system tests failed |
 | gate/windows-contract-failed | E99695 | Windows contract tests failed |
 | gate/windows-install-failed | E99695 | Windows install smoke tests failed |

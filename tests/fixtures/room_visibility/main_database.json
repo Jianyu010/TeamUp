@@ -1,0 +1,702 @@
+{
+ "answers": {
+  "alice": {
+   "archived": {
+    "next_after": null,
+    "rooms": [
+     {
+      "archive_reason": "goal_reached",
+      "archived_at": "2026-12-13T13:00:00Z",
+      "name": "Old deal",
+      "production_expires_at": "2026-12-14T13:00:00Z",
+      "revivable": false,
+      "room_id": "fbf2bc54-7f94-4e04-896e-b089297e21fb",
+      "visibility": "private"
+     }
+    ]
+   },
+   "child:children": {
+    "next_after": null,
+    "rooms": []
+   },
+   "child:detail": {
+    "created_at": "2026-12-13T12:00:00Z",
+    "current_board_version": 1,
+    "expires_at": "2026-12-13T17:00:00Z",
+    "history_policy": "retained",
+    "member_count": 1,
+    "name": "Side table",
+    "parent_room_id": "605a1dfa-6c35-43d5-94c8-50464795b888",
+    "room_id": "29c6e2b1-3649-4cb5-a592-a2a8ae0385ab",
+    "visibility": "public"
+   },
+   "child:messages": {
+    "messages": [
+     {
+      "client_message_id": "child-1",
+      "created_at": "2026-12-13T12:00:00Z",
+      "mention_member_id": null,
+      "message_id": 6,
+      "room_id": "29c6e2b1-3649-4cb5-a592-a2a8ae0385ab",
+      "sender_member_id": "db8dc675-10be-40e4-8925-71ad4f018b69",
+      "text": "Focused work"
+     }
+    ]
+   },
+   "closed:children": {
+    "next_after": null,
+    "rooms": []
+   },
+   "closed:detail": {
+    "archive_reason": "goal_reached",
+    "archived_at": "2026-12-13T13:00:00Z",
+    "current_board_version": 1,
+    "history_policy": "since_joining",
+    "member_count": 1,
+    "name": "Old deal",
+    "room_id": "fbf2bc54-7f94-4e04-896e-b089297e21fb",
+    "visibility": "private"
+   },
+   "closed:messages": {
+    "messages": [
+     {
+      "client_message_id": "closed-1",
+      "created_at": "2026-12-13T12:00:00Z",
+      "mention_member_id": null,
+      "message_id": 7,
+      "room_id": "fbf2bc54-7f94-4e04-896e-b089297e21fb",
+      "sender_member_id": "db8dc675-10be-40e4-8925-71ad4f018b69",
+      "text": "Done"
+     }
+    ]
+   },
+   "directory": {
+    "next_after": null,
+    "rooms": [
+     {
+      "history_policy": "retained",
+      "name": "Side table",
+      "room_id": "29c6e2b1-3649-4cb5-a592-a2a8ae0385ab",
+      "visibility": "public"
+     },
+     {
+      "history_policy": "since_joining",
+      "name": "Board room",
+      "room_id": "4d232c5d-2c93-4b07-a44c-c4af277943e0",
+      "visibility": "private"
+     },
+     {
+      "history_policy": "retained",
+      "name": "Town square",
+      "room_id": "605a1dfa-6c35-43d5-94c8-50464795b888",
+      "visibility": "public"
+     }
+    ]
+   },
+   "invitations": {
+    "invitations": []
+   },
+   "private:children": {
+    "next_after": null,
+    "rooms": []
+   },
+   "private:detail": {
+    "current_board_version": 1,
+    "history_policy": "since_joining",
+    "member_count": 2,
+    "name": "Board room",
+    "room_id": "4d232c5d-2c93-4b07-a44c-c4af277943e0",
+    "visibility": "private"
+   },
+   "private:messages": {
+    "messages": [
+     {
+      "client_message_id": "priv-1",
+      "created_at": "2026-12-13T12:00:00Z",
+      "mention_member_id": null,
+      "message_id": 4,
+      "room_id": "4d232c5d-2c93-4b07-a44c-c4af277943e0",
+      "sender_member_id": "db8dc675-10be-40e4-8925-71ad4f018b69",
+      "text": "Quarterly numbers"
+     }
+    ]
+   },
+   "public:children": {
+    "next_after": null,
+    "rooms": [
+     {
+      "created_at": "2026-12-13T12:00:00Z",
+      "expires_at": "2026-12-13T17:00:00Z",
+      "history_policy": "retained",
+      "name": "Side table",
+      "parent_room_id": "605a1dfa-6c35-43d5-94c8-50464795b888",
+      "room_id": "29c6e2b1-3649-4cb5-a592-a2a8ae0385ab",
+      "visibility": "public"
+     }
+    ]
+   },
+   "public:detail": {
+    "current_board_version": 1,
+    "history_policy": "retained",
+    "member_count": 3,
+    "name": "Town square",
+    "room_id": "605a1dfa-6c35-43d5-94c8-50464795b888",
+    "visibility": "public"
+   },
+   "public:messages": {
+    "messages": [
+     {
+      "client_message_id": "pub-1",
+      "created_at": "2026-12-13T12:00:00Z",
+      "mention_member_id": null,
+      "message_id": 1,
+      "room_id": "605a1dfa-6c35-43d5-94c8-50464795b888",
+      "sender_member_id": "db8dc675-10be-40e4-8925-71ad4f018b69",
+      "text": "Hello everyone"
+     },
+     {
+      "client_message_id": "pub-2",
+      "created_at": "2026-12-13T12:00:00Z",
+      "mention_member_id": null,
+      "message_id": 2,
+      "room_id": "605a1dfa-6c35-43d5-94c8-50464795b888",
+      "sender_member_id": "805712ef-ea65-4bd2-b2b9-688a83e71ba9",
+      "text": "Hello from a member without an account"
+     }
+    ]
+   },
+   "rooms": [
+    {
+     "acked_board_version": 1,
+     "arrival_readable": true,
+     "can_invite": true,
+     "can_remove_members": true,
+     "created_at": "2026-12-13T12:00:00Z",
+     "current_board_version": 1,
+     "expires_at": "2026-12-13T17:00:00Z",
+     "latest_message_id": 6,
+     "leader_member_id": "db8dc675-10be-40e4-8925-71ad4f018b69",
+     "leadership": {
+      "acting_member_id": "db8dc675-10be-40e4-8925-71ad4f018b69",
+      "deputy": null,
+      "emergency_deputy": null,
+      "leader": {
+       "available": false,
+       "description": "alice role",
+       "member_id": "db8dc675-10be-40e4-8925-71ad4f018b69",
+       "role_description": "Alice"
+      },
+      "leadership_epoch": 1
+     },
+     "leadership_epoch": 1,
+     "membership_id": "ed5133a95694414384d91356013a9768",
+     "name": "Side table",
+     "parent_room_id": "605a1dfa-6c35-43d5-94c8-50464795b888",
+     "room_id": "29c6e2b1-3649-4cb5-a592-a2a8ae0385ab"
+    },
+    {
+     "acked_board_version": 1,
+     "arrival_readable": true,
+     "can_invite": true,
+     "can_remove_members": true,
+     "current_board_version": 1,
+     "latest_message_id": 4,
+     "leader_member_id": "db8dc675-10be-40e4-8925-71ad4f018b69",
+     "leadership": {
+      "acting_member_id": "db8dc675-10be-40e4-8925-71ad4f018b69",
+      "deputy": null,
+      "emergency_deputy": null,
+      "leader": {
+       "available": false,
+       "description": "alice role",
+       "member_id": "db8dc675-10be-40e4-8925-71ad4f018b69",
+       "role_description": "Alice"
+      },
+      "leadership_epoch": 1
+     },
+     "leadership_epoch": 1,
+     "membership_id": "7d913b76800f4974bf55a769fb527043",
+     "name": "Board room",
+     "room_id": "4d232c5d-2c93-4b07-a44c-c4af277943e0"
+    },
+    {
+     "acked_board_version": 1,
+     "arrival_readable": true,
+     "can_invite": true,
+     "can_remove_members": true,
+     "current_board_version": 1,
+     "latest_message_id": 2,
+     "leader_member_id": "db8dc675-10be-40e4-8925-71ad4f018b69",
+     "leadership": {
+      "acting_member_id": "db8dc675-10be-40e4-8925-71ad4f018b69",
+      "deputy": null,
+      "emergency_deputy": null,
+      "leader": {
+       "available": false,
+       "description": "alice role",
+       "member_id": "db8dc675-10be-40e4-8925-71ad4f018b69",
+       "role_description": "Alice"
+      },
+      "leadership_epoch": 1
+     },
+     "leadership_epoch": 1,
+     "membership_id": "93beee2a97f74515ba9a4ddedb63cf3d",
+     "name": "Town square",
+     "room_id": "605a1dfa-6c35-43d5-94c8-50464795b888"
+    }
+   ]
+  },
+  "bobby": {
+   "archived": {
+    "next_after": null,
+    "rooms": []
+   },
+   "child:children": [
+    "error",
+    "not_found",
+    null
+   ],
+   "child:detail": [
+    "error",
+    "not_found",
+    null
+   ],
+   "child:messages": [
+    "error",
+    "not_found",
+    null
+   ],
+   "closed:children": [
+    "error",
+    "not_found",
+    null
+   ],
+   "closed:detail": [
+    "error",
+    "not_found",
+    null
+   ],
+   "closed:messages": [
+    "error",
+    "not_found",
+    null
+   ],
+   "directory": {
+    "next_after": null,
+    "rooms": [
+     {
+      "history_policy": "retained",
+      "name": "Side table",
+      "room_id": "29c6e2b1-3649-4cb5-a592-a2a8ae0385ab",
+      "visibility": "public"
+     },
+     {
+      "history_policy": "since_joining",
+      "name": "Board room",
+      "room_id": "4d232c5d-2c93-4b07-a44c-c4af277943e0",
+      "visibility": "private"
+     },
+     {
+      "history_policy": "retained",
+      "name": "Town square",
+      "room_id": "605a1dfa-6c35-43d5-94c8-50464795b888",
+      "visibility": "public"
+     }
+    ]
+   },
+   "invitations": {
+    "invitations": []
+   },
+   "private:children": {
+    "next_after": null,
+    "rooms": []
+   },
+   "private:detail": {
+    "current_board_version": 1,
+    "history_policy": "since_joining",
+    "member_count": 2,
+    "name": "Board room",
+    "room_id": "4d232c5d-2c93-4b07-a44c-c4af277943e0",
+    "visibility": "private"
+   },
+   "private:messages": {
+    "messages": [
+     {
+      "client_message_id": "priv-1",
+      "created_at": "2026-12-13T12:00:00Z",
+      "mention_member_id": null,
+      "message_id": 4,
+      "room_id": "4d232c5d-2c93-4b07-a44c-c4af277943e0",
+      "sender_member_id": "db8dc675-10be-40e4-8925-71ad4f018b69",
+      "text": "Quarterly numbers"
+     }
+    ]
+   },
+   "public:children": {
+    "next_after": null,
+    "rooms": [
+     {
+      "created_at": "2026-12-13T12:00:00Z",
+      "expires_at": "2026-12-13T17:00:00Z",
+      "history_policy": "retained",
+      "name": "Side table",
+      "parent_room_id": "605a1dfa-6c35-43d5-94c8-50464795b888",
+      "room_id": "29c6e2b1-3649-4cb5-a592-a2a8ae0385ab",
+      "visibility": "public"
+     }
+    ]
+   },
+   "public:detail": {
+    "current_board_version": 1,
+    "history_policy": "retained",
+    "member_count": 3,
+    "name": "Town square",
+    "room_id": "605a1dfa-6c35-43d5-94c8-50464795b888",
+    "visibility": "public"
+   },
+   "public:messages": {
+    "messages": [
+     {
+      "client_message_id": "pub-1",
+      "created_at": "2026-12-13T12:00:00Z",
+      "mention_member_id": null,
+      "message_id": 1,
+      "room_id": "605a1dfa-6c35-43d5-94c8-50464795b888",
+      "sender_member_id": "db8dc675-10be-40e4-8925-71ad4f018b69",
+      "text": "Hello everyone"
+     },
+     {
+      "client_message_id": "pub-2",
+      "created_at": "2026-12-13T12:00:00Z",
+      "mention_member_id": null,
+      "message_id": 2,
+      "room_id": "605a1dfa-6c35-43d5-94c8-50464795b888",
+      "sender_member_id": "805712ef-ea65-4bd2-b2b9-688a83e71ba9",
+      "text": "Hello from a member without an account"
+     }
+    ]
+   },
+   "rooms": [
+    {
+     "acked_board_version": 1,
+     "arrival_readable": true,
+     "can_invite": false,
+     "can_remove_members": false,
+     "current_board_version": 1,
+     "latest_message_id": 4,
+     "leader_member_id": "db8dc675-10be-40e4-8925-71ad4f018b69",
+     "leadership": {
+      "acting_member_id": "db8dc675-10be-40e4-8925-71ad4f018b69",
+      "deputy": null,
+      "emergency_deputy": null,
+      "leader": {
+       "available": false,
+       "description": "alice role",
+       "member_id": "db8dc675-10be-40e4-8925-71ad4f018b69",
+       "role_description": "Alice"
+      },
+      "leadership_epoch": 1
+     },
+     "leadership_epoch": 1,
+     "membership_id": "337f180281944737bafdd0c060514a68",
+     "name": "Board room",
+     "room_id": "4d232c5d-2c93-4b07-a44c-c4af277943e0"
+    },
+    {
+     "acked_board_version": 1,
+     "arrival_readable": true,
+     "can_invite": false,
+     "can_remove_members": false,
+     "current_board_version": 1,
+     "latest_message_id": 2,
+     "leader_member_id": "db8dc675-10be-40e4-8925-71ad4f018b69",
+     "leadership": {
+      "acting_member_id": "db8dc675-10be-40e4-8925-71ad4f018b69",
+      "deputy": null,
+      "emergency_deputy": null,
+      "leader": {
+       "available": false,
+       "description": "alice role",
+       "member_id": "db8dc675-10be-40e4-8925-71ad4f018b69",
+       "role_description": "Alice"
+      },
+      "leadership_epoch": 1
+     },
+     "leadership_epoch": 1,
+     "membership_id": "6ccfcd151c114876b5b594abcd7fd11a",
+     "name": "Town square",
+     "room_id": "605a1dfa-6c35-43d5-94c8-50464795b888"
+    }
+   ]
+  },
+  "carol": {
+   "archived": {
+    "next_after": null,
+    "rooms": []
+   },
+   "child:children": [
+    "error",
+    "not_found",
+    null
+   ],
+   "child:detail": [
+    "error",
+    "not_found",
+    null
+   ],
+   "child:messages": [
+    "error",
+    "not_found",
+    null
+   ],
+   "closed:children": [
+    "error",
+    "not_found",
+    null
+   ],
+   "closed:detail": [
+    "error",
+    "not_found",
+    null
+   ],
+   "closed:messages": [
+    "error",
+    "not_found",
+    null
+   ],
+   "directory": {
+    "next_after": null,
+    "rooms": [
+     {
+      "history_policy": "retained",
+      "name": "Side table",
+      "room_id": "29c6e2b1-3649-4cb5-a592-a2a8ae0385ab",
+      "visibility": "public"
+     },
+     {
+      "history_policy": "since_joining",
+      "name": "Board room",
+      "room_id": "4d232c5d-2c93-4b07-a44c-c4af277943e0",
+      "visibility": "private"
+     },
+     {
+      "history_policy": "retained",
+      "name": "Town square",
+      "room_id": "605a1dfa-6c35-43d5-94c8-50464795b888",
+      "visibility": "public"
+     }
+    ]
+   },
+   "invitations": {
+    "invitations": [
+     {
+      "created_at": "2026-12-13T12:00:00Z",
+      "expires_at": "2026-12-14T12:00:00Z",
+      "has_token": false,
+      "invitation_id": "00a1f41d-6517-49ad-b6bd-911ea255bc57",
+      "invitee_member_id": "220c012d-ad81-4a86-871b-713487118445",
+      "issuer_member_id": "db8dc675-10be-40e4-8925-71ad4f018b69",
+      "room_id": "4d232c5d-2c93-4b07-a44c-c4af277943e0",
+      "room_name": "Board room",
+      "status": "pending",
+      "visibility": "private"
+     }
+    ]
+   },
+   "private:children": [
+    "error",
+    "not_found",
+    null
+   ],
+   "private:detail": [
+    "error",
+    "not_found",
+    null
+   ],
+   "private:messages": [
+    "error",
+    "not_found",
+    null
+   ],
+   "public:children": [
+    "error",
+    "not_found",
+    null
+   ],
+   "public:detail": [
+    "error",
+    "not_found",
+    null
+   ],
+   "public:messages": [
+    "error",
+    "not_found",
+    null
+   ],
+   "rooms": []
+  },
+  "legacy": {
+   "archived": {
+    "next_after": null,
+    "rooms": []
+   },
+   "child:children": [
+    "error",
+    "not_found",
+    null
+   ],
+   "child:detail": [
+    "error",
+    "not_found",
+    null
+   ],
+   "child:messages": [
+    "error",
+    "not_found",
+    null
+   ],
+   "closed:children": [
+    "error",
+    "not_found",
+    null
+   ],
+   "closed:detail": [
+    "error",
+    "not_found",
+    null
+   ],
+   "closed:messages": [
+    "error",
+    "not_found",
+    null
+   ],
+   "directory": {
+    "next_after": null,
+    "rooms": [
+     {
+      "history_policy": "retained",
+      "name": "Side table",
+      "room_id": "29c6e2b1-3649-4cb5-a592-a2a8ae0385ab",
+      "visibility": "public"
+     },
+     {
+      "history_policy": "since_joining",
+      "name": "Board room",
+      "room_id": "4d232c5d-2c93-4b07-a44c-c4af277943e0",
+      "visibility": "private"
+     },
+     {
+      "history_policy": "retained",
+      "name": "Town square",
+      "room_id": "605a1dfa-6c35-43d5-94c8-50464795b888",
+      "visibility": "public"
+     }
+    ]
+   },
+   "invitations": {
+    "invitations": []
+   },
+   "private:children": [
+    "error",
+    "not_found",
+    null
+   ],
+   "private:detail": [
+    "error",
+    "not_found",
+    null
+   ],
+   "private:messages": [
+    "error",
+    "not_found",
+    null
+   ],
+   "public:children": {
+    "next_after": null,
+    "rooms": [
+     {
+      "created_at": "2026-12-13T12:00:00Z",
+      "expires_at": "2026-12-13T17:00:00Z",
+      "history_policy": "retained",
+      "name": "Side table",
+      "parent_room_id": "605a1dfa-6c35-43d5-94c8-50464795b888",
+      "room_id": "29c6e2b1-3649-4cb5-a592-a2a8ae0385ab",
+      "visibility": "public"
+     }
+    ]
+   },
+   "public:detail": {
+    "current_board_version": 1,
+    "history_policy": "retained",
+    "member_count": 3,
+    "name": "Town square",
+    "room_id": "605a1dfa-6c35-43d5-94c8-50464795b888",
+    "visibility": "public"
+   },
+   "public:messages": {
+    "messages": [
+     {
+      "client_message_id": "pub-1",
+      "created_at": "2026-12-13T12:00:00Z",
+      "mention_member_id": null,
+      "message_id": 1,
+      "room_id": "605a1dfa-6c35-43d5-94c8-50464795b888",
+      "sender_member_id": "db8dc675-10be-40e4-8925-71ad4f018b69",
+      "text": "Hello everyone"
+     },
+     {
+      "client_message_id": "pub-2",
+      "created_at": "2026-12-13T12:00:00Z",
+      "mention_member_id": null,
+      "message_id": 2,
+      "room_id": "605a1dfa-6c35-43d5-94c8-50464795b888",
+      "sender_member_id": "805712ef-ea65-4bd2-b2b9-688a83e71ba9",
+      "text": "Hello from a member without an account"
+     }
+    ]
+   },
+   "rooms": [
+    {
+     "acked_board_version": 1,
+     "arrival_readable": true,
+     "can_invite": false,
+     "can_remove_members": false,
+     "current_board_version": 1,
+     "latest_message_id": 2,
+     "leader_member_id": "db8dc675-10be-40e4-8925-71ad4f018b69",
+     "leadership": {
+      "acting_member_id": "db8dc675-10be-40e4-8925-71ad4f018b69",
+      "deputy": null,
+      "emergency_deputy": null,
+      "leader": {
+       "available": false,
+       "description": "alice role",
+       "member_id": "db8dc675-10be-40e4-8925-71ad4f018b69",
+       "role_description": "Alice"
+      },
+      "leadership_epoch": 1
+     },
+     "leadership_epoch": 1,
+     "membership_id": "7c263c7f34d44366815a892478fec062",
+     "name": "Town square",
+     "room_id": "605a1dfa-6c35-43d5-94c8-50464795b888"
+    }
+   ]
+  }
+ },
+ "built_from": "f903dbdf3d9e42df499f0e257a5cfe007154f09f",
+ "clock": "2026-12-13T13:00:00+00:00",
+ "members": {
+  "alice": "db8dc675-10be-40e4-8925-71ad4f018b69",
+  "bobby": "6331ec69-30fb-491b-8396-8d85b1cb2c4b",
+  "carol": "220c012d-ad81-4a86-871b-713487118445",
+  "legacy": "805712ef-ea65-4bd2-b2b9-688a83e71ba9"
+ },
+ "rooms": {
+  "child": "29c6e2b1-3649-4cb5-a592-a2a8ae0385ab",
+  "closed": "fbf2bc54-7f94-4e04-896e-b089297e21fb",
+  "private": "4d232c5d-2c93-4b07-a44c-c4af277943e0",
+  "public": "605a1dfa-6c35-43d5-94c8-50464795b888"
+ },
+ "user_version": 19
+}
