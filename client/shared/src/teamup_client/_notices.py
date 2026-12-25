@@ -1703,21 +1703,23 @@ class NoticeStore:
         if member is not None:
             self._bring_member(source, target, member)
 
-    def bring_members(self, target, binding, static, listed):
-        """Keep what is stored for the members this session had at the Server's other addresses.
-
-        ``listed`` are the members that the Server, asked by the owner, says the account has.
-        """
+    def session_members(self, binding, static=False):
+        """The members recorded for this session at any address, each with its notice scope."""
         identity = (binding.harness_instance_id, binding.session_key)
+        found = {}
+        for source in sorted(self.known_servers()):
+            saved = self.session_member_binding(self._record(source, binding, static), identity)
+            scopes = [binding_scope(source, binding), *([saved["scope"]] if saved else [])]
+            for scope in dict.fromkeys(scopes):
+                if (member := (self.binding_member(scope) or (None,))[0]) is not None:
+                    found[member] = self.canonical_member_scope(source, member, scope)
+        return found
+
+    def bring_member(self, target, member):
+        """Keep what is stored for a member under other addresses, now that it is bound here."""
         with self._db:
             for source in sorted(self.known_servers() - {target}):
-                saved = self.session_member_binding(self._record(source, binding, static), identity)
-                scopes = {binding_scope(source, binding), saved and saved["scope"]}
-                named = {saved and saved["member_id"]} | {
-                    (self.binding_member(scope) or (None,))[0] for scope in scopes
-                }
-                for member in (named & listed):
-                    self._bring_member(source, target, member)
+                self._bring_member(source, target, member)
 
     def _bring_member(self, source, target, member):
         """Its unread notices, which the canonical scope names, and its wake grants."""

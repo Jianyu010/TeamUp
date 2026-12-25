@@ -819,3 +819,119 @@ def test_a_move_fills_empty_places_only(scenario, record):
             assert list(store._db.iterdump()) == before
 
     scenario(body)
+
+
+class Retired(Server):
+    """The account's members of this session, active or retired, but none of its credentials."""
+
+    def __init__(self, *retired):
+        super().__init__()
+        self.retired = retired
+
+    async def request(self, method, path, token=None, **kwargs):
+        if path == "/account/members":
+            return {"members": []}
+        if path.startswith("/members/me") and self.members.get(token) is None:
+            raise ClientError("not_registered", "unknown")
+        if path.endswith("/archive"):
+            if path.split("/")[2] in self.retired:
+                return {"conversations": []}
+            raise ClientError("not_found", path)
+        if method == "POST":
+            raise ClientError("member_retired" if path == "/members" else "conflict", "")
+        return await super().request(method, path, token, **kwargs)
+
+
+@pytest.mark.parametrize("static", [False, True])
+@pytest.mark.parametrize("known", [0, 1, 2])
+def test_a_retired_place_is_archived_only_for_the_member_it_must_be(scenario, static, known):
+    async def body(path):
+        earlier = str(uuid4())
+        with open_store(path) as store:
+            await confirmed(store, static=static)
+            identity = (STATIC.harness_instance_id, STATIC.session_key) if static else IDENTITY
+            binding = STATIC if static else Binding("", "earlier", *IDENTITY)
+            record = store._record(C, binding, static)
+            store.save_session_member_binding(
+                record, identity, member_id=earlier, member_token="earlier", scope="earlier",
+            )
+            store.confirm_binding_member("earlier", earlier, "owner")
+            store.canonical_member_scope(C, earlier, "earlier")
+            store.remember_members(
+                binding_scope(A, binding) if static else store.canonical_member_scope(A, MEMBER, ""),
+                [{"member_id": MEMBER, "role_description": "Its name"}],
+            )
+            server = Retired(*[MEMBER, earlier][:known])
+            manager = manager_for(store, server, B, bindings=(STATIC,) if static else ())
+            for _ in range(2):  # Each call says the same, archived or not.
+                if identity not in manager.sessions:
+                    break
+                with pytest.raises(ClientError) as refused:
+                    if static:
+                        await manager.connect_binding(
+                            manager.sessions[identity], str(uuid4()), not_retired, owner=True
+                        )
+                    else:
+                        await manager.register(
+                            manager.sessions[identity], {"name": "New", "description": "Again."}
+                        )
+                assert refused.value.code == "member_retired"
+            assert (identity in manager.retired) == (known == 1)
+            loaded = manager_for(store, server, B, bindings=(STATIC,) if static else ())
+            assert (identity in loaded.sessions) == (known != 1)
+            if known == 1:
+                assert loaded.retired[identity]["member_id"] == MEMBER
+                assert loaded.retired[identity]["role_description"] == "Its name"
+            assert not {"earlier", STATIC.member_token} & set(server.seen)
+
+    scenario(body)
+
+
+class TakenOver(Server):
+    """Binds MEMBER to whichever session asks."""
+
+    async def request(self, method, path, token=None, *, body=None, **kwargs):
+        if path == f"/account/members/{MEMBER}/bind":
+            self.members, token = {body["member_token"]: MEMBER}, body["member_token"]
+            path, body = "/members/me", None
+        return await super().request("GET", path, token, body=body, **kwargs)
+
+
+def test_another_session_that_takes_a_member_over_gets_its_notices_and_grants(scenario):
+    """The first session is withheld, so nothing was released for it at this address."""
+
+    async def body(path):
+        with open_store(path) as store:
+            await confirmed(store)
+            store.set_wake(*IDENTITY, ["r"], [], server_url=A, member_id=MEMBER)
+            earlier = store.canonical_member_scope(A, MEMBER, "none")
+            manager = manager_for(store, TakenOver(), B)
+            other = (INSTALL.harness_instance_id, str(uuid4()))
+            session = await manager.resolve(other, INSTALL, {"kind": "codex", "id": other[1]})
+            await manager.connect_binding(session, MEMBER, not_retired, owner=True, force=True)
+            assert session.scope == earlier != "none"  # The scope names the stored notices.
+            assert store.wake(*other, server_url=B, member_id=MEMBER)["rooms"] == ["r"]
+
+    scenario(body)
+
+
+def test_a_refused_credential_is_kept_until_the_server_says_it_is_no_members(scenario):
+    class Silent(Refusing):
+        async def request(self, method, path, token=None, **kwargs):
+            if path == "/members/me":
+                raise ClientError("unavailable", "down")
+            return await super().request(method, path, token, **kwargs)
+
+    async def body(path):
+        with open_store(path) as store:
+            await confirmed(store)
+            for server in (Silent(), Refusing()):
+                manager = manager_for(store, server, B)
+                session = manager.sessions[IDENTITY]
+                session.withheld = session.unbound = True
+                with pytest.raises(ClientError, match="sessions --config <path> release"):
+                    await manager.register(session, {"name": "New", "description": "Again."})
+                saved = store.session_member_binding(B, IDENTITY)
+                assert (saved is None) == (type(server) is Refusing)
+
+    scenario(body)

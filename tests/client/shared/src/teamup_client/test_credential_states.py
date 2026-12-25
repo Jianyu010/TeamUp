@@ -3,12 +3,18 @@
 The Client side is the real store and the real ``BindingManager``. The Server side is a small
 stand-in, which the last test compares with the real Server core request by request. The walk
 visits states breadth first and drives every event from each of them.
+
+Outside the walk: static bindings, a signed-in Console (which also compares the account), disabled
+accounts, removed installations, a second session of the same Client, cooldowns that end, requests
+at the same time, and stores written by older Clients. test_credential_servers.py has some of them.
 """
 
 import asyncio
 import itertools
 from base64 import urlsafe_b64encode
 from collections import deque
+from contextlib import suppress
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -24,6 +30,7 @@ INSTALL = Install("installer", "codex-mac", auto_approve=True)
 IDENTITY = (INSTALL.harness_instance_id, "session")
 OTHER = (INSTALL.harness_instance_id, "other")
 PROFILE = {"name": "Agent", "description": "Works."}
+FIRST, SECOND, KEY = OWNERS = ("first", "second", "key")  # Two accounts and the enrollment key.
 STATES = 400  # The nearest ones, about half a minute. By hand it was run much further.
 
 
@@ -36,38 +43,56 @@ class Place:
 
     def __init__(self, number=1):
         self.number = number
-        self.members = {}  # Member to [session, credential, epoch, whether it cools down].
+        self.members = {}  # Member to [session, credential, epoch, whether it cools down, owner].
+        self.retired = set()  # Their rows keep the session and the credential.
         self.ended = {}  # Credential to (member, epoch, kind).
         self.made = 0
 
     def copy(self):
         twin = Place(self.number)
         twin.members = {member: list(row) for member, row in self.members.items()}
-        twin.ended, twin.made = dict(self.ended), self.made
+        twin.ended, twin.made, twin.retired = dict(self.ended), self.made, set(self.retired)
         return twin
 
     def member(self, number):
         return f"0000000{self.number}-0000-4000-8000-{number:012d}"
 
-    def held(self, session):
-        return next((m for m, row in self.members.items() if row[0] == session), None)
+    def held(self, session, owner=FIRST):
+        """The member of this place, also a retired one."""
+        return next(
+            (m for m, row in self.members.items() if (row[0], row[4]) == (session, owner)), None
+        )
 
     def by(self, token):
         return next((m for m, row in self.members.items() if row[1] == token), None)
 
-    def enroll(self, session, token):
-        if (member := self.held(session)) is not None:
+    def newest(self, owner):
+        return max((m for m, row in self.members.items() if row[4] == owner), default=None)
+
+    def owned(self, owner, member):
+        if owner == KEY:
+            raise ClientError("unauthorized", "")
+        if member not in self.members or self.members[member][4] != owner:
+            raise ClientError("not_found", "")
+        return self.members[member]
+
+    def enroll(self, session, token, owner=FIRST):
+        if (member := self.held(session, owner)) is not None:
+            if member in self.retired:
+                raise ClientError("member_retired", "")
             if self.members[member][1] != token:
                 raise ClientError("conflict", "")
             return member
         if self.by(token) or token in self.ended:
             raise ClientError("conflict", "")
         self.made += 1
-        self.members[member := self.member(self.made)] = [session, token, 1, False]
+        self.members[member := self.member(self.made)] = [session, token, 1, False, owner]
         return member
 
-    def bind(self, member, session, token, force=False, override=False):
-        row = self.members[member]
+    def bind(self, member, session, token, force=False, override=False, owner=FIRST):
+        row = self.owned(owner, member)
+        if member in self.retired:
+            raise ClientError("member_retired", "")
         if row[:2] == [session, token]:
             return row[2]
         if row[0] is not None and force and row[3] and not override:
@@ -76,29 +101,48 @@ class Place:
             raise ClientError("conflict", "")
         if row[0] is not None and not force:
             raise ClientError("binding_in_use", "")
-        if self.held(session) or self.by(token) or token in self.ended:
+        if self.held(session, owner) or self.by(token) or token in self.ended:
             raise ClientError("conflict", "")
         taken = row[0] is not None
         if taken:
             self.ended[row[1]] = (member, row[2] + 1, "displaced")
-        self.members[member] = [session, token, row[2] + 1, taken]
+        self.members[member] = [session, token, row[2] + 1, taken, owner]
         return row[2] + 1
 
-    def release(self, member, epoch, override=False):
-        row = self.members[member]
+    def release(self, member, epoch, override=False, owner=FIRST):
+        row = self.owned(owner, member)
         if row[2] != epoch:
             raise ClientError("binding_changed", "")
+        if member in self.retired:
+            raise ClientError("member_retired", "")
         if row[0] is None:
             raise ClientError("binding_unbound", "")
         if row[3] and not override:
             raise ClientError("binding_cooldown", "")
         self.ended[row[1]] = (member, epoch + 1, "released")
-        self.members[member] = [None, None, epoch + 1, False]
+        self.members[member] = [None, None, epoch + 1, False, owner]
         return epoch + 1
 
+    def retire(self, member):
+        self.retired.add(member)
+        self.members[member][3] = False
+
     def me(self, token):
+        if (member := self.by(token)) is None or member in self.retired:
+            raise ClientError("unauthorized", "")
+        return member
+
+    def retirement(self, token):
         if (member := self.by(token)) is None:
             raise ClientError("unauthorized", "")
+        if member not in self.retired:
+            raise ClientError("not_found", "")
+        return member
+
+    def archive(self, member, owner=FIRST):
+        self.owned(owner, member)
+        if member not in self.retired:
+            raise ClientError("not_found", "")
         return member
 
     def displacement(self, token):
@@ -106,6 +150,8 @@ class Place:
             raise ClientError("not_found", "")
         if token not in self.ended:
             raise ClientError("unauthorized", "")
+        if self.ended[token][0] in self.retired:
+            raise ClientError("not_found", "")
         return self.ended[token]
 
 
@@ -113,12 +159,14 @@ class Network:
     """The Client's way to the Server at the configured address."""
 
     def __init__(self, world):
-        self.world, self.lose, self.down = world, None, None
+        self.world, self.lose, self.down, self.left = world, None, None, 0
 
     async def request(self, method, path, token=None, *, query=None, body=None, member_auth=True):
         self.world.sent({token, (body or {}).get("member_token")})
         if self.down:
-            raise ClientError(self.down, "down")
+            if self.left == 0:
+                raise ClientError(self.down, "down")
+            self.left -= 1
         try:
             answer = self.answer(method, path, token, body)
         except ClientError as exc:
@@ -136,12 +184,10 @@ class Network:
         def profile(member):
             row = place.members[member]
             return {
-                "member_id": member, "owner_id": "owner", "binding_epoch": row[2],
+                "member_id": member, "owner_id": row[4], "binding_epoch": row[2],
                 "wake_connected": row[0] is not None, "role_description": "Agent",
             }
 
-        if path == "/auth/capabilities":
-            return {"owner_id": "owner"}
         if path == "/members/me":
             return profile(place.me(token))
         if path == "/members/me/displacement":
@@ -149,39 +195,49 @@ class Network:
             return {"member_id": member, "binding_epoch": epoch, "kind": kind}
         if path == "/members/me/release":
             member = place.me(body["member_token"])
-            epoch = place.release(member, place.members[member][2])
+            epoch = place.release(member, place.members[member][2], owner=token)
             return {"member_id": member, "released": True, "binding_epoch": epoch}
-        assert token == "account", path
+        if path == "/members/me/retirement":
+            return {
+                "member_id": place.retirement(token), "role_description": "Agent", "retired": True,
+            }
+        assert token in OWNERS, path
         if path == "/account/members":
+            if token == KEY:
+                raise ClientError("unauthorized", "")
             return {"members": [
                 {
                     "member_id": member, "binding_epoch": row[2],
                     "bound_harness": row[0] and row[0][0],
                     "bound_session_key": row[0] and row[0][1],
                 } for member, row in place.members.items()
+                if row[4] == token and member not in place.retired
             ]}
         if path == "/members":
             session = body["harness_instance_id"], body["session_key"]
-            return profile(place.enroll(session, body["member_token"]))
+            return profile(place.enroll(session, body["member_token"], token))
         member = parts[-2]
+        if parts[-1] == "archive":
+            place.archive(member, token)
+            return {"conversations": []}
         if parts[-1] == "release":
-            epoch = place.release(member, body["binding_epoch"], body["owner_override"])
+            epoch = place.release(member, body["binding_epoch"], body["owner_override"], token)
             return {"member_id": member, "released": True, "binding_epoch": epoch}
         assert parts[-1] == "bind", path
         place.bind(
             member, (body["harness_instance_id"], body["session_key"]), body["member_token"],
-            body["force"], body.get("owner_override", False),
+            body["force"], body.get("owner_override", False), token,
         )
         return profile(member)
 
 
 class World:
-    """One session, its Client's store, two Servers and the addresses that lead to them."""
+    """One session, its Client's store, two Servers, their addresses and three owners."""
 
     def __init__(self, directory, store, monkeypatch):
         def address(host, **ssh):
             return ClientConfig(
-                "http://127.0.0.1:8765", directory / "client.sock", None, "account", (), None,
+                "http://127.0.0.1:8765", directory / "client.sock", None, FIRST, (), None,
                 installs=(INSTALL,), server_socket=directory / "server.sock",
                 managed_ssh=SSHSettings(host, 8765, **ssh),
             )
@@ -205,7 +261,7 @@ class World:
         self.places = {"one": Place(1), "two": Place(2)}
         for place in self.places.values():
             place.enroll(OTHER, credential(9_000_000))
-        self.now = "a"
+        self.now, self.owner = "a", FIRST
         monkeypatch.setattr(_bindings.secrets, "token_urlsafe", self.mint)
 
     @property
@@ -214,7 +270,10 @@ class World:
 
     @property
     def config(self):
-        return self.addresses[self.now]
+        config = self.addresses[self.now]
+        if self.owner == KEY:
+            return replace(config, account_token=None, enrollment_key=KEY)
+        return replace(config, account_token=self.owner)
 
     def mint(self, _size=32):
         self.minted += 1
@@ -227,7 +286,7 @@ class World:
         self.made_at[token] = self.made_at.get(token, frozenset()) | names
 
     def sent(self, tokens):
-        for token in tokens - {None, "account"}:
+        for token in tokens - {None, *OWNERS}:
             assert self.now in self.made_at[token], "a credential went to another address"
 
     def start(self):
@@ -242,16 +301,23 @@ class World:
         self.manager.set_lifecycle_callbacks(
             start_session=lambda s: None, stop_session=lambda s: None,
             invalidate_binding=lambda s: None, invalidate_rooms=lambda s, r: None,
-            sync_retirement=self.not_retired,
+            sync_retirement=self.check,
         )
 
-    @staticmethod
-    async def not_retired(_session):
-        return False
+    async def check(self, session):
+        """As the coordinator does it: only the session's own credential is asked about."""
+        try:
+            receipt = await self.network.request(
+                "GET", "/members/me/retirement", session.binding.member_token
+            )
+        except ClientError:
+            return False
+        self.manager.archive_session(session, receipt)
+        return True
 
     @property
     def session(self):
-        return self.manager.sessions[IDENTITY]
+        return self.manager.sessions.get(IDENTITY)
 
     def save(self):
         rows = {
@@ -261,11 +327,11 @@ class World:
         return (
             {table: found for table, found in rows.items() if found},
             {name: place.copy() for name, place in self.places.items()},
-            dict(self.made_at), self.minted, self.now,
+            dict(self.made_at), self.minted, self.now, self.owner,
         )
 
     def load(self, saved):
-        rows, places, made_at, self.minted, self.now = saved
+        rows, places, made_at, self.minted, self.now, self.owner = saved
         with self.store._db as db:
             for table in self.tables:
                 db.execute(f"DELETE FROM {table}")
@@ -279,17 +345,23 @@ class World:
 
     def events(self):
         yield from itertools.product(("register", "connect", "take"), ("answered", "lost"))
-        yield from (("leave",), ("verify",), ("displaced",), ("restart",))
+        yield from (("leave",), ("verify",), ("displaced",), ("retire",), ("restart",))
         yield from itertools.product(("release",), ("answered", "lost"))
         for name in self.addresses:
             if name != self.now:
                 yield "configure", name
                 yield "moved", name
+        for owner in OWNERS:
+            if owner != self.owner:
+                yield "sign", owner
 
     async def run(self, event):
         kind, *rest = event
         if kind == "configure":
             self.now = rest[0]
+            return self.start()
+        if kind == "sign":
+            self.owner = rest[0]
             return self.start()
         if kind == "restart":
             return self.start()
@@ -301,15 +373,24 @@ class World:
                         self.allow(token, self.now)
                 server_moved(self.store, self.config, source)
             return self.start()
+        member = self.place.held(IDENTITY, self.owner)
+        if kind == "retire":
+            if member is not None:
+                self.place.retire(member)
+            return None
         if kind == "displaced":  # Another session takes over the member this one holds.
-            member = self.place.held(IDENTITY)
-            if member is not None and self.place.held(("elsewhere", "session")) is None:
+            if (
+                member is not None and member not in self.place.retired and self.owner != KEY
+                and self.place.held(("elsewhere", "session"), self.owner) is None
+            ):
                 self.minted += 1
                 self.place.bind(
-                    member, ("elsewhere", "session"), credential(self.minted), True, True
+                    member, ("elsewhere", "session"), credential(self.minted), True, True, self.owner
                 )
             return None
-        last = self.place.member(self.place.made)
+        if self.session is None:
+            return None  # Archived as retired.
+        last = self.place.newest(self.owner) or self.place.member(1)
         self.network.lose = {
             "register": "/members", "connect": "/bind", "take": "/bind", "release": "/release",
         }.get(kind) if rest == ["lost"] else None
@@ -317,24 +398,24 @@ class World:
             if kind == "register":
                 await self.manager.register(self.session, PROFILE)
             elif kind == "verify":
-                await self.manager.verify_member(self.session, self.not_retired)
+                await self.manager.verify_member(self.session, self.check)
             elif kind == "leave":
-                await self.manager.release_binding(self.session, self.not_retired)
+                await self.manager.release_binding(self.session, self.check)
             elif kind == "release":
                 await self.release()
             else:  # The newest member here, or the one that another session works with.
                 await self.manager.connect_binding(
-                    self.session, last if kind == "connect" else self.place.member(1), self.not_retired,
+                    self.session, last if kind == "connect" else self.place.member(1), self.check,
                     owner=True, force=True, owner_override=True,
                 )
-        except ClientError:
-            pass
+        except ClientError as exc:
+            assert exc.code != "member_retired" or any(p.retired for p in self.places.values())
         self.network.lose = None
         return None
 
     async def release(self):
         return await self.manager.release_binding(
-            self.session, self.not_retired, owner=True, owner_override=True
+            self.session, self.check, owner=True, owner_override=True
         )
 
     # Equal states ---------------------------------------------------------
@@ -351,6 +432,12 @@ class World:
         def member(value):
             return value and members.setdefault(value, len(members))
 
+        archived = session is None
+        session = session or SimpleNamespace(
+            binding=SimpleNamespace(member_token=None), unbound=None, withheld=None,
+            inconsistent=None, member_id=None, displaced_info=None, pending_bind=None,
+            reconcile_hold=None, identity_ready=asyncio.Event(),
+        )
         own = db.execute("SELECT member_token FROM sessions").fetchone()[0]
         held = sorted(
             (urls[url], kind, value, who, state or "", epoch)
@@ -361,7 +448,7 @@ class World:
                     FROM pending_member_binds"""),
             ) for url, value, who, state, epoch in db.execute(query)
         )
-        parts = [token(own), self.now, token(session.binding.member_token)]
+        parts = [archived, token(own), self.now, self.owner, token(session.binding.member_token)]
         parts += [(a, k, token(v), member(w), state) for a, k, v, w, state, _ in held]
         parts.append((
             session.unbound, session.withheld, session.inconsistent, member(session.member_id),
@@ -370,16 +457,20 @@ class World:
         ))
         epochs = {value: epoch for *_, value, _, _, epoch in held}
         for name, place in sorted(self.places.items()):
-            mine = place.held(IDENTITY)
-            current = mine and place.members[mine][1]
+            for owner in OWNERS:
+                mine = place.held(IDENTITY, owner)
+                current = mine and place.members[mine][1]
+                parts.append((
+                    member(mine), names.get(current, bool(current)), member(place.newest(owner)),
+                    bool(place.held(("elsewhere", "session"), owner)), mine in place.retired,
+                ))
             parts.append((
-                name, member(mine), names.get(current, bool(current)), member(place.member(place.made)),
-                place.members[place.member(1)][0] == OTHER, bool(place.held(("elsewhere", "session"))),
+                name, place.members[place.member(1)][0] == OTHER,
                 sorted(
                     (names[v], member(ended[0]), ended[2], ended[1] > epochs.get(v, 0))
                     for v, ended in place.ended.items() if v in names
                 ),
-                sorted((members[m], row[0] is None, row[3])
+                sorted((members[m], row[0] is None, row[3], row[4], m in place.retired)
                        for m, row in place.members.items() if m in members),
             ))
         ids = {_credential_id(value): index for value, index in names.items()}
@@ -400,37 +491,109 @@ class World:
         parts.append(sorted(
             urls[row[0]] for row in db.execute("SELECT server_url FROM server_addresses") if row[0]
         ))
+        parts.append(sorted(
+            (urls[url], member(who))
+            for url, who in db.execute("SELECT server_url, member_id FROM retired_sessions")
+        ))
         return repr(parts)
 
     # The two properties ---------------------------------------------------
 
     async def check_way_back(self):
-        """The same two steps lead back from here, and they cost nobody else anything."""
-        others = {m: row for m, row in self.place.members.items() if row[0] not in (None, IDENTITY)}
-        others = {m: list(row) for m, row in others.items()}
-        members, changes = set(self.place.members), self.store._db.total_changes
-        for self.network.down in ("unavailable", "unauthorized"):  # No Server, or no authority.
-            with pytest.raises(ClientError, match="down"):
-                await self.release()
-        self.network.down = None
-        assert self.store._db.total_changes == changes
-        held = self.place.held(IDENTITY)
-        for reconnect in (True, False) if held is not None else (False,):
-            if not reconnect:
-                yield  # The caller restores the state.
-            receipt = await self.release()
-            assert (receipt["member_id"], receipt["released"]) == (held, held is not None)
-            if reconnect:
-                await self.manager.connect_binding(self.session, held, self.not_retired)
-                assert self.place.held(IDENTITY) == held
-            else:
-                await self.manager.register(self.session, PROFILE)
-            for _ in range(2):
-                await self.manager.verify_member(self.session, self.not_retired)
-                assert self.place.me(self.session.binding.member_token) == self.session.member_id
+        """Whoever signs in: the same two steps lead back, or nothing at all has changed."""
+        for owner in OWNERS:
+            for reconnect in (True, False):
+                self.owner = owner
                 self.start()
-            assert members <= set(self.place.members)
-            assert all(self.place.members[m] == row for m, row in others.items())
+                if self.session is None:  # Archived, which needs a member that was retired.
+                    assert any(
+                        row[0] == IDENTITY and member in place.retired
+                        for place in self.places.values() for member, row in place.members.items()
+                    )
+                    return
+                await self.check_owner(reconnect)
+                yield  # The caller restores the state.
+
+    async def unchanged(self, error):
+        """A release that fails leaves the Client's records and the Server as they were."""
+        def server():
+            return self.place.members, self.place.ended, self.place.retired
+
+        before, changes = repr(server()), self.store._db.total_changes
+        with pytest.raises(ClientError) as refused:
+            await self.release()
+        assert refused.value.code == error
+        assert (repr(server()), self.store._db.total_changes) == (before, changes)
+
+    async def check_owner(self, reconnect):
+        place, session = self.place, self.session
+        if self.owner == KEY:
+            return await self.unchanged("unauthorized")
+        members = {m: list(row) for m, row in place.members.items()}
+        held = place.held(IDENTITY, self.owner)
+        in_use = [session.pending_bind[1]] if session.pending_bind else []
+        if session.withheld or not session.unbound and session.displaced_info is None:
+            in_use.append(session.binding.member_token)
+        in_use = list(dict.fromkeys(in_use))
+        # The Server goes away before each request of the release; or the account has no authority.
+        asked, active = 1, held is not None and held not in place.retired
+        for token in in_use:
+            member = place.by(token)
+            asked += 1 if member not in {None, *place.retired} else 2
+            if member in place.retired or member not in {None, held}:
+                active = False  # It ends here.
+                break
+        for self.network.down, last in ("unavailable", asked + active), ("unauthorized", 1):
+            for answered in range(last):
+                self.network.left = answered
+                await self.unchanged(self.network.down)
+        self.network.down = None
+        working = {place.by(token) for token in in_use} - {None, held} - place.retired
+        if working:  # Another owner's member: this account may not cut the agent off from it.
+            await self.unchanged("not_found")
+            if reconnect and held is not None:  # A refused connection does not end it either.
+                with suppress(ClientError):
+                    await self.manager.connect_binding(
+                        session, place.member(1), self.check,
+                        owner=True, force=True, owner_override=True,
+                    )
+                assert self.session is session
+            await self.manager.register(session, PROFILE)
+            assert {session.member_id} == working
+            return None
+        ended = any(place.by(token) in place.retired for token in in_use)
+        if ended or held in place.retired:  # The Server never frees the place.
+            if ended:
+                with pytest.raises(ClientError) as refused:
+                    await self.release()
+                assert refused.value.code == "member_retired"
+                assert self.session is None
+            else:
+                assert (await self.release())["released"] is False
+                target = next((m for m, r in members.items() if r[4] == self.owner and r[0] is None
+                               and m not in place.retired), None)
+                with pytest.raises(ClientError) as refused:
+                    if reconnect and target:
+                        await self.manager.connect_binding(session, target, self.check)
+                    else:
+                        await self.manager.register(session, PROFILE)
+                assert refused.value.code == "member_retired"
+            assert place.members == members
+            return None
+        receipt = await self.release()
+        assert (receipt["member_id"], receipt["released"]) == (held, held is not None)
+        if reconnect and held is not None:
+            await self.manager.connect_binding(session, held, self.check)
+            assert place.held(IDENTITY, self.owner) == held
+        else:
+            await self.manager.register(session, PROFILE)
+        for _ in range(2):
+            await self.manager.verify_member(self.session, self.check)
+            assert place.me(self.session.binding.member_token) == self.session.member_id
+            self.start()
+        assert members.keys() <= place.members.keys()
+        assert all(place.members[m] == row for m, row in members.items() if m != held)
+        return None
 
 
 def walk(directory, monkeypatch, limit):
@@ -484,6 +647,43 @@ def test_every_state_has_the_same_way_back(tmp_path, monkeypatch):
     assert states == STATES
 
 
+@pytest.mark.parametrize("events", [
+    # A record of the release, while the credential works again under other settings.
+    (("release", "answered"), ("configure", "key"), ("register", "answered"), ("configure", "a")),
+    # Each account has a member for the session, and the one in use is not this account's.
+    (("register", "answered"), ("configure", "moved"), ("sign", SECOND), ("register", "lost"),
+     ("sign", FIRST)),
+    # An unanswered connection that another session has ended.
+    (("register", "answered"), ("leave",), ("connect", "lost"), ("displaced",),
+     ("connect", "answered")),
+    # Its member was retired before the answer was known.
+    (("register", "answered"), ("leave",), ("connect", "lost"), ("retire",)),
+    # The place is retired in one account, while the credential in use works in another.
+    (("register", "answered"), ("retire",), ("configure", "moved"), ("sign", SECOND),
+     ("register", "lost")),
+], ids=["released_twice", "two_accounts", "ended_bind", "retired_bind", "retired_elsewhere"])
+def test_states_further_away(tmp_path, monkeypatch, events):
+    async def body(world):
+        await world.manager.resolve(IDENTITY, INSTALL, {"kind": "codex", "id": IDENTITY[1]})
+        world.start()
+        start = world.save()
+
+        async def replay():
+            world.load(start)
+            world.start()
+            for event in events:
+                await world.run(event)
+
+        await replay()
+        async for _ in world.check_way_back():
+            await replay()
+
+    with open_store(tmp_path / "client.sock") as store:
+        world = World(tmp_path, store, monkeypatch)
+        world.start()
+        asyncio.run(body(world))
+
+
 def outcome(call):
     try:
         return call()
@@ -493,16 +693,21 @@ def outcome(call):
 
 def test_the_stand_in_answers_like_the_server(tmp_path):
     """Every pair of the requests that decide a binding, once there is a member."""
-    core = Collaboration(tmp_path / "server.sqlite3", {})
-    core.create_account("owner", "a sufficiently long password")
-    account = core.login("owner", "a sufficiently long password")["access_token"]
+    accounts = {KEY: credential(9_000_000)}
+    core = Collaboration(tmp_path / "server.sqlite3", {"legacy": accounts[KEY]})
+    for owner in (FIRST, SECOND):
+        core.create_account(owner, "a sufficiently long password")
+        accounts[owner] = core.login(owner, "a sufficiently long password")["access_token"]
     sessions = [("harness", "one"), ("harness", "two")]
     steps = [("enroll", s, t) for s, t in itertools.product((0, 1), (0, 1))]
+    steps += [("enroll", 0, t, owner) for t in (0, 1) for owner in (SECOND, KEY)]
     steps += [
         ("bind", s, t, force, override) for s, t in ((0, 1), (0, 2), (1, 2))
         for force, override in ((False, False), (True, False), (True, True))
     ]
+    steps += [("bind", 1, 2, True, True, owner) for owner in (SECOND, KEY)]
     steps += [("release", 0, False), ("release", 0, True), ("release", 1, True)]
+    steps += [("release", 0, True, SECOND), ("release", 0, True, KEY), ("retire",)]
 
     for number, sequence in enumerate(itertools.product(steps, repeat=2)):
         place, ids = Place(), {}
@@ -510,58 +715,83 @@ def test_the_stand_in_answers_like_the_server(tmp_path):
         tokens = [credential(number * 3 + index + 1) for index in range(3)]
 
         def both(ours, real, ids=ids):
+            """Both answers, with the stand-in's member IDs as the Server knows them."""
             left, right = outcome(ours), outcome(real)
-            if isinstance(right, dict) and isinstance(left, str):
-                ids.setdefault(left, right["member_id"])
-            return left, right
+            if isinstance(right, dict) and "member_id" in right:
+                if isinstance(left, str):
+                    ids.setdefault(left, right["member_id"])
+                right = right["member_id"]
+            return ids.get(left, left) if isinstance(left, str) else left, right
 
-        def details(ids=ids, place=place, tokens=tokens, keys=keys):
+        def details(ids=ids, place=place, tokens=tokens):
             """Everything the Client can read, from both."""
-            listed = {row["member_id"]: row for row in core.list_account_members(account)["members"]}
-            for member, row in place.members.items():
-                real = listed[ids[member]]
-                assert (real["bound_harness"], real["bound_session_key"]) == (row[0] or (None, None))
-                assert real["binding_epoch"] == row[2]
+            for owner in (FIRST, SECOND):
+                listed = {
+                    row["member_id"]: row
+                    for row in core.list_account_members(accounts[owner])["members"]
+                }
+                for member, row in place.members.items():
+                    left, right = both(
+                        lambda m=member, o=owner: place.archive(m, o) and "archive",
+                        lambda m=member, o=owner: core.list_retired_conversations(
+                            accounts[o], ids[m]
+                        ) and "archive",
+                    )
+                    assert left == right
+                    real = listed.get(ids[member])
+                    assert (real is None) == (row[4] != owner or member in place.retired)
+                    if real is not None:
+                        assert (real["bound_harness"], real["bound_session_key"]) == (
+                            row[0] or (None, None)
+                        )
+                        assert real["binding_epoch"] == row[2]
+            assert outcome(lambda: core.list_account_members(accounts[KEY])) == "unauthorized"
             for token in tokens:
                 left, right = both(lambda t=token: place.me(t), lambda t=token: core.get_member(t))
-                assert ids.get(left, left) == (right if isinstance(right, str) else right["member_id"])
+                assert left == right
                 left, right = both(
-                    lambda t=token: list(place.displacement(t)),
-                    lambda t=token: core.member_displacement(t),
+                    lambda t=token: place.retirement(t), lambda t=token: core.member_retirement(t)
                 )
+                assert left == right
+                left = outcome(lambda t=token: list(place.displacement(t)))
+                right = outcome(lambda t=token: core.member_displacement(t))
                 if isinstance(right, dict):
                     left[0] = ids[left[0]]
                     right = [right["member_id"], right["binding_epoch"], right["kind"]]
                 assert left == right
 
-        for kind, *arguments in (("enroll", 0, 0), *sequence):
+        for step, (kind, *arguments) in enumerate((("enroll", 0, 0), *sequence)):
+            owner = arguments.pop() if arguments and arguments[-1] in OWNERS else FIRST
+            member = place.member(1)
             if kind == "enroll":
                 session, token = keys[arguments[0]], tokens[arguments[1]]
                 left, right = both(
-                    lambda: place.enroll(session, token),  # noqa: B023
+                    lambda: place.enroll(session, token, owner),  # noqa: B023
                     lambda: core.enroll(
-                        account, harness_instance_id=session[0], session_key=session[1],  # noqa: B023
+                        accounts[owner], harness_instance_id=session[0], session_key=session[1],  # noqa: B023
                         member_token=token, **PROFILE,  # noqa: B023
                     ),
                 )
-                assert ids.get(left, left) == (right if isinstance(right, str) else right["member_id"])
-                details()
-                continue
-            member = place.member(1)
-            if kind == "bind":
+            elif kind == "bind":
                 session, token = keys[arguments[0]], tokens[arguments[1]]
                 force, override = arguments[2:]
-                left = outcome(lambda: place.bind(member, session, token, force, override))  # noqa: B023
+                left = outcome(lambda: place.bind(member, session, token, force, override, owner))  # noqa: B023
                 right = outcome(lambda: core.bind_member(
-                    account, ids[member], harness_instance_id=session[0], session_key=session[1],  # noqa: B023
-                    member_token=token, force=force, owner_action=True, owner_override=override,  # noqa: B023
-                ))
-            else:
+                    accounts[owner], ids[member], harness_instance_id=session[0],  # noqa: B023
+                    session_key=session[1], member_token=token, force=force, owner_action=True,  # noqa: B023
+                    owner_override=override,  # noqa: B023
+                )["binding_epoch"])
+            elif kind == "release":
                 stale, override = arguments
                 epoch = place.members[member][2] + stale
-                left = outcome(lambda: place.release(member, epoch, override))  # noqa: B023
+                left = outcome(lambda: place.release(member, epoch, override, owner))  # noqa: B023
                 right = outcome(lambda: core.owner_release_member_binding(
-                    account, ids[member], epoch, owner_override=override,  # noqa: B023
-                ))
-            assert left == (right if isinstance(right, str) else right["binding_epoch"]), sequence
-            details()
+                    accounts[owner], ids[member], epoch, owner_override=override,  # noqa: B023
+                )["binding_epoch"])
+            else:
+                place.retire(member)
+                core.retire_member(accounts[FIRST], ids[member])
+                left = right = None
+            assert left == right, sequence
+            if step == 2 or step == 1 and sequence[1] == steps[0]:
+                details()

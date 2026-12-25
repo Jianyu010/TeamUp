@@ -15,6 +15,7 @@ from uuid import uuid4
 
 import pytest
 
+from tests.scenarios._binding_handoff import Installation
 from tests.scenarios._scenario_browser import account_cli
 from tests.scenarios._stack import Api, Server, allow, new_secret, wait_for
 from tests.system.test_rejected_session_member import account_stack
@@ -438,5 +439,118 @@ def test_the_owner_frees_a_place_and_the_member_keeps_what_it_had(ws, relays):
     configure(client, server_url=relay.url)
     client.start()
     run(freed)
+    client.power_off()
+    sent_none_of(relay, credentials)
+
+
+def account_token(server, name):
+    password = new_secret()
+    account_cli(server, "create", name, password=password)
+    with closing(Api(server.url, trust_env=False)) as api:
+        return api.call(
+            "POST", "/v1/auth/login", json={"username": name, "password": password}
+        )["access_token"]
+
+
+@pytest.mark.parametrize("registered_with", ["enrollment_key", "account"])
+def test_another_account_cannot_cut_a_working_agent_off(ws, registered_with):
+    key = new_secret()
+    server = Server(ws, {"legacy": key}).start()
+    first, second = (account_token(server, f"owner854{name}") for name in ("x", "y"))
+    client = Installation(ws, "codex-one", server, first, codex_mode="fallback")
+    agent, seen = str(uuid4()), {}
+    release = "sessions", "release", client.name, agent
+
+    def sign_in(credential):
+        config = json.loads(client.config_path.read_text())
+        for name in ("account_token", "enrollment_key"):
+            config.pop(name, None)
+        config["enrollment_key" if credential == key else "account_token"] = credential
+        client.config_path.write_text(json.dumps(config))
+
+    async def register():
+        async with client.session(thread=agent) as call:
+            seen["member"] = (await call("register", name="First", description="Works."))["member_id"]
+            seen["room"] = (await call("create_room", name="Room 854"))["room_id"]
+
+    async def works():
+        async with client.session(thread=agent) as call:
+            assert [r["room_id"] for r in (await call("list_rooms"))["rooms"]] == [seen["room"]]
+
+    async def refused():
+        await works()
+        with pytest.raises(AssertionError) as failure:
+            await client.owner(*release)
+        message = str(failure.value)
+        assert "Nothing was changed" in message and "another account" in message
+        assert seen["member"] not in message and "legacy" not in message
+        await works()
+
+    async def released():
+        assert json.loads(await client.owner(*release))["member_id"] == seen["member"]
+        async with client.session(thread=agent) as call:
+            await call("connect_binding", member_id=seen["member"])
+        await works()
+
+    owner = key if registered_with == "enrollment_key" else first
+    sign_in(owner)
+    client.start()
+    run(register)
+    client.power_off()
+    sign_in(second)
+    client.start()
+    run(refused)
+    client.power_off()
+    sign_in(owner)
+    client.start()
+    run(works if owner == key else released)
+    client.power_off()
+
+
+@pytest.mark.parametrize("first_call", ["register", "connect_binding"])
+def test_a_member_retired_while_its_session_is_withheld_is_archived(ws, relays, first_call):
+    server, client, token = account_stack(ws, "owner854r")
+    relay = relays(server)
+    agent, other = str(uuid4()), str(uuid4())
+    seen = {}
+
+    async def first():
+        for thread, name in ((agent, "First"), (other, "Other")):
+            async with client.session(thread=thread) as call:
+                seen[name] = (await call("register", name=name, description="Works."))["member_id"]
+                if name == "Other":
+                    await call("release_binding")
+
+    async def archived():
+        assert json.loads(await client.owner("sessions", "release", client.name, agent)) == {
+            "member_id": None, "released": False,
+        }
+        arguments = {
+            "register": {"name": "Again", "description": "Again."},
+            "connect_binding": {"member_id": seen["Other"]},
+        }[first_call]
+        async with client.session(thread=agent) as call:
+            assert "new session" in await call(first_call, **arguments, error="member_retired")
+            await call("list_rooms", error="member_retired")
+
+    async def after_a_restart():
+        async with client.session(thread=agent) as call:
+            await call("list_rooms", error="member_retired")
+        async with client.session(thread=str(uuid4())) as call:
+            await call("connect_binding", member_id=seen["Other"])
+            assert (await call("list_rooms"))["rooms"] == []
+
+    client.start()
+    run(first)
+    client.power_off()
+    credentials = stored_credentials(client)
+    with closing(Api(server.url, trust_env=False)) as api:
+        api.call("POST", f"/v1/members/{seen['First']}/retire", token)
+    configure(client, server_url=relay.url)
+    client.start()
+    run(archived)
+    client.power_off()
+    client.start()
+    run(after_a_restart)
     client.power_off()
     sent_none_of(relay, credentials)
