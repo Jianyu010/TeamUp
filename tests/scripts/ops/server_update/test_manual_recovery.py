@@ -23,8 +23,8 @@ from tests._env import PROCESS_START_TIMEOUT, minimal_env
 
 SUFFIXES = ("", "-wal", "-shm", "-journal")
 JOB = "6f1c7a52-5f0e-4b7e-9d55-1c1f0b8f6a01"
-STOPS = 317  # over all end states; each stop follows another change
-LATE_STOPS = (192, 28)  # with a file of its own at the live path, and with a shared one
+STOPS = {"wal": 177, "journal": 173}  # over all end states; each stop follows another change
+LATE_STOPS = (236, 28)  # with a file of its own at the live path, and with a shared one
 FOREIGN_JOURNAL = b"journal of another program"
 
 
@@ -223,11 +223,11 @@ def _fail(error):
     return call
 
 
-def _publish_raises(monkeypatch, site, error):
+def _publish_raises(monkeypatch, site, error, *, blocked=None):
     real = os.replace
 
     def change(source, target, **options):
-        if Path(target) == site.live:
+        if Path(target) == site.live or source == blocked:
             raise error
         return real(source, target, **options)
 
@@ -236,7 +236,7 @@ def _publish_raises(monkeypatch, site, error):
 
 END_STATES = (
     "refused", "two sidecars", "replaced", "failed look", "failed prepare", "failed link",
-    "failed replace", "published", "failed start",
+    "failed move", "failed replace", "published", "failed start",
 )
 
 WRITTEN_BY_ANOTHER = END_STATES[:3]
@@ -248,19 +248,20 @@ def _fail_the_recovery(site, monkeypatch, failed_look, state):
     monkeypatch.setattr(worker.host, "stop", lambda: None)
     monkeypatch.setattr(worker.host, "version", lambda: None)
     with monkeypatch.context() as patch:
-        if state in WRITTEN_BY_ANOTHER:
+        if state in (*WRITTEN_BY_ANOTHER, "replaced cleanly"):
             with patch.context() as crash, pytest.raises(Interrupted):
                 _publish_raises(crash, site, Interrupted())
                 worker.run_pending()
-            if state == "replaced":
+            if state.startswith("replaced"):
                 other = site.live.with_name("other.db")
                 with closing(sqlite3.connect(other)) as connection, connection:
                     connection.execute("CREATE TABLE records (value)")
                     connection.execute("INSERT INTO records VALUES ('other')")
-                    if site.mode == "wal":
+                    if site.mode != "journal":
                         connection.execute("PRAGMA journal_mode = WAL")
                 other.replace(site.live)
-            site.write_as_another_program()
+            if state != "replaced cleanly":
+                site.write_as_another_program()
             if state == "two sidecars":
                 other = "journal" if site.mode == "wal" else "wal"
                 Path(f"{site.live}-{other}").write_bytes(FOREIGN_JOURNAL)
@@ -268,6 +269,9 @@ def _fail_the_recovery(site, monkeypatch, failed_look, state):
             patch.setattr(worker.host, "_run", _fail(HostFailure("snapshot_failed")))
         elif state == "failed link":
             patch.setattr(os, "link", _fail(PermissionError("no hard links here")))
+        elif state == "failed move":
+            sidecar = Path(f"{site.live}-{site.mode}")
+            _publish_raises(patch, site, OSError("injected"), blocked=sidecar)
         elif state == "failed replace":
             _publish_raises(patch, site, OSError("injected"))
         elif state == "published":
@@ -330,10 +334,11 @@ def _assert_recovered(site, state):
     assert (job["state"], job["phase"]) == ("rollback_failed", "recovery_ready")
 
 
-def test_a_stop_after_any_change_can_be_repeated(every_case, monkeypatch, failed_look):
+@pytest.mark.parametrize("mode", ["wal", "journal"])
+def test_a_stop_after_any_change_can_be_repeated(every_case, monkeypatch, failed_look, mode):
     stops = {}
 
-    def check(folder, mode, state):
+    def check(folder, state):
         step, total = 0, 1
         while step <= total:
             (folder / str(step)).mkdir()
@@ -344,7 +349,7 @@ def test_a_stop_after_any_change_can_be_repeated(every_case, monkeypatch, failed
                     count = _stop_at(patch, step)
                     if step == 0:  # no stop, only count
                         site.recover()
-                        total = stops[mode, state] = count[0]
+                        total = stops[state] = count[0]
                     else:
                         with pytest.raises(Interrupted):
                             site.recover()
@@ -361,19 +366,19 @@ def test_a_stop_after_any_change_can_be_repeated(every_case, monkeypatch, failed
                 site.close()
             step += 1
 
-    every_case(check, count=18, mode=("wal", "journal"), state=END_STATES)
-    assert sum(stops.values()) == STOPS
+    every_case(check, count=len(END_STATES), state=END_STATES)
+    assert sum(stops.values()) == STOPS[mode]
 
 
 def test_what_a_program_writes_after_a_stop_is_kept_apart(every_case, monkeypatch, failed_look):
     """It writes 40 rows, and either closes cleanly or leaves a hot WAL."""
     checked, shared = [], []
 
-    def check(folder, state, hot):
+    def check(folder, state, hot, mode):
         step, stopped = 1, True
         while stopped:
             (folder / str(step)).mkdir()
-            site = Site(folder / str(step))
+            site = Site(folder / str(step), mode)
             try:
                 _fail_the_recovery(site, monkeypatch, failed_look, state)
                 stopped = False
@@ -394,7 +399,9 @@ def test_what_a_program_writes_after_a_stop_is_kept_apart(every_case, monkeypatc
                     assert late, sets
                     assert sets.pop("displaced") == ["before", "candidate"]
                     assert sets.pop("live") == ["before", *["late"] * 40 * ("live" in late)]
-                    if state in WRITTEN_BY_ANOTHER:
+                    if state == "replaced cleanly":
+                        assert any(rows[:1] == ["other"] for rows in sets.values()), sets
+                    elif state in WRITTEN_BY_ANOTHER:
                         base = "other" if state == "replaced" else "before"
                         assert any(rows[:2] == [base, "outside"] for rows in sets.values()), sets
                     assert site.current.resolve() == site.previous.resolve()
@@ -407,10 +414,27 @@ def test_what_a_program_writes_after_a_stop_is_kept_apart(every_case, monkeypatc
             step += 1
 
     every_case(
-        check, count=10, hot=(False, True),
-        state=(*WRITTEN_BY_ANOTHER, "failed replace", "published"),
+        check, count=12, mode=("wal",), hot=(False, True),
+        state=(*WRITTEN_BY_ANOTHER, "replaced cleanly", "failed replace", "published"),
     )
     assert (len(checked), len(shared)) == LATE_STOPS
+
+
+def test_a_stop_after_a_candidate_that_closed_cleanly(every_case, monkeypatch, failed_look):
+    """Its set has no sidecar, so another program's sidecar must not become part of it."""
+
+    def check(folder, step):
+        site = Site(folder, "closed")
+        _fail_the_recovery(site, monkeypatch, failed_look, "replaced")
+        with monkeypatch.context() as patch, pytest.raises(Interrupted):
+            _stop_at(patch, step)
+            site.recover()
+        site.recover()
+        _assert_recovered(site, "replaced")
+        assert not Path(f"{site.displaced}-wal").exists()
+        site.close()
+
+    every_case(check, count=15, step=range(1, 16))
 
 
 def test_a_look_at_the_state_changes_nothing(every_case, monkeypatch, failed_look):
@@ -424,7 +448,7 @@ def test_a_look_at_the_state_changes_nothing(every_case, monkeypatch, failed_loo
             output = site.recover(apply=False)
         assert (site.files(), site.saved(), site.guard.exists()) == (before, job, guard)
         assert "Nothing was changed" in output
-        displaced = state not in ("failed look", "failed prepare", "failed link")
+        displaced = state not in ("failed look", "failed prepare", "failed link", "failed move")
         holder = site.displaced if displaced else site.live
         assert f"writes, if it made any, are in: {holder}" in output
         assert _records(holder) == ["before", "candidate"]
@@ -434,33 +458,36 @@ def test_a_look_at_the_state_changes_nothing(every_case, monkeypatch, failed_loo
         )
         site.close()
 
-    every_case(check, count=18, mode=("wal", "journal"), state=END_STATES)
+    every_case(check, count=20, mode=("wal", "journal"), state=END_STATES)
 
 
 def test_newer_writes_in_the_restored_database_are_kept(every_case, monkeypatch, failed_look):
     def check(folder, state, how):
         site = Site(folder)
         _fail_the_recovery(site, monkeypatch, failed_look, state)
+        if how == "journal":  # the main file is still equal to the snapshot
+            Path(f"{site.live}-journal").write_bytes(FOREIGN_JOURNAL)
         connection = sqlite3.connect(site.live)
         if how == "open":
             connection.execute("PRAGMA journal_mode = WAL")
             connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        connection.execute("INSERT INTO records VALUES ('newer')")
-        connection.commit()
+        if how != "journal":
+            connection.execute("INSERT INTO records VALUES ('newer')")
+            connection.commit()
         if how == "closed":
             connection.close()
         before = site.files()
         assert "was used. It stays as it is" in site.recover(apply=False)
         assert "newer writes in the live database are kept" in site.recover()
         assert site.files() == before
-        assert _records(site.live) == ["before", "newer"]
+        assert _records(site.live) == ["before", *["newer"] * (how != "journal")]
         assert _records(site.displaced) == ["before", "candidate"]
         assert site.current.resolve() == site.previous.resolve()
         assert not site.guard.exists()
         assert site.saved()["phase"] == "recovery_ready"
         connection.close()
 
-    every_case(check, count=4, state=("published", "failed start"), how=("open", "closed"))
+    every_case(check, count=6, state=("published", "failed start"), how=("open", "closed", "journal"))
 
 
 def test_a_database_that_this_job_did_not_restore_is_refused(
@@ -552,6 +579,15 @@ def test_a_program_that_writes_while_the_command_works(every_case, monkeypatch, 
 
                 patch.setattr(manual_recovery, "_copy", copy)
                 message = "is writing to the live database"
+            elif moment == "set named":
+                real_rename = os.rename
+
+                def rename(*arguments):
+                    real_rename(*arguments)
+                    write_once()
+
+                patch.setattr(os, "rename", rename)
+                message = "is writing to the live database"
             elif moment == "removal":
                 real_unlink = os.unlink
 
@@ -573,6 +609,9 @@ def test_a_program_that_writes_while_the_command_works(every_case, monkeypatch, 
                 message = "changed during the restore"
             with pytest.raises(ValueError, match=message):
                 command.run(apply=True)
+        if moment in ("copy", "set named"):
+            assert "late" in _records(site.live)
+        assert len(list(site.directory.glob("set-aside-*"))) == (moment != "copy")
         site.recover()
         databases = [
             site.live, site.displaced, *site.directory.glob("set-aside-*/*database.sqlite3"),
@@ -582,7 +621,7 @@ def test_a_program_that_writes_while_the_command_works(every_case, monkeypatch, 
         assert _records(site.displaced) == ["before", "candidate"]
         assert not site.guard.exists()
 
-    every_case(check, count=3, moment=("copy", "removal", "restore"))
+    every_case(check, count=4, moment=("copy", "set named", "removal", "restore"))
 
 
 def test_a_set_aside_file_is_never_changed(tmp_path, monkeypatch, failed_look):
