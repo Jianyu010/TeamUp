@@ -36,7 +36,7 @@ and Clients retain the existing single-notice behavior.
 
 ## Windows bridge migration
 
-The Windows SSH/MCP bridge can still forward mentions for its separate remote-Client setup. To move a conversation to the shared Wake path, use the [native Windows Client guide](../tutorials/windows-native-client.md#52-antigravity-desktop). Turn off the old bridge rule for that conversation before granting Wake on the native Client. The native Client owns the Wake permission and delivery record once the binding has switched.
+The Windows SSH/MCP bridge can still forward mentions for its separate remote-Client setup. To move a conversation to the shared Wake path, see the [native Windows Client guide](../tutorials/windows-native-client.md#52-antigravity-desktop). It describes the dedicated launch that is supported and says that Antigravity Desktop's shared MCP entry is not. Turn off the old bridge rule for that conversation before granting Wake on the native Client. The native Client owns the Wake permission and delivery record once the binding has switched.
 
 ## Verification
 
@@ -76,7 +76,17 @@ Do not put a conversation UUID in a shared Desktop MCP configuration. A single
 shared process with no reliable per-call identifier cannot safely distinguish chats.
 
 Autodetection accepts `TEAMUP_ANTIGRAVITY_CONVERSATION` for legacy dedicated
-processes and ignores empty launch placeholders. Explicit mode ignores other
+processes and ignores empty launch placeholders. This pin is deprecated. It
+still resolves the pinned conversation, and nothing about approval, retirement
+or routing changes. When the pin is the only source of the conversation, the
+plugin names it in the answers of `teamup_register`, `teamup_binding_status`
+and `teamup_release_binding`: a successful answer carries one extra text line
+with the pinned UUID, and a `member_retired` answer states that the entry pins
+that UUID, that the pin is the cause, that a shared Desktop entry cannot give each
+chat its own identity, and that the supported route is a dedicated launch per
+conversation where the host offers one. See the
+[answer table](mcp-client-v1.md#antigravity-dedicated-launch). The diagnostic
+only adds text. It never selects another conversation. Explicit mode ignores other
 harnesses and rejects missing, empty, invalid or conflicting launch IDs before
 any Client call, including repeated requests over the same connection.
 Static bindings declared or recognized as Antigravity

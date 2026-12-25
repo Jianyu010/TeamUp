@@ -135,7 +135,7 @@ def test_production_imports_follow_published_package_boundaries():
                 if target == "sqlite3" and package == "teamup_server":
                     assert path.parent == directory / "maintenance_notices", path
                 if target == "sqlite3" and package == "teamup_core":
-                    assert path.stem in {"collaboration", "_room_changes"}, path
+                    assert path.stem in {"collaboration", "_room_changes", "_wal_header"}, path
                 if imported == "teamup_core._room_changes" or imported.startswith(
                     "teamup_core._room_changes."
                 ):

@@ -598,6 +598,44 @@ def antigravity_session(environ=os.environ, *, explicit=False) -> dict[str, str]
     return {"id": values[0], "kind": "antigravity"}
 
 
+def antigravity_pin(environ=os.environ) -> str | None:
+    """The conversation that only the deprecated autodetection pin supplies."""
+    if environ.get("ANTIGRAVITY_CONVERSATION_ID"):
+        return None
+    return environ.get("TEAMUP_ANTIGRAVITY_CONVERSATION") or None
+
+
+PIN_TOOLS = frozenset({"teamup_register", "teamup_binding_status", "teamup_release_binding"})
+SUPPORTED_LAUNCH = (
+    "A shared Desktop MCP entry cannot give each chat its own identity. Remove the pin. "
+    "The supported route is a dedicated launch per conversation where the host offers one: "
+    "a launcher that starts one teamup-mcp process per conversation with "
+    "--identity-source antigravity, sets ANTIGRAVITY_CONVERSATION_ID to that conversation's "
+    "UUID and uses a per-session installation key. Otherwise a per-conversation identity is "
+    'not supported yet. See "Conversation identity and recovery" in '
+    "docs/modules/antigravity-wake.md."
+)
+
+
+def pin_retired(pin: str) -> str:
+    return (
+        f" The MCP entry that started this process pins Antigravity conversation {pin} "
+        "with TEAMUP_ANTIGRAVITY_CONVERSATION, and that conversation is retired. The pin "
+        "is the cause: every chat that uses this entry reaches TeamUp as the pinned "
+        "conversation, and reloading MCP changes nothing. A retired conversation cannot "
+        f"be reused. {SUPPORTED_LAUNCH}"
+    )
+
+
+def pin_notice(pin: str) -> str:
+    return (
+        f"TeamUp: this MCP entry pins Antigravity conversation {pin} with "
+        "TEAMUP_ANTIGRAVITY_CONVERSATION. Every chat that uses this entry is answered as "
+        "that conversation, whichever chat made the call. If this is a different chat, "
+        f"the pin is the cause. The pin is deprecated. {SUPPORTED_LAUNCH}"
+    )
+
+
 def _check_per_call_environment():
     if "ANTIGRAVITY_CONVERSATION_ID" in os.environ or "TEAMUP_ANTIGRAVITY_CONVERSATION" in os.environ:
         raise SystemExit("Remove conversation pins before starting Antigravity per-call mode.")
@@ -847,6 +885,7 @@ def create_mcp(
     ) -> tuple[list[TextContent], dict[str, Any]] | CallToolResult:
         # Client validates the exact IPC values and returns the published error code.
         session = None
+        pin = None  # Diagnostic text only. It never selects a conversation.
         try:
             if name not in methods:
                 raise ClientError("invalid_request", "Unknown TeamUp tool")
@@ -878,14 +917,10 @@ def create_mcp(
             elif zcode:
                 session = zcode_session(server.request_context.meta)
             else:
-                session = (
-                    claude
-                    or kimi
-                    or antigravity
-                    or (None if identity_source else antigravity_session())
-                    or dsh
-                    or codex_session(server.request_context.meta)
-                )
+                session = claude or kimi or antigravity
+                if not session and not identity_source and (session := antigravity_session()):
+                    pin = antigravity_pin()
+                session = session or dsh or codex_session(server.request_context.meta)
             result = await call(
                 socket_path, binding_key, methods[name], arguments, session=session
             )
@@ -897,6 +932,8 @@ def create_mcp(
                         type="text",
                         text=f"TeamUp: {pending} pending invitation(s). Call teamup_list_my_invitations.",
                     ))
+            if pin and name in PIN_TOOLS:
+                content.append(TextContent(type="text", text=pin_notice(pin)))
             if name not in {"teamup_notifications", "teamup_retire_identity"} and (
                 hint := await unread_hint(socket_path, binding_key, session)
             ):
@@ -913,6 +950,8 @@ def create_mcp(
                         " A retired conversation cannot be reused. Start a fresh Antigravity "
                         "conversation on the same shared launcher."
                     )
+                elif pin:
+                    detail += pin_retired(pin)
                 else:
                     detail += (
                         " A retired conversation cannot be reused. For a new Antigravity chat, "
