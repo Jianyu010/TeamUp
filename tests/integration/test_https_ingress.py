@@ -1439,6 +1439,7 @@ def test_only_sign_in_lines_for_the_advertised_origin_are_evidence(
         log_line(OUTSIDE, 160.0, f"{HOST}:8443"),
         log_line(OUTSIDE, 160.0, f"{HOST}:notaport"),
         log_line(OUTSIDE, 160.0, f"{HOST}:"),
+        log_line(OUTSIDE, 160.0, f"{HOST}:{'4' * 5000}"),
         log_line(OUTSIDE, 160.0, "other.test:443"),
         log_line(OUTSIDE, 160.0, name, status=401),
         log_line(OUTSIDE, 160.0, name, method="GET"),
@@ -1451,6 +1452,7 @@ def test_only_sign_in_lines_for_the_advertised_origin_are_evidence(
         log_line(OUTSIDE, 160.0, name).replace("160.0", "NaN"),
         log_line(OUTSIDE, 160.0, name).replace("160.0", "Infinity"),
         log_line(OUTSIDE, 160.0, name).replace("160.0", "1e300"),
+        log_line(OUTSIDE, 160.0, name).replace("160.0", "9" * 400),
         "[" * 100_000 + "\n",
         "[1, 2]\n",
         "null\n",
@@ -1604,6 +1606,8 @@ def test_a_stored_state_is_used_only_when_whole_and_for_this_configuration(
         {"verified_at": float("nan")},
         {"verified_at": float("inf")},
         {"verified_at": 1e300},
+        {"verified_at": 10**400},
+        {"checked_at": 10**400},
         {"verified_at": None},
         {"verified_peer": None},
         {"verified_peer": 7},
@@ -1665,6 +1669,32 @@ def test_no_single_changed_value_in_a_stored_report_reaches_the_renderer(
                 json.dumps(candidate)
                 assert command._exit_code(candidate, True) in (0, 1, 3)
     assert tried > 500 and refused > tried // 2
+
+
+def test_a_state_directory_that_cannot_be_used_ends_without_a_traceback(
+    deployment, capsys, monkeypatch
+):
+    def unusable(config):
+        raise PermissionError(13, "Permission denied")
+
+    for verb, name in (("check", "run_check"), ("status", "run_status")):
+        monkeypatch.setattr(command, name, unusable)
+        code, out, err = deployment.run(capsys, verb=verb)
+        assert (code, out) == (1, ""), verb
+        assert err == (
+            "state_unusable: the state directory could not be read or written "
+            "(Permission denied). Nothing was stored.\n"
+        ), verb
+
+
+@pytest.mark.parametrize("option", ["--json", "--require-external"])
+def test_reset_takes_no_report_options(option, capsys):
+    with pytest.raises(SystemExit) as refused:
+        command.parse(["reset", option])
+    assert refused.value.code == 2
+    assert "unrecognized arguments" in capsys.readouterr().err
+    plain = command.parse(["reset"])
+    assert (plain.json, plain.require_external) == (False, False)
 
 
 def test_exit_codes_follow_the_report():

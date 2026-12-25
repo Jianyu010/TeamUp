@@ -400,6 +400,9 @@ def parse(argv=None):
             type=Path,
             help="The env file Caddy uses. Without it the variables come from the environment.",
         )
+        if name == "reset":
+            command.set_defaults(json=False, require_external=False)
+            continue
         command.add_argument("--json", action="store_true", help="Print one JSON object.")
         command.add_argument(
             "--require-external",
@@ -458,6 +461,16 @@ def execute(args) -> int:
             report, stored_at = run_status(config)
     except state.StateBusy:
         print("state_busy: another check holds the state directory. Try again.", file=sys.stderr)
+        return 1
+    except OSError as exc:
+        # The directory passed the configuration check and then could not be used:
+        # not writable by its owner, a full or read-only file system.
+        reason = exc.strerror or type(exc).__name__
+        print(
+            f"state_unusable: the state directory could not be read or written ({reason}). "
+            "Nothing was stored.",
+            file=sys.stderr,
+        )
         return 1
     if args.json:
         print(json.dumps(report, indent=2))

@@ -52,7 +52,7 @@ Run Caddy under a process manager such as systemd, as the same account that runs
 caddy run --config /opt/teamup-pilot/Caddyfile --adapter caddyfile --envfile /etc/teamup/https.env
 ```
 
-Upgrading an existing setup: the new Caddyfile starts with the variables you already set and serves exactly what it served before, with no sign-in log. To use the readiness command, add `TEAMUP_HTTPS_TRUST` and, for a private CA, `TEAMUP_TLS_CA`. To let it verify an outside sign-in, create the state directory, add `TEAMUP_HTTPS_STATE_DIR`, and restart Caddy.
+Upgrading an existing setup: on Caddy v2.7.6 or later, the new Caddyfile starts with the variables you already set and serves exactly what it served before, with no sign-in log. An older Caddy rejects the new Caddyfile, so upgrade Caddy first. To use the readiness command, add `TEAMUP_HTTPS_TRUST` and, for a private CA, `TEAMUP_TLS_CA`. To let it verify an outside sign-in, create the state directory, add `TEAMUP_HTTPS_STATE_DIR`, and restart Caddy.
 
 ### Check readiness and get the address to share
 

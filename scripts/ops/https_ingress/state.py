@@ -85,7 +85,8 @@ def _advertised(host: str, config: Config) -> bool:
     name, separator, port = host.rpartition(":")
     if not separator:
         name, port = host, "443"
-    if not port.isascii() or not port.isdigit():
+    # Longer digit strings are no port, and int() refuses very long ones.
+    if not port.isascii() or not port.isdigit() or len(port) > 5:
         return False
     return name.lower() == config.host and int(port) == config.public_port
 
@@ -103,9 +104,7 @@ def read_evidence(config: Config, after: float, now: float, locality: Locality):
             request = entry["request"]
             when = entry["ts"]
             if (
-                isinstance(when, bool)
-                or not isinstance(when, (int, float))
-                or not math.isfinite(when)
+                not _time(when)
                 or entry["status"] != 200
                 or request["method"] != "POST"
                 or request["uri"] != "/v1/auth/login"
@@ -147,12 +146,10 @@ def locked(config: Config):
 
 
 def _time(value) -> bool:
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-        and 0 <= value < 2**40
-    )
+    """A plausible time. The range is compared first: no huge integer reaches a float."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return 0 <= value < 2**40 and math.isfinite(value)
 
 
 def _text(value) -> bool:

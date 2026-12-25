@@ -54,7 +54,7 @@
 caddy run --config /opt/teamup-pilot/Caddyfile --adapter caddyfile --envfile /etc/teamup/https.env
 ```
 
-升级已有部署时，新的 Caddyfile 用你现有的变量就能启动，提供的内容与升级前完全相同，并且不写登录日志。要使用就绪检查命令，请加入 `TEAMUP_HTTPS_TRUST`，私有 CA 还要加 `TEAMUP_TLS_CA`。要让命令能够验证外部登录，请创建状态目录、加入 `TEAMUP_HTTPS_STATE_DIR`，然后重启 Caddy。
+升级已有部署时，在 Caddy v2.7.6 或更高版本上，新的 Caddyfile 用你现有的变量就能启动，提供的内容与升级前完全相同，并且不写登录日志。更早的 Caddy 会拒绝新的 Caddyfile，请先升级 Caddy。要使用就绪检查命令，请加入 `TEAMUP_HTTPS_TRUST`，私有 CA 还要加 `TEAMUP_TLS_CA`。要让命令能够验证外部登录，请创建状态目录、加入 `TEAMUP_HTTPS_STATE_DIR`，然后重启 Caddy。
 
 ### 检查就绪状态并获得要分享的地址
 

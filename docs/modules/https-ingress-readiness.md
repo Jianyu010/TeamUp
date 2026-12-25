@@ -102,7 +102,7 @@ The command uses the Python standard library only and Python 3.11 or later. It d
 
 `check` probes now, updates the state file, and prints the report. `status` makes no network connection, does not read the evidence log, and does not write: it validates the configuration and prints the report stored by the last `check`, or says that no check has run for this configuration. Its first line says that this is a stored result and how old it is, and that nothing was probed now. The report is shown whatever its age.
 
-`reset` removes the state file under the lock and prints what it did. It is the supported way to clear a `verified` that the operator knows to be wrong, for example after learning that the address that signed in belongs to this host. The next `check` starts a new baseline, so sign-ins already in the log do not count again. Without a state directory `check` runs every local stage and stores nothing, `status` exits 4, and `reset` has nothing to remove.
+`reset` removes the state file under the lock and prints what it did as one line of text. It takes only `--env-file`; `--json` and `--require-external` belong to `check` and `status` and are a command-line error (exit 2) on `reset`. It is the supported way to clear a `verified` that the operator knows to be wrong, for example after learning that the address that signed in belongs to this host. The next `check` starts a new baseline, so sign-ins already in the log do not count again. Without a state directory `check` runs every local stage and stores nothing, `status` exits 4, and `reset` has nothing to remove.
 
 ### Checks
 
@@ -161,6 +161,7 @@ The origin is `https://<host>` when the public port is 443 and `https://<host>:<
   "public_port": 443,
   "listen": {"address": "10.8.0.5", "port": 443, "loopback_only": false},
   "trust": {"mode": "private-ca", "ca_file_sha256": "<hex>"},
+  "verifier": {"python": "3.12.8", "openssl": "OpenSSL 3.0.15 3 Sep 2024"},
   "stages": {
     "config": {"result": "ok", "code": null},
     "certificate": {"result": "ok", "code": null, "not_after": "2027-03-01T00:00:00Z"},
@@ -176,7 +177,7 @@ The origin is `https://<host>` when the public port is 443 and `https://<host>:<
 }
 ```
 
-`result` is `ok`, `failed`, or `skipped` for the first five stages and `pending` or `verified` for `external`. `route.strength` is `version` or `shape`. `trust.ca_file_sha256` is absent for `public-ca`. When `config` fails, the object holds only `schema_version`, `stages.config`, and `ready` with both values false. For `status`, the object is the stored report. When none exists, `checked_at` is null and every stage after `config` is `skipped`. Consumers must ignore unknown keys.
+`result` is `ok`, `failed`, or `skipped` for the first five stages and `pending` or `verified` for `external`. `route.strength` is `version` or `shape`. `trust.ca_file_sha256` is absent for `public-ca`. `verifier` holds the Python version and the OpenSSL version string of the host that ran the check; the text output prints them on the `Verified with:` line after the trust lines. When `config` fails, the object holds only `schema_version`, `stages.config`, and `ready` with both values false. For `status`, the object is the stored report. When none exists, `checked_at` is null and every stage after `config` is `skipped`. Consumers must ignore unknown keys.
 
 The output never contains a private key or any byte of the key file, a password, a token, a request header, a peer address, or the content of the env file. A file path appears only for a file the command could not use, and only as the operator configured it.
 
@@ -194,9 +195,9 @@ The output never contains a private key or any byte of the key file, a password,
 
 ### State file
 
-`ingress-state.json` in the state directory, mode 0600, holding `schema_version`, the fingerprint, the baseline time, the time the current leaf certificate was first seen, the last report, and the time and peer address of the latest external evidence. It is the only place outside the sign-in log where a peer address is kept. `check` takes an exclusive advisory lock on a lock file in the state directory, which the operating system releases when the process exits, and waits at most 10 seconds for it (exit 1 with `state_busy`). Under the lock it reads the state, merges, writes and syncs a temporary file, and renames it over the old one. A leftover temporary file from a crash is removed by the next `check`. Two checks at once produce two complete reports in some order, and evidence found by either is kept.
+`ingress-state.json` in the state directory, mode 0600, holding `schema_version`, the fingerprint, the baseline time, the time the current leaf certificate was first seen, the last report, and the time and peer address of the latest external evidence. It is the only place outside the sign-in log where a peer address is kept. `check` takes an exclusive advisory lock on a lock file in the state directory, which the operating system releases when the process exits, and waits at most 10 seconds for it (exit 1 with `state_busy`). When the state directory passes the configuration check and still cannot be read or written, for example because its owner has no write permission or the file system is full or read-only, the command prints `state_unusable` with the system's reason on standard error and exits 1 without a report; nothing is stored. Under the lock it reads the state, merges, writes and syncs a temporary file, and renames it over the old one. A leftover temporary file from a crash is removed by the next `check`. Two checks at once produce two complete reports in some order, and evidence found by either is kept.
 
-A state file that is unreadable, has another `schema_version` or a different fingerprint, or holds a value of the wrong shape (a report without its stages, a time that is not a finite number, a verification without its peer) counts as no prior state; the command never fails on its content. A state file written by the first version of this contract (`schema_version` 1) is treated the same way. `status` then exits 4, and the next `check` replaces the file and starts a new baseline. Losing the state file therefore loses `verified` until a new sign-in arrives.
+A state file that is unreadable, has another `schema_version` or a different fingerprint, or holds a value of the wrong shape (a report without its stages, a time that is not a finite number, a verification without its peer) counts as no prior state; the command never fails on its content. The state file's `schema_version` is 2. It is separate from the `schema_version` of the report above, which is 1: the first numbers the file's own layout, the second the `--json` object. A state file written by the first version of this contract (state `schema_version` 1) counts as another version and is treated the same way. `status` then exits 4, and the next `check` replaces the file and starts a new baseline. Losing the state file therefore loses `verified` until a new sign-in arrives.
 
 ## Compatibility
 
