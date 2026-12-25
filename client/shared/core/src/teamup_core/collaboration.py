@@ -2346,7 +2346,7 @@ class Collaboration:
             if refusal is None:
                 raise
             prefix = "private_path_" if storage_guard is not None else ""
-            raise CollaborationError(prefix + refusal) from None
+            raise CollaborationError(prefix + refusal) from error
 
     def _initialize(
         self,
