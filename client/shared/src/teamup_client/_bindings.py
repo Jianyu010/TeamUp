@@ -249,7 +249,7 @@ class BindingManager:
         )
         self.state_profile = address.key
         self._server_aliases = notices.start_at(
-            address, _stored_credentials(notices), config.bindings
+            address, [*_stored_credentials(notices), *config.bindings]
         )
         self._upstream = upstream
         self._notices = notices
@@ -1066,6 +1066,9 @@ class BindingManager:
                 session.wake_connected = False
                 session.identity_ready.clear()
             if isinstance(exc, ClientError) and exc.code == "conflict":
+                self._notices.refuse_binding(
+                    self._record_profile(session.identity), session.identity
+                )
                 raise self.moved_error() from None
             raise
 

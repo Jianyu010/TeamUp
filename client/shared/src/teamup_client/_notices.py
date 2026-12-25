@@ -31,10 +31,6 @@ _SAVED_BINDING = (
 _OF_SESSION = "harness_instance_id = ? AND session_key = ?"
 
 
-def _each(bindings, static_bindings):
-    return [(b, False) for b in bindings] + [(b, True) for b in static_bindings]
-
-
 def _credential_id(member_token):
     return hashlib.sha256(member_token.encode()).hexdigest()
 
@@ -420,15 +416,14 @@ class NoticeStore:
                     PRIMARY KEY (credential, server_url)
                 ) WITHOUT ROWID
             """)
-            # Each address this Client started with: a name the owner can read, the Server it
-            # names (one Server has several digests), and the order of use. The row ''
-            # says that _settle_earlier_credentials ran.
+            # Each address this Client started with: a name the owner can read, and the Server
+            # it names (one Server can have several digests). The row '' says that
+            # _settle_earlier_credentials ran.
             db.execute("""
                 CREATE TABLE IF NOT EXISTS server_addresses (
                     server_url TEXT PRIMARY KEY,
                     label TEXT,
-                    server TEXT,
-                    used INTEGER NOT NULL
+                    server TEXT
                 ) WITHOUT ROWID
             """)
             # Session bindings that server-moved replaced. Never deleted.
@@ -1611,36 +1606,22 @@ class NoticeStore:
             self._assign_credential(binding.member_token, server_url)
         return binding.member_token
 
-    def start_at(self, address, bindings, static_bindings):
-        """Prepare the records for a Client that starts with ``address``.
-
-        What is recorded under the configured address stands: earlier Clients use the
-        same key, so both load the same. A session without any record there takes over
-        what it has under another spelling of the same Server, the last used first.
-        Returns those other spellings.
-        """
+    def start_at(self, address, bindings):
+        """Prepare for a Client at ``address``; return the other addresses of that Server."""
         with self._db:
-            used = self._db.execute(
-                "SELECT server_url FROM server_addresses WHERE server = ? AND server_url != ? "
-                "ORDER BY used DESC", (address.server, address.key),
-            )
-            spellings = tuple(dict.fromkeys([*(row[0] for row in used), *address.spellings]))
-            for binding, static in _each(bindings, static_bindings):
-                if not self._recorded(address.key, binding, static):
-                    any(self._bring(s, address.key, binding, static) for s in spellings)
+            same = {address.key, *address.spellings, *(row[0] for row in self._db.execute(
+                "SELECT server_url FROM server_addresses WHERE server = ?", (address.server,)
+            ))}
             if self._db.execute(
                 "SELECT 1 FROM server_addresses WHERE server_url = ''"
             ).fetchone() is None:
-                self._settle_earlier_credentials(
-                    {address.key, *spellings}, [*bindings, *static_bindings]
-                )
-                self._db.execute("INSERT INTO server_addresses VALUES ('', NULL, NULL, 0)")
+                self._settle_earlier_credentials(same, bindings)
+                self._db.execute("INSERT INTO server_addresses VALUES ('', NULL, NULL)")
             self._db.execute(
-                "INSERT OR REPLACE INTO server_addresses "
-                "SELECT ?, ?, ?, max(used) + 1 FROM server_addresses",
+                "INSERT OR REPLACE INTO server_addresses VALUES (?, ?, ?)",
                 (address.key, address.label, address.server),
             )
-        return spellings
+        return same - {address.key}
 
     def _settle_earlier_credentials(self, same, bindings):
         """Once: a store that had members, none of them here, was used elsewhere."""
@@ -1684,72 +1665,84 @@ class NoticeStore:
         """Whether a Server ever named the member of this saved binding."""
         return saved["member_id"] is not None or self.binding_member(saved["scope"]) is not None
 
-    def _recorded(self, address, binding, static):
-        """Whether this session was ever bound, or began to bind, at this address."""
-        identity = (binding.harness_instance_id, binding.session_key)
-        record = self._record(address, binding, static)
-        return (
-            self.session_member_binding(record, identity) is not None
-            or self.pending_bind(record, identity) is not None
-            or identity in self.retired_sessions(address)
-            or self.binding_member(binding_scope(address, binding)) is not None
-        )
-
     def move_server(self, source, target, bindings, static_bindings):
         """Let what belongs to ``source`` also be used at ``target``, in one transaction.
 
-        Returns how many sessions changed and how many bindings were set aside.
+        A binding that has not ended at the target stays: a Server may hold it even when no
+        answer confirmed it, and it is then the only way back to that member. Returns how
+        many sessions changed and how many ended bindings were set aside.
         """
         moved = aside = 0
         with self._db:
-            for binding, static in _each(bindings, static_bindings):
+            retired, retired_here = self.retired_sessions(source), self.retired_sessions(target)
+            for binding, static in [
+                *((b, False) for b in bindings), *((b, True) for b in static_bindings)
+            ]:
                 identity = (binding.harness_instance_id, binding.session_key)
-                record = self._record(target, binding, static)
-                ours = self.session_member_binding(record, identity)
-                if ours is not None:
-                    if not self._gives_way(ours, source, target, binding, static):
-                        continue
-                    self._set_aside(record, identity)
-                    aside += 1
-                elif self._recorded(target, binding, static):
+                old, new = (self._record(a, binding, static) for a in (source, target))
+                ours = self.session_member_binding(new, identity)
+                theirs = self._binding_at(source, old, binding)
+                if ours is None and (
+                    identity in retired_here
+                    or self.pending_bind(new, identity) is not None
+                    or self.binding_member(binding_scope(target, binding)) is not None
+                ):
                     continue
-                moved += self._bring(source, target, binding, static)
+                if identity in retired:
+                    if ours is None:
+                        self._copy_server_rows(
+                            "retired_sessions", source, target, _OF_SESSION, identity
+                        )
+                        moved += 1
+                    continue
+                if theirs is None or (
+                    # The session's own credential may be the unanswered one here.
+                    ours is None and theirs["member_token"] != binding.member_token
+                    and not self.binding_confirmed(theirs)
+                    and self.credential_belongs(binding, target)
+                ):
+                    continue
+                if ours is not None:
+                    if ours["state"] == "bound" or not self._better(theirs, ours, binding, target):
+                        continue
+                    self._set_aside(new, identity)
+                    aside += 1
+                self._bring(source, target, old, new, binding, theirs)
+                moved += 1
         return moved, aside
 
-    def _gives_way(self, ours, source, target, binding, static):
-        """Whether a session's binding at the target is worth less than the source's."""
-        theirs = self._binding_at(source, binding, static)
-        if theirs is None or theirs["state"] != "bound":
-            return False
+    def _better(self, theirs, ours, binding, target):
+        """Whether a binding works, and is not one that was at the target before."""
         token = theirs["member_token"]
-        if token == ours["member_token"] or self.credential_belongs(
-            replace(binding, member_token=token), target
-        ):
-            return False  # It was here before, and ended here.
-        if ours["state"] == "bound":
-            return not self.binding_confirmed(ours)
-        return self.binding_confirmed(theirs)
+        return (
+            theirs["state"] == "bound" and self.binding_confirmed(theirs)
+            and token != ours["member_token"]
+            and not self.credential_belongs(replace(binding, member_token=token), target)
+        )
 
-    def _bring(self, source, target, binding, static):
-        """Copy all that one session has at ``source``, inside the caller's transaction."""
+    def _binding_at(self, address, record, binding):
+        """What a session is bound with at an address, or None."""
+        saved = self.session_member_binding(record, (binding.harness_instance_id, binding.session_key))
+        if saved is not None or not self.credential_belongs(binding, address):
+            return saved
+        scope = binding_scope(address, binding)
+        member = self.binding_member(scope)
+        return {
+            "member_id": member and member[0], "member_token": binding.member_token,
+            "scope": scope, "binding_epoch": 1, "wake_connected": True, "state": "bound",
+            "displaced_by": None,
+        }
+
+    def _bring(self, source, target, old, new, binding, saved):
         identity = (binding.harness_instance_id, binding.session_key)
-        old, new = (self._record(address, binding, static) for address in (source, target))
-        if identity in self.retired_sessions(source):
-            self._copy_server_rows("retired_sessions", source, target, _OF_SESSION, identity)
-            return True
-        saved = self._binding_at(source, binding, static)
-        if saved is None:
-            return False
-        for token in {saved["member_token"], *(
-            [binding.member_token] if self.credential_belongs(binding, source) else []
-        )}:
-            self._assign_credential(token, target)
-        if saved["scope"] is not None:  # Else the session's own credential is all there is.
-            self._save_binding_row(new, identity, saved)
+        self._assign_credential(saved["member_token"], target)
+        if self.credential_belongs(binding, source):
+            self._assign_credential(binding.member_token, target)
         self._copy_server_rows("pending_member_binds", old, new, _OF_SESSION, identity)
+        self._save_binding_row(new, identity, saved)
         member = saved["member_id"] or (self.binding_member(saved["scope"]) or (None,))[0]
         if member is None:
-            return True
+            return
         member = (member.lower(),)
         self._copy_server_rows("member_canonical_scopes", source, target, "member_id = ?", member)
         grants = (
@@ -1763,24 +1756,14 @@ class NoticeStore:
         ):
             for table in grants:
                 self._copy_server_rows(table, source, target, "member_id = ?", member)
-        return True
 
-    def _binding_at(self, address, binding, static):
-        """What this session is bound with at an address, or None."""
-        identity = (binding.harness_instance_id, binding.session_key)
-        if identity in self.retired_sessions(address):
-            return None
-        saved = self.session_member_binding(self._record(address, binding, static), identity)
-        if saved is not None or not self.credential_belongs(binding, address):
-            return saved
-        own = {
-            "member_id": None, "member_token": binding.member_token, "scope": None,
-            "binding_epoch": 1, "wake_connected": True, "state": "bound", "displaced_by": None,
-        }
-        scope = binding_scope(address, binding)
-        if (member := self.binding_member(scope)) is None:
-            return own  # No Server confirmed it.
-        return own | {"member_id": member[0], "scope": scope}
+    def refuse_binding(self, record, identity):
+        """Forget a new credential that the Server answered it does not take."""
+        with self._db:
+            self._db.execute(
+                f"DELETE FROM session_member_bindings WHERE server_url = ? AND {_OF_SESSION}",
+                (record, *identity),
+            )
 
     def _save_binding_row(self, record, identity, row):
         """Inside the caller's transaction."""

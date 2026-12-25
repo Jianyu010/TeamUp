@@ -26,6 +26,8 @@ class Relay:
     def __init__(self, server):
         self.target = server.port
         self.sent = bytearray()
+        self.lose = None  # The start of a request whose answer never arrives.
+        self.lost = 0
         self.listener = socket.create_server(("127.0.0.1", 0))
         self.url = f"http://127.0.0.1:{self.listener.getsockname()[1]}"
         threading.Thread(target=self._accept, daemon=True).start()
@@ -39,15 +41,22 @@ class Relay:
                 except OSError:
                     client.close()
                     continue
+                losing = threading.Event()
                 for source, sink, kept in ((client, server, self.sent), (server, client, None)):
-                    threading.Thread(target=self._copy, args=(source, sink, kept), daemon=True).start()
+                    threading.Thread(
+                        target=self._copy, args=(source, sink, kept, losing), daemon=True
+                    ).start()
 
-    @staticmethod
-    def _copy(source, sink, kept):
+    def _copy(self, source, sink, kept, losing):
         with suppress(OSError):
             while data := source.recv(65536):
                 if kept is not None:
                     kept += data
+                    if self.lose is not None and data.startswith(self.lose):
+                        losing.set()
+                elif losing.is_set():  # The Server has done it by now.
+                    self.lost += 1
+                    break
                 sink.sendall(data)
         for end in (source, sink):
             with suppress(OSError):
@@ -229,7 +238,7 @@ def test_the_owner_keeps_the_members_of_a_server_that_moved(ws, relays):
             {"address": server.url, "label": server.url},
         ], "set_aside": []}
         assert json.loads(await client.owner("server-moved", "--from", server.url + "/")) == {
-            "server": relay.url, "from": server.url, "sessions": 1, "set_aside": 1,
+            "server": relay.url, "from": server.url, "sessions": 1, "set_aside": 0,
         }
 
     async def same_member():
@@ -300,6 +309,67 @@ def test_a_move_keeps_a_member_that_joined_at_the_new_address(ws, relays, releas
     configure(client, server_url=relay.url)
     client.start()
     run(join)
+    client.power_off()
+    run(move)
+    client.start()
+    run(works)
+    client.power_off()
+
+
+@pytest.mark.parametrize("lost_at", ["new_address", "old_address"])
+def test_a_registration_without_an_answer_is_never_cut_off_by_a_move(ws, relays, lost_at):
+    """The Server took a registration, and only the credential in the store shows it."""
+    server, client, _ = account_stack(ws, "owner854l")
+    old, new = relays(server), relays(server)
+    lossy = new if lost_at == "new_address" else old
+    agent, other = str(uuid4()), str(uuid4())
+    description = {"name": "Joined", "description": "Its answer is lost."}
+
+    async def lose_the_answer():
+        async with client.session(thread=other) as call:
+            await call("register", name="Other", description="Works.")
+        async with client.session(thread=agent) as call:
+            lossy.lose = b"POST /v1/members "
+            with pytest.raises(AssertionError):
+                await call("register", **description)
+            lossy.lose = None
+        assert lossy.lost
+
+    async def visit():
+        async with client.session(thread=other) as call:
+            await call("register", name="Other", description="Works.")
+        async with client.session(thread=agent) as call:
+            await call("list_rooms", error="not_registered")
+
+    async def refused():
+        async with client.session(thread=agent) as call:
+            assert "server-moved" in await call("register", **description, error="conflict")
+
+    async def move():
+        await client.owner("server-moved", "--from", old.url)
+
+    async def works():
+        async with client.session(thread=agent) as call:
+            await call("register", **description)
+            assert (await call("list_rooms"))["rooms"] == []
+
+    configure(client, server_url=old.url)
+    client.start()
+    run(visit if lost_at == "new_address" else lose_the_answer)
+    client.power_off()
+    configure(client, server_url=new.url)
+    client.start()
+    if lost_at == "new_address":
+        async def join():
+            async with client.session(thread=agent) as call:
+                new.lose = b"POST /v1/members "
+                with pytest.raises(AssertionError):
+                    await call("register", **description)
+                new.lose = None
+            assert new.lost
+        run(join)
+    else:
+        run(refused)
     client.power_off()
     run(move)
     client.start()
