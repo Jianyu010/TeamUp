@@ -59,7 +59,18 @@ Set `TEAMUP_SERVER_UPDATE_SOCKET` in the application unit to the worker's config
 
    It prints the job, which files hold the candidate's writes, and what would be done.
 3. Run the same command with `--apply`. After an interruption or a failure, run it again; it goes on where it stopped.
-4. If the application uses a reconciliation ledger and the snapshot was restored, first run `teamup-server reconcile-restore` on the live database with the deployment's original ledger, as the [backup contract](server-backup.md#hidden-rooms-need-the-ledger-795) requires. Neither the worker nor this command does it. If the ledger is past the rollback floor above, the previous release refuses it. Then start the application service and check that it reports the previous version.
+4. If the snapshot was restored and the application service is configured with `--reconciliation-ledger`, reconcile the live database before the service starts, as the [backup contract](server-backup.md#hidden-rooms-need-the-ledger-795) requires. Neither the worker nor `restore-by-hand` does it. Without a ledger in the configuration, skip this step's command. Run it as the service user, with the deployment's original ledger:
+
+   ```sh
+   install_root/current/.venv/bin/teamup-server reconcile-restore --db /absolute/live.db --ledger /absolute/reconciliation.jsonl
+   ```
+
+   `install_root` is the value in the worker configuration.
+
+   - **If it refuses,** do not start the Server. The rows in the database are unchanged. Read the message and check that the ledger file exists, is the original one, and is complete. A partly written last line is a known cause ([#820](https://github.com/Jianyu010/TeamUp/issues/820)). If the ledger is past the rollback floor above, the previous release refuses it. Run the command again when the cause is corrected.
+   - **Known defects.** A member who was removed and invited again before the snapshot is expelled ([#825](https://github.com/Jianyu010/TeamUp/issues/825)). Check the member lists afterwards and invite such a member again. A removed member may still be recorded as the leader of a room ([#836](https://github.com/Jianyu010/TeamUp/issues/836); not reproduced).
+
+   Then start the application service and check that it reports the previous version.
 5. Acknowledge the recovery, then start the worker. The acknowledgment checks that the `current` symlink and the live version match the job's prior release, and it preserves the original receipt.
 
    ```sh
