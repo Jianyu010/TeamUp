@@ -256,9 +256,9 @@ def test_setup_refuses_a_path_that_cannot_hold_the_private_sockets_before_probin
         too_long = Path(directory) / ("d" * 120) / "client.json"
         for target in (folder / "client.json", too_long):
             # A first-run test reports the same refusal as the save it precedes.
-            for op in ("setup", "test"):
+            for op in ({"op": "setup"}, {"op": "test", "first_run": True}):
                 with pytest.raises(ProviderError) as refusal:
-                    call(op, "http", values={"url": "http://127.0.0.1:8765"}, config=str(target))
+                    call(**op, provider="http", values={"url": "http://127.0.0.1:8765"}, config=str(target))
                 assert refusal.value.code == "profile_location_unusable"
         probe.assert_not_called()
         assert list(Path(directory).iterdir()) == []
@@ -293,7 +293,7 @@ def test_first_run_refuses_a_place_where_the_profile_cannot_be_created_before_pr
             for target in targets:
                 for op in ("setup", "test"):
                     with pytest.raises(ProviderError) as refusal:
-                        call(op, "http", values=values, config=str(target))
+                        call(op, "http", values=values, config=str(target), first_run=True)
                     assert (target, op, refusal.value.code) == (target, op, "profile_location_unusable")
             probe.assert_not_called()
         finally:
@@ -305,7 +305,7 @@ def test_first_run_refuses_a_place_where_the_profile_cannot_be_created_before_pr
         if sys.platform != "win32":
             # The same place works once it is writable, missing folders included.
             target = locked / "missing" / "deeper" / "client.json"
-            assert call("test", "http", values=values, config=str(target)) == {"state": "ready"}
+            assert call("test", "http", values=values, config=str(target), first_run=True) == {"state": "ready"}
             assert not (locked / "missing").exists()
             assert call("setup", "http", values=values, config=str(target)) == {"state": "ready"}
             assert target.exists()
@@ -354,7 +354,7 @@ def test_a_profile_path_that_is_not_absolute_is_refused_and_writes_nothing(monke
             for config in ("~teamup-no-such-user/client.json", "relative/client.json"):
                 for op in ("test", "create", "setup"):
                     request = {"op": op, "provider": "http", "values": {"url": "http://127.0.0.1:8765"},
-                               "config": config}
+                               "config": config, "first_run": True}
                     raw = json.dumps(request).encode()
                     monkeypatch.setattr(sys, "stdin", type("Input", (), {"buffer": io.BytesIO(raw)})())
                     settings.main()
@@ -372,13 +372,25 @@ def test_a_first_run_test_reports_an_existing_profile_and_an_ordinary_test_does_
         target.write_bytes(b'{"mine": true}')
         values = {"url": "http://127.0.0.1:8765"}
         with pytest.raises(ProviderError, match="profile_exists"):
-            call("test", "http", values=values, config=str(target))
+            call("test", "http", values=values, config=str(target), first_run=True)
         with pytest.raises(ProviderError, match="invalid_configuration"):
-            call("test", "http", values=values, config="relative/client.json")
+            call("test", "http", values=values, config="relative/client.json", first_run=True)
         probe.assert_not_called()
         # A test from Settings names no profile path and only probes.
         assert call("test", "http", values=values) == {"state": "ready"}
         probe.assert_called_once()
+        assert target.read_bytes() == b'{"mine": true}'
+
+
+def test_a_released_desktop_re_saves_a_connection_with_its_profile_path():
+    # Desktops up to v0.4.15 name the existing profile on the test that
+    # precedes a rename or a re-save (#814). It must only probe.
+    with short_socket_dir() as directory, patch("teamup_client._server_settings._probe") as probe:
+        target = Path(directory) / "client.json"
+        target.write_bytes(b'{"mine": true}')
+        url = "http://127.0.0.1:8765"
+        assert call("test", "http", values={"url": url}, config=str(target)) == {"state": "ready"}
+        probe.assert_awaited_once_with(url, None)
         assert target.read_bytes() == b'{"mine": true}'
 
 
@@ -423,9 +435,9 @@ def test_setup_refuses_a_relative_path_a_shared_socket_directory_and_a_running_c
 
         def refused(code, config=target):
             # The first-run test sees every refusal that the save would give.
-            for op in ("setup", "test"):
+            for op in ({"op": "setup"}, {"op": "test", "first_run": True}):
                 with pytest.raises(ProviderError) as refusal:
-                    call(op, "http", values=values, config=str(config))
+                    call(**op, provider="http", values=values, config=str(config))
                 assert refusal.value.code == code
             probe.assert_not_called()
             # Nothing was written at the refused path, through a link either,
@@ -491,7 +503,7 @@ def test_setup_refuses_a_relative_path_a_shared_socket_directory_and_a_running_c
         # What a Client that has exited leaves behind (its lock file, a socket
         # file nobody listens on, its cache) is not a running Client.
         assert lock.exists() and client_socket.exists()
-        assert call("test", "http", values=values, config=str(target)) == {"state": "ready"}
+        assert call("test", "http", values=values, config=str(target), first_run=True) == {"state": "ready"}
         assert not target.exists()
         assert call("setup", "http", values=values, config=str(target)) == {"state": "ready"}
         assert read_config(target).socket_path == client_socket

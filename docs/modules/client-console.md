@@ -640,7 +640,7 @@ When the original profile is selected, **Connect** sends
    that an ordinary `save` applies to the running entry.
 2. For **Connect** it invokes the helper's `setup` operation with the bridge's
    own base path as `config`. For **Test connection** it invokes `test` with
-   the same `config`. The renderer never supplies a path.
+   the same `config` and `first_run: true`. The renderer supplies neither.
 3. The helper works in this order, and the first step that fails ends the
    request with that step's code. Steps a to f read only; nothing is written
    before step g.
@@ -692,16 +692,18 @@ When the original profile is selected, **Connect** sends
       system refuses to create the directory or the file, the answer is
       `profile_location_unusable`, as in step d.
 
-   `test` with a `config` runs steps a to f, so **Test connection** reports
-   every refusal that **Connect** would give at that moment and says
+   `test` with `first_run: true` runs steps a to f, so **Test connection**
+   reports every refusal that **Connect** would give at that moment and says
    "Connection verified" only when none applies. The permission check in
    step d asks the operating system and writes nothing, so it cannot foresee
    every failed write: a full disk, a quota, or an access list that the
    question does not cover, as on Windows, is reported by **Connect** in step
-   g with the same code. `test` without a `config`, as
-   Settings sends it, runs steps a and f only. A helper that predates this
-   ignores `config` on `test` and only probes; **Connect** then answers
-   `update_required`.
+   g with the same code. `test` without `first_run`
+   runs steps a and f only and ignores `config`. Settings sends it that way,
+   both for its own **Test connection** and for a `save` that changes no
+   destination field (a rename or a re-save), where the profile rightly
+   exists. A helper that predates this ignores `first_run` and `config` on
+   `test` and only probes; **Connect** then answers `update_required`.
 4. On `{"state":"ready"}` the bridge asks its host to reopen the Client
    endpoint and answers `{"state":"ready"}`. The process already runs the
    original entry at this path, so no relaunch is needed: the macOS and
@@ -787,6 +789,10 @@ cannot remove a native entry, so the new connection needs another name.
   answers `invalid_request` and publishes nothing.
 - On Windows (WSL2) the Client runtime is installed separately. A runtime
   without `setup` yields `update_required`.
+- Released desktops up to v0.4.15 send the saved profile's path as `config` on
+  the `test` of a rename or re-save. A `config` alone therefore never makes a
+  `test` a first-run test; only `first_run: true` does, which no released
+  desktop sends (#814). The current bridge sends no `config` there.
 - A Windows (WSL2) host that predates the setup state shows the startup
   message with **Try again**, as today; Settings → Add connection still works.
 - Native Windows offers no connection types and is unchanged.
@@ -819,6 +825,10 @@ Settings.
   publishes nothing, the launcher opens sign-in on the published profile, and
   with that profile deleted the real Client waiting at sign-in is reported
   as `client_running` until it exits.
+- Bridge and helper together (`tests/integration/test_settings_bridge.py`): the
+  real bridge renames and re-saves a saved connection through the real helper
+  process, and every profile, session and login file stays byte-for-byte as it
+  was; a first-run test is still refused where a profile exists.
 - Renderer (`console-setup.test.mjs`): the three choices and their fields, no
   password field, the requests sent, failure text, saved connections, where
   keyboard focus goes, and that only the setup state shows the screen.
@@ -836,7 +846,7 @@ Settings.
 
 The Electron main process owns one catalog per base profile and atomically replaces its private file. Each native entry identifies an immutable Client destination. The default entry refers to the preexisting Client file. A changed destination gets a new file and socket. Managed SSH accepts optional `ssh_port` and `identity_file` in addition to `host` and `remote_port`. Those options are passed as separate arguments, validated before launch and included in credential scoping. The Windows Electron build runs the same adapter inside WSL and uses WSL paths. Host facilities encrypt saved provider secrets with Electron safeStorage and refuse to persist a secret without protected storage.
 
-The host invokes `python -I -m teamup_client.settings` from its configured runtime over private standard streams. Its operations are `describe`, `test`, `create`, `setup`, `summary` and a host-only `serve` operation. `summary` takes profile paths from the host and returns each profile's [display-safe destination](#client-read-get-apidestination), or null; see [the offer](#the-saved-ssh-connection-offer). A `config` path that is not absolute after `~` is expanded is refused with `invalid_configuration` and nothing is written. `setup` is `create` for the original profile: the same draft validation and probe, then exclusive publication with the profile's sockets in a private `.teamup-<digest>/` directory beside it. `test` with a `config` path is the first-run test: it also reports what `setup` would refuse at that path and publishes nothing. Only the host allocates the profile file ID. Field descriptions are data. The service validates the complete draft against the selected provider. Activation relaunches the desktop against the saved selection. Existing agents remain attached to their original Client.
+The host invokes `python -I -m teamup_client.settings` from its configured runtime over private standard streams. Its operations are `describe`, `test`, `create`, `setup`, `summary` and a host-only `serve` operation. `summary` takes profile paths from the host and returns each profile's [display-safe destination](#client-read-get-apidestination), or null; see [the offer](#the-saved-ssh-connection-offer). A `config` path that `create`, `setup` or a first-run `test` uses and that is not absolute after `~` is expanded is refused with `invalid_configuration` and nothing is written. `setup` is `create` for the original profile: the same draft validation and probe, then exclusive publication with the profile's sockets in a private `.teamup-<digest>/` directory beside it. `test` with `first_run: true` and a `config` path is the first-run test: it also reports what `setup` would refuse at that path and publishes nothing. Any other `test` only probes and ignores `config`. Only the host allocates the profile file ID. Field descriptions are data. The service validates the complete draft against the selected provider. Activation relaunches the desktop against the saved selection. Existing agents remain attached to their original Client.
 
 ### Workspace capabilities and room pages
 
@@ -1470,9 +1480,10 @@ HTTP 503 with state `unavailable` and retries every class alike.
   edited profile's other Server; and a request log showing that signing in to
   a second profile sends nothing to the first profile's Server and never the
   first profile's token.
-- `tests/system/test_connection_offer_bridge.py`: the desktops' settings bridge
-  with a real settings helper process: a refused address, the offer, a saved
-  profile whose file is gone, and a switch that asks the helper for nothing.
+- `tests/integration/test_settings_bridge.py`: the desktops' settings bridge
+  with a real settings helper process: each failure class, one of them also from
+  first run, the offer, a switch that leaves the first profile as it was, and a
+  saved profile whose file is gone.
 - `test_upstream_send_errors.py` is unchanged and still passes.
 - `settings.test.cjs`: `alternatives` for a named SSH entry and an SSH
   original, never fields; the offer's `select` leaves the HTTPS entry and file

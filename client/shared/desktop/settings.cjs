@@ -242,9 +242,9 @@ async function createSettings({base, directory, namespace = "", storage, invoke,
       const secret = credential || (same ? unseal(selected) : "");
       const values = secret ? {...fields, credential: secret} : fields;
       if (firstRun && (credential || input.name !== undefined)) return {error: "invalid_request"};
-      // The helper checks the base path of a first-run test; one that
-      // predates the check ignores the path and only probes.
-      if (op === "test") return invoke({op, provider: form.id, values, ...(firstRun ? {config: base} : {})});
+      // The helper checks the base path of a test marked first_run; one that
+      // predates the check ignores both keys and only probes.
+      if (op === "test") return invoke({op, provider: form.id, values, ...(firstRun ? {config: base, first_run: true} : {})});
       if (firstRun) {
         // The Client configuration owner probes the draft and then publishes
         // by exclusive creation, so it alone decides that nothing is
@@ -276,7 +276,9 @@ async function createSettings({base, directory, namespace = "", storage, invoke,
         entry.config = same ? selected.config :
           posix.join(posix.dirname(base), "profiles", entry.id.replaceAll("-", "").slice(0, 16), "client.json");
       }
-      const result = await invoke({op: same ? "test" : "create", provider: form.id, values, config: entry.config});
+      // Unchanged fields keep the existing profile, so they are only probed (#814).
+      const result = await invoke(same ? {op: "test", provider: form.id, values}
+        : {op: "create", provider: form.id, values, config: entry.config});
       if (result.state !== "ready") return result;
       // Preserve the old login, socket and bindings if an edit changes a native destination.
       if (selected?.mode === "native" && !same) {
