@@ -4,6 +4,7 @@ import errno
 import json
 import logging
 import os
+import random
 import shutil
 import socket
 import sqlite3
@@ -847,8 +848,11 @@ def test_a_record_that_does_not_fit_is_refused(every_case, monkeypatch, failed_l
 def test_sidecars_without_a_main_file_are_not_the_candidates(
     tmp_path, monkeypatch, failed_look
 ):
-    """The candidate closed cleanly, and somebody removed the live main file."""
-    site = Site(tmp_path, "closed")
+    """Somebody removed the live main file, but not its sidecar."""
+    _a_new_database_beside_displaced_sidecars(tmp_path / "wal", monkeypatch, failed_look)
+    folder = tmp_path / "closed"
+    folder.mkdir()
+    site = Site(folder, "closed")
     _fail_the_recovery(site, monkeypatch, failed_look, "failed replace")
     site.live.unlink()
     Path(f"{site.live}-journal").write_bytes(FOREIGN_JOURNAL)
@@ -858,6 +862,42 @@ def test_sidecars_without_a_main_file_are_not_the_candidates(
     assert not Path(f"{site.displaced}-journal").exists()
     assert _records(site.live) == ["before"]
     assert _records(site.displaced) == ["before", "candidate"]
+
+
+def _a_new_database_beside_displaced_sidecars(folder, monkeypatch, failed_look):
+    """A stop after the sidecar was displaced alone; then a program makes a new live database."""
+    folder.mkdir()
+    site = Site(folder)
+    _fail_the_recovery(site, monkeypatch, failed_look, "failed link")
+    site.live.unlink()
+    left, wal = Path(f"{site.live}-wal"), Path(f"{site.displaced}-wal")
+    content, real = left.read_bytes(), os.replace
+
+    def stop(source, target):
+        real(source, target)
+        if Path(target) == wal:
+            raise Interrupted
+
+    host = site.worker().host
+    with monkeypatch.context() as patch, pytest.raises(Interrupted):
+        patch.setattr(os, "replace", stop)
+        host.restore_recovery_snapshot(site.saved())
+    assert wal.read_bytes() == content and not left.exists()
+    rows = [f"new {number}" for number in range(40)]
+    with closing(sqlite3.connect(site.live)) as connection, connection:
+        connection.execute("CREATE TABLE records (value TEXT)")
+        connection.executemany("INSERT INTO records VALUES (?)", [(row,) for row in rows])
+    before = site.everything()
+    with pytest.raises(ValueError, match="changed during recovery"):
+        host.restore_recovery_snapshot(site.saved())
+    assert site.everything() == before
+    plan = site.recover(apply=False)
+    assert f"Displaced without a main database: {wal}" in plan
+    assert "candidate's writes" not in plan
+    site.recover()
+    assert _records(site.directory / "set-aside-1" / "database.sqlite3") == rows
+    assert wal.read_bytes() == content and not site.displaced.exists()
+    assert _records(site.live) == ["before"]
 
 
 def test_keeping_the_live_database_is_only_for_a_restored_one(
@@ -1265,14 +1305,10 @@ class Files:
             assert len(origins) < 2, f"two sets are mixed in {main}"
             if main == self.site.live:
                 assert not origins or case["record"] in ("matches", "alone"), "beside the restored one"
-            elif main == self.site.displaced and origins == {b"displaced"} and (
-                case["live"] and case["record"] not in ("matches", "alone")
-            ):
-                assert database is not None, "displaced sidecars lost their main file"
-            if main != self.site.live and origins and database is not None:
-                # One main file belongs to both sets while it has two names, or when only
-                # the sidecars of its set had been displaced.
-                shared = case["live"] == "displaced" or (case["live"] and not case["displaced"])
+            elif origins and database is not None:
+                # One main file belongs to both sets while it has two names. Sidecars
+                # that were displaced alone get no main file: nothing shows which is theirs.
+                shared = case["live"] == "displaced"
                 fits = {
                     b"live": (b"live main", b"moved main", self.snapshot),
                     b"displaced": (b"displaced main",),
@@ -1330,7 +1366,7 @@ def test_no_combination_of_files_mixes_or_loses_a_set(every_case, monkeypatch):
 
     def check(folder, by):
         site = Site(folder, "unused")
-        files, number, results = Files(site), count(), ended.setdefault(by, [])
+        files, results = Files(site), ended.setdefault(by, [])
         stopped = count()  # a stop after every change, for a third of the cases
 
         def run():
@@ -1360,17 +1396,23 @@ def test_no_combination_of_files_mixes_or_loses_a_set(every_case, monkeypatch):
             files.check_sets(case)
             # Without restore.sqlite3, the worker takes a second main file for the restored one.
             taken = by == "worker" and case["displaced"] and not case["prepared"]
-            assert site.live.read_bytes() == files.snapshot or taken or (
-                case["record"] in ("matches", "alone")
-            )
+            # A bare number can match by chance, so the worker needs more than that.
+            kept = ("alone",) if by == "worker" else ("matches", "alone")
+            assert site.live.read_bytes() == files.snapshot or taken or case["record"] in kept
             results.append("done")
             return changes
 
-        for base in found:
-            case = base | others[next(number) * 7 % len(others)]
+        # Where the record alone tells the restored file from another one, every record.
+        alone = {"shm": False, "prepared": None, "partial": None}
+        decided = [
+            base | alone | {"record": record}
+            for base in found if base["live"] == "own" and not base["displaced"]
+            for record in ("matches", "alone", "other")
+        ]
+        sample = random.Random(866)
+        for case in [base | sample.choice(others) for base in found] + decided:
             if by == "worker":
-                case |= {"partial": None, "record": None}
-                case |= {"prepared": case["prepared"] and "good"}
+                case |= {"partial": None, "prepared": case["prepared"] and "good"}
             if not possible(case):
                 case |= {"partial": None, "record": None}
             if not possible(case):

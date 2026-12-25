@@ -472,7 +472,13 @@ class Host:
         # nothing. The main file is linked before a sidecar moves, so that either
         # the live or the displaced set is complete at any time (#844).
         changes = []
-        if live and not linked and not published:
+        orphans = not linked and any(
+            has_content(Path(f"{displaced}{suffix}")) for suffix in ("-wal", "-journal")
+        )
+        if live and orphans and not published:
+            # Nothing shows that the live main file belongs to the displaced sidecars.
+            self._refuse_live("")
+        elif live and not linked and not published:
             changes.append((os.link, database, displaced))
         elif live and not same and not published:
             self._refuse_live("")
@@ -541,7 +547,9 @@ class Host:
     @staticmethod
     def _refuse_live(suffix: str) -> None:
         LOGGER.error(
-            "Live database%s was written after an earlier attempt displaced it", suffix
+            "Live database%s was written after an earlier attempt displaced it."
+            " To go on, use restore-by-hand",
+            suffix,
         )
         raise ValueError("live database changed during recovery")
 

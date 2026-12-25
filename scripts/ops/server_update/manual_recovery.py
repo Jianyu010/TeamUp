@@ -202,8 +202,10 @@ class ManualRecovery:
             has_content(_sidecar(self.live, suffix))
             for suffix in _present(self.displaced, _WRITES)
         )
+        # Nor whether a live main file belongs to sidecars that were displaced alone.
+        orphans = not displaced and _has_writes(self.displaced)
         foreign = not in_place and (
-            (live and displaced and not same) or (writes and (moved or not live))
+            (live and not same and (displaced or orphans)) or (writes and (moved or not live))
         )
         return _Files(live, displaced, same, published, in_place, foreign, unsure)
 
@@ -254,6 +256,9 @@ class ManualRecovery:
             holder = self.live
         if files.in_place and not files.displaced and self.job.get("restore_database"):
             self.report("The displaced database with the candidate's writes is missing.")
+        elif not files.displaced and _has_writes(self.displaced):
+            self.report(f"Displaced without a main database: {self._names(self.displaced)}")
+            self.report("Nothing shows which main database they belong to. They stay there.")
         elif entry_mode(holder) is None:
             self.report("The candidate's database is missing: there is no live or displaced one.")
         else:
@@ -286,7 +291,10 @@ class ManualRecovery:
                 self.report(f"{found}: {self._names(self.live)}")
                 self.report(f"To do: move those files to {self._unused_name()}.")
             self.report("To do: put the verified snapshot in place of the live database.")
-            self.report(f"The candidate's writes will then be in {self.displaced}, with its sidecars.")
+            if files.displaced or not files.foreign:
+                self.report(
+                    f"The candidate's writes will then be in {self.displaced}, with its sidecars."
+                )
             self._check_space(files)
         if not ready:
             self.report(f"To do: point current to {self.job['previous_release']}.")
@@ -346,10 +354,6 @@ class ManualRecovery:
                 shutil.rmtree(path) if path == self.partial else os.unlink(path)
             self._prepare()
             if files.foreign:
-                if files.live and not files.displaced:
-                    # Only sidecars were displaced. They keep the main file they belong to.
-                    os.link(self.live, self.displaced)
-                    fsync_directory(self.directory)
                 LOGGER.warning("Live database was written during the recovery; setting it aside")
                 self._set_aside(files)
             elif files.same and not _has_writes(self.live):
