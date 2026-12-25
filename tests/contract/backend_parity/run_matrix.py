@@ -249,7 +249,7 @@ def audit_sources():
         elif path == root / "tests/integration/test_wake.py":
             scoped = (DSH_RECEIVER,)
         elif path == root / "tests/scenarios/_stack.py":
-            scoped = (CLEANUP,)
+            scoped = (CLEANUP, WINPROC_MODULE)
         elif path == root / "scripts/ops/snapshot_sqlite.py":
             # The Windows-only branch shares the Server's published private-path
             # contract; POSIX standalone installs never import it (#492).
