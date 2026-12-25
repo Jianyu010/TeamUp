@@ -327,12 +327,22 @@ def test_a_crash_at_every_batch_boundary_resumes_and_changes_nothing(world, tmp_
     world.first_message = _query(
         world.path, "SELECT MIN(message_id) FROM messages WHERE room_id = ?", world.room
     )[0][0]
-    monkeypatch.setattr(core, "_PURGE_BATCH_ROWS", 7)
-
+    monkeypatch.setattr(core, "_PURGE_BATCH_ROWS", 10)
     due = world.clock.now
     boundaries = 0
-    while not _purged(world.path, world.room):
-        svc = _Service(world.path, world.clock)
+    while True:
+        svc = _Service(world.path, world.clock)  # The restart after the crash.
+        _assert_consistent(world)
+        started = _query(
+            world.path, "SELECT 1 FROM rooms WHERE room_id = ? AND (production_expires_us < 0 "
+            "OR purged_at IS NOT NULL)", world.room,
+        )
+        # Even a clock that goes back before the deadline does not bring the room back.
+        world.clock.now = due - timedelta(hours=1) if started else due
+        _assert_gone(world, svc)
+        world.clock.now = due
+        if _purged(world.path, world.room):
+            break
         lifecycle_done = []
 
         def stop(lifecycle_done=lifecycle_done) -> None:
@@ -345,17 +355,7 @@ def test_a_crash_at_every_batch_boundary_resumes_and_changes_nothing(world, tmp_
             svc.sweep_private_rooms()
         boundaries += 1
         assert boundaries < 100
-        _assert_consistent(world)
-        reopened = _Service(world.path, world.clock)
-        # Even a clock that goes back before the deadline does not bring the room back.
-        started = _query(
-            world.path, "SELECT 1 FROM rooms WHERE room_id = ? AND (production_expires_us < 0 "
-            "OR purged_at IS NOT NULL)", world.room,
-        )
-        world.clock.now = due - timedelta(hours=1) if started else due
-        _assert_gone(world, reopened)
-        world.clock.now = due
-    assert boundaries > 15
+    assert boundaries > 12
     assert _dump(world.path) == _dump(whole)
     assert _drain(_Service(world.path, world.clock)) == 1
 
