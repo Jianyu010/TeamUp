@@ -15,6 +15,8 @@ _STOP_TIMEOUT = timedelta(seconds=5)
 _SLOW_PASS_SECONDS = 10.0  # Fixed by docs/modules/server-health.md.
 
 MaintenancePass = Callable[[], bool]
+# The name and the seconds so far of the running write turn; must never wait.
+WriteTurn = Callable[[], tuple[str, float] | None]
 # What the maintenance thread tells the watcher, with its monotonic time.
 _Event = tuple[Literal["started", "finished", "failed", "closed"], float]
 
@@ -24,7 +26,18 @@ def _warn(message: str, *args: object) -> None:
         _LOGGER.warning(message, *args)
 
 
-def _watch(name: str, events: SimpleQueue[_Event]) -> None:
+def _during(write_turn: WriteTurn | None) -> str:
+    if write_turn is None:
+        return ""
+    turn = write_turn()
+    if turn is None:
+        return "; no write turn is running"
+    return f"; write turn {turn[0]} has been running for {int(turn[1])} s"
+
+
+def _watch(
+    name: str, events: SimpleQueue[_Event], write_turn: WriteTurn | None = None
+) -> None:
     """Report passes that run for long, while they run and when they end.
 
     The maintenance thread only ever puts events in the queue, which never blocks
@@ -41,7 +54,10 @@ def _watch(name: str, events: SimpleQueue[_Event]) -> None:
             assert started is not None  # Only a running pass sets a timeout.
             elapsed = monotonic() - started
             if elapsed >= due:
-                _warn("Maintenance pass %s is still running after %.0f s", name, elapsed)
+                _warn(
+                    "Maintenance pass %s is still running after %d s%s",
+                    name, elapsed, _during(write_turn),
+                )
                 while due <= elapsed:
                     due *= 2
             continue
@@ -67,36 +83,47 @@ class Maintenance:
     scheduled callable is the owner's published maintenance entry.
 
     A second daemon thread reports slow passes (docs/modules/server-health.md).
-    It ends with the maintenance loop, and stopping does not wait for it.
+    It ends with the maintenance loop, and stopping does not wait for it. With
+    ``write_turn`` its reports also name the write turn that is running.
     """
 
-    def __init__(self, pass_due: MaintenancePass, cadence: timedelta):
+    def __init__(
+        self,
+        pass_due: MaintenancePass,
+        cadence: timedelta,
+        write_turn: WriteTurn | None = None,
+    ):
         if cadence <= timedelta(0):
             raise ValueError("The maintenance cadence must be positive")
         self._pass_due = pass_due
         self._cadence = cadence.total_seconds()
+        self._write_turn = write_turn
         self._stopping = Event()
         self._worker: Thread | None = None
 
     def start(self) -> None:
         if self._worker is not None:
             raise RuntimeError("Maintenance already started")
-        self._stopping.clear()
+        # A loop that outlived its stop keeps its own signal and still ends.
+        stopping = self._stopping = Event()
         events: SimpleQueue[_Event] = SimpleQueue()
         worker = Thread(
-            target=self._run, args=(events,), name="teamup-maintenance", daemon=True
+            target=self._run, args=(events, stopping), name="teamup-maintenance", daemon=True
         )
         # The function's name, never its owner or arguments, which could hold data.
         name = getattr(self._pass_due, "__name__", type(self._pass_due).__name__)
         watcher = Thread(
-            target=_watch, args=(name, events), name="teamup-maintenance-watch", daemon=True
+            target=_watch,
+            args=(name, events, self._write_turn),
+            name="teamup-maintenance-watch",
+            daemon=True,
         )
         # The watcher first, so that a failed start leaves no maintenance running.
         watcher.start()
         try:
             worker.start()
         except BaseException:
-            self._stopping.set()
+            stopping.set()
             events.put(("closed", monotonic()))
             raise
         self._worker = worker
@@ -114,12 +141,12 @@ class Maintenance:
     def __exit__(self, *_: object) -> None:
         self.stop()
 
-    def _run(self, events: SimpleQueue[_Event]) -> None:
+    def _run(self, events: SimpleQueue[_Event], stopping: Event) -> None:
         try:
-            while not self._stopping.is_set():
-                if self._run_pass(events) and not self._stopping.is_set():
+            while not stopping.is_set():
+                if self._run_pass(events) and not stopping.is_set():
                     continue
-                self._stopping.wait(self._cadence)
+                stopping.wait(self._cadence)
         finally:
             events.put(("closed", monotonic()))
 

@@ -30,6 +30,7 @@ from tests.server.src.teamup_server.visibility_sweep import (
     published_routes,
     sweep,
     sweep_through_own_room,
+    sweep_wrong_tokens,
 )
 from tests.server.src.teamup_server.visibility_world import (
     Account,
@@ -179,6 +180,13 @@ def test_never_listed_account_cannot_tell_a_hidden_room_from_a_missing_one(cast)
                 assert value.encode() not in answer[1]
 
 
+def test_the_wrong_kind_of_token_is_refused_for_the_token(cast) -> None:
+    """Not as a missing room: that answer would also come from a Server that takes the token."""
+    world, who = cast
+    target = furnish(world, who["lead"], who["friend"], who["friend_two"], "Launch plan")
+    assert sweep_wrong_tokens(world, who["outsider"], target["room_id"], target) > 40
+
+
 def test_revoked_account_gets_no_further_access_and_no_new_data(cast) -> None:
     world, who = cast
     lead, former = who["lead"], who["former"]
@@ -235,9 +243,8 @@ def test_revoked_account_gets_no_further_access_and_no_new_data(cast) -> None:
 
 def _unknown(world: World, who, method: str, path: str, value: object, unused: object) -> bool:
     """Whether ``value`` in the path is answered 404 exactly as ``unused`` is, and writes nothing."""
-    world.written()
-    ours, theirs = (world.request(who, method, path.format(item)) for item in (value, unused))
-    return ours.status_code == 404 and ours.content == theirs.content and not world.written()
+    status, _, _, wrote = _same(world, who.token, method, path.format, None, (str(unused), str(value)))
+    return status == 404 and not wrote
 
 
 def test_a_departure_from_a_hidden_room_is_not_acknowledged_after_the_revoke(cast) -> None:
