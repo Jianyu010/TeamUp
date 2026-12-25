@@ -792,7 +792,7 @@ def test_the_command_line_manages_a_hidden_room_and_a_revoked_client_forgets_it(
                     lead, "send_message", room_id=room_id, text=SECRET_TEXT,
                     client_message_id=str(uuid4()), mention_member_id=friend_id,
                 )
-                kept = {"notices", "room_names", "hidden_rooms", "member_wake_permissions"}
+                kept = {"notices", "room_names", "room_kinds", "member_wake_permissions"}
                 await _until(lambda: kept <= _stored(desks["friend"], room_id))
                 assert _stored(desks["friend"], "Launch plan")
 
@@ -813,7 +813,7 @@ def test_the_command_line_manages_a_hidden_room_and_a_revoked_client_forgets_it(
                 assert room_id not in json.dumps(await tool(friend, "list_joinable_rooms"))
                 gone = await server.client.get(f"/v1/rooms/{room_id}", headers=_auth(friend_token))
                 assert gone.status_code == 404
-                assert "hidden_rooms" in _stored(desks["lead"], room_id)  # still a member
+                assert "room_kinds" in _stored(desks["lead"], room_id)  # still a member
 
     asyncio.run(asyncio.wait_for(scenario(), allow(240)))
 

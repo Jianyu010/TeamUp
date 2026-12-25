@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import sqlite3
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
@@ -60,12 +61,40 @@ def test_every_refusal_of_a_grant_or_revoke_is_explained(method, code):
     assert explained.code == code and explained.message != error.message
 
 
-@pytest.mark.parametrize("code", ["conflict", "forbidden", "invalid_request"])
-def test_every_refusal_of_a_hidden_creation_says_nothing_was_created(code):
-    message = _hidden_rooms.explained("create_room", {"visible_to": []}, refusal(code)).message
+@pytest.mark.parametrize(("method", "code"), [
+    ("create_room", "conflict"), ("create_room", "forbidden"), ("create_room", "invalid_request"),
+    ("create_linked_room", "conflict"), ("create_linked_room", "forbidden"),
+])
+def test_every_refusal_of_a_hidden_creation_says_nothing_was_created(method, code):
+    message = _hidden_rooms.explained(method, {"visible_to": []}, refusal(code)).message
     assert "created" in message
     error = refusal(code)
-    assert _hidden_rooms.explained("create_room", {}, error) is error  # an ordinary room
+    assert _hidden_rooms.explained(method, {}, error) is error  # an ordinary room
+
+
+def test_a_refusal_names_the_causes_that_the_request_can_have():
+    def words(method, code, **params):
+        return _hidden_rooms.explained(method, {"visible_to": [], **params}, refusal(code)).message
+
+    # A root room: the only plain conflict is the Server's private-room setting.
+    assert "does not allow private rooms" in words("create_room", "conflict")
+    assert "child" not in words("create_room", "conflict")
+    # A child: the request ID may be in use, and its account may have been removed.
+    assert "client_request_id was already used" in words("create_linked_room", "conflict")
+    assert "was removed from the hidden room" in words("create_linked_room", "forbidden")
+    # An indefinite archive is refused with the same codes for reasons of its own.
+    for extra in ({"retention_choice": "indefinite_archive"}, {"retention_approval_id": "a1"}):
+        for method in ("create_room", "create_linked_room"):
+            for code in ("conflict", "forbidden", "invalid_request"):
+                error = refusal(code)
+                assert _hidden_rooms.explained(method, {"visible_to": [], **extra}, error) is error
+    assert words("create_room", "conflict", retention_choice="ordinary_backups") != "x"
+
+
+def test_an_account_that_is_not_visible_is_explained_for_a_root_room_too():
+    message = _hidden_rooms.explained("invite_to_room", {}, refusal("conflict", "account_not_visible")).message
+    assert message.startswith("The account cannot see this hidden room")
+    assert "For a child room" in message and "This child room" not in message
 
 
 def test_other_refusals_are_left_alone_and_not_found_never_hints_at_a_hidden_room():
@@ -263,8 +292,12 @@ def test_forgetting_a_room_deletes_every_trace_but_the_departure_and_keeps_other
         fill(notices, "scope", "server")
         before = naming(notices, OTHER)
         assert set(before) >= {"notices", "room_control_notices", "room_arrival_notices", "local_notices",
-                               "room_names", "hidden_rooms", "member_wake_permissions"}
+                               "room_names", "room_kinds", "member_wake_permissions"}
         assert forget(notices)
+        # The mark stays until the caller has done the rest, so a crash is repaired.
+        assert naming(notices, ROOM) == ["room_departure_notices", "room_kinds"]
+        assert notices.hidden_rooms("scope") == {ROOM, OTHER}
+        notices.forget_room_kind("scope", ROOM)
         assert naming(notices, ROOM) == ["room_departure_notices"]
         assert naming(notices, OTHER) == before
         assert notices.wake(*IDENTITY, server_url="server", member_id=MEMBER)["rooms"] == [OTHER]
@@ -300,6 +333,30 @@ GONE = {
 }
 
 
+class Pause(asyncio.Event):
+    """The event a check waits on afterwards; ``reached`` says that it got there."""
+
+    def __init__(self):
+        super().__init__()
+        self.reached = asyncio.Event()
+
+    async def wait(self):
+        self.reached.set()
+        return await super().wait()
+
+
+async def one_check(client, session, upstream):
+    """Run the watch until its first check is over, whichever way it ended."""
+    pause = Pause()
+    watch = asyncio.create_task(client._watch_hidden_rooms(session, upstream.request, pause))
+    reached = asyncio.create_task(pause.reached.wait())
+    async with asyncio.timeout(20):
+        await asyncio.wait({watch, reached}, return_when=asyncio.FIRST_COMPLETED)
+    for task in (watch, reached):
+        task.cancel()
+    await asyncio.gather(watch, reached, return_exceptions=True)
+
+
 @pytest.mark.parametrize(("change", "gone"), [
     ({}, True),
     ({("GET", "/rooms"): {"rooms": [{"room_id": ROOM}]}}, False),
@@ -323,10 +380,7 @@ def test_a_room_is_forgotten_only_when_every_read_says_it_is_gone(tmp_path, chan
             notices.remember_room(session.scope, ROOM, "Launch plan")
             hints = []
             client.watch_console_room_hints(lambda _session, room, invalidated: hints.append((room, invalidated)))
-            watch = asyncio.create_task(client._watch_hidden_rooms(session, upstream.request, asyncio.Event()))
-            await asyncio.sleep(0.05)
-            watch.cancel()
-            await asyncio.gather(watch, return_exceptions=True)
+            await one_check(client, session, upstream)
             assert notices.room_name(session.scope, ROOM) == (None if gone else "Launch plan")
             assert (ROOM in notices.hidden_rooms(session.scope)) is not gone
             assert hints == ([(ROOM, True)] if gone else [])
@@ -342,7 +396,7 @@ def test_the_directory_is_asked_from_just_before_the_room(tmp_path):
             asked.append((path, query))
             return {"rooms": [{"room_id": ROOM.upper()}]}
 
-        assert await _hidden_rooms.is_gone(get, ROOM) is False
+        assert await _hidden_rooms.look_up(get, ROOM) == {"room_id": ROOM.upper()}
         assert asked == [("/room-directory", {"after": "00000000-0000-4000-8000-000000000002", "limit": 1})]
 
     asyncio.run(scenario())
@@ -362,3 +416,248 @@ def test_a_refused_read_of_a_remembered_room_asks_for_a_check(tmp_path):
                 assert check.is_set() is asked
 
     asyncio.run(scenario())
+
+
+# What the Client remembers, and when it looks ----------------------------------------
+
+
+@asynccontextmanager
+async def running(tmp_path, results=None, **settings):
+    """A coordinator with a real store, one approved session and a recorded Server."""
+    upstream = Upstream(results)
+    with open_store(tmp_path / "c.sock") as notices:
+        client = build_coordinator(
+            configuration(tmp_path / "c.sock", **settings), upstream, notices, None, None, {}
+        )
+        yield SimpleNamespace(
+            client=client, upstream=upstream, notices=notices, session=client._sessions[IDENTITY],
+            scope=client._sessions[IDENTITY].scope,
+        )
+
+
+HIDDEN = {"room_id": ROOM, "name": "Launch plan", "visible_to_enabled": True}
+ORDINARY = {"room_id": OTHER, "name": "Lunch"}
+
+
+@pytest.mark.parametrize(("method", "path"), [("list_rooms", "/rooms"), ("list_joinable_rooms", "/room-directory")])
+def test_a_listed_hidden_room_is_remembered(tmp_path, method, path):
+    async def scenario():
+        async with running(tmp_path, {("GET", path): {"rooms": [HIDDEN, ORDINARY], "next_after": None}}) as app:
+            await app.client.execute("key-a", method, {})
+            assert app.notices.hidden_rooms(app.scope) == {ROOM}
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("way", ["agent joins", "Console joins", "mention names it"])
+def test_a_room_is_marked_as_hidden_with_the_answer_that_gives_its_name(tmp_path, way):
+    async def scenario():
+        async with running(tmp_path, {("POST", f"/rooms/{ROOM}/join"): HIDDEN, ("GET", f"/rooms/{ROOM}"): HIDDEN}) as app:
+            if way == "agent joins":
+                await app.client.execute("key-a", "join_room", {"room_id": ROOM})
+            elif way == "Console joins":
+                class Commands:
+                    supports = staticmethod(lambda method: True)
+
+                    async def execute(self, binding, method, params):
+                        assert (method, params) == ("join_room", {"room_id": ROOM})
+                        return HIDDEN
+
+                app.client.set_room_commands(Commands())
+                session_id = app.client._console_id(IDENTITY)
+                assert await app.client.room_command(session_id, "join_room", {"room_id": ROOM}) == HIDDEN
+            else:
+                await app.client._verify_member(app.session)
+                app.session.identity_ready.set()
+                name = await app.client.delivery._lookup_room_name("token-a", app.session, ROOM)
+                assert name == "Launch plan"
+            assert app.notices.hidden_rooms(app.session.scope) == {ROOM}
+            assert app.notices.room_name(app.session.scope, ROOM) == "Launch plan"
+
+    asyncio.run(scenario())
+
+
+def test_the_check_remembers_the_hidden_rooms_the_member_is_in(tmp_path):
+    async def scenario():
+        async with running(tmp_path, {("GET", "/rooms"): {"rooms": [HIDDEN, ORDINARY]}}) as app:
+            app.notices.remember_room(app.scope, OTHER, "Lunch")
+            await one_check(app.client, app.session, app.upstream)
+            assert app.notices.hidden_rooms(app.scope) == {ROOM}
+            assert app.notices.unplaced_rooms(app.scope) == set()
+
+    asyncio.run(scenario())
+
+
+def test_rooms_an_older_client_stored_are_looked_up_once(tmp_path):
+    """It kept names and message previews, and not which of the rooms were hidden."""
+    third = "00000000-0000-4000-8000-000000000005"
+
+    class Directory(Upstream):
+        async def request(self, verb, path, token=None, *, query=None, **options):
+            result = await super().request(verb, path, token, query=query, **options)
+            if path == "/room-directory":  # OTHER and the third room are still listed
+                listed = {"00000000-0000-4000-8000-000000000003": ORDINARY,
+                          "00000000-0000-4000-8000-000000000004": {**HIDDEN, "room_id": third}}
+                return {"rooms": [listed[query["after"]]] if query["after"] in listed else [], "next_after": None}
+            return result
+
+    async def scenario():
+        upstream = Directory(GONE)
+        with open_store(tmp_path / "c.sock") as notices:
+            client = build_coordinator(configuration(tmp_path / "c.sock"), upstream, notices, None, None, {})
+            session = client._sessions[IDENTITY]
+            fill(notices, session.scope, "server")
+            notices.remember_room(session.scope, third, "Third")
+            with notices._db:
+                notices._db.execute("DELETE FROM room_kinds")  # as after the upgrade
+            assert notices.unplaced_rooms(session.scope) == {ROOM, OTHER, third}
+            await one_check(client, session, upstream)
+            assert naming(notices, ROOM, besides=("member_wake_permissions",)) == ["room_departure_notices"]
+            assert notices.room_name(session.scope, OTHER) == f"name of {OTHER}"
+            assert notices.hidden_rooms(session.scope) == {third}
+            # The ordinary room is not asked about again, the hidden one is.
+            upstream.calls.clear()
+            await one_check(client, session, upstream)
+            asked = [query["after"] for _, path, _, query, _ in upstream.calls if path == "/room-directory"]
+            assert asked == ["00000000-0000-4000-8000-000000000004"]
+
+    asyncio.run(scenario())
+
+
+def test_forgetting_a_room_also_ends_its_queued_commands(tmp_path):
+    async def scenario():
+        async with running(tmp_path, GONE) as app:
+            ended = []
+            app.client.set_room_commands(SimpleNamespace(
+                invalidate_room=lambda *scope, membership_id=None: ended.append(scope[-1])
+            ))
+            await app.client._verify_member(app.session)
+            app.notices.remember_hidden_rooms(app.session.scope, {ROOM})
+            await one_check(app.client, app.session, app.upstream)
+            assert ended == [ROOM]
+            assert app.notices.hidden_rooms(app.session.scope) == set()
+
+    asyncio.run(scenario())
+
+
+def test_a_failure_while_forgetting_is_repaired_by_the_next_check(tmp_path):
+    async def scenario():
+        async with running(tmp_path, GONE) as app:
+            ended = []
+
+            def invalidate(*scope, membership_id=None):
+                ended.append(scope[-1])
+                if len(ended) == 1:
+                    raise sqlite3.OperationalError("disk is full")
+
+            app.client.set_room_commands(SimpleNamespace(invalidate_room=invalidate))
+            await app.client._verify_member(app.session)
+            app.notices.remember_room(app.session.scope, ROOM, "Launch plan")  # not even marked
+            await one_check(app.client, app.session, app.upstream)
+            assert app.notices.hidden_rooms(app.session.scope) == {ROOM}
+            await one_check(app.client, app.session, app.upstream)
+            assert ended == [ROOM, ROOM]
+            assert app.notices.hidden_rooms(app.session.scope) == set()
+
+    asyncio.run(scenario())
+
+
+def test_forgetting_reaches_the_wake_grant_of_this_server_and_member(tmp_path):
+    async def scenario():
+        async with running(tmp_path, GONE) as app:
+            await app.client._verify_member(app.session)
+            server_url = app.client.bindings.state_profile
+            fill(app.notices, app.session.scope, server_url)
+            app.upstream.results[("GET", "/rooms")] = {"rooms": [ORDINARY]}
+            await one_check(app.client, app.session, app.upstream)
+            assert app.notices.wake(*IDENTITY, server_url=server_url, member_id=MEMBER)["rooms"] == [OTHER]
+
+    asyncio.run(scenario())
+
+
+def test_the_check_runs_with_the_open_stream_and_again_after_the_interval(tmp_path, monkeypatch):
+    monkeypatch.setattr(_hidden_rooms, "CHECK_INTERVAL", 0)
+
+    async def scenario():
+        async with running(tmp_path, {("GET", "/rooms"): {"rooms": []}}) as app:
+            twice = asyncio.Event()
+
+            async def drain(*_arguments, **_options):
+                async with asyncio.timeout(20):
+                    await twice.wait()
+
+            async def request(verb, path, token=None, **options):
+                if [call[1] for call in app.upstream.calls].count("/rooms") >= 2:
+                    twice.set()
+                return await app.upstream.request(verb, path, token, **options)
+
+            monkeypatch.setattr(app.client.inbox, "drain_with_hints", drain)
+            monkeypatch.setattr(app.client, "_inbox_reader", lambda *_arguments: None)
+            await app.client._drain_with_hints(app.session.binding, app.session, None, request)
+            assert twice.is_set()
+            assert IDENTITY not in app.client._hidden_checks  # and it stops with the stream
+
+    asyncio.run(scenario())
+
+
+def test_an_agent_is_told_a_refusal_in_plain_words(tmp_path):
+    async def scenario():
+        path = ("POST", f"/rooms/{ROOM}/visible-to")
+        async with running(tmp_path, {path: refusal("forbidden", status=403)}) as app:
+            with pytest.raises(ClientError) as refused:
+                await app.client.execute("key-a", "grant_room_visibility", {"room_id": ROOM, "username": "bobby"})
+            assert refused.value.code == "forbidden"
+            assert "Only the room's leader or deputy" in refused.value.message
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("state", ["retired", "retirement_pending"])
+@pytest.mark.parametrize(("method", "extra"), [
+    ("create_hidden_room", {"name": "Plan", "visible_to": []}), ("session_room_visible_to", {"room_id": ROOM}),
+])
+def test_the_owner_does_not_act_through_a_retired_session(tmp_path, state, method, extra):
+    async def scenario():
+        async with running(tmp_path) as app:
+            if state == "retired":
+                app.client.bindings.pending_retirements[IDENTITY] = (app.session, {})
+            else:
+                app.session.retirement_generation = "g1"
+            with pytest.raises(ClientError) as refused:
+                await app.client._owner(
+                    method, {"harness_instance_id": IDENTITY[0], "session_key": IDENTITY[1], **extra}
+                )
+            assert refused.value.code == {"retired": "member_retired"}.get(state, state)
+            assert not [path for _, path, *_ in app.upstream.calls if path.startswith(("/rooms", "/sync"))]
+
+    asyncio.run(scenario())
+
+
+def test_the_owner_does_not_act_through_a_session_that_ended_meanwhile(tmp_path, monkeypatch):
+    async def scenario():
+        async with running(tmp_path) as app:
+            async def verified(session):
+                app.client._sessions.pop(IDENTITY)  # ended while its member was being checked
+
+            monkeypatch.setattr(app.client, "_verify_member", verified)
+            with pytest.raises(ClientError) as refused:
+                await app.client._owner("create_hidden_room", {
+                    "harness_instance_id": IDENTITY[0], "session_key": IDENTITY[1], "name": "Plan", "visible_to": [],
+                })
+            assert refused.value.code == "not_found"
+            assert app.upstream.calls == []
+
+    asyncio.run(scenario())
+
+
+def test_what_is_known_about_rooms_moves_with_a_members_scope(tmp_path):
+    with open_store(tmp_path / "c.sock") as notices:
+        notices.remember_hidden_rooms("before", {ROOM})
+        notices.remember_ordinary_rooms("before", {OTHER})
+        notices.migrate_scope_rows("before", "after")
+        assert notices.hidden_rooms("after") == {ROOM} and notices.hidden_rooms("before") == set()
+        # A room that was once said to be hidden stays so, whatever is remembered later.
+        notices.remember_ordinary_rooms("after", {ROOM})
+        assert notices.hidden_rooms("after") == {ROOM}
+        notices.remember_hidden_rooms("after", {OTHER})
+        assert notices.hidden_rooms("after") == {ROOM, OTHER}

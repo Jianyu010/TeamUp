@@ -1690,10 +1690,12 @@ def _hidden_from(connection: sqlite3.Connection, room_id: str, owner_id: str | N
 
 
 def _fenced(connection: sqlite3.Connection, room_id: str, owner_id: str | None) -> bool:
-    """Whether a rejoin fence keeps ``owner_id``'s members from joining ``room_id`` openly.
+    """Whether a rejoin fence holds ``owner_id`` out of ``room_id``.
 
-    A fence on the root room also covers its children. A fence never binds an account
-    in the trusted pool of the room being joined (room-visibility.md#removal-and-the-rejoin-fence).
+    Its members then neither join openly nor bring a child room under it, by creating one
+    or by reviving one. A fence on the root room also covers its children. A fence never
+    binds an account in the trusted pool of the room asked about
+    (room-visibility.md#removal-and-the-rejoin-fence).
     """
     if owner_id is None:
         return False
@@ -7089,7 +7091,8 @@ class Collaboration:
         if visibility is not None and visibility not in ("public", "private"):
             raise CollaborationError("invalid_request")
         with self._transaction(write=True) as connection:
-            member_id = _member(connection, token)["member_id"]
+            member = _member(connection, token)
+            member_id = member["member_id"]
             parent = _room_member(connection, parent_room_id, member_id, active=True)
             if parent["parent_room_id"] is not None:
                 raise CollaborationError("conflict")
@@ -7139,6 +7142,10 @@ class Collaboration:
                         if parent_hidden else {}
                     ),
                 }
+            # An account that was removed leads no new child here, whoever let its member
+            # back in: its people could neither revoke it nor archive the room.
+            if parent_hidden and _fenced(connection, parent_room_id, member["owner_id"]):
+                raise CollaborationError("forbidden")
             now = self._now_datetime()
             room = self._insert_room(
                 connection, member_id, name, rules, protocol, history_policy, now, parent_room_id,
