@@ -318,15 +318,15 @@ async def _serve(path, *, console=False, desktop=False, ssh_provider=None, allow
 
                 async def sign_in(username, password, remember_scope, workspace_destination=None):
                     profile = read_locked_profile(path, config.socket_path)
-                    # The Console holds a Workspace: its sign-in goes to that Workspace's
-                    # Server or nowhere. The file was edited under a running Client;
-                    # a restart loads the edited profile (#573). This is checked first,
-                    # so the refusal forgets nothing, with or without a remember_scope.
-                    require_workspace_destination(profile[0], workspace_destination, served_key[0])
                     if remember_scope is not None and profile[0].remember_scope != remember_scope:
                         raise ConfigError("Server transport changed before sign-in")
                     if connection is not None and profile[0].remember_scope != config.remember_scope:
                         raise ConfigError("Server transport changed before sign-in")
+                    # The Console holds a Workspace: its sign-in goes to that Workspace's
+                    # Server or nowhere. The file was edited under a running Client;
+                    # a restart loads the edited profile (#573). The two guards above
+                    # are older and run first, as before.
+                    require_workspace_destination(profile[0], workspace_destination, served_key[0])
                     async with connect(profile[0], transport_ready=transport_ready) as upstream:
                         if offline_cache is not None:
                             async with AsyncExitStack() as replacement:

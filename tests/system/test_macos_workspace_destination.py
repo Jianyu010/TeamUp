@@ -185,25 +185,29 @@ def test_a_saved_workspace_opened_offline_keeps_its_server_through_a_profile_edi
             desk.point_at(B)
             assert await destination(desktop) == shown(A)
             desk.online = True
-            # With or without the Workspace's remember_scope and its offline grant,
-            # which is what the Console's own sign-in form sends.
-            for carried, grant_header in [({}, {}), ({"remember_scope": scope, "remember_offline": True}, offline)]:
-                refused = await desktop.post(
-                    "/api/login", json={"username": "alice", "password": PASSWORD, **carried}, headers=grant_header,
-                )
-                assert (refused.status_code, refused.json()) == (409, {"state": "profile_unavailable"})
-                assert desk.logins == [A]
-                assert await destination(desktop) == shown(A)
-                # The saved Workspace survives the refusal.
-                assert (await workspace(desktop, **offline))["connection"] != "live"
+            # A typed sign-in carries no remember_scope: the new rule refuses it,
+            # nothing is sent and nothing is forgotten.
+            refused = await desktop.post("/api/login", json={"username": "alice", "password": PASSWORD})
+            assert (refused.status_code, refused.json()) == (409, {"state": "profile_unavailable"})
+            assert desk.logins == [A]
+            assert await destination(desktop) == shown(A)
+            assert (await workspace(desktop, **offline))["connection"] != "live"
 
-            # With the profile naming the Workspace's Server again, that sign-in works there.
-            desk.profile.write_text(saved)
-            again = await desktop.post(
-                "/api/login", json={"username": "alice", "password": PASSWORD, "remember_scope": scope, "remember_offline": True},
-                headers=offline,
-            )
-            assert again.status_code == 200, again.text
-            assert desk.logins == [A, A]
+            # A sign-in that carries the Workspace's remember_scope and its offline
+            # grant is refused first by the older guard, as before #573: nothing is
+            # sent, and the offline admission it presented is forgotten.
+            scoped = {"username": "alice", "password": PASSWORD, "remember_scope": scope, "remember_offline": True}
+            refused = await desktop.post("/api/login", json=scoped, headers=offline)
+            assert (refused.status_code, refused.json()) == (409, {"state": "profile_unavailable"})
+            assert desk.logins == [A]
+            gone = await desktop.get("/api/workspace", params={"poll": "1"}, headers=offline)
+            assert (gone.status_code, gone.json()) == (409, {"state": "sign_in_required"})
+            # No Workspace is held any more, so the panel names none: it follows the
+            # profile, and so does the next sign-in.
+            assert await destination(desktop) == shown(B)
+            typed = await desktop.post("/api/login", json={"username": "alice", "password": PASSWORD})
+            assert typed.status_code == 200, typed.text
+            assert desk.logins == [A, B]
+            assert await destination(desktop) == shown(B)
 
     run(tmp_path, monkeypatch, scenario)
