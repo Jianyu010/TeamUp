@@ -32,6 +32,8 @@ class Server:
         self.commands = ["create_room"]
         self.failure = None  # raised for the next command: before or after it took effect
         self.commit_first = False
+        self.late = None  # an event to wait for before the next refusal is answered
+        self.waiting = asyncio.Event()
         self.sent = []
         self.rooms = {}
         self.direct = []
@@ -67,6 +69,10 @@ class Server:
             body["operation_id"] not in self.rooms
         ):
             # The receipt comes first, then the request is refused as an unknown field is.
+            if self.late is not None:
+                late, self.late = self.late, None
+                self.waiting.set()
+                await late.wait()
             raise ClientError("invalid_request", "The request is invalid.")
         if failure is None or self.commit_first:
             self.rooms[body["operation_id"]] = body["parameters"]
@@ -85,12 +91,13 @@ class Server:
 
 
 @asynccontextmanager
-async def running(tmp_path):
+async def running(tmp_path, server=None):
+    """A Client on the store in ``tmp_path``. Several can run there, each like a process of its own."""
     config = SimpleNamespace(
         server_url="http://127.0.0.1", account_token=None, enrollment_key=None, secure_private=True,
         bindings=(Binding("key-a", "token-a", *IDENTITY),), installs=(), socket_path=tmp_path / "c.sock",
     )
-    server = Server()
+    server = server or Server()
     with open_store(config.socket_path) as notices, open_room_store(config.socket_path) as store:
         client = build_coordinator(config, server, notices, None, None, {})
         commands = RoomCommands(store, server.request, client.binding_current)
@@ -164,8 +171,11 @@ async def test_nothing_is_sent_while_the_server_offers_no_hidden_rooms(app):
 
 
 def lost(app, *, committed):
-    """The next command's answer is lost, after or before it took effect."""
-    app.server.failure, app.server.commit_first = "unavailable", committed
+    """The next command's answer is lost, after or before it took effect.
+
+    ``outcome_unknown`` is what the Client's transport raises for a sent command.
+    """
+    app.server.failure, app.server.commit_first = "outcome_unknown", committed
 
 
 async def lose_the_answer(app, *, committed):
@@ -242,13 +252,75 @@ async def test_without_a_clear_answer_the_lost_creation_stays_and_nothing_is_cre
     assert len(app.server.rooms) == 2
 
 
+@pytest.mark.parametrize("failure", ["outcome_unknown", "not_sent"])
+def test_a_repeated_creation_without_an_answer_is_not_called_uncreated(tmp_path, failure):
+    """The first attempt created the room; whatever stops the second one proves nothing."""
+    async def go():
+        async with running(tmp_path) as app:
+            await lose_the_answer(app, committed=True)
+            app.server.failure, app.server.commit_first = failure, False
+            error = await refused(app.create(**HIDDEN))
+            assert error.code == "command_outcome_unknown"
+            assert "created no room" not in error.message
+            assert (await app.create(**HIDDEN))["room_id"] == ROOM
+            assert len(set(operations(app))) == len(app.server.rooms) == 1
+
+    asyncio.run(go())
+
+
+#: What the Client's transport raises for 401, 403, 404, 409 and 429.
+@pytest.mark.parametrize("failure", ["not_registered", "forbidden", "not_found", "conflict", "rate_limited"])
+@pytest.mark.parametrize("repeated_by", ["the same request", "an ordinary creation"])
+def test_another_refusal_of_the_repeated_creation_proves_nothing_and_blocks_it(tmp_path, failure, repeated_by):
+    async def go():
+        async with running(tmp_path) as app:
+            await lose_the_answer(app, committed=True)
+            app.server.failure, app.server.commit_first = failure, False
+            if repeated_by == "the same request":
+                error = await refused(app.create(**HIDDEN))
+                assert error.code == "command_outcome_unknown"
+                assert "created no room" not in error.message
+            await app.create(name="Open")
+            assert (await refused(app.create(**HIDDEN))).code == "command_outcome_unknown"
+            assert [body["parameters"]["name"] for body in app.server.sent] == ["Plan", "Plan", "Open"]
+
+    asyncio.run(go())
+
+
 @scenario
-async def test_another_refusal_of_the_repeated_creation_proves_nothing(app):
-    await lose_the_answer(app, committed=True)
-    app.server.failure = "forbidden"
-    error = await refused(app.create(**HIDDEN))
-    assert error.code == "command_outcome_unknown"
-    assert "created no room" not in error.message
+async def test_an_ordinary_creation_waits_while_hidden_rooms_are_offered(app):
+    lost(app, committed=True)
+    await refused(app.create(**HIDDEN))
+    assert (await refused(app.create(name="Open"))).code == "command_pending"
+    assert len(app.server.sent) == 1
+
+
+@pytest.mark.parametrize("answered", [True, False])
+def test_a_late_refusal_does_not_undo_what_another_client_created_since(tmp_path, answered):
+    async def go():
+        async with running(tmp_path) as first, running(tmp_path, first.server) as second:
+            server = first.server
+            await lose_the_answer(first, committed=False)
+            server.late = late = asyncio.Event()
+            repeating = asyncio.create_task(refused(first.create(**HIDDEN)))
+            await server.waiting.wait()
+
+            server.offers = True  # and the other Client process repeats the same command
+            if answered:
+                assert (await second.create(**HIDDEN))["room_id"] == ROOM
+            else:
+                lost(second, committed=True)
+                assert (await refused(second.create(**HIDDEN))).code == "command_outcome_unknown"
+            late.set()
+            error = await repeating
+            assert error.code == "command_outcome_unknown"
+            assert "created no room" not in error.message
+
+            if not answered:
+                assert (await first.create(**HIDDEN))["room_id"] == ROOM
+            assert len(set(operations(first))) == len(server.rooms) == 1
+
+    asyncio.run(go())
 
 
 @pytest.mark.parametrize("noticed_by", ["reconnection", "the same request"])
