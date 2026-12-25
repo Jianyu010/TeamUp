@@ -182,12 +182,38 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.12.0'
       - name: Install uv
         run: python -m pip install uv==0.11.14
       - name: Sync the locked workspace
         run: uv sync --frozen --all-packages
-      - name: Cross-process tests (server, clients, MCP sessions)
-        run: uv run --no-sync python -m pytest -q tests/integration tests/plugin/mcp -p scripts.ci.pytest_outcomes --outcomes-file=results/linux-st.jsonl
+      # The operations, WSL desktop and Node unit tests are here because 3 · Linux UT is at
+      # its time limit; they move back when it is split (docs/ci/README.md).
+      - name: Cross-process tests (server, clients, MCP sessions), operations and WSL desktop unit tests
+        run: >-
+          uv run --no-sync python -m pytest -q tests/integration tests/plugin/mcp
+          tests/client/windows-wsl tests/scripts/ops
+          -p scripts.ci.pytest_outcomes --outcomes-file=results/linux-st.jsonl
+      - name: Node tests that need no desktop
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          paths=(
+            tests/client/windows-wsl/desktop
+            tests/client/windows/desktop
+            tests/dashboards
+            tests/server
+          )
+          for path in "${paths[@]}"; do
+            test -d "$path" || { echo "missing test directory: $path" >&2; exit 1; }
+          done
+          # An assignment fails the step when find or sort fails; a process substitution would not.
+          found=$(find "${paths[@]}" -type f \( -name '*.test.cjs' -o -name '*.test.mjs' -o -name '*.test.js' \) | sort)
+          test -n "$found" || { echo "no JavaScript tests found" >&2; exit 1; }
+          mapfile -t files <<< "$found"
+          node --test "${files[@]}"
       - name: Keep outcomes
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
@@ -507,7 +533,8 @@ jobs:
           mapfile -t deselect < <(uv run --no-sync python -m scripts.ci.windows_pytest deselect | tr -d '\r')
           uv run --no-sync python -m pytest -v -rfEs --continue-on-collection-errors -o faulthandler_timeout=300 \
             --junitxml=results/windows-unit.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes --outcomes-file=results/windows-unit.jsonl \
-            "${deselect[@]}" tests/scripts/ci 2>&1 | tee results/windows-unit.log
+            "${deselect[@]}" tests/scripts/ci \
+            tests/scripts/ops/test_check_windows_migration.py tests/scripts/ops/test_restore_backup.py tests/scripts/ops/test_snapshot_sqlite.py 2>&1 | tee results/windows-unit.log
       - name: Run the listed exclusions (never fails the job)
         if: ${{ !cancelled() }}
         continue-on-error: true
@@ -515,7 +542,8 @@ jobs:
         run: |
           set -o pipefail
           uv run --no-sync python -m scripts.ci.windows_pytest run-excluded \
-            --out results/windows-unit.excluded.jsonl tests/scripts/ci 2>&1 | tee results/windows-unit.excluded.log
+            --out results/windows-unit.excluded.jsonl tests/scripts/ci \
+            tests/scripts/ops/test_check_windows_migration.py tests/scripts/ops/test_restore_backup.py tests/scripts/ops/test_snapshot_sqlite.py 2>&1 | tee results/windows-unit.excluded.log
       - name: Keep logs and JUnit
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
@@ -821,8 +849,11 @@ jobs:
             tests/client/windows/native-desktop; do
             test -d "$directory" || { echo "missing test directory: $directory" >&2; exit 1; }
           done
-          test -f tests/client/windows-wsl/desktop/console-protocol.test.cjs \
-            || { echo "missing WSL console-protocol test" >&2; exit 1; }
+          for file in \
+            tests/client/windows-wsl/desktop/console-protocol.test.cjs \
+            tests/client/windows-wsl/desktop/install-win.test.cjs; do
+            test -f "$file" || { echo "missing test file: $file" >&2; exit 1; }
+          done
           mapfile -t files < <(
             find \
               tests/client/shared/desktop \
@@ -830,7 +861,9 @@ jobs:
               tests/client/shared/harnesses \
               tests/client/windows/native-desktop \
               -type f \( -name '*.test.cjs' -o -name '*.test.mjs' -o -name '*.test.js' \)
-            printf '%s\n' tests/client/windows-wsl/desktop/console-protocol.test.cjs
+            printf '%s\n' \
+              tests/client/windows-wsl/desktop/console-protocol.test.cjs \
+              tests/client/windows-wsl/desktop/install-win.test.cjs
           )
           test "${#files[@]}" -gt 0 || { echo "no JavaScript tests found" >&2; exit 1; }
           node --test \
