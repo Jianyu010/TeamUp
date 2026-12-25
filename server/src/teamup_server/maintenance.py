@@ -31,7 +31,7 @@ def _watch(name: str, events: SimpleQueue[_Event]) -> None:
     it. This thread does all the waiting and logging, and ends on "closed".
     """
     started: float | None = None
-    due = _SLOW_PASS_SECONDS
+    due = _SLOW_PASS_SECONDS  # Above the limit once this pass was reported.
     while True:
         try:
             event, at = events.get(
@@ -50,7 +50,9 @@ def _watch(name: str, events: SimpleQueue[_Event]) -> None:
         if event == "started":
             started, due = at, _SLOW_PASS_SECONDS
             continue
-        if started is not None and at - started >= _SLOW_PASS_SECONDS:
+        # The end may be stamped just under the limit and still arrive after the report.
+        reported = due > _SLOW_PASS_SECONDS
+        if started is not None and (reported or at - started >= _SLOW_PASS_SECONDS):
             _warn("Maintenance pass %s %s after %.0f s", name, event, at - started)
         started = None
 
@@ -89,9 +91,15 @@ class Maintenance:
         watcher = Thread(
             target=_watch, args=(name, events), name="teamup-maintenance-watch", daemon=True
         )
-        self._worker = worker
-        worker.start()
+        # The watcher first, so that a failed start leaves no maintenance running.
         watcher.start()
+        try:
+            worker.start()
+        except BaseException:
+            self._stopping.set()
+            events.put(("closed", monotonic()))
+            raise
+        self._worker = worker
 
     def stop(self) -> None:
         self._stopping.set()

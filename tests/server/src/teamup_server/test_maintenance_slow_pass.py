@@ -48,6 +48,13 @@ class Clock:
                 lambda: self.queues[-1].idle() and self.queues[-1].deadline is None, WAIT
             )
 
+    def wake_early(self):
+        """End the watcher's wait before its time, as a real timeout sometimes does."""
+        with self.changed:
+            self.queues[-1].early = True
+            self.changed.notify_all()
+        self.settle()
+
     def advance(self, seconds):
         self.settle()
         with self.changed:
@@ -63,12 +70,14 @@ class _Queue:
         self.clock = clock
         self.items = deque()
         self.waiting = False
+        self.early = False
         self.deadline = None
 
     def idle(self):
         return (
             self.waiting
             and not self.items
+            and not self.early
             and (self.deadline is None or self.deadline > self.clock.now)
         )
 
@@ -84,10 +93,12 @@ class _Queue:
             self.clock.changed.notify_all()
             assert self.clock.changed.wait_for(
                 lambda: self.items
+                or self.early
                 or (self.deadline is not None and self.clock.now >= self.deadline),
                 WAIT,
             )
             self.waiting = False
+            self.early = False
             if self.items:
                 return self.items.popleft()
             raise Empty
@@ -159,6 +170,7 @@ def joins(threads):
 
 
 def assert_all_end(threads):
+    threads = [thread for thread in threads if thread.ident is not None]  # Started.
     for thread in threads:
         thread.join(WAIT)
     assert not [thread.name for thread in threads if thread.is_alive()]
@@ -168,13 +180,12 @@ def test_a_blocked_pass_is_reported_while_it_runs_at_doubling_times(clock, lines
     blocked = Blocked()
     with Maintenance(blocked.maintain_rooms, HOUR):
         assert blocked.entered.wait(WAIT)
-        clock.advance(9.5)
-        assert lines() == []
         expected = []
-        for step, seconds in ((0.5, 10), (10, 20), (20, 40), (40, 80)):
-            clock.advance(step / 2)
+        for step, seconds in ((10, 10), (10, 20), (20, 40), (40, 80)):
+            clock.advance(step - 1 / 64)
+            clock.wake_early()
             assert lines() == expected
-            clock.advance(step / 2)
+            clock.advance(1 / 64)
             expected.append(running(seconds))
             assert lines() == expected
         clock.advance(5)
@@ -206,6 +217,73 @@ def test_a_slow_pass_gets_its_end_line_even_if_the_watcher_never_woke(clock, lin
         blocked.release.set()
         clock.pass_over()
         assert lines() == [ended("finished", 10)]
+
+
+def test_a_reported_pass_gets_its_end_line_even_if_it_ended_just_under_the_limit(
+    clock, lines
+):
+    events = clock.queue()
+    watcher = maintenance.Thread(
+        target=maintenance._watch, args=("maintain_rooms", events), daemon=True
+    )
+    watcher.start()
+    events.put(("started", clock.now))
+    clock.advance(10)
+    # Stamped before the report, but handed over after it.
+    events.put(("finished", clock.now - 1 / 64))
+    clock.pass_over()
+    assert lines() == [running(10), ended("finished", 10)]
+    events.put(("started", clock.now))
+    events.put(("finished", clock.now + 1))
+    events.put(("closed", clock.now + 1))
+    watcher.join(WAIT)
+    assert lines() == [running(10), ended("finished", 10)]
+
+
+def test_a_failed_pass_waits_for_the_cadence_before_the_next(clock, monkeypatch):
+    calls, decided = [], Event()
+
+    class Stopping(Event):
+        def wait(self, timeout=None):
+            decided.set()
+            return super().wait(timeout)
+
+    def maintain_rooms():
+        calls.append(None)
+        if len(calls) > 1:
+            decided.set()
+            return False
+        raise RuntimeError("broken")
+
+    monkeypatch.setattr(maintenance, "Event", Stopping)
+    with Maintenance(maintain_rooms, HOUR):
+        assert decided.wait(WAIT)
+        assert len(calls) == 1
+
+
+@pytest.mark.parametrize("refused", [WORKER, WATCHER])
+def test_a_failed_start_leaves_nothing_running(clock, threads, monkeypatch, refused):
+    calls = []
+
+    def maintain_rooms():
+        calls.append(None)
+        return False
+
+    def start(thread):
+        if thread.name == refused:
+            raise RuntimeError("can't start new thread")
+        Thread.start(thread)
+
+    component = Maintenance(maintain_rooms, HOUR)
+    with monkeypatch.context() as patch:
+        patch.setattr(maintenance.Thread, "start", start)
+        with pytest.raises(RuntimeError, match="can't start new thread"):
+            component.start()
+    assert_all_end(threads)
+    assert calls == []
+    component.stop()
+    with component:  # A later start is not refused as a second one.
+        clock.pass_over()
 
 
 def test_a_failing_slow_pass_says_so_and_the_next_pass_starts_from_zero(clock, lines):
