@@ -1,0 +1,381 @@
+// First-run connection screen (#571).
+import assert from "node:assert/strict";
+import {readFileSync} from "node:fs";
+import {test} from "node:test";
+import vm from "node:vm";
+
+const consoleDirectory = new URL("../../../../../../client/shared/src/teamup_client/console/", import.meta.url);
+const {startSetup} = await import(new URL("console-settings.mjs", consoleDirectory));
+
+const PROVIDERS = [
+  {id: "ssh", mode: "native", label: "SSH tunnel", help: "Use a known host or OpenSSH alias.", fields: [
+    {id: "host", label: "SSH host or alias", placeholder: "team-server"},
+    {id: "user", label: "Username", optional: true},
+    {id: "ssh_port", label: "SSH port", type: "number", optional: true},
+    {id: "remote_port", label: "TeamUp server port", type: "number", value: "8765"},
+    {id: "identity_file", label: "Private key path", type: "file", optional: true},
+  ]},
+  {id: "https", mode: "native", label: "HTTPS", help: "Use an HTTPS origin.", fields: [
+    {id: "url", label: "Server URL", placeholder: "https://team.example.com:8765"},
+    {id: "ca_file", label: "Custom CA certificate path", type: "file", optional: true},
+    // No shipped form has one; the screen must not render it if one appears.
+    {id: "credential", label: "Token", type: "password", optional: true},
+  ]},
+  {id: "http", mode: "native", label: "Local HTTP", help: "Loopback addresses only.", fields: [
+    {id: "url", label: "Server URL", value: "http://127.0.0.1:8765"},
+  ]},
+];
+const ORIGINAL = {id: "default", name: "Original TeamUp profile", mode: "native"};
+const WORK = {id: "work", name: "Work", provider: "ssh", mode: "native", remembered: false,
+  fields: {host: "office", identity_file: "/Users/me/.ssh/id_work"}};
+const LAB = {id: "lab", name: "Lab", provider: "https", mode: "native", remembered: false,
+  fields: {url: "https://lab.example", ca_file: "/Users/me/lab-ca.pem"}};
+const CHAT = {id: "chat", name: "Old chat", provider: "slack", mode: "chat", fields: {room: "C1"}, remembered: true};
+
+let focused;
+// A control inside a disabled fieldset cannot take focus.
+let focusBlocked = () => false;
+function element(tag, text) {
+  const el = {
+    tag, className: "", textContent: text ?? "", children: [], dataset: {}, hidden: false,
+    type: "", disabled: false, attributes: {}, listeners: {}, value: "", name: "",
+    setAttribute(name, value) { this.attributes[name] = String(value); },
+    removeAttribute(name) { delete this.attributes[name]; },
+    append(...nodes) { this.children.push(...nodes); },
+    replaceChildren(...nodes) { this.children = [...nodes]; },
+    addEventListener(type, handler) { (this.listeners[type] ??= []).push(handler); },
+    fire(type, event) { for (const handler of this.listeners[type] ?? []) handler(event); },
+    focus() { if (!focusBlocked()) focused = this; },
+    contains(node) { return node === this || this.children.some(child => child.contains(node)); },
+    querySelector(selector) {
+      for (const child of this.children) {
+        if (child.tag === selector) return child;
+        const found = child.querySelector(selector);
+        if (found) return found;
+      }
+      return null;
+    },
+    all(selector, found = []) {
+      for (const child of this.children) {
+        if (child.tag === selector) found.push(child);
+        child.all(selector, found);
+      }
+      return found;
+    },
+    get text() { return [this.textContent, ...this.children.map(child => child.text)].join(" "); },
+  };
+  for (const prop of ["onclick", "onsubmit"]) {
+    Object.defineProperty(el, prop, {set(fn) { el.listeners[prop.slice(2)] = [fn]; }});
+  }
+  return el;
+}
+
+function screen(answer) {
+  const nodes = new Map();
+  for (const [id, tag] of Object.entries({
+    "connection-setup": "section", "connection-setup-form": "form", "setup-controls": "fieldset",
+    "setup-types": "fieldset", "setup-inputs": "div", "setup-status": "p", "setup-help": "p",
+    "setup-retry": "button", "setup-saved": "fieldset", "setup-saved-list": "ul",
+    "setup-test": "button", "setup-connect": "button",
+  })) nodes.set(id, element(tag));
+  const node = id => nodes.get(id);
+  // The same nesting as index.html.
+  node("connection-setup").append(node("connection-setup-form"));
+  node("connection-setup-form").append(node("setup-saved"), node("setup-controls"), node("setup-retry"), node("setup-status"));
+  node("setup-saved").append(node("setup-saved-list"));
+  node("setup-controls").append(node("setup-types"), node("setup-help"), node("setup-inputs"), node("setup-test"), node("setup-connect"));
+  node("connection-setup").hidden = node("setup-saved").hidden = true;
+  node("setup-controls").hidden = node("setup-retry").hidden = true;
+  node("connection-setup-form").reportValidity = () => true;
+  const requests = [];
+  let connected = 0;
+  focused = undefined;
+  focusBlocked = () => node("setup-controls").disabled;
+  globalThis.document = {getElementById: id => nodes.get(id), createElement: tag => element(tag),
+    get activeElement() { return focused; }};
+  globalThis.fetch = async (path, options) => {
+    const body = JSON.parse(options.body);
+    requests.push({path, body});
+    const result = await answer(body, requests.length);
+    return Response.json(result.body ?? result, {status: result.status ?? 200});
+  };
+  const setup = startSetup({onConnected: async () => { connected++; }});
+  const settle = async () => { for (let i = 0; i < 6; i++) await new Promise(resolve => setTimeout(resolve, 0)); };
+  const choices = () => node("setup-types").all("label").map(label => ({
+    radio: label.querySelector("input"), name: label.querySelector("span").textContent,
+  }));
+  const fields = () => node("setup-inputs").all("label").map(label => ({
+    label: label.textContent, box: label.querySelector("input"),
+  }));
+  const pick = async id => {
+    const {radio} = choices().find(choice => choice.radio.value === id);
+    radio.fire("change");
+    await settle();
+  };
+  const fill = values => {
+    for (const [name, value] of Object.entries(values)) fields().find(field => field.box.name === name).box.value = value;
+  };
+  const connect = async () => {
+    node("connection-setup-form").fire("submit", {preventDefault() {}});
+    await settle();
+  };
+  const testConnection = async () => { node("setup-test").fire("click"); await settle(); };
+  return {node, requests, setup, settle, choices, fields, pick, fill, connect, testConnection,
+    get connected() { return connected; }};
+}
+
+const list = (overrides = {}) => ({providers: PROVIDERS, profiles: [ORIGINAL], active: "default",
+  actions: ["browse"], ...overrides});
+
+test("a clean profile is offered HTTPS, SSH and Local with each provider's own fields", async () => {
+  const fx = screen(() => list());
+  fx.setup.show();
+  await fx.settle();
+  assert.equal(fx.node("connection-setup").hidden, false);
+  assert.equal(fx.node("setup-controls").hidden, false);
+  assert.deepEqual(fx.choices().map(choice => [choice.radio.value, choice.name, choice.radio.type]),
+    [["https", "HTTPS", "radio"], ["ssh", "SSH", "radio"], ["http", "Local", "radio"]]);
+  assert.deepEqual(fx.choices().map(choice => choice.radio.checked), [true, false, false]);
+  // The first choice has keyboard focus when the screen opens.
+  assert.equal(focused, fx.choices()[0].radio);
+  assert.equal(fx.node("setup-types").children[0].tag, "legend");
+  // HTTPS: an origin and an optional private CA. No connection name on first run.
+  assert.deepEqual(fx.fields().map(field => [field.box.name, field.label, field.box.required]), [
+    ["url", "Server URL", true], ["ca_file", "Custom CA certificate path (optional)", false]]);
+  await fx.pick("ssh");
+  assert.deepEqual(fx.fields().map(field => [field.box.name, field.box.required, field.box.value]), [
+    ["host", true, ""], ["user", false, ""], ["ssh_port", false, ""],
+    ["remote_port", true, "8765"], ["identity_file", false, ""]]);
+  await fx.pick("http");
+  assert.deepEqual(fx.fields().map(field => [field.box.name, field.box.value]), [["url", "http://127.0.0.1:8765"]]);
+  // No saved connection is offered, and nothing was tested or saved yet.
+  assert.equal(fx.node("setup-saved").hidden, true);
+  assert.deepEqual(fx.requests.map(request => request.body.op), ["list"]);
+});
+
+test("the screen never asks for a password and sends nothing to sign-in", async () => {
+  const fx = screen(body => body.op === "list" ? list() : {state: "ready"});
+  fx.setup.show();
+  await fx.settle();
+  for (const id of ["https", "ssh", "http"]) {
+    await fx.pick(id);
+    for (const box of fx.node("connection-setup").all("input")) {
+      assert.notEqual(box.type, "password");
+      assert.ok(!["credential", "password", "username"].includes(box.name), box.name);
+    }
+  }
+  await fx.pick("https");
+  fx.fill({url: " https://team.example ", ca_file: ""});
+  await fx.testConnection();
+  assert.equal(fx.node("setup-status").textContent, "Connection verified. Choose Connect to continue.");
+  assert.equal(fx.connected, 0);
+  await fx.connect();
+  assert.deepEqual(fx.requests.map(request => request.path), ["/api/settings", "/api/settings", "/api/settings"]);
+  // Test names the original entry, as Connect does, and saves nothing; Connect publishes the original profile.
+  assert.deepEqual(fx.requests[1].body,
+    {op: "test", id: "default", provider: "https", fields: {url: "https://team.example", ca_file: ""}});
+  assert.deepEqual(fx.requests[2].body,
+    {op: "save", id: "default", provider: "https", fields: {url: "https://team.example", ca_file: ""}});
+  assert.equal(fx.connected, 1);
+  assert.equal(fx.node("setup-status").textContent, "Connected. Opening sign-in…");
+});
+
+test("a failed check is reported in plain words and can be retried", async () => {
+  let reachable = false;
+  const fx = screen(body => body.op === "list" ? list()
+    : reachable ? {state: "ready"} : {error: "server_unavailable"});
+  fx.setup.show();
+  await fx.settle();
+  await fx.pick("http");
+  focused = undefined;
+  await fx.connect();
+  const status = fx.node("setup-status");
+  assert.equal(status.textContent, "No TeamUp Server answered at this address. Check the address and that the Server is running.");
+  assert.equal(status.dataset.error, "true");
+  assert.equal(fx.connected, 0);
+  // The controls work again. With focus nowhere on the screen, it goes to the button that was used.
+  assert.equal(fx.node("setup-controls").disabled, false);
+  assert.equal(focused, fx.node("setup-connect"));
+  assert.equal(fx.node("connection-setup").attributes["aria-busy"], undefined);
+  // Focus returns to the field the person was in when they pressed Enter.
+  const url = fx.fields()[0].box;
+  url.focus();
+  await fx.connect();
+  assert.equal(focused, url);
+  await fx.pick("ssh");
+  fx.fill({host: "office"});
+  await fx.connect();
+  assert.match(status.textContent, /^SSH connected, but no TeamUp Server answered on that port\./);
+  await fx.pick("https");
+  fx.fill({url: "https://team.example"});
+  await fx.connect();
+  assert.match(status.textContent, /could not verify a TeamUp Server at this address.*CA certificate\.$/);
+  await fx.pick("http");
+  reachable = true;
+  await fx.connect();
+  assert.equal(fx.connected, 1);
+  assert.equal(status.dataset.error, "false");
+  for (const [code, text] of [
+    ["profile_exists", /already exists/], ["client_running", /still running in the background.*Restart this computer/],
+    ["profile_location_unusable", /cannot use the place where it keeps its profile/],
+    ["update_required", /Update the TeamUp Client runtime/],
+    ["host_verification_failed", /host key/], ["file_unavailable", /missing or inaccessible/],
+    ["some_new_code", /Could not complete the request/],
+  ]) {
+    const failing = screen(body => body.op === "list" ? list() : {error: code});
+    failing.setup.show();
+    await failing.settle();
+    await failing.connect();
+    assert.match(failing.node("setup-status").textContent, text);
+    // A code is never shown raw.
+    assert.ok(!failing.node("setup-status").textContent.includes(code));
+    // Test connection reports the same refusal, and never says to choose Connect.
+    await failing.testConnection();
+    assert.match(failing.node("setup-status").textContent, text);
+    assert.equal(failing.node("setup-status").dataset.error, "true");
+  }
+});
+
+test("a second click while a check runs sends nothing more", async () => {
+  let release;
+  const fx = screen(body => body.op === "list" ? list() : new Promise(resolve => { release = resolve; }));
+  fx.setup.show();
+  await fx.settle();
+  fx.fill({url: "https://team.example"});
+  await fx.connect();
+  assert.equal(fx.node("setup-controls").disabled, true);
+  assert.equal(fx.node("connection-setup").attributes["aria-busy"], "true");
+  await fx.connect();
+  await fx.testConnection();
+  assert.equal(fx.requests.length, 2);
+  release({state: "ready"});
+  await fx.settle();
+  assert.equal(fx.connected, 1);
+});
+
+test("with a deleted named profile the saved connections are offered by name only", async () => {
+  const fx = screen(body => body.op === "list"
+    ? list({profiles: [ORIGINAL, WORK, LAB, CHAT], active: "work"})
+    : body.op === "select" ? {state: "switching"} : {state: "switching"});
+  fx.setup.show();
+  await fx.settle();
+  const rows = fx.node("setup-saved-list").children;
+  assert.equal(fx.node("setup-saved").hidden, false);
+  // Keyboard focus starts on the first control in reading order.
+  assert.equal(focused, rows[0].querySelector("button"));
+  // The entry whose file is missing and the unsupported record are not offered.
+  assert.deepEqual(rows.map(row => row.querySelector("span").textContent), ["Original TeamUp profile", "Lab"]);
+  assert.deepEqual(rows.map(row => row.querySelector("button").attributes["aria-label"]),
+    ["Connect to Original TeamUp profile", "Connect to Lab"]);
+  // No saved field, such as a key or certificate path, reaches the screen.
+  assert.ok(!/id_work|lab-ca|lab\.example|office/.test(fx.node("connection-setup").text));
+  rows[1].querySelector("button").fire("click");
+  await fx.settle();
+  assert.deepEqual(fx.requests.at(-1).body, {op: "select", id: "lab"});
+  assert.equal(fx.connected, 0);
+  // A new connection here is a named one; the original profile is not published, and a test names no entry.
+  fx.fill({name: "Work 2", url: "https://team.example"});
+  await fx.testConnection();
+  assert.deepEqual(fx.requests.at(-1).body,
+    {op: "test", provider: "https", fields: {url: "https://team.example", ca_file: ""}});
+  assert.deepEqual(fx.fields().map(field => field.box.name), ["name", "url", "ca_file"]);
+  fx.fill({name: "Work 2", url: "https://team.example"});
+  await fx.connect();
+  assert.deepEqual(fx.requests.at(-1).body,
+    {op: "save", name: "Work 2", provider: "https", fields: {url: "https://team.example", ca_file: ""}});
+  assert.equal(fx.node("setup-status").textContent, "Connected. Opening sign-in…");
+  assert.equal(fx.connected, 0);
+});
+
+test("with the original profile missing, named connections are offered and the original is not", async () => {
+  const fx = screen(() => list({profiles: [ORIGINAL, WORK]}));
+  fx.setup.show();
+  await fx.settle();
+  assert.deepEqual(fx.node("setup-saved-list").children.map(row => row.querySelector("span").textContent), ["Work"]);
+  assert.deepEqual(fx.fields().map(field => field.box.name), ["url", "ca_file"]);
+});
+
+test("without a Client runtime the screen says so and can try again", async () => {
+  let installed = false;
+  const fx = screen(() => list({providers: installed ? PROVIDERS : []}));
+  fx.setup.show();
+  await fx.settle();
+  assert.equal(fx.node("setup-controls").hidden, true);
+  assert.equal(fx.node("setup-retry").hidden, false);
+  assert.match(fx.node("setup-status").textContent, /Install or update the TeamUp Client runtime/);
+  installed = true;
+  fx.node("setup-retry").fire("click");
+  await fx.settle();
+  assert.equal(fx.node("setup-controls").hidden, false);
+  assert.equal(fx.node("setup-retry").hidden, true);
+  assert.equal(fx.choices().length, 3);
+
+  const broken = screen(() => ({status: 503, body: {error: "unavailable"}}));
+  broken.setup.show();
+  await broken.settle();
+  assert.equal(broken.node("setup-retry").hidden, false);
+  assert.equal(broken.node("setup-status").dataset.error, "true");
+});
+
+test("showing the screen again does not reload it, and hiding clears what was typed", async () => {
+  const fx = screen(() => list());
+  fx.setup.show();
+  await fx.settle();
+  fx.fill({url: "https://team.example"});
+  fx.setup.show();
+  await fx.settle();
+  assert.equal(fx.requests.length, 1);
+  assert.equal(fx.fields()[0].box.value, "https://team.example");
+  fx.setup.hide();
+  assert.equal(fx.node("connection-setup").hidden, true);
+  assert.equal(fx.fields().length, 0);
+});
+
+// The Console script has no module harness, so the function that decides
+// when the screen appears is run from its source.
+test("only the setup state shows the screen; an existing profile never does", () => {
+  const source = readFileSync(new URL("console.js", consoleDirectory), "utf8");
+  const start = source.indexOf("function renderManagedConnection(snapshot) {");
+  const end = source.indexOf("async function changeConnection(intent)");
+  assert.ok(start > 0 && end > start);
+  const nodes = new Map();
+  const context = {
+    calls: [],
+    get: id => nodes.get(id) ?? nodes.set(id, {hidden: false, textContent: ""}).get(id),
+    connectionMessages: {ssh_unavailable: "OpenSSH could not reach the host."},
+    connectionSetup: {show: () => context.calls.push("show"), hide: () => context.calls.push("hide")},
+    clientStartup: {hidden: false}, signIn: {hidden: false}, state: {workspace: {}},
+    setConnection: () => {}, showConnection: () => {},
+    managedConnection: undefined, connectionUnsupported: false, changingConnection: false,
+  };
+  vm.runInNewContext(source.slice(start, end), context);
+  for (const snapshot of [
+    {state: "unmanaged"}, {state: "ready", intent: "connected"}, {state: "connecting", intent: "connected"},
+    {state: "disconnected", intent: "disconnected"}, {state: "connecting", intent: "connected", error: "ssh_unavailable"},
+  ]) {
+    context.calls.length = 0;
+    context.signIn.hidden = false;
+    context.renderManagedConnection(snapshot);
+    assert.deepEqual(context.calls, ["hide"], snapshot.state);
+    assert.equal(context.signIn.hidden, false);
+  }
+  context.calls.length = 0;
+  context.renderManagedConnection({state: "setup_required", intent: "disconnected"});
+  assert.deepEqual(context.calls, ["show"]);
+  assert.equal(context.signIn.hidden, true);
+  assert.equal(context.clientStartup.hidden, true);
+});
+
+test("the first-run markup has labelled groups, a status region and no password field", () => {
+  const html = readFileSync(new URL("index.html", consoleDirectory), "utf8");
+  const section = html.slice(html.indexOf('<section id="connection-setup"'), html.indexOf('<section id="sign-in"'));
+  assert.match(section, /<section id="connection-setup"[^>]*aria-labelledby="connection-setup-title"[^>]*hidden>/);
+  assert.match(section, /<h2 id="connection-setup-title">Connect to TeamUp<\/h2>/);
+  assert.match(section, /<p id="setup-status" role="status">/);
+  assert.match(section, /<legend>Use a saved connection<\/legend>/);
+  assert.doesNotMatch(section, /type="password"|username|Password/i);
+  // Enter in a field submits the form's only submit button, Connect; Test comes before it in tab order.
+  assert.deepEqual([...section.matchAll(/<button id="([^"]+)" type="([^"]+)"/g)].map(match => [match[1], match[2]]),
+    [["setup-test", "button"], ["setup-connect", "submit"], ["setup-retry", "button"]]);
+  assert.doesNotMatch(html, /id="ssh-setup"|id="setup-options"/);
+});

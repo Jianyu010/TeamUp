@@ -91,6 +91,26 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
 .sign-in button { border-color: var(--edge); background: #293b38; color: var(--accent); }
 .sign-in button:disabled { opacity: .6; cursor: wait; }
 #sign-in-status { min-height: 1.45em; color: var(--muted); }
+.connection-setup form { width: min(100%, 460px); }
+.connection-setup fieldset { display: grid; gap: 12px; min-width: 0; margin: 0; padding: 0; border: 0; }
+.connection-setup legend { padding: 0; margin-bottom: 6px; font-weight: 620; }
+.connection-setup .setup-types { gap: 6px; }
+.connection-setup label.setup-type {
+  display: grid; grid-template-columns: auto 1fr; column-gap: 8px; row-gap: 0; align-items: baseline;
+  padding: 8px 10px; border: 1px solid var(--edge); border-radius: 6px;
+}
+.connection-setup label.setup-type:has(input:checked) { border-color: var(--accent); }
+.connection-setup label.setup-type input { width: auto; padding: 0; accent-color: var(--accent); }
+.connection-setup label.setup-type small { grid-column: 2; color: var(--muted); }
+.setup-inputs { display: grid; gap: 12px; }
+.setup-inputs .file-field input { flex: 1; min-width: 0; }
+.setup-actions { display: flex; gap: 8px; justify-content: flex-end; }
+.connection-setup #setup-connect { color: #10231c; font-weight: 620; background: var(--accent); }
+.setup-saved ul { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.setup-saved li { display: flex; gap: 8px; align-items: center; justify-content: space-between; }
+.setup-saved li span { overflow-wrap: anywhere; }
+#setup-status { min-height: 1.45em; color: var(--muted); }
+#setup-status[data-error=true] { color: #ffb4a5; }
 .stage {
   grid-row: 3;
   --rail: 22%; position: relative; isolation: isolate;

@@ -37,7 +37,7 @@ function documentFixture(listResponse) {
   const ids = ["open-settings", "app-settings", "profile-status", "profile-inputs",
     "profile-actions", "profile-form", "host-actions", "profile-list", "add-profile",
     "profile-title", "profile-fields", "profile-help", "settings-close",
-    "versions", "setup-options"];
+    "versions"];
   for (const id of ids) nodes.set(id, element("div"));
   const form = nodes.get("profile-form");
   form.elements = {namedItem: () => element("input")};

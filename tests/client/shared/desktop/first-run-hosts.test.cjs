@@ -1,0 +1,142 @@
+// First run (#571): each desktop host's own main module, loaded against a
+// stand-in Electron, must read the launcher's setup answer and ask the launcher
+// again in place once the bridge has published the profile. The bridge and the
+// protocol handler are the real ones; only Electron, the launcher process and
+// the settings helper process are replaced.
+const assert = require("node:assert/strict");
+const {EventEmitter} = require("node:events");
+const {mkdtemp, readFile, readdir, rm} = require("node:fs/promises");
+const {createRequire} = require("node:module");
+const {tmpdir} = require("node:os");
+const {dirname, join, resolve} = require("node:path");
+const test = require("node:test");
+const {runInNewContext} = require("node:vm");
+
+const origin = "teamup://console";
+const token = "z".repeat(43);
+const setupAnswer = JSON.stringify({state: "setup_required", intent: "disconnected"}) + "\n";
+const address = "http://127.0.0.1:9/#" + token + "\n";
+const providers = [{id: "http", mode: "native", fields: [{id: "url"}]}];
+const draft = {op: "save", id: "default", provider: "http", fields: {url: "http://127.0.0.1:8765"}};
+
+async function start(t, name, replacements) {
+  const main = resolve(__dirname, "../../../../client", name, "desktop/main.cjs");
+  const directory = await mkdtemp(join(tmpdir(), "teamup-first-run-host-"));
+  t.after(() => rm(directory, {recursive: true, force: true}));
+  const run = {directory, launches: 0, published: false, helper: [], restarts: 0, errors: []};
+  const launch = () => { run.launches++; return {stdout: run.published ? address : setupAnswer}; };
+  const helper = async input => {
+    run.helper.push(input.op);
+    if (input.op === "describe") return {providers};
+    if (input.op === "setup") run.published = true;
+    return {state: "ready"};
+  };
+  const app = Object.assign(new EventEmitter(), {
+    isPackaged: false,
+    getPath: () => directory,
+    quit: () => { run.restarts++; },
+    relaunch: () => { run.restarts++; },
+    requestSingleInstanceLock: () => true,
+    setAboutPanelOptions() {},
+    setAppUserModelId() {},
+    whenReady: async () => {},
+  });
+  const browserSession = {
+    protocol: {handle(_scheme, handler) { run.handle = handler; }},
+    on() {},
+    setPermissionCheckHandler() {},
+    setPermissionRequestHandler() {},
+  };
+  const electron = {
+    app,
+    BrowserWindow: class extends EventEmitter {
+      webContents = {on() {}, setWindowOpenHandler() {}};
+      show() {}
+      isDestroyed() { return false; }
+      async loadURL() { run.loaded = true; this.emit("ready-to-show"); }
+    },
+    Menu: {buildFromTemplate() {}, setApplicationMenu() {}, getApplicationMenu: () => null},
+    dialog: {showErrorBox(_title, detail) { run.errors.push(detail); }},
+    ipcMain: {handle() {}},
+    protocol: {registerSchemesAsPrivileged() {}},
+    safeStorage: {},
+    session: {fromPartition: () => browserSession},
+    shell: {},
+  };
+  const load = createRequire(main);
+  const fakes = {electron, ...replacements({load, launch, helper, directory})};
+  runInNewContext(await readFile(main, "utf8"), {
+    __dirname: dirname(main), require: id => fakes[id] ?? load(id), setImmediate, Promise,
+    process: {platform: "darwin", arch: "arm64", resourcesPath: directory, env: {
+      TEAMUP_DESKTOP_CONFIG: join(directory, "client.json"),
+      TEAMUP_DESKTOP_STATE_DIR: directory,
+      TEAMUP_DESKTOP_RUNTIME: join(directory, "runtime"),
+    }},
+  }, {filename: main});
+  for (let i = 0; i < 200 && !run.loaded; i++) await new Promise(done => setTimeout(done, 5));
+  assert.equal(run.loaded, true);
+  assert.deepEqual(run.errors, []);
+  run.send = (path, body) => run.handle(Object.assign(new Request(origin + path, body && {
+    method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body),
+  }), {initiatorOrigin: origin}));
+  return run;
+}
+
+async function firstRunReopensInPlace(t, name, replacements) {
+  const run = await start(t, name, replacements);
+  // The launcher's setup answer reaches the renderer as the setup state.
+  const before = await run.send("/api/connection");
+  assert.equal(before.status, 200);
+  assert.deepEqual(await before.json(), {state: "setup_required", intent: "disconnected"});
+  assert.equal(run.launches, 1);
+  // The cached setup answer is reused until the profile is published.
+  assert.deepEqual(await (await run.send("/api/connection")).json(), {state: "setup_required", intent: "disconnected"});
+  assert.equal(run.launches, 1);
+
+  // The renderer lists the connection types before it offers the form.
+  assert.deepEqual((await (await run.send("/api/settings", {op: "list"})).json()).providers, providers);
+  const saved = await run.send("/api/settings", draft);
+  assert.deepEqual(await saved.json(), {state: "ready"});
+  assert.deepEqual(run.helper.filter(op => op !== "describe"), ["setup"]);
+  // The host neither restarts nor writes a connection catalog.
+  assert.equal(run.restarts, 0);
+  assert.deepEqual((await readdir(run.directory)).filter(file => file.startsWith("connections-")), []);
+
+  // The next request asks the launcher again in place of the cached answer.
+  const after = await run.send("/api/connection");
+  assert.equal(run.launches, 2);
+  const body = await after.json();
+  assert.notEqual(body.state, "setup_required");
+  return {run, after, body};
+}
+
+test("the WSL host reads the launcher's setup answer and asks the launcher again after the first-run save", async t => {
+  const {after, body} = await firstRunReopensInPlace(t, "windows-wsl", ({load, launch, helper}) => ({
+    "./launcher-command.cjs": {
+      launchConsole: async ({settingsCommand}) => settingsCommand ? ["settings-helper"] : launch(),
+      runtimePath: async file => file,
+    },
+    "../../shared/desktop/settings.cjs": {
+      ...load("../../shared/desktop/settings.cjs"),
+      runHelper: (_command, input) => helper(input),
+    },
+  }));
+  // With a Client endpoint the WSL host does not publish this route.
+  assert.equal(after.status, 404);
+  assert.deepEqual(body, {state: "not_found"});
+});
+
+test("the macOS host asks the launcher again after the first-run save", async t => {
+  await firstRunReopensInPlace(t, "macos", ({load, launch, helper, directory}) => ({
+    "node:os": {...require("node:os"), userInfo: () => ({homedir: directory})},
+    "node:child_process": {execFile: (_command, _args, _options, done) => done(null, launch())},
+    "../../shared/desktop/settings.cjs": {
+      ...load("../../shared/desktop/settings.cjs"),
+      runHelper: (_command, input) => helper(input),
+    },
+    "./console-login.cjs": {createDesktopLogin: () => ({restore: async () => {}, setPaused() {}})},
+    "./keychain.cjs": {createKeychain: () => ({})},
+    "./admin-window.cjs": {createAdminWindow: () => ({})},
+    "./updates/update-service.cjs": {createUpdateService: () => ({})},
+  }));
+});

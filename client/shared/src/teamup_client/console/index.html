@@ -48,14 +48,25 @@
       </p>
     </div>
 
-    <section id="ssh-setup" class="sign-in" aria-labelledby="ssh-setup-title" hidden>
-      <form id="ssh-setup-form">
-        <h2 id="ssh-setup-title">Connect to TeamUp</h2>
-        <label>SSH host or alias <input id="ssh-host" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="255" required></label>
-        <label>Server port <input id="ssh-port" type="number" min="1" max="65535" value="8765" required></label>
-        <button id="ssh-connect" type="submit">Connect</button>
-        <button type="button" id="setup-options" hidden>More connection options…</button>
-        <p id="ssh-setup-status" role="status"></p>
+    <section id="connection-setup" class="sign-in connection-setup" aria-labelledby="connection-setup-title" hidden>
+      <form id="connection-setup-form">
+        <h2 id="connection-setup-title">Connect to TeamUp</h2>
+        <p class="muted">Choose how this computer reaches your TeamUp Server. TeamUp checks the connection first, then asks you to sign in.</p>
+        <fieldset id="setup-saved" class="setup-saved" hidden>
+          <legend>Use a saved connection</legend>
+          <ul id="setup-saved-list"></ul>
+        </fieldset>
+        <fieldset id="setup-controls" class="setup-controls" hidden>
+          <fieldset id="setup-types" class="setup-types"></fieldset>
+          <p id="setup-help" class="muted"></p>
+          <div id="setup-inputs" class="setup-inputs"></div>
+          <div class="setup-actions">
+            <button id="setup-test" type="button">Test connection</button>
+            <button id="setup-connect" type="submit">Connect</button>
+          </div>
+        </fieldset>
+        <button id="setup-retry" type="button" hidden>Try again</button>
+        <p id="setup-status" role="status"></p>
       </form>
     </section>
 
