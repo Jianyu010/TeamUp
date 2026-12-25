@@ -374,6 +374,12 @@ def test_signed_in_requests_are_blocked_only_while_none_finishes(monkeypatch):
         now[0] += 5
         assert slots.signed_in_blocked() == 5
         slots.release(member, True)
+        await slots.take(member, False, 0)  # Now the reads are at their own limit,
+        now[0] += 3
+        slots.release(member, True)
+        await slots.take(member, True, 0)  # and only the writes go on.
+        assert slots.signed_in_blocked() == 3
+        slots.release(member, False)
         await slots.take(member, True, 0)
         assert slots.signed_in_blocked() == 0
 

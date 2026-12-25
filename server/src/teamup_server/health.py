@@ -14,6 +14,7 @@ PATH = "/v1/health"
 STUCK_SECONDS = 30.0
 SLOW_SECONDS = 1.0  # Also how long a caller waits for a running probe.
 REUSE_SECONDS = 5.0
+LOG_SECONDS = 60.0  # At most one line for the same answer and reason in this time.
 
 Status = Literal["ok", "slow", "stuck"]
 
@@ -34,7 +35,9 @@ class Health:
         self._since_commit = since_commit
         self._storage_error = storage_error
         self._blocked = blocked  # Seconds since signed-in requests have had no room.
-        self._reported = ("ok", "")
+        self._last: tuple[Status, str] = ("ok", "")
+        # For each answer and reason: when it was last logged, and the changes to it since.
+        self._logged: dict[tuple[Status, str], tuple[float, int]] = {}
         self._running: asyncio.Task[None] | None = None
         self._has_thread = False
         self._ended: float | None = None
@@ -72,12 +75,19 @@ class Health:
             self._running = None
 
     def _report(self) -> Status:
-        """Judge, and log each change of the answer or its reason."""
+        """Judge, and log changes of the answer or its reason, but not each one."""
         status, reason = judged = self._judge()
-        if judged != self._reported:
-            self._reported = judged
-            level = logging.INFO if status == "ok" else logging.WARNING
-            _LOGGER.log(level, "Health is %s%s", status, reason and f": {reason}")
+        now = monotonic()
+        at, changes = self._logged.get(judged, (-LOG_SECONDS, 0))
+        changes += judged != self._last
+        self._last = judged
+        # Also without a new change, so that the log ends with the state that lasts.
+        if changes and now - at >= LOG_SECONDS:
+            often = f" ({changes} times since the last such line)" if changes > 1 else ""
+            # A warning for "ok" too: the Server's log shows nothing below it.
+            _LOGGER.warning("Health is %s%s%s", status, reason and f": {reason}", often)
+            at, changes = now, 0
+        self._logged[judged] = at, changes
         return status
 
     def _judge(self) -> tuple[Status, str]:

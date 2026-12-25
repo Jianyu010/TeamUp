@@ -3,6 +3,7 @@
 import asyncio
 import sqlite3
 import threading
+import time
 from contextlib import closing, contextmanager
 from datetime import timedelta
 from pathlib import Path
@@ -140,8 +141,6 @@ def test_a_probe_without_a_thread_is_stuck_although_writes_finish(world, monkeyp
 
 
 def test_failing_probes_are_slow_and_then_stuck_and_recover(world, caplog):
-    caplog.set_level("INFO", "teamup_server.health")
-
     async def scenario():
         world.error, world.since = CollaborationError("storage_closed"), None
         assert await world.health.status() == "slow"
@@ -177,6 +176,29 @@ def test_storage_errors_and_missing_room_count_although_the_probe_succeeds(
         assert await world.health.status() == status
 
     run(scenario())
+
+
+def test_the_log_repeats_a_line_at_most_once_a_minute(world, caplog):
+    async def scenario():
+        for _ in range(29):  # 58 seconds.
+            for world.blocked, status in ((2.0, "slow"), (0.0, "ok")):
+                assert await world.health.status() == status  # The answer is never held back.
+                world.now += 1
+        assert len(caplog.records) == 2
+        world.blocked = 30.0
+        assert await world.health.status() == "stuck"  # Something new is logged at once.
+        world.blocked = 0.0
+        for _ in range(5):
+            assert await world.health.status() == "ok"
+            world.now += 1
+
+    run(scenario())
+    assert [r.getMessage() for r in caplog.records] == [
+        "Health is slow: no slot for signed-in requests",
+        "Health is ok",
+        "Health is stuck: no slot for signed-in requests",
+        "Health is ok (29 times since the last such line)",
+    ]
 
 
 def test_a_caller_that_goes_away_does_not_end_the_shared_probe(world):
@@ -383,7 +405,7 @@ def test_a_locked_database_is_an_error_until_a_commit_succeeds(server, monkeypat
     with locked(core):
         with pytest.raises(sqlite3.OperationalError, match="locked"):
             core.probe_storage()  # It notices without anybody writing.
-        core._storage_error = None
+        core._storage_errors.clear()
         for _ in range(2):  # Failed turns are no progress, and the first error counts.
             with pytest.raises(sqlite3.OperationalError):
                 core.create_account("late", "a sufficiently long password")
@@ -436,6 +458,71 @@ def test_only_errors_of_the_storage_itself_count(server, raised, noted, write):
     with pytest.raises(sqlite3.OperationalError), core._transaction(write=write):
         raise error
     assert (core.storage_error() or (None,))[0] == noted
+
+
+@pytest.mark.parametrize("order", [("FULL",), ("BUSY", "FULL"), ("FULL", "BUSY"),
+                                   ("BUSY", "FULL", "IOERR"), ("READONLY", "IOERR", "FULL")])
+def test_a_commit_ends_every_error_but_a_full_database_in_any_order(server, monkeypatch, order):
+    core, _, _ = server
+    now = [1000.0]
+    monkeypatch.setattr(core_module, "monotonic", lambda: now[0])
+    for name in order:
+        core._note_storage_error(f"SQLITE_{name}")
+        now[0] += 10
+    assert core.storage_error() == (f"SQLITE_{order[0]}", 10 * len(order))
+    with core._transaction(write=True):
+        pass
+    assert core.storage_error() == ("SQLITE_FULL", 10 * (len(order) - order.index("FULL")))
+    core.retry_storage()
+    assert core.storage_error() is None
+
+
+def test_a_read_only_database_is_slow_until_it_can_be_written(server, monkeypatch):
+    core, _, client = server
+    real = core._configure
+
+    def read_only(connection):
+        real(connection)
+        connection.execute("PRAGMA query_only = 1")
+
+    monkeypatch.setattr(core, "_configure", read_only)
+    with pytest.raises(sqlite3.OperationalError):
+        core.create_account("late", "a sufficiently long password")
+    core.retry_storage()
+    assert core.storage_error()[0] == "SQLITE_READONLY"
+    assert client.get("/v1/health").json() == {"status": "slow"}
+    monkeypatch.undo()
+    core.retry_storage()
+    assert core.storage_error() is None
+
+
+def test_an_io_error_is_slow_until_a_commit_succeeds(server):
+    core, _, client = server
+    error = sqlite3.OperationalError("disk I/O error")
+    error.sqlite_errorcode = sqlite3.SQLITE_IOERR_WRITE
+    with pytest.raises(sqlite3.OperationalError), core._transaction(write=True):
+        raise error
+    assert client.get("/v1/health").json() == {"status": "slow"}
+    core.create_account("late", "a sufficiently long password")
+    assert client.get("/v1/health").json() == {"status": "ok"}
+
+
+def test_the_write_test_gives_a_lock_up_at_once(server):
+    core, _, _ = server
+    core._note_storage_error("SQLITE_FULL")
+    with locked(core):
+        started = time.monotonic()
+        core.retry_storage()
+        assert time.monotonic() - started < 2.5  # Other writes wait up to 5 seconds.
+    assert set(core._storage_errors) == {"SQLITE_FULL", "SQLITE_BUSY"}
+
+
+def test_a_stopping_server_starts_no_write_test(server):
+    core, _, _ = server
+    core._note_storage_error("SQLITE_FULL")
+    core.begin_stop()
+    core.retry_storage()
+    assert core.storage_error()[0] == "SQLITE_FULL"
 
 
 def test_without_a_storage_error_nothing_is_written(server):

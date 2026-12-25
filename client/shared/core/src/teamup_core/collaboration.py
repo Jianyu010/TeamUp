@@ -2627,6 +2627,7 @@ _STORAGE_ERRORS = {
 }
 _DATABASE_FULL = "SQLITE_FULL"
 _STORAGE_TEST_BYTES = 64 * 1024
+_STORAGE_TEST_BUSY_MS = 100
 
 
 def _open_refusal(error: BaseException) -> str | None:
@@ -2825,8 +2826,8 @@ class Collaboration:
         # The running write turn: its method's name and its monotonic start.
         self._write_turn: tuple[str, float] | None = None
         self._committed_at: float | None = None
-        # The first storage error since the last commit: its name and its monotonic time.
-        self._storage_error: tuple[str, float] | None = None
+        # The storage errors that are not over: when each kind first came, monotonic.
+        self._storage_errors: dict[str, float] = {}
         self._stopping = False
         # The maintenance work that a stop may interrupt; the lock keeps it from closing meanwhile.
         self._interruptible: sqlite3.Connection | None = None
@@ -4287,7 +4288,9 @@ class Collaboration:
                 self._release_storage(storage)
 
     @contextmanager
-    def _transaction(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
+    def _transaction(
+        self, *, write: bool = False, busy_timeout_ms: int | None = None
+    ) -> Iterator[sqlite3.Connection]:
         if command := self._command_transaction.get():
             yield command.connection
             return
@@ -4302,6 +4305,8 @@ class Collaboration:
             closing(connection),
         ):
             try:
+                if busy_timeout_ms is not None:
+                    connection.execute(f"PRAGMA busy_timeout = {busy_timeout_ms}")
                 if write:
                     self._verify_storage()
                 connection.execute("BEGIN IMMEDIATE" if write else "BEGIN")
@@ -4327,9 +4332,10 @@ class Collaboration:
                         connection.commit()
                     self._checkpoint_due = True
                     self._committed_at = monotonic()
-                    # A full database still commits changes that need no new space.
-                    if (error := self._storage_error) and error[0] != _DATABASE_FULL:
-                        self._storage_error = None
+                    for name in list(self._storage_errors):
+                        # A full database still commits changes that need no new space.
+                        if name != _DATABASE_FULL:
+                            self._storage_errors.pop(name, None)
                 else:
                     connection.commit()
             except BaseException:
@@ -4408,27 +4414,31 @@ class Collaboration:
         return None if committed is None else monotonic() - committed
 
     def storage_error(self) -> tuple[str, float] | None:
-        """Return the first storage error since the last commit and its age. Takes no lock."""
-        error = self._storage_error
-        return None if error is None else (error[0], monotonic() - error[1])
+        """Return the oldest storage error that is not over, and its age. Takes no lock."""
+        errors = list(self._storage_errors.items())
+        if not errors:
+            return None
+        name, since = min(errors, key=lambda error: error[1])
+        return name, monotonic() - since
 
     def _note_storage_error(self, name: str) -> None:
-        if self._storage_error is None:
-            self._storage_error = (name, monotonic())
+        self._storage_errors.setdefault(name, monotonic())
 
     def retry_storage(self) -> bool:
         """After a storage error, find out with one small write whether it is over."""
-        if self._storage_error is None or self._stopping:
+        if not self._storage_errors or self._stopping:
             return False
         with suppress(sqlite3.Error, CollaborationError, OSError):
-            with self._transaction(write=True) as connection:
+            with self._transaction(
+                write=True, busy_timeout_ms=_STORAGE_TEST_BUSY_MS
+            ) as connection:
                 # New space, because a full database can still change what it has.
                 connection.execute("CREATE TABLE storage_test (content BLOB)")
                 connection.execute(
                     "INSERT INTO storage_test VALUES (zeroblob(?))", (_STORAGE_TEST_BYTES,)
                 )
                 connection.execute("DROP TABLE storage_test")
-            self._storage_error = None
+            self._storage_errors.pop(_DATABASE_FULL, None)
         return False
 
     def probe_storage(self) -> None:
