@@ -19,8 +19,8 @@ import httpx
 import pytest
 
 from tests.server.src.teamup_server.visibility_sweep import (
-    Unused,
     OTHER_ROUTES,
+    Unused,
     _same,
     furnish,
     lists,
