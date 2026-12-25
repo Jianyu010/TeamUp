@@ -1,7 +1,7 @@
-"""Hidden rooms: nothing writes a list, a fence or a decision for an expired or purged room.
+"""Hidden rooms: nothing writes a list, a fence or a decision for a closed room.
 
-Contract: docs/modules/room-visibility.md (Closure, purge and revival). A closed room is
-expired from its deadline on, before the maintenance sweep has purged it. No sweep runs
+Contract: docs/modules/room-visibility.md (Closure, purge and revival). A room is closed
+from its archive on, expired from its deadline on, and purged by the maintenance sweep. No sweep runs
 here until the test runs it.
 """
 
@@ -17,6 +17,7 @@ import pytest
 from tests.server.src.teamup_server.visibility_world import Member, World
 
 TABLES = ("room_visible_to", "room_visible_to_fences", "room_visible_to_decisions")
+STATES = ("closed", "expired", "purged")
 KINDS = ("visible_to_revoked", "visible_to_fenced")
 
 
@@ -115,15 +116,22 @@ def test_the_same_request_is_accepted_while_the_room_is_open(tmp_path: Path, nam
     assert response.status_code == 200, response.text
 
 
-@pytest.mark.parametrize("purged", [False, True], ids=["expired", "purged"])
-def test_no_request_writes_visibility_for_an_expired_room(tmp_path: Path, purged: bool) -> None:
+def _bring_to(world: World, state: str) -> bool:
+    """Leave the closed family in its last 24 hours, expired, or purged; return whether it is purged."""
+    if state != "closed":
+        world.clock.advance(hours=24, minutes=1)
+    if state == "purged":
+        world.core.sweep_private_rooms()
+    return state == "purged"
+
+
+@pytest.mark.parametrize("state", STATES)
+def test_no_request_writes_visibility_for_a_closed_room(tmp_path: Path, state: str) -> None:
     world = World(tmp_path)
     family = _family(world)
-    world.clock.advance(hours=24, minutes=1)
-    if purged:
-        world.core.sweep_private_rooms()
-    state = "SELECT archived_at IS NOT NULL, purged_at IS NOT NULL FROM rooms WHERE room_id IN (?, ?)"
-    assert world.rows(state, family.root, family.child) == [(1, int(purged))] * 2
+    purged = _bring_to(world, state)
+    closed = "SELECT archived_at IS NOT NULL, purged_at IS NOT NULL FROM rooms WHERE room_id IN (?, ?)"
+    assert world.rows(closed, family.root, family.child) == [(1, int(purged))] * 2
     stored, ledger = family.stored(), family.ledger()
     rooms = world.rows("SELECT COUNT(*) FROM rooms")
     if purged:
@@ -138,16 +146,14 @@ def test_no_request_writes_visibility_for_an_expired_room(tmp_path: Path, purged
     assert world.rows("SELECT COUNT(*) FROM rooms") == rooms
 
 
-@pytest.mark.parametrize("purged", [False, True], ids=["expired", "purged"])
-def test_a_member_or_account_that_ends_writes_no_visibility_for_an_expired_room(
-    tmp_path: Path, purged: bool
+@pytest.mark.parametrize("state", STATES)
+def test_a_member_or_account_that_ends_writes_no_visibility_for_a_closed_room(
+    tmp_path: Path, state: str
 ) -> None:
     """Retirement and account removal reach every room of the member, closed ones too."""
     world = World(tmp_path)
     family = _family(world)
-    world.clock.advance(hours=24, minutes=1)
-    if purged:
-        world.core.sweep_private_rooms()
+    _bring_to(world, state)
     stored, ledger = family.stored(), family.ledger()
 
     world.ok(family.bob.account, "POST", f"/v1/members/{family.bob.member_id}/retire")

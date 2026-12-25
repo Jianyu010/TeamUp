@@ -2,13 +2,15 @@
 
 - NS-39: a hidden room does not exist for an account that is not listed. Every HTTP
   route that names a room, taken from the published route list, and every MCP tool
-  that takes a room, taken from the real Client's tool list, answers the same for the
+  that takes a room, or only a member, DM or event ID, taken from the real Client's tool
+  list, answers the same for the
   hidden room and for an unused ID. A member of a listed account finds and joins the
   room through its real Client. A revoked account is back to the unused-ID answers.
 - NS-40: seeded random histories of grants, revokes, joins, departures, removals,
   retirements, enrollments, trust changes, revivals and Server restarts, checked against a
   model after every step: a member sees the room exactly when its account is listed, and
-  an agent's grant gives a revoked account no trust back in a closed child.
+  an agent's grant gives a revoked account no trust back in a closed child and lifts no
+  fence.
 - NS-41: a database written by the release before hidden rooms is served by this
   Server: its old members get the answers that release gave, a real Client signs in
   to an old account and reads old history, and a hidden room made afterwards is hidden.
@@ -51,11 +53,13 @@ from tests.scenarios._wake import wake_harnesses
 from tests.server.src.teamup_server.visibility_sweep import (
     furnish,
     lists_naming_rooms,
+    own_room,
     sweep,
     sweep_commands,
     sweep_other_names,
     sweep_retired_archive,
     sweep_server_ids,
+    sweep_through_own_room,
     sweep_wrong_tokens,
 )
 from tests.server.src.teamup_server.visibility_world import (
@@ -171,7 +175,9 @@ def _tool_arguments(name: str, schema: dict, room_id: str, target: dict) -> dict
     """Well-formed arguments for an MCP tool that takes a room, built from its schema."""
     arguments: dict = {}
     properties = schema.get("properties", {})
-    for key in [*schema.get("required", []), *(k for k in properties if k.endswith("room_id"))]:
+    for key in [*schema.get("required", []), *(
+        k for k in properties if k.endswith("room_id") or k == "add_owner_ids"  # a change needs one
+    )]:
         prop = properties[key]
         if key in arguments:
             continue
@@ -181,6 +187,8 @@ def _tool_arguments(name: str, schema: dict, room_id: str, target: dict) -> dict
             arguments[key] = target[key]
         elif key == "membership_id":
             arguments[key] = MEMBERSHIP
+        elif key == "add_owner_ids":
+            arguments[key] = [GHOST]
         elif key == "expected_expires_at":
             arguments[key] = TIME
         elif "enum" in prop:
@@ -217,9 +225,63 @@ async def _mcp_sweep(agent, target: dict) -> int:
                 answers.append((response.isError, text.replace(room_id, "<room>")))
             assert answers[0] == answers[1], (item.name, answers)
             assert answers[1][0] or item.name == "teamup_leave_room", (item.name, answers[1])
+            assert "invalid_request" not in answers[1][1], (
+                f"{item.name} was rejected for its shape, not for the room: {answers[1]}"
+            )
             assert target["name"] not in answers[1][1] and SECRET_TEXT not in answers[1][1]
             compared += 1
     return compared
+
+
+async def _mcp_sweep_other_ids(agent, target: dict, own_room_id: str, event_id: int) -> int:
+    """The tools that take a member, DM or event ID and no room, and a reply to an event."""
+    unused_event = 2**40
+    probes: list[tuple[str, tuple, dict]] = []
+    for hidden_id in (target["room_id"], target["child_id"]):
+        values = (str(uuid4()), hidden_id)
+        probes += [
+            ("open_dm", values, {"member_id": "<value>"}),
+            ("connect_binding", values, {"member_id": "<value>"}),
+            ("read_dm", values, {"dm_id": "<value>"}),
+            ("send_dm", values, {"dm_id": "<value>", "client_message_id": str(uuid4()), "text": "probe"}),
+        ]
+    events = (unused_event, event_id)
+    probes += [
+        ("notifications", events, {"complete_event_ids": ["<value>"]}),
+        ("send_message", events, {
+            "room_id": own_room_id, "client_message_id": "wake-<value>", "text": "done", "wake_event_id": "<value>",
+        }),
+    ]
+    tools = {item.name.removeprefix("teamup_"): item for item in (await agent.list_tools()).tools}
+    ids = {"member_id", "dm_id", "complete_event_ids", "wake_event_id"}
+    takes_an_id = {
+        name for name, item in tools.items()
+        if "wake_event_id" in item.inputSchema.get("properties", {})
+        or (ids & set(item.inputSchema.get("properties", {}))
+            and not any(key.endswith("room_id") for key in item.inputSchema["properties"]))
+    }
+    assert takes_an_id == {name for name, *_ in probes}, "Give the sweep a request for each such tool."
+
+    def fill(template, value):
+        if template == "<value>":
+            return value
+        if template == ["<value>"]:
+            return [value]
+        return template.replace("<value>", str(value)) if isinstance(template, str) else template
+
+    for name, values, template in probes:
+        answers = []
+        for value in values:
+            response = await agent.call_tool(
+                f"teamup_{name}", {key: fill(part, value) for key, part in template.items()}
+            )
+            text = json.dumps([getattr(part, "text", None) for part in response.content], sort_keys=True)
+            answers.append((response.isError, text.replace(str(value), "<value>")))
+        assert answers[0] == answers[1], (name, answers)
+        assert "invalid_request" not in answers[1][1], (name, answers[1])
+        assert answers[1][0], (name, answers[1])
+        assert target["name"] not in answers[1][1] and SECRET_TEXT not in answers[1][1]
+    return len(probes)
 
 
 async def _mcp_lists(agent) -> str:
@@ -295,6 +357,9 @@ def test_hidden_room_leaks_nothing_to_unlisted_and_revoked_accounts(ws):
                 outsider_agent, outsider_id, outsider_token = await _start_client(
                     stack, crew, outsider_dev, "outsider", "Outsider"
                 )
+                own = (await tool(outsider_agent, "create_room", name="Outsider's room"))["room_id"]
+                board = await tool(outsider_agent, "get_board", room_id=own)
+                await tool(outsider_agent, "ack_board", room_id=own, version=board["version"])
                 insider_agent, _, _ = await _start_client(stack, crew, insider_dev, "friend", "Insider")
                 caller = {
                     "self": outsider_id, "self_owner": server.owners["outsider"],
@@ -314,19 +379,26 @@ def test_hidden_room_leaks_nothing_to_unlisted_and_revoked_accounts(ws):
                 mcp_before = await _mcp_lists(outsider_agent)
 
                 # The outsider's change stream stays silent while the hidden room is made and used,
-                # and reports the first thing that does concern the outsider.
+                # and reports the first thing that does concern the outsider. A hint names
+                # nothing, so it is identified by what the listener finds: one hint, one DM.
+                dm = await api.call("POST", "/v1/dms", lead.token, json={"member_id": listener.member_id})
+                every_event = "/v1/inbox?kinds=message,mention,dm"
                 async with _hints(server, listener.token) as hints:
                     target = await _furnish(api, lead, friend, listed, "Launch plan")
                     await asyncio.sleep(allow(2))
                     assert not hints, hints
-                    dm = await api.call("POST", "/v1/dms", lead.token, json={"member_id": listener.member_id})
-                    await api.call(
+                    assert (await api.call("GET", every_event, listener.token))["events"] == []
+                    sent = await api.call(
                         "POST", f"/v1/dms/{dm['dm_id']}/messages", lead.token,
                         json={"client_message_id": str(uuid4()), "text": "about something else"},
                     )
                     async with asyncio.timeout(allow(15)):
-                        while not hints:
+                        while len(hints) < 2:
                             await asyncio.sleep(0.05)
+                    (event,) = (await api.call("GET", every_event, listener.token))["events"]
+                    assert event["message"]["message_id"] == sent["message_id"], event
+                    await asyncio.sleep(allow(2))
+                    assert hints == ["event: inbox_changed", "data: {}"], hints
                 family = [target["room_id"], target["child_id"]]
 
                 # 1. Never listed: nothing in any list changed, byte for byte.
@@ -335,6 +407,12 @@ def test_hidden_room_leaks_nothing_to_unlisted_and_revoked_accounts(ws):
                 stored = room_rows(server.db, family)
                 compared = await _http_sweep(server, outsider_token, keys["outsider"], caller, target)
                 compared += await _mcp_sweep(outsider_agent, target)
+                with closing(sqlite3.connect(server.db)) as connection:
+                    ((event_id,),) = connection.execute(
+                        "SELECT MIN(e.event_id) FROM inbox_events AS e JOIN messages AS m USING (message_id) "
+                        "WHERE m.room_id = ?", (target["room_id"],),
+                    ).fetchall()
+                compared += await _mcp_sweep_other_ids(outsider_agent, target, own, event_id)
                 assert compared > 150, compared
                 assert room_rows(server.db, family) == stored, "a refused probe wrote to the room"
                 assert await lists(outsider_token) == lists_before
@@ -586,6 +664,10 @@ class _Matrix:
         self.former_two = world.member(accounts["dave"], "Former Two")  # joins no room
         self.former_retired = world.member(accounts["dave"], "Former Retired")
         self.never_listed = (self.outsider, self.outsider_two, self.legacy)
+        self.own = {
+            member.member_id: own_room(world, member)
+            for member in (*self.never_listed, self.former, self.former_two)
+        }
         room = world.ok(self.lead, "POST", "/v1/rooms", {"name": "Open"})
         self.open_room = room["room_id"]
         world.ack(self.lead, self.open_room)
@@ -771,6 +853,10 @@ def test_hidden_rooms_in_every_state_leak_nothing_to_any_outsider(ws):
             if caller.account.session:
                 compared += sweep_wrong_tokens(world, caller, target["room_id"], target)
         compared += sweep_server_ids(world, caller, ids)
+        for label in ("open", "closed", "purging"):
+            compared += sweep_through_own_room(
+                world, caller, m.own[caller.member_id], m.rooms[label], ids["events"] if label == "open" else set()
+            )
     # The follower may read the family it took part in for its last day. It was revoked in
     # the revived root, so neither successor exists for it.
     for caller in (m.follower, m.follower_two):

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+from contextlib import closing
 from pathlib import Path
 from uuid import uuid4
 
@@ -925,3 +926,22 @@ def test_both_capability_routes_advertise_room_visibility(world: World) -> None:
     lead, *_ = _cast(world)
     assert world.ok(lead, "GET", "/v1/sync/capabilities")["room_visibility"] is True
     assert world.ok(lead.account, "GET", "/v1/auth/capabilities")["room_visibility"] is True
+
+
+def test_an_unlisted_account_is_shown_no_invitation_that_is_still_pending(tmp_path: Path) -> None:
+    """A revoke ends the invitations. The list must not depend on that alone."""
+    world = World(tmp_path)
+    lead = world.member(world.account("alice"), "Lead")
+    bob = world.member(world.account("bobby"), "Bob")
+    room_id = world.hidden_room(lead, visible_to=["bobby"])
+    assert _invite(world, lead, room_id, bob).status_code == 200
+    shown = world.ok(bob, "GET", "/v1/invitations")
+    assert [entry["room_id"] for entry in shown["invitations"]] == [room_id]
+    world.ok(
+        lead.account, "POST", f"/v1/account/rooms/{room_id}/visible-to/revoke", {"username": "bobby"}
+    )
+    with closing(sqlite3.connect(world.db_path)) as connection, connection:
+        connection.execute("UPDATE room_invitations SET status = 'pending', resolved_at = NULL")
+    assert world.ok(bob, "GET", "/v1/invitations") == {"invitations": []}
+    world.ok(lead, "POST", f"/v1/rooms/{room_id}/visible-to", {"username": "bobby"})
+    assert world.ok(bob, "GET", "/v1/invitations") == shown
