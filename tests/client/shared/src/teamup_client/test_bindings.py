@@ -170,6 +170,13 @@ def test_lost_bind_receipt_recovers_same_credential_on_restart_without_stealing(
             transitions = []
             manager.subscribe_transitions(transitions.append)
             status = await manager.binding_status(session, not_retired)
+            if prior == "unenrolled":
+                # The session's first credential may have been used by an older Client since, so it
+                # is not replaced without a person (mcp-client-v1.md, Refused credentials).
+                assert status["bound_member"] is None
+                assert session.pending_bind == (MEMBER, committed_token)
+                assert len(server.posts) == attempts
+                return
             assert status["bound_member"]["member_id"] == MEMBER
             assert status["pending_invitations"] == 0
             assert manager.wake_target(session.identity).member_token == committed_token

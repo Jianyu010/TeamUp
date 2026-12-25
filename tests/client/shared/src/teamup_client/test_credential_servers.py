@@ -4,6 +4,7 @@ import asyncio
 import json
 import sqlite3
 from contextlib import closing
+from dataclasses import replace
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -17,6 +18,7 @@ from teamup_client._config import (
     Install,
 )
 from teamup_client._connection import SSHSettings
+from teamup_client._coordinator import Coordinator
 from teamup_client._notices import UNKNOWN_SERVER, binding_scope, open_store
 from teamup_client._session_lifecycle import SessionLifecycle
 from teamup_client.ipc import ClientError
@@ -349,9 +351,9 @@ def test_changed_ssh_settings_withhold_no_agent(scenario, tmp_path):
                 )
         with open_store(path) as store:
             config = ssh_config(tmp_path, identity_file="/3")
-            assert not BindingManager(config, Server(), store, None, {}).sessions[IDENTITY].withheld
-            # A credential that replaced the session's own one is brought by the owner.
-            assert server_moved(store, config, ssh_config(tmp_path).remember_scope)["sessions"] == 2
+            # A credential that replaced the session's own one is brought by the owner, before the
+            # first start with these settings. After it the own one may have been used.
+            assert server_moved(store, config, ssh_config(tmp_path).remember_scope)["sessions"] == 1
             session = BindingManager(config, Server(), store, None, {}).sessions[IDENTITY]
             assert session.binding.member_token == "rebound"
             other = ssh_config(tmp_path, ssh_port=2222)
@@ -360,15 +362,20 @@ def test_changed_ssh_settings_withhold_no_agent(scenario, tmp_path):
     scenario(body)
 
 
-def test_a_move_brings_a_connection_in_progress_to_other_ssh_settings(scenario, tmp_path):
+@pytest.mark.parametrize("started", [False, True])
+def test_a_move_brings_a_connection_in_progress_to_other_ssh_settings(scenario, tmp_path, started):
     async def body(path):
         before, now = ssh_config(tmp_path), ssh_config(tmp_path, identity_file="/1")
         with open_store(path) as store:
             store.add_session(*IDENTITY, "own", "approved", server_url=before.remember_scope)
             store.start_bind(before.remember_scope, IDENTITY, MEMBER, "candidate")
-            assert not BindingManager(now, Server(), store, None, {}).sessions[IDENTITY].withheld
-            assert server_moved(store, now, before.remember_scope)["sessions"] == 1
-            assert store.pending_bind(now.remember_scope, IDENTITY) == (MEMBER, "candidate")
+            if started:  # Then an older Client may have used the session's own credential here.
+                assert not BindingManager(now, Server(), store, None, {}).sessions[IDENTITY].withheld
+            assert server_moved(store, now, before.remember_scope)["sessions"] == int(not started)
+            assert store.pending_bind(now.remember_scope, IDENTITY) == (
+                None if started else (MEMBER, "candidate")
+            )
+            assert store.pending_bind(before.remember_scope, IDENTITY) == (MEMBER, "candidate")
 
     scenario(body)
 
@@ -925,10 +932,10 @@ def test_a_refused_credential_is_kept_until_the_server_says_it_is_no_members(sce
     async def body(path):
         with open_store(path) as store:
             await confirmed(store)
+            manager = manager_for(store, Silent(), B)
             for server in (Silent(), Refusing()):
-                manager = manager_for(store, server, B)
+                manager._upstream = server
                 session = manager.sessions[IDENTITY]
-                session.withheld = session.unbound = True
                 with pytest.raises(ClientError, match="sessions --config <path> release"):
                     await manager.register(session, {"name": "New", "description": "Again."})
                 saved = store.session_member_binding(B, IDENTITY)
@@ -955,6 +962,107 @@ def test_a_released_place_is_empty_for_a_move(scenario):
                     state="unbound",
                 )
             assert server_moved(store, config(B), A)["sessions"] == 0
+
+    scenario(body)
+
+
+def test_a_released_place_is_filled_although_its_member_is_on_record(scenario):
+    async def body(path):
+        with open_store(path) as store:
+            token = await confirmed(store)
+            scope = binding_scope(B, Binding("", token, *IDENTITY))
+            store.confirm_binding_member(scope, str(uuid4()), "owner")
+            store.save_session_member_binding(
+                B, IDENTITY, member_id=None, member_token=token, scope="ended", state="unbound",
+            )
+            assert server_moved(store, config(B), A)["sessions"] == 1
+            assert store.session_member_binding(B, IDENTITY)["member_id"] == MEMBER
+
+    scenario(body)
+
+
+def test_a_released_place_is_filled_beside_other_ssh_settings(scenario, tmp_path):
+    async def body(path):
+        now, other = ssh_config(tmp_path), ssh_config(tmp_path, identity_file="/1")
+        with open_store(path) as store:
+            token = await confirmed(store)
+            for settings in (other, now):  # Both name this Server, and the session was released here.
+                BindingManager(settings, Server(), store, None, {})
+            store.confirm_binding_member(
+                binding_scope(other.remember_scope, Binding("", token, *IDENTITY)), MEMBER, "owner"
+            )
+            store.save_session_member_binding(
+                now.remember_scope, IDENTITY, member_id=None, member_token="ended", scope="ended",
+                state="unbound",
+            )
+            assert server_moved(store, now, A)["sessions"] == 1
+
+    scenario(body)
+
+
+@pytest.mark.parametrize("current, works, replaceable", [
+    ("configured", False, True),  # The profile keeps it.
+    ("configured", True, False),
+    ("rebound", False, False),
+])
+def test_a_static_binding_gives_up_only_what_the_profile_keeps(scenario, current, works, replaceable):
+    class Answering(Server):
+        async def request(self, method, path, token=None, **kwargs):
+            if path == "/members/me" and works:
+                return {"member_id": MEMBER}
+            raise ClientError("not_registered", path)
+
+    async def body(path):
+        with open_store(path) as store:
+            manager = manager_for(store, Answering(), bindings=(STATIC,))
+            session = manager.sessions[STATIC.harness_instance_id, STATIC.session_key]
+            if current == "rebound":
+                session.binding = replace(session.binding, member_token="rebound")
+            assert await manager._may_replace(session) is replaceable
+
+    scenario(body)
+
+
+@pytest.mark.parametrize("retired", [True, False, None, "yes"])
+def test_a_retirement_counts_only_if_the_server_states_it(scenario, retired):
+    class Answering(Server):
+        async def request(self, method, path, token=None, **kwargs):
+            if path == "/members/me/retirement":
+                return {"member_id": MEMBER, "role_description": "Agent", "retired": retired}
+            raise ClientError("not_registered", path)
+
+    async def body(path):
+        with open_store(path) as store:
+            token = await confirmed(store)
+            manager = manager_for(store, Answering())
+            assert await manager.may_drop(manager.sessions[IDENTITY], token) is (retired is True)
+
+    scenario(body)
+
+
+def test_the_clients_own_check_always_asks(scenario):
+    """Calls repeat a refusal for a while. The check that ends it must not."""
+    async def body(path):
+        asked, identity = [], ("harness", "session")
+        session = SimpleNamespace(
+            identity=identity, member_id=None, unbound=False, displaced_info=None, pending_bind=None,
+        )
+        retired = {}
+
+        async def verify_member(_session, _check, *, ask):
+            asked.append(ask)
+            retired[identity] = {}  # Ends the loop.
+            raise ClientError("not_registered", "")
+
+        coordinator = Coordinator.__new__(Coordinator)
+        coordinator.lifecycle = SimpleNamespace(sync_retirement=None)
+        coordinator.bindings = SimpleNamespace(
+            suspended=lambda _session: False, verify_member=verify_member, retired=retired,
+        )
+        await coordinator._watch(None, session)
+        with pytest.raises(ClientError):
+            await coordinator._verify_member(session)
+        assert asked == [True, False]
 
     scenario(body)
 
