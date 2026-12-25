@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -326,22 +327,34 @@ def test_a_file_named_like_a_test_that_no_job_collects_fails(tmp_path, file, pro
 
 
 def test_the_local_full_check_runs_the_linux_job_paths():
-    """scripts/ci/check.py --full names the pytest paths of 3 · Linux UT and 3 · Linux ST."""
+    """scripts/ci/check.py --full runs what the Linux unit jobs and 3 · Linux ST run."""
     workflow = (ROOT / ".github/workflows/pr.yml").read_text(encoding="utf-8")
+    jobs = {
+        part.split(":", 1)[0].strip(): part
+        for part in re.split(r"\n  (?=[a-z][a-z0-9-]*:\n)", workflow.split("\njobs:\n", 1)[1])
+    }
+
+    def of(*names: str) -> list[unrun_tests.Run]:
+        found = [run for name in names for run in unrun_tests.runs(jobs[name])]
+        return [run for run in found if run.kind == unrun_tests.PYTHON]
+
+    units = [name for name in jobs if name.startswith("linux-ut")]
+    assert len(units) == len(of(*units)) == 3
     # The Linux jobs are compared with the Linux commands wherever this test runs:
     # check.commands follows the platform, and 3 · Windows UT runs this file too.
-    local = [
-        [arg for arg in args if arg.startswith("tests/")]
-        for args in check.commands(True, "linux")[3:]
+    unit, system = (
+        unrun_tests.Run(unrun_tests.PYTHON, [arg for arg in args if arg.startswith("tests/")])
+        for args in check.commands(True, "linux")[3:5]
+    )
+    files = [
+        path.relative_to(ROOT).as_posix()
+        for pattern in unrun_tests.PATTERNS[unrun_tests.PYTHON]
+        for path in (ROOT / "tests").rglob(pattern)
     ]
-    for job, following, paths in zip(
-        ("linux-ut", "linux-st"), ("linux-st", "linux-st-cross"), local, strict=False
-    ):
-        text = workflow.split(f"\n  {job}:\n", 1)[1].split(f"\n  {following}:\n", 1)[0]
-        (run,) = [run for run in unrun_tests.runs(text) if run.kind == unrun_tests.PYTHON]
-        assert run.paths == paths, job
-    # The unit job is at its time limit, so the newly run tests are in the other one.
-    assert local[0] == ["tests/server", "tests/client/shared", "tests/scripts/ci"]
+    for local, runs in ((unit, of(*units)), (system, of("linux-st"))):
+        here = {file for file in files if local.covers(file)}
+        assert here == {file for file in files if any(run.covers(file) for run in runs)}
+        assert here
 
 
 def _job(script: str, env: str = "", top: str = """'-m "not macos"'""") -> str:
@@ -528,9 +541,9 @@ def test_the_local_full_check_on_windows_runs_what_the_windows_unit_job_runs():
     linux = check.commands(True, "linux")
     windows = check.commands(True, "win32")
     assert linux == check.commands(True, "darwin")
-    assert [len(linux), linux[:4], linux[5:]] == [len(windows), windows[:4], windows[5:]]
-    assert [arg for arg in windows[4] if arg.startswith("tests/")] == [
-        "tests/integration", "tests/plugin/mcp", *check.WINDOWS_OPS,
+    assert [len(linux), linux[:3], linux[4:]] == [len(windows), windows[:3], windows[4:]]
+    assert [arg for arg in windows[3] if arg.startswith("tests/")] == [
+        "tests/server", "tests/client/shared", "tests/scripts/ci", *check.WINDOWS_OPS,
     ]
     # The listed exclusions in those files are deselected, as the Windows job does.
     policy = json.loads((ROOT / ".github/ci/policy.json").read_text(encoding="utf-8"))
@@ -539,7 +552,7 @@ def test_the_local_full_check_on_windows_runs_what_the_windows_unit_job_runs():
         for node in policy["windows_exclusions"]["pytest"]
         if node.split("::")[0] in check.WINDOWS_OPS
     ]
-    assert listed and [arg for arg in windows[4] if arg.startswith("--deselect=")] == listed
+    assert listed and [arg for arg in windows[3] if arg.startswith("--deselect=")] == listed
 
 
 def test_the_answer_does_not_depend_on_line_endings_or_the_platform(tmp_path, monkeypatch):
@@ -678,9 +691,9 @@ def test_the_local_check_passes_each_deselected_node_as_one_argument(tmp_path, m
         {"windows_exclusions": {"pytest": {node: "no-equivalent: x", "tests/other.py::t": "x"}}}
     ))
     monkeypatch.setattr(check, "ROOT", tmp_path)
-    assert check.commands(True, "win32")[4] == [
-        "pytest", "-q", "-m", "not macos", "tests/integration", "tests/plugin/mcp",
-        *check.WINDOWS_OPS, f"--deselect={node}",
+    assert check.commands(True, "win32")[3] == [
+        "pytest", "-q", "-m", "not macos", "tests/server", "tests/client/shared",
+        "tests/scripts/ci", *check.WINDOWS_OPS, f"--deselect={node}", "--cov",
     ]
 
 
@@ -830,7 +843,7 @@ def test_an_array_with_a_parenthesis_inside_does_not_hide_the_next_command(tmp_p
 
 
 def test_the_node_step_reads_a_list_that_a_checked_command_filled(tmp_path):
-    """3 · Linux ST fills the list with a command whose failure stops the step."""
+    """3 · Linux UT fills the list with a command whose failure stops the step."""
     run = ["tests/web/a.test.cjs", "tests/dash/b.test.cjs"]
     unrun = ["tests/other/c.test.cjs"]
     workflow = _job(
@@ -844,7 +857,7 @@ def test_the_node_step_reads_a_list_that_a_checked_command_filled(tmp_path):
     assert _problems(tmp_path, [*run, *unrun], workflow) == _unrun(unrun)
 
     real = (ROOT / ".github/workflows/pr.yml").read_text(encoding="utf-8")
-    text = real.split("\n  linux-st:\n", 1)[1].split("\n  linux-st-cross:\n", 1)[0]
+    text = real.split("\n  linux-ut:\n", 1)[1].split("\n  linux-coverage:\n", 1)[0]
     assert "< <(" not in text  # a process substitution hides a failing find
     (node,) = [run for run in unrun_tests.runs(text) if run.kind == unrun_tests.NODE]
     assert node.paths == [
