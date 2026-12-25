@@ -12,7 +12,7 @@ import select
 import socket
 import threading
 import time
-from contextlib import closing, suppress
+from contextlib import closing, contextmanager, suppress
 from uuid import uuid4
 
 import pytest
@@ -28,6 +28,7 @@ class Hold:
     def __init__(self, matches, at, drop):
         self.matches, self.at, self.drop = matches, at, drop
         self.arrived, self.go = threading.Event(), threading.Event()
+        self.taken = False
         self.delivered = None  # Whether the Client got the answer, once that is known.
 
 
@@ -41,14 +42,45 @@ class Door:
         self.holds = []
         self.began = time.monotonic()
         self.events = []
+        self.lock = threading.Lock()  # Guards ``closed``, ``sockets`` and which hold is taken.
+        self.closed = False
+        self.sockets = set()  # The open connections, on both sides.
+        self.threads = []  # One for each connection; only the accept thread adds to it.
         self.listener = socket.create_server(("127.0.0.1", 0))
+        self.listener.settimeout(0.1)  # Closing it does not wake a waiting accept everywhere.
         self.url = f"http://127.0.0.1:{self.listener.getsockname()[1]}"
-        threading.Thread(target=self._accept, daemon=True).start()
+        self.accepting = threading.Thread(target=self._accept, daemon=True)
+        self.accepting.start()
 
     def close(self):
+        """End every hold and connection, and check that no thread or socket is left."""
+        with self.lock:
+            self.closed = True
+            for connection in self.sockets:
+                with suppress(OSError):
+                    connection.shutdown(socket.SHUT_RDWR)
         for hold in self.holds:
             hold.go.set()
-        self.listener.close()
+        deadline = time.monotonic() + allow(10)
+        self.accepting.join(allow(10))
+        for thread in self.threads:
+            thread.join(max(0, deadline - time.monotonic()))
+        alive = [thread for thread in (self.accepting, *self.threads) if thread.is_alive()]
+        assert not alive and not self.sockets, f"left {alive}, {self.sockets}{self.story()}"
+
+    @contextmanager
+    def _open(self, connection):
+        """Keep a connection where ``close`` finds it; a closed door takes no new one."""
+        with connection:
+            with self.lock:
+                if self.closed:
+                    raise ConnectionError("the door is closed")
+                self.sockets.add(connection)
+            try:
+                yield connection
+            finally:
+                with self.lock:
+                    self.sockets.remove(connection)
 
     def note(self, event):
         self.events.append(f"{time.monotonic() - self.began:8.3f} s  {event}")
@@ -80,13 +112,17 @@ class Door:
         ]
 
     def _accept(self):
-        with suppress(OSError):
-            while True:
-                client, _ = self.listener.accept()
-                threading.Thread(target=self._serve, args=(client,), daemon=True).start()
+        with self.listener:
+            while not self.closed:
+                with suppress(TimeoutError):
+                    client, _ = self.listener.accept()
+                    self.threads.append(
+                        threading.Thread(target=self._serve, args=(client,), daemon=True)
+                    )
+                    self.threads[-1].start()
 
     def _serve(self, client):
-        with client, suppress(OSError), client.makefile("rb") as requests:
+        with suppress(OSError), self._open(client), client.makefile("rb") as requests:
             while self._exchange(client, requests):
                 pass
 
@@ -94,23 +130,36 @@ class Door:
         head, first, headers = self._head(requests)
         if not head:
             return False
-        body = requests.read(int(headers.get("content-length", 0)))
+        body = self._exactly(requests, int(headers.get("content-length", 0)))
         method, target, _ = first.split(" ", 2)
         path = target.partition("?")[0].removeprefix("/v1")
         token = headers.get("authorization", "").removeprefix("Bearer ")
         if (method, path) == ("POST", "/members"):
             enrolled = json.loads(body)
             self.tokens[enrolled["session_key"]] = enrolled["member_token"]
-        hold = next((h for h in self.holds if h.matches(method, path, token)), None)
-        if hold is not None:
-            self.holds.remove(hold)
-            if hold.at == "request":
-                self._stop(hold, client, f"{method} {path}")
+        with self.lock:
+            hold = next(
+                (h for h in self.holds if not h.taken and h.matches(method, path, token)), None
+            )
+            if hold is not None:
+                hold.taken = True
+        delivered = False
+        try:
+            delivered = self._answer(client, hold, head + body, method, path, token)
+        finally:
+            if hold is not None:
+                hold.delivered = delivered
+        return delivered
+
+    def _answer(self, client, hold, request, method, path, token):
+        """Carry one request and its answer; say whether the Client got the answer."""
+        if hold is not None and hold.at == "request":
+            self._stop(hold, client, f"{method} {path}")
         # Only now: the Server closes a connection that stays idle while a request is held.
         # One that is down refuses this, and the Client's connection just ends.
-        server = socket.create_connection(("127.0.0.1", self.port))
-        with server, server.makefile("rb") as answers:
-            server.sendall(head + body)
+        connection = socket.create_connection(("127.0.0.1", self.port))
+        with self._open(connection) as server, server.makefile("rb") as answers:
+            server.sendall(request)
             head, first, headers = self._head(answers)
             if not head:
                 return False
@@ -121,19 +170,19 @@ class Door:
             body = self._body(answers, headers, status)
             if hold is not None and hold.at == "answer":
                 self._stop(hold, client, f"answer {status} to {method} {path}")
-        # A Client that gave up on the answer has closed its connection by now.
-        gone = bool(select.select([client], [], [], 0)[0]) and not client.recv(1, socket.MSG_PEEK)
-        delivered = not gone and (hold is None or not hold.drop)
-        if delivered:
-            client.sendall(head + body)
+        delivered = False
+        # A Client that gave up on the answer has closed or reset its connection by now.
+        with suppress(OSError):
+            gone = select.select([client], [], [], 0)[0] and not client.recv(1, socket.MSG_PEEK)
+            if not gone and (hold is None or not hold.drop):
+                client.sendall(head + body)
+                delivered = True
         self.passed.append((method, path, token, status, delivered))
         thread = next((key for key, value in list(self.tokens.items()) if value == token), None)
         self.note(
             f"{method} {path} of {thread or 'the account'}: {status}"
             + ("" if delivered else ", and the Client did not get this answer")
         )
-        if hold is not None:
-            hold.delivered = delivered
         return delivered
 
     def _stop(self, hold, client, what):
@@ -164,14 +213,22 @@ class Door:
         return b"".join([*lines, line]), first, headers
 
     @staticmethod
-    def _body(stream, headers, status):
+    def _exactly(stream, size):
+        """That many bytes; a connection that ends before them is an error of its own."""
+        data = stream.read(size)
+        if len(data) < size:
+            raise ConnectionError("the connection ended early")
+        return data
+
+    @classmethod
+    def _body(cls, stream, headers, status):
         if headers.get("transfer-encoding", "").lower() != "chunked":
             assert "content-length" in headers or status in (204, 304), headers
-            return stream.read(int(headers.get("content-length", 0)))
+            return cls._exactly(stream, int(headers.get("content-length", 0)))
         parts = []
         while True:
-            size = stream.readline()
-            parts += [size, stream.read(int(size, 16) + 2)]
+            size = stream.readline() or cls._exactly(stream, 1)
+            parts += [size, cls._exactly(stream, int(size, 16) + 2)]
             if int(size, 16) == 0:
                 return b"".join(parts)
 
