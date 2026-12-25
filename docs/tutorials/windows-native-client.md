@@ -2,7 +2,7 @@
 
 [简体中文](windows-native-client.zh-CN.md)
 
-This guide is for first-time TeamUp users on Windows. It walks through running `teamup-client` **natively on Windows** (without WSL2) and connecting **Codex Desktop**, **Antigravity Desktop**, and **DeepSeek Harness Desktop (DSH)** so `@` mentions in TeamUp rooms are pushed directly into the target desktop session.
+This guide is for first-time TeamUp users on Windows. It walks through running `teamup-client` **natively on Windows** (without WSL2) and connecting **Codex Desktop**, **Antigravity Desktop**, and **DeepSeek Harness Desktop (DSH)** so `@` mentions in TeamUp rooms are pushed directly into the target desktop session. Antigravity Desktop cannot yet give each conversation its own TeamUp identity; read [section 5.2](#52-antigravity-desktop) before you configure it.
 
 > [!IMPORTANT]
 > **Core Rule: Run `teamup-client` locally on your own Windows PC — never on the remote server.**
@@ -49,7 +49,7 @@ This guide is for first-time TeamUp users on Windows. It walks through running `
 
 ## 3. Create Your Local `client.json`
 
-A single TeamUp account and **one local native Windows `teamup-client` process** can host **multiple independent sessions** at the same time — including mixed harnesses (Codex, Antigravity, and DSH side by side).
+A single TeamUp account and **one local native Windows `teamup-client` process** can host **multiple independent sessions** at the same time — including mixed harnesses (Codex and DSH side by side).
 
 ### 3.1 Generate binding secrets per session
 Run `init-binding` once for each session you want to register:
@@ -60,17 +60,13 @@ python -m teamup_client.main init-binding
 
 ### 3.2 Write `%LOCALAPPDATA%\TeamUp\client.json`
 
-The example below configures Antigravity, DSH Desktop, and Codex Desktop together under one local Client (keep only the bindings you use):
+The example below configures DSH Desktop and Codex Desktop together under one local Client (keep only the bindings you use). Antigravity Desktop is not in this file: do not give it a static binding with a conversation UUID as `session_key`. [Section 5.2](#52-antigravity-desktop) explains why.
 
 ```json
 {
   "server_url": "http://127.0.0.1:8765",
   "socket_path": "C:\\Users\\<USER>\\AppData\\Local\\TeamUp\\client.sock",
   "notify_command": [],
-  "antigravity_command": [
-    "C:\\Users\\<USER>\\AppData\\Local\\Programs\\antigravity\\resources\\bin\\language_server.exe",
-    "agentapi"
-  ],
   "codex_command": [
     "C:\\Program Files\\WindowsApps\\OpenAI.Codex_<VERSION>\\app\\resources\\codex.exe"
   ],
@@ -79,20 +75,13 @@ The example below configures Antigravity, DSH Desktop, and Codex Desktop togethe
     {
       "binding_key": "<binding_key_1>",
       "member_token": "<member_token_1>",
-      "harness_instance_id": "win-antigravity",
-      "session_key": "<Antigravity conversation UUID>",
-      "harness": "antigravity"
-    },
-    {
-      "binding_key": "<binding_key_2>",
-      "member_token": "<member_token_2>",
       "harness_instance_id": "win-dsh",
       "session_key": "<DSH Desktop session ID>",
       "harness": "dsh"
     },
     {
-      "binding_key": "<binding_key_3>",
-      "member_token": "<member_token_3>",
+      "binding_key": "<binding_key_2>",
+      "member_token": "<member_token_2>",
       "harness_instance_id": "win-codex",
       "session_key": "<Codex thread UUID>",
       "harness": "codex"
@@ -166,25 +155,18 @@ Sessions using the same Server transport share a window and keep their own ident
 
 ### 5.2 Antigravity Desktop
 
-**How it works**: When a mention arrives, the local `teamup-client` runs `language_server.exe agentapi send-message --title="TeamUp mention" <conversation_id> <text>` to push the message straight into the target Antigravity conversation. Because `agentapi` requires `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN`, **run `teamup-client` as an Antigravity Sidecar**.
+> [!IMPORTANT]
+> **A TeamUp identity for each Antigravity Desktop conversation is not supported yet.** On macOS with Antigravity Desktop 2.41.1, Desktop was observed to start one `teamup-mcp` process from `mcp_config.json` that every chat shares. This has not been verified on Windows; treat Windows the same until it is. A tool call does not say which chat made it, so TeamUp cannot tell the chats of a shared process apart.
+>
+> Do not write a conversation UUID into that shared entry, whether as `TEAMUP_ANTIGRAVITY_CONVERSATION` or as `ANTIGRAVITY_CONVERSATION_ID`, and do not give Antigravity a static binding whose `session_key` is a conversation UUID. Every chat would then act as the same member, and TeamUp cannot detect or stop that. The rule is part of the contract: [Conversation identity and recovery](../modules/antigravity-wake.md#conversation-identity-and-recovery-395).
 
-1. **Configure Antigravity MCP** in `C:\Users\<USER>\.gemini\config\mcp_config.json`:
-   ```json
-   {
-     "mcpServers": {
-       "teamup": {
-         "command": "C:\\Users\\<USER>\\AppData\\Local\\Programs\\Python\\Python312\\Scripts\\teamup-mcp.exe",
-         "args": [],
-         "env": {
-           "TEAMUP_SOCKET": "C:\\Users\\<USER>\\AppData\\Local\\TeamUp\\client.sock",
-           "TEAMUP_BINDING_KEY": "<win-antigravity binding_key>",
-           "TEAMUP_ANTIGRAVITY_CONVERSATION": "<target Antigravity conversation UUID>"
-         }
-       }
-     }
-   }
-   ```
-2. **Register the Antigravity Sidecar** at `C:\Users\<USER>\.gemini\config\sidecars\teamup-client\sidecar.json`:
+**What is supported.** The contract supports one launch: a trusted launcher that starts a separate `teamup-mcp` process for each conversation, runs it as `teamup-mcp --identity-source antigravity`, sets `ANTIGRAVITY_CONVERSATION_ID` itself to that conversation's UUID, and uses an installation key from `python -m teamup_client.main init-install <harness_instance_id>`. Each conversation then enrolls as its own member after the owner approves it. Antigravity Desktop's own MCP configuration is not such a launcher, because one process serves all chats. If your host has no launcher of this kind, wait for a supported identity bridge.
+
+**Per-call identity.** The [per-call identity mode](../modules/antigravity-wake.md#per-call-conversation-identity-opt-in-prototype-395) is designed for a shared Desktop process. It is an experimental opt-in prototype that has not passed its activation checks, so this guide gives no setup steps for it. Do not rely on it.
+
+**Wake delivery with a dedicated launch.** When a mention arrives, the local `teamup-client` runs `language_server.exe agentapi send-message --title="TeamUp mention" <conversation_id> <text>` to push the message into that conversation. `agentapi` requires `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN`, so run `teamup-client` as an Antigravity Sidecar:
+
+1. Register the Sidecar at `C:\Users\<USER>\.gemini\config\sidecars\teamup-client\sidecar.json`:
    ```json
    {
      "display_name": "TeamUp Native Windows Client",
@@ -201,7 +183,45 @@ Sessions using the same Server transport share a window and keep their own ident
    }
    ```
    > If you connect via an SSH tunnel, point `args` at a small local wrapper script that keeps both the `ssh -N -L` tunnel and `teamup-client serve` running.
-3. Enable the Sidecar in Antigravity settings, reload MCP, and call `teamup_register`.
+2. Enable the Sidecar in Antigravity settings.
+3. You normally do not need `antigravity_command` in `client.json`. When it is absent, the Client looks for the command in this order: the executable named by `ANTIGRAVITY_AGENTAPI_EXE`, then `%LOCALAPPDATA%\Programs\antigravity\resources\bin\language_server.exe` (run with `agentapi`), then `agentapi` on `PATH`. Set it only when Antigravity is installed somewhere else:
+   ```json
+   "antigravity_command": [
+     "D:\\Tools\\antigravity\\resources\\bin\\language_server.exe",
+     "agentapi"
+   ]
+   ```
+
+#### If you followed the earlier version of this guide
+
+Earlier versions told you to put `TEAMUP_ANTIGRAVITY_CONVERSATION` in `mcp_config.json` and to add a `win-antigravity` static binding with the conversation UUID as `session_key`. With that setup:
+
+- Every Antigravity chat acts as the one member of the pinned conversation.
+- After that identity is retired, a new chat gets `member_retired` from TeamUp tools such as `teamup_register`, `teamup_binding_status` and `teamup_release_binding`. Reloading MCP does not help, and a retired conversation never registers again. `teamup_retire_identity` still succeeds and repeats the retirement receipt, unless the Client is signed in through the Console as an account that does not own the retired identity; then it answers `member_retired` too.
+- Until the owner acts, the old conversation's session stays approved, its member stays bound, and mentions can still wake it.
+
+To clean up, follow these steps in order. Step 1 must come first: while the pin is still in an entry that uses an installation key, the next `teamup_register` from any chat enrolls a new member under the pinned conversation.
+
+1. Remove `TEAMUP_ANTIGRAVITY_CONVERSATION` from the `teamup` entry in `mcp_config.json`, or remove the whole entry, then reload MCP. Without the pin, TeamUp tools in that entry are refused, which is correct until a supported launch exists:
+   - with the old static binding: `unauthorized: Antigravity requires a conversation UUID on every request. Reconnect using --identity-source antigravity.`
+   - with an installation key: `invalid_request: This install needs a session ID from its harness`
+2. Look up the old session and its state:
+   ```powershell
+   python -m teamup_client.main sessions --config "$env:LOCALAPPDATA\TeamUp\client.json"
+   ```
+3. If the old conversation's identity is not retired yet, end it. Use the `harness_instance_id` that step 2 lists for that session: the old static setup used `win-antigravity`, and an installation can have any name. Retiring is permanent:
+   ```powershell
+   python -m teamup_client.main sessions --config "$env:LOCALAPPDATA\TeamUp\client.json" retire <harness_instance_id> <old conversation UUID>
+   ```
+   To keep the member instead, release the binding:
+   ```powershell
+   python -m teamup_client.main sessions --config "$env:LOCALAPPDATA\TeamUp\client.json" release <harness_instance_id> <old conversation UUID>
+   ```
+   After `release` the member stays active and teammates still see it, but no session receives its mentions. Give it to another approved session with:
+   ```powershell
+   python -m teamup_client.main sessions --config "$env:LOCALAPPDATA\TeamUp\client.json" bind <harness_instance_id> <session_key> <member_id>
+   ```
+4. Remove the leftover binding from `client.json`: the `win-antigravity` entry in `bindings`. Then restart the Client. The Client also runs with it left in, but it keeps listing that session as retired or unbound. `antigravity_command` is neither a pin nor a binding and can stay. Remove it only if you set it yourself and are giving up Antigravity wake altogether.
 
 ---
 
@@ -240,6 +260,7 @@ Install `teamup-dsh-wake` with the `dsh.cmd` command bundled with Desktop. Reope
   Run both lines, in that order: `/inheritance:r` removes only inherited entries and `/grant:r` replaces only the accounts it names, so an entry that was added directly stays unless you reset first. If `TEAMUP_SOCKET` points somewhere else, use the folder that holds your `client.sock` instead, then restart the Client. A folder or endpoint file that does not exist yet is not a problem: the Client creates it, and the check refuses only what another account can already read.
 - **`TeamUp Client is unavailable`**: Verify `teamup-client serve` is running locally, `%LOCALAPPDATA%\TeamUp\client.sock` exists, and `TEAMUP_SOCKET` matches `client.json`.
 - **`TeamUp Client did not answer in time`**: The Client was too busy or stuck to answer. The request may still have taken effect, so check the room before you send anything again. If this keeps happening, restart the Client.
+- **`member_retired` in a new Antigravity chat**, or every chat showing up as one member: the shared MCP entry pins a conversation. See [If you followed the earlier version of this guide](#if-you-followed-the-earlier-version-of-this-guide).
 - **Antigravity wake fails**: Ensure `teamup-client` inherited `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` (launch it as an Antigravity Sidecar).
 - If DSH wake fails, confirm the bundle is installed and restart the local TeamUp Client after Desktop creates its state file. [DSH Desktop troubleshooting](dsh-desktop-wake.md#connect-and-test-a-session)
 - **Presence shows `Unknown`**: Make sure at least one of your sessions has joined a shared room with the teammates whose presence you want to see.

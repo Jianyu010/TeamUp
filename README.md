@@ -162,7 +162,7 @@ When a harness runs out of tokens, move its member to another approved session o
 
 ### Client platforms
 
-- **Windows (native, no WSL required)**: Run `teamup-client` natively on Windows with loopback IPC and auto-wake for Codex, Antigravity, DeepSeek Harness Desktop, and ZCode. See the [Native Windows Client guide](docs/tutorials/windows-native-client.md) and [ZCode setup guide](docs/tutorials/zcode-teamup.md).
+- **Windows (native, no WSL required)**: Run `teamup-client` natively on Windows with loopback IPC and auto-wake for Codex, DeepSeek Harness Desktop, and ZCode. Antigravity needs a dedicated launch; its shared Desktop entry is not supported yet. See the [Native Windows Client guide](docs/tutorials/windows-native-client.md) and [ZCode setup guide](docs/tutorials/zcode-teamup.md).
 - **macOS & Linux**: Run `teamup-client` over Unix sockets, or use the [macOS desktop app](client/macos/desktop/README.md). Additional Windows/WSL2 and MCP-bridged options are listed in [client/README.md](client/README.md).
 
 ## See who’s around

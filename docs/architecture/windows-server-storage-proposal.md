@@ -271,9 +271,10 @@ connections, so without another open connection each one pays that cost
   the WAL, and when one takes longer than a second.
 - **Recovery.** Each commit is still flushed to the WAL before it is
   acknowledged, so a crash loses nothing. Committed data now stays in the WAL of
-  an idle Server until the next checkpoint. If the WAL is also damaged, those
-  writes can be lost, as [#554](https://github.com/Jianyu010/TeamUp/issues/554)
-  describes. This section does not address that issue.
+  an idle Server until the next checkpoint. Startup refuses a WAL whose damaged
+  header would hide those commits, on every platform. Damage to later frames,
+  or a missing WAL, is not detected. See
+  [Damaged WAL header](../modules/server-backup.md#damaged-wal-header-554).
 
 For Windows solo setup, `serve` and `accounts create` may initialize a missing
 database only under a verified private root. Other account commands,
@@ -295,15 +296,40 @@ marker-free roots.
 An existing empty or incomplete file is refused and preserved for inspection,
 with recovery documented to a fresh path. A zero-length existing main is
 refused before any SQLite open, whether or not a WAL exists. An existing
-nonempty database is inspected through SQLite in guarded `mode=ro` before any
-writable open; `immutable=1` is never used. A busy or locked inspection is
+nonempty database is inspected through SQLite in guarded `mode=ro` before it
+is opened for use; `immutable=1` is never used. One open comes earlier: when
+the WAL header is unreadable, the WAL header inspection described below asks
+SQLite for its frame count through a `mode=rw` connection that never
+checkpoints or deletes the WAL on close. Storage is verified before and after
+that inspection, as for every other open. A busy or locked inspection is
 `private_path_database_busy`; another SQLite inspection failure (failed open,
 I/O or corruption error) is `private_path_database_unreadable`; a readable
 database whose schema is not a recognized TeamUp schema is
 `private_path_database_uninitialized`. No recognized schema plus a
 nonempty WAL yields `database_uninitialized_with_wal`, and both files stay
-together. A visible schema with a damaged WAL is a known startup limitation
-tracked in #554, not a guarantee of detection. Byte comparisons are
+together. Before that inspection, and before any other SQLite open, a WAL
+whose damaged header would hide committed data is refused with
+`database_wal_header_damaged`, and both files stay as they are. If that
+check cannot finish it uses the busy and unreadable categories above. A
+missing or empty main file beside a nonempty WAL is refused with
+`database_uninitialized_with_wal`, with or without the guard. Under the
+guard two refusals still come first: `private_path_database_missing` for an
+absent main that the open may not create, and the zero-length refusal stated
+above. The check's frame count comes from a SQLite connection, so if another
+process empties the main file during the check SQLite may remove the WAL; the
+open is then refused with `database_replaced_during_inspection` and nothing
+is initialized, unless the main file is again the same nonempty file when the
+check looks: same device and inode number, or merely nonempty where the
+volume reports no file index. A main file truncated and rewritten in place
+within that instant, or recreated under a reused inode number, cannot be told
+from a live connection's clean close, which also rewrites the main file, and
+the open goes ahead without the WAL's contents. Beside a live connection the
+check's passive checkpoint may copy committed WAL frames into the main file;
+otherwise the check writes neither file, and it never truncates or deletes
+the WAL itself. Copying a file over a database path in place is unsupported
+([Damaged WAL header](../modules/server-backup.md#damaged-wal-header-554)).
+That check finds header damage only: a visible schema is still no guarantee
+that every later frame was recovered. Byte comparisons are
 refusal-test evidence, not a recovery mechanism. Older supported schema
 versions count as initialized and still upgrade; fold databases are refused.
 
