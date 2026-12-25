@@ -21,12 +21,17 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
 
 from scripts.ops.snapshot_sqlite import entry_mode, snapshot_database
 
-from . import artifact
+from . import artifact, reconciliation
 
 LOGGER = logging.getLogger(__name__)
 _RESTORE_BACKUP = Path(__file__).resolve().parents[1] / "restore_backup.py"
 RESTORED_FILE = "restored-file"
+FRESH = "restore.partial.sqlite3"
 _DISPLACED_NOTHING = "displaced-nothing"
+_STARTED = "reconciliation.started"
+_CHUNK = 1024 * 1024
+# The file change counter, and the counter and library version of the last write.
+_REWRITTEN_HEADER = (slice(24, 28), slice(92, 100))
 _STAGING_ENVIRONMENT = {"PATH": os.defpath}
 
 
@@ -458,6 +463,7 @@ class Host:
         database = self.config.database
         displaced = job_dir / "displaced.sqlite3"
         restore = job_dir / "restore.sqlite3"
+        ledger = reconciliation.to_replay(job)
         prepared = entry_mode(restore) is not None
         live = entry_mode(database) is not None
         linked = entry_mode(displaced) is not None
@@ -466,8 +472,25 @@ class Host:
         published = live and not prepared and not same and (
             linked or self.is_restored_file(job, displaced_nothing=True)
         )
-        if not prepared and not published:
+        # A snapshot without the ledger's decisions, which nobody used; it is replaced.
+        stale = False
+        if ledger is not None:
+            in_place = not same and not prepared and (
+                published or live and job["phase"] == "recovery_ready"
+            )
+            published = in_place and self.is_reconciled(job)
+            stale = live and not same and not published and self.is_unreconciled_copy(job)
+            if in_place and not published and not stale:
+                LOGGER.error(
+                    "The restored database was used before the reconciliation ledger was"
+                    " replayed. To go on, use restore-by-hand"
+                )
+                raise ValueError("the restored database was used without the ledger's decisions")
+            if not published and not self.is_prepared(job):
+                self.prepare_reconciled_database(job, ledger)
+        elif not prepared and not published:
             self.prepare_restored_database(job, restore)
+        settled = published or stale
         # Every look comes before the first change, so that a refusal changes
         # nothing. The main file is linked before a sidecar moves, so that either
         # the live or the displaced set is complete at any time (#844).
@@ -475,12 +498,12 @@ class Host:
         orphans = not linked and any(
             has_content(Path(f"{displaced}{suffix}")) for suffix in ("-wal", "-journal")
         )
-        if live and orphans and not published:
+        if live and orphans and not settled:
             # Nothing shows that the live main file belongs to the displaced sidecars.
             self._refuse_live("")
-        elif live and not linked and not published:
+        elif live and not linked and not settled:
             changes.append((os.link, database, displaced))
-        elif live and not same and not published:
+        elif live and not same and not settled:
             self._refuse_live("")
         # Writes that are not the displaced set's own must not join it: it has its own
         # already, or the live main file that they belong to is gone.
@@ -494,7 +517,7 @@ class Host:
                 continue
             if suffix != "-shm" and closed and has_content(source):
                 self._refuse_live(suffix)
-            elif entry_mode(target) is None and not published:
+            elif entry_mode(target) is None and not settled:
                 changes.append((os.replace, source, target))
             elif suffix == "-shm" or source.lstat().st_size == 0:
                 # A reader such as the backup leaves these; they hold no writes.
@@ -505,7 +528,8 @@ class Host:
             change(*paths)
         if not published:
             _record_file(
-                job_dir / RESTORED_FILE, restore, displaced_nothing=not (live or linked)
+                job_dir / RESTORED_FILE, restore,
+                displaced_nothing=not linked and (stale or not live),
             )
             fsync_directory(job_dir)
             fsync_directory(database.parent)
@@ -530,6 +554,112 @@ class Host:
             ],
             code="snapshot_failed",
         )
+
+    def prepare_reconciled_database(self, job: dict, ledger: Path) -> None:
+        """Replay the ledger in a new copy of the snapshot, then make it ``restore.sqlite3``.
+
+        The live location never holds a snapshot without the ledger's decisions. A
+        run that was stopped starts again from the snapshot, so its result is whole.
+        """
+        job_dir = self.config.state_dir / job["job_id"]
+        record = job_dir / reconciliation.RECORD
+        fresh = job_dir / FRESH
+        record.unlink(missing_ok=True)  # it names a file that is about to go
+        remove_database(fresh)
+        try:
+            self.prepare_restored_database(job, fresh)
+            summary = reconciliation.replay(job, ledger, fresh, self._run)
+            if any(has_content(Path(f"{fresh}{suffix}")) for suffix in ("-wal", "-journal")):
+                raise ValueError("reconcile-restore left the database open")
+            for suffix in ("-wal", "-journal", "-shm"):
+                Path(f"{fresh}{suffix}").unlink(missing_ok=True)
+            with fresh.open("rb") as file:
+                os.fsync(file.fileno())
+            self._record_reconciliation(record, fresh, summary)
+        except (OSError, ValueError, HostFailure):
+            remove_database(fresh)  # it must not keep a full disk full
+            raise
+        os.replace(fresh, job_dir / "restore.sqlite3")
+        fsync_directory(job_dir)
+
+    def reconcile_in_place(self, job: dict, ledger: Path) -> None:
+        """Replay the ledger in a live database whose newer writes must be kept."""
+        job_dir = self.config.state_dir / job["job_id"]
+        started = job_dir / _STARTED
+        interrupted = entry_mode(started) is not None
+        _write_text(started, "")
+        summary = reconciliation.replay(job, ledger, self.config.database, self._run)
+        self._record_reconciliation(
+            job_dir / reconciliation.RECORD, self.config.database, summary, interrupted=interrupted
+        )
+        started.unlink()
+        fsync_directory(job_dir)
+
+    @staticmethod
+    def _record_reconciliation(
+        record: Path, database: Path, summary: dict, *, interrupted: bool = False
+    ) -> None:
+        content = {
+            # A file keeps its number when it is renamed into the live location.
+            "file": database.lstat().st_ino,
+            "sha256": file_digest(database),
+            "to_check": reconciliation.to_check(summary),
+            # A run whose result was lost may have found more to check.
+            "earlier_result_lost": interrupted,
+            "result": summary,
+        }
+        _write_text(record, json.dumps(content, indent=2) + "\n")
+
+    def reconciliation_record(self, job: dict) -> dict | None:
+        return reconciliation.read_record(self.config.state_dir / job["job_id"])
+
+    def is_prepared(self, job: dict) -> bool:
+        """Whether ``restore.sqlite3`` is the snapshot with the ledger's decisions."""
+        restore = self.config.state_dir / job["job_id"] / "restore.sqlite3"
+        record = self.reconciliation_record(job)
+        return (
+            record is not None
+            and entry_mode(restore) is not None
+            and restore.lstat().st_ino == record["file"]
+            and file_digest(restore) == record["sha256"]
+        )
+
+    def is_reconciled(self, job: dict) -> bool:
+        """Whether the ledger was replayed in the live database for this job."""
+        record = self.reconciliation_record(job)
+        return (
+            record is not None
+            and entry_mode(self.config.database) is not None
+            and self.config.database.lstat().st_ino == record["file"]
+        )
+
+    def is_unreconciled_copy(self, job: dict) -> bool:
+        """Whether the live database is an earlier restore that nobody wrote to."""
+        database = self.config.database
+        job_dir = self.config.state_dir / job["job_id"]
+        return (
+            (
+                entry_mode(job_dir / "displaced.sqlite3") is not None
+                or job["phase"] == "recovery_ready"
+                or self.is_restored_file(job)
+            )
+            and not any(has_content(Path(f"{database}{s}")) for s in ("-wal", "-journal"))
+            and is_snapshot(database, job_dir / "quiesced.sqlite3")
+        )
+
+    def find_ledger(self, job: dict) -> dict:
+        """Look at the running Server before an update, while a refusal costs nothing."""
+        running = reconciliation.running_ledgers(self.config.database)
+        if len(running) != 1:
+            LOGGER.error("Found %s different command lines of the running Server", len(running))
+            raise HostFailure("ledger_unknown")
+        [(ledger, owners)] = running.items()
+        if ledger is None:
+            return {"path": None, "found": False}
+        if not reconciliation.is_usable(job, ledger, owners):
+            LOGGER.error("This worker cannot replay the reconciliation ledger of the Server")
+            raise HostFailure("ledger_unusable")
+        return reconciliation.describe(ledger)
 
     def is_restored_file(self, job: dict, *, displaced_nothing: bool = False) -> bool:
         """Whether the live database is the file that this job put in place.
@@ -579,6 +709,31 @@ def _publish_symlink(path: Path, target: Path) -> None:
         pending.symlink_to(target)
         os.replace(pending, path)
     fsync_directory(path.parent)
+
+
+def remove_database(path: Path) -> None:
+    """Also the sidecars, which must not stay for the next file of that name."""
+    for suffix in ("", "-wal", "-journal", "-shm"):
+        Path(f"{path}{suffix}").unlink(missing_ok=True)
+
+
+def equal_files(first: Path, second: Path, *, ignored=()) -> bool:
+    with first.open("rb") as left, second.open("rb") as right:
+        while True:
+            chunks = [bytearray(left.read(_CHUNK)), bytearray(right.read(_CHUNK))]
+            for chunk in chunks:
+                for field in ignored:
+                    chunk[field] = bytes(len(chunk[field]))
+            ignored = ()
+            if chunks[0] != chunks[1]:
+                return False
+            if not chunks[0]:
+                return True
+
+
+def is_snapshot(database: Path, snapshot: Path) -> bool:
+    """Compare the pages; the restore writes the counters in the header again."""
+    return equal_files(database, snapshot, ignored=_REWRITTEN_HEADER)
 
 
 def has_content(path: Path) -> bool:

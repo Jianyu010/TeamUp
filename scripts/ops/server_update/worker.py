@@ -21,7 +21,7 @@ from time import sleep
 
 from scripts.ops.snapshot_sqlite import entry_mode
 
-from . import artifact
+from . import artifact, reconciliation
 from .host import Host, HostFailure, UpdateConfig
 from .split_sets import describe_split, split_sets
 
@@ -274,6 +274,7 @@ class Worker:
                 self._check_prior_version(job)
                 prior = self.host.current_release()
                 self._save(job, state="staging", previous_release=str(prior))
+                self.host.find_ledger(job)
                 candidate = self.host.stage(job)
                 start = datetime.now(UTC) + timedelta(
                     seconds=self.config.notice_lead_seconds + 2
@@ -309,11 +310,12 @@ class Worker:
             if self.host.current_release() != Path(job["previous_release"]):
                 raise HostFailure("stale_version")
 
+            ledger = self.host.find_ledger(job)
             stage = "release_record_failed"
             self.host.prepare_release_metadata(job)
             if datetime.now(UTC) >= datetime.fromisoformat(job["ends_at"]):
                 raise HostFailure("notice_failed")
-            self._save(job, state="restarting", phase="stopping")
+            self._save(job, state="restarting", phase="stopping", ledger=ledger)
             stage = "service_stop_failed"
             self.host.stop()
             stage = "snapshot_failed"
@@ -368,19 +370,23 @@ class Worker:
             ):
                 self._terminal(job, "completed")
                 return
-            if job["phase"] != "recovery_ready":
+            # The candidate may use another ledger than the release before it.
+            running = reconciliation.running_ledgers(self.config.database)
+            if job["phase"] != "recovery_ready" or not self._is_reconciled(job, running):
                 if current not in (previous, candidate):
                     raise ValueError("current moved outside the interrupted job")
                 restore = current == candidate or job.get("restore_database", False)
                 self._save(
                     job,
-                    phase="recovering",
+                    # It says that the restored database was in place already.
+                    phase="recovery_ready" if job["phase"] == "recovery_ready" else "recovering",
                     restore_database=restore,
                     failure=job["failure"] or failure,
                 )
                 self.host.arm_recovery_guard(job)
                 self.host.stop()
                 if restore:
+                    self._save(job, ledger=reconciliation.settle(job, running))
                     self.host.restore_recovery_snapshot(job)
                 self.host.switch(previous)
                 self.host.check_prepared_recovery(job)
@@ -404,6 +410,16 @@ class Worker:
             self._terminal(job, "rollback_failed", job["failure"] or failure)
         else:
             self._terminal(job, "rolled_back", job["failure"])
+
+    def _is_reconciled(self, job: dict, running: dict) -> bool:
+        """Whether the previous release may start on the database that is in place."""
+        if not job.get("restore_database", False):
+            return True
+        try:
+            known = {"ledger": reconciliation.settle(job, running)}
+            return reconciliation.to_replay(known) is None or self.host.is_reconciled(job)
+        except ValueError:
+            return False  # the recovery refuses it, after it has armed the guard
 
     def _terminal(self, job: dict, state: str, failure: str | None = None) -> None:
         if state == "completed":

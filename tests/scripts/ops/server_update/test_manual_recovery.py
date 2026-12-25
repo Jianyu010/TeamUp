@@ -92,6 +92,7 @@ class Site:
             "previous_version": "1.2.3.dev3",
             "observed_version": "1.2.3.dev3",
             "failure": None,
+            "ledger": {"path": None, "found": False},
         }
         self.job["snapshot_digest"] = worker.host.take_recovery_snapshot(self.job)
         worker.jobs.save(self.job)
