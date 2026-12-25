@@ -12,7 +12,12 @@ from uuid import uuid4
 
 import pytest
 
-from tests.server.src.teamup_server.visibility_world import Account, Member, World
+from tests.server.src.teamup_server.visibility_world import (
+    Account,
+    Member,
+    World,
+    table_digests,
+)
 
 LEDGER_REQUIRED = (409, "conflict", "reconciliation_ledger_required")
 
@@ -318,6 +323,77 @@ def test_an_invitation_past_a_fence_admits_one_member_and_leaves_the_rest_out(wo
     world.ok(bob, "POST", f"/v1/rooms/{room_id}/leave")
     assert _error(world.post(bob, f"/v1/rooms/{room_id}/join")) == (403, "forbidden", None)
     assert _fences(world) == fence
+
+
+def _readmitted(world: World) -> tuple[Member, Member, Member, str]:
+    """bobby was removed from the hidden room, and an agent let one of his members back in."""
+    lead, bob, bob_two, _ = _cast(world)
+    room_id = world.hidden_room(lead, visible_to=["bobby", "carol"])
+    world.join(bob, room_id)
+    world.remove(lead, room_id, bob)
+    invitation = _invite(world, lead, room_id, bob).json()
+    world.ok(bob, "POST", f"/v1/rooms/{room_id}/join", {"invitation_id": invitation["invitation_id"]})
+    world.ack(bob, room_id)
+    return lead, bob, bob_two, room_id
+
+
+def test_a_readmitted_member_of_a_removed_account_creates_no_child_room(world: World) -> None:
+    lead, bob, _, room_id = _readmitted(world)
+    before = table_digests(world.db_path)
+
+    assert _error(_child(world, bob, room_id)) == (403, "forbidden", None)
+
+    assert table_digests(world.db_path) == before
+    # Nobody else is held: another account's member, and bobby in a room without the fence.
+    carol = world.member(world.account("carol"), "Carol Two")
+    world.join(carol, room_id)
+    assert _child(world, carol, room_id).status_code == 200
+    ordinary = world.ok(bob, "POST", "/v1/rooms", {"name": "Bob's", "visibility": "private"})["room_id"]
+    world.ack(bob, ordinary)
+    assert _child(world, bob, ordinary).status_code == 200
+    # So the people of the room can be rid of him.
+    world.remove(lead, room_id, bob)
+    assert _revoke(world, lead.account, room_id, "bobby").status_code == 200
+
+
+def test_a_member_that_stayed_when_another_was_removed_creates_no_child_room(world: World) -> None:
+    lead, bob, bob_two, _ = _cast(world)
+    room_id = world.hidden_room(lead, visible_to=["bobby"])
+    world.join(bob, room_id)
+    world.join(bob_two, room_id)
+    assert _child(world, bob_two, room_id).status_code == 200  # nothing against it yet
+    world.remove(lead, room_id, bob)
+    assert _error(_child(world, bob_two, room_id)) == (403, "forbidden", None)
+
+
+@pytest.mark.parametrize("way", ["fence lifted", "trusted in the root"])
+def test_a_removed_account_creates_a_child_room_again_once_people_let_it(world: World, way: str) -> None:
+    lead, bob, _, room_id = _readmitted(world)
+    assert _grant(world, lead, room_id, "bobby").status_code == 200  # an agent lifts nothing
+    assert _error(_child(world, bob, room_id)) == (403, "forbidden", None)
+    if way == "fence lifted":
+        assert _grant(world, lead.account, room_id, "bobby").status_code == 200
+    else:
+        _trust(world, lead, room_id, bob.account)
+        assert _fences(world) == {(room_id, bob.account.owner_id)}
+    assert _child(world, bob, room_id).status_code == 200
+
+
+def test_a_child_room_created_before_the_removal_is_still_the_answer_to_a_retry(world: World) -> None:
+    lead, bob, _, _ = _cast(world)
+    room_id = world.hidden_room(lead, visible_to=["bobby"])
+    world.join(bob, room_id)
+    request = {"name": "Side room", "client_request_id": str(uuid4())}
+    path = f"/v1/rooms/{room_id}/children"
+    created = world.ok(bob, "POST", path, request)
+    world.remove(lead, room_id, bob)
+    invitation = _invite(world, lead, room_id, bob).json()
+    world.ok(bob, "POST", f"/v1/rooms/{room_id}/join", {"invitation_id": invitation["invitation_id"]})
+
+    again = world.ok(bob, "POST", path, request)
+
+    assert again["room_id"] == created["room_id"]
+    assert _error(_child(world, bob, room_id)) == (403, "forbidden", None)  # a new request is not a retry
 
 
 def test_a_human_grant_of_a_revoked_fenced_account_lists_it_and_lifts_the_fence(world: World) -> None:

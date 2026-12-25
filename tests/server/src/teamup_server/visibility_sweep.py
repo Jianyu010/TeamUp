@@ -8,8 +8,9 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Set as AbstractSet
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from tests.server.src.teamup_server.visibility_world import (
     ACCOUNT_SESSION_ROUTES,
@@ -88,18 +89,56 @@ def room_routes(world: World) -> list[str]:
     return sorted(found)
 
 
-def answer(world: World, token: str, method: str, path: str, body, room_id: str):
-    """Everything a caller can observe, with the room ID it sent itself made comparable."""
+def _observed(world: World, token: str, method: str, path: str, body):
+    """Everything a caller can observe: status, headers, body and the tables written."""
     world.written()  # from here on
     response = world.send(
         method, path, headers={"Authorization": f"Bearer {token}"}, json=body
     )
     wrote = world.written()
-    headers = {
-        name: value.replace(room_id, "<room>")
-        for name, value in response.headers.items() if name.lower() != "date"
-    }
-    return response.status_code, headers, response.content.replace(room_id.encode(), b"<room>"), wrote
+    headers = {name: value for name, value in response.headers.items() if name.lower() != "date"}
+    # Implied by the body, which is compared itself. An ID the caller sent may be longer
+    # than the other one, so the two lengths may differ for no reason of the Server's.
+    length = headers.pop("content-length", None)
+    assert length is None or int(length) == len(response.content), (method, path, length, response.content)
+    return response.status_code, headers, response.content, wrote
+
+
+def answer(world: World, token: str, method: str, path: str, body, room_id: str):
+    """``_observed``, with the room ID the caller sent itself made comparable.
+
+    Only for a UUID, which occurs nowhere by chance. ``_same`` compares shorter IDs.
+    """
+    assert str(UUID(room_id)) == room_id
+    status, headers, content, wrote = _observed(world, token, method, path, body)
+    headers = {name: value.replace(room_id, "<room>") for name, value in headers.items()}
+    return status, headers, content.replace(room_id.encode(), b"<room>"), wrote
+
+
+_ID = re.compile(r"([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|[0-9]+)")
+
+
+def alike(first: str, second: str, values: tuple[str, str]) -> bool:
+    """Whether two texts are the same but for the ID that each request sent.
+
+    A position may differ only when it holds ``values[0]`` in one text and ``values[1]``
+    in the other. A short ID that equals some other number therefore changes nothing.
+    """
+    ours, theirs = _ID.split(first), _ID.split(second)
+    return len(ours) == len(theirs) and all(
+        one == other or (one, other) == values for one, other in zip(ours, theirs, strict=True)
+    )
+
+
+def _presence(answer_: dict, gone: AbstractSet[str] = frozenset()) -> bytes:
+    """Whom the caller sees and through which rooms.
+
+    The rest is wall-clock time and heartbeats, which say nothing of rooms.
+    """
+    return json.dumps([
+        (row["member_id"], (row["reachability"] or {}).get("rooms", []))
+        for row in answer_["members"] if row["member_id"] not in gone
+    ]).encode()
 
 
 def sweep(world: World, caller: Member, hidden_room_id: str, ids: dict[str, str]) -> int:
@@ -166,9 +205,7 @@ def lists(world: World, member: Member) -> dict[str, tuple[int, bytes]]:
     answers = {}
     for path in paths:
         response = world.get(member, path)
-        content = response.content
-        if path == "/v1/presence":  # stamped with the wall clock, which says nothing of rooms
-            content = repr({k: v for k, v in response.json().items() if k != "as_of"}).encode()
+        content = _presence(response.json()) if path == "/v1/presence" else response.content
         answers[path] = (response.status_code, content)
     # Walk the whole directory one room at a time: page fill and cursors must not shift.
     after, page = None, 0
@@ -301,14 +338,19 @@ def _same(world: World, token: str, method: str, path, body, values: tuple[str, 
     """The answer for ``values[1]``, after checking that ``values[0]`` gets the same one."""
     answers = []
     for value in values:
-        status, headers, content, wrote = answer(
-            world, token, method, path(value), body(value) if body else None, value
+        status, headers, content, wrote = _observed(
+            world, token, method, path(value), body(value) if body else None
         )
         # A heartbeat is stamped with the wall clock, which says nothing of rooms.
         content = re.sub(rb'"observed_at":"[^"]*"', b'"observed_at":"<now>"', content)
         answers.append((status, headers, content, wrote))
-    assert answers[0] == answers[1], (method, path("<value>"), answers)
-    return answers[1]
+    unused, used = answers
+    assert (
+        (unused[0], unused[1].keys(), unused[3]) == (used[0], used[1].keys(), used[3])
+        and all(alike(text, used[1][name], values) for name, text in unused[1].items())
+        and alike(unused[2].decode(), used[2].decode(), values)
+    ), (method, path("<value>"), answers)
+    return used
 
 
 def _reached(status: int, content: bytes) -> bool:
@@ -359,7 +401,11 @@ def sweep_retired_archive(world: World, retired: Member, hidden_room_ids: list[s
 
 
 def sweep_wrong_tokens(world: World, caller: Member, hidden_room_id: str, ids: dict[str, str]) -> int:
-    """The other kind of token, and the operator routes without a grant: refused, and alike."""
+    """The other kind of token, and the operator routes without a grant: refused, and alike.
+
+    Refused for the token: 401. A 404 would also come from a Server that takes the token
+    and does not find the room. Redeeming a share answers one 403 for everything.
+    """
     ids = {
         **ids, "self": caller.member_id, "self_owner": caller.account.owner_id or GHOST,
         "self_username": caller.account.username or "nobody",
@@ -385,7 +431,8 @@ def sweep_wrong_tokens(world: World, caller: Member, hidden_room_id: str, ids: d
         status, _, _, wrote = _same(
             world, token, method, path, (lambda _, body=body: body), (str(uuid4()), hidden_room_id)
         )
-        assert status in (401, 403, 404) and not wrote, (route, status, wrote)
+        refused = 403 if route == "POST /v1/rooms/{room_id}/share-tokens/redeem" else 401
+        assert status == refused and not wrote, (route, status, wrote)
         compared += 1
     return compared
 
@@ -467,11 +514,9 @@ def sweep_through_own_room(
         ("join_task", "task_id", "room_task_id"), ("record_task_progress", "task_id", "room_task_id"),
         ("finish_task", "task_id", "room_task_id"), ("revoke_invitation", "invitation_id", "invitation_id"),
     ):
-        operation_id = str(uuid4())  # reused: it takes effect for neither ID
-
-        def command(value: str, kind=kind, key=key, operation_id=operation_id) -> dict:
-            return {
-                "operation_id": operation_id, "kind": kind, "room_id": own_room_id,
+        def command(value: str, kind=kind, key=key) -> dict:
+            return {  # a fresh operation each time, so that no answer can be a replay
+                "operation_id": str(uuid4()), "kind": kind, "room_id": own_room_id,
                 "parameters": {**table[kind][0], "membership_id": membership_id, key: value},
                 "server_generation": generation, "expected_member_id": caller.member_id,
             }
@@ -534,11 +579,5 @@ def lists_naming_rooms(world: World, member: Member, leave_out: tuple[Member, ..
         response = world.get(account, path)
         assert response.status_code == 200, (path, response.text)
         found[f"account {path}"] = _without(response.json(), gone)
-    presence = world.get(token, "/v1/presence").json()
-    # Whom the caller sees and through which rooms. The rest is wall-clock time, and the
-    # heartbeats this sweep sends itself.
-    found["/v1/presence"] = json.dumps([
-        (row["member_id"], (row["reachability"] or {}).get("rooms", []))
-        for row in presence["members"] if row["member_id"] not in gone
-    ]).encode()
+    found["/v1/presence"] = _presence(world.get(token, "/v1/presence").json(), gone)
     return found

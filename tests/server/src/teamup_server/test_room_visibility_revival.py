@@ -12,13 +12,15 @@ from __future__ import annotations
 import json
 import shutil
 import sqlite3
-from contextlib import closing
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
 import pytest
-from teamup_server.collaboration import Collaboration
+from teamup_server.collaboration import Collaboration, CollaborationError
 
 from tests.server.src.teamup_server.visibility_world import (
     Member,
@@ -191,7 +193,7 @@ def test_reviving_a_child_under_its_parent_neither_invites_nor_notifies_a_revoke
         world.db_path, {}, clock=world.clock,
         reconciliation_ledger_path=world.root / "reconciliation.jsonl",
     )
-    with core.inbox_changes(family.dave.token)(lambda: signals.append(1)), \
+    with closing(core), core.inbox_changes(family.dave.token)(lambda: signals.append(1)), \
             core.inbox_changes(family.carol.token)(lambda: control.append(1)):
         # bob is in the root, so the successor stays a child.
         revived = core.revive_private_room(family.bob.account.session, family.child, family.bob.member_id)
@@ -970,3 +972,107 @@ def test_a_fence_on_the_parent_also_counts_when_the_child_is_revived_again(world
     assert revived["parent_room_id"] is None
     assert _stored(world, "room_visible_to_fences", revived["successor_room_id"]) == {"carol"}
     _assert_the_root_is_rid_of_carol(world, family, family.carol)
+
+
+# --- The removal races what the account does with the member that is still inside ---------
+
+
+class _TwoServers:
+    """Two Collaborations on one database, so that only its write lock orders their work.
+
+    ``run`` holds the first operation inside its transaction until the second one is
+    asking for its own, and then lets both finish.
+    """
+
+    def __init__(self, world: World) -> None:
+        self.cores = [
+            Collaboration(
+                world.db_path, {}, clock=world.clock,
+                reconciliation_ledger_path=world.root / "reconciliation.jsonl",
+            )
+            for _ in range(2)
+        ]
+
+    def close(self) -> None:
+        for core in self.cores:
+            core.close()
+
+    def run(self, first, second) -> tuple:
+        inside, waiting = threading.Event(), threading.Event()
+        holder, follower = self.cores
+        hold, follow = holder._transaction, follower._transaction
+
+        @contextmanager
+        def held(*, write: bool = False):
+            with hold(write=write) as connection:
+                yield connection
+                if write:  # everything is decided and written, and nothing is committed
+                    inside.set()
+                    assert waiting.wait(20), "the second operation never asked for its turn"
+
+        @contextmanager
+        def followed(*, write: bool = False):
+            if write:
+                waiting.set()
+            with follow(write=write) as connection:
+                yield connection
+
+        holder._transaction, follower._transaction = held, followed
+
+        def outcome(operation, core):
+            try:
+                return operation(core)
+            except CollaborationError as error:
+                return error.code
+
+        with ThreadPoolExecutor(2) as pool:
+            one = pool.submit(outcome, first, holder)
+            assert inside.wait(20), "the first operation never got to its end"
+            two = pool.submit(outcome, second, follower)
+            return one.result(30), two.result(30)
+
+
+@pytest.mark.parametrize("removal_first", [True, False], ids=["removal first", "removal second"])
+@pytest.mark.parametrize("act", ["create", "revive"])
+def test_a_removal_races_a_child_room_of_the_same_account(world: World, act: str, removal_first: bool) -> None:
+    """Commit order decides: after the removal, no new child of that account is in the family."""
+    extra: list[Member] = []
+
+    def set_up(family: Family) -> None:
+        _trust(world, family.bob, family.child, family.carol)
+        extra.append(world.member(family.carol.account, "Carol Two"))
+        world.join(extra[0], family.root)
+
+    family = _family(world, before_closure=set_up)
+    ((membership,),) = world.rows(
+        "SELECT membership_id FROM room_members WHERE room_id = ? AND member_id = ?",
+        family.root, family.carol.member_id,
+    )
+
+    def remove(core: Collaboration):
+        return core.remove_room_member(family.lead.token, family.root, family.carol.member_id, membership)
+
+    def child(core: Collaboration):
+        if act == "create":
+            return core.create_linked_room(
+                extra[0].token, family.root, "Carol's own", None, None, "retained", str(uuid4())
+            )
+        return core.revive_private_room(family.carol.account.session, family.child, extra[0].member_id)
+
+    with closing(_TwoServers(world)) as servers:
+        results = servers.run(*((remove, child) if removal_first else (child, remove)))
+    removed, made = results if removal_first else results[::-1]
+
+    assert isinstance(removed, dict), removed
+    assert _stored(world, "room_visible_to_fences", family.root) == {"carol"}
+    if act == "revive":
+        # Before the removal the child stays a child; after it, a room of its own.
+        assert made["parent_room_id"] == (None if removal_first else family.root)
+    else:
+        assert made == "forbidden" if removal_first else made["parent_room_id"] == family.root
+    live = world.rows(
+        "SELECT COUNT(*) FROM child_rooms JOIN rooms USING (room_id) "
+        "WHERE parent_room_id = ? AND archived_at IS NULL", family.root,
+    )
+    assert live == [(0 if removal_first else 1,)]
+    assert unlisted_trusted_accounts(world) == []
