@@ -23,16 +23,68 @@ This section states only how backup, restore and migration fit that policy.
   `C:\ProgramData\TeamUp` is refused, because Windows lets every user add
   files to `C:\ProgramData`
   ([#662](https://github.com/Jianyu010/TeamUp/issues/662)).
-  Another location works when every parent folder, up to but not including
-  the drive root, is owned by your own account, `SYSTEM`, `Administrators` or
-  `TrustedInstaller`, and gives no other account a right to change it.
+  Another location works when every parent folder is owned by your own
+  account, `SYSTEM`, `Administrators` or `TrustedInstaller`, and gives no
+  other account a right to change it. The root of the drive is checked too
+  ([#767](https://github.com/Jianyu010/TeamUp/issues/767)), by a rule of its
+  own: its owner must be one of those accounts, and no other account may hold
+  "delete subfolders and files", "change permissions" or "take ownership" on
+  it. Other accounts may add folders to a drive root, as Windows allows by
+  default. This applies to a drive letter that names a local volume; a
+  `subst` letter for a folder, a mapped network drive or a `\\server\share` path is held to
+  the stricter rule for a parent folder. So is a path without a drive letter,
+  such as `\TeamUp`, or in the `\\?\` form: write the path in full, starting
+  with the drive letter. A local volume that is not registered with the
+  Windows Mount Manager, as some disk drivers create, is held to the stricter
+  rule or refused.
+  **Upgrade note:** earlier versions never looked at the drive root. A Server
+  whose folder is on a drive that fails this rule, for example a root owned
+  by `NETWORK SERVICE`, now refuses to start with `private_path_acl_unsafe`;
+  nothing is deleted or changed. Run `verify` on the Server's folder to see
+  the folder and the account that refuse. `icacls D:\` shows the entries of the
+  drive root, with the three rights as `DC`, `WDAC` and `WO`, and full control,
+  which includes them, as `F`. `(Get-Acl D:\).Owner` shows its owner; this
+  works in PowerShell only. The remedies, safest first:
+  1. **Move the Server's folder** to a location that passes, such as
+     `%LOCALAPPDATA%\TeamUp-Server`, by the steps under "Existing deployment"
+     below. Nothing changes for other programs. This is not possible yet with
+     a recorded `artifact_path`.
+  2. **Change the owner of the drive root**, when the owner is what is refused.
+     From an elevated prompt run `icacls D:\ /setowner *S-1-5-32-544`, which
+     gives the root to Administrators. If that is denied, run
+     `takeown /F D:\ /A`.
+  3. **Remove an entry from the drive root**, only when an entry is what is
+     refused and you cannot move the folder. Removing it takes away every
+     grant that account has on the root, also from existing files and folders
+     that inherit it, so other programs on the drive can lose access. If it is
+     the only entry, such as Everyone with full control, `icacls` refuses to
+     remove it, because nobody could open the drive afterwards. So grant trusted access first, from an elevated prompt,
+     and stop if a command fails:
+     `icacls D:\ /grant "*S-1-5-18:(OI)(CI)F"` (SYSTEM),
+     `icacls D:\ /grant "*S-1-5-32-544:(OI)(CI)F"` (Administrators), and
+     `icacls D:\ /grant "*<SID of the Server's account>:(OI)(CI)RX"`, because
+     the Server runs unelevated and must be able to read the root. This last
+     grant is inherited by what is on the drive, and you need it only when no
+     remaining entry, such as read access for Users, already lets that account
+     read the root. `whoami /user`, run as that account, prints its SID. Then run
+     `icacls D:\ /remove:g "*<refused SID>"`.
+
+  Steps 2 and 3 are written for a drive root only. When another parent folder
+  is refused, move the Server's folder, or change that folder's owner as
+  described below; an entry it inherits cannot be removed there while the folder inherits.
+  Accounts are written as SIDs because their names differ between language
+  editions of Windows. `icacls` needs a `*` in front of a SID, also in front of
+  one that `verify` printed.
+  If the message says that a root was not recognised as a local volume, do not
+  change its permissions; write the path with the drive letter of the volume.
+
   A parent that names Domain Admins or another account directly is refused.
   Inspect the entries with `icacls <parent>` and the owner with
   `(Get-Acl <parent>).Owner` in PowerShell; `icacls` does not show the owner.
   When `provision` or `verify` refuses a parent, the message names the folder
   and the account. When the Server refuses to start and prints only a category
   such as `private_path_acl_unsafe`, run `teamup-server verify --path <root>`
-  to see the cause.
+  to see the cause; `<root>` is the Server's folder, not the drive root.
   A folder that an administrator created without elevation is owned by that
   administrator's personal account, so a Server that runs as a different
   account is refused there even after the entries are restricted. The same

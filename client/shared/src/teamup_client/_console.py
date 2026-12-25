@@ -6,12 +6,13 @@ import hmac
 import json
 import re
 import secrets
+import selectors
 import socket
 import socketserver
 import sqlite3
 import sys
 import threading
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, suppress
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
@@ -51,6 +52,8 @@ from .ipc import ClientError
 NATIVE_GENERATION_PROBE_SECONDS = 3
 NATIVE_GENERATION_TOTAL_SECONDS = 6
 REJECT_DRAIN_SECONDS = 1
+# A stopping listener waits at most this long for requests that are still running.
+LISTENER_STOP_SECONDS = 0.15
 CONSOLE_REQUEST_SECONDS = 18
 ROOM_REQUEST_SECONDS = 60 if sys.platform == "win32" else CONSOLE_REQUEST_SECONDS
 ROOM_READ_PATHS = {
@@ -2394,18 +2397,46 @@ class Handler(BaseHTTPRequestHandler):
         return limit
 
 
+def _accept_until(server, stopping, selector):
+    """Accept connections until the other end of ``stopping`` ends, with no timed wake-ups."""
+    server.timeout = 0  # handle_request() returns if the connection went away before the accept.
+    with stopping, selector:
+        while all(key.fileobj is not stopping for key, _ in selector.select()):
+            server.handle_request()
+
+
+def _finish_listener(server, accepting):
+    """Release the address, then give running requests a moment to answer."""
+    accepting.join()
+    server.server_close()
+    deadline = monotonic() + LISTENER_STOP_SECONDS
+    for handler in server.handlers:
+        handler.join(max(0, deadline - monotonic()))
+
+
 @asynccontextmanager
 async def _running_listener(server):
-    with server:
-        thread = threading.Thread(
-            target=server.serve_forever, kwargs={"poll_interval": 0.15}, daemon=True
-        )
-        thread.start()
-        try:
-            yield
-        finally:
-            await asyncio.to_thread(server.shutdown)
-            await asyncio.to_thread(thread.join)
+    with server, ExitStack() as unstarted:
+        # Everything that needs a descriptor comes first, so that a shortage is a start error.
+        selector = unstarted.enter_context(selectors.DefaultSelector())
+        stopping, stop = socket.socketpair()
+        unstarted.enter_context(stopping)
+        with stop:
+            selector.register(server, selectors.EVENT_READ)
+            selector.register(stopping, selectors.EVENT_READ)
+            accepting = threading.Thread(
+                target=_accept_until, args=(server, stopping, selector), daemon=True
+            )
+            accepting.start()
+            unstarted.pop_all()  # The accept thread closes them now.
+            try:
+                yield
+            finally:
+                # Unlike close(), this also wakes the thread when a forked child holds a copy.
+                with suppress(OSError):
+                    stop.shutdown(socket.SHUT_RDWR)
+                stop.close()  # Wakes it too, should the shutdown fail: the join has no limit.
+                await asyncio.to_thread(_finish_listener, server, accepting)
 
 
 # Connections waiting to be accepted. A page load opens more than ten at once, and Windows
@@ -2413,14 +2444,27 @@ async def _running_listener(server):
 LISTEN_QUEUE = 128
 
 
-class _BrowserListener(ThreadingHTTPServer):
+class _TrackedHandlers(socketserver.ThreadingMixIn):
+    """Keep the running handler threads, which socketserver forgets when they are daemons."""
+
+    daemon_threads = True
+    handlers: tuple[threading.Thread, ...] = ()
+
+    def process_request(self, request, client_address):
+        handler = threading.Thread(
+            target=self.process_request_thread, args=(request, client_address), daemon=True
+        )
+        handler.start()
+        self.handlers = (*filter(threading.Thread.is_alive, self.handlers), handler)
+
+
+class _BrowserListener(_TrackedHandlers, ThreadingHTTPServer):
     request_queue_size = LISTEN_QUEUE
 
 
 if ThreadingUnixStreamServer is not None:
 
-    class _DesktopListener(ThreadingUnixStreamServer):
-        daemon_threads = True
+    class _DesktopListener(_TrackedHandlers, ThreadingUnixStreamServer):
         request_queue_size = LISTEN_QUEUE
 else:
     _DesktopListener = None  # type: ignore[assignment,misc]
