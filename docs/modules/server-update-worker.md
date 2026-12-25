@@ -48,55 +48,23 @@ Set `TEAMUP_SERVER_UPDATE_SOCKET` in the application unit to the worker's config
 
 ### Recover by hand after `rollback_failed`
 
-These steps work whichever step of the recovery failed. Run them as the worker's OS user from the worker's checkout, in one shell. Set the first three values from the configuration. Keep the job directory, and consult the service and worker journals for the cause.
+This section gives no command that moves or replaces a database, because pasted commands are unsafe to repeat after an interruption. [#862](https://github.com/Jianyu010/TeamUp/issues/862) tracks a command for it.
 
-1. Stop the worker, the application service, and every other program that uses the live database, scheduled backups included. Leave `recovery.pending` in place, so that the service cannot start.
-2. Read the job.
+**Stop everything first.** Stop the worker, the application service, and every other program that uses the live database, scheduled backups included. Do not start the service, and leave `state_dir/recovery.pending` in place if it exists. Consult the service and worker journals for the cause.
 
-   ```sh
-   umask 077
-   live=/var/lib/teamup/teamup.sqlite3
-   state=/var/lib/teamup/server-update
-   root=/var/lib/teamup/server-install
-   field() { python3 -c 'import json, sqlite3, sys; row = sqlite3.connect(sys.argv[1]).execute("SELECT details FROM jobs ORDER BY sequence DESC LIMIT 1").fetchone(); print(json.loads(row[0]).get(sys.argv[2], ""))' "$state/jobs.sqlite3" "$1"; }
-   job="$state/$(field job_id)"
-   previous="$(field previous_release)"
-   digest="$(field snapshot_digest)"
-   echo "phase=$(field phase) restore_database=$(field restore_database) digest=$digest previous=$previous"
-   ```
+**Read the job.** It is the `details` JSON of the row with the highest `sequence` in table `jobs` of `state_dir/jobs.sqlite3`. Keep the job directory, `state_dir/<job_id>`, and everything in it. `quiesced.sqlite3` there is the snapshot taken before the switch, and `snapshot_digest` in the job is its SHA-256. `displaced.sqlite3` is there if the restore got as far as setting the live database aside.
 
-   Skip steps 3 and 4 if `phase` is `recovery_ready` (the restored database is in place), if `restore_database` is `False`, or if there is no digest (the candidate never ran on the database).
-3. Set the live files aside, together. If the directory already exists, choose a new name.
+**Copy before any file is moved.** A set is a main file and the `-wal`, `-shm` and `-journal` files that have its name. Copy the live set and the displaced set, each with every file that exists, into two new private directories, and check that both copies are complete. The two main files can be one file under two names. Never overwrite a file, and never put a sidecar of one set next to the other main file.
 
-   ```sh
-   mkdir "$job/live-set-aside" &&
-   for suffix in "" -wal -shm -journal; do
-     if [ -e "$live$suffix" ]; then mv "$live$suffix" "$job/live-set-aside/database$suffix"; fi
-   done
-   ls -l "$job/live-set-aside" "$live"*
-   ```
+**Find the candidate's writes.** They are never in the snapshot. After an interrupted restore, use the set whose `-wal` or `-journal` file has content. If both have one, the displaced set is the candidate's, and the live one holds what another program wrote later. If neither has one, use the displaced set if it exists, otherwise the live set. Open only a second copy, because SQLite changes the files it opens.
 
-   The last command must list no live file.
-4. Restore the verified snapshot. Go on only if it succeeds.
+**Decide whether to restore.** Leave the live database as it is if `phase` is `recovery_ready`, because the restored database is already in place, or if `restore_database` is recorded as `false`, because the candidate never ran on it. Without a `snapshot_digest` there is no verified snapshot of this job, and the candidate never ran. Otherwise restore `quiesced.sqlite3` with that digest into a new private directory, as in [Restore a stored generation](server-backup.md#restore-a-stored-generation). The result may become the live database only when no live file is left at its path, sidecars included. Set the live files aside together, under names that are not in use.
 
-   ```sh
-   python3 scripts/ops/restore_backup.py --snapshot "$job/quiesced.sqlite3" \
-     --sha256 "$digest" --destination "$job/manual.sqlite3" &&
-   mv "$job/manual.sqlite3" "$live"
-   ```
-5. Point `current` to the previous release. This does no harm if it already does.
+**Return to service.** `install_root/current` must point to the job's `previous_release`. Then remove `recovery.pending` if it names this job, start the application service and check that it reports the previous version. Acknowledge the recovery before you start the worker. The acknowledgment checks that the `current` symlink and the live version match the job's prior release, and it preserves the original receipt.
 
-   ```sh
-   ln -sfn "$previous" "$root/current" && readlink "$root/current"
-   ```
-6. Remove `$state/recovery.pending` if it names this job. Start the application service and check that it reports the previous version.
-7. Acknowledge the recovery, then start the worker. The acknowledgment checks that the `current` symlink and the live version match the job's prior release, and it preserves the original receipt.
-
-   ```sh
-   python3 -m scripts.ops.server_update acknowledge-recovery --config /absolute/config.json
-   ```
-
-The candidate's writes are not in the restored database. They are in `displaced.sqlite3` or in `live-set-aside/database`, each with the sidecars of the same name. Use the set whose `-wal` or `-journal` file has content. If both do, the displaced set is the candidate's, and the other one holds what another program wrote later. If neither does, use the displaced set if it exists. The two main files can be one file under two names, so copy the chosen set to a new private directory and open only the copy. Never move a sidecar from one set to the other.
+```sh
+python3 -m scripts.ops.server_update acknowledge-recovery --config /absolute/config.json
+```
 
 ## Assemble a bundle on the target platform
 
