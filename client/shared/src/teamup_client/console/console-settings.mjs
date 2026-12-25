@@ -6,7 +6,9 @@ const messages = {
   host_verification_failed: "Verify the host key with your operator and add it to OpenSSH known hosts.",
   authentication_failed: "SSH authentication failed. Check the username, key and SSH agent.",
   ssh_unavailable: "OpenSSH could not reach this host.",
-  server_unavailable: "The endpoint did not respond as a TeamUp server.",
+  server_unavailable: "The endpoint did not give a usable TeamUp answer.",
+  connection_failed: "TeamUp could not reach this address. Check the address and your network.",
+  certificate_untrusted: "TeamUp could not confirm that this address is your team's Server. Try another network or ask your team operator.",
   file_unavailable: "The file is missing or inaccessible. Use an absolute path.",
   access_denied: "Access denied. Check the account, membership and history permissions.",
   secure_storage_unavailable: "Protected credential storage is unavailable.",
@@ -48,8 +50,45 @@ async function request(op, body = {}) {
   return result;
 }
 
-function report(error) {
-  return messages[error.message] || "Could not complete the request. Check the Client runtime and connection.";
+// What a failed connection check most likely means for each connection type
+// (#572). The certificate line may point at the form's own CA field, for a
+// file the operator handed out; it never suggests trusting anything else.
+const probeMessages = {
+  connection_failed: {
+    https: "TeamUp could not reach this address. Check the address and your network or VPN.",
+    http: "TeamUp could not reach this address. Check the address and that a TeamUp Server is running there.",
+  },
+  certificate_untrusted: {
+    https: "TeamUp could not confirm that this address is your team's Server, so it sent nothing. If your team operator gave you a CA certificate file, choose it under Custom CA certificate path. Otherwise try another network, or ask your team operator.",
+  },
+  // An older helper (WSL installs it separately) gives this code for every
+  // direct failure, so the line must not say that something answered.
+  server_unavailable: {
+    https: "This address did not give a usable TeamUp answer. Check the address and port with your team operator.",
+    ssh: "SSH connected, but that port did not give a usable TeamUp answer. Check the TeamUp server port.",
+    http: "This address did not give a usable TeamUp answer. Check the address and that the Server is running.",
+  },
+};
+
+// The sentence for a settings error code, worded for the connection type when one is known.
+export function checkMessage(code, type) {
+  return (Object.hasOwn(probeMessages, code) && Object.hasOwn(probeMessages[code], type ?? "") && probeMessages[code][type]) ||
+    (Object.hasOwn(messages, code) && messages[code]) ||
+    "Could not complete the request. Check the Client runtime and connection.";
+}
+
+function report(error, type) {
+  return checkMessage(error.message, type);
+}
+
+// The saved SSH connection offer (#572): the other saved connections by name
+// and transport, and the existing select operation. Neither sends a credential.
+export async function connectionAlternatives() {
+  return (await request("alternatives")).alternatives;
+}
+
+export async function selectConnection(id) {
+  await request("select", {id});
 }
 
 // One labelled input for a provider form field. `run` wraps the file picker
@@ -88,13 +127,6 @@ const setupChoices = [
   ["http", "Local", "A TeamUp Server on this computer"],
 ];
 
-// What "no TeamUp answer" most likely means for each choice.
-const unanswered = {
-  https: "TeamUp could not verify a TeamUp Server at this address. Check the address and, if your team uses its own certificate authority, the CA certificate.",
-  ssh: "SSH connected, but no TeamUp Server answered on that port. Check the TeamUp server port.",
-  http: "No TeamUp Server answered at this address. Check the address and that the Server is running.",
-};
-
 export function startSetup({onConnected}) {
   const section = get("connection-setup"), form = get("connection-setup-form");
   const controls = get("setup-controls"), types = get("setup-types"), inputs = get("setup-inputs");
@@ -105,6 +137,8 @@ export function startSetup({onConnected}) {
   function showStatus(text, error = false) {
     status.textContent = text;
     status.dataset.error = String(error);
+    // The form is taller than a default window, so the reason would end below it.
+    if (error) status.scrollIntoView({block: "nearest"});
   }
   async function run(operation, working = "", origin) {
     if (busy) return;
@@ -116,7 +150,7 @@ export function startSetup({onConnected}) {
     showStatus(working);
     try { await operation(); }
     catch (error) {
-      showStatus((error.message === "server_unavailable" && unanswered[chosen?.id]) || report(error), true);
+      showStatus(report(error, chosen?.id), true);
     } finally {
       busy = false;
       controls.disabled = saved.disabled = false;
@@ -261,7 +295,7 @@ export function startSettings() {
     panel.setAttribute("aria-busy", "true");
     showStatus(working);
     try { await operation(); }
-    catch (error) { showStatus(report(error), true); }
+    catch (error) { showStatus(report(error, form.elements?.namedItem?.("provider")?.value), true); }
     finally {
       busy = false;
       get("profile-fields").disabled = false;

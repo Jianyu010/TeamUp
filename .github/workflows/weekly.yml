@@ -130,14 +130,9 @@ jobs:
           ids=$(python -E -s -m scripts.ci.scenario_exclusions --suite weekly | tr -d '\r' | paste -sd, -)
           echo "ids=$ids" >> "$GITHUB_OUTPUT"
       - name: Keep the benchmark databases on the faster drive
-        run: |
-          set -euo pipefail
-          # C: is far slower and varies more, which would hide changes in the baselines.
-          if [ -d /d ]; then
-            fast='D:\tu-ci-np'
-            uv run --no-sync python -m teamup_server.main provision --path "$fast"
-            { echo "TEAMUP_SCENARIO_TMPDIR=$fast"; echo "TEMP=$fast"; echo "TMP=$fast"; echo "TMPDIR=$fast"; } >> "$GITHUB_ENV"
-          fi
+        # C: is far slower and varies more, which would hide changes in the baselines.
+        # Keep this step in bash: a folder made from pwsh here has an owner the Server refuses.
+        run: uv run --no-sync python -m scripts.ci.windows_pytest use-fast-drive tu-ci-np --env TEAMUP_SCENARIO_TMPDIR --env TMPDIR
       - name: Large-scale model-free pressure and recovery
         env:
           TEAMUP_SCENARIO_EXCLUDE: ${{ steps.exclusions.outputs.ids }}

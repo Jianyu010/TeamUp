@@ -938,6 +938,16 @@ REVIVAL_HISTORIES = {
         *_CHILD_WITH_EVERYBODY, ("remove", "dave"), ("revive", ""), ("grant_by_human", "dave"),
         ("revive_lost_child_as_root", ""),
     ),
+    # A revoke keeps the fence: an agent lists the account again and it stays held out.
+    "revoke of a fenced account": (
+        *(("grant_by_agent", name) for name in ("carol", "dave")),
+        *(("join", name) for name in ("carol", "dave")),
+        ("remove", "dave"), ("revoke", "dave"),
+        ("join", "dave"),  # not listed
+        ("restart", ""), ("grant_by_agent", "dave"),
+        ("join", "dave"),  # held out
+        ("grant_by_human", "dave"), ("join", "dave"),
+    ),
     # An agent's grant gives no trust back that a revoke took.
     "listed again, then the child as a root": (
         *_CHILD_WITH_EVERYBODY, ("lose_child", ""), *_REVOKED_AND_LISTED_AGAIN,

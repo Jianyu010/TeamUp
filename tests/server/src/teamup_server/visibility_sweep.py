@@ -199,6 +199,11 @@ def furnish(
         lead, "POST", f"/v1/rooms/{room_id}/tasks",
         {"client_task_id": str(uuid4()), "title": "Launch", "addressed_member_ids": [friend.member_id]},
     )
+    # Only the room keeps this one from an outsider; the task above has addressees as well.
+    room_task = world.ok(
+        lead, "POST", f"/v1/rooms/{room_id}/tasks",
+        {"client_task_id": str(uuid4()), "title": "Launch for everyone"},
+    )
     invitation = world.ok(
         lead, "POST", f"/v1/rooms/{room_id}/invitations",
         {"member_id": friend_two.member_id, "client_request_id": str(uuid4())},
@@ -219,7 +224,7 @@ def furnish(
     )
     return {
         "room_id": room_id, "child_id": child["room_id"], "task_id": task["task_id"],
-        "member_id": friend.member_id, "invitation_id": invitation["invitation_id"],
+        "room_task_id": room_task["task_id"], "member_id": friend.member_id, "invitation_id": invitation["invitation_id"],
         "proposal_id": proposal["proposal_id"], "message_id": str(message["message_id"]),
     }
 
@@ -414,6 +419,84 @@ def sweep_server_ids(world: World, caller: Member, ids: dict[str, set[int]]) -> 
             )
             compared += 1
     return compared
+
+
+def sweep_through_own_room(
+    world: World, caller: Member, own_room_id: str, target: dict, event_ids: set[int]
+) -> int:
+    """A hidden room's task, invitation, proposal and event IDs, sent with the caller's own room.
+
+    The room is not what refuses these requests: the caller belongs to it. ``own_room_id``
+    is a room that the caller leads and whose Board it has acknowledged.
+    """
+    room = f"/v1/rooms/{own_room_id}"
+    pool = f"/v1/account/rooms/{own_room_id}/trusted-pool/proposals"
+    policy = {"policy_revision": 1, "add_owner_ids": [caller.account.owner_id or GHOST]}
+    progress = {"client_progress_id": str(uuid4()), "note": "n"}
+    probes = [
+        *(probe for key in ("task_id", "room_task_id") for probe in (
+            (key, "GET", lambda v: f"{room}/tasks/{v}", None),
+            (key, "GET", lambda v: f"{room}/tasks/{v}/events", None),
+            (key, "POST", lambda v: f"{room}/tasks/{v}/join", None),
+            (key, "POST", lambda v: f"{room}/tasks/{v}/progress", lambda v: progress),
+            (key, "POST", lambda v: f"{room}/tasks/{v}/finish", None),
+        )),
+        ("invitation_id", "POST", lambda v: f"{room}/invitations/{v}/revoke", None),
+        ("invitation_id", "POST", lambda v: f"{room}/join", lambda v: {"invitation_id": v}),
+        ("proposal_id", "POST", lambda v: f"{pool}/{v}/confirm", lambda v: policy),
+        ("proposal_id", "POST", lambda v: f"{pool}/{v}/reject", None),
+    ]
+    compared = 0
+    for key, method, path, body in probes:
+        human = path("x").startswith("/v1/account/")
+        if human and not caller.account.session:
+            continue
+        token = caller.account.session if human else caller.token
+        status, _, content, _ = _same(world, token, method, path, body, (str(uuid4()), target[key]))
+        assert _reached(status, content), (path("<value>"), status, content)
+        # The leader of a room is already in it, so joining says so, whatever it presents.
+        assert status != 200 or path("x").endswith("/join"), (path("<value>"), content)
+        compared += 1
+    ((membership_id,),) = world.rows(
+        "SELECT membership_id FROM room_members WHERE room_id = ? AND member_id = ?",
+        own_room_id, caller.member_id,
+    )
+    generation = world.ok(caller, "GET", "/v1/sync/capabilities")["server_generation"]
+    table = command_requests({**target, "self": caller.member_id})
+    for kind, key, source in (
+        ("join_task", "task_id", "room_task_id"), ("record_task_progress", "task_id", "room_task_id"),
+        ("finish_task", "task_id", "room_task_id"), ("revoke_invitation", "invitation_id", "invitation_id"),
+    ):
+        operation_id = str(uuid4())  # reused: it takes effect for neither ID
+
+        def command(value: str, kind=kind, key=key, operation_id=operation_id) -> dict:
+            return {
+                "operation_id": operation_id, "kind": kind, "room_id": own_room_id,
+                "parameters": {**table[kind][0], "membership_id": membership_id, key: value},
+                "server_generation": generation, "expected_member_id": caller.member_id,
+            }
+
+        status, _, content, _ = _same(
+            world, caller.token, "POST", lambda v: "/v1/room-commands", command, (str(uuid4()), target[source])
+        )
+        assert _reached(status, content) and status != 200, (kind, status, content)
+        compared += 1
+    for event_id in event_ids:
+        status, _, content, wrote = _same(
+            world, caller.token, "POST", lambda v: f"{room}/messages",
+            lambda v: {"client_message_id": f"wake-{v}", "text": "done", "wake_event_id": int(v)},
+            (str(2**40), str(event_id)),
+        )
+        assert _reached(status, content) and status != 200 and not wrote, (event_id, status, content, wrote)
+        compared += 1
+    return compared
+
+
+def own_room(world: World, member: Member) -> str:
+    """A public room that ``member`` leads, for ``sweep_through_own_room``."""
+    room_id = world.ok(member, "POST", "/v1/rooms", {"name": f"{member.name}'s room"})["room_id"]
+    world.ack(member, room_id)
+    return room_id
 
 
 def _without(answer_: dict, gone: set[str]) -> bytes:

@@ -45,6 +45,8 @@ function element(tag, text) {
     replaceChildren(...nodes) { this.children = [...nodes]; },
     addEventListener(type, handler) { (this.listeners[type] ??= []).push(handler); },
     fire(type, event) { for (const handler of this.listeners[type] ?? []) handler(event); },
+    scrolls: 0,
+    scrollIntoView() { this.scrolls++; },
     focus() { if (!focusBlocked()) focused = this; },
     contains(node) { return node === this || this.children.some(child => child.contains(node)); },
     querySelector(selector) {
@@ -190,8 +192,9 @@ test("a failed check is reported in plain words and can be retried", async () =>
   focused = undefined;
   await fx.connect();
   const status = fx.node("setup-status");
-  assert.equal(status.textContent, "No TeamUp Server answered at this address. Check the address and that the Server is running.");
+  assert.equal(status.textContent, "This address did not give a usable TeamUp answer. Check the address and that the Server is running.");
   assert.equal(status.dataset.error, "true");
+  assert.equal(status.scrolls, 1);
   assert.equal(fx.connected, 0);
   // The controls work again. With focus nowhere on the screen, it goes to the button that was used.
   assert.equal(fx.node("setup-controls").disabled, false);
@@ -205,11 +208,11 @@ test("a failed check is reported in plain words and can be retried", async () =>
   await fx.pick("ssh");
   fx.fill({host: "office"});
   await fx.connect();
-  assert.match(status.textContent, /^SSH connected, but no TeamUp Server answered on that port\./);
+  assert.match(status.textContent, /^SSH connected, but that port did not give a usable TeamUp answer\./);
   await fx.pick("https");
   fx.fill({url: "https://team.example"});
   await fx.connect();
-  assert.match(status.textContent, /could not verify a TeamUp Server at this address.*CA certificate\.$/);
+  assert.equal(status.textContent, "This address did not give a usable TeamUp answer. Check the address and port with your team operator.");
   await fx.pick("http");
   reachable = true;
   await fx.connect();
@@ -378,4 +381,40 @@ test("the first-run markup has labelled groups, a status region and no password 
   assert.deepEqual([...section.matchAll(/<button id="([^"]+)" type="([^"]+)"/g)].map(match => [match[1], match[2]]),
     [["setup-test", "button"], ["setup-connect", "submit"], ["setup-retry", "button"]]);
   assert.doesNotMatch(html, /id="ssh-setup"|id="setup-options"/);
+});
+
+// Connection failure classes (#572).
+test("a failed check says whether the network, the certificate or the Server was the problem", async () => {
+  const {checkMessage} = await import(new URL("console-settings.mjs", consoleDirectory));
+  let code;
+  const fx = screen(body => body.op === "list" ? list() : {error: code});
+  fx.setup.show();
+  await fx.settle();
+  const status = fx.node("setup-status");
+  const seen = new Set();
+  for (const [type, error, text] of [
+    ["https", "connection_failed", /^TeamUp could not reach this address\. Check the address and your network or VPN\.$/],
+    ["https", "certificate_untrusted", /could not confirm that this address is your team's Server, so it sent nothing\. If your team operator gave you a CA certificate file, choose it under Custom CA certificate path\./],
+    ["https", "server_unavailable", /^This address did not give a usable TeamUp answer\./],
+    ["http", "connection_failed", /could not reach this address\. Check the address and that a TeamUp Server is running there\.$/],
+    ["http", "server_unavailable", /^This address did not give a usable TeamUp answer\./],
+    ["ssh", "server_unavailable", /^SSH connected, but that port did not give a usable TeamUp answer\./],
+  ]) {
+    code = error;
+    await fx.pick(type);
+    fx.fill(type === "ssh" ? {host: "office"} : {url: type + "://team.example"});
+    await fx.testConnection();
+    assert.match(status.textContent, text, type + " " + error);
+    assert.equal(status.dataset.error, "true");
+    // Settings words the same code the same way for the same connection type.
+    assert.equal(checkMessage(error, type), status.textContent);
+    assert.doesNotMatch(status.textContent, /_|SSL|TLS|\binstall\b/);
+    seen.add(status.textContent);
+  }
+  assert.equal(seen.size, 6);
+  // A code with no wording for the type, and a type the form does not name, fall back to a general line.
+  assert.match(checkMessage("certificate_untrusted", "ssh"), /could not confirm that this address is your team's Server/);
+  assert.match(checkMessage("connection_failed", undefined), /could not reach this address/);
+  assert.match(checkMessage("connection_failed", "constructor"), /could not reach this address/);
+  assert.match(checkMessage("some_new_code", "https"), /^Could not complete the request/);
 });

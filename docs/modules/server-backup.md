@@ -23,16 +23,68 @@ This section states only how backup, restore and migration fit that policy.
   `C:\ProgramData\TeamUp` is refused, because Windows lets every user add
   files to `C:\ProgramData`
   ([#662](https://github.com/Jianyu010/TeamUp/issues/662)).
-  Another location works when every parent folder, up to but not including
-  the drive root, is owned by your own account, `SYSTEM`, `Administrators` or
-  `TrustedInstaller`, and gives no other account a right to change it.
+  Another location works when every parent folder is owned by your own
+  account, `SYSTEM`, `Administrators` or `TrustedInstaller`, and gives no
+  other account a right to change it. The root of the drive is checked too
+  ([#767](https://github.com/Jianyu010/TeamUp/issues/767)), by a rule of its
+  own: its owner must be one of those accounts, and no other account may hold
+  "delete subfolders and files", "change permissions" or "take ownership" on
+  it. Other accounts may add folders to a drive root, as Windows allows by
+  default. This applies to a drive letter that names a local volume; a
+  `subst` letter for a folder, a mapped network drive or a `\\server\share` path is held to
+  the stricter rule for a parent folder. So is a path without a drive letter,
+  such as `\TeamUp`, or in the `\\?\` form: write the path in full, starting
+  with the drive letter. A local volume that is not registered with the
+  Windows Mount Manager, as some disk drivers create, is held to the stricter
+  rule or refused.
+  **Upgrade note:** earlier versions never looked at the drive root. A Server
+  whose folder is on a drive that fails this rule, for example a root owned
+  by `NETWORK SERVICE`, now refuses to start with `private_path_acl_unsafe`;
+  nothing is deleted or changed. Run `verify` on the Server's folder to see
+  the folder and the account that refuse. `icacls D:\` shows the entries of the
+  drive root, with the three rights as `DC`, `WDAC` and `WO`, and full control,
+  which includes them, as `F`. `(Get-Acl D:\).Owner` shows its owner; this
+  works in PowerShell only. The remedies, safest first:
+  1. **Move the Server's folder** to a location that passes, such as
+     `%LOCALAPPDATA%\TeamUp-Server`, by the steps under "Existing deployment"
+     below. Nothing changes for other programs. This is not possible yet with
+     a recorded `artifact_path`.
+  2. **Change the owner of the drive root**, when the owner is what is refused.
+     From an elevated prompt run `icacls D:\ /setowner *S-1-5-32-544`, which
+     gives the root to Administrators. If that is denied, run
+     `takeown /F D:\ /A`.
+  3. **Remove an entry from the drive root**, only when an entry is what is
+     refused and you cannot move the folder. Removing it takes away every
+     grant that account has on the root, also from existing files and folders
+     that inherit it, so other programs on the drive can lose access. If it is
+     the only entry, such as Everyone with full control, `icacls` refuses to
+     remove it, because nobody could open the drive afterwards. So grant trusted access first, from an elevated prompt,
+     and stop if a command fails:
+     `icacls D:\ /grant "*S-1-5-18:(OI)(CI)F"` (SYSTEM),
+     `icacls D:\ /grant "*S-1-5-32-544:(OI)(CI)F"` (Administrators), and
+     `icacls D:\ /grant "*<SID of the Server's account>:(OI)(CI)RX"`, because
+     the Server runs unelevated and must be able to read the root. This last
+     grant is inherited by what is on the drive, and you need it only when no
+     remaining entry, such as read access for Users, already lets that account
+     read the root. `whoami /user`, run as that account, prints its SID. Then run
+     `icacls D:\ /remove:g "*<refused SID>"`.
+
+  Steps 2 and 3 are written for a drive root only. When another parent folder
+  is refused, move the Server's folder, or change that folder's owner as
+  described below; an entry it inherits cannot be removed there while the folder inherits.
+  Accounts are written as SIDs because their names differ between language
+  editions of Windows. `icacls` needs a `*` in front of a SID, also in front of
+  one that `verify` printed.
+  If the message says that a root was not recognised as a local volume, do not
+  change its permissions; write the path with the drive letter of the volume.
+
   A parent that names Domain Admins or another account directly is refused.
   Inspect the entries with `icacls <parent>` and the owner with
   `(Get-Acl <parent>).Owner` in PowerShell; `icacls` does not show the owner.
   When `provision` or `verify` refuses a parent, the message names the folder
   and the account. When the Server refuses to start and prints only a category
   such as `private_path_acl_unsafe`, run `teamup-server verify --path <root>`
-  to see the cause.
+  to see the cause; `<root>` is the Server's folder, not the drive root.
   A folder that an administrator created without elevation is owned by that
   administrator's personal account, so a Server that runs as a different
   account is refused there even after the entries are restricted. The same
@@ -383,7 +435,7 @@ A [hidden room](room-visibility.md) is a room that only the accounts on its `vis
 
   Run `teamup-server reconcile-restore --db /path/to/private-restore/teamup.db --ledger /path/to/reconciliation.jsonl` with the ledger of this deployment, not a new empty file: an empty ledger verifies and replays nothing. A database with no hidden room is reconciled exactly as before.
 - **What a restore replays.** Revokes and fences made after the snapshot are applied again. An account added to a list after the snapshot is not on the restored list, and a fence lifted after the snapshot is in place again; a trusted human grants the account again. Both directions fail closed.
-- **Replacing the ledger file is refused.** The database records, by the ledger entry's digest, every revoke and fence it has applied, and the list is never pruned. A Server whose database holds such a record that the ledger file does not contain will not start, and `reconcile-restore` refuses such a ledger and changes nothing. Both report: `Reconciliation blocked: this database holds hidden-room decisions (visible_to) that the reconciliation ledger does not contain. The ledger file was replaced or cut back. Use this deployment's original ledger file. A Server started without --reconciliation-ledger keeps hidden rooms readable and closed to changes.` Do not start a Server that holds hidden rooms with a new, empty or shortened ledger file; put the original file back.
+- **Replacing the ledger file is refused.** The database records, by the ledger entry's digest, every revoke and fence it has applied, and a record is deleted only when its room is purged. A Server whose database holds such a record that the ledger file does not contain will not start, and `reconcile-restore` refuses such a ledger and changes nothing. Both report: `Reconciliation blocked: this database holds hidden-room decisions (visible_to) that the reconciliation ledger does not contain. The ledger file was replaced or cut back. Use this deployment's original ledger file. A Server started without --reconciliation-ledger keeps hidden rooms readable and closed to changes.` Do not start a Server that holds hidden rooms with a new, empty or shortened ledger file; put the original file back.
 - **Copy the ledger after the snapshot, never before.** If you back up the ledger file too, first take the database snapshot, then copy the ledger. A decision made between the two is then in the ledger copy, where a restore applies it. A ledger copy that is older than the snapshot can lack a decision the snapshot has already applied, and it is then refused as described above. For a restore, use the live ledger file if it survives; a copy is only as good as the moment it was made.
 - **A ledger that is lost for good.** There is no supported way yet to go on with a database that has applied a hidden-room decision when neither the original ledger nor a copy that holds that decision exists. The Server does not start with the ledger option pointing at a new file, and `reconcile-restore` refuses. Started without the option, it runs in the restricted state described above. Do not edit the database or the ledger by hand. [#816](https://github.com/Jianyu010/TeamUp/issues/816) tracks the open questions about a ledger that is no longer complete. Until then, keep copies of the ledger on another machine.
 - **Rollback.** A Server from before hidden rooms cannot read a ledger that contains a `visible_to_revoked` or `visible_to_fenced` entry: it will not start with that ledger and cannot run `reconcile-restore` against it. Once the first such entry is written, this release is the oldest that can be rolled back to. Before that, a rollback works as for earlier releases.

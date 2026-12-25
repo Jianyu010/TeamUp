@@ -818,6 +818,9 @@ def test_a_restore_records_no_decision_for_a_purged_room(tmp_path: Path) -> None
     restored.reconcile_restored_database(ledger_path=deployment.ledger, require_ledger=True)
 
     assert _query(restored_db, "SELECT digest FROM room_visible_to_decisions") == []
+    # The ledger still holds the fence. A replay must not put it on the tombstone.
+    assert [entry["payload"]["room_id"] for entry in deployment.ledger_entries("visible_to_fenced")] == [room_id]
+    assert _query(restored_db, "SELECT * FROM room_visible_to_fences") == []
 
 
 def _ledger_with_one_entry(world: _Deployment, kind: str, room_id: str, username: str) -> Path:

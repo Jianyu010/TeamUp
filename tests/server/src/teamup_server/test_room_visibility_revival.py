@@ -9,6 +9,7 @@ HTTP API.
 
 from __future__ import annotations
 
+import json
 import shutil
 import sqlite3
 from contextlib import closing
@@ -816,3 +817,34 @@ def test_a_revoke_leaves_a_child_alone_whose_purge_has_begun(world: World, monke
         "SELECT purged_at IS NOT NULL, frozen_trusted_pool, frozen_visible_to FROM rooms WHERE room_id = ?",
         family.child,
     ) == [(1, None, None)]
+
+
+def test_the_room_log_says_that_a_revived_room_is_hidden(world: World) -> None:
+    family = _family(world)
+    child_two = _revive(world, family, family.bob)["successor_room_id"]
+    ((detail,),) = world.rows(
+        "SELECT detail FROM room_log WHERE room_id = ? AND kind = 'room_created'", child_two
+    )
+    assert json.loads(detail) == {
+        "revived_from_room_id": family.child, "parent_room_id": family.root, "visible_to_enabled": True,
+    }
+
+
+def test_an_account_revoked_in_the_revived_root_is_refused_by_the_list_alone(world: World) -> None:
+    """Two checks refuse it. This one must hold even if the frozen pool still named the account."""
+    family = _both_closed(world)
+    root_two = _revive_room(world, family.root, family.lead)["successor_room_id"]
+    world.ack(family.lead, root_two)
+    ((frozen,),) = world.rows("SELECT frozen_trusted_pool FROM rooms WHERE room_id = ?", family.child)
+    world.ok(
+        family.lead.account, "POST", f"/v1/account/rooms/{root_two}/visible-to/revoke", {"username": "carol"}
+    )
+    with closing(sqlite3.connect(world.db_path)) as connection, connection:
+        connection.execute("UPDATE rooms SET frozen_trusted_pool = ? WHERE room_id = ?", (frozen, family.child))
+    assert "carol" in _frozen_pool(world, family.child)
+    refused = world.post(
+        family.carol.account, f"/v1/account/rooms/{family.child}/revive",
+        {"member_id": family.carol.member_id},
+    )
+    assert _error(refused) == (403, "forbidden", None)
+    assert world.ok(family.carol, "GET", f"/v1/rooms/{family.child}/revive")["revivable"] is False

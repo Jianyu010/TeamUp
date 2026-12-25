@@ -711,3 +711,319 @@ test("a Client runtime without the setup operation asks for an update and publis
   assert.equal(reopened, 0);
   assert.deepEqual(await readdir(directory), []);
 });
+
+// The saved SSH connection offer (#572).
+const sshOriginal = {transport: "ssh", host: "team-server", port: 8765};
+
+// A desktop whose original profile is an SSH connection and which runs a
+// named HTTPS connection saved later. `summaries` maps a profile path to what
+// the Client's `summary` operation reports for it.
+async function offerFixture(t, overrides = {}) {
+  const summaries = new Map([[overrides.base ?? base, sshOriginal]]);
+  const asked = [];
+  const providers = [{id: "https", mode: "native", fields: [{id: "url"}, {id: "ca_file", optional: true}]},
+    {id: "ssh", mode: "native", fields: [{id: "host"}, {id: "identity_file", optional: true}]}];
+  const first = await fixture(t, {
+    invoke: async input => {
+      asked.push(input);
+      if (input.op === "describe") return {providers};
+      if (input.op === "summary") return {destinations: input.configs.map(path => summaries.get(path) ?? null)};
+      return {state: "ready"};
+    },
+    ...overrides,
+  });
+  assert.equal((await first.send({op: "save", name: "Work HTTPS", provider: "https",
+    fields: {url: "https://team.example.com", ca_file: "/Users/me/private-ca.pem"}})).state, "switching");
+  const https = asked.find(input => input.op === "create").config;
+  summaries.set(https, {transport: "https", origin: "https://team.example.com"});
+  const running = await first.open();
+  first.calls.length = asked.length = 0;
+  return {...first, ...running, summaries, asked, https};
+}
+
+async function onlyCatalog(directory) {
+  const [name, ...others] = (await readdir(directory)).filter(entry => entry.startsWith("connections-"));
+  assert.deepEqual(others, []);
+  return join(directory, name);
+}
+
+test("alternatives names the other saved connections with the transport the Client reports", async t => {
+  const {send, open, asked, list, summaries, directory, settings} = await offerFixture(t);
+  assert.equal(settings.current.name, "Work HTTPS");
+  // The original profile has no provider in the catalog: only the Client knows it is SSH.
+  assert.equal(list.profiles[0].provider, undefined);
+  assert.deepEqual(await send({op: "alternatives", configs: ["/etc/passwd"], id: "default", fields: {}}),
+    {alternatives: [{id: "default", name: "Original TeamUp profile", transport: "ssh"}]});
+  // The bridge asks about its own paths only, and never about the running profile.
+  assert.deepEqual(asked, [{op: "summary", configs: [base]}]);
+
+  // A profile whose file is gone, one the Client describes wrongly, and a
+  // retired chat record are left out; only id, name and transport are returned.
+  const file = await onlyCatalog(directory);
+  const catalog = JSON.parse(await readFile(file, "utf8"));
+  const entry = (id, name) => ({id, name, provider: "ssh", mode: "native",
+    fields: {host: "deploy@office", identity_file: "/Users/me/.ssh/id_office"},
+    config: "/home/test/profiles/" + id + "/client.json"});
+  catalog.profiles.push(entry("office", "Office SSH"), entry("gone", "Deleted"), entry("odd", "Malformed"),
+    {id: "chat", name: "Old chat", provider: "chat-test", mode: "chat", fields: {room: "r"}, secret: "c2VjcmV0"});
+  await writeFile(file, JSON.stringify(catalog));
+  summaries.set("/home/test/profiles/office/client.json", {transport: "ssh", host: "office", port: 8765,
+    identity_file: "/Users/me/.ssh/id_office", user: "deploy"});
+  summaries.set("/home/test/profiles/odd/client.json", {transport: "ssh", host: "deploy@office", port: 8765});
+  const reopened = await open();
+  asked.length = 0;
+  const answer = await reopened.send({op: "alternatives"});
+  assert.deepEqual(answer, {alternatives: [
+    {id: "default", name: "Original TeamUp profile", transport: "ssh"},
+    {id: "office", name: "Office SSH", transport: "ssh"},
+  ]});
+  assert.deepEqual(asked.at(-1).configs, [base, "/home/test/profiles/office/client.json",
+    "/home/test/profiles/gone/client.json", "/home/test/profiles/odd/client.json"]);
+  for (const hidden of ["deploy", "id_office", "/home/test", "/Users/me", "team-server", "8765", "c2VjcmV0"]) {
+    assert.ok(!JSON.stringify(answer).includes(hidden), hidden);
+  }
+});
+
+test("alternatives tells a helper that failed from one that offers nothing", async t => {
+  const providers = [{id: "https", mode: "native", fields: [{id: "url"}]}];
+  const failed = {error: "unavailable"};
+  for (const [summary, expected] of [
+    [() => ({error: "invalid_configuration"}), {alternatives: []}],  // it predates the operation
+    [() => ({error: "unavailable"}), failed],
+    [() => ({error: "invalid_request"}), failed],
+    [() => { throw new Error("the helper could not be run"); }, failed],
+    [() => ({destinations: []}), failed],                            // not one answer per path
+    [() => ({destinations: "ssh"}), failed],
+    [() => null, failed],
+  ]) {
+    const {send, open} = await fixture(t, {
+      invoke: async input => input.op === "describe" ? {providers}
+        : input.op === "summary" ? summary() : {state: "ready"},
+    });
+    assert.equal((await send({op: "save", name: "Work", provider: "https", fields: {url: "https://x.example"}})).state,
+      "switching");
+    assert.deepEqual(await (await open()).send({op: "alternatives"}), expected);
+  }
+  // With nothing else saved, and on a host without connection types, the helper is not run.
+  for (const overrides of [{}, {noConnectionTypes: true}]) {
+    const {send, calls} = await fixture(t, overrides);
+    calls.length = 0;
+    assert.deepEqual(await send({op: "alternatives"}), {alternatives: []});
+    assert.deepEqual(calls, []);
+  }
+});
+
+test("a helper that fails once keeps the offer on the page, which asks again 30 seconds later", async t => {
+  // The page's own modules against this bridge; only the helper process is replaced.
+  const modules = "../../../../client/shared/src/teamup_client/console/";
+  const {destinationPanel} = await import(modules + "console-destination.mjs");
+  const {connectionAlternatives} = await import(modules + "console-settings.mjs");
+  let summary = "works", asked = 0;
+  const {send, open} = await fixture(t, {invoke: async input => {
+    if (input.op === "describe") return {providers: [{id: "https", mode: "native", fields: [{id: "url"}]}]};
+    if (input.op !== "summary") return {state: "ready"};
+    asked++;
+    if (summary === "cannot run") throw new Error("spawn failed");
+    if (summary === "fails") return {error: "unavailable"};
+    return {destinations: input.configs.map(() => sshOriginal)};
+  }});
+  await send({op: "save", name: "Work", provider: "https", fields: {url: "https://team.example.com"}});
+  const {settings} = await open();
+  t.mock.method(globalThis, "fetch", (url, options) => settings.handle(Object.assign(
+    new Request("teamup://console" + url, options), {initiatorOrigin: "teamup://console"})));
+  const element = () => ({textContent: "", children: [], setAttribute() {}, removeAttribute() {}, addEventListener() {},
+    append() {}, replaceChildren(...nodes) { this.children = nodes; }});
+  const actions = element();
+  let now = 0;
+  const failed = {destination: {transport: "https", origin: "https://team.example.com"}, failure: "connection_failed"};
+  const view = destinationPanel({
+    read: async () => failed, create: element, observe() {}, root: element(), group: element(), button: element(),
+    panel: element(), status: element(),
+    problem: {notice: element(), message: element(), actions, note: element(), result: element(), now: () => now,
+      alternatives: connectionAlternatives, select: async () => {}},
+  });
+  const settle = () => new Promise(resolve => setTimeout(resolve, 5));
+  const offered = () => actions.children.map(child => child.textContent);
+  const poll = async at => { now = at; await view.refresh(); await settle(); return asked; };
+  const offer = ["Switch this window to \u201cOriginal TeamUp profile\u201d (SSH)"];
+  await settle();
+  assert.deepEqual(offered(), offer);
+  for (const failure of ["cannot run", "fails"]) {
+    summary = failure;
+    const before = asked, start = now;
+    view.refreshOffers();
+    await settle();
+    assert.equal(asked, before + 1);
+    assert.deepEqual(offered(), offer, "one failure does not remove the offer");
+    assert.equal(await poll(start + 29_999), before + 1);
+    summary = "works";
+    assert.equal(await poll(start + 30_000), before + 2);
+    assert.deepEqual(offered(), offer);
+    assert.equal(await poll(start + 90_000), before + 2);
+  }
+});
+
+test("a summary helper that hangs is ended soon and holds up a select no longer", async t => {
+  const {runHelper, helperTimeouts} = require("../../../../client/shared/desktop/settings.cjs");
+  assert.deepEqual(helperTimeouts, {summary: 10000, other: 115000});
+  const hang = [process.execPath, "-e", "process.stdin.resume(); setInterval(() => {}, 1000)"];
+  const {send, open, calls} = await fixture(t, {
+    invoke: input => input.op === "summary" ? runHelper(hang, input, process.env, {summary: 100, other: 60000})
+      : Promise.resolve(input.op === "describe" ? {providers: [{id: "https", mode: "native", fields: [{id: "url"}]}]}
+        : {state: "ready"}),
+  });
+  await send({op: "save", name: "Work", provider: "https", fields: {url: "https://team.example.com"}});
+  const running = await open();
+  calls.length = 0;
+  const started = performance.now();
+  const answers = await Promise.all([running.send({op: "alternatives"}), running.send({op: "select", id: "default"})]);
+  assert.deepEqual(answers, [{error: "unavailable"}, {state: "switching"}]);
+  assert.ok(performance.now() - started < 30000);
+});
+
+test("a catalog too large for one helper request still offers the connections that fit", async t => {
+  const {open, asked, summaries, directory} = await offerFixture(t);
+  const file = await onlyCatalog(directory);
+  const catalog = JSON.parse(await readFile(file, "utf8"));
+  for (let i = 0; i < 1500; i++) {
+    const config = "/home/test/profiles/" + String(i).padStart(16, "0") + "/\u00e9/client.json";
+    catalog.profiles.push({id: "id" + i, name: "SSH " + i, provider: "ssh", mode: "native", fields: {host: "office"}, config});
+    summaries.set(config, sshOriginal);
+  }
+  await writeFile(file, JSON.stringify(catalog));
+  const running = await open();
+  asked.length = 0;
+  const {alternatives} = await running.send({op: "alternatives"});
+  assert.ok(alternatives.length > 500 && alternatives.length < 1500);
+  assert.equal(alternatives[0].id, "default");
+  assert.ok(Buffer.byteLength(JSON.stringify(asked.at(-1))) < 65536);
+});
+
+test("the offer's select sends no credential, runs no helper and leaves the HTTPS profile as it was", async t => {
+  // Real profile files, so that "unchanged" is about bytes on disk.
+  const home = await mkdtemp(join(tmpdir(), "teamup-offer-"));
+  t.after(() => rm(home, {recursive: true, force: true}));
+  const sshFile = join(home, "client.json");
+  const {send, open, asked, calls, directory, https, settings} = await offerFixture(t, {base: sshFile});
+  const {mkdir, stat} = require("node:fs/promises");
+  const {dirname} = require("node:path");
+  await mkdir(dirname(https), {recursive: true});
+  const httpsBytes = JSON.stringify({server_url: "https://team.example.com", account_token: "https-account-token",
+    socket_path: join(dirname(https), "client.sock"), bindings: [{session: "agent-on-https"}]});
+  await writeFile(https, httpsBytes);
+  await writeFile(join(dirname(https), "client.sock.cache"), "offline cache of the HTTPS profile");
+  await writeFile(sshFile, JSON.stringify({server_url: "http://127.0.0.1:8765", managed_ssh: {host: "team-server"}}));
+  const snapshot = async () => Promise.all([https, join(dirname(https), "client.sock.cache"), sshFile]
+    .map(async path => [path, (await readFile(path)).toString("hex"), (await stat(path)).mtimeMs]));
+  const filesBefore = await snapshot();
+  const catalogBefore = JSON.parse(await readFile(await onlyCatalog(directory), "utf8"));
+  assert.equal(settings.config, https);
+
+  const {alternatives} = await send({op: "alternatives"});
+  assert.deepEqual(alternatives.map(entry => entry.transport), ["ssh"]);
+  asked.length = calls.length = 0;
+  // Exactly what the renderer's button sends.
+  assert.deepEqual(await send({op: "select", id: alternatives[0].id}), {state: "switching"});
+  await new Promise(resolve => setImmediate(resolve));
+  // No helper call, so no probe and no network; one relaunch.
+  assert.deepEqual(asked, []);
+  assert.deepEqual(calls, ["restart"]);
+
+  // Only the selection changed in the catalog; the HTTPS entry is identical.
+  const catalogAfter = JSON.parse(await readFile(await onlyCatalog(directory), "utf8"));
+  assert.deepEqual(catalogAfter, {...catalogBefore, active: "default"});
+  assert.deepEqual(await snapshot(), filesBefore);
+
+  // Once committed, nothing else is accepted until the relaunch.
+  assert.deepEqual(await send({op: "select", id: catalogBefore.active}), {error: "switching"});
+  assert.deepEqual(await send({op: "alternatives"}), {error: "switching"});
+
+  // After the relaunch, and after any later restart, the window runs the SSH
+  // profile and the HTTPS connection is still saved for the way back.
+  for (let restart = 0; restart < 2; restart++) {
+    const next = await open();
+    assert.equal(next.settings.config, sshFile);
+    assert.equal(next.list.active, "default");
+    assert.deepEqual(next.list.profiles.map(profile => profile.name), ["Original TeamUp profile", "Work HTTPS"]);
+    assert.deepEqual(await next.send({op: "alternatives"}),
+      {alternatives: [{id: catalogBefore.active, name: "Work HTTPS", transport: "https"}]});
+  }
+  assert.deepEqual(await snapshot(), filesBefore);
+});
+
+test("two windows that both choose the saved SSH connection cause one switch", async t => {
+  const {send, calls, directory} = await offerFixture(t);
+  // Both windows have the offer on screen; neither knows about the other.
+  const offers = await Promise.all([send({op: "alternatives"}), send({op: "alternatives"})]);
+  const answers = await Promise.all(offers.map(({alternatives}) => send({op: "select", id: alternatives[0].id})));
+  assert.deepEqual(answers, [{state: "switching"}, {error: "switching"}]);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls.filter(call => call === "restart"), ["restart"]);
+  assert.equal(JSON.parse(await readFile(await onlyCatalog(directory), "utf8")).active, "default");
+});
+
+test("a saved name is made safe to show in the offer and one with nothing to show is left out", async t => {
+  const {open, summaries, directory} = await offerFixture(t);
+  const file = await onlyCatalog(directory);
+  const catalog = JSON.parse(await readFile(file, "utf8"));
+  for (const [id, name] of [["a", "Office\u202e\n SSH"], ["b", "\u200b"]]) {
+    const config = "/home/test/profiles/" + id + "/client.json";
+    catalog.profiles.push({id, name, provider: "ssh", mode: "native", fields: {host: "office"}, config});
+    summaries.set(config, sshOriginal);
+  }
+  await writeFile(file, JSON.stringify(catalog));
+  const {alternatives} = await (await open()).send({op: "alternatives"});
+  assert.deepEqual(alternatives.map(({id, name}) => [id, name]),
+    [["default", "Original TeamUp profile"], ["a", "Office SSH"]]);
+});
+
+test("a select from another origin or for an unknown connection changes nothing", async t => {
+  const {settings, send, calls, directory} = await offerFixture(t);
+  const before = await readFile(await onlyCatalog(directory));
+  for (const handle of Object.values(bridges(settings, () => assert.fail("no Client is needed")))) {
+    for (const body of [{op: "select", id: "default"}, {op: "alternatives"}]) {
+      const refused = await handle(request(body, "https://outside.invalid"));
+      assert.equal(refused.status, 403);
+      assert.deepEqual(await refused.json(), {error: "forbidden"});
+    }
+  }
+  assert.deepEqual(await send({op: "select", id: "not-a-saved-connection"}), {error: "invalid_request"});
+  assert.deepEqual(await send({op: "select"}), {error: "invalid_request"});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, []);
+  assert.ok(before.equals(await readFile(await onlyCatalog(directory))));
+});
+
+test("both bridges pass on a failure class only for a direct destination", async t => {
+  const {settings} = await fixture(t);
+  const https = {transport: "https", origin: "https://team.example.com"};
+  const local = {transport: "http", origin: "http://127.0.0.1:8765"};
+  let body;
+  const {endpoint} = await clientListener(t, () => [200, body]);
+  for (const [sent, expected] of [
+    [{destination: https, failure: "connection_failed"}, {destination: https, failure: "connection_failed"}],
+    [{destination: https, failure: "certificate_untrusted"}, {destination: https, failure: "certificate_untrusted"}],
+    [{destination: local, failure: "server_unavailable"}, {destination: local, failure: "server_unavailable"}],
+    // An older Client, an unknown class and raw error text are not passed on.
+    [{destination: https}, {destination: https}],
+    [{destination: https, failure: null}, {destination: https}],
+    [{destination: https, failure: "unavailable"}, {destination: https}],
+    [{destination: https, failure: "[SSL: CERTIFICATE_VERIFY_FAILED] unable to get local issuer"}, {destination: https}],
+    [{destination: https, failure: ["connection_failed"]}, {destination: https}],
+    // SSH and private-socket profiles never carry one.
+    [{destination: sshOriginal, failure: "connection_failed"}, {destination: sshOriginal}],
+    [{destination: {...local, private_socket: true}, failure: "connection_failed"},
+      {destination: {...local, private_socket: true}}],
+  ]) {
+    body = sent;
+    for (const [name, handle] of Object.entries(bridges(settings, () => endpoint))) {
+      assert.deepEqual(await (await handle(destinationRequest())).json(),
+        {profile_name: "Original TeamUp profile", ...expected}, name + " " + JSON.stringify(sent));
+    }
+  }
+  body = {destination: null, failure: "connection_failed"};
+  for (const handle of Object.values(bridges(settings, () => endpoint))) {
+    assert.deepEqual(await (await handle(destinationRequest())).json(),
+      {profile_name: "Original TeamUp profile", destination: null, reason: "invalid"});
+  }
+});

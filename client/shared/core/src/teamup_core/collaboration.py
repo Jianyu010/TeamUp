@@ -11349,7 +11349,10 @@ class Collaboration:
             "room_created",
             actor=reviver_member_id,
             subject=reviver_member_id,
-            detail={"revived_from_room_id": room_id, "parent_room_id": successor_parent_id},
+            detail={
+                "revived_from_room_id": room_id, "parent_room_id": successor_parent_id,
+                **({"visible_to_enabled": True} if hidden else {}),
+            },
         )
         if successor_parent_id is not None:
             fingerprint = _task_fingerprint(

@@ -777,3 +777,74 @@ test("blocked saved sign-in does not hide a live session, leak diagnostics or re
     }
   }
 });
+
+test("a failed sign-in passes on only a fixed failure class and the saved sign-in still retries", async (t) => {
+  const {createDesktopLogin} = require("../../../../client/macos/desktop/console-login.cjs");
+  const profile = "/private/test/https.json";
+  const scope = "d".repeat(64);
+  const credentials = {username: "alice", password: "desktop test password"};
+  let answer;
+  const posts = [];
+  const directory = await mkdtemp("/tmp/teamup-failure-");
+  const loginSocket = join(directory, "login.sock");
+  const login = http.createServer(async (request, response) => {
+    response.setHeader("Content-Type", "application/json");
+    if (request.method === "GET") {
+      response.end(JSON.stringify({state: "sign_in_required", remember_scope: scope}));
+      return;
+    }
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    posts.push(JSON.parse(Buffer.concat(chunks)));
+    const [status, body] = Array.isArray(answer) ? answer : answer();
+    response.writeHead(status);
+    response.end(JSON.stringify(body));
+  });
+  login.listen(loginSocket);
+  await once(login, "listening");
+  t.after(async () => {
+    login.closeAllConnections();
+    login.close();
+    await rm(directory, {recursive: true});
+  });
+  const endpoint = {port: 1234, token, loginSocket};
+  let saved = null;
+  const manager = createDesktopLogin({
+    get: async () => saved, put: async (_path, value) => { saved = value; }, forget: async () => { saved = null; },
+  }, profile);
+  const handle = createConsoleHandler(assets, () => endpoint, undefined, manager);
+  const submit = async () => {
+    const response = await handle(consoleRequest("/api/login", {
+      method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(credentials),
+    }));
+    return [response.status, await response.json()];
+  };
+
+  for (const failure of ["connection_failed", "certificate_untrusted", "server_unavailable"]) {
+    answer = [503, {state: "unavailable", failure, detail: "[SSL] raw text", remember_scope: scope}];
+    assert.deepEqual(await submit(), [503, {state: "unavailable", failure}]);
+  }
+  // An older Client, an unknown class, raw text and a class on another state are not passed on.
+  for (const [sent, expected] of [
+    [[503, {state: "unavailable"}], [503, {state: "unavailable"}]],
+    [[503, {state: "unavailable", failure: "CERTIFICATE_VERIFY_FAILED"}], [503, {state: "unavailable"}]],
+    [[503, {state: "unavailable", failure: null}], [503, {state: "unavailable"}]],
+    [[401, {state: "wrong_credentials", failure: "connection_failed"}], [401, {state: "wrong_credentials"}]],
+    [[429, {state: "rate_limited", failure: "connection_failed"}], [429, {state: "rate_limited"}]],
+  ]) {
+    answer = sent;
+    assert.deepEqual(await submit(), expected);
+  }
+
+  // The remembered sign-in keeps retrying HTTP 503 `unavailable`, with or without a class.
+  saved = {...credentials, scope};
+  posts.length = 0;
+  const replies = [
+    [503, {state: "unavailable", failure: "certificate_untrusted"}],
+    [200, {state: "ready", authenticated_scope: scope}],
+  ];
+  answer = () => replies.shift();
+  await manager.restore(endpoint);
+  assert.deepEqual(posts, [{...credentials, remember_scope: scope}, {...credentials, remember_scope: scope}]);
+  assert.deepEqual(replies, []);
+});

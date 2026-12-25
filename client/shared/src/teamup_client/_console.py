@@ -6,15 +6,17 @@ import hmac
 import json
 import re
 import secrets
+import selectors
 import socket
 import socketserver
 import sqlite3
 import sys
 import threading
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, suppress
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
+from itertools import count
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
@@ -41,6 +43,7 @@ from ._console_previews import (
     PreviewScope,
     RoomPreviews,
 )
+from ._failure import CONNECTION_FAILED, FAILURES, direct, exchange_step
 from ._ipc_operations import OPERATIONS, TASK_FINISH_FIELDS, valid_params
 from ._local import LocalError
 from ._protocol import REQUEST_LIMIT, decode_json, is_integer, is_string, is_uuid
@@ -49,6 +52,8 @@ from .ipc import ClientError
 NATIVE_GENERATION_PROBE_SECONDS = 3
 NATIVE_GENERATION_TOTAL_SECONDS = 6
 REJECT_DRAIN_SECONDS = 1
+# A stopping listener waits at most this long for requests that are still running.
+LISTENER_STOP_SECONDS = 0.15
 CONSOLE_REQUEST_SECONDS = 18
 ROOM_REQUEST_SECONDS = 60 if sys.platform == "win32" else CONSOLE_REQUEST_SECONDS
 ROOM_READ_PATHS = {
@@ -57,6 +62,8 @@ ROOM_READ_PATHS = {
 }
 CONSOLE_LOGIN_SECONDS = 15
 ACCOUNT_CHECK_SECONDS = 4
+# How long a recorded failure class is reported: the Client outlives the window (#572).
+FAILURE_SECONDS = 300
 # Loopback reads share one account session check, asked no more often than this.
 ACCOUNT_READ_SECONDS = 5
 # After a slower answer a write asks once more. This only makes it less likely to miss
@@ -175,6 +182,49 @@ class ConsoleSession:
         self._offline_workspace = bool(
             offline_cache is not None and not self._sign_out_reason and offline_cache.holds(remember_scope)
         )
+        # This Console's last failed Server exchange as (class, time, destination it
+        # was about, number of the exchange), or None (#572). Listener threads read it,
+        # so it is replaced whole.
+        self._failure = None
+        # Exchanges are numbered as they start: two can start within one tick of a coarse
+        # clock. Per destination, the number of the newest one that the Server answered.
+        self._exchanges = count()
+        self._answered = {}
+        self._ended_sign_ins = 0
+
+    def _note_exchange(self, about, began, error=None, *, timed_out=False):
+        """Record how an exchange with the Server at ``about`` ended, for a direct profile only.
+
+        An edited profile gives the sign-in form and the Workspace different
+        Servers. What one of them answers says nothing about the other. Exchanges
+        with one Server can overlap: the one that started last counts, whichever
+        ends last.
+        """
+        last = self._failure
+        same = last is None or last[2] == about
+        newest = last[3] if last is not None and same else -1
+        server = tuple(sorted((about or {}).items()))
+        failure = CONNECTION_FAILED if timed_out else getattr(error, "failure", None)
+        if failure in FAILURES and direct(about):
+            if began > max(newest, self._answered.get(server, -1)) and (same or last[2] != self.destination):
+                self._failure = failure, self._now(), about, began
+        elif not timed_out and (
+            error is None or error.code != "unavailable" or getattr(error, "answered", False)
+        ):
+            # An answer from the Server, a TeamUp refusal included.
+            self._answered[server] = max(began, self._answered.get(server, -1))
+            if len(self._answered) > 8:  # One entry per edited destination; the oldest no longer matters.
+                del self._answered[min(self._answered, key=self._answered.__getitem__)]
+            if same and began > newest:
+                self._failure = None
+
+    def destination_status(self):
+        """The destination shown now, with a failure class only when it was about that one."""
+        shown, last = self.destination, self._failure
+        result = {"destination": shown}
+        if last is not None and last[2] == shown and self._now() - last[1] < FAILURE_SECONDS:
+            result["failure"] = last[0]
+        return result
 
     async def prepare_update(self):
         if self.managed_connection is not None:
@@ -281,6 +331,8 @@ class ConsoleSession:
         self._sign_out_reason = reason
         self.reader = None
         self._offline_workspace = False
+        self._failure = None
+        self._ended_sign_ins += 1
         self.connection = "connecting"
         self._needs_reauthentication = False
         self._view_revision += 1
@@ -323,8 +375,10 @@ class ConsoleSession:
             ):
                 return {"state": "wrong_credentials"}
             self._login_task = asyncio.current_task()
+            # The Server this attempt goes to, as the panel names it (#572).
+            about, began = self.destination, next(self._exchanges)
             try:
-                async with asyncio.timeout(CONSOLE_LOGIN_SECONDS):
+                async with asyncio.timeout(CONSOLE_LOGIN_SECONDS) as limit:
                     if remember_scope is not None and self.reader is None and self._verify_saved_account:
                         await asyncio.shield(self._probe_saved_account())
                         if self._sign_out_reason:
@@ -336,19 +390,41 @@ class ConsoleSession:
                         {"workspace_destination": (self._workspace_destination(),)}
                         if self._current_destination is not None and self._holds_workspace() else {}
                     )
+                    began = next(self._exchanges)  # After the account check above, which may have failed.
+                    exchange_step.set(None)
                     authenticated = await self._sign_in(username, password, remember_scope, **pinned)
                     if self.cache is None:
                         reader, authenticated_scope = authenticated
                     else:
                         reader, authenticated_scope, profile_credential, owner = authenticated
             except ClientError as error:
+                self._note_exchange(about, began, error)
                 if error.code == "session_revoked" and self.cache:
                     self._end_session("session_revoked")
                     return self._signed_out()
+                if self.destination != about:
+                    # The profile was edited during the attempt: the class belongs to
+                    # a Server that is no longer the one shown.
+                    about = None
                 if error.code in {"unauthorized", "invalid_request"}:
                     return {"state": "wrong_credentials"}
                 if error.code == "rate_limited":
                     return {"state": "rate_limited"}
+                failure = getattr(error, "failure", None)
+                if failure in FAILURES and direct(about):
+                    return {"state": "unavailable", "failure": failure}
+                return {"state": "unavailable"}
+            except TimeoutError:
+                # The limit of the whole sign-in, or a local error of the same type. Only
+                # a wait for the Server is a connection failure: during later local work
+                # the Server has answered, and before the first request it was not asked.
+                step = exchange_step.get() if limit.expired() else None
+                if step == "waiting":
+                    self._note_exchange(about, began, timed_out=True)
+                    if direct(about) and self.destination == about:
+                        return {"state": "unavailable", "failure": CONNECTION_FAILED}
+                elif step == "answered":
+                    self._note_exchange(about, began)
                 return {"state": "unavailable"}
             except ProfileDestinationChanged:
                 # Nothing was sent and nothing is forgotten: the Workspace stays, and
@@ -371,6 +447,7 @@ class ConsoleSession:
             self.reader = reader
             self._needs_reauthentication = False
             self._sign_out_reason = None
+            self._note_exchange(about, began)
             result = self.status()
             if self.cache:
                 if owner != previous_account:
@@ -480,16 +557,32 @@ class ConsoleSession:
         return self._saved_account_check
 
     async def _check_saved_account(self):
+        # The saved account belongs to the profile this Client loaded, not to an
+        # edited one that the sign-in form already names.
+        about, began = self._workspace_destination(), next(self._exchanges)
+        ended = self._ended_sign_ins
+
+        def current():
+            # Once a sign-in ended, a check started for it says nothing on the form.
+            return self.reader is None and self._ended_sign_ins == ended
+
         try:
             async with asyncio.timeout(ACCOUNT_CHECK_SECONDS):
                 await self._verify_saved_account()
         except ClientError as error:
-            if self.reader is None and self._sign_out_reason is None and error.code == "session_revoked":
-                self._end_session("session_revoked")
-        except OSError:
-            pass
+            if current():
+                self._note_exchange(about, began, error)
+                if self._sign_out_reason is None and error.code == "session_revoked":
+                    self._end_session("session_revoked")
+        except OSError as error:
+            if current() and isinstance(error, TimeoutError):
+                self._note_exchange(about, began, timed_out=True)
+        else:
+            if current():
+                self._note_exchange(about, began)
 
     async def _check_account(self, reader):
+        about, began = self._workspace_destination(), next(self._exchanges)
         try:
             async with asyncio.timeout(ACCOUNT_CHECK_SECONDS):
                 owner = await reader.verify_console_account(include_session_status=True)
@@ -497,6 +590,11 @@ class ConsoleSession:
                 raise ClientError("unavailable", "The Server did not confirm the account")
         except (ClientError, OSError) as error:
             if reader is self.reader:
+                if isinstance(error, (ClientError, TimeoutError)):
+                    self._note_exchange(
+                        about, began, error if isinstance(error, ClientError) else None,
+                        timed_out=isinstance(error, TimeoutError),
+                    )
                 if isinstance(error, ClientError) and error.code == "session_revoked":
                     self._end_session("session_revoked")
                 else:
@@ -510,6 +608,7 @@ class ConsoleSession:
             return False
         if reader is not self.reader:
             return False
+        self._note_exchange(about, began)
         if owner != self._account:
             self._end_session(None)
             return False
@@ -1065,17 +1164,24 @@ class ConsoleSession:
         True means the Server answered without reporting a revocation. Expiry and
         an older Server's generic denial leave the sign-in as it is.
         """
+        about, began = self._workspace_destination(), next(self._exchanges)
         try:
             async with asyncio.timeout(ACCOUNT_CHECK_SECONDS):
                 await reader.verify_console_account(include_session_status=True)
         except ClientError as error:
+            if reader is self.reader:
+                self._note_exchange(about, began, error)
             if error.code == "session_revoked":
                 if reader is self.reader:
                     self._end_session("session_revoked")
                 return False
             return error.code in {"session_expired", "unauthorized"}
-        except OSError:
+        except OSError as error:
+            if reader is self.reader and isinstance(error, TimeoutError):
+                self._note_exchange(about, began, timed_out=True)
             return False
+        if reader is self.reader:
+            self._note_exchange(about, began)
         return True
 
     def _shared_read_check(self, reader):
@@ -1349,7 +1455,7 @@ class Handler(BaseHTTPRequestHandler):
             if "?" in self.path:
                 self._json(400, {"state": "invalid_request"})
                 return
-            self._json(200, {"destination": self._session.destination})
+            self._json(200, self._session.destination_status())
             return
         if target.path == "/api/versions":
             if target.query:
@@ -2289,18 +2395,46 @@ class Handler(BaseHTTPRequestHandler):
         return limit
 
 
+def _accept_until(server, stopping, selector):
+    """Accept connections until the other end of ``stopping`` ends, with no timed wake-ups."""
+    server.timeout = 0  # handle_request() returns if the connection went away before the accept.
+    with stopping, selector:
+        while all(key.fileobj is not stopping for key, _ in selector.select()):
+            server.handle_request()
+
+
+def _finish_listener(server, accepting):
+    """Release the address, then give running requests a moment to answer."""
+    accepting.join()
+    server.server_close()
+    deadline = monotonic() + LISTENER_STOP_SECONDS
+    for handler in server.handlers:
+        handler.join(max(0, deadline - monotonic()))
+
+
 @asynccontextmanager
 async def _running_listener(server):
-    with server:
-        thread = threading.Thread(
-            target=server.serve_forever, kwargs={"poll_interval": 0.15}, daemon=True
-        )
-        thread.start()
-        try:
-            yield
-        finally:
-            await asyncio.to_thread(server.shutdown)
-            await asyncio.to_thread(thread.join)
+    with server, ExitStack() as unstarted:
+        # Everything that needs a descriptor comes first, so that a shortage is a start error.
+        selector = unstarted.enter_context(selectors.DefaultSelector())
+        stopping, stop = socket.socketpair()
+        unstarted.enter_context(stopping)
+        with stop:
+            selector.register(server, selectors.EVENT_READ)
+            selector.register(stopping, selectors.EVENT_READ)
+            accepting = threading.Thread(
+                target=_accept_until, args=(server, stopping, selector), daemon=True
+            )
+            accepting.start()
+            unstarted.pop_all()  # The accept thread closes them now.
+            try:
+                yield
+            finally:
+                # Unlike close(), this also wakes the thread when a forked child holds a copy.
+                with suppress(OSError):
+                    stop.shutdown(socket.SHUT_RDWR)
+                stop.close()  # Wakes it too, should the shutdown fail: the join has no limit.
+                await asyncio.to_thread(_finish_listener, server, accepting)
 
 
 # Connections waiting to be accepted. A page load opens more than ten at once, and Windows
@@ -2308,14 +2442,27 @@ async def _running_listener(server):
 LISTEN_QUEUE = 128
 
 
-class _BrowserListener(ThreadingHTTPServer):
+class _TrackedHandlers(socketserver.ThreadingMixIn):
+    """Keep the running handler threads, which socketserver forgets when they are daemons."""
+
+    daemon_threads = True
+    handlers: tuple[threading.Thread, ...] = ()
+
+    def process_request(self, request, client_address):
+        handler = threading.Thread(
+            target=self.process_request_thread, args=(request, client_address), daemon=True
+        )
+        handler.start()
+        self.handlers = (*filter(threading.Thread.is_alive, self.handlers), handler)
+
+
+class _BrowserListener(_TrackedHandlers, ThreadingHTTPServer):
     request_queue_size = LISTEN_QUEUE
 
 
 if ThreadingUnixStreamServer is not None:
 
-    class _DesktopListener(ThreadingUnixStreamServer):
-        daemon_threads = True
+    class _DesktopListener(_TrackedHandlers, ThreadingUnixStreamServer):
         request_queue_size = LISTEN_QUEUE
 else:
     _DesktopListener = None  # type: ignore[assignment,misc]

@@ -22,8 +22,10 @@ from tests.server.src.teamup_server.visibility_sweep import (
     furnish,
     lists,
     operator_routes,
+    own_room,
     published_routes,
     sweep,
+    sweep_through_own_room,
 )
 from tests.server.src.teamup_server.visibility_world import (
     Account,
@@ -72,6 +74,7 @@ def test_every_published_route_is_covered_or_declared() -> None:
 def test_never_listed_account_cannot_tell_a_hidden_room_from_a_missing_one(cast) -> None:
     world, who = cast
     outsider = who["outsider"]
+    mine = own_room(world, outsider)
     lists_before = lists(world, outsider)
 
     live = furnish(world, who["lead"], who["friend"], who["friend_two"], "Launch plan")
@@ -88,6 +91,13 @@ def test_never_listed_account_cannot_tell_a_hidden_room_from_a_missing_one(cast)
         for room_id in (target["room_id"], target["child_id"]):
             compared += sweep(world, outsider, room_id, target)
     assert compared > 200
+    events = {row[0] for row in world.rows(
+        "SELECT e.event_id FROM inbox_events AS e JOIN messages AS m USING (message_id) "
+        "JOIN rooms AS r ON r.room_id = m.room_id WHERE r.visible_to_enabled = 1"
+    )}
+    assert events
+    for target in (live, closed):
+        sweep_through_own_room(world, outsider, mine, target, events)
     # The whole sweep wrote nothing about the rooms, and the lists are still unchanged.
     assert room_rows(world.db_path, _ids(live, closed)) == hidden_state
     assert lists(world, outsider) == lists_before
