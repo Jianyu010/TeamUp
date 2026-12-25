@@ -23,6 +23,15 @@ from tests._env import PROCESS_START_TIMEOUT, minimal_env, short_socket_dir
 from tests._source import CLIENT_PYTHONPATH
 
 
+@pytest.fixture(autouse=True)
+def restored_umask():
+    """``settings.main`` narrows the umask of its process, which here runs later tests too."""
+    mask = os.umask(0o077)
+    os.umask(mask)
+    yield
+    os.umask(mask)
+
+
 def call(op, provider=None, **kwargs):
     return asyncio.run(
         settings.handle(
