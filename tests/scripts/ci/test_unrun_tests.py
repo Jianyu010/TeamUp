@@ -325,8 +325,11 @@ def test_a_file_named_like_a_test_that_no_job_collects_fails(tmp_path, file, pro
 def test_the_local_full_check_runs_the_linux_job_paths():
     """scripts/ci/check.py --full names the pytest paths of 3 · Linux UT and 3 · Linux ST."""
     workflow = (ROOT / ".github/workflows/pr.yml").read_text(encoding="utf-8")
+    # The Linux jobs are compared with the Linux commands wherever this test runs:
+    # check.commands follows the platform, and 3 · Windows UT runs this file too.
     local = [
-        [arg for arg in args if arg.startswith("tests/")] for args in check.commands(True)[3:]
+        [arg for arg in args if arg.startswith("tests/")]
+        for args in check.commands(True, "linux")[3:]
     ]
     for job, following, paths in zip(
         ("linux-ut", "linux-st"), ("linux-st", "linux-st-cross"), local, strict=False
@@ -534,3 +537,29 @@ def test_the_local_full_check_on_windows_runs_what_the_windows_unit_job_runs():
         if node.split("::")[0] in check.WINDOWS_OPS
     ]
     assert listed and [arg for arg in windows[4] if arg.startswith("--deselect=")] == listed
+
+
+def test_the_answer_does_not_depend_on_line_endings_or_the_platform(tmp_path, monkeypatch):
+    """A Windows checkout may give the workflows CRLF line endings."""
+    unrun = ["tests/commented/test_e.py", "tests/echoed-only/x.test.cjs", "tests/new/test_n.py"]
+    expected = _unrun(unrun)
+    for number, ending in enumerate(("\n", "\r\n")):
+        root = tmp_path / str(number)
+        root.mkdir()
+        _repository(root, [*RUN, *unrun])
+        workflow = root / ".github/workflows/pr.yml"
+        workflow.write_bytes(WORKFLOW.replace("\n", ending).encode())
+        assert ending.encode() in workflow.read_bytes()
+        assert unrun_tests.problems(root) == expected, repr(ending)
+        with monkeypatch.context() as patch:
+            patch.setattr(unrun_tests.sys, "platform", "win32")
+            patch.setattr(check.sys, "platform", "win32")
+            assert unrun_tests.problems(root) == expected
+    crlf = (ROOT / ".github/workflows/pr.yml").read_text(encoding="utf-8").replace("\n", "\r\n")
+    plain = (ROOT / ".github/workflows/pr.yml").read_text(encoding="utf-8")
+    read = [
+        [(run.kind, run.paths, run.ignored, run.deselected, run.suites) for run in runs]
+        for runs, errors in (unrun_tests.scan(plain), unrun_tests.scan(crlf))
+        if not errors
+    ]
+    assert len(read) == 2 and read[0] == read[1] and len(read[0]) > 10
