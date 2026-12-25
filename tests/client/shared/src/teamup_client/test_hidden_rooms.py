@@ -2,19 +2,23 @@
 
 import asyncio
 import json
+import secrets
 import sqlite3
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from types import SimpleNamespace
 
 import httpx
 import pytest
 import teamup_client.main as client_main
 from teamup_client import _hidden_rooms
-from teamup_client._config import Binding
+from teamup_client._config import Binding, read_config
+from teamup_client._console_cache import forget_saved_room, open_console_cache
 from teamup_client._notices import open_store
 from teamup_client._upstream import _status_error
 from teamup_client.ipc import HIDDEN_ROOM_REFUSAL_REASONS, ClientError
 from teamup_client.main import build_coordinator, main
+
+from tests._env import isolated_client_config
 
 ROOM = "00000000-0000-4000-8000-000000000003"
 OTHER = "00000000-0000-4000-8000-000000000004"
@@ -661,3 +665,90 @@ def test_what_is_known_about_rooms_moves_with_a_members_scope(tmp_path):
         assert notices.hidden_rooms("after") == {ROOM}
         notices.remember_hidden_rooms("after", {OTHER})
         assert notices.hidden_rooms("after") == {ROOM, OTHER}
+
+
+# Pages that the macOS Console saved for offline use ----------------------------------
+
+
+def save_pages(socket, scope="server"):
+    """A saved Workspace and saved room pages about ROOM, and the same about OTHER."""
+    with open_console_cache(socket) as cache:
+        cache.issue(scope, "alice")
+        cache.save("/api/workspace", "", {"rooms": [
+            {"id": ROOM.upper(), "name": "Launch plan"}, {"id": OTHER, "name": "Lunch"},
+        ], "sessions": []})
+        for room, name in ((ROOM, "Launch plan"), (OTHER, "Lunch")):
+            for path in ("/api/room", "/api/tasks", "/api/task-events"):
+                cache.save(path, f"room={room}&session=s1", {"state": "ready", "text": name})
+
+
+def saved(socket):
+    """Every saved view as text."""
+    with open_console_cache(socket) as cache:
+        return [" ".join(map(str, row)).lower() for row in cache._db.execute("SELECT * FROM views")]
+
+
+def test_a_forgotten_room_leaves_the_saved_offline_workspace(tmp_path):
+    socket = tmp_path / "c.sock"
+    forget_saved_room(socket, ROOM)  # nothing was ever saved for this profile
+    assert not list(tmp_path.iterdir())
+    save_pages(socket)
+    forget_saved_room(socket, ROOM)
+    views = saved(socket)
+    assert len(views) == 4  # the Workspace, and the three pages of the other room
+    assert not any(ROOM in view or "launch plan" in view for view in views)
+    with open_console_cache(socket) as cache:
+        # A view that still names the room in a way the Client does not know goes whole.
+        cache.save("/api/workspace", "", {"rooms": [], "elsewhere": {"room": ROOM}})
+    forget_saved_room(socket, ROOM)
+    assert len(saved(socket)) == 3
+
+
+def test_the_check_erases_saved_pages_with_no_console_open_and_repairs_a_failure(tmp_path):
+    async def scenario():
+        async with running(tmp_path, GONE) as app:
+            socket = tmp_path / "c.sock"
+            save_pages(socket)
+            attempts = []
+
+            def erase(room):
+                attempts.append(room)
+                if len(attempts) == 1:
+                    raise sqlite3.OperationalError("database is locked")
+                forget_saved_room(socket, room)
+
+            app.client.set_saved_room_eraser(erase)
+            app.notices.remember_hidden_rooms(app.scope, {ROOM})
+            await one_check(app.client, app.session, app.upstream)
+            assert app.notices.hidden_rooms(app.scope) == {ROOM}  # still to be done
+            await one_check(app.client, app.session, app.upstream)
+            assert attempts == [ROOM, ROOM] and app.notices.hidden_rooms(app.scope) == set()
+            assert not any("launch plan" in view for view in saved(socket))
+
+    asyncio.run(scenario())
+
+
+def test_the_client_in_service_erases_the_pages_of_its_own_profile(tmp_path, monkeypatch, socket_dir):
+    """The composition root connects the check to the saved pages."""
+    profile = tmp_path / "client.json"
+    socket = socket_dir / "c.sock"
+    profile.touch(mode=0o600)
+    profile.write_text(json.dumps(isolated_client_config({
+        "server_url": "http://127.0.0.1:9", "socket_path": str(socket), "bindings": [],
+        "account_token": secrets.token_urlsafe(32),
+    })))
+
+    @asynccontextmanager
+    async def connect(_config, **_options):
+        yield Upstream()
+
+    monkeypatch.setattr(client_main, "connect", connect)
+
+    async def scenario():
+        async with AsyncExitStack() as runtime:
+            reader = await client_main._activate_client(runtime, read_config(profile), None)
+            save_pages(socket)
+            reader._lifecycle._forget_saved_room(ROOM)
+            assert not any("launch plan" in view for view in saved(socket))
+
+    asyncio.run(scenario())

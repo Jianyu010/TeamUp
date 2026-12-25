@@ -3,6 +3,7 @@
 import asyncio
 import secrets
 import sqlite3
+from collections.abc import Callable
 from contextlib import asynccontextmanager, suppress
 from functools import partial
 from random import uniform
@@ -19,6 +20,7 @@ from ._ipc_operations import (
     REDEEM_TICKET,
     valid_params,
 )
+from ._local import LocalError
 from ._protocol import is_integer
 from .communication import ChangeWatcher, MessageSender, TextMessage
 from .ipc import ClientError, invalid_authorization
@@ -51,6 +53,7 @@ class Coordinator:
         self._inbox_reader = inbox_reader
         self._room_commands = None
         self._room_invalidator = None
+        self._forget_saved_room: Callable[[str], None] | None = None
         self._console_room_hints = set()
         self._room_revision = 0
         self._open_console = open_console
@@ -160,6 +163,9 @@ class Coordinator:
 
     def set_room_invalidator(self, invalidate):
         self._room_invalidator = invalidate
+
+    def set_saved_room_eraser(self, forget):
+        self._forget_saved_room = forget
 
     def watch_console_room_hints(self, callback):
         self._console_room_hints.add(callback)
@@ -547,7 +553,7 @@ class Coordinator:
             try:
                 if not await self._forget_unseen_rooms(session, request):
                     return
-            except (ClientError, KeyError, TypeError, ValueError, OSError, sqlite3.Error):
+            except (ClientError, LocalError, KeyError, TypeError, ValueError, OSError, sqlite3.Error):
                 pass  # Nothing is deleted on doubt; the next check asks again.
             with suppress(TimeoutError):
                 await asyncio.wait_for(wake.wait(), timeout=_hidden_rooms.CHECK_INTERVAL)
@@ -591,6 +597,8 @@ class Coordinator:
         ):
             return  # a wake is in progress; the next check tries again
         self._room_access_ended(session, room_id, archived=True)
+        if self._forget_saved_room is not None:
+            self._forget_saved_room(room_id)
         self._notices.forget_room_kind(session.scope, room_id)
 
     async def _check_retirement(self, session):

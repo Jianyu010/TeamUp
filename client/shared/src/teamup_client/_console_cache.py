@@ -79,6 +79,13 @@ def open_console_cache(socket_path, *, clock=time.time):
         yield ConsoleCache(db, clock)
 
 
+def forget_saved_room(socket_path, room):
+    """Delete a room from the views saved for this profile, whether or not a Console is open."""
+    if socket_path.with_name(f"{socket_path.name}.console.sqlite3").exists():
+        with open_console_cache(socket_path) as cache:
+            cache.forget_room(room)
+
+
 @contextmanager
 def open_sign_outs(socket_path, profile):
     """Remember why the browser or Windows Console signed out, for one profile."""
@@ -271,6 +278,25 @@ class ConsoleCache:
                 )
             else:
                 self._db.execute("DELETE FROM views WHERE path = ? AND query = ?", (path, query))
+
+    def forget_room(self, room):
+        """Delete the room's own pages, and take it out of the saved Workspace."""
+        self.discard("/api/room", "", room=room)
+        with self._db:
+            for rowid, content in self._db.execute(
+                "SELECT rowid, content FROM views WHERE instr(lower(content), ?) > 0", (room.lower(),)
+            ).fetchall():
+                view = json.loads(content)
+                rooms = view.get("rooms")
+                if isinstance(rooms, list):
+                    view["rooms"] = [
+                        item for item in rooms if not isinstance(item, dict) or str(item.get("id")).lower() != room.lower()
+                    ]
+                kept = json.dumps(view, separators=(",", ":"))
+                if room.lower() in kept.lower():
+                    self._db.execute("DELETE FROM views WHERE rowid = ?", (rowid,))
+                else:
+                    self._db.execute("UPDATE views SET content = ? WHERE rowid = ?", (kept, rowid))
 
     def save(self, path, query, value, *, chat_scope=None):
         with self._db:

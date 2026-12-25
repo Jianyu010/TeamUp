@@ -1975,7 +1975,7 @@ const savedSignInHints = {
   denied: "Keychain access was denied. Check access for TeamUp, then close and reopen this window, or sign in here.",
   timeout: "Keychain did not respond in time. Check macOS prompts, then close and reopen this window, or sign in here.",
   unavailable: "Saved sign-in is unavailable. Check Keychain, then close and reopen this window, or sign in here.",
-  scope_changed: "The saved sign-in belongs to another connection. Check the Server before signing in.",
+  scope_changed: "The saved sign-in is from an earlier connection setup. Check the Server before signing in.",
 };
 
 async function loadRememberOption() {

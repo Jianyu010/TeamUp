@@ -47,7 +47,7 @@ from ._config import (
 )
 from ._connection import Connection, SSHProvider, SSHSettings, TransportError
 from ._console import ConsoleSession, desktop_console, serve_console
-from ._console_cache import open_console_cache, open_sign_outs
+from ._console_cache import forget_saved_room, open_console_cache, open_sign_outs
 from ._console_data import ConsoleReader
 from ._coordinator import Coordinator
 from ._daemon import handle
@@ -207,6 +207,7 @@ async def _activate_client(
             room_store, coordinator.confirmed_binding, coordinator.binding_current,
         )
         coordinator.set_room_invalidator(room_sync.invalidate)
+        coordinator.set_saved_room_eraser(partial(forget_saved_room, config.socket_path))
         coordinator.set_room_commands(
             RoomCommands(room_store, upstream.request, coordinator.binding_current)
         )

@@ -42,6 +42,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from teamup_client._console_cache import open_console_cache
 from teamup_core import collaboration
 from teamup_server.collaboration import Collaboration
 
@@ -795,6 +796,12 @@ def test_the_command_line_manages_a_hidden_room_and_a_revoked_client_forgets_it(
                 kept = {"notices", "room_names", "room_kinds", "member_wake_permissions"}
                 await _until(lambda: kept <= _stored(desks["friend"], room_id))
                 assert _stored(desks["friend"], "Launch plan")
+                # What the macOS Console had saved for offline use, with no Console open now.
+                with open_console_cache(desks["friend"].socket_path) as cache:
+                    cache.issue("scope", names["friend"])
+                    cache.save("/api/workspace", "", {"rooms": [{"id": room_id, "name": "Launch plan"}]})
+                    cache.save("/api/room", f"room={room_id}&session=s1", {"messages": [SECRET_TEXT]})
+                assert "views" in _stored(desks["friend"], "Launch plan")
 
                 status, refused = await cli("lead", "revoke", room_id, names["friend"])
                 assert status == 1 and refused["code"] == "conflict", refused

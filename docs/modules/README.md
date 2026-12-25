@@ -36,6 +36,6 @@
 | [Admin Console](admin-console.md) | Authenticated console navigation and account administration |
 | [Focused rooms](focused-rooms.md) | Room invitations, child leases and transferable leadership |
 | [Room leadership](leadership.md) | Leader, deputy and emergency deputy, authority, succession, projection and chat lines |
-| [Room visibility](room-visibility.md) | Hidden rooms: a per-room list of accounts (`visible_to`) that alone can find, join and read the room; grant, revoke and what everyone else is told. The Server, the Client and the MCP tools implement it; Console support follows |
+| [Room visibility](room-visibility.md) | Hidden rooms: a per-room list of accounts (`visible_to`) that alone can find, join and read the room; grant, revoke and what everyone else is told. The Server, the Client, the MCP tools and the Console implement it; hiding an existing room follows |
 | [Room log](room-log.md) | Admin-only record of room-level events |
 | [Member liveness](member-liveness.md) | Reachability, reply and idle timers, check-ins, leader alerts and the catch-up prompt |
