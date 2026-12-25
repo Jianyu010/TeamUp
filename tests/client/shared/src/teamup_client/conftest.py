@@ -1,5 +1,6 @@
 import csv
 import io
+import os
 import shutil
 import subprocess
 import sys
@@ -53,3 +54,26 @@ def assert_inherited_private_acl():
         if sys.platform == "win32":
             _acl(path, "inherited")
     return check
+
+
+@pytest.fixture(params=["unknown user", "no home"])
+def unresolved_home(request, monkeypatch):
+    """A leading ``~`` part that has no home directory on this platform."""
+    if request.param == "unknown user":
+        # Windows reads another user's home as a sibling of USERPROFILE only
+        # when that ends in USERNAME; make it the case that has no answer.
+        monkeypatch.delenv("USERNAME", raising=False)
+        name = "~teamup-no-such-user"
+    else:
+        for variable in ("HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH"):
+            monkeypatch.delenv(variable, raising=False)
+        if sys.platform != "win32":
+            import pwd
+
+            def no_entry(uid):
+                raise KeyError(uid)
+
+            monkeypatch.setattr(pwd, "getpwuid", no_entry)
+        name = "~"
+    assert os.path.expanduser(name) == name
+    return name

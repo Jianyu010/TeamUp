@@ -1,4 +1,6 @@
 import asyncio
+import io
+import json
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -470,3 +472,44 @@ def test_the_helper_reports_fixed_codes_for_setup_refusals(monkeypatch, capsys):
         monkeypatch.setattr(sys, "stdin", type("Input", (), {"buffer": io.BytesIO(json.dumps(request).encode())})())
         settings.main()
         assert json.loads(capsys.readouterr().out) == {"error": "profile_location_unusable"}
+
+
+FILE_FIELDS = {
+    "identity_file": ("ssh", {"host": "office", "remote_port": "8765"}),
+    "ca_file": ("https", {"url": "https://team.example"}),
+}
+
+
+@pytest.mark.parametrize("field", FILE_FIELDS)
+def test_the_helper_answers_file_unavailable_for_a_path_without_a_known_home(
+    field, unresolved_home, tmp_path, monkeypatch, capsys
+):
+    # A file that really has the typed name, below the working directory, is
+    # not what the person meant and is never used (#808).
+    typed = Path(unresolved_home + "/key")
+    monkeypatch.chdir(tmp_path)
+    typed.parent.mkdir()
+    typed.touch()
+    provider, values = FILE_FIELDS[field]
+    request = {"op": "test", "provider": provider, "values": {**values, field: str(typed)}}
+    monkeypatch.setattr(sys, "argv", ["settings", "/trusted/ssh.py"])
+    monkeypatch.setattr(settings.os, "umask", lambda mask: mask)
+    monkeypatch.setattr(sys, "stdin", type("Input", (), {"buffer": io.BytesIO(json.dumps(request).encode())})())
+    with (
+        patch("teamup_client._server_settings._probe") as probe,
+        patch.object(SSHProvider, "open") as forward,
+    ):
+        settings.main()
+    assert json.loads(capsys.readouterr().out) == {"error": "file_unavailable"}
+    probe.assert_not_called()
+    forward.assert_not_called()
+
+
+def test_a_key_or_certificate_path_still_expands_the_home_directory(tmp_path, monkeypatch):
+    for name in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(name, str(tmp_path))
+    (tmp_path / "ca.pem").touch()
+    values = {"url": "https://team.example", "ca_file": "~/ca.pem"}
+    with patch("teamup_client._server_settings._probe") as probe:
+        assert call("test", "https", values=values) == {"state": "ready"}
+    probe.assert_awaited_once_with("https://team.example", str(tmp_path / "ca.pem"))

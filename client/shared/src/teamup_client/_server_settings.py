@@ -1,5 +1,6 @@
 """Desktop adapters for direct TeamUp origins and OpenSSH forwards."""
 
+import os
 import ssl
 import sys
 from pathlib import Path
@@ -80,7 +81,8 @@ FORMS: list[dict] = [
 
 
 def _file(value):
-    path = Path(value).expanduser()
+    # An unknown home leaves the "~" in place, so the path is not absolute.
+    path = Path(os.path.expanduser(value))
     if not path.is_absolute() or not path.is_file():
         raise ProviderError("file_unavailable")
     return str(path)

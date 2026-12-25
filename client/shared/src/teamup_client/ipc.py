@@ -194,7 +194,8 @@ def profile_binding(filename: str) -> tuple[str, str]:
     from ._local import private_file
     from ._protocol import is_secret
 
-    path = Path(filename).expanduser()
+    # An unknown home leaves the "~" in place, so the path is not absolute.
+    path = Path(os.path.expanduser(filename))
     try:
         if not path.is_absolute():
             raise ValueError
