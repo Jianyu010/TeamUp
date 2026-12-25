@@ -753,11 +753,15 @@ class RoomCommands[ActiveBinding: Binding]:
             if command.attempts:
                 self._block_if_denied(command, exc)
                 raise _blocked(command) from None
-            self._store.reject_command(
+            if not self._store.reject_command(
                 command.operation_id,
                 exc.code,
                 keep_draft=exc.code in REVIEWABLE_REJECTIONS,
-            )
+            ):
+                # Sent again since, by another Client process: this refusal is out of date.
+                raise ClientError(
+                    "command_outcome_unknown", "The room command outcome is unknown"
+                ) from None
             raise
         receipt = self._validate_receipt(command, command.request, result)
         if receipt is None:

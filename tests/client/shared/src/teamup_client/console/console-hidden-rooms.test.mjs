@@ -103,7 +103,7 @@ test("a lost connection keeps the dialog and its entries, disabled until the ses
   for (const [lose, restore] of [
     [() => { live = false; }, () => { live = true; }],
     [() => { sessions[0] = {id: "a", state: "unavailable"}; }, () => { sessions[0] = {...session}; }],
-    [() => { sessions.length = 0; }, () => { sessions.push({...session}); }],
+    [() => { live = false; sessions.length = 0; }, () => { live = true; sessions.push({...session}); }],
   ]) {
     lose();
     d.api.observe();
@@ -130,6 +130,7 @@ for (const [what, change] of [
   ["another member", (sessions) => { sessions[0] = {...session, member_id: "other"}; }],
   ["another account", (sessions) => { sessions[0] = {...session, owner_username: "sam"}; }],
   ["an ended session", (sessions) => { sessions[0] = {...session, id: "b"}; }],
+  ["the end of the only session", (sessions) => { sessions.length = 0; }],
 ]) {
   test(what + " closes the dialog and discards the entries", async (t) => {
     const sessions = [{...session}];

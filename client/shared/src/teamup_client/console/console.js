@@ -682,7 +682,8 @@ const hiddenRooms = hiddenRoomDialog({
   get, node, renderSessionChoices, request: read, refresh, openRoom,
   workspace: () => state.workspace,
   focused: () => state.focused,
-  available: () => !readOnly() && supports("room_settings"),
+  // After a failed refresh the page holds an empty Workspace that names no capabilities.
+  available: () => !readOnly() && state.workspace.capabilities?.includes("room_settings") === true,
 });
 
 const visibleTo = roomVisibleTo({

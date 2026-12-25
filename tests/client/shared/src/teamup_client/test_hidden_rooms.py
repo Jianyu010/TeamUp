@@ -5,6 +5,7 @@ import json
 import secrets
 import sqlite3
 from contextlib import AsyncExitStack, asynccontextmanager
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
@@ -20,7 +21,7 @@ from teamup_client.main import build_coordinator, main
 
 from tests._env import isolated_client_config
 
-ROOM = "00000000-0000-4000-8000-000000000003"
+ROOM = "a1b2c3d4-5e6f-4a7b-8c9d-0e1f2a3b4c5d"  # has letters: it is also compared in upper case
 OTHER = "00000000-0000-4000-8000-000000000004"
 MEMBER = "00000000-0000-4000-8000-000000000009"
 IDENTITY = ("harness", "session-a")
@@ -229,10 +230,10 @@ def test_bad_arguments_are_refused_before_anything_is_sent(cli, arguments):
 @pytest.mark.parametrize(("arguments", "problem"), [
     (("create-hidden", *IDENTITY, " "), "Room name"),
     (("create-hidden", *IDENTITY, "x" * 201), "Room name"),
-    (("create-hidden", "", IDENTITY[1], "Plan"), "Harness instance ID"),
+    (("create-hidden", " ", IDENTITY[1], "Plan"), "Harness instance ID must be 1 to 128 characters and not only spaces"),
     (("create-hidden", IDENTITY[0], "x" * 129, "Plan"), "Session ID"),
     (("visible-to", "x" * 129, IDENTITY[1], ROOM), "Harness instance ID"),
-    (("visible-to", IDENTITY[0], " ", ROOM), "Session ID"),
+    (("visible-to", IDENTITY[0], " ", ROOM), "Session ID must be 1 to 128 characters and not only spaces"),
 ])
 def test_a_bad_name_or_session_is_not_taken_for_an_older_client(cli, monkeypatch, capsys, arguments, problem):
     async def called(*_arguments):
@@ -425,7 +426,7 @@ def test_the_directory_is_asked_from_just_before_the_room(tmp_path):
             return {"rooms": [{"room_id": ROOM.upper()}]}
 
         assert await _hidden_rooms.look_up(get, ROOM) == {"room_id": ROOM.upper()}
-        assert asked == [("/room-directory", {"after": "00000000-0000-4000-8000-000000000002", "limit": 1})]
+        assert asked == [("/room-directory", {"after": ROOM[:-1] + "c", "limit": 1})]
 
     asyncio.run(scenario())
 
@@ -788,29 +789,78 @@ def test_a_forgotten_room_leaves_the_saved_offline_workspace(tmp_path):
     assert not any(ROOM in view or "launch plan" in view for view in views)
     with open_console_cache(socket) as cache:
         # A view that still names the room in a way the Client does not know goes whole.
-        cache.save("/api/workspace", "", {"rooms": [], "elsewhere": {"room": ROOM}})
+        cache.save("/api/workspace", "", {"rooms": [], "elsewhere": {ROOM: "launch plan"}})
     forget_saved_room(socket, ROOM)
     assert len(saved(socket)) == 3
 
 
-@pytest.mark.parametrize("child_first", [True, False])
-def test_a_forgotten_parent_room_takes_its_child_rooms_but_no_other_room(tmp_path, child_first):
-    socket = tmp_path / "c.sock"
-    child = "00000000-0000-4000-8000-000000000005"
+CHILD = "00000000-0000-4000-8000-000000000005"
+
+
+def save_workspace(socket, rooms, **more):
     with open_console_cache(socket) as cache:
         cache.issue("server", "alice")
-        cache.save("/api/workspace", "", {"rooms": [
-            {"id": child, "name": "Launch child", "parent_room_id": ROOM}, {"id": ROOM, "name": "Launch plan"},
-            {"id": OTHER, "name": "Lunch"},
-        ], "sessions": [{"id": "s1"}]})
+        cache.save("/api/workspace", "", {"rooms": rooms, "sessions": [], **more})
+
+
+def saved_workspace(socket):
+    with open_console_cache(socket) as cache:
+        [content] = cache._db.execute("SELECT content FROM views WHERE path = '/api/workspace'").fetchone()
+    return json.loads(content)
+
+
+def test_a_forgotten_parent_room_leaves_its_child_rooms_without_a_trace_of_it(tmp_path):
+    socket = tmp_path / "c.sock"
+    lunch = {"id": OTHER, "name": "Lunch"}
+    save_workspace(socket, [
+        {"id": CHILD, "name": "Side room", "parent_room_id": ROOM.upper()}, {"id": ROOM, "name": "Launch plan"}, lunch,
+    ])
+    forget_saved_room(socket, ROOM)
+    assert saved_workspace(socket)["rooms"] == [{"id": CHILD, "name": "Side room"}, lunch]
+    forget_saved_room(socket, CHILD)
+    assert saved_workspace(socket)["rooms"] == [lunch]
+
+
+def test_a_text_that_names_the_forgotten_room_does_not_cost_the_saved_workspace(tmp_path):
+    socket = tmp_path / "c.sock"
+    save_workspace(
+        socket, [{"id": ROOM, "name": "Launch plan"}, {"id": OTHER, "name": f"After {ROOM.upper()}"}, {"id": CHILD, "name": ROOM}],
+        retired_sessions=[{"id": "s1", "role_description": f"Leads {ROOM} and {ROOM}"}],
+    )
+    forget_saved_room(socket, ROOM)
+    assert saved_workspace(socket) == {
+        "rooms": [{"id": OTHER, "name": "After …"}, {"id": CHILD, "name": "…"}], "sessions": [],
+        "retired_sessions": [{"id": "s1", "role_description": "Leads … and …"}],
+    }
+    with open_console_cache(socket) as cache:  # nothing in the file either, not even in a freed page
+        path = cache._db.execute("PRAGMA database_list").fetchone()[2]
+    assert ROOM.encode() not in Path(path).read_bytes().lower()
+
+
+def test_a_saved_page_goes_by_the_room_it_was_asked_for(tmp_path):
+    socket = tmp_path / "c.sock"
+    with open_console_cache(socket) as cache:
+        cache.issue("server", "alice")
         # Nothing in this page names the room; only the request for it did.
         cache.save("/api/tasks", f"room={ROOM.upper()}&session=s1", {"state": "ready", "tasks": []})
-    for room in (child, ROOM) if child_first else (ROOM, child):
-        forget_saved_room(socket, room)
-    with open_console_cache(socket) as cache:
-        [(path, content)] = cache._db.execute("SELECT path, content FROM views").fetchall()
-    assert path == "/api/workspace"
-    assert json.loads(content) == {"rooms": [{"id": OTHER, "name": "Lunch"}], "sessions": [{"id": "s1"}]}
+    forget_saved_room(socket, ROOM)
+    assert saved(socket) == []
+
+
+def test_the_child_room_of_another_account_stays_saved_when_the_parent_is_erased(tmp_path):
+    """alice saw the parent and the child, bobby only the child, and alice's last session ends."""
+    async def scenario():
+        async with two_sessions(tmp_path, ("alice", "bobby")) as app:
+            app.notices.remember_hidden_rooms(app.scope, {CHILD})
+            app.notices.remember_hidden_rooms(app.second.scope, {CHILD})
+            save_workspace(tmp_path / "c.sock", [
+                {"id": ROOM, "name": "Launch plan"}, {"id": CHILD, "name": "Side room", "parent_room_id": ROOM}])
+            end(app, app.session, "retired")
+            assert saved_workspace(tmp_path / "c.sock")["rooms"] == [{"id": CHILD, "name": "Side room"}]
+            end(app, app.second, "retired")
+            assert saved_workspace(tmp_path / "c.sock")["rooms"] == []
+
+    asyncio.run(scenario())
 
 
 def test_the_check_erases_saved_pages_with_no_console_open_and_repairs_a_failure(tmp_path):

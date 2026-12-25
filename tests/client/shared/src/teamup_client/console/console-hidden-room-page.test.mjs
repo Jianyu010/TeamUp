@@ -254,6 +254,7 @@ test("a sign-out and another account close the creation dialog and discard its e
   const c = await openConsole(t);
   for (const change of [
     () => { c.server.workspace.sessions = [{...session, member_id: "n", owner_username: "sam"}]; },
+    () => { c.server.workspace.sessions = []; },  // A successful refresh: the only session has ended.
     () => { c.server.workspace.room_history_epoch = "another"; },
     () => { c.server.signedOut = true; },
   ]) {
