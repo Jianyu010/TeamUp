@@ -113,7 +113,7 @@ def _matches(file: str, path: str) -> bool:
 
 
 def _ignored(file: str, is_glob: bool, value: str) -> bool:
-    value = value.removeprefix("./").rstrip("/")
+    value = value.removeprefix("./").removesuffix("/")
     if not is_glob:
         return _under(file, value)
     # pytest puts the directory it runs in before the glob and tries the result on every
@@ -322,11 +322,13 @@ def _pytest(arguments: list[str], suites: set[str]) -> Run | None:
             if not given:
                 text = value(name in ("--ignore", "--ignore-glob"))
             if name in ("--ignore", "--ignore-glob"):
-                rooted = text.startswith("/") or text.removeprefix("./").rstrip("/") in ("", ".")
-                if rooted or any(char in text for char in "$`"):
+                # pytest normalises the value; the check compares it as written, so a
+                # value that normalising would change is refused, not guessed at.
+                parts = text.removeprefix("./").removesuffix("/").split("/")
+                if not {"", ".", ".."}.isdisjoint(parts) or any(char in text for char in "$`"):
                     raise Unreadable(
-                        f"cannot tell what {name} {text} leaves out; "
-                        "write the path from the repository root, without a variable"
+                        f"cannot tell what {name} {text} leaves out; write the path from the "
+                        "repository root, without a variable and without `.`, `..` or `//`"
                     )
                 ignored.append((name == "--ignore-glob", text))
         elif word.startswith("-") and len(word) > 1:
@@ -565,36 +567,62 @@ def scheduled(workflow: str, name: str, cadence: Any) -> bool:
     return isinstance(cadence, dict) and name in cadence
 
 
-def _marks(node: ast.expr) -> set[str]:
-    """Marker names in ``pytest.mark.x``, ``mark.x``, either one called, or a list of them."""
-    if isinstance(node, ast.List | ast.Tuple):
-        return {name for item in node.elts for name in _marks(item)}
+def _mark(node: ast.expr) -> str | None:
+    """The marker in ``<name>.mark.x`` or ``mark.x``, called or not; None for anything else."""
     if isinstance(node, ast.Call):
         node = node.func
     if (
         isinstance(node, ast.Attribute)
         and getattr(node.value, "attr", getattr(node.value, "id", "")) == "mark"
     ):
-        return {node.attr}
-    return set()
+        return node.attr
+    return None
+
+
+def _marks(node: ast.expr) -> set[str]:
+    """The markers in a decorator; one that is no marker has none."""
+    name = _mark(node)
+    return {name} if name else set()
+
+
+def _pytestmark(body: list[ast.stmt], understood: set[int]) -> set[str]:
+    """The markers a module or class body gives its tests through ``pytestmark``.
+
+    The one form read is ``pytestmark = <marker>`` or a list or tuple of markers, once,
+    as a statement of the body itself, with or without an annotation.
+    """
+    found: set[str] = set()
+    bound = 0
+    for node in body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target, value = node.targets[0], node.value
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            target, value = node.target, node.value
+        else:
+            continue
+        if not (isinstance(target, ast.Name) and target.id == "pytestmark"):
+            continue
+        items = value.elts if isinstance(value, ast.List | ast.Tuple) else [value]
+        names = [_mark(item) for item in items]
+        bound += 1
+        if bound > 1 or None in names:
+            raise Unreadable("pytestmark is not one marker or one list of markers")
+        understood.add(id(target))
+        found |= {name for name in names if name}
+    return found
 
 
 def file_marks(path: Path) -> set[str]:
-    """The markers every test in a Python test file carries."""
+    """The markers every test in a Python test file carries.
+
+    Raises Unreadable when the file binds ``pytestmark`` in a way this does not read.
+    """
     try:
         tree = ast.parse(path.read_text(encoding="utf-8"))
     except (OSError, SyntaxError, ValueError):
         return set()
     tests: list[set[str]] = []
-
-    def assigned(body: list[ast.stmt]) -> set[str]:
-        return {
-            name
-            for node in body
-            if isinstance(node, ast.Assign)
-            and any(isinstance(target, ast.Name) and target.id == "pytestmark" for target in node.targets)
-            for name in _marks(node.value)
-        }
+    understood: set[int] = set()
 
     def visit(body: list[ast.stmt], inherited: set[str]) -> None:
         for node in body:
@@ -607,10 +635,25 @@ def file_marks(path: Path) -> set[str]:
                 if node.name.startswith("test"):
                     tests.append(inherited | decorated)
             elif isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
-                visit(node.body, inherited | decorated | assigned(node.body))
+                visit(node.body, inherited | decorated | _pytestmark(node.body, understood))
 
+    module = _pytestmark(tree.body, understood)
     visit(tree.body, set())
-    return assigned(tree.body) | (set.intersection(*tests) if tests else set())
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef):
+            _pytestmark(node.body, understood)
+        named = (
+            getattr(node, "id", None),
+            getattr(node, "attr", None),
+            getattr(node, "asname", None) or getattr(node, "name", None),
+        )
+        stored = isinstance(getattr(node, "ctx", None), ast.Store | ast.Del)
+        is_binding = stored or isinstance(
+            node, ast.alias | ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef
+        )
+        if "pytestmark" in named and is_binding and id(node) not in understood:
+            raise Unreadable(f"line {node.lineno} binds pytestmark in another way")
+    return module | (set.intersection(*tests) if tests else set())
 
 
 def _walk(root: Path) -> list[str]:
@@ -672,9 +715,18 @@ def problems(root: Path = ROOT, policy: Path | None = None) -> list[str]:
             found += readable
             errors += [workflow.name + error for error in unreadable]
     files = test_files(root)
-    marks = {
-        file: file_marks(root / file) for file, kind in files.items() if kind == PYTHON
-    }
+    marks: dict[str, set[str]] = {}
+    for file, kind in files.items():
+        if kind != PYTHON:
+            continue
+        try:
+            marks[file] = file_marks(root / file)
+        except Unreadable as error:
+            errors.append(
+                f"{file}: cannot tell which markers its tests carry: {error}; write "
+                "`pytestmark = pytest.mark.x`, or a list of such markers, once, as a "
+                "statement of the module or of the class"
+            )
     run_files = {
         file
         for file, kind in files.items()

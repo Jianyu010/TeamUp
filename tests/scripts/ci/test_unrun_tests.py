@@ -812,3 +812,93 @@ def test_the_node_step_reads_a_list_that_a_checked_command_filled(tmp_path):
         "tests/client/windows-wsl/desktop", "tests/client/windows/desktop", "tests/dashboards",
         "tests/server",
     ]
+
+
+ODD_IGNORES = [
+    "tests/a/../c", "tests//c", "tests/./c", "././tests/c", "tests/c/.", "tests/a/b/../../c",
+    "tests/c//", "{here}/tests/c",
+]
+
+
+@pytest.mark.parametrize("option", ["--ignore", "--ignore-glob"])
+@pytest.mark.parametrize("spelling", ODD_IGNORES)
+def test_an_ignored_path_that_pytest_would_normalise_is_an_error(tmp_path, option, spelling):
+    """pytest ignores tests/c for each spelling; the check does not normalise, it refuses."""
+    for file in ("tests/c/test_x.py", "tests/a/b/test_y.py"):
+        _file(tmp_path, file, "def test_x(): pass\n")
+    _file(tmp_path, "empty.ini", "[pytest]\n")
+    value = spelling.format(here=f"../{tmp_path.name}")
+    env = {key: item for key, item in os.environ.items() if not key.startswith("PYTEST")}
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider",
+         "-c", "empty.ini", "--rootdir", ".", f"{option}={value}", "tests"],
+        cwd=tmp_path, env=env, capture_output=True, text=True, check=False,
+    )
+    collected = {line.split("::")[0] for line in result.stdout.splitlines() if "::" in line}
+    assert collected == {"tests/a/b/test_y.py"}, result.stdout + result.stderr
+
+    files = ["tests/c/test_x.py", "tests/a/b/test_y.py"]
+    for form in (f"{option}={value}", f"{option} {value}"):
+        workflow = _job(f"pytest {form} tests/a tests/c")
+        issue, *rest = _problems(tmp_path / "tests", files, workflow)
+        assert issue.startswith(f"pr.yml job only: cannot tell what {option} {value} leaves out")
+        assert rest == _unrun(files)
+
+
+def _marked(tmp_path: Path, text: str) -> list[str]:
+    root = tmp_path / f"r{len(list(tmp_path.iterdir()))}"
+    root.mkdir()
+    _repository(root, [])
+    _file(root, "tests/server/test_m.py", text)
+    return unrun_tests.problems(root)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "import pytest\npytestmark: object = pytest.mark.macos\ndef test_a(): pass\n",
+        "import pytest\npytestmark: list = [pytest.mark.macos, pytest.mark.slow]\ndef test_a(): pass\n",
+        (
+            "import pytest\nclass TestA:\n    pytestmark: object = pytest.mark.macos\n"
+            "    def test_a(self): pass\n"
+        ),
+        (
+            "import pytest\npytestmark = (pytest.mark.macos, pytest.mark.usefixtures('x'))\n"
+            "def test_a(): pass\n"
+        ),
+    ],
+)
+def test_an_annotated_pytestmark_is_read(tmp_path, text):
+    assert _marked(tmp_path, text) == _unrun(["tests/server/test_m.py"])
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "import pytest\npytestmark = []\npytestmark += [pytest.mark.macos]\ndef test_a(): pass\n",
+        "import pytest\npytestmark, other = pytest.mark.macos, 1\ndef test_a(): pass\n",
+        "import pytest\n[pytestmark, *rest] = [pytest.mark.macos]\ndef test_a(): pass\n",
+        "import pytest\nMARKS = [pytest.mark.macos]\npytestmark = MARKS\ndef test_a(): pass\n",
+        "import pytest\npytestmark = [m for m in (pytest.mark.macos,)]\ndef test_a(): pass\n",
+        "import pytest\npytestmark = list((pytest.mark.macos,))\ndef test_a(): pass\n",
+        "import pytest\npytestmark = [pytest.mark.slow, MARK]\ndef test_a(): pass\n",
+        "import pytest\nif True:\n    pytestmark = pytest.mark.macos\ndef test_a(): pass\n",
+        "import pytest\npytestmark = pytest.mark.slow\npytestmark = pytest.mark.macos\ndef test_a(): pass\n",
+        "import pytest\npytestmark = pytest.mark.slow\ndel pytestmark\ndef test_a(): pass\n",
+        "import pytest\npytestmark: object\ndef test_a(): pass\n",
+        "import pytest\nclass TestA:\n    def test_a(self): pass\nTestA.pytestmark = pytest.mark.macos\n",
+        (
+            "import pytest\nclass TestA:\n    pytestmark = []\n"
+            "    pytestmark += [pytest.mark.macos]\n    def test_a(self): pass\n"
+        ),
+        "import pytest\nfor pytestmark in ([pytest.mark.macos],): pass\ndef test_a(): pass\n",
+        "import pytest\nwith open(__file__) as pytestmark: pass\ndef test_a(): pass\n",
+        "import pytest\ndef test_a():\n    global pytestmark\n    pytestmark = 1\n",
+        "import pytest\nfrom marks import macos as pytestmark\ndef test_a(): pass\n",
+        "import pytest\nimport marks as pytestmark\ndef test_a(): pass\n",
+    ],
+)
+def test_any_other_binding_of_pytestmark_is_an_error_naming_the_file(tmp_path, text):
+    issue, *rest = _marked(tmp_path, text)
+    assert issue.startswith("tests/server/test_m.py: cannot tell which markers its tests carry"), issue
+    assert rest == []
