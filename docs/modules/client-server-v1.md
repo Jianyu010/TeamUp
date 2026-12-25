@@ -151,7 +151,7 @@ The directory sorts by ascending `room_id`. `after` is an optional exclusive UUI
 
 The directory includes only room IDs, names, and the history policy that applies after joining. Read DMs, Boards and their acknowledgment state, rosters, tasks, and messages through their own authorized endpoints. Reading the directory neither joins a room nor records a Board receipt. After joining, the member can access details and history under the preceding rules, including the applicable Board acknowledgment requirements. Older Clients and MCP continue to use the membership-scoped `GET /v1/rooms` route.
 
-The proposed [room visibility](room-visibility.md) contract would leave a restricted room out of this directory for every member whose account is not on the room's `visible_to` list. It is not implemented; until it is, the rules above describe the Server.
+The proposed [room visibility](room-visibility.md) contract would leave a hidden room out of this directory for every member whose account is not on the room's `visible_to` list. It is not implemented; until it is, the rules above describe the Server.
 
 ## Member presence (#31 / #43)
 
