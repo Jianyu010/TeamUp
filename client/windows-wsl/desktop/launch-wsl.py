@@ -7,7 +7,8 @@ from pathlib import Path
 
 
 def absolute_path(value):
-    path = Path(value).expanduser()
+    # Leaves a path with an unknown home as typed, so the check below refuses it.
+    path = Path(os.path.expanduser(value))
     if not path.is_absolute():
         raise ValueError("TeamUp runtime and profile paths must be absolute WSL paths.")
     return path

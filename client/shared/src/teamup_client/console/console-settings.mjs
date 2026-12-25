@@ -6,12 +6,14 @@ const messages = {
   host_verification_failed: "Verify the host key with your operator and add it to OpenSSH known hosts.",
   authentication_failed: "SSH authentication failed. Check the username, key and SSH agent.",
   ssh_unavailable: "OpenSSH could not reach this host.",
-  server_unavailable: "The endpoint did not respond as a TeamUp server.",
+  server_unavailable: "The endpoint did not give a usable TeamUp answer.",
+  connection_failed: "TeamUp could not reach this address. Check the address and your network.",
+  certificate_untrusted: "TeamUp could not confirm that this address is your team's Server. Try another network or ask your team operator.",
   file_unavailable: "The file is missing or inaccessible. Use an absolute path.",
   access_denied: "Access denied. Check the account, membership and history permissions.",
   secure_storage_unavailable: "Protected credential storage is unavailable.",
   invalid_request: "Check your input and try again.",
-  profile_exists: "A TeamUp profile already exists on this computer. Quit TeamUp and open it again to use it.",
+  profile_exists: "A TeamUp profile already exists on this computer. Choose Try again to use it.",
   client_running: "TeamUp is still running in the background from an earlier setup, so it cannot connect yet. Restart this computer, then open TeamUp and connect again.",
   profile_location_unusable: "TeamUp cannot use the place where it keeps its profile on this computer. Ask the person who set up TeamUp here to check that folder, then try again.",
   update_required: "Update the TeamUp Client runtime, then try again.",
@@ -48,8 +50,45 @@ async function request(op, body = {}) {
   return result;
 }
 
-function report(error) {
-  return messages[error.message] || "Could not complete the request. Check the Client runtime and connection.";
+// What a failed connection check most likely means for each connection type
+// (#572). The certificate line may point at the form's own CA field, for a
+// file the operator handed out; it never suggests trusting anything else.
+const probeMessages = {
+  connection_failed: {
+    https: "TeamUp could not reach this address. Check the address and your network or VPN.",
+    http: "TeamUp could not reach this address. Check the address and that a TeamUp Server is running there.",
+  },
+  certificate_untrusted: {
+    https: "TeamUp could not confirm that this address is your team's Server, so it sent nothing. If your team operator gave you a CA certificate file, choose it under Custom CA certificate path. Otherwise try another network, or ask your team operator.",
+  },
+  // An older helper (WSL installs it separately) gives this code for every
+  // direct failure, so the line must not say that something answered.
+  server_unavailable: {
+    https: "This address did not give a usable TeamUp answer. Check the address and port with your team operator.",
+    ssh: "SSH connected, but that port did not give a usable TeamUp answer. Check the TeamUp server port.",
+    http: "This address did not give a usable TeamUp answer. Check the address and that the Server is running.",
+  },
+};
+
+// The sentence for a settings error code, worded for the connection type when one is known.
+export function checkMessage(code, type) {
+  return (Object.hasOwn(probeMessages, code) && Object.hasOwn(probeMessages[code], type ?? "") && probeMessages[code][type]) ||
+    (Object.hasOwn(messages, code) && messages[code]) ||
+    "Could not complete the request. Check the Client runtime and connection.";
+}
+
+function report(error, type) {
+  return checkMessage(error.message, type);
+}
+
+// The saved SSH connection offer (#572): the other saved connections by name
+// and transport, and the existing select operation. Neither sends a credential.
+export async function connectionAlternatives() {
+  return (await request("alternatives")).alternatives;
+}
+
+export async function selectConnection(id) {
+  await request("select", {id});
 }
 
 // One labelled input for a provider form field. `run` wraps the file picker
@@ -88,23 +127,21 @@ const setupChoices = [
   ["http", "Local", "A TeamUp Server on this computer"],
 ];
 
-// What "no TeamUp answer" most likely means for each choice.
-const unanswered = {
-  https: "TeamUp could not verify a TeamUp Server at this address. Check the address and, if your team uses its own certificate authority, the CA certificate.",
-  ssh: "SSH connected, but no TeamUp Server answered on that port. Check the TeamUp server port.",
-  http: "No TeamUp Server answered at this address. Check the address and that the Server is running.",
-};
-
 export function startSetup({onConnected}) {
   const section = get("connection-setup"), form = get("connection-setup-form");
   const controls = get("setup-controls"), types = get("setup-types"), inputs = get("setup-inputs");
   const status = get("setup-status"), help = get("setup-help"), retry = get("setup-retry");
   const saved = get("setup-saved"), savedList = get("setup-saved-list");
-  let data, boxes = [], chosen, busy = false, loaded = false;
+  let data, boxes = [], chosen, busy = false;
+  // `stale`: the screen was hidden, so it loads when it is shown again.
+  // `connecting`: the running operation is reading the setup state.
+  let stale = true, connecting = false, slow = false;
 
-  function showStatus(text, error = false) {
+  function showStatus(text, error = false, reveal = error) {
     status.textContent = text;
     status.dataset.error = String(error);
+    // The form is taller than a default window, so the reason would end below it.
+    if (reveal) status.scrollIntoView({block: "nearest"});
   }
   async function run(operation, working = "", origin) {
     if (busy) return;
@@ -116,17 +153,27 @@ export function startSetup({onConnected}) {
     showStatus(working);
     try { await operation(); }
     catch (error) {
-      showStatus((error.message === "server_unavailable" && unanswered[chosen?.id]) || report(error), true);
+      // Before the message: the button above it would push it out of view again.
+      if (error.message === "profile_exists") retry.hidden = false;
+      showStatus(report(error, chosen?.id), true);
     } finally {
       busy = false;
       controls.disabled = saved.disabled = false;
       section.removeAttribute("aria-busy");
       if (!section.hidden) {
-        const target = previous && previous !== document.body && section.contains?.(previous) ? previous
+        const target = previous && previous !== document.body && !previous.hidden && section.contains?.(previous) ? previous
           : typeof origin === "function" ? origin() : origin;
         target?.focus?.();
+        // Hidden and shown again during the operation.
+        if (stale) void load();
       }
     }
+  }
+  async function readSetup() {
+    connecting = true;
+    slow = false;
+    try { await onConnected(); }
+    finally { connecting = false; }
   }
   // A named entry is selected and its file is gone: add a named connection.
   const named = () => data.active !== "default";
@@ -149,6 +196,7 @@ export function startSetup({onConnected}) {
       boxes.push(box);
     }
     inputs.replaceChildren(...labels);
+    retry.hidden = true;
     showStatus("");
   }
 
@@ -193,28 +241,38 @@ export function startSetup({onConnected}) {
     choose(providers[0].provider);
   }
 
-  function load() {
-    loaded = true;
-    return run(async () => {
-      try {
-        data = await request("list");
-      } catch (error) {
-        loaded = false;
-        retry.hidden = false;
-        controls.hidden = true;
-        throw error;
-      }
-      populate();
-      // Focus starts at the first control, in reading order.
-    }, "Loading connection types…", () =>
-      (saved.hidden ? null : savedList.querySelector("button")) ?? types.querySelector("input") ?? retry);
+  async function list() {
+    stale = false;
+    try {
+      data = await request("list");
+    } catch (error) {
+      retry.hidden = false;
+      controls.hidden = true;
+      throw error;
+    }
+    populate();
   }
+  // Focus starts at the first control, in reading order.
+  const first = () =>
+    (saved.hidden ? null : savedList.querySelector("button")) ?? types.querySelector("input") ?? retry;
+  const load = () => run(list, "Loading connection types…", first);
+
+  // The profile may have been created elsewhere meanwhile (#831): read the
+  // setup state first, which hides this screen when it is no longer needed.
+  const again = () => run(async () => {
+    await readSetup();
+    if (section.hidden || slow) return;
+    if (controls.hidden) return list();
+    retry.hidden = true;
+    showStatus("");
+  }, "Checking again…", first);
 
   function submit(op, origin) {
     if (!data || !chosen || !form.reportValidity()) return;
     const fields = Object.fromEntries(boxes.map(box => [box.name, box.value.trim()]));
     const name = fields.name;
     delete fields.name;
+    retry.hidden = true;
     // A first-run test names the original entry, as the save does, so the
     // host also reports what Connect would refuse.
     const target = named() ? (op === "test" ? {} : {name}) : {id: "default"};
@@ -222,23 +280,33 @@ export function startSetup({onConnected}) {
       const result = await request(op, {...target, provider: chosen.id, fields});
       if (op === "test") return showStatus("Connection verified. Choose Connect to continue.");
       showStatus("Connected. Opening sign-in…");
-      if (result.state === "ready") await onConnected();
+      if (result.state === "ready") await readSetup();
     }, op === "test" ? "Testing connection…" : "Checking connection…", origin);
   }
 
   form.onsubmit = event => { event.preventDefault(); submit("save", get("setup-connect")); };
   get("setup-test").onclick = () => submit("test", get("setup-test"));
-  retry.onclick = () => { void load(); };
+  retry.onclick = () => { void again(); };
 
   return {
     show() {
-      const opening = section.hidden;
       section.hidden = false;
-      if (opening && !loaded) void load();
+      if (slow) {
+        slow = false;
+        retry.hidden = !controls.hidden;
+        if (!busy || connecting) showStatus("");
+      }
+      if (stale && !busy) void load();
+    },
+    // The launcher has not answered yet (#831).
+    checking() {
+      slow = true;
+      if (!busy || connecting) showStatus("Starting the local Client is taking longer than usual. TeamUp is still checking…", false, true);
     },
     hide() {
       section.hidden = true;
-      loaded = false;
+      stale = true;
+      slow = false;
       inputs.replaceChildren();
     },
   };
@@ -261,7 +329,7 @@ export function startSettings() {
     panel.setAttribute("aria-busy", "true");
     showStatus(working);
     try { await operation(); }
-    catch (error) { showStatus(report(error), true); }
+    catch (error) { showStatus(report(error, form.elements?.namedItem?.("provider")?.value), true); }
     finally {
       busy = false;
       get("profile-fields").disabled = false;

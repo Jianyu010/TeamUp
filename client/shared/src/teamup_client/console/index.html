@@ -35,11 +35,17 @@
     <div class="console-notices">
       <p id="workspace-capabilities" class="cached-view-status" hidden></p>
       <p id="connection-error" class="cached-view-status" role="status" hidden></p>
+      <div id="connection-problem" class="cached-view-status connection-problem" hidden>
+        <span id="connection-problem-text" role="status"></span>
+        <span id="connection-problem-actions" class="connection-problem-actions"></span>
+        <small id="connection-problem-note" role="status"></small>
+        <small id="connection-problem-result" role="status"></small>
+      </div>
       <p id="maintenance-notice-banner" class="maintenance-notice-banner" role="status" hidden>
         <strong></strong> <span></span>
       </p>
       <div id="client-startup" class="cached-view-status" hidden>
-        <span role="status">TeamUp could not start the local Client. Open Settings to add a connection or check your Client installation.</span>
+        <span role="status">TeamUp could not start the local Client for this profile. If you started a Client in a terminal, stop it and try again. Otherwise check the profile file, any SSH connection it uses and your Client installation, or open Settings to add another connection.</span>
         <button id="client-startup-retry" type="button">Try again</button>
       </div>
       <p id="cached-view" class="cached-view-status" hidden>

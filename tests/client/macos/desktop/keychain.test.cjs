@@ -234,3 +234,64 @@ for (const next of ["forget", "save"]) {
     else assert.equal(JSON.parse((await decrypt(item)).result).password, "new");
   });
 }
+
+test("a sign-in remembered for the HTTPS profile is never submitted on the SSH profile (#572)", async (t) => {
+  const http = require("node:http");
+  const { once } = require("node:events");
+  const { copyFile } = require("node:fs/promises");
+  const { createDesktopLogin } = require("../../../../client/macos/desktop/console-login.cjs");
+  const { directory, keychain } = await fakeKeychain(t);
+  const httpsProfile = join(directory, "profiles", "https", "client.json");
+  const sshProfile = join(directory, "client.json");
+  const account = path => createHash("sha256").update(path).digest("hex");
+  const httpsScope = "a".repeat(64);
+  const sshScope = "b".repeat(64);
+  const remembered = { username: "alice", password: "the HTTPS profile's password", scope: httpsScope };
+  await keychain.put(httpsProfile, remembered);
+  const httpsItem = await readFile(join(directory, account(httpsProfile)));
+
+  // The private login socket of the SSH profile's Client, after the window switched to it.
+  const sockets = await mkdtemp("/tmp/teamup-offer-");
+  t.after(() => rm(sockets, { recursive: true, force: true }));
+  const requests = [];
+  const client = http.createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    requests.push({ method: request.method, body: Buffer.concat(chunks).toString() });
+    response.setHeader("Content-Type", "application/json");
+    response.end(JSON.stringify({ state: "sign_in_required", remember_scope: sshScope }));
+  });
+  client.listen(join(sockets, "login.sock"));
+  await once(client, "listening");
+  t.after(() => { client.closeAllConnections(); client.close(); });
+  const endpoint = { port: 1234, token: "a".repeat(43), loginSocket: join(sockets, "login.sock") };
+  const submitted = () => requests.filter(request => request.method !== "GET");
+  const switched = async () => {
+    const login = createDesktopLogin(keychain, sshProfile);
+    await login.restore(endpoint);
+    return (await login.status(endpoint)).result;
+  };
+
+  // 1. Nothing is saved for the SSH profile: the HTTPS item is not looked at.
+  assert.deepEqual(await switched(), { state: "sign_in_required", remember_available: true });
+  // 2. The HTTPS item copied under the SSH profile's account is refused, not submitted.
+  await copyFile(join(directory, account(httpsProfile)), join(directory, account(sshProfile)));
+  assert.deepEqual(await switched(),
+    { state: "sign_in_required", remember_available: true, remember_issue: "unavailable" });
+  // 3. A record of the SSH profile that names the HTTPS transport is refused too.
+  await keychain.put(sshProfile, remembered);
+  assert.deepEqual(await switched(),
+    { state: "sign_in_required", remember_available: true, remember_issue: "scope_changed" });
+  assert.deepEqual(submitted(), []);
+  assert.ok(!JSON.stringify(requests).includes(remembered.password));
+
+  // 4. Only the SSH profile's own record, for its own transport, is submitted.
+  const own = { username: "alice", password: "the SSH profile's password", scope: sshScope };
+  await keychain.put(sshProfile, own);
+  await createDesktopLogin(keychain, sshProfile).restore(endpoint);
+  assert.deepEqual(submitted().map(request => JSON.parse(request.body)),
+    [{ username: own.username, password: own.password, remember_scope: sshScope }]);
+  // The HTTPS profile's item is byte-for-byte what it was.
+  assert.ok(httpsItem.equals(await readFile(join(directory, account(httpsProfile)))));
+  assert.deepEqual(await keychain.get(httpsProfile), remembered);
+});
