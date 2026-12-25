@@ -76,6 +76,20 @@ def saved_rooms(developer):
     return {room["id"] for (content,) in rows for room in json.loads(content)["rooms"]}
 
 
+def notices_path(developer):
+    return developer.socket_path.with_name(f"{developer.socket_path.name}.notices.sqlite3")
+
+
+def marked(developer, member):
+    """The rooms that the Client knows as hidden for one member."""
+    with closing(sqlite3.connect(notices_path(developer))) as db:
+        rows = db.execute(
+            "SELECT room_id FROM room_kinds JOIN binding_members USING (binding_scope)"
+            " WHERE hidden = 1 AND member_id = ?", (member.member_id,),
+        ).fetchall()
+    return {room for (room,) in rows}
+
+
 @contextmanager
 def attached_console(developer):
     """The Console of a running headless Client, opened as a desktop does: no one signs in to it."""
@@ -231,6 +245,55 @@ def test_a_revoked_account_keeps_no_saved_entry_of_a_room_it_only_listed(ws):
             client.stop()
         stack.relay.online.clear()
         assert saved(grant) == {ordinary}
+
+
+@posix_only
+def test_a_listed_room_leaves_the_saved_workspace_although_the_session_that_read_it_retired(ws):
+    """Another session of the account takes the check over; the account's last one ends it."""
+    with room_sync_stack(ws, desktop=True, server_args=hidden_server_args(ws)) as stack:
+        writer = account_token(stack, stack.writer_account, stack.writer_password)
+        developer = stack.first_reader
+        developer.bindings.append(developer._init_binding(1))
+        config = json.loads(developer.config_path.read_text())
+        config["bindings"] = developer.bindings
+        developer.config_path.write_text(json.dumps(config))
+        binding = developer.bindings[1]
+        second = stack.api.enroll(
+            account_token(stack, stack.account, stack.password), "Second",
+            harness=binding["harness_instance_id"], session=binding["session_key"], token=binding["member_token"],
+        )
+        first, last = (
+            stack.api.create_room(stack.writer, name=name, visible_to=["reader"]) for name in ("First", "Last")
+        )
+        ordinary = stack.create_room(name="Ordinary")
+
+        with console_listener(developer, desktop=True) as (console, _):
+            grant = sign_in(console, stack)["offline_grant"]
+            assert {room["id"] for room in live(console, grant)["rooms"]} == {first, last, ordinary}
+        # The one that read the directory goes; which one that is, is the Client's choice.
+        with closing(sqlite3.connect(notices_path(developer))) as db:
+            marks = db.execute(
+                "SELECT DISTINCT member_id FROM room_kinds JOIN binding_members USING (binding_scope) WHERE hidden = 1"
+            ).fetchall()
+        members = {member.member_id: member for member in (stack.reader, second)}
+        gone = members.pop(marks[0][0])
+        (other,) = members.values()
+        assert len(marks) == 1
+        stack.api.call("POST", "/v1/members/me/retire", gone.token)
+        client = developer.start()
+        try:
+            wait_for(lambda: marked(developer, other) == {first, last}, timeout=20, what="the other session to take over")
+            assert saved_rooms(client) == {first, last, ordinary}
+            stack.api.call("POST", f"/v1/account/rooms/{first}/visible-to/revoke", writer, json={"username": "reader"})
+        finally:
+            client.stop()
+        client = developer.start()
+        try:
+            wait_for(lambda: saved_rooms(client) == {last, ordinary}, timeout=20, what="the revoked room to go")
+            stack.api.call("POST", "/v1/members/me/retire", other.token)
+            wait_for(lambda: saved_rooms(client) == {ordinary}, timeout=20, what="the account's last session to end")
+        finally:
+            client.stop()
 
 
 def test_a_grant_on_the_parent_lets_an_account_back_into_a_child_room_but_never_the_own_account(ws):

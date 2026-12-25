@@ -4,7 +4,11 @@ Contract: docs/modules/client-console.md, "Hidden rooms". A real Server with its
 real Client and a real browser page.
 """
 
+from contextlib import closing
+from datetime import UTC, datetime, timedelta
+
 import pytest
+from teamup_server.collaboration import Collaboration
 
 from tests.scenarios._room_sync import console_session_id, room_sync_stack
 from tests.scenarios._scenario_browser import (
@@ -39,6 +43,18 @@ def overflow(page, *selectors):
             .filter(item => item.scrollWidth > item.clientWidth + 1).map(item => item.id || item.tagName)""",
         list(selectors),
     )
+
+
+def close_for_lost_leadership(stack, room_id, ledger):
+    """Let a day without its trusted leader pass for this room, on the Server's own database."""
+    now = datetime.now(UTC)
+    with closing(Collaboration(
+        stack.relay.upstream.db, {}, clock=lambda: now, reconciliation_ledger_path=ledger
+    )) as core:
+        for hours in (1, 25):  # The grace period starts, and it is over.
+            now = datetime.now(UTC) + timedelta(hours=hours)
+            core.sweep_private_rooms()
+    assert stack.api.call("GET", f"/v1/rooms/{room_id}", stack.reader.token)["archived_at"] is not None
 
 
 @pytest.mark.scenario("NS-47", "A person creates, widens and narrows a hidden room with the keyboard alone")
@@ -158,3 +174,30 @@ def test_a_hidden_room_is_managed_with_the_keyboard_and_in_a_narrow_window(ws):
                     json={"username": "reader"},
                 )
                 expect(card).to_have_count(0)
+
+                # A closed hidden room is found in Archived rooms and revived from there.
+                close_for_lost_leadership(stack, room_id, ledger)
+                expect(page.locator(f"[data-room='{room_id}']")).to_have_count(0)
+                tab_to(page, "#open-room-archive")
+                page.keyboard.press("Enter")
+                archived = "#room-archive-dialog"
+                expect(page.locator(archived)).to_be_visible()
+                shown = page.locator("#room-archive-session").evaluate(
+                    "item => (item.querySelector('selectedcontent') ?? item.selectedOptions[0]).innerText"
+                )
+                assert shown.strip() == "Reader"
+                expect(page.locator("#room-archive-room option")).to_have_count(1)
+                expect(page.locator("#room-archive-room option")).to_contain_text(
+                    f"{LONG_ROOM} · Hidden · Leadership lost"
+                )
+                expect(page.locator("#room-archive-revive-btn")).to_be_visible()
+                assert overflow(page, archived) == []
+                tab_to(page, "#room-archive-revive-btn")
+                page.keyboard.press("Enter")
+                expect(page.locator(archived)).to_be_hidden()
+                expect(page.locator("#compact-room")).to_contain_text(LONG_ROOM)
+                expect(page.locator("#compact-room .room-hidden-label")).to_have_text("Hidden")
+                revived = page.locator("#room-id").input_value()
+                assert revived != room_id
+                accounts = stack.api.call("GET", f"/v1/rooms/{revived}/visible-to", stack.reader.token)["accounts"]
+                assert {account["username"] for account in accounts} == {"reader", LONG_NAME}
