@@ -586,7 +586,7 @@ deletes nothing.
 | Answer | When |
 | --- | --- |
 | `{"state":"present"}` | A file is at the path |
-| `{"state":"blocked"}` | Something else is there: a folder or a link at the path, or a file or a link in the place of the connection's folder |
+| `{"state":"blocked"}` | Something else is there: a folder or a link at the path, or a file or a link (on Windows also a junction) in the place of the connection's folder, whatever is behind it. Links higher up are followed |
 | `{"state":"missing","client":…}` | The file is proven to be gone. `client` is `"none"`, `"running"` when a live process holds the Client lock beside it (`teamup_client._local.endpoint_in_use`), or `"not_private"` when that cannot be asked because other users can open the folder or the lock file |
 | `{"state":"undecided"}` | There is no file, but nothing shows that the place answers either |
 | `{"error":"profile_unconfirmed"}` | The system refused the look, for example for lack of permission |
@@ -648,7 +648,9 @@ before when the file is present. It is refused with `profile_undecided`,
 report success without a profile. For `profile_undecided` the person connects the
 disk, or removes the connection and adds it again. When the helper fails or
 reaches its time limit on `missing`, the save goes on as if the file were
-present, so that a slow look never stops the save of a working connection.
+present, so that a slow look never stops the save of a working connection. An
+answer that the bridge does not know, for example from a newer helper, counts as
+`profile_unconfirmed` for both operations.
 
 **Compatibility.** The catalog format does not change. On Windows (WSL2) the
 Client runtime is installed separately. One that predates `missing` answers

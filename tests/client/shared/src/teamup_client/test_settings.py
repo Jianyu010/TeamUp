@@ -800,6 +800,47 @@ def test_a_link_to_nothing_is_no_proof(connection):
     assert missing(connection) == UNDECIDED
 
 
+def folder_link(link, target):
+    """A link to a folder: on Windows a junction, which its lstat reports as a folder."""
+    if sys.platform == "win32":
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], check=True, capture_output=True,
+                       env=minimal_env(), timeout=PROCESS_START_TIMEOUT)
+        assert link.is_junction()
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
+def test_a_linked_connection_folder_is_blocked_and_a_link_higher_up_is_followed(connection):
+    folder, profiles = connection.parent, connection.parent.parent
+    remove = os.rmdir if sys.platform == "win32" else os.unlink
+    elsewhere = profiles.parent / "elsewhere"
+    # The Client refuses a linked folder, so a good file behind it is no profile.
+    folder.rename(elsewhere)
+    folder_link(folder, elsewhere)
+    assert missing(connection) == BLOCKED
+    (elsewhere / "client.json").unlink()
+    assert missing(connection) == BLOCKED
+    # Nor does a link show that the place holds connections.
+    assert missing(profiles / "fedcba9876543210" / "client.json") == UNDECIDED
+    remove(folder)
+    elsewhere.rmdir()
+
+    # A data folder, or its `profiles`, kept on another disk behind a link.
+    create_connection_profile(connection, "http://127.0.0.1:8765")
+    data = profiles.parent
+    folder_link(data / "linked", data)
+    profiles.rename(elsewhere)
+    folder_link(profiles, elsewhere)
+    for path in (connection, data / "linked" / connection.relative_to(data)):
+        assert missing(path) == {"state": "present"}
+        content = connection.read_bytes()
+        connection.unlink()
+        assert missing(path) == GONE
+        connection.write_bytes(content)
+    remove(data / "linked")
+    remove(profiles)
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
 def test_a_closed_or_shared_folder_is_named_as_that(connection):
     folder, profiles = connection.parent, connection.parent.parent

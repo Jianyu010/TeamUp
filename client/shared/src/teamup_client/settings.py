@@ -105,13 +105,17 @@ def _missing(config) -> dict:
     """
     try:
         path = _profile_path(config)
-        entry, folder = _lstat(path), _lstat(path.parent)
-        if entry is not None:
-            return {"state": "present" if stat.S_ISREG(entry.st_mode) else "blocked"}
+        # The folder first: looking at the file would follow a linked folder,
+        # which the Client refuses. Links higher up are followed.
+        folder = _lstat(path.parent)
         if folder is None:
             return {"state": "missing", "client": "none"} if _has_folders(path.parent.parent) else {"state": "undecided"}
-        if not stat.S_ISDIR(folder.st_mode):
+        # The lstat of a Windows junction says that it is a folder.
+        if not stat.S_ISDIR(folder.st_mode) or path.parent.is_junction():
             return {"state": "blocked"}
+        entry = _lstat(path)
+        if entry is not None:
+            return {"state": "present" if stat.S_ISREG(entry.st_mode) else "blocked"}
         # create_connection_profile puts the socket beside the profile file.
         running = endpoint_in_use(path.parent / "client.sock")
         return {"state": "missing", "client": "running" if running else "none"}
@@ -131,7 +135,7 @@ def _has_folders(profiles: Path) -> bool:
     """
     try:
         with os.scandir(profiles) as entries:
-            return any(entry.is_dir(follow_symlinks=False) for entry in entries)
+            return any(entry.is_dir(follow_symlinks=False) and not entry.is_junction() for entry in entries)
     except FileNotFoundError:
         return False
 

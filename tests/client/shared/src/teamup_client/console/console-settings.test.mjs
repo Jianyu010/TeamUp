@@ -305,7 +305,8 @@ test("removing the current connection waits for the original profile to open", a
   try {
     const lists = () => fx.requests.filter(body => body.op === "list").length;
     const before = lists();
-    assert.equal((await fx.remove()).textContent, "Connection removed. Opening the original profile…");
+    assert.equal((await fx.remove()).textContent, 
+      "Connection removed. Other files it left on this computer were not deleted. Opening the original profile…");
     assert.equal(lists(), before);
     assert.equal(globalThis.document.activeElement.dataset.id, "default");
   } finally {

@@ -380,7 +380,8 @@ export function startSettings() {
         }
         if (result.state === "switching") {
           next = row("default");
-          return showStatus("Connection removed. Opening the original profile…");
+          return showStatus("Connection removed. Other files it left on this computer were not deleted. " +
+            "Opening the original profile…");
         }
         data = undefined;
         await reload();

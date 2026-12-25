@@ -181,16 +181,26 @@ async function createSettings({base, directory, namespace = "", storage, invoke,
   }
 
   // Whether the profile file of a named connection is gone (#763). The Client's
-  // own helper decides. Returns "gone" or the code that refuses a removal;
-  // "update_required" stands for a helper that predates the question.
+  // own helper decides. Returns "gone" or the code that refuses a removal, and
+  // "failed" when there is no answer. An answer this bridge does not know is
+  // no proof of anything.
   async function presence(profile) {
     let result;
     try { result = await invoke({op: "missing", config: profile.config}); }
     catch { return "failed"; }
-    if (result?.state === "missing") return {none: "gone", running: "profile_in_use",
-      not_private: "profile_not_private"}[result.client] ?? "failed";
-    return {present: "profile_present", blocked: "profile_blocked", undecided: "profile_undecided"}[result?.state] ??
-      {profile_unconfirmed: "profile_unconfirmed", invalid_configuration: "update_required"}[result?.error] ?? "failed";
+    switch (result?.error ?? (result?.state === "missing" ? "missing " + result.client : result?.state)) {
+      case "missing none": return "gone";
+      case "missing running": return "profile_in_use";
+      case "missing not_private": return "profile_not_private";
+      case "present": return "profile_present";
+      case "blocked": return "profile_blocked";
+      case "undecided": return "profile_undecided";
+      // The helper ran into a failure of its own.
+      case "unavailable": return "failed";
+      // A helper that predates the question: it misses the provider in it.
+      case "invalid_configuration": return "update_required";
+      default: return "profile_unconfirmed";
+    }
   }
 
   async function apply(input) {
