@@ -1297,10 +1297,13 @@ def test_another_main_file_in_place_of_the_live_one_is_refused(recovery):
     host, job, live, displaced = recovery
     displaced.with_name("restore.sqlite3").touch()
     displaced.write_bytes(live.read_bytes())
-    before = _files(live, displaced)
-    with pytest.raises(ValueError, match="changed during recovery"):
-        host.restore_recovery_snapshot(job)
-    assert _files(live, displaced) == before
+    for suffix in ("", "-wal", "-shm"):
+        if suffix:  # the main files alone must be enough to refuse
+            Path(f"{live}{suffix}").unlink()
+        before = _files(live, displaced)
+        with pytest.raises(ValueError, match="changed during recovery"):
+            host.restore_recovery_snapshot(job)
+        assert _files(live, displaced) == before
 
 
 def test_release_metadata_that_cannot_be_looked_at_is_kept(every_case, failed_look):
