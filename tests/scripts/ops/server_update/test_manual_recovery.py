@@ -55,6 +55,8 @@ class Site:
         self.displaced = self.directory / "displaced.sqlite3"
         self.guard = self.state / "recovery.pending"
         with closing(sqlite3.connect(self.live)) as connection, connection:
+            if mode != "journal":
+                connection.execute("PRAGMA journal_mode = WAL")
             connection.execute("CREATE TABLE records (value)")
             connection.execute("INSERT INTO records VALUES ('before')")
         self.config = UpdateConfig(
@@ -420,25 +422,34 @@ def test_a_failed_look_is_refused_before_any_change(every_case, monkeypatch, fai
     )
 
 
-def test_a_second_foreign_set_gets_an_unused_name(tmp_path, monkeypatch, failed_look):
+def test_a_second_foreign_set_gets_an_unused_name(every_case, monkeypatch, failed_look):
     """The command stops, and yet another program writes before it runs again."""
-    site = Site(tmp_path)
-    _fail_the_recovery(site, monkeypatch, failed_look, "refused")
-    with monkeypatch.context() as patch, pytest.raises(Interrupted):
-        _publish_raises(patch, site, Interrupted())
+
+    def check(folder, second_name_used):
+        site = Site(folder)
+        _fail_the_recovery(site, monkeypatch, failed_look, "refused")
+        with monkeypatch.context() as patch, pytest.raises(Interrupted):
+            _publish_raises(patch, site, Interrupted())
+            site.recover()
+        first = site.directory / "set-aside-1.sqlite3-wal"
+        kept = first.read_bytes()
+        Path(f"{site.live}-wal").write_bytes(b"second writer")
+        in_use = site.directory / "set-aside-2.sqlite3-journal"
+        if second_name_used:
+            in_use.write_bytes(b"in use")
         site.recover()
-    first = Path(f"{site.directory / 'set-aside-1.sqlite3'}-wal")
-    kept = first.read_bytes()
-    Path(f"{site.live}-wal").write_bytes(b"second writer")
-    (site.directory / "set-aside-2.sqlite3-journal").write_bytes(b"in use")
-    site.recover()
-    assert first.read_bytes() == kept
-    assert (site.directory / "set-aside-2.sqlite3-journal").read_bytes() == b"in use"
-    assert Path(f"{site.directory / 'set-aside-3.sqlite3'}-wal").read_bytes() == b"second writer"
-    assert _records(site.live) == ["before"]
-    assert _records(site.displaced) == ["before", "candidate"]
-    for connection in site.open:
-        connection.close()
+        assert first.read_bytes() == kept
+        if second_name_used:
+            assert in_use.read_bytes() == b"in use"
+        aside = site.directory / f"set-aside-{3 if second_name_used else 2}.sqlite3"
+        assert aside.is_file()
+        assert Path(f"{aside}-wal").read_bytes() == b"second writer"
+        assert _records(site.live) == ["before"]
+        assert _records(site.displaced) == ["before", "candidate"]
+        for connection in site.open:
+            connection.close()
+
+    every_case(check, count=2, second_name_used=(False, True))
 
 
 def test_the_writes_of_a_candidate_that_closed_cleanly(every_case, monkeypatch, failed_look):
