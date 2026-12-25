@@ -12,7 +12,7 @@ from datetime import UTC, datetime, timedelta
 
 import httpx
 import uvicorn
-from teamup_server.main import LivenessPolicy, create_app
+from teamup_server.main import MAINTENANCE_CADENCE, LivenessPolicy, create_app
 
 from tests.scenarios._stack import Member, WaitTimeout, allow, free_port, new_secret
 
@@ -49,6 +49,9 @@ class FocusedServer:
         self.liveness = (
             None if liveness is None else LivenessPolicy(enabled=True, **liveness)
         )
+        # None leaves the maintenance sweeps out, for a scenario that compares stored
+        # state before and after, or that moves the clock and sweeps by itself.
+        self.maintenance_cadence = MAINTENANCE_CADENCE
         self.db = ws.path("focused.db")
         self.port = free_port()
         self._server = None
@@ -115,6 +118,7 @@ class FocusedServer:
             self.keys if self._app_keys is None else self._app_keys,
             clock=lambda: self.clock.now,
             liveness=self.liveness,
+            maintenance_cadence=self.maintenance_cadence,
             reconciliation_ledger_path=getattr(self, "ledger_path", None),
         )
         config = uvicorn.Config(

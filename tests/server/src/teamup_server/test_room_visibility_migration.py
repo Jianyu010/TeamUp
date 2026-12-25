@@ -23,7 +23,7 @@ from teamup_server.collaboration import Collaboration, CollaborationError
 from tests.fixtures.room_visibility import make_main_database as main_fixture
 
 _PASSWORD = "a sufficiently long password"
-_NEW_TABLES = ("room_visible_to", "room_visible_to_fences")
+_NEW_TABLES = ("room_visible_to", "room_visible_to_fences", "room_visible_to_decisions")
 _NEW_COLUMNS = ("visible_to_enabled", "frozen_visible_to")
 
 

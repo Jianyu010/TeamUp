@@ -180,8 +180,14 @@ def lists(world: World, member: Member) -> dict[str, tuple[int, bytes]]:
             return answers
 
 
-def furnish(world: World, lead: Member, friend: Member, friend_two: Member, name: str) -> dict:
-    """A hidden room with everything a probe could hope to find in it."""
+def furnish(
+    world: World, lead: Member, friend: Member, friend_two: Member, name: str,
+    child_lead: Member | None = None,
+) -> dict:
+    """A hidden room with everything a probe could hope to find in it.
+
+    ``child_lead`` leads the child room; without one the root's leader does.
+    """
     room_id = world.hidden_room(lead, name=name, visible_to=[friend.account.username])
     world.join(friend, room_id)
     message = world.ok(
@@ -197,11 +203,15 @@ def furnish(world: World, lead: Member, friend: Member, friend_two: Member, name
         lead, "POST", f"/v1/rooms/{room_id}/invitations",
         {"member_id": friend_two.member_id, "client_request_id": str(uuid4())},
     )
+    if child_lead is not None:
+        world.ok(lead, "POST", f"/v1/rooms/{room_id}/visible-to", {"username": child_lead.account.username})
+        world.join(child_lead, room_id)
+    child_lead = child_lead or lead
     child = world.ok(
-        lead, "POST", f"/v1/rooms/{room_id}/children",
+        child_lead, "POST", f"/v1/rooms/{room_id}/children",
         {"name": f"{name} side room", "client_request_id": str(uuid4())},
     )
-    world.ack(lead, child["room_id"])
+    world.ack(child_lead, child["room_id"])
     pool = world.ok(lead, "GET", f"/v1/rooms/{room_id}/trusted-pool")
     proposal = world.ok(
         lead, "POST", f"/v1/rooms/{room_id}/trusted-pool/proposals",
@@ -296,6 +306,16 @@ def _same(world: World, token: str, method: str, path, body, values: tuple[str, 
     return answers[1]
 
 
+def _reached(status: int, content: bytes) -> bool:
+    """Whether the Server got as far as looking at the ID.
+
+    A malformed request is refused with ``invalid_request`` before that, for any ID, so
+    two such answers prove nothing. The status alone does not tell: ``invalid_peer`` is
+    a 422 too, and it is the answer about the ID.
+    """
+    return status == 200 or (status != 401 and json.loads(content)["error"]["code"] != "invalid_request")
+
+
 def sweep_other_names(world: World, caller: Member, hidden_room_id: str, open_room_id: str) -> int:
     """The hidden ID where a route calls it something else, and as a page cursor."""
     # A cursor is a position in the ID order, so compare with the ID right next to it.
@@ -313,7 +333,7 @@ def sweep_other_names(world: World, caller: Member, hidden_room_id: str, open_ro
     ]
     for method, path, body in probes:
         status, _, content, _ = _same(world, caller.token, method, path, body, values)
-        assert status != 401, (method, path("<value>"), content)
+        assert _reached(status, content), (method, path("<value>"), status, content)
     presence = world.get(caller, "/v1/presence").text
     assert hidden_room_id not in presence
     return len(probes)
@@ -379,22 +399,19 @@ def sweep_server_ids(world: World, caller: Member, ids: dict[str, set[int]]) -> 
         ("events", "POST", "/v1/inbox/{}/complete", None),
         ("events", "POST", "/v1/inbox/{}/wake-attempt",
          lambda v: {"binding_epoch": 1, "action": "reserve", "attempt": 1}),
-        ("events", "POST", "/v1/inbox/ack", lambda v: {"event_ids": [v]}),
-        ("events", "POST", "/v1/inbox/wake-batch", lambda v: {**batch, "event_ids": [v]}),
+        ("events", "POST", "/v1/inbox/ack", lambda v: {"event_ids": [int(v)]}),
+        ("events", "POST", "/v1/inbox/wake-batch", lambda v: {**batch, "event_ids": [int(v)]}),
         ("notices", "POST", "/v1/room-notices/{}/ack", None),
         ("reminders", "POST", "/v1/task-reminders/{}/claim", None),
     ]
     for source, method, path, body in probes:
         for used in ids[source]:
-            answers = []
-            for value in (unused, used):
-                response = world.send(
-                    method, path.format(value), headers={"Authorization": f"Bearer {caller.token}"},
-                    json=body(value) if body else None,
-                )
-                answers.append((response.status_code, response.content.replace(str(value).encode(), b"<id>")))
-            assert answers[0] == answers[1], (path, used, answers)
-            assert answers[1][0] not in (200, 401), (path, used, answers[1])
+            status, _, content, wrote = _same(
+                world, caller.token, method, path.format, body, (str(unused), str(used))
+            )
+            assert _reached(status, content) and status != 200 and not wrote, (
+                path, used, status, content, wrote
+            )
             compared += 1
     return compared
 

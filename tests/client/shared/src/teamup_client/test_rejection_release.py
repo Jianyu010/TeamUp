@@ -148,14 +148,16 @@ class ReleaseServer:
         }
 
 
-def manager_for(store, server, *, legacy=False, auto_approve=True, account=ACCOUNT):
+def manager_for(
+    store, server, *, legacy=False, auto_approve=True, account=ACCOUNT, installs=None, bindings=()
+):
     install = Install("installer", "codex-mac", auto_approve=auto_approve)
     config = SimpleNamespace(
         server_url=SERVER,
         account_token=None if legacy else account,
         enrollment_key="legacy" if legacy else None,
-        bindings=(),
-        installs=(install,),
+        bindings=bindings,
+        installs=(install,) if installs is None else installs,
     )
     class Notifier:
         async def show(self, *args):
@@ -1255,21 +1257,28 @@ def test_refusals_read_under_an_earlier_rejection_do_not_start_a_later_ones_quie
     run(scenario, tmp_path)
 
 
-def test_the_worker_leaves_a_removed_installations_owed_release_alone(tmp_path, monkeypatch):
+def test_the_worker_makes_a_release_owed_since_before_its_installation_was_removed(
+    tmp_path, monkeypatch
+):
     monkeypatch.setattr(_bindings, "REJECTED_RELEASE_RETRY_SECONDS", 0.01)
 
     async def scenario(store):
         server = ReleaseServer()
-        manager, _ = manager_for(store, server)
         removed = ("removed-install", "session")
         store.add_session(*removed, "removed-token", "approved")
         store.decide_session(*removed, "rejected")
         server.bound["removed-token"] = MEMBER
+        manager, _ = manager_for(store, server)
         worker = asyncio.create_task(manager.release_rejected_sessions())
         try:
-            await asyncio.sleep(0.1)
-            assert server.requests == [] and server.bound == {"removed-token": MEMBER}
-            assert owing(store) == [removed] and not worker.done()
+            while owing(store):
+                await asyncio.sleep(0.005)
+            assert server.bound == {} and not worker.done()
+            assert server.releases == [(MEMBER, {"binding_epoch": 1, "owner_override": False})]
+            # Its installation is not configured, so the owner cannot decide on it.
+            with pytest.raises(ClientError) as unknown:
+                manager.decide_session(removed, "approved")
+            assert unknown.value.code == "not_found"
         finally:
             worker.cancel()
 

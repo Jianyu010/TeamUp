@@ -14,6 +14,7 @@ from pathlib import Path
 from secrets import token_urlsafe
 
 import pytest
+from teamup_core import collaboration
 from teamup_server.collaboration import Collaboration, CollaborationError
 from teamup_server.reconciliation_ledger import (
     ReconciliationLedger,
@@ -752,16 +753,7 @@ def test_a_replayed_revoke_ends_the_memberships_and_the_trust_the_snapshot_still
     # A ledger that holds the revoke alone: on a live Server the member leaves first and
     # that departure has an entry of its own, which would end the membership before the
     # revoke is replayed. The revoke must be enough by itself.
-    alone = tmp_path / "revoke-only.jsonl"
-    with closing(sqlite3.connect(world.live_db)) as connection:
-        ((deployment_id,),) = connection.execute(
-            "SELECT deployment_id FROM deployment_identity"
-        ).fetchall()
-    revoked_at = "2026-12-12T12:00:00Z"
-    ReconciliationLedger(alone, deployment_id).append(
-        "visible_to_revoked",
-        {"room_id": room_id, "owner_id": world.owners["bobby"], "revoked_at": revoked_at}, revoked_at,
-    )
+    alone = _ledger_with_one_entry(world, "visible_to_revoked", room_id, "bobby")
 
     restored, restored_db = world.restore(backup)
     trusted = "SELECT COUNT(*) FROM room_trusted_pool WHERE room_id = ? AND owner_id = ?"
@@ -774,3 +766,124 @@ def test_a_replayed_revoke_ends_the_memberships_and_the_trust_the_snapshot_still
     assert _listed(restored_db, room_id) == {"alice"}
     assert _query(restored_db, inside, bob["member_id"], room_id, child_id) == [(0,)]
     assert _query(restored_db, trusted, room_id, world.owners["bobby"]) == [(0,)]
+
+
+def test_a_revoke_committed_while_a_second_server_starts_does_not_stop_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    deployment = _Deployment(tmp_path)
+    room_id = deployment.hidden_room("bobby", "carol")
+    deployment.svc.revoke_room_visibility(deployment.sessions["alice"], room_id, "carol")
+    read_ledger = collaboration.load_and_verify_ledger
+    revoked = []
+
+    def read_then_revoke(path: Path, **options):
+        entries = read_ledger(path, **options)
+        if not revoked:
+            revoked.append(deployment.svc.revoke_room_visibility(
+                deployment.sessions["alice"], room_id, "bobby"
+            ))
+        return entries
+
+    # The first Server revokes right after the starting one has read the ledger.
+    monkeypatch.setattr(collaboration, "load_and_verify_ledger", read_then_revoke)
+    second = Collaboration(
+        deployment.live_db, {}, clock=deployment.clock, reconciliation_ledger_path=deployment.ledger
+    )
+
+    assert revoked and _listed(deployment.live_db, room_id) == {"alice"}
+    assert room_id in _directory(second, deployment.enroll("alice", "Another"))
+
+
+def test_a_restore_records_no_decision_for_a_purged_room(tmp_path: Path) -> None:
+    deployment = _Deployment(tmp_path)
+    room_id = deployment.hidden_room("bobby")
+    bob = deployment.enroll("bobby", "Bob")
+    deployment.svc.join_room(bob["token"], room_id)
+    deployment.svc.remove_room_member(
+        deployment.lead["token"], room_id, bob["member_id"],
+        _query(
+            deployment.live_db,
+            "SELECT membership_id FROM room_members WHERE member_id = ?", bob["member_id"],
+        )[0][0],
+    )
+    deployment.svc.revoke_room_visibility(deployment.sessions["alice"], room_id, "bobby")
+    assert len(_query(deployment.live_db, "SELECT 1 FROM room_visible_to_decisions")) == 2
+    deployment.svc.archive_room(deployment.lead["token"], room_id)
+    deployment.clock.advance(hours=25)
+    deployment.svc.sweep_private_rooms()
+    assert _query(deployment.live_db, "SELECT digest FROM room_visible_to_decisions") == []
+
+    restored, restored_db = deployment.restore(deployment.backup())
+    restored.reconcile_restored_database(ledger_path=deployment.ledger, require_ledger=True)
+
+    assert _query(restored_db, "SELECT digest FROM room_visible_to_decisions") == []
+
+
+def _ledger_with_one_entry(world: _Deployment, kind: str, room_id: str, username: str) -> Path:
+    """A verified ledger of this deployment that holds one hidden-room decision and nothing else."""
+    path = world.root / f"{kind}-only.jsonl"
+    ((deployment_id,),) = _query(world.live_db, "SELECT deployment_id FROM deployment_identity")
+    at = "2026-12-12T12:00:00Z"
+    field = {"visible_to_revoked": "revoked_at", "visible_to_fenced": "fenced_at"}[kind]
+    ReconciliationLedger(path, deployment_id).append(
+        kind, {"room_id": room_id, "owner_id": world.owners[username], field: at}, at
+    )
+    return path
+
+
+@pytest.mark.parametrize("kind", ["visible_to_revoked", "visible_to_fenced"])
+def test_a_replayed_decision_revokes_the_pending_invitations_by_itself(tmp_path: Path, kind: str) -> None:
+    """On a live Server other entries end them too, which must not be what this rests on."""
+    world = _Deployment(tmp_path)
+    room_id = world.hidden_room("bobby", "carol")
+    child_id = world.svc.create_linked_room(
+        world.lead["token"], room_id, "Side room", "R", "P", "since_joining", "side-1",
+    )["room_id"]
+    world.ack(world.lead, child_id)
+    bob, carol = world.enroll("bobby", "Bob"), world.enroll("carol", "Carol")
+    for target in (room_id, child_id):
+        for member in (bob, carol):
+            world.svc.invite_to_room(
+                world.lead["token"], target, member["member_id"], f"{target}-{member['member_id']}"
+            )
+    pending = (
+        "SELECT invitee_member_id, room_id FROM room_invitations WHERE status = 'pending' ORDER BY 1, 2"
+    )
+    assert len(_query(world.live_db, pending)) == 4
+
+    restored, restored_db = world.restore(world.backup())
+    restored.reconcile_restored_database(
+        ledger_path=_ledger_with_one_entry(world, kind, room_id, "bobby"), require_ledger=True
+    )
+
+    assert _query(restored_db, pending) == sorted(
+        (carol["member_id"], target) for target in (room_id, child_id)
+    )
+
+
+def test_a_replayed_revoke_deletes_the_accounts_closed_room_notices(tmp_path: Path) -> None:
+    """A later grant must not bring back a notice that the live revoke had deleted."""
+    world = _Deployment(tmp_path)
+    room_id = world.hidden_room("bobby", "carol")
+    bob, carol = world.enroll("bobby", "Bob"), world.enroll("carol", "Carol")
+    child_id = world.svc.create_linked_room(
+        world.lead["token"], room_id, "Side room", "R", "P", "since_joining", "side-1",
+    )["room_id"]
+    world.ack(world.lead, child_id)
+    for member in (bob, carol):
+        world.svc.join_room(member["token"], child_id)
+    world.svc.archive_room(world.lead["token"], child_id)
+    holders = "SELECT member_id FROM room_control_notices WHERE kind = 'private_room_closed' AND member_id IN (?, ?)"
+    both = (bob["member_id"], carol["member_id"])
+    backup = world.backup()
+    world.svc.revoke_room_visibility(world.sessions["alice"], room_id, "bobby")
+
+    restored, restored_db = world.restore(backup)
+    assert {row[0] for row in _query(restored_db, holders, *both)} == set(both)
+    restored.reconcile_restored_database(ledger_path=world.ledger, require_ledger=True)
+
+    assert _query(restored_db, holders, *both) == [(carol["member_id"],)]
+    restored = Collaboration(restored_db, {}, reconciliation_ledger_path=world.ledger)
+    restored.grant_room_visibility(world.lead["token"], room_id, "bobby")
+    assert _query(restored_db, holders, *both) == [(carol["member_id"],)]

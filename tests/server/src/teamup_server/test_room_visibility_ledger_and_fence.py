@@ -146,6 +146,15 @@ def test_hidden_rooms_stay_hidden_and_closed_to_change_when_the_ledger_is_missin
         lead.account, f"/v1/account/rooms/{room_id}/trusted-pool",
         {"policy_revision": pool["policy_revision"], "add_owner_ids": [carol.account.owner_id]},
     )) == LEDGER_REQUIRED
+    proposal = world.ok(
+        lead, "POST", f"/v1/rooms/{room_id}/trusted-pool/proposals",
+        {"policy_revision": pool["policy_revision"], "add_owner_ids": [carol.account.owner_id]},
+    )  # a proposal lists nobody; confirming it would
+    assert _error(world.post(
+        lead.account,
+        f"/v1/account/rooms/{room_id}/trusted-pool/proposals/{proposal['proposal_id']}/confirm",
+        {"policy_revision": pool["policy_revision"], "add_owner_ids": [carol.account.owner_id]},
+    )) == LEDGER_REQUIRED
     assert world.rows("SELECT COUNT(*) FROM room_trusted_pool WHERE room_id = ?", room_id) == [(1,)]
     # A room that is not hidden is unaffected.
     plain = world.ok(lead, "POST", "/v1/rooms", {"name": "Plain", "visibility": "private"})["room_id"]
@@ -286,6 +295,31 @@ def test_a_revoke_keeps_the_fence_so_an_agent_grant_cannot_let_a_removed_account
     world.join(bob_two, room_id)
 
 
+def test_an_invitation_past_a_fence_admits_one_member_and_leaves_the_rest_out(world: World) -> None:
+    lead, bob, bob_two, _ = _cast(world)
+    room_id = world.hidden_room(lead, visible_to=["bobby"])
+    world.join(bob, room_id)
+    world.remove(lead, room_id, bob)
+    fence = {(room_id, bob.account.owner_id)}
+    assert _revoke(world, lead.account, room_id, "bobby").status_code == 200
+    # While the account is not listed, not even an invitation gets past the revoke.
+    assert _error(_invite(world, lead, room_id, bob)) == (409, "conflict", "account_not_visible")
+    assert _grant(world, lead, room_id, "bobby").status_code == 200
+
+    # The leader agent names the removed member: a deliberate readmission of that one member.
+    assert _invite(world, lead, room_id, bob).status_code == 200
+    world.join(bob, room_id)
+
+    assert _fences(world) == fence
+    bob_three = world.member(bob.account, "Bob Three")  # enrolled after the readmission
+    for other in (bob_two, bob_three):
+        assert _error(world.post(other, f"/v1/rooms/{room_id}/join")) == (403, "forbidden", None)
+    # The invitation was good once: having left, the member is held out like the others.
+    world.ok(bob, "POST", f"/v1/rooms/{room_id}/leave")
+    assert _error(world.post(bob, f"/v1/rooms/{room_id}/join")) == (403, "forbidden", None)
+    assert _fences(world) == fence
+
+
 def test_a_human_grant_of_a_revoked_fenced_account_lists_it_and_lifts_the_fence(world: World) -> None:
     lead, bob, bob_two, _ = _cast(world)
     room_id = world.hidden_room(lead, visible_to=["bobby"])
@@ -310,6 +344,14 @@ def test_a_human_grant_of_a_revoked_fenced_account_lists_it_and_lifts_the_fence(
         )
     ]
     assert [d.get("fence_lifted", False) for d in details if d["owner_id"] == bob.account.owner_id] == [True]
+    # The log says that this first grant after the revoke lifted the fence.
+    granted = [
+        json.loads(detail) for (detail,) in world.rows(
+            "SELECT detail FROM room_log WHERE room_id = ? AND kind = 'visible_to_granted' ORDER BY log_id",
+            room_id,
+        )
+    ]
+    assert granted[-1]["fence_lifted"] is True, granted
 
 
 def test_only_an_account_that_may_lift_a_fence_is_shown_it(world: World) -> None:

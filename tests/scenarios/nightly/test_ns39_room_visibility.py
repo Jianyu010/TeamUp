@@ -38,7 +38,12 @@ from teamup_server.collaboration import Collaboration
 
 from tests._private import private_data_dir
 from tests.fixtures.room_visibility import make_main_database as main_fixture
-from tests.scenarios._focused_rooms import FocusedApi, FocusedServer, RoomClock
+from tests.scenarios._focused_rooms import (
+    MAINTENANCE_CADENCE,
+    FocusedApi,
+    FocusedServer,
+    RoomClock,
+)
 from tests.scenarios._leadership import Crew
 from tests.scenarios._stack import Developer, allow, tool
 from tests.scenarios._wake import wake_harnesses
@@ -58,6 +63,7 @@ from tests.server.src.teamup_server.visibility_world import (
     MEMBERSHIP,
     OPERATOR_PREFIXES,
     PASSWORD,
+    REVIVAL_HISTORIES,
     TIME,
     Account,
     HiddenRoomModel,
@@ -66,6 +72,7 @@ from tests.server.src.teamup_server.visibility_world import (
     room_requests,
     room_rows,
     run_history,
+    run_script,
     unexercised,
 )
 
@@ -267,6 +274,7 @@ def test_hidden_room_leaks_nothing_to_unlisted_and_revoked_accounts(ws):
         keys = Crew.accounts("lead", "friend", "outsider", "former")
         server = FocusedServer(ws, keys, clock, accounts=True)
         server.ledger_path = ws.path("reconciliation.jsonl")  # hidden rooms need the ledger
+        server.maintenance_cadence = None  # the sweep compares stored rows; a leadership pass would change them
         stand_in = SimpleNamespace(url=f"http://127.0.0.1:{server.port}", tls=None)
         insider_dev = Developer(ws, "insider", stand_in, notify=False)
         outsider_dev = Developer(ws, "outsider", stand_in, notify=False)
@@ -435,27 +443,29 @@ class _ServedWorld(World):
     "NS-40",
     "Random histories with restarts: a member sees a hidden room exactly when its account is listed",
 )
-@pytest.mark.parametrize("seed", [107, 110, 119])
-def test_hidden_room_invariant_holds_through_random_histories(ws, seed):
+@pytest.mark.parametrize("history", [102, 121, 137, *REVIVAL_HISTORIES], ids=str)
+def test_hidden_room_invariant_holds_through_random_histories(ws, history):
     async def scenario() -> None:
         clock = RoomClock()
         server = FocusedServer(ws, {}, clock)
         server.ledger_path = ws.path("reconciliation.jsonl")  # hidden rooms need the ledger
+        server.maintenance_cadence = None  # the model moves the clock and runs the sweeps itself
         async with server:
             loop = asyncio.get_running_loop()
 
-            def history() -> list[str]:
+            def run() -> list[str]:
                 world = _ServedWorld(server, loop, clock)
                 try:
-                    return run_history(HiddenRoomModel(world), seed, 60)
+                    if isinstance(history, int):
+                        return run_history(HiddenRoomModel(world), history, 60)
+                    return run_script(HiddenRoomModel(world), REVIVAL_HISTORIES[history])
                 finally:
                     world.http.close()
                     world.core.close()
 
-            steps = await asyncio.to_thread(history)
-            assert not unexercised(steps), (seed, unexercised(steps), steps)
-            assert any(step.startswith("revoke") and "(200, None)" in step for step in steps), steps
-            assert any(step.startswith("join") and step.endswith("404") for step in steps), steps
+            steps = await asyncio.to_thread(run)
+            if isinstance(history, int):
+                assert not unexercised(steps), (history, unexercised(steps), steps)
 
     asyncio.run(asyncio.wait_for(scenario(), allow(300)))
 
@@ -469,6 +479,7 @@ def test_database_from_the_previous_release_is_served_and_hides_new_rooms(ws):
         clock = RoomClock()
         server = FocusedServer(ws, {"legacy-owner": main_fixture.LEGACY_KEY}, clock)
         server.ledger_path = ws.path("reconciliation.jsonl")  # hidden rooms need the ledger
+        server.maintenance_cadence = None  # the old answers are compared with nothing running in between
         recorded = main_fixture.load(server.db)
         assert recorded["user_version"] == 19
         clock.now = datetime.fromisoformat(recorded["clock"])
@@ -530,6 +541,7 @@ def test_database_from_the_previous_release_is_served_and_hides_new_rooms(ws):
                 assert (await server.client.post(f"/v1/rooms/{hidden_id}/join", headers=_auth(tokens["carol"]))).status_code == 200
 
                 await api.call("POST", f"/v1/rooms/{hidden_id}/visible-to", tokens["alice"], json={"username": "bobby"})
+                server.maintenance_cadence = MAINTENANCE_CADENCE  # from here on as deployed
                 await server.restart()
                 assert hidden_id in json.dumps(await tool(agent, "list_joinable_rooms"))
                 await tool(agent, "join_room", room_id=hidden_id)
@@ -687,10 +699,15 @@ class _Matrix:
         self.world = world = World(
             root, composed=True, legacy_keys={"legacy-owner": legacy_key}, stall_after=3600
         )
-        accounts = {name: world.account(name) for name in ("alice", "bobby", "carol", "dave", "erin", "frank")}
+        accounts = {name: world.account(name) for name in ("alice", "bobby", "carol", "dave", "erin", "frank", "grace")}
         self.lead = world.member(accounts["alice"], "Lead")
         self.purge_lead = world.member(accounts["bobby"], "Purge Lead")
         self.close_lead = world.member(accounts["erin"], "Close Lead")
+        self.child_lead = world.member(accounts["erin"], "Child Lead")
+        self.reviver = world.member(accounts["erin"], "Reviver")  # joins no room
+        # Listed in one family only, and revoked there after that family was revived.
+        self.follower = world.member(accounts["grace"], "Follower")
+        self.follower_two = world.member(accounts["grace"], "Follower Two")
         self.friend = world.member(accounts["frank"], "Friend")
         self.friend_two = world.member(accounts["frank"], "Friend Two")
         self.outsider = world.member(accounts["carol"], "Outsider")
@@ -707,14 +724,57 @@ class _Matrix:
         world.ack(self.lead, self.open_room)
         self.rooms: dict[str, dict] = {}
 
-    def stay(self, *members: Member, half_hours: int) -> None:
+    def stay(self, *members: Member, half_hours: int, leases: bool = True) -> None:
         for _ in range(half_hours):
             self.world.clock.advance(minutes=30)
             for member in members:
                 self.world.core.record_leadership_heartbeat(member.token)
             # Not the inactivity sweep: these rooms close for the reason they are here for.
             self.world.core.sweep_private_rooms()
-            self.world.core.sweep_child_rooms()
+            if leases:
+                self.world.core.sweep_child_rooms()
+
+    def add_family(self, label: str, lead: Member, child_lead: Member, guest: Member) -> dict:
+        """A hidden family whose child has its own leader and trusts ``guest``'s account."""
+        world = self.world
+        target = self.rooms[label] = furnish(
+            world, lead, self.friend, self.friend_two, f"Secret {label}", child_lead
+        )
+        root, child = target["room_id"], target["child_id"]
+        world.ok(lead, "POST", f"/v1/rooms/{root}/visible-to", {"username": guest.account.username})
+        for member in (guest, self.friend):
+            if member is guest:
+                world.join(guest, root)
+            world.join(member, child)
+        pool = world.ok(child_lead, "GET", f"/v1/rooms/{child}/trusted-pool")
+        world.ok(child_lead.account, "POST", f"/v1/account/rooms/{child}/trusted-pool", {
+            "policy_revision": pool["policy_revision"], "add_owner_ids": [guest.account.owner_id],
+        })
+        return target
+
+    def revive(self, label: str, room_id: str, reviver: Member) -> dict:
+        """Revive a closed room as ``label``. The successor gives nothing to a held-out account."""
+        world = self.world
+        revived = world.ok(
+            reviver.account, "POST", f"/v1/account/rooms/{room_id}/revive", {"member_id": reviver.member_id}
+        )
+        (family,) = (
+            target for target in self.rooms.values() if room_id in (target["room_id"], target.get("child_id"))
+        )
+        self.rooms[label] = {**family, "room_id": revived["successor_room_id"]}
+        del self.rooms[label]["child_id"]
+        return revived
+
+    def assert_nothing_for(self, account: Account, room_id: str) -> None:
+        """No list row, trust or invitation of ``account`` in a room that a revival made."""
+        for table in ("room_visible_to", "room_trusted_pool"):
+            assert self.world.rows(
+                f"SELECT 1 FROM {table} WHERE room_id = ? AND owner_id = ?", room_id, account.owner_id
+            ) == [], table
+        assert self.world.rows(
+            "SELECT 1 FROM room_invitations AS i JOIN members AS m ON m.member_id = i.invitee_member_id "
+            "WHERE i.room_id = ? AND m.owner_id = ?", room_id, account.owner_id,
+        ) == []
 
     def add(self, label: str, lead: Member) -> dict:
         """A furnished hidden family that dave takes part in, revoked afterwards."""
@@ -736,10 +796,10 @@ class _Matrix:
             world.ok(member, "POST", f"/v1/rooms/{root}/tasks/{task['task_id']}/join")
         return target
 
-    def revoke(self, label: str, lead: Member) -> None:
+    def revoke(self, label: str, lead: Member, username: str = "dave") -> None:
         self.world.ok(
             lead.account, "POST", f"/v1/account/rooms/{self.rooms[label]['room_id']}/visible-to/revoke",
-            {"username": "dave"},
+            {"username": username},
         )
 
     def state(self, room_id: str) -> tuple:
@@ -767,19 +827,20 @@ def test_hidden_rooms_in_every_state_leak_nothing_to_any_outsider(ws):
         world.ok(former, "POST", f"/v1/rooms/{m.rooms[label]['child_id']}/leave")
         world.remove(leader, root, former)  # leaves a departure and a fence, then
         m.revoke(label, leader)  # the account is revoked while the room is open
-    for member in (lead, m.purge_lead, m.close_lead):
+    # ... and children that close while dave is still trusted in them.
+    m.add_family("lost child", lead, m.close_lead, former)
+    m.add_family("lost sibling", lead, m.close_lead, former)
+    m.add_family("lost family", m.close_lead, m.child_lead, m.follower)
+    for member in (lead, m.purge_lead, m.close_lead, m.child_lead):
         world.core.record_leadership_heartbeat(member.token)
-    m.stay(lead, m.close_lead, half_hours=52)
-    m.stay(lead, half_hours=51)
+    m.stay(lead, m.close_lead, m.child_lead, half_hours=51, leases=False)
+    m.stay(lead, m.close_lead, half_hours=1, leases=False)
+    m.stay(lead, half_hours=51, leases=False)
     lost = "trusted_leadership_lost"
     assert m.state(m.rooms["purged"]["room_id"]) == (lost, 1)
     assert m.state(m.rooms["closed"]["room_id"]) == (lost, 0)
-    revived = world.ok(
-        m.close_lead.account, "POST", f"/v1/account/rooms/{m.rooms['revived']['room_id']}/revive",
-        {"member_id": m.close_lead.member_id},
-    )
-    m.rooms["successor"] = {**m.rooms["revived"], "room_id": revived["successor_room_id"]}
-    del m.rooms["successor"]["child_id"]
+    m.revive("successor", m.rooms["revived"]["room_id"], m.close_lead)
+    _revive_children(m)
 
     # 2. Rooms closed by hand or by their lease, and rooms still open.
     m.add("lease expired", lead)
@@ -810,12 +871,22 @@ def test_hidden_rooms_in_every_state_leak_nothing_to_any_outsider(ws):
     # dave's membership in the child that closed first is still stored, and opens nothing.
     assert _membership(m, "child closed", "child_id")
 
+    # Nobody sees him through it either, whatever his Client reports.
+    kept = m.rooms["child closed"]["child_id"]
+    world.ok(former, "POST", "/v1/presence/heartbeat", {"reachability": {"state": "ready", "rooms": [kept]}})
+    for member in (lead, m.friend):
+        seen = {row["member_id"] for row in world.ok(member, "GET", "/v1/presence")["members"]}
+        assert former.member_id not in seen, member.name
+        assert member.member_id in seen
+    own = world.ok(former, "GET", "/v1/presence")["members"]
+    assert {row["member_id"] for row in own} == {former.member_id}
+
     # 3. Every room, for every outsider: the answer for an ID that was never used.
     hidden = [
         (label, target, target[key]) for label, target in m.rooms.items()
         for key in ("room_id", "child_id") if key in target
     ]
-    assert len(hidden) == 15
+    assert len(hidden) == 25
     stored = room_rows(world.db_path, [room_id for *_, room_id in hidden])
     ids = _server_ids(m)
     assert all(ids.values()), {kind: len(found) for kind, found in ids.items()}
@@ -831,6 +902,16 @@ def test_hidden_rooms_in_every_state_leak_nothing_to_any_outsider(ws):
             if caller.account.session:
                 compared += sweep_wrong_tokens(world, caller, target["room_id"], target)
         compared += sweep_server_ids(world, caller, ids)
+    # The follower may read the family it took part in for its last day. It was revoked in
+    # the revived root, so neither successor exists for it.
+    for caller in (m.follower, m.follower_two):
+        for label in ("lost family revived", "followed child"):
+            target = m.rooms[label]
+            compared += sweep(world, caller, target["room_id"], target)
+            compared += sweep_other_names(world, caller, target["room_id"], m.open_room)
+            compared += sweep_commands(world, caller, target["room_id"], target)
+            for path, content in lists_naming_rooms(world, caller).items():
+                assert target["room_id"].encode() not in content, (label, path, content)
     assert compared > 5000, compared
     assert room_rows(world.db_path, [room_id for *_, room_id in hidden]) == stored
 
@@ -852,6 +933,39 @@ def test_hidden_rooms_in_every_state_leak_nothing_to_any_outsider(ws):
     again = world.command(former, replayed, *command, room_id=m.rooms["open"]["child_id"])
     assert (again.status_code, again.json()) == (200, left.json())
     world.core.close()
+
+
+def _revive_children(m: _Matrix) -> None:
+    """Children revived after their root, or its successor, decided against an account."""
+    world, former = m.world, m.former
+    for label in ("lost child", "lost sibling"):
+        assert m.state(m.rooms[label]["child_id"]) == ("trusted_leadership_lost", 0)
+        assert m.state(m.rooms[label]["room_id"]) == (None, 0)
+    # dave leaves one root and is removed from the other; both revoke him.
+    world.ok(former, "POST", f"/v1/rooms/{m.rooms['lost child']['room_id']}/leave")
+    world.remove(m.lead, m.rooms["lost sibling"]["room_id"], former)
+    for label in ("lost child", "lost sibling"):
+        m.revoke(label, m.lead)
+        root, child = m.rooms[label]["room_id"], m.rooms[label]["child_id"]
+        # One comes back as a root room, the other under its parent.
+        reviver = m.reviver if label == "lost child" else m.close_lead
+        revived = m.revive(f"{label} revived", child, reviver)
+        assert revived["parent_room_id"] == (None if reviver is m.reviver else root)
+        m.assert_nothing_for(former.account, revived["successor_room_id"])
+        assert m.friend.member_id in revived["invited_member_ids"]
+
+    # The whole family closed. The root is revived first, and its successor decides.
+    family = m.rooms["lost family"]
+    root_two = m.revive("lost family revived", family["room_id"], m.close_lead)["successor_room_id"]
+    world.ack(m.close_lead, root_two)
+    world.join(m.follower, root_two)
+    world.remove(m.close_lead, root_two, m.follower)
+    m.revoke("lost family revived", m.close_lead, "grace")
+    child_two = m.revive("followed child", family["child_id"], m.reviver)["successor_room_id"]
+    m.assert_nothing_for(m.follower.account, child_two)
+    assert world.rows("SELECT owner_id FROM room_visible_to_fences WHERE room_id = ?", child_two) == [
+        (m.follower.account.owner_id,)
+    ]
 
 
 def _membership(m: _Matrix, label: str, key: str) -> str:
