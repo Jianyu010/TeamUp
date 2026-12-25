@@ -491,6 +491,7 @@ const tasks = taskPanel({
   room: () => state.room,
   actor: () => sessionFor(state.actor),
   sessions: () => state.workspace.sessions,
+  leadership: () => activeRoom()?.leadership ?? null,
   active: () => state.page === "room" && Boolean(state.reader) && state.roomView === "tasks",
 });
 

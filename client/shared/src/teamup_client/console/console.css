@@ -460,6 +460,14 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
 }
 .task-expanded button { border-color: var(--edge); color: var(--accent); padding: 3px 5px; margin-top: 4px; }
 .task-actions { display: flex; flex-wrap: wrap; gap: 4px; }
+.task-finish { border-top: 1px solid var(--edge); margin-top: 8px; padding-top: 2px; }
+.task-finish select {
+  font: inherit; color: inherit; background: var(--shell); border: 1px solid var(--edge);
+  border-radius: 4px; padding: 4px; justify-self: start;
+}
+/* Room for the control's focus ring below its caption. */
+.task-finish label { gap: 6px; }
+#task-lanes[data-stale] .task-finish { display: none; }
 @media (max-width: 900px) {
   #task-lane-nav:not([hidden]) { display: flex; }
   #task-lane-nav button { padding-inline: 4px; }

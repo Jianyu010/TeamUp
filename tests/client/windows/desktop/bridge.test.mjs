@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
-import {mkdtemp, rm, writeFile} from 'node:fs/promises';
+import {request} from 'node:http';
+import {mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
 import {createServer} from 'node:net';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -155,4 +156,84 @@ test('cleans temporary profiles on setup, spawn, and startup timeout errors', as
     await assert.rejects(withBridge(() => {}, {...options,onDirectory: value => {dir = value;}}));
     await assert.rejects(import('node:fs/promises').then(fs => fs.stat(dir)), {code:'ENOENT'});
   }
+});
+
+// One POST to the bridge; without `length` Node frames the body as chunked.
+function post(port, token, path, text, {length = false} = {}) {
+  return new Promise((resolve, reject) => {
+    const headers = {origin:`http://127.0.0.1:${port}`, 'x-teamup-local':token, 'content-type':'application/json'};
+    if (length) headers['content-length'] = Buffer.byteLength(text);
+    const req = request({host:'127.0.0.1', port, path, method:'POST', headers}, res => {
+      let data = '';
+      res.on('data', chunk => { data += chunk; });
+      res.on('end', () => resolve({status:res.statusCode, body:JSON.parse(data), chunked:!length}));
+    });
+    req.once('error', reject);
+    if (length) req.end(text); else { req.write(text); req.end(); }
+  });
+}
+
+// A stand-in MCP server: answers every tool call and appends its name and arguments to a log.
+const fakeMcp = `
+import {appendFileSync} from 'node:fs';
+let text = '';
+process.stdin.setEncoding('utf8').on('data', data => {
+  text += data;
+  let end;
+  while ((end = text.indexOf('\\n')) >= 0) {
+    const row = JSON.parse(text.slice(0, end)); text = text.slice(end + 1);
+    if (row.method === 'initialize') process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:row.id,result:{}}) + '\\n');
+    if (row.method !== 'tools/call') continue;
+    const {name, arguments:args} = row.params;
+    appendFileSync(process.argv[2], JSON.stringify([name, args]) + '\\n');
+    const data = name === 'teamup_list_rooms' ? {rooms:[{room_id:'10000000-0000-0000-0000-000000000000',name:'Room'}]} : name === 'teamup_find_members' ? {members:[]}
+      : {task_id:args.task_id, status:'finished', outcome:args.outcome ?? null};
+    process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:row.id,result:{structuredContent:data,
+      content:[{type:'text',text:JSON.stringify(data)}]}}) + '\\n');
+  }
+});
+`;
+
+test('a close is read and refused or forwarded however the request is framed, never downgraded to a plain finish', async () => {
+  let token, log;
+  const launch = dir => {
+    const child = spawn(process.execPath, [bridgePath, dir], {stdio:['ignore','pipe','pipe']});
+    child.stdout.on('data', chunk => { token ??= /#([0-9a-f]{64})/.exec(chunk.toString())?.[1]; });
+    return child;
+  };
+  const write = async (path, profile) => {
+    const dir = join(path, '..');
+    log = join(dir, 'calls.jsonl');
+    await writeFile(join(dir, 'mcp.mjs'), fakeMcp);
+    await writeFile(log, '');
+    await writeFile(path, JSON.stringify({...JSON.parse(profile), args:[join(dir, 'mcp.mjs'), log]}));
+  };
+  const finishes = async () => (await readFile(log, 'utf8')).split('\n').filter(Boolean).map(line => JSON.parse(line))
+    .filter(([name]) => name === 'teamup_finish_task').map(([, args]) => args);
+  await withBridge(async port => {
+    assert.match(token, /^[0-9a-f]{64}$/);
+    const target = {room_id:'10000000-0000-0000-0000-000000000000', task_id:'40000000-0000-4000-8000-000000000000'};
+    const finish = `/api/tasks/${target.task_id}/finish?session=local-mcp&room=${target.room_id}`;
+    const refused = {status:400, body:{state:'invalid_request'}};
+    for (const text of ['{', '{"outcome":"stale"}', '{"outcome":"stale","outcome_reason":"Owner left"}', '[]', '"stale"']) {
+      // Sent chunked there is no Content-Length; the close must still be read and refused.
+      const {chunked, ...answer} = await post(port, token, finish, text);
+      assert.equal(chunked, true);
+      assert.deepEqual(answer, refused, 'chunked ' + text);
+      const {chunked:_, ...sized} = await post(port, token, finish, text, {length:true});
+      assert.deepEqual(sized, refused, 'sized ' + text);
+    }
+    assert.deepEqual(await finishes(), []);
+    // A valid close arrives whole under either framing.
+    const close = {outcome:'stale', outcome_reason:'Owner left', expected_version:4};
+    for (const length of [false, true]) {
+      const sent = await post(port, token, finish, JSON.stringify(close), {length});
+      assert.deepEqual([sent.status, sent.body.state, sent.body.task.outcome], [200, 'ready', 'stale']);
+    }
+    assert.deepEqual(await finishes(), [{...target, ...close}, {...target, ...close}]);
+    // Only a request with no bytes is the plain finish.
+    const plain = await post(port, token, finish, '', {length:true});
+    assert.equal(plain.status, 200);
+    assert.deepEqual((await finishes()).at(-1), target);
+  }, {launch, write});
 });
