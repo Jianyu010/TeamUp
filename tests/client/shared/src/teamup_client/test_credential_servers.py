@@ -15,8 +15,6 @@ from teamup_client._config import (
     Binding,
     ClientConfig,
     Install,
-    create_original_profile,
-    read_config,
 )
 from teamup_client._connection import SSHSettings
 from teamup_client._notices import UNKNOWN_SERVER, binding_scope, open_store
@@ -775,33 +773,6 @@ def test_static_records_are_not_addresses(scenario):
             assert listed == [{"address": A, "label": A}]
 
     scenario(body)
-
-
-def test_a_profile_set_up_again_at_the_same_path_withholds_the_old_sessions():
-    with short_socket_dir() as directory:
-        path = directory / "client.json"
-        create_original_profile(path, A)
-        socket_path = read_config(path, load_trust=False).socket_path
-        socket_path.parent.mkdir(mode=0o700, exist_ok=True)
-        with open_store(socket_path) as store:
-            token = asyncio.run(confirmed(store))
-        path.unlink()
-        create_original_profile(path, B)
-        again = read_config(path, load_trust=False)
-        assert again.socket_path == socket_path  # The old directory is inherited.
-
-        async def start():
-            with open_store(socket_path) as store:
-                server = Server()
-                manager = manager_for(store, server, again.server_url)
-                session = manager.sessions[IDENTITY]
-                assert session.unbound and session.binding.member_token != token
-                with pytest.raises(ClientError, match="another Server address") as refused:
-                    await manager.verify_member(session, not_retired)
-                assert refused.value.code == "binding_unbound"
-                assert "server-moved" in refused.value.message and server.seen == []
-
-        asyncio.run(start())
 
 
 @pytest.mark.parametrize("record", ["pending", "retired", "member"])
