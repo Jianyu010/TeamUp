@@ -27,7 +27,7 @@ The administrator's private runtime configuration supplies `TEAMUP_ENROLLMENT_KE
 uv run --no-sync teamup-server --db /private/path/teamup.db
 ```
 
-For a LAN trial, use `--host` to bind to a private network address. Supply `--tls-cert` and `--tls-key`, or terminate TLS at a reverse proxy on the same host. Give developers the HTTPS address and their individual enrollment keys. If you use a private CA, set `ca_file` in the Client configuration.
+For a LAN trial, use `--host` to bind to a private network address. Supply `--tls-cert` and `--tls-key`, or terminate TLS at a reverse proxy on the same host. A proxy must stop reusing an idle connection to the Server after at most 2 seconds, and keep an idle Client connection open for at least 5 seconds; `deploy/Caddyfile` does, and with another proxy you set both limits as described in [Idle connections](client-server-v1.md#idle-connections-724). Give developers the HTTPS address and their individual enrollment keys. If you use a private CA, set `ca_file` in the Client configuration.
 
 ## Start the Client
 

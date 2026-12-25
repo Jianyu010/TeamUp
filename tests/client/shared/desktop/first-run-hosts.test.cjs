@@ -10,6 +10,7 @@ const {createRequire} = require("node:module");
 const {tmpdir} = require("node:os");
 const {dirname, join, resolve} = require("node:path");
 const test = require("node:test");
+const {promisify} = require("node:util");
 const {runInNewContext} = require("node:vm");
 
 const origin = "teamup://console";
@@ -19,7 +20,18 @@ const address = "http://127.0.0.1:9/#" + token + "\n";
 const providers = [{id: "http", mode: "native", fields: [{id: "url"}]}];
 const draft = {op: "save", id: "default", provider: "http", fields: {url: "http://127.0.0.1:8765"}};
 
-async function start(t, name, replacements) {
+// Node gives execFile a util.promisify form that resolves {stdout, stderr}; its
+// plain callback receives (error, stdout, stderr) as separate arguments.
+function execFileStub(run) {
+  const execFile = (_command, _args, _options, done) => {
+    const {stdout, stderr = ""} = run();
+    done(null, stdout, stderr);
+  };
+  execFile[promisify.custom] = async () => ({stderr: "", ...run()});
+  return execFile;
+}
+
+async function start(t, name, platform, replacements) {
   const main = resolve(__dirname, "../../../../client", name, "desktop/main.cjs");
   const directory = await mkdtemp(join(tmpdir(), "teamup-first-run-host-"));
   t.after(() => rm(directory, {recursive: true, force: true}));
@@ -67,7 +79,7 @@ async function start(t, name, replacements) {
   const fakes = {electron, ...replacements({load, launch, helper, directory})};
   runInNewContext(await readFile(main, "utf8"), {
     __dirname: dirname(main), require: id => fakes[id] ?? load(id), setImmediate, Promise,
-    process: {platform: "darwin", arch: "arm64", resourcesPath: directory, env: {
+    process: {platform, arch: platform === "darwin" ? "arm64" : "x64", resourcesPath: directory, env: {
       TEAMUP_DESKTOP_CONFIG: join(directory, "client.json"),
       TEAMUP_DESKTOP_STATE_DIR: directory,
       TEAMUP_DESKTOP_RUNTIME: join(directory, "runtime"),
@@ -82,8 +94,8 @@ async function start(t, name, replacements) {
   return run;
 }
 
-async function firstRunReopensInPlace(t, name, replacements) {
-  const run = await start(t, name, replacements);
+async function firstRunReopensInPlace(t, name, platform, replacements) {
+  const run = await start(t, name, platform, replacements);
   // The launcher's setup answer reaches the renderer as the setup state.
   const before = await run.send("/api/connection");
   assert.equal(before.status, 200);
@@ -111,7 +123,7 @@ async function firstRunReopensInPlace(t, name, replacements) {
 }
 
 test("the WSL host reads the launcher's setup answer and asks the launcher again after the first-run save", async t => {
-  const {after, body} = await firstRunReopensInPlace(t, "windows-wsl", ({load, launch, helper}) => ({
+  const {after, body} = await firstRunReopensInPlace(t, "windows-wsl", "win32", ({load, launch, helper}) => ({
     "./launcher-command.cjs": {
       launchConsole: async ({settingsCommand}) => settingsCommand ? ["settings-helper"] : launch(),
       runtimePath: async file => file,
@@ -127,9 +139,9 @@ test("the WSL host reads the launcher's setup answer and asks the launcher again
 });
 
 test("the macOS host asks the launcher again after the first-run save", async t => {
-  await firstRunReopensInPlace(t, "macos", ({load, launch, helper, directory}) => ({
+  await firstRunReopensInPlace(t, "macos", "darwin", ({load, launch, helper, directory}) => ({
     "node:os": {...require("node:os"), userInfo: () => ({homedir: directory})},
-    "node:child_process": {execFile: (_command, _args, _options, done) => done(null, launch())},
+    "node:child_process": {execFile: execFileStub(launch)},
     "../../shared/desktop/settings.cjs": {
       ...load("../../shared/desktop/settings.cjs"),
       runHelper: (_command, input) => helper(input),

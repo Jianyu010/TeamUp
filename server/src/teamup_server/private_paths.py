@@ -14,7 +14,7 @@ import stat
 import struct
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from ctypes import wintypes
 from functools import cache
 from pathlib import Path, PurePath
@@ -43,8 +43,27 @@ SIDECAR_RETRY_SECONDS = 1.0
 _SIDECAR_RETRY_PAUSE = 0.02
 
 
+# The Windows errors that say it lacked the memory, system resources or quota to
+# answer (#809). Any other error, and a failure without one, counts as unsafe.
+_UNANSWERED_ERRORS = frozenset({
+    8,  # ERROR_NOT_ENOUGH_MEMORY
+    14,  # ERROR_OUTOFMEMORY
+    1450,  # ERROR_NO_SYSTEM_RESOURCES
+    1451,  # ERROR_NONPAGED_SYSTEM_RESOURCES
+    1452,  # ERROR_PAGED_SYSTEM_RESOURCES
+    1453,  # ERROR_WORKING_SET_QUOTA
+    1454,  # ERROR_PAGEFILE_QUOTA
+    1455,  # ERROR_COMMITMENT_LIMIT
+    1816,  # ERROR_NOT_ENOUGH_QUOTA
+})
+
+
 class PrivatePathError(Exception):
     """A stable private-path refusal. The message is a category, not a path.
+
+    ``unanswered`` is true when Windows lacked the resources to answer, and
+    false when the path is unsafe or may be. ``windows_error`` is the error of
+    the call that failed and only decides that. Both kinds are refusals.
 
     A refused Windows parent folder also records its cause: ``folder``, and for
     an owner or an entry the binary SID in ``account``. ``strict_root`` marks a
@@ -53,10 +72,18 @@ class PrivatePathError(Exception):
     and only ``provision`` and ``verify`` print that.
     """
 
-    def __init__(self, category: str, *, account: bytes = b"", owner: bool = False):
+    def __init__(
+        self,
+        category: str,
+        *,
+        account: bytes = b"",
+        owner: bool = False,
+        windows_error: int | None = None,
+    ):
         if category not in CATEGORIES:
             category = "private_path_unsupported"
         self.category = category
+        self.unanswered = windows_error in _UNANSWERED_ERRORS
         self.folder = ""
         self.account = account
         self.owner = owner
@@ -288,7 +315,7 @@ def _volume_answer(found: bool, error: int) -> bool:
         return True
     if error == _ERROR_INVALID_PARAMETER:
         return False
-    refusal = PrivatePathError("private_path_acl_unavailable")
+    refusal = PrivatePathError("private_path_acl_unavailable", windows_error=error)
     refusal.volume_error = error
     refusal.add_note(f"winerror={error}")
     raise refusal
@@ -349,8 +376,27 @@ def _check_ancestry(path: PurePath, security, account: bytes, is_volume) -> None
 _ERROR_FILE_NOT_FOUND = 2
 _ERROR_PATH_NOT_FOUND = 3
 _ERROR_ACCESS_DENIED = 5
+_NOT_FOUND_ERRORS = frozenset({_ERROR_FILE_NOT_FOUND, _ERROR_PATH_NOT_FOUND})
 # What ``_open_sidecar`` returns for a sidecar that is gone; never a handle.
 _SIDECAR_ABSENT = object()
+
+
+def _name_is_gone(path: Path) -> bool:
+    """Whether the system says there is nothing under this name, not even a link.
+
+    Any other failure to look is not that answer and is raised with its error
+    (#819). Windows raises ``FileNotFoundError`` for further errors too, so
+    there the number decides.
+    """
+    try:
+        os.lstat(path)
+    except (OSError, ValueError) as failure:
+        missing = _ERROR_FILE_NOT_FOUND if isinstance(failure, FileNotFoundError) else None
+        error = getattr(failure, "winerror", missing)
+        if error in _NOT_FOUND_ERRORS:
+            return True
+        raise PrivatePathError("private_path_type", windows_error=error) from None
+    return False
 
 
 def _open_sidecar(path: Path, open_sidecar, invalid):
@@ -361,23 +407,53 @@ def _open_sidecar(path: Path, open_sidecar, invalid):
     other connections work. A sidecar being deleted refuses to open with
     access denied while its name is still visible, so access denied is
     retried for a short, bounded time (#630). Any other failure, and access
-    denied that outlasts the bound, still refuses the storage.
+    denied that outlasts the bound, still refuses the storage. The refusal is
+    unanswered only when every failure on the way was, the retries included.
     """
     deadline = time.monotonic() + SIDECAR_RETRY_SECONDS
+    unanswered = True
     while True:
         handle, error = open_sidecar(path)
         if handle != invalid:
             return handle
-        if error in (_ERROR_FILE_NOT_FOUND, _ERROR_PATH_NOT_FOUND):
+        if error in _NOT_FOUND_ERRORS:
             return _SIDECAR_ABSENT
         # A dangling link is still there, so it is refused like any other link.
-        if not os.path.lexists(path):
-            return _SIDECAR_ABSENT
+        unanswered = unanswered and error in _UNANSWERED_ERRORS
+        try:
+            if _name_is_gone(path):
+                return _SIDECAR_ABSENT
+        except PrivatePathError as failure:
+            unanswered = unanswered and failure.unanswered
         if error != _ERROR_ACCESS_DENIED or time.monotonic() >= deadline:
-            refusal = PrivatePathError("private_path_type")
+            refusal = PrivatePathError(
+                "private_path_type", windows_error=error if unanswered else None
+            )
             refusal.add_note(f"winerror={error}")
             raise refusal
         time.sleep(_SIDECAR_RETRY_PAUSE)
+
+
+def _sidecar_passes(check, *gone) -> bool:
+    """Whether an opened sidecar passes ``check``; false when it is gone.
+
+    A refusal is dropped only when one of ``gone`` says that the file is being
+    deleted. A question that fails is not a yes, and its error replaces the
+    refusal only to turn an unanswered one into an unsafe one (#819).
+    """
+    try:
+        check()
+    except PrivatePathError as failure:
+        refusal = failure
+        for question in gone:
+            try:
+                if question():
+                    return False
+            except PrivatePathError as second:
+                if refusal.unanswered and not second.unanswered:
+                    refusal = second
+        raise refusal
+    return True
 
 
 def _posix_private(path: Path, *, directory: bool) -> None:
@@ -573,6 +649,16 @@ if sys.platform == "win32":
     ]
     _advapi32.LookupAccountSidW.restype = wintypes.BOOL
 
+    def _ask(call, *arguments):
+        """Call Windows; the result, and the error number for when it failed.
+
+        The number is read before anything else can overwrite it, and is 0 when
+        a failed call set none. It means nothing after a call that succeeded.
+        """
+        ctypes.set_last_error(0)
+        result = call(*arguments)
+        return result, ctypes.get_last_error()
+
     def _windows_account_name(sid: bytes) -> str:
         try:
             name = ctypes.create_unicode_buffer(256)
@@ -591,8 +677,11 @@ if sys.platform == "win32":
 
     def _sid_string(sid: ctypes.c_void_p) -> str:
         string = wintypes.LPWSTR()
-        if not _advapi32.ConvertSidToStringSidW(sid, ctypes.byref(string)):
-            raise PrivatePathError("private_path_acl_unavailable")
+        converted, error = _ask(
+            _advapi32.ConvertSidToStringSidW, sid, ctypes.byref(string)
+        )
+        if not converted:
+            raise PrivatePathError("private_path_acl_unavailable", windows_error=error)
         try:
             return string.value
         finally:
@@ -600,20 +689,31 @@ if sys.platform == "win32":
 
     def _current_sid_string() -> str:
         token = wintypes.HANDLE()
-        if not _advapi32.OpenProcessToken(
-            _kernel32.GetCurrentProcess(), _TOKEN_QUERY, ctypes.byref(token)
-        ):
-            raise PrivatePathError("private_path_acl_unavailable")
+        opened, error = _ask(
+            _advapi32.OpenProcessToken,
+            _kernel32.GetCurrentProcess(), _TOKEN_QUERY, ctypes.byref(token),
+        )
+        if not opened:
+            raise PrivatePathError("private_path_acl_unavailable", windows_error=error)
         try:
             size = wintypes.DWORD()
-            _advapi32.GetTokenInformation(token, _TOKEN_USER, None, 0, ctypes.byref(size))
+            # This one fails on purpose: it only says how much room is needed.
+            answered, error = _ask(
+                _advapi32.GetTokenInformation,
+                token, _TOKEN_USER, None, 0, ctypes.byref(size),
+            )
             if size.value == 0:
-                raise PrivatePathError("private_path_acl_unavailable")
+                raise PrivatePathError(
+                    "private_path_acl_unavailable",
+                    windows_error=None if answered else error,
+                )
             buffer = ctypes.create_string_buffer(size.value)
-            if not _advapi32.GetTokenInformation(
-                token, _TOKEN_USER, buffer, size.value, ctypes.byref(size)
-            ):
-                raise PrivatePathError("private_path_acl_unavailable")
+            answered, error = _ask(
+                _advapi32.GetTokenInformation,
+                token, _TOKEN_USER, buffer, size.value, ctypes.byref(size),
+            )
+            if not answered:
+                raise PrivatePathError("private_path_acl_unavailable", windows_error=error)
             sid = ctypes.cast(
                 ctypes.cast(buffer, ctypes.POINTER(_TOKEN_USER_STRUCT)).contents.User.Sid,
                 ctypes.c_void_p,
@@ -640,9 +740,9 @@ if sys.platform == "win32":
 
     def _parent_security(parent: Path) -> tuple[bytes, list[tuple[int, int, int, bytes]]]:
         """The owner and the permission entries of a parent folder."""
-        attributes = _kernel32.GetFileAttributesW(str(parent))
+        attributes, error = _ask(_kernel32.GetFileAttributesW, str(parent))
         if attributes == 0xFFFFFFFF:
-            raise PrivatePathError("private_path_acl_unavailable")
+            raise PrivatePathError("private_path_acl_unavailable", windows_error=error)
         if attributes & _FILE_ATTRIBUTE_REPARSE_POINT:
             raise PrivatePathError("private_path_reparse")
         owner = ctypes.c_void_p()
@@ -657,11 +757,13 @@ if sys.platform == "win32":
         if status != 0 or not owner or not dacl or not descriptor:
             if descriptor:
                 _kernel32.LocalFree(descriptor)
-            raise PrivatePathError("private_path_acl_unavailable")
+            # This call returns its error instead of setting it.
+            raise PrivatePathError("private_path_acl_unavailable", windows_error=status)
         try:
             present = wintypes.BOOL()
             defaulted = wintypes.BOOL()
             acl = ctypes.c_void_p()
+            # A failure here counts as unsafe whatever its error: it is not passed on.
             if not _advapi32.GetSecurityDescriptorDacl(
                 descriptor, ctypes.byref(present), ctypes.byref(acl),
                 ctypes.byref(defaulted),
@@ -674,10 +776,10 @@ if sys.platform == "win32":
     def _volume_query(root: Path) -> tuple[bool, int]:
         """Ask Windows for the volume mounted at ``root``: found, and the error if not."""
         name = ctypes.create_unicode_buffer(64)
-        ctypes.set_last_error(0)
-        if _kernel32.GetVolumeNameForVolumeMountPointW(str(root), name, 64):
-            return True, 0
-        return False, ctypes.get_last_error()
+        found, error = _ask(
+            _kernel32.GetVolumeNameForVolumeMountPointW, str(root), name, 64
+        )
+        return (True, 0) if found else (False, error)
 
     def _is_volume_root(root: Path) -> bool:
         """Whether Windows has a volume mounted at ``root``."""
@@ -688,8 +790,11 @@ if sys.platform == "win32":
 
     def _windows_handle_info(handle) -> _BY_HANDLE_FILE_INFORMATION:
         info = _BY_HANDLE_FILE_INFORMATION()
-        if not _kernel32.GetFileInformationByHandle(handle, ctypes.byref(info)):
-            raise PrivatePathError("private_path_acl_unavailable")
+        answered, error = _ask(
+            _kernel32.GetFileInformationByHandle, handle, ctypes.byref(info)
+        )
+        if not answered:
+            raise PrivatePathError("private_path_acl_unavailable", windows_error=error)
         return info
 
     def _windows_handle_identity(handle) -> tuple[int, int]:
@@ -701,11 +806,16 @@ if sys.platform == "win32":
 
     def _windows_delete_pending(handle) -> bool:
         standard = _FILE_STANDARD_INFO()
-        if not _kernel32.GetFileInformationByHandleEx(
-            handle, 1, ctypes.byref(standard), ctypes.sizeof(standard)
-        ):
-            return False
+        answered, error = _ask(
+            _kernel32.GetFileInformationByHandleEx,
+            handle, 1, ctypes.byref(standard), ctypes.sizeof(standard),
+        )
+        if not answered:
+            raise PrivatePathError("private_path_acl_unavailable", windows_error=error)
         return bool(standard.DeletePending)
+
+    def _windows_unlinked(handle) -> bool:
+        return _windows_handle_info(handle).nNumberOfLinks == 0
 
     def _windows_private_handle(handle, *, directory: bool) -> None:
         info = _windows_handle_info(handle)
@@ -714,9 +824,13 @@ if sys.platform == "win32":
         if bool(info.dwFileAttributes & _FILE_ATTRIBUTE_DIRECTORY) != directory:
             raise PrivatePathError("private_path_type")
         if not directory and info.nNumberOfLinks == 0:
-            if _windows_delete_pending(handle):
-                raise PrivatePathError("private_path_type")
-            raise PrivatePathError("private_path_acl_unsafe")
+            # Unsafe either way; the question only picks the category.
+            pending = False
+            with suppress(PrivatePathError):
+                pending = _windows_delete_pending(handle)
+            raise PrivatePathError(
+                "private_path_type" if pending else "private_path_acl_unsafe"
+            )
         if not directory and info.nNumberOfLinks != 1:
             raise PrivatePathError("private_path_acl_unsafe")
         owner = ctypes.c_void_p()
@@ -731,22 +845,26 @@ if sys.platform == "win32":
         if status != 0 or not owner or not dacl or not descriptor:
             if descriptor:
                 _kernel32.LocalFree(descriptor)
-            raise PrivatePathError("private_path_acl_unavailable")
+            # This call returns its error instead of setting it.
+            raise PrivatePathError("private_path_acl_unavailable", windows_error=status)
         try:
             owner_sid = _sid_at(owner)
             if owner_sid != _current_sid():
                 raise PrivatePathError("private_path_owner_mismatch")
             control = wintypes.WORD()
             revision = wintypes.DWORD()
-            if not _advapi32.GetSecurityDescriptorControl(
-                descriptor, ctypes.byref(control), ctypes.byref(revision)
-            ):
-                raise PrivatePathError("private_path_acl_unavailable")
+            answered, error = _ask(
+                _advapi32.GetSecurityDescriptorControl,
+                descriptor, ctypes.byref(control), ctypes.byref(revision),
+            )
+            if not answered:
+                raise PrivatePathError("private_path_acl_unavailable", windows_error=error)
             if directory and not control.value & _SE_DACL_PROTECTED:
                 raise PrivatePathError("private_path_acl_unsafe")
             present = wintypes.BOOL()
             defaulted = wintypes.BOOL()
             acl = ctypes.c_void_p()
+            # A failure here counts as unsafe whatever its error: it is not passed on.
             if not _advapi32.GetSecurityDescriptorDacl(
                 descriptor, ctypes.byref(present), ctypes.byref(acl),
                 ctypes.byref(defaulted),
@@ -773,12 +891,13 @@ if sys.platform == "win32":
         flags = _FILE_FLAG_OPEN_REPARSE_POINT
         if directory:
             flags |= _FILE_FLAG_BACKUP_SEMANTICS
-        handle = _kernel32.CreateFileW(
+        handle, error = _ask(
+            _kernel32.CreateFileW,
             str(path), _GENERIC_READ, _FILE_SHARE_ALL, None, _OPEN_EXISTING,
             flags, None,
         )
         if handle == _INVALID_HANDLE_VALUE:
-            raise PrivatePathError("private_path_type")
+            raise PrivatePathError("private_path_type", windows_error=error)
         try:
             _windows_private_handle(handle, directory=directory)
         finally:
@@ -786,27 +905,23 @@ if sys.platform == "win32":
 
     def _windows_open_sidecar(path: Path):
         """Open a sidecar for inspection; return the handle and the last error."""
-        handle = _kernel32.CreateFileW(
+        handle, error = _ask(
+            _kernel32.CreateFileW,
             str(path), _GENERIC_READ, _FILE_SHARE_ALL, None, _OPEN_EXISTING,
             _FILE_FLAG_OPEN_REPARSE_POINT, None,
         )
-        error = ctypes.get_last_error() if handle == _INVALID_HANDLE_VALUE else 0
-        return handle, error
+        return handle, error if handle == _INVALID_HANDLE_VALUE else 0
 
     def _windows_sidecar_private(path: Path) -> bool:
         handle = _open_sidecar(path, _windows_open_sidecar, _INVALID_HANDLE_VALUE)
         if handle is _SIDECAR_ABSENT:
             return False
         try:
-            try:
-                _windows_private_handle(handle, directory=False)
-            except PrivatePathError:
-                if _windows_delete_pending(handle):
-                    return False
-                if _windows_handle_info(handle).nNumberOfLinks == 0:
-                    return False
-                raise
-            return True
+            return _sidecar_passes(
+                lambda: _windows_private_handle(handle, directory=False),
+                lambda: _windows_delete_pending(handle),
+                lambda: _windows_unlinked(handle),
+            )
         finally:
             _kernel32.CloseHandle(handle)
 
@@ -910,13 +1025,14 @@ if sys.platform == "win32":
     def open_windows_parent(path: str | Path) -> WindowsPrivateParent:
         target = Path(path)
         _windows_ancestry(target)
-        handle = _kernel32.CreateFileW(
+        handle, error = _ask(
+            _kernel32.CreateFileW,
             str(target), _GENERIC_READ, _FILE_SHARE_ALL & ~0x4, None,
             _OPEN_EXISTING,
             _FILE_FLAG_BACKUP_SEMANTICS | _FILE_FLAG_OPEN_REPARSE_POINT, None,
         )
         if handle == _INVALID_HANDLE_VALUE:
-            raise PrivatePathError("private_path_type")
+            raise PrivatePathError("private_path_type", windows_error=error)
         try:
             _windows_private_handle(handle, directory=True)
             identity = _windows_handle_identity(handle)
@@ -932,13 +1048,14 @@ if sys.platform == "win32":
         path: str | Path, expected_identity: tuple[int, int]
     ) -> WindowsPublishFile:
         target = Path(path)
-        handle = _kernel32.CreateFileW(
+        handle, error = _ask(
+            _kernel32.CreateFileW,
             str(target), _GENERIC_READ | 0x40000000 | _DELETE,
             _FILE_SHARE_ALL & ~0x4, None, _OPEN_EXISTING,
             _FILE_FLAG_OPEN_REPARSE_POINT, None,
         )
         if handle == _INVALID_HANDLE_VALUE:
-            raise PrivatePathError("private_path_identity_changed")
+            raise PrivatePathError("private_path_identity_changed", windows_error=error)
         try:
             _windows_private_handle(handle, directory=False)
             identity = _windows_handle_identity(handle)
@@ -966,33 +1083,39 @@ if sys.platform == "win32":
             if create:
                 sddl = f"D:P(A;OICI;FA;;;{_current_sid_string()})"
                 descriptor = ctypes.c_void_p()
-                if not _advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                    sddl, 1, ctypes.byref(descriptor), None
-                ):
-                    raise PrivatePathError("private_path_acl_unavailable")
+                converted, error = _ask(
+                    _advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW,
+                    sddl, 1, ctypes.byref(descriptor), None,
+                )
+                if not converted:
+                    raise PrivatePathError("private_path_acl_unavailable", windows_error=error)
                 try:
                     attributes = _SECURITY_ATTRIBUTES(
                         ctypes.sizeof(_SECURITY_ATTRIBUTES), descriptor, False
                     )
-                    handle = _kernel32.CreateFileW(
+                    handle, error = _ask(
+                        _kernel32.CreateFileW,
                         str(path), _GENERIC_READ | 0x40000000, _FILE_SHARE_ALL & ~0x4,
                         ctypes.byref(attributes), 1, _FILE_FLAG_OPEN_REPARSE_POINT, None,
                     )
                 finally:
                     _kernel32.LocalFree(descriptor)
                 if handle == _INVALID_HANDLE_VALUE:
-                    if ctypes.get_last_error() in (_ERROR_FILE_EXISTS, _ERROR_ALREADY_EXISTS):
+                    if error in (_ERROR_FILE_EXISTS, _ERROR_ALREADY_EXISTS):
                         raise PrivatePathError("private_path_identity_changed")
-                    raise PrivatePathError("private_path_type")
+                    raise PrivatePathError("private_path_type", windows_error=error)
             else:
-                handle = _kernel32.CreateFileW(
+                handle, error = _ask(
+                    _kernel32.CreateFileW,
                     str(path), _GENERIC_READ | 0x40000000, _FILE_SHARE_ALL & ~0x4,
                     None, _OPEN_EXISTING, _FILE_FLAG_OPEN_REPARSE_POINT, None,
                 )
                 if handle == _INVALID_HANDLE_VALUE:
                     if self._expected_identity is not None:
-                        raise PrivatePathError("private_path_identity_changed")
-                    raise PrivatePathError("private_path_type")
+                        raise PrivatePathError(
+                            "private_path_identity_changed", windows_error=error
+                        )
+                    raise PrivatePathError("private_path_type", windows_error=error)
             try:
                 _windows_private_handle(handle, directory=False)
                 identity = _windows_handle_identity(handle)
@@ -1009,12 +1132,13 @@ if sys.platform == "win32":
     def private_identity(path: str | Path) -> tuple[int, int]:
         target = Path(path)
         flags = _FILE_FLAG_OPEN_REPARSE_POINT | _FILE_FLAG_BACKUP_SEMANTICS
-        handle = _kernel32.CreateFileW(
+        handle, error = _ask(
+            _kernel32.CreateFileW,
             str(target), _GENERIC_READ, _FILE_SHARE_ALL, None, _OPEN_EXISTING,
             flags, None,
         )
         if handle == _INVALID_HANDLE_VALUE:
-            raise PrivatePathError("private_path_type")
+            raise PrivatePathError("private_path_type", windows_error=error)
         try:
             return _windows_handle_identity(handle)
         finally:
@@ -1024,16 +1148,21 @@ if sys.platform == "win32":
         _windows_ancestry(path)
         sddl = f"D:P(A;OICI;FA;;;{_current_sid_string()})"
         descriptor = ctypes.c_void_p()
-        if not _advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl, 1, ctypes.byref(descriptor), None
-        ):
-            raise PrivatePathError("private_path_acl_unavailable")
+        converted, error = _ask(
+            _advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW,
+            sddl, 1, ctypes.byref(descriptor), None,
+        )
+        if not converted:
+            raise PrivatePathError("private_path_acl_unavailable", windows_error=error)
         try:
             attributes = _SECURITY_ATTRIBUTES(
                 ctypes.sizeof(_SECURITY_ATTRIBUTES), descriptor, False
             )
-            if not _kernel32.CreateDirectoryW(str(path), ctypes.byref(attributes)):
-                raise PrivatePathError("private_path_type")
+            created, error = _ask(
+                _kernel32.CreateDirectoryW, str(path), ctypes.byref(attributes)
+            )
+            if not created:
+                raise PrivatePathError("private_path_type", windows_error=error)
         finally:
             _kernel32.LocalFree(descriptor)
         _windows_private(path, directory=True)
@@ -1117,8 +1246,11 @@ def verify_private_tree(path: str | Path) -> Path:
     root = require_private(path)
     try:
         children = list(root.iterdir())
-    except OSError:
-        raise PrivatePathError("private_path_acl_unavailable") from None
+    except OSError as failure:
+        raise PrivatePathError(
+            "private_path_acl_unavailable",
+            windows_error=getattr(failure, "winerror", None),
+        ) from None
     for child in children:
         if child.is_symlink():
             raise PrivatePathError("private_path_reparse")

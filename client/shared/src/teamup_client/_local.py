@@ -318,9 +318,11 @@ def endpoint_in_use(path):
 
     The operating system does not report the holder of this kind of lock, so
     the function asks for the lock shared and without waiting, and gives it
-    back at once. Call it only while no Client can start on ``path``, as when
-    its profile does not exist: a Client must read its profile before it asks
-    for the lock, and one that asked in that instant would be refused.
+    back at once. A Client that asked for the lock in that instant would be
+    refused, so call this only where none is expected to start, as when its
+    profile does not exist. The answer is about this moment only: a Client that
+    read its profile just before the file was deleted, and has not asked for
+    the lock yet, is reported as not in use and can still start.
     """
     try:
         private_directory(path.parent)

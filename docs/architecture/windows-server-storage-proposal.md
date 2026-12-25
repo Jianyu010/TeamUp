@@ -382,6 +382,33 @@ refused afterwards fails storage closed as `private_path_type`. Any other
 failure to open is not retried. This fail-closed behavior is an accepted NTFS
 assumption, not a recovery guarantee.
 
+Only a definite "not found" from Windows, `ERROR_FILE_NOT_FOUND` (2) or
+`ERROR_PATH_NOT_FOUND` (3), when the sidecar is opened or its name is looked
+up, means that a sidecar is absent
+([#819](https://github.com/Jianyu010/TeamUp/issues/819)). Any other error
+leaves it present, and it is refused. When an opened sidecar fails its check,
+Windows is asked whether the file is being deleted, and only a yes makes it
+absent. If that question fails too, the refusal stands.
+
+**Unsafe or unanswered.** A refusal also says which of two kinds it is, in the
+boolean `PrivatePathError.unanswered`
+([#809](https://github.com/Jianyu010/TeamUp/issues/809)). It is decided where
+the Windows call fails, by the error number of that call, and it is true only
+for these errors, which say that Windows lacked the resources to answer:
+
+| Resource | Errors |
+| --- | --- |
+| Memory | `ERROR_NOT_ENOUGH_MEMORY` (8), `ERROR_OUTOFMEMORY` (14), `ERROR_COMMITMENT_LIMIT` (1455) |
+| System resources | `ERROR_NO_SYSTEM_RESOURCES` (1450), `ERROR_NONPAGED_SYSTEM_RESOURCES` (1451), `ERROR_PAGED_SYSTEM_RESOURCES` (1452) |
+| Quota | `ERROR_WORKING_SET_QUOTA` (1453), `ERROR_PAGEFILE_QUOTA` (1454), `ERROR_NOT_ENOUGH_QUOTA` (1816) |
+
+Every other refusal is unsafe: access denied, a missing file or folder, an
+error that is not listed, a failure without an error number, and an answer that
+breaks a rule. When two questions about one sidecar fail, the unsafe one
+counts. The kind is independent of the category, which does not change, and it
+carries no path, account or error number. Both kinds refuse alike: an
+unanswered check is never a pass, and it too stays final until restart.
+
 ### Held connection while serving
 
 This applies on every platform. SQLite checkpoints and deletes the WAL when the

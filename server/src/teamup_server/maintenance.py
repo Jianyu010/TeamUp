@@ -2,15 +2,59 @@
 
 import logging
 from collections.abc import Callable
+from contextlib import suppress
 from datetime import timedelta
+from queue import Empty, SimpleQueue
 from threading import Event, Thread
-from typing import Self
+from time import monotonic
+from typing import Literal, Self
 
 _LOGGER = logging.getLogger(__name__)
 MAINTENANCE_CADENCE = timedelta(seconds=15)
 _STOP_TIMEOUT = timedelta(seconds=5)
+_SLOW_PASS_SECONDS = 10.0  # Fixed by docs/modules/server-health.md.
 
 MaintenancePass = Callable[[], bool]
+# What the maintenance thread tells the watcher, with its monotonic time.
+_Event = tuple[Literal["started", "finished", "failed", "closed"], float]
+
+
+def _warn(message: str, *args: object) -> None:
+    with suppress(Exception):  # A log handler that raises must not end the watcher.
+        _LOGGER.warning(message, *args)
+
+
+def _watch(name: str, events: SimpleQueue[_Event]) -> None:
+    """Report passes that run for long, while they run and when they end.
+
+    The maintenance thread only ever puts events in the queue, which never blocks
+    it. This thread does all the waiting and logging, and ends on "closed".
+    """
+    started: float | None = None
+    due = _SLOW_PASS_SECONDS  # Above the limit once this pass was reported.
+    while True:
+        try:
+            event, at = events.get(
+                timeout=None if started is None else max(0.0, started + due - monotonic())
+            )
+        except Empty:
+            assert started is not None  # Only a running pass sets a timeout.
+            elapsed = monotonic() - started
+            if elapsed >= due:
+                _warn("Maintenance pass %s is still running after %.0f s", name, elapsed)
+                while due <= elapsed:
+                    due *= 2
+            continue
+        if event == "closed":
+            return
+        if event == "started":
+            started, due = at, _SLOW_PASS_SECONDS
+            continue
+        # The end may be stamped just under the limit and still arrive after the report.
+        reported = due > _SLOW_PASS_SECONDS
+        if started is not None and (reported or at - started >= _SLOW_PASS_SECONDS):
+            _warn("Maintenance pass %s %s after %.0f s", name, event, at - started)
+        started = None
 
 
 class Maintenance:
@@ -21,6 +65,9 @@ class Maintenance:
     the cadence only spaces idle checks, and stopping wakes the thread
     immediately. The component owns no business state and no SQLite: the
     scheduled callable is the owner's published maintenance entry.
+
+    A second daemon thread reports slow passes (docs/modules/server-health.md).
+    It ends with the maintenance loop, and stopping does not wait for it.
     """
 
     def __init__(self, pass_due: MaintenancePass, cadence: timedelta):
@@ -35,9 +82,24 @@ class Maintenance:
         if self._worker is not None:
             raise RuntimeError("Maintenance already started")
         self._stopping.clear()
-        worker = Thread(target=self._run, name="teamup-maintenance", daemon=True)
+        events: SimpleQueue[_Event] = SimpleQueue()
+        worker = Thread(
+            target=self._run, args=(events,), name="teamup-maintenance", daemon=True
+        )
+        # The function's name, never its owner or arguments, which could hold data.
+        name = getattr(self._pass_due, "__name__", type(self._pass_due).__name__)
+        watcher = Thread(
+            target=_watch, args=(name, events), name="teamup-maintenance-watch", daemon=True
+        )
+        # The watcher first, so that a failed start leaves no maintenance running.
+        watcher.start()
+        try:
+            worker.start()
+        except BaseException:
+            self._stopping.set()
+            events.put(("closed", monotonic()))
+            raise
         self._worker = worker
-        worker.start()
 
     def stop(self) -> None:
         self._stopping.set()
@@ -52,13 +114,26 @@ class Maintenance:
     def __exit__(self, *_: object) -> None:
         self.stop()
 
-    def _run(self) -> None:
-        while not self._stopping.is_set():
+    def _run(self, events: SimpleQueue[_Event]) -> None:
+        try:
+            while not self._stopping.is_set():
+                if self._run_pass(events) and not self._stopping.is_set():
+                    continue
+                self._stopping.wait(self._cadence)
+        finally:
+            events.put(("closed", monotonic()))
+
+    def _run_pass(self, events: SimpleQueue[_Event]) -> bool:
+        outcome: Literal["finished", "failed"] = "failed"
+        events.put(("started", monotonic()))
+        try:
             try:
                 more_due = self._pass_due()
-            except Exception:
+                outcome = "finished"
+            finally:
+                events.put((outcome, monotonic()))
+        except Exception:
+            with suppress(Exception):  # Nor may it end the maintenance loop.
                 _LOGGER.exception("A retention maintenance pass failed")
-                more_due = False
-            if more_due and not self._stopping.is_set():
-                continue
-            self._stopping.wait(self._cadence)
+            return False
+        return more_due
