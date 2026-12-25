@@ -440,6 +440,26 @@ def test_an_existing_database_gains_the_indexes_after_the_start(world) -> None:
     assert _index_pages(world.path) == pages
 
 
+def test_indexes_that_an_operator_already_created_are_kept(world) -> None:
+    """Production got them by hand, on an older Server, with these names and columns."""
+    _without_indexes(world)
+    with closing(sqlite3.connect(world.path)) as connection:
+        for index in (
+            "inbox_events_by_message ON inbox_events (message_id)",
+            "room_activity_by_message ON room_activity (message_id)",
+            "task_retries_by_task ON task_retries (task_id)",
+        ):
+            connection.execute(f"CREATE INDEX IF NOT EXISTS {index}")
+    pages = _index_pages(world.path)
+    assert set(pages) == _INDEXES
+    svc = _Service(world.path, world.clock)
+    svc.writes.clear()
+    svc.sweep_private_rooms()
+    assert len(svc.writes) == 3  # The lifecycle step and one batch for each closed room.
+    assert _index_pages(world.path) == pages
+    assert _purged(world.path, world.room)
+
+
 def test_an_interrupted_build_is_repeated(world) -> None:
     _without_indexes(world)
     svc = _Service(world.path, world.clock)
