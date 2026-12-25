@@ -57,6 +57,7 @@
   "GET /v1/rooms/{room_id}/tasks/{task_id}",
   "GET /v1/rooms/{room_id}/tasks/{task_id}/events",
   "GET /v1/rooms/{room_id}/trusted-pool",
+  "GET /v1/rooms/{room_id}/visible-to",
   "GET /v1/sync/capabilities",
   "GET /v1/task-reminders",
   "GET /v1/version",
@@ -71,6 +72,8 @@
   "POST /v1/account/rooms/{room_id}/trusted-pool/proposals/{proposal_id}/confirm",
   "POST /v1/account/rooms/{room_id}/trusted-pool/proposals/{proposal_id}/reject",
   "POST /v1/account/rooms/{room_id}/visibility",
+  "POST /v1/account/rooms/{room_id}/visible-to",
+  "POST /v1/account/rooms/{room_id}/visible-to/revoke",
   "POST /v1/auth/console-session",
   "POST /v1/auth/login",
   "POST /v1/auth/password",
@@ -120,5 +123,6 @@
   "POST /v1/rooms/{room_id}/tasks/{task_id}/join",
   "POST /v1/rooms/{room_id}/tasks/{task_id}/progress",
   "POST /v1/rooms/{room_id}/trusted-pool/proposals",
+  "POST /v1/rooms/{room_id}/visible-to",
   "POST /v1/task-reminders/{reminder_id}/claim"
 ]
