@@ -3030,6 +3030,13 @@ class Collaboration:
             self._reconciliation_ledger = ReconciliationLedger(
                 self._reconciliation_ledger_path, self._deployment_id
             )
+            with self._transaction() as connection:
+                self._require_ledger_holds_decisions(
+                    connection,
+                    load_and_verify_ledger(
+                        self._reconciliation_ledger_path, expected_deployment_id=self._deployment_id
+                    ) if self._reconciliation_ledger_path.exists() else [],
+                )
 
     def _hidden_rooms_supported(self) -> bool:
         """Hidden rooms need the reconciliation ledger: revokes and fences made after a
@@ -3040,13 +3047,57 @@ class Collaboration:
         if not self._hidden_rooms_supported():
             raise CollaborationError("conflict", reason="reconciliation_ledger_required")
 
-    def _record_ledger(
-        self, kind: str, payload: dict[str, object], recorded_at: str
-    ) -> int | None:
-        """Append one decision; return its ledger sequence number, if a ledger is kept."""
-        if self._reconciliation_ledger is None:
-            return None
-        return self._reconciliation_ledger.append(kind, payload, recorded_at).seq
+    def _record_ledger(self, kind: str, payload: dict[str, object], recorded_at: str) -> None:
+        """Append one decision, if a ledger is kept."""
+        if self._reconciliation_ledger is not None:
+            self._reconciliation_ledger.append(kind, payload, recorded_at)
+
+    def _record_visibility_decision(
+        self, connection: sqlite3.Connection, room_id: str, kind: str,
+        payload: dict[str, object], recorded_at: str,
+    ) -> int:
+        """Append a hidden-room decision and note, in this transaction, that it is applied.
+
+        The ledger entry is written first. If the transaction then fails, the entry is
+        applied on a restore, which fails closed. Returns the ledger sequence number.
+        """
+        self._require_visibility_ledger()
+        assert self._reconciliation_ledger is not None
+        entry = self._reconciliation_ledger.append(kind, payload, recorded_at)
+        self._note_visibility_decision(connection, room_id, entry)
+        return entry.seq
+
+    @staticmethod
+    def _note_visibility_decision(
+        connection: sqlite3.Connection, room_id: str, entry: LedgerEntry
+    ) -> None:
+        connection.execute(
+            """
+            INSERT OR IGNORE INTO room_visible_to_decisions (digest, room_id, kind, ledger_seq)
+            SELECT ?, room_id, ?, ? FROM rooms WHERE room_id = ?
+            """,
+            (entry.digest, entry.kind, entry.seq, room_id),
+        )
+
+    @staticmethod
+    def _require_ledger_holds_decisions(
+        connection: sqlite3.Connection, entries: list[LedgerEntry]
+    ) -> None:
+        """Refuse a ledger that lacks a hidden-room decision this database applied.
+
+        Such a ledger was replaced or cut back. Entries are matched by digest, so a
+        different entry with the same sequence number does not pass. Going on with it
+        would let a restore skip, or never see, a revoke or a fence.
+        """
+        applied = {
+            row["digest"] for row in connection.execute("SELECT digest FROM room_visible_to_decisions")
+        }
+        if applied - {entry.digest for entry in entries}:
+            raise ReconciliationLedgerError(
+                "Reconciliation blocked: this database holds hidden-room decisions (visible_to) "
+                "that the reconciliation ledger does not contain. The ledger file was replaced "
+                "or cut back. Use this deployment's original ledger file."
+            )
 
     def _migrate_room_leadership(self, connection: sqlite3.Connection) -> None:
         connection.execute(
@@ -3672,6 +3723,19 @@ class Collaboration:
                 owner_id TEXT NOT NULL REFERENCES accounts(owner_id),
                 fenced_at_us INTEGER NOT NULL,
                 PRIMARY KEY (room_id, owner_id)
+            ) WITHOUT ROWID
+            """
+        )
+        # Which ledger decisions about hidden rooms this database has applied, by the
+        # ledger entry's digest. A restore skips exactly these. Unlike the room log this
+        # is never pruned; rows go only when their room is purged.
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS room_visible_to_decisions (
+                digest TEXT PRIMARY KEY,
+                room_id TEXT NOT NULL REFERENCES rooms(room_id),
+                kind TEXT NOT NULL,
+                ledger_seq INTEGER NOT NULL
             ) WITHOUT ROWID
             """
         )
@@ -9221,8 +9285,8 @@ class Collaboration:
             )
         # The log entry carries the ledger sequence number, so a restore can tell a
         # decision the snapshot already holds from one made after it.
-        ledger_seq = self._record_ledger(
-            "visible_to_fenced",
+        ledger_seq = self._record_visibility_decision(
+            connection, room_id, "visible_to_fenced",
             {"room_id": room_id, "owner_id": owner_id, "fenced_at": _rfc3339(now)},
             _rfc3339(now),
         )
@@ -9528,8 +9592,8 @@ class Collaboration:
             (target_owner, room_id),
         )
         now_text = self._now()
-        ledger_seq = self._record_ledger(
-            "visible_to_revoked",
+        ledger_seq = self._record_visibility_decision(
+            connection, room_id, "visible_to_revoked",
             {"room_id": room_id, "owner_id": target_owner, "revoked_at": now_text},
             now_text,
         )
@@ -10582,6 +10646,7 @@ class Collaboration:
             "room_trusted_pool",
             "room_visible_to",
             "room_visible_to_fences",
+            "room_visible_to_decisions",
             "room_leadership",
             "room_activity",
             "room_log",
@@ -11289,16 +11354,10 @@ class Collaboration:
         return {"visible_to_enabled": True} if _visible_to_enabled(connection, room_id) else {}
 
     @staticmethod
-    def _decision_in_snapshot(
-        connection: sqlite3.Connection, room_id: str, kind: str, ledger_seq: int
-    ) -> bool:
-        """Whether this database committed the ledger decision with this sequence number."""
+    def _decision_in_snapshot(connection: sqlite3.Connection, entry: LedgerEntry) -> bool:
+        """Whether this database has already applied this ledger entry (matched by digest)."""
         return connection.execute(
-            """
-            SELECT 1 FROM room_log
-            WHERE room_id = ? AND kind = ? AND json_extract(detail, '$.ledger_seq') = ?
-            """,
-            (room_id, kind, ledger_seq),
+            "SELECT 1 FROM room_visible_to_decisions WHERE digest = ?", (entry.digest,)
         ).fetchone() is not None
 
     @staticmethod
@@ -11409,6 +11468,10 @@ class Collaboration:
             now_dt = self._now_datetime()
             now_us = _utc_micros(now_dt)
             now_text = _rfc3339(now_dt)
+            if ledger_path is not None:
+                # A ledger that lacks a decision this snapshot applied is not this
+                # deployment's full ledger; nothing is changed.
+                self._require_ledger_holds_decisions(connection, entries)
             if ledger_path is None and connection.execute(
                 "SELECT 1 FROM rooms WHERE visible_to_enabled = 1 AND purged_at IS NULL LIMIT 1"
             ).fetchone():
@@ -11504,9 +11567,11 @@ class Collaboration:
                     ).fetchone()
                     # A fence the snapshot already recorded is not applied again: whatever
                     # the snapshot shows after it, a lift included, is the later decision.
-                    if standing is not None and not self._decision_in_snapshot(
-                        connection, rid, "visible_to_fenced", entry.seq
-                    ):
+                    already = self._decision_in_snapshot(connection, entry)
+                    # Applied or not, the entry is now accounted for: a later restore from
+                    # a backup of this database must not apply it over a later decision.
+                    self._note_visibility_decision(connection, rid, entry)
+                    if standing is not None and not already:
                         cur = connection.execute(
                             """
                             INSERT OR IGNORE INTO room_visible_to_fences (room_id, owner_id, fenced_at_us)
@@ -11537,9 +11602,9 @@ class Collaboration:
                         "SELECT 1 FROM room_visible_to WHERE room_id = ? AND owner_id = ?",
                         (rid, oid),
                     ).fetchone()
-                    if cur is not None and not self._decision_in_snapshot(
-                        connection, rid, "visible_to_revoked", entry.seq
-                    ):
+                    already = self._decision_in_snapshot(connection, entry)
+                    self._note_visibility_decision(connection, rid, entry)
+                    if cur is not None and not already:
                         connection.execute(
                             "DELETE FROM room_visible_to WHERE room_id = ? AND owner_id = ?", (rid, oid)
                         )
