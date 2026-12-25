@@ -22,10 +22,14 @@ added by hand:
 
 * a path composed at run time from a module constant or an f-string, matched with
   `removeprefix`, or matched by a regular expression that carries an identifier;
+* two or more fixed words compared by split parts (`parts[1:] == ["api", "a", "b"]`),
+  so that no `/api/a/b` string exists;
 * a path more than two segments deeper than its first word (`/api/<word>/a/b/c`);
 * an identifier route that answers 404 to the probe's identifier (a UUID) because
   it wants another format;
 * a route that is only matched when the request carries a query;
+* a route that answers 404 to the probe's body, a JSON array;
+* a route served only while the Console is signed out: both are asked signed in;
 * a route decided in a helper module rather than in `teamup_client._console`, or
   whose path is composed at run time and kept only in an object's attribute;
 * a new `/api/<word>/<id>/<action>` family that answers 404 to an unknown action
@@ -211,6 +215,8 @@ ROUTES = (
         answer={"state": "stopping"}, private_only=True,
     ),
 )
+# Any route served on every listener and Console will do; see `near_misses`.
+NEAR_MISS_ROW = next(row for row in ROUTES if not (row.private_only or row.signs_in))
 READER_CALLS = {name.partition(".")[2] for row in ROUTES for name, _, _ in row.reaches if name.startswith("reader.")}
 
 
@@ -397,8 +403,16 @@ async def discover(listeners, credentials, calls, observed, *, expected=()):
         async with limit:
             try:
                 status = (await client.post(path, json=[], headers=credentials)).status_code
-            except httpx.HTTPError:
+            except (httpx.RemoteProtocolError, httpx.ReadError):
                 status = None  # the handler raised: the path is routed, so it needs a row
+            except httpx.HTTPError as error:
+                # No connection or no answer in time says nothing about the route.
+                observed.expect(
+                    "discovery", False,
+                    f"the discovery probe POST {path} on the {name} listener failed ({type(error).__name__}), "
+                    "so it is not known whether the Console serves it",
+                )
+                return
         if status != 404:
             observed.served.setdefault(candidates[path], set()).add(name)
             routed.append((name, client, path))
@@ -429,8 +443,9 @@ async def discover(listeners, credentials, calls, observed, *, expected=()):
 def refusals(base, secret):
     """Every way a request can lack the launch credential or the exact Origin.
 
-    Each is sent for every row on every listener: the handler checks both in one
-    place today, but only driving every route shows that no route is let past it.
+    Each is sent for every row on every listener of both Consoles: the handler
+    checks both in one place today, but only driving every route shows that no
+    route is let past it.
     """
     port = int(base.rsplit(":", 1)[1])
     bearer, origin = {"Authorization": "Bearer " + secret}, {"Origin": base}
@@ -442,6 +457,37 @@ def refusals(base, secret):
         ("a foreign Origin", forbidden, {**bearer, "Origin": "https://example.com"}),
         ("another loopback port as Origin", forbidden, {**bearer, "Origin": f"http://127.0.0.1:{port ^ 1}"}),
     )
+
+
+def near_misses(base, secret):
+    """Credentials that only a looser comparison than equality would accept.
+
+    One route per listener and Console is enough for these. The comparison is one
+    function for each header (`_origin_allowed`, `_authorized`) that does not see
+    the route, and a route let past those functions fails `refusals` for its row.
+    """
+    bearer, origin = {"Authorization": "Bearer " + secret}, {"Origin": base}
+    unauthorized, forbidden = (401, {"state": "unauthorized"}), (403, {"state": "forbidden"})
+    return (
+        ("the right Origin plus a domain", forbidden, {**bearer, "Origin": base + ".evil.example"}),
+        ("the right Origin plus a digit", forbidden, {**bearer, "Origin": base + "0"}),
+        ("localhost as Origin", forbidden, {**bearer, "Origin": base.replace("127.0.0.1", "localhost")}),
+        ("the right bearer plus a character", unauthorized, {"Authorization": f"Bearer {secret}x", **origin}),
+    )
+
+
+async def refuse(name, client, base, secret, calls, observed):
+    """Hold every row to the launch credential and the Origin on one listener."""
+    sent = [(row, *refusal) for row in ROUTES for refusal in refusals(base, secret)]
+    sent += [(NEAR_MISS_ROW, *refusal) for refusal in near_misses(base, secret)]
+    for row, lacking, refusal, headers in sent:
+        answer = await post(client, row, headers)
+        observed.expect(
+            "credentials", answer == refusal and not calls,
+            f"POST {row.path} on the {name} listener with {lacking} answered {answer} "
+            f"and made {names(calls)}; expected {refusal} and no call",
+        )
+        calls.clear()
 
 
 def route_of(row, served):
@@ -493,15 +539,7 @@ async def drive_full_console(directory, observed):
                 await discover(listeners, credentials, calls, observed, expected=forgets)
 
                 for name, client in listeners.items():
-                    for row in ROUTES:
-                        for sent, refusal, headers in refusals(base, secret):
-                            answer = await post(client, row, headers)
-                            observed.expect(
-                                "credentials", answer == refusal and not calls,
-                                f"POST {row.path} on the {name} listener with {sent} answered {answer} "
-                                f"and made {names(calls)}; expected {refusal} and no call",
-                            )
-                            calls.clear()
+                    await refuse(name, client, base, secret, calls, observed)
 
                 for row in ROUTES:
                     if row.private_only:
@@ -538,7 +576,8 @@ async def drive_full_console(directory, observed):
 
 
 async def drive_signed_in_console(observed):
-    """The sign-in row, then every other row while the session can't be confirmed."""
+    """The sign-in row, discovery, the credential refusals, then every other row
+    while the session can't be confirmed."""
     calls = []
     reader = Reader(calls)
     signed_out = {"state": "sign_in_required", "reason": "session_revoked"}
@@ -561,6 +600,7 @@ async def drive_signed_in_console(observed):
             calls.clear()
             # A route that only an account-based Console serves is found here.
             await discover({"signed-in loopback": client}, credentials, calls, observed)
+            await refuse("signed-in loopback", client, base, secret, calls, observed)
             checked = [row for row in ROUTES if not row.private_only]
 
             reader.answer = OSError("the Server is unreachable")
@@ -604,11 +644,7 @@ def observed(tmp_path_factory):
         await drive_full_console(tmp_path_factory.mktemp("console"), result)
         await drive_signed_in_console(result)
 
-    with pytest.MonkeyPatch.context() as patch:
-        # httpcore looks for the optional `sniffio` again on every request, which is
-        # half of this file's time. Without it httpcore runs on asyncio, as here.
-        patch.setitem(sys.modules, "sniffio", None)
-        asyncio.run(scenario())
+    asyncio.run(scenario())
     return result
 
 
@@ -672,7 +708,8 @@ def test_private_only_routes_answer_404_on_the_loopback_listener(observed):
 
 def test_every_route_refuses_a_request_without_the_launch_credential_or_the_origin(observed):
     report(observed, "credentials")
-    assert observed.driven["credentials"] == 5 * len(ROUTES) * (2 if HAS_PRIVATE_LISTENER else 1)
+    listeners = 3 if HAS_PRIVATE_LISTENER else 2
+    assert observed.driven["credentials"] == listeners * (5 * len(ROUTES) + 4)
 
 
 def test_every_loopback_write_waits_for_its_own_account_session_check(observed):
