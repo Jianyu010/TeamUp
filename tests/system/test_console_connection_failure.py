@@ -111,12 +111,27 @@ def test_a_running_https_client_tells_the_three_failures_from_a_rejected_passwor
 
 def test_a_sign_in_whose_answer_trickles_in_until_the_time_limit_is_a_connection_failure(tmp_path, monkeypatch):
     # Every byte restarts the limit for one read, so only the limit of the whole sign-in ends it.
-    monkeypatch.setattr(_console, "CONSOLE_LOGIN_SECONDS", 1)
+    # That limit is reached when the listener says so, while its answer trickles in: a slow
+    # machine cannot reach it earlier.
+    monkeypatch.setattr(_console, "CONSOLE_LOGIN_SECONDS", 3600)
     finished = threading.Event()
+    limits = []
+    timeout = asyncio.timeout
+
+    def recorded(delay):
+        limit = timeout(delay)
+        if delay == 3600:
+            limits.append((asyncio.get_running_loop(), limit))
+        return limit
+
+    monkeypatch.setattr(asyncio, "timeout", recorded)
 
     def trickle(handler):
         handler.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 400\r\n\r\n")
+        [(loop, limit)] = limits
         with suppress(OSError):
+            handler.wfile.write(b" ")
+            loop.call_soon_threadsafe(lambda: limit.reschedule(loop.time()))
             while not finished.wait(0.1):
                 handler.wfile.write(b" ")
         return 503, b""

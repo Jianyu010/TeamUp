@@ -341,6 +341,28 @@ def test_only_a_wait_for_the_server_that_reaches_the_limit_is_a_connection_failu
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("destination,failed", [
+    (HTTPS, {"failure": "connection_failed"}), (SSH, {}), (SOCKET, {}), (None, {}),
+])
+def test_only_a_direct_destination_gets_a_class_at_the_time_limit(monkeypatch, destination, failed):
+    monkeypatch.setattr(_console, "CONSOLE_LOGIN_SECONDS", 0)  # Reached at the first wait.
+
+    async def never(*_arguments, **_options):
+        await asyncio.Event().wait()
+
+    upstream = _upstream.Upstream([SimpleNamespace(request=never)], None)
+
+    async def sign_in(username, password, remember_scope):
+        await upstream.login(username, password)
+
+    async def scenario():
+        session = ConsoleSession(None, sign_in, None, destination=destination)
+        assert await session.login("alice", "a password") == {"state": "unavailable", **failed}
+        assert session.destination_status() == {"destination": destination, **failed}
+
+    asyncio.run(scenario())
+
+
 def test_a_local_timeout_during_a_request_is_not_the_limit_of_the_sign_in():
     async def local_error(*_arguments, **_options):
         raise TimeoutError("a local file operation")
@@ -452,7 +474,8 @@ def test_the_newest_answer_is_kept_for_each_server():
     # Editing the profile again and again does not grow this without end.
     for number in range(10, 40):
         session._note_exchange({**other, "origin": f"https://{number}.example.com"}, number)
-    assert len(session._answered) == 8
+    # What is dropped is the oldest.
+    assert sorted(session._answered.values()) == list(range(32, 40))
 
 
 def test_a_check_that_hangs_during_an_answered_sign_in_records_nothing_when_it_fails():

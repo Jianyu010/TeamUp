@@ -1432,7 +1432,9 @@ one queue, the bridge ends a `summary` helper after 10 seconds, so that it canno
 hold up a `select` for as long as a connection test may take. On Windows (WSL2)
 the bridge can end only `wsl.exe`, which does not reliably end the helper inside
 WSL, so on macOS and Linux the helper also ends itself 10 seconds after it has
-read a `summary` request. The bridge sends at most
+read a `summary` request. On Windows (WSL2) the 10 seconds cover the helper, not
+starting WSL itself: the path translation before it, which starts WSL when it is
+not running, has its own limits. The bridge sends at most
 60,000 bytes of paths, in catalog order after the original configuration, because
 the helper refuses a request over 65,536 bytes; later entries are not offered. `summary`
 expands `~` in each path, as `create` and `setup` do, and answers null for a
