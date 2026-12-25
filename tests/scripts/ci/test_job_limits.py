@@ -255,13 +255,13 @@ def test_a_run_that_cannot_be_read_counts_and_the_others_are_kept(rows, error) -
 @pytest.mark.parametrize("code", [403, 429])
 def test_no_call_follows_once_github_refuses(rows, code) -> None:
     jobs = {0: [_job(100)], 1: _http(code), 2: [_job(200)]}
-    gh = FakeGitHub({"pr.yml": [_run(n) for n in jobs]}, jobs)
+    gh = FakeGitHub({"nightly.yml": [_run(n) for n in jobs]}, jobs)
     found = rows(gh=gh)
     assert gh.read == [0, 1]
     assert [(r.workflow, r.status, r.read, r.runs) for r in found] == [
-        ("pr.yml", "highest seen", 1, 3),
-        ("nightly.yml", "unknown limit", 0, 0),
+        ("nightly.yml", "highest seen", 1, 3),
         ("weekly.yml", "unknown limit", 0, 0),
+        ("pr.yml", "unknown limit", 0, 0),
     ]
 
 

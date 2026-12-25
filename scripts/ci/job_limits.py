@@ -24,7 +24,8 @@ from typing import Any
 from scripts.ci.gate import API, BudgetSpent, GitHub
 
 FOLDER = Path(__file__).resolve().parents[2] / ".github/workflows"
-WORKFLOWS = ("pr.yml", "nightly.yml", "weekly.yml")  # the ones that run tests
+# The ones that run tests; `pr.yml` last, so that its many runs cannot use up the time of the others.
+WORKFLOWS = ("nightly.yml", "weekly.yml", "pr.yml")
 WARN_PERCENT = 70
 DEFAULT_LIMIT = 360  # minutes; GitHub's limit for a job without `timeout-minutes`
 TITLE = "title=Job time limits"
