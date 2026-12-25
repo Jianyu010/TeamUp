@@ -7,7 +7,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
-from contextlib import closing
+from contextlib import closing, suppress
 from dataclasses import asdict, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -15,6 +15,7 @@ from tempfile import TemporaryDirectory
 import pytest
 
 from scripts.ops.server_update import host as host_module
+from scripts.ops.server_update import manual_recovery
 from scripts.ops.server_update import worker as worker_module
 from scripts.ops.server_update.host import HostFailure, UpdateConfig
 from scripts.ops.server_update.manual_recovery import ManualRecovery
@@ -22,7 +23,8 @@ from tests._env import PROCESS_START_TIMEOUT, minimal_env
 
 SUFFIXES = ("", "-wal", "-shm", "-journal")
 JOB = "6f1c7a52-5f0e-4b7e-9d55-1c1f0b8f6a01"
-STOPS = 272  # over all end states; each stop follows another change
+STOPS = 317  # over all end states; each stop follows another change
+LATE_STOPS = (192, 28)  # with a file of its own at the live path, and with a shared one
 FOREIGN_JOURNAL = b"journal of another program"
 
 
@@ -133,19 +135,46 @@ class Site:
 
     def worker(self):
         worker = worker_module.Worker(self.config, architecture="arm64")
+        self._fake(worker.host)
+        return worker
 
-        def prepare(_command, *, code, **_):
+    def _fake(self, host):
+        def prepare(command, *, code, **_):
             # The real tool needs a process of its own; the command line test uses it.
-            (self.directory / "restore.sqlite3").write_bytes(
+            Path(command[command.index("--destination") + 1]).write_bytes(
                 (self.directory / "quiesced.sqlite3").read_bytes()
             )
 
-        worker.host._run = prepare
-        worker.host.is_down = lambda: True
-        return worker
+        host._run = prepare
+        host.is_down = lambda: True
+
+    def command(self):
+        command = ManualRecovery(self.config, self.lines.append)
+        self._fake(command.host)
+        return command
 
     def recover(self, *, apply=True):
-        ManualRecovery(self.worker(), self.lines.append).run(apply=apply)
+        """Run it, and return what it printed."""
+        self.lines.clear()
+        self.command().run(apply=apply)
+        return "\n".join(self.lines)
+
+    def close(self):
+        for connection in self.open:
+            connection.close()
+
+    def write_late(self, *, hot):
+        """Another program uses the live path after a stop, and may crash."""
+        connection = sqlite3.connect(self.live)
+        connection.execute("PRAGMA journal_mode = WAL")
+        connection.execute("PRAGMA wal_autocheckpoint = 0")
+        connection.execute("CREATE TABLE IF NOT EXISTS records (value)")
+        connection.executemany("INSERT INTO records VALUES (?)", [("late",)] * 40)
+        connection.commit()
+        if hot:
+            self._keep_as_after_a_crash(connection)
+        else:
+            connection.close()
 
     def write_as_another_program(self):
         if self.mode == "journal":
@@ -159,13 +188,15 @@ class Site:
 
     def files(self):
         """Every database file and link, with its content and identity."""
-        paths = [*self.live.parent.glob("live.db*"), *self.directory.iterdir()]
-        return {path: (path.lstat().st_ino, path.read_bytes()) for path in paths}
+        paths = [*self.live.parent.glob("live.db*"), *self.directory.rglob("*")]
+        return {path: (path.lstat().st_ino, path.read_bytes()) for path in paths if path.is_file()}
 
     def sets(self):
         """The sets that hold writes, without the snapshot and its copies."""
-        mains = [self.live, self.displaced, *self.directory.glob("set-aside-*.sqlite3")]
-        return {path.name: _records(path) for path in mains if path.exists()}
+        sets = {"live": self.live, "displaced": self.displaced}
+        for aside in self.directory.glob("set-aside-*"):
+            sets[aside.name] = aside / "database.sqlite3"
+        return {name: _records(path) for name, path in sets.items() if path.exists()}
 
     def saved(self):
         return self.worker().jobs.load()
@@ -277,15 +308,15 @@ def _assert_recovered(site, state):
     others = {
         name: rows
         for name, rows in site.sets().items()
-        if name not in (site.live.name, site.displaced.name)
+        if name not in ("live", "displaced")
     }
     if state in WRITTEN_BY_ANOTHER:
-        assert list(others) == ["set-aside-1.sqlite3"]
-        aside = site.directory / "set-aside-1.sqlite3"
+        assert list(others) == ["set-aside-1"]
+        aside = site.directory / "set-aside-1" / "database.sqlite3"
         if site.mode == "journal":
             assert Path(f"{aside}-journal").read_bytes() == FOREIGN_JOURNAL
         else:
-            assert others[aside.name] == [
+            assert others["set-aside-1"] == [
                 "other" if state == "replaced" else "before", "outside",
             ]
         if state == "two sidecars":
@@ -299,11 +330,7 @@ def _assert_recovered(site, state):
     assert (job["state"], job["phase"]) == ("rollback_failed", "recovery_ready")
 
 
-
-
-def test_a_stop_after_any_change_can_be_repeated(
-    every_case, monkeypatch, failed_look
-):
+def test_a_stop_after_any_change_can_be_repeated(every_case, monkeypatch, failed_look):
     stops = {}
 
     def check(folder, mode, state):
@@ -331,12 +358,59 @@ def test_a_stop_after_any_change_can_be_repeated(
                 error.add_note(f"stop after change {step} of {total}")
                 raise
             finally:
-                for connection in site.open:
-                    connection.close()
+                site.close()
             step += 1
 
     every_case(check, count=18, mode=("wal", "journal"), state=END_STATES)
     assert sum(stops.values()) == STOPS
+
+
+def test_what_a_program_writes_after_a_stop_is_kept_apart(every_case, monkeypatch, failed_look):
+    """It writes 40 rows, and either closes cleanly or leaves a hot WAL."""
+    checked, shared = [], []
+
+    def check(folder, state, hot):
+        step, stopped = 1, True
+        while stopped:
+            (folder / str(step)).mkdir()
+            site = Site(folder / str(step))
+            try:
+                _fail_the_recovery(site, monkeypatch, failed_look, state)
+                stopped = False
+                with monkeypatch.context() as patch, suppress(Interrupted):
+                    count = _stop_at(patch, step)
+                    stopped = True
+                    site.recover()
+                    stopped = count[0] >= step
+                if site.live.exists() and site.live.samefile(site.displaced):
+                    shared.append((state, step))  # the contract says that this stays open
+                else:
+                    checked.append((state, step))
+                    site.write_late(hot=hot)
+                    site.recover()
+                    sets = site.sets()
+                    assert None not in sets.values(), sets
+                    late = [name for name, rows in sets.items() if rows.count("late") == 40]
+                    assert late, sets
+                    assert sets.pop("displaced") == ["before", "candidate"]
+                    assert sets.pop("live") == ["before", *["late"] * 40 * ("live" in late)]
+                    if state in WRITTEN_BY_ANOTHER:
+                        base = "other" if state == "replaced" else "before"
+                        assert any(rows[:2] == [base, "outside"] for rows in sets.values()), sets
+                    assert site.current.resolve() == site.previous.resolve()
+                    assert not site.guard.exists()
+            except BaseException as error:
+                error.add_note(f"stop after change {step}")
+                raise
+            finally:
+                site.close()
+            step += 1
+
+    every_case(
+        check, count=10, hot=(False, True),
+        state=(*WRITTEN_BY_ANOTHER, "failed replace", "published"),
+    )
+    assert (len(checked), len(shared)) == LATE_STOPS
 
 
 def test_a_look_at_the_state_changes_nothing(every_case, monkeypatch, failed_look):
@@ -345,22 +419,20 @@ def test_a_look_at_the_state_changes_nothing(every_case, monkeypatch, failed_loo
         _fail_the_recovery(site, monkeypatch, failed_look, state)
         before, job, guard = site.files(), site.saved(), site.guard.exists()
         with monkeypatch.context() as patch:
-            for name in ("replace", "link", "unlink", "rename"):
+            for name in ("replace", "link", "unlink", "rename", "mkdir"):
                 patch.setattr(os, name, _fail(AssertionError("changed")))
-            site.recover(apply=False)
+            output = site.recover(apply=False)
         assert (site.files(), site.saved(), site.guard.exists()) == (before, job, guard)
-        output = "\n".join(site.lines)
         assert "Nothing was changed" in output
         displaced = state not in ("failed look", "failed prepare", "failed link")
         holder = site.displaced if displaced else site.live
-        assert f"writes are in: {holder}" in output
+        assert f"writes, if it made any, are in: {holder}" in output
         assert _records(holder) == ["before", "candidate"]
         assert ("Another program wrote to" in output) == (state in WRITTEN_BY_ANOTHER)
         assert ("restored database is in place" in output) == (
             state in ("published", "failed start")
         )
-        for connection in site.open:
-            connection.close()
+        site.close()
 
     every_case(check, count=18, mode=("wal", "journal"), state=END_STATES)
 
@@ -377,15 +449,49 @@ def test_newer_writes_in_the_restored_database_are_kept(every_case, monkeypatch,
         connection.commit()
         if how == "closed":
             connection.close()
-        before, job = site.files(), site.saved()
-        for apply in (False, True):
-            with pytest.raises(ValueError, match="used after the restore"):
-                site.recover(apply=apply)
-            assert (site.files(), site.saved()) == (before, job)
+        before = site.files()
+        assert "was used. It stays as it is" in site.recover(apply=False)
+        assert "newer writes in the live database are kept" in site.recover()
+        assert site.files() == before
         assert _records(site.live) == ["before", "newer"]
+        assert _records(site.displaced) == ["before", "candidate"]
+        assert site.current.resolve() == site.previous.resolve()
+        assert not site.guard.exists()
+        assert site.saved()["phase"] == "recovery_ready"
         connection.close()
 
     every_case(check, count=4, state=("published", "failed start"), how=("open", "closed"))
+
+
+def test_a_database_that_this_job_did_not_restore_is_refused(
+    every_case, monkeypatch, failed_look
+):
+    """Either another file took its place, or an older worker left no record."""
+
+    def check(folder, state, how):
+        site = Site(folder)
+        _fail_the_recovery(site, monkeypatch, failed_look, state)
+        with closing(sqlite3.connect(site.live)) as connection, connection:
+            connection.execute("INSERT INTO records VALUES ('newer')")
+        if how == "replaced":
+            other = site.live.with_name("other.db")
+            other.write_bytes(site.live.read_bytes())
+            other.replace(site.live)
+        elif how == "no record":
+            (site.directory / "restored-file").unlink()
+        else:
+            (site.directory / "restored-file").write_text(str(site.live.stat().st_ino))
+        before, job = site.files(), site.saved()
+        for apply in (False, True):
+            with pytest.raises(ValueError, match="neither the snapshot nor the file"):
+                site.recover(apply=apply)
+            assert f"writes, if it made any, are in: {site.displaced}" in "\n".join(site.lines)
+            assert (site.files(), site.saved()) == (before, job)
+
+    every_case(
+        check, count=6, state=("published", "failed start"),
+        how=("replaced", "no record", "torn record"),
+    )
 
 
 def test_a_failed_look_is_refused_before_any_change(every_case, monkeypatch, failed_look):
@@ -407,8 +513,7 @@ def test_a_failed_look_is_refused_before_any_change(every_case, monkeypatch, fai
                 site.recover(apply=apply)
         monkeypatch.undo()
         assert (site.files(), site.saved()) == (before, job)
-        for connection in site.open:
-            connection.close()
+        site.close()
 
     every_case(
         check,
@@ -422,34 +527,92 @@ def test_a_failed_look_is_refused_before_any_change(every_case, monkeypatch, fai
     )
 
 
-def test_a_second_foreign_set_gets_an_unused_name(every_case, monkeypatch, failed_look):
-    """The command stops, and yet another program writes before it runs again."""
+def test_a_program_that_writes_while_the_command_works(every_case, monkeypatch, failed_look):
+    """It is noticed, nothing is lost, and the next run finishes."""
 
-    def check(folder, second_name_used):
+    def check(folder, moment):
         site = Site(folder)
-        _fail_the_recovery(site, monkeypatch, failed_look, "refused")
-        with monkeypatch.context() as patch, pytest.raises(Interrupted):
-            _publish_raises(patch, site, Interrupted())
-            site.recover()
-        first = site.directory / "set-aside-1.sqlite3-wal"
-        kept = first.read_bytes()
-        Path(f"{site.live}-wal").write_bytes(b"second writer")
-        in_use = site.directory / "set-aside-2.sqlite3-journal"
-        if second_name_used:
-            in_use.write_bytes(b"in use")
-        site.recover()
-        assert first.read_bytes() == kept
-        if second_name_used:
-            assert in_use.read_bytes() == b"in use"
-        aside = site.directory / f"set-aside-{3 if second_name_used else 2}.sqlite3"
-        assert aside.is_file()
-        assert Path(f"{aside}-wal").read_bytes() == b"second writer"
-        assert _records(site.live) == ["before"]
-        assert _records(site.displaced) == ["before", "candidate"]
-        for connection in site.open:
-            connection.close()
+        _fail_the_recovery(site, monkeypatch, failed_look, "replaced")
+        command = site.command()
+        written = []
 
-    every_case(check, count=2, second_name_used=(False, True))
+        def write_once():
+            if not written:
+                written.append(True)
+                site.close()
+                site.write_late(hot=False)
+
+        with monkeypatch.context() as patch:
+            if moment == "copy":
+                real_copy = manual_recovery._copy
+
+                def copy(*arguments):
+                    real_copy(*arguments)
+                    write_once()
+
+                patch.setattr(manual_recovery, "_copy", copy)
+                message = "is writing to the live database"
+            elif moment == "removal":
+                real_unlink = os.unlink
+
+                def unlink(path, **options):
+                    if path == site.live:
+                        write_once()
+                    real_unlink(path, **options)
+
+                patch.setattr(os, "unlink", unlink)
+                message = "Its file is kept as"
+            else:
+                real_restore = command.host.restore_recovery_snapshot
+
+                def restore(job):
+                    real_restore(job)
+                    write_once()
+
+                patch.setattr(command.host, "restore_recovery_snapshot", restore)
+                message = "changed during the restore"
+            with pytest.raises(ValueError, match=message):
+                command.run(apply=True)
+        site.recover()
+        databases = [
+            site.live, site.displaced, *site.directory.glob("set-aside-*/*database.sqlite3"),
+        ]
+        assert any((_records(path) or []).count("late") == 40 for path in databases)
+        assert _records(site.live)[0] == "before"
+        assert _records(site.displaced) == ["before", "candidate"]
+        assert not site.guard.exists()
+
+    every_case(check, count=3, moment=("copy", "removal", "restore"))
+
+
+def test_a_set_aside_file_is_never_changed(tmp_path, monkeypatch, failed_look):
+    """Its number is taken, and a stopped run left part of a copy."""
+    site = Site(tmp_path)
+    _fail_the_recovery(site, monkeypatch, failed_look, "refused")
+    for name in ("set-aside-1", "aside.partial"):
+        (site.directory / name).mkdir()
+        (site.directory / name / "database.sqlite3").write_bytes(b"earlier")
+    site.recover()
+    assert (site.directory / "set-aside-1" / "database.sqlite3").read_bytes() == b"earlier"
+    assert _records(site.directory / "set-aside-2" / "database.sqlite3") == ["before", "outside"]
+    assert not (site.directory / "aside.partial").exists()
+    output = site.recover(apply=False)
+    assert all(f"earlier run: {site.directory / f'set-aside-{n}'}" in output for n in (1, 2))
+    site.close()
+
+
+def test_the_displaced_set_no_longer_shares_the_live_file(tmp_path, monkeypatch, failed_look):
+    """The first change to the database files takes it out of reach of a later writer."""
+    site = Site(tmp_path)
+    _fail_the_recovery(site, monkeypatch, failed_look, "refused")
+    site._keep_as_after_a_crash(site.open.pop())
+    kept = site.displaced.read_bytes()
+    with monkeypatch.context() as patch, pytest.raises(Interrupted):
+        patch.setattr(manual_recovery.ManualRecovery, "_set_aside", _fail(Interrupted()))
+        site.recover()
+    assert not site.live.samefile(site.displaced)
+    site.write_late(hot=False)
+    assert site.displaced.read_bytes() == kept
 
 
 def test_the_writes_of_a_candidate_that_closed_cleanly(every_case, monkeypatch, failed_look):
@@ -463,19 +626,17 @@ def test_the_writes_of_a_candidate_that_closed_cleanly(every_case, monkeypatch, 
         before = site.files()
         if state == "published":
             assert _records(site.displaced) == ["before", "candidate"]
-            with pytest.raises(ValueError, match="used after the restore"):
-                site.recover()
+            assert "newer writes in the live database are kept" in site.recover()
             assert site.files() == before
         else:
-            site.recover(apply=False)
             holder = site.displaced if state == "replaced" else site.live
-            assert f"writes are in: {holder}" in "\n".join(site.lines)
+            output = site.recover(apply=False)
+            assert f"writes, if it made any, are in: {holder}" in output
             assert "candidate" in _records(holder)
             site.recover()
             assert _records(site.live) == ["before"]
             assert _records(site.displaced) == ["before", "candidate"]
-        for connection in site.open:
-            connection.close()
+        site.close()
 
     every_case(check, count=4, state=("failed link", "failed replace", "replaced", "published"))
 
@@ -517,10 +678,6 @@ def test_what_the_command_refuses(every_case, monkeypatch, failed_look):
         elif reason == "other guard":
             site.guard.write_text("another job\n")
             message = "different deployment"
-        elif reason == "wrong prepared copy":
-            with (site.directory / "restore.sqlite3").open("ab") as file:
-                file.write(b"more")
-            message = "not the verified snapshot"
         worker.jobs.save(job)
         before = site.files()
         for apply in (False, True):
@@ -530,12 +687,82 @@ def test_what_the_command_refuses(every_case, monkeypatch, failed_look):
 
     every_case(
         check,
-        count=7,
+        count=6,
         reason=(
             "acknowledged", "not failed", "wrong digest", "not recorded",
-            "other release", "other guard", "wrong prepared copy",
+            "other release", "other guard",
         ),
     )
+
+
+def test_a_prepared_database_that_is_not_the_snapshot_is_replaced(
+    every_case, monkeypatch, failed_look
+):
+    def check(folder, state):
+        step, stopped = 1, True
+        while stopped:
+            (folder / str(step)).mkdir()
+            site = Site(folder / str(step))
+            _fail_the_recovery(site, monkeypatch, failed_look, state)
+            prepared = site.directory / "restore.sqlite3"
+            prepared.write_bytes(b"not the snapshot")
+            with monkeypatch.context() as patch, suppress(Interrupted):
+                count = _stop_at(patch, step)
+                site.recover()
+            stopped = count[0] >= step
+            site.recover()
+            _assert_recovered(site, state)
+            kept = [path.read_bytes() for path in site.directory.glob("unverified-restore-*")]
+            assert set(kept) == {b"not the snapshot"}
+            site.close()
+            step += 1
+        assert step > 10
+
+    every_case(check, count=2, state=("refused", "failed link"))
+
+
+def test_a_damaged_job_is_refused(every_case, monkeypatch, failed_look):
+    def check(folder, damage):
+        site = Site(folder)
+        _fail_the_recovery(site, monkeypatch, failed_look, "failed link")
+        job = site.saved()
+        if damage in job:
+            del job[damage]
+        elif damage == "outside path":
+            job["job_id"] = ".."
+        elif damage == "release text":
+            job["release"] = "1.2.3"
+        else:
+            job = {"empty": {}, "list": [], "relative path": {**job, "candidate": "next"}}[damage]
+        with closing(sqlite3.connect(site.state / "jobs.sqlite3")) as connection, connection:
+            connection.execute("UPDATE jobs SET details = ?", (json.dumps(job),))
+        before = site.files()
+        message = "no verified snapshot" if damage == "snapshot_digest" else "job is damaged"
+        for apply in (False, True):
+            with pytest.raises(ValueError, match=message):
+                site.recover(apply=apply)
+        assert site.files() == before
+
+    every_case(
+        check,
+        count=13,
+        damage=(
+            "job_id", "state", "phase", "previous_version", "candidate", "previous_release",
+            "release", "snapshot_digest", "empty", "list", "outside path", "release text",
+            "relative path",
+        ),
+    )
+
+
+def test_missing_databases_are_named(tmp_path, monkeypatch, failed_look):
+    site = Site(tmp_path)
+    _fail_the_recovery(site, monkeypatch, failed_look, "failed link")
+    for path in tmp_path.glob("live.db*"):
+        path.unlink()
+    assert "The candidate's database is missing" in site.recover(apply=False)
+    site.recover()
+    assert _records(site.live) == ["before"]
+    assert "displaced database with the candidate's writes is missing" in site.recover()
 
 
 def test_a_database_that_the_candidate_never_used_stays(tmp_path, monkeypatch):
@@ -546,21 +773,20 @@ def test_a_database_that_the_candidate_never_used_stays(tmp_path, monkeypatch):
     worker.host.stop = _fail(HostFailure("service_stop_failed"))
     worker.run_pending()
     before = site.files()
-    site.recover()
+    assert "stays as it is" in site.recover()
     assert site.files() == before
     assert not site.guard.exists()
-    assert "stays as it is" in "\n".join(site.lines)
 
 
 def test_a_service_that_starts_after_the_first_look_is_noticed(tmp_path, monkeypatch, failed_look):
     site = Site(tmp_path)
     _fail_the_recovery(site, monkeypatch, failed_look, "failed link")
-    worker = site.worker()
+    command = site.command()
     answers = iter([True, False])
-    worker.host.is_down = lambda: next(answers)
+    command.host.is_down = lambda: next(answers)
     before = site.files()
     with pytest.raises(ValueError, match="listening"):
-        ManualRecovery(worker, site.lines.append).run(apply=True)
+        command.run(apply=True)
     assert site.files() == before
     assert site.guard.exists()
 
@@ -598,9 +824,17 @@ def test_the_command_line(tmp_path, monkeypatch, failed_look):
     refused = run("--apply", settings=replace(site.config, state_dir=missing))
     assert (refused.returncode, "no deployment jobs" in refused.stderr) == (1, True)
     assert not missing.exists()
+    (site.state / "worker.lock").unlink()
+    names = set(site.state.rglob("*"))
     shown = run()
     assert (shown.returncode, "Nothing was changed" in shown.stdout) == (0, True)
-    assert site.files() == before
+    assert (site.files(), set(site.state.rglob("*"))) == (before, names)
+    jobs = (site.state / "jobs.sqlite3").read_bytes()
+    (site.state / "jobs.sqlite3").write_bytes(b"")
+    refused = run()
+    assert (refused.returncode, "no such table" in refused.stderr) == (1, True)
+    assert (site.state / "jobs.sqlite3").read_bytes() == b""
+    (site.state / "jobs.sqlite3").write_bytes(jobs)
     done = run("--apply")
     assert (done.returncode, "acknowledge-recovery" in done.stdout) == (0, True), done.stderr
     assert str(tmp_path) not in done.stderr
@@ -616,5 +850,4 @@ def test_log_entries_name_no_path_and_no_content(tmp_path, monkeypatch, failed_l
     assert "setting it aside" in caplog.text
     assert str(tmp_path) not in caplog.text
     assert "outside" not in caplog.text
-    for connection in site.open:
-        connection.close()
+    site.close()

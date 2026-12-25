@@ -18,6 +18,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from time import sleep
 
+from scripts.ops.snapshot_sqlite import entry_mode
+
 from . import artifact
 from .host import Host, HostFailure, UpdateConfig
 
@@ -45,8 +47,12 @@ def _uuid4(value: object) -> bool:
 
 
 @contextmanager
-def worker_lock(state_dir: Path):
-    with (state_dir / "worker.lock").open("a") as lock:
+def worker_lock(state_dir: Path, *, create: bool = True):
+    path = state_dir / "worker.lock"
+    if not create and entry_mode(path) is None:
+        yield  # no worker ever ran here
+        return
+    with path.open("a" if create else "r") as lock:
         try:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -55,8 +61,10 @@ def worker_lock(state_dir: Path):
 
 
 class Jobs:
-    def __init__(self, state_dir: Path):
+    def __init__(self, state_dir: Path, *, create: bool = True):
         self._database = state_dir / "jobs.sqlite3"
+        if not create:
+            return
         with closing(sqlite3.connect(self._database)) as connection, connection:
             connection.execute(
                 "CREATE TABLE IF NOT EXISTS jobs("

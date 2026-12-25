@@ -69,12 +69,14 @@ def main() -> int:
                 config.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             check_private(config.state_dir)
             check_private(config.socket.parent)
+            if args.operation == "restore-by-hand":
+                with worker_lock(config.state_dir, create=args.apply):
+                    ManualRecovery(config).run(apply=args.apply)
+                return 0
             with worker_lock(config.state_dir):
                 worker = Worker(config)
                 if args.operation == "acknowledge-recovery":
                     worker.acknowledge_recovery()
-                elif args.operation == "restore-by-hand":
-                    ManualRecovery(worker).run(apply=args.apply)
                 else:
                     job = worker.jobs.load() or {}
                     worker.host.ensure_paths(

@@ -25,6 +25,7 @@ from . import artifact
 
 LOGGER = logging.getLogger(__name__)
 _RESTORE_BACKUP = Path(__file__).resolve().parents[1] / "restore_backup.py"
+RESTORED_FILE = "restored-file"
 _STAGING_ENVIRONMENT = {"PATH": os.defpath}
 
 
@@ -463,21 +464,7 @@ class Host:
         # A previous attempt may already have published the restored database.
         published = live and linked and not same and not prepared
         if not prepared and not published:
-            self._run(
-                [
-                    sys.executable,
-                    _RESTORE_BACKUP,
-                    "--snapshot",
-                    job_dir / "quiesced.sqlite3",
-                    "--sha256",
-                    job["snapshot_digest"],
-                    "--destination",
-                    restore,
-                    "--timeout-seconds",
-                    str(self.config.command_timeout_seconds),
-                ],
-                code="snapshot_failed",
-            )
+            self.prepare_restored_database(job, restore)
         # Every look comes before the first change, so that a refusal changes
         # nothing. The main file is linked before a sidecar moves, so that either
         # the live or the displaced set is complete at any time (#844).
@@ -501,11 +488,38 @@ class Host:
         for change, *paths in changes:
             change(*paths)
         if not published:
+            _record_file(job_dir / RESTORED_FILE, restore)
             fsync_directory(job_dir)
             fsync_directory(database.parent)
             os.replace(restore, database)
         fsync_directory(database.parent)
         fsync_directory(job_dir)
+
+    def prepare_restored_database(self, job: dict, destination: Path) -> None:
+        """Copy the verified snapshot to a new file."""
+        self._run(
+            [
+                sys.executable,
+                _RESTORE_BACKUP,
+                "--snapshot",
+                self.config.state_dir / job["job_id"] / "quiesced.sqlite3",
+                "--sha256",
+                job["snapshot_digest"],
+                "--destination",
+                destination,
+                "--timeout-seconds",
+                str(self.config.command_timeout_seconds),
+            ],
+            code="snapshot_failed",
+        )
+
+    def is_restored_file(self, job: dict) -> bool:
+        """Whether the live database is the file that this job put in place."""
+        try:
+            recorded = (self.config.state_dir / job["job_id"] / RESTORED_FILE).read_text()
+            return recorded == f"{self.config.database.lstat().st_ino}\n"
+        except FileNotFoundError:
+            return False
 
     @staticmethod
     def _refuse_live(suffix: str) -> None:
@@ -540,6 +554,14 @@ def _publish_symlink(path: Path, target: Path) -> None:
         pending.symlink_to(target)
         os.replace(pending, path)
     fsync_directory(path.parent)
+
+
+def _record_file(record: Path, target: Path) -> None:
+    """Identify a file before it is published; a torn record matches no file."""
+    with record.open("w") as file:
+        file.write(f"{target.lstat().st_ino}\n")
+        file.flush()
+        os.fsync(file.fileno())
 
 
 def _write_text(path: Path, content: str) -> None:
