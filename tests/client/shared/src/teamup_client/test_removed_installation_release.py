@@ -354,6 +354,15 @@ def test_the_owner_is_told_once_which_installation_lost_how_many_approvals(tmp_p
         run(step, tmp_path)
 
 
+def test_an_installation_id_cannot_break_out_of_its_line_in_the_notice(tmp_path, caplog):
+    async def scenario(store):
+        store.add_session("codex\n\x1b[31mmac", "session", "token", "approved")
+        manager_for(store, ReleaseServer(), installs=())
+        assert warnings(caplog) == [notice(r"codex\n\x1b[31mmac", 1)]
+
+    run(scenario, tmp_path)
+
+
 @pytest.mark.parametrize("failing", ["decide_session", "delete_session_lease"])
 def test_a_start_that_fails_partway_still_tells_the_owner_what_it_ended(
     tmp_path, monkeypatch, caplog, failing
