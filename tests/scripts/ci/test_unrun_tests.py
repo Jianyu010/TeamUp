@@ -316,6 +316,8 @@ def test_a_listed_path_that_a_job_runs_is_stale(tmp_path):
         ("client/app/x.test.cjs", "is named like a test but is outside tests/"),
         ("scripts/x.spec.ts", "is named like a test but is outside tests/"),
         ("tests/server/x.spec.js", "is not named as the Node steps collect"),
+        ("client/app/x.spec.mts", "is named like a test but is outside tests/"),
+        ("tests/server/x.spec.jsx", "is not named as the Node steps collect"),
         ("tests/server/x.test.ts", "is not named as the Node steps collect"),
     ],
 )
@@ -682,7 +684,7 @@ def test_only_a_run_key_of_the_step_itself_is_a_script(tmp_path):
 
 def test_a_command_is_read_across_continued_lines_and_without_its_redirections(tmp_path):
     assert unrun_tests._shell("pytest \\\n  tests/a # not tests/b\necho 'x # y'; ls") == [
-        "pytest    tests/a ", "echo 'x # y'", " ls",
+        "pytest   tests/a ", "echo 'x # y'", " ls",
     ]
     unrun = [
         "tests/cc/test_a.py",  # the value of an option on the line before
@@ -1039,6 +1041,9 @@ def test_a_comment_after_any_yaml_key_is_not_part_of_it(tmp_path):
         ("name: 'a # b'  # c", "name: 'a # b'"),
         ('echo "a \\" # b" # c', 'echo "a \\" # b"'),
         ("echo 'a \\' # c", "echo 'a \\'"),
+        ('echo \\" # c', 'echo \\"'),
+        ("echo \\' # c", "echo \\'"),
+        ('echo \\\\" # b', 'echo \\\\" # b'),
         ("echo don't # kept, the quote stays open", "echo don't # kept, the quote stays open"),
     ],
 )
@@ -1089,6 +1094,60 @@ def test_an_escaped_blank_before_a_hash_does_not_join_the_next_line(tmp_path):
     assert _problems(tmp_path, files, joined) == _unrun(files[1:2])
     ended = _job("pytest tests/a \\\\ # tests/c\ntests/b\n")
     assert _problems(tmp_path, files, ended) == _unrun(files[1:])
+
+
+ABC = ["tests/a/test_a.py", "tests/b/test_b.py", "tests/ab/test_c.py"]
+
+
+@pytest.mark.parametrize("value", ["run: {}", "run:\n          {}"])
+def test_a_backslash_in_a_plain_yaml_value_does_not_keep_the_comment(tmp_path, value):
+    """YAML takes the comment away before the shell sees the line (#807)."""
+    step = value.format("pytest tests/a \\\\ # tests/b")
+    workflow = f"on: push\njobs:\n  only:\n    steps:\n      - {step}\n"
+    assert _problems(tmp_path, ABC, workflow) == _unrun(ABC[1:])
+    # With one backslash the shell gets one at the end of its script, which is refused.
+    workflow = workflow.replace("\\\\", "\\")
+    issues = _problems(tmp_path, ABC, workflow)
+    assert issues[0].startswith("pr.yml job only: cannot read the quoting")
+    assert issues[1:] == _unrun(ABC)
+
+
+def test_a_comment_line_ends_a_continued_command(tmp_path):
+    workflow = _job("pytest tests/a \\\n  # c\n  tests/b\npytest tests/ab\n")
+    assert _problems(tmp_path, ABC, workflow) == _unrun(ABC[1:2])
+
+
+def test_a_continued_line_is_joined_without_a_blank(tmp_path):
+    assert _problems(tmp_path, ABC, _job("pytest tests/a\\\nb\n")) == _unrun(ABC[:2])
+    # The blanks of the next line that are not the block's indentation do count.
+    assert _problems(tmp_path, ABC, _job("pytest tests/a\\\n  tests/b\n")) == _unrun(ABC[2:])
+
+
+def test_a_comment_in_a_folded_block_hides_the_rest_of_it(tmp_path):
+    folded = _job("pytest tests/a # c\ntests/b\n").replace("run: |", "run: >-")
+    more = folded + "      - run: |\n          pytest tests/ab\n"
+    assert _problems(tmp_path, ABC, more) == _unrun(ABC[1:2])
+    plain = folded.replace(" # c", "")
+    assert _problems(tmp_path, ABC, plain) == _unrun(ABC[2:])
+
+
+def test_an_escaped_quote_does_not_keep_a_comment_that_names_a_suite(tmp_path):
+    files = ["tests/scenarios/nightly/test_ns.py"]
+    for quote in ("\\\"", "\\'"):
+        workflow = _job(f"echo {quote} # TEAMUP_SCENARIOS=nightly\npytest tests/scenarios/nightly\n")
+        assert _problems(tmp_path, files, workflow) == _unrun(files)
+
+
+def test_a_block_ends_at_the_next_key(tmp_path):
+    """After it, a backslash is a plain character of a YAML value again."""
+    after = "      - run: pytest tests/b \\\\ # tests/ab\n"
+    for header in ("run: |", "run: >-", "run: |2-", "- run: |"):
+        block = f"      {header if header[0] == '-' else '- ' + header}\n          pytest tests/a\n\n"
+        workflow = f"on: push\njobs:\n  only:\n    steps:\n{block}{after}"
+        assert _problems(tmp_path, ABC, workflow) == _unrun(ABC[2:]), header
+    # An empty line is part of the block: here the shell gets " #" and tests/ab as arguments.
+    inside = _job("pytest tests/a\n\npytest tests/b \\ # tests/ab\n")
+    assert _problems(tmp_path, ABC, inside.replace("          \n", "\n")) == []
 
 
 def test_pytestmark_written_with_a_compatibility_character_is_the_same_name(tmp_path):

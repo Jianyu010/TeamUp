@@ -39,8 +39,7 @@ PATTERNS = {
 }
 # Names another runner would collect and the Node steps do not.
 STRAY = (
-    "*.spec.js", "*.spec.cjs", "*.spec.mjs", "*.spec.ts", "*.spec.tsx",
-    "*.test.ts", "*.test.tsx", "*.test.jsx",
+    "*.spec.*", "*.test.ts", "*.test.tsx", "*.test.jsx",
 )
 # tests/scenarios/conftest.py collects a suite only when TEAMUP_SCENARIOS names it.
 SCENARIOS = "tests/scenarios"
@@ -57,6 +56,8 @@ INERT = ("echo", "ls", "cat", "test", "[", ":")
 _ON = re.compile(r"""^['"]?on['"]?:.*?(?=^\S)""", re.MULTILINE | re.DOTALL)
 _JOB = re.compile(r"^  (?=[\w-]+:\s*$)", re.MULTILINE)
 _STEP = re.compile(r"^\s*- (?=[\w-]+:)", re.MULTILINE)
+# A key whose value is a block: the blanks and dashes before it, and the block's kind.
+_BLOCK = re.compile(r"((?:\s|- )*)[^\s-].*?:\s+([|>])[-+\d]*\s*")
 _NEVER = re.compile(r"^\s*if:\s*(?:\$\{\{\s*)?false(?:\s*\}\})?\s*$", re.MULTILINE)
 # A tests/ path with a directory below tests/, as a whole argument.
 _PATH = re.compile(r"tests(?:/[\w.*?\[\]-]+)+")
@@ -178,7 +179,7 @@ def _shell(script: str, split: bool = True) -> list[str]:
             if char == quote:
                 quote = ""
         elif char == "\\" and after:
-            now.append(" " if after == "\n" else char + after)
+            now.append("" if after == "\n" else char + after)
             at += 2
             continue
         elif char in "'\"":
@@ -439,7 +440,9 @@ def _step(step: str) -> tuple[str | None, list[str]]:
             ),
             len(body),
         )
-        script = (" " if inline.startswith(">") else "\n").join(body[:end])
+        # YAML takes the block's indentation away before the shell sees the script.
+        lines_of_it = [item[indent:] for item in body[:end]]
+        script = (" " if inline.startswith(">") else "\n").join(lines_of_it)
         return script, lines[:number] + body[end:]
     return None, lines
 
@@ -512,10 +515,11 @@ def _escaped(text: str, at: int) -> bool:
     return (len(before) - len(before.rstrip("\\"))) % 2 == 1
 
 
-def _bare(line: str) -> str:
+def _bare(line: str, script: bool = True) -> str:
     """A line without the comment that follows ``#`` at its start or after a blank.
 
-    A blank with a backslash before it is part of a word, as in the shell, and so is the ``#``.
+    In a ``script``, a blank with a backslash before it is part of a word, and so is the
+    ``#``. In a YAML value outside quotes the backslash is a plain character.
     """
     quote, at = "", 0
     while at < len(line):
@@ -525,9 +529,15 @@ def _bare(line: str) -> str:
                 at += 1
             elif char == quote:
                 quote = ""
+        elif char == "\\":
+            at += 1  # What follows starts neither a quote nor a comment.
         elif char in "'\"":
             quote = char
-        elif char == "#" and (at == 0 or line[at - 1] in " \t") and not _escaped(line, at - 1):
+        elif (
+            char == "#"
+            and (at == 0 or line[at - 1] in " \t")
+            and not (script and _escaped(line, at - 1))
+        ):
             return line[:at].rstrip()
         at += 1
     return line
@@ -536,10 +546,27 @@ def _bare(line: str) -> str:
 def _uncommented(workflow: str) -> str:
     """The workflow without its comments, outside quotes that open and close on one line.
 
-    One rule for YAML keys and shell lines: a line that was only a comment is dropped.
+    A line that was only a comment is dropped, but in a block (``|``, ``>``) it stays as an
+    empty line, because it ends a command that the line above continues. A folded block
+    (``>``) is one line to the shell, so a comment hides the rest of it.
     """
-    lines = ((line, _bare(line)) for line in workflow.splitlines())
-    return "\n".join(bare for line, bare in lines if bare.strip() or not line.strip())
+    done = []
+    column, folded, hidden = -1, False, False  # The open block's key, and its state.
+    for line in workflow.splitlines():
+        if column >= 0 and line.strip() and len(line) - len(line.lstrip()) <= column:
+            column = -1
+        if column >= 0:
+            bare = "" if hidden else _bare(line)
+            hidden = hidden or (folded and bare != line)
+            done.append(bare)
+            continue
+        bare = _bare(line, script=False)
+        if bare.strip() or not line.strip():
+            done.append(bare)
+        opened = _BLOCK.fullmatch(bare)
+        if opened:
+            column, folded, hidden = len(opened.group(1)), opened.group(2) == ">", False
+    return "\n".join(done)
 
 
 def scan(workflow: str) -> tuple[list[Run], list[str]]:
