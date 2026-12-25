@@ -300,7 +300,7 @@ def run_launcher(profile, state):
             [sys.executable, "-I", str(LAUNCHER), "--client", str(profile.parent / "no-client"),
              "--config", str(profile), "--state-dir", str(state)],
             stdin=subprocess.DEVNULL, stdout=writer, stderr=subprocess.PIPE, text=True, timeout=30,
-            env=minimal_env(),
+            env=minimal_env(), check=False,
         )
         writer.close()
         return result, reader.recv(4096).decode()

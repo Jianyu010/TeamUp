@@ -151,12 +151,6 @@ def test_invalid_probe_response_fails_closed(legacy):
 posix_only = pytest.mark.skipif(sys.platform == "win32", reason="the helper runs in WSL on Windows")
 
 
-def short_directory():
-    # A Unix socket path must stay under 104 bytes, which the default macOS
-    # temporary directory does not leave room for.
-    return TemporaryDirectory(prefix="tu-", dir="/tmp")
-
-
 @posix_only
 @pytest.mark.parametrize(
     "kind,values",
@@ -177,7 +171,7 @@ def test_setup_probes_then_publishes_the_original_profile_with_private_sockets(k
 
     order = []
     with (
-        short_directory() as directory,
+        short_socket_dir() as directory,
         patch.object(SSHProvider, "open", forward),
         patch("teamup_client._server_settings._probe", probe),
     ):
@@ -202,7 +196,7 @@ def test_setup_probes_then_publishes_the_original_profile_with_private_sockets(k
 def test_setup_publishes_the_private_ca_and_matches_the_connection_setup_layout():
     from teamup_client._config import managed_profile
 
-    with short_directory() as directory, patch("teamup_client._server_settings._probe"):
+    with short_socket_dir() as directory, patch("teamup_client._server_settings._probe"):
         target = Path(directory) / "client.json"
         ca = Path(directory) / "ca.pem"
         ca.write_text("not read by this test")
@@ -220,13 +214,15 @@ def test_a_failed_setup_probe_publishes_nothing_and_can_be_retried():
     async def refused(origin, ca):
         raise ProviderError("server_unavailable")
 
-    with short_directory() as directory:
+    with short_socket_dir() as directory:
         target = Path(directory) / "client.json"
         other = Path(directory) / "other.json"
         other.write_bytes(b"{}")
-        with patch("teamup_client._server_settings._probe", refused):
-            with pytest.raises(ProviderError, match="server_unavailable"):
-                call("setup", "http", values={"url": "http://127.0.0.1:8765"}, config=str(target))
+        with (
+            patch("teamup_client._server_settings._probe", refused),
+            pytest.raises(ProviderError, match="server_unavailable"),
+        ):
+            call("setup", "http", values={"url": "http://127.0.0.1:8765"}, config=str(target))
         assert sorted(path.name for path in Path(directory).iterdir()) == ["other.json"]
         assert other.read_bytes() == b"{}"
         with patch("teamup_client._server_settings._probe"):
@@ -237,7 +233,7 @@ def test_a_failed_setup_probe_publishes_nothing_and_can_be_retried():
 
 @posix_only
 def test_setup_never_replaces_an_existing_profile_and_refuses_before_probing():
-    with short_directory() as directory, patch("teamup_client._server_settings._probe") as probe:
+    with short_socket_dir() as directory, patch("teamup_client._server_settings._probe") as probe:
         target = Path(directory) / "client.json"
         target.write_bytes(b'{"mine": true}')
         with pytest.raises(ProviderError, match="profile_exists"):
@@ -252,15 +248,17 @@ def test_setup_never_replaces_an_existing_profile_and_refuses_before_probing():
 
 @posix_only
 def test_setup_reports_a_profile_that_appears_during_the_probe():
-    with short_directory() as directory:
+    with short_socket_dir() as directory:
         target = Path(directory) / "client.json"
 
         async def racing(origin, ca):
             target.write_bytes(b'{"winner": true}')
 
-        with patch("teamup_client._server_settings._probe", racing):
-            with pytest.raises(ProviderError, match="profile_exists"):
-                call("setup", "http", values={"url": "http://127.0.0.1:8765"}, config=str(target))
+        with (
+            patch("teamup_client._server_settings._probe", racing),
+            pytest.raises(ProviderError, match="profile_exists"),
+        ):
+            call("setup", "http", values={"url": "http://127.0.0.1:8765"}, config=str(target))
         assert target.read_bytes() == b'{"winner": true}'
         assert [path.name for path in Path(directory).iterdir()] == ["client.json"]
 
@@ -271,7 +269,7 @@ def test_setup_refuses_a_relative_path_a_shared_socket_directory_and_a_running_c
 
     from teamup_client._config import private_socket_directory
 
-    with short_directory() as directory, patch("teamup_client._server_settings._probe") as probe:
+    with short_socket_dir() as directory, patch("teamup_client._server_settings._probe") as probe:
         target = Path(directory) / "client.json"
         values = {"url": "http://127.0.0.1:8765"}
         with pytest.raises(ProviderError, match="invalid_configuration"):
