@@ -117,11 +117,12 @@ def _log_lines(directory: Path):
         )
     except OSError:
         return
-    # The names carry the time of the roll, so the last ones are the newest.
+    # The names carry the time of the roll, so the last ones are the newest. The current
+    # log is opened as named, so an operator's link to it is followed with this account's
+    # own permissions; rolled names must be regular files.
     for name in (*rolled[-ROLLED_KEPT:], LOG_NAME):
         try:
-            if regular(name):
-                yield from (directory / name).read_bytes().split(b"\n")
+            yield from (directory / name).read_bytes().split(b"\n")
         except OSError:
             continue
 

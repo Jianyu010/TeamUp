@@ -33,6 +33,13 @@ WINDOWS = sys.platform == "win32"
 posix_modes = pytest.mark.skipif(
     WINDOWS, reason="needs POSIX file mode bits, which Windows does not have"
 )
+symlinks = pytest.mark.skipif(
+    WINDOWS,
+    reason=(
+        "needs a symbolic link, which Windows creates only with a privilege the CI "
+        "runner is not guaranteed to have"
+    ),
+)
 private_key = pytest.mark.skipif(
     WINDOWS,
     reason=(
@@ -1495,6 +1502,35 @@ def test_only_sign_in_lines_for_the_advertised_origin_are_evidence(
         [(110.0, OUTSIDE), (120.0, OUTSIDE), (130.5, "2001:db8::1"), (400.0, OUTSIDE)], 2,
     )
     log.unlink()
+    assert state.read_evidence(config, 100.0, 400.0, state.Locality(config)) == ([], 0)
+
+
+@symlinks
+def test_a_linked_current_log_is_read_and_a_linked_rolled_name_is_not(
+    deployment, tmp_path, monkeypatch
+):
+    own_address(monkeypatch)
+    config = configured(deployment, tmp_path, TEAMUP_HTTPS_BIND="192.0.2.10")
+    name = f"{HOST}:{config.public_port}"
+    elsewhere = tmp_path / "logs"
+    elsewhere.mkdir()
+    (elsewhere / "current.log").write_bytes(log_line(OUTSIDE, 110.0, name).encode())
+    (elsewhere / "old.log").write_bytes(log_line("2001:db8::1", 120.0, name).encode())
+    # An operator may keep the log on another volume and link it into the directory.
+    (config.state_dir / state.LOG_NAME).symlink_to(elsewhere / "current.log")
+    (config.state_dir / "sign-ins-2026-12-01T00-00-00.000-size.log").symlink_to(
+        elsewhere / "old.log"
+    )
+
+    found = state.read_evidence(config, 100.0, 400.0, state.Locality(config))
+
+    assert found == ([(110.0, OUTSIDE)], 0)
+    # A link to nothing, or to a directory, is the same as no log.
+    (config.state_dir / state.LOG_NAME).unlink()
+    (config.state_dir / state.LOG_NAME).symlink_to(elsewhere / "absent.log")
+    assert state.read_evidence(config, 100.0, 400.0, state.Locality(config)) == ([], 0)
+    (config.state_dir / state.LOG_NAME).unlink()
+    (config.state_dir / state.LOG_NAME).symlink_to(elsewhere, target_is_directory=True)
     assert state.read_evidence(config, 100.0, 400.0, state.Locality(config)) == ([], 0)
 
 
