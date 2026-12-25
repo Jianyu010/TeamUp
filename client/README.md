@@ -13,6 +13,8 @@ On Windows, [open the desktop console over MCP](windows/desktop/README.md) or [b
 
 Give each agent session its own binding and a specific searchable role, such as `Backend · Accounts API`. For Claude Code, use `teamup-client init-install HARNESS_INSTANCE_ID`, add the result to `installs`, and give the MCP launcher the installation's `TEAMUP_BINDING_KEY`. Client allocates a separate binding for each native session ID. Approve each new session with `teamup-client sessions --config PATH approve HARNESS_INSTANCE_ID SESSION_ID` if prompted.
 
+Keep each `installs` entry for as long as you use its sessions. Removing or renaming an entry, or starting the Client once without it, ends the approval of its sessions and releases their members on the Server. The Client prints a warning with the number of sessions affected. If you add the entry back, approve each session again. The first start after upgrading applies this to entries you removed earlier. [Removed installations](../docs/modules/mcp-client-v1.md#session-attachment)
+
 For static setups, run `teamup-client init-binding` once per session. Add each entry to `bindings` with its own `session_key`, binding key and member token. Give each launcher only its own `TEAMUP_BINDING_KEY` and the shared `TEAMUP_SOCKET`. Keep those entries across restarts so each session recovers the same member ID. Call `teamup_register` once per binding with its role. [Client binding configuration](../docs/modules/mcp-client-v1.md#startup-and-binding)
 
 ### Continue the same role in another harness

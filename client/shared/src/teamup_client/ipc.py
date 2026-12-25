@@ -3,6 +3,7 @@
 import asyncio
 from contextlib import asynccontextmanager, suppress
 from os import PathLike
+from os.path import expanduser
 from pathlib import Path
 
 from ._local import LocalError, open_endpoint
@@ -187,6 +188,20 @@ def _decode(response):
     raise ValueError
 
 
+def _expand_home(value: str) -> Path:
+    """Expand a leading ``~`` or ``~name``; an unknown home never raises.
+
+    The result is not proof of a home. With no answer the path stays relative,
+    and Windows may guess a sibling of the current user's profile folder that
+    does not exist. Callers refuse a path that is not absolute and then check
+    the file, so each way of having no home ends in their own failure.
+    """
+    try:
+        return Path(expanduser(value))
+    except ValueError:  # A name that the account database cannot be asked for.
+        return Path(value)
+
+
 def profile_binding(filename: str) -> tuple[str, str]:
     """Resolve a user-owned local connection grant without exposing it to MCP tools."""
     import os
@@ -194,7 +209,7 @@ def profile_binding(filename: str) -> tuple[str, str]:
     from ._local import private_file
     from ._protocol import is_secret
 
-    path = Path(filename).expanduser()
+    path = _expand_home(filename)
     try:
         if not path.is_absolute():
             raise ValueError

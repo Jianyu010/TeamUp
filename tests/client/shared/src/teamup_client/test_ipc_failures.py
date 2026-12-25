@@ -1,6 +1,7 @@
 """How a caller sees a TeamUp Client that is slow, absent or broken (#640)."""
 
 import asyncio
+import json
 import os
 import tempfile
 from pathlib import Path
@@ -12,6 +13,7 @@ from teamup_client._local import listen
 from tests._private import private_data_dir
 
 KEY = "k" * 43
+PROFILE_KEY = "A" * 43  # Canonical base64 of 32 zero bytes.
 SESSION = {"id": "session", "kind": "claude-code"}
 
 
@@ -115,3 +117,43 @@ def test_an_absent_client_is_not_called_a_timeout(endpoint, call):
 
 def test_the_time_limits_are_unchanged():
     assert (ipc.CALL_SECONDS, ipc.HISTORY_CALL_SECONDS) == (15, 60)
+
+
+def write_profile(path, socket_path):
+    fd = os.open(path, os.O_CREAT | os.O_WRONLY, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        json.dump({"socket_path": str(socket_path), "binding_key": PROFILE_KEY}, stream)
+
+
+@pytest.mark.parametrize("folder", ["as typed", "absolute"])
+def test_a_profile_path_without_a_known_home_is_refused_like_any_other(
+    folder, unresolved_home, private_test_dir, monkeypatch
+):
+    # A usable profile that really has this name, below the working directory,
+    # is not what the owner meant and is never opened (#808). It names its socket
+    # as each way of reading the path would expect, so nothing else refuses it.
+    monkeypatch.chdir(private_test_dir)
+    path = Path(unresolved_home + "/profile.json")
+    path.parent.mkdir()
+    parent = path.parent if folder == "as typed" else Path.cwd() / path.parent
+    write_profile(path, parent / "client.sock")
+    with pytest.raises(ipc.ClientError) as error:
+        ipc.profile_binding(str(path))
+    assert error.value.code == "unauthorized"
+    assert error.value.message == "Cannot open the private TeamUp connection profile."
+
+
+def test_a_profile_path_with_a_home_name_that_cannot_be_encoded_is_refused_like_any_other():
+    # POSIX raises UnicodeEncodeError while it looks this user up (#808).
+    with pytest.raises(ipc.ClientError) as error:
+        ipc.profile_binding("~\ud800/profile.json")
+    assert error.value.code == "unauthorized"
+    assert error.value.message == "Cannot open the private TeamUp connection profile."
+
+
+def test_a_profile_path_still_expands_the_home_directory(private_test_dir, monkeypatch):
+    home = private_test_dir
+    for name in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(name, str(home))
+    write_profile(home / "profile.json", home / "client.sock")
+    assert ipc.profile_binding("~/profile.json") == (str(home / "client.sock"), PROFILE_KEY)

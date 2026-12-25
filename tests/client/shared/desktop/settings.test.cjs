@@ -82,6 +82,19 @@ test("only one concurrent activation commits and it cannot replace the original 
   assert.equal((await open()).settings.config,"/home/test/client.json");
 });
 
+test("a save that changes no field only probes and names no profile path", async t => {
+  const {open, send, calls} = await fixture(t);
+  const draft = {op:"save", name:"Work", provider:"native-test", fields:{url:"localhost"}};
+  assert.equal((await send(draft)).state,"switching");
+  const {settings, send: rename, list} = await open();
+  const saved = settings.config;
+  assert.equal((await rename({...draft, id:list.active, name:"Office"})).state,"switching");
+  // The real helper is exercised in tests/integration/test_settings_bridge.py.
+  assert.deepEqual(calls.filter(call => call.values).at(-1),
+    {op:"test", provider:"native-test", values:draft.fields});
+  assert.equal((await open()).settings.config, saved);
+});
+
 test("credentials never appear in summaries or plaintext and cannot cross destinations", async t => {
   const {open, send, calls, directory, options} = await fixture(t);
   const input = {name:"Pilot", provider:"native-test",fields:{url:"localhost",credential:"fixture-secret"}};
@@ -569,7 +582,7 @@ function firstRun(t, overrides = {}) {
       if (input.op !== "setup") {
         state.tests.push(input);
         return input.values.url === "offline" ? {error: "server_unavailable"}
-          : input.config && state.refusal ? {error: state.refusal} : {state: "ready"};
+          : input.first_run && state.refusal ? {error: state.refusal} : {state: "ready"};
       }
       state.setups.push(input);
       if (state.published) return {error: "profile_exists"};
@@ -673,7 +686,7 @@ test("a first-run test names the base path so the helper reports what Connect wo
   const {send, state, directory} = await firstRun(t);
   // The renderer's path is ignored: the helper is handed the bridge's own.
   assert.deepEqual(await send({...draft, op: "test", config: "/untrusted/client.json"}), {state: "ready"});
-  assert.deepEqual(state.tests, [{op: "test", provider: "https", values: draft.fields, config: base}]);
+  assert.deepEqual(state.tests, [{op: "test", provider: "https", values: draft.fields, config: base, first_run: true}]);
   state.refusal = "client_running";
   assert.deepEqual(await send({...draft, op: "test"}), {error: "client_running"});
   // A test from Settings names no entry, so the helper only probes.

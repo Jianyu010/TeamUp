@@ -14,6 +14,29 @@ from tests._env import PROCESS_START_TIMEOUT
 SCRIPT = Path(__file__).resolve().parents[3] / "scripts/ops/restore_backup.py"
 
 
+# Windows file names cannot contain "?", and a file there has no POSIX mode bits.
+WINDOWS = sys.platform == "win32"
+
+
+def assert_private(path: Path) -> None:
+    if WINDOWS:
+        from teamup_server.private_paths import require_private
+
+        require_private(path, directory=False)
+    else:
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+# A folder made by a plain mkdir is refused on both: on POSIX for its mode, on Windows because
+# it only inherits its access list or, on some runners, belongs to another owner. These are
+# the two categories teamup_server.private_paths can raise for it.
+NOT_PRIVATE = (
+    ("private_path_acl_unsafe", "private_path_owner_mismatch")
+    if WINDOWS
+    else ("destination directory must be private",)
+)
+
+
 @pytest.fixture
 def snapshot(tmp_path):
     source = tmp_path / "stored snapshot.sqlite3"
@@ -47,13 +70,13 @@ def run_restore(
 
 def test_restores_verified_snapshot_to_private_standalone_file(tmp_path, snapshot):
     original = snapshot.read_bytes()
-    destination = tmp_path / "restored #?.sqlite3"
+    destination = tmp_path / ("restored #.sqlite3" if WINDOWS else "restored #?.sqlite3")
 
     result = run_restore(snapshot, destination, hashlib.sha256(original).hexdigest())
 
     assert result.returncode == 0, result.stderr
     assert snapshot.read_bytes() == original
-    assert stat.S_IMODE(destination.stat().st_mode) == 0o600
+    assert_private(destination)
     with closing(sqlite3.connect(destination.as_uri() + "?mode=ro", uri=True)) as copy:
         assert copy.execute("PRAGMA journal_mode").fetchone() == ("delete",)
         assert copy.execute("SELECT body FROM messages").fetchall() == [
@@ -130,7 +153,7 @@ def test_rejects_shared_destination_directory(tmp_path, snapshot):
     )
 
     assert result.returncode != 0
-    assert "destination directory must be private" in result.stderr.lower()
+    assert any(reason in result.stderr.lower() for reason in NOT_PRIVATE)
     assert not list(shared.iterdir())
 
 

@@ -138,8 +138,12 @@ jobs:
       - name: Import boundaries
         run: uv run --no-sync pytest -q tests/test_boundaries.py
 
-  linux-ut:
-    name: 3 · Linux UT
+  # The Linux unit tests in three jobs (docs/ci/README.md). Each measures a part of the
+  # coverage, so it has no minimum of its own (--cov-fail-under=0): 3 · Linux Coverage
+  # combines the parts and enforces the one in pyproject.toml.
+
+  linux-ut-server:
+    name: 3 · Linux UT · Server
     if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -154,11 +158,119 @@ jobs:
         run: python -m pip install uv==0.11.14
       - name: Sync the locked workspace
         run: uv sync --frozen --all-packages
-      - name: Component and CI unit tests
+      - name: Server unit tests, without the member files
+        env:
+          COVERAGE_FILE: results/linux-ut-server.coverage
         run: >-
-          uv run --no-sync python -m pytest -q tests/server tests/client/shared tests/scripts/ci
-          --cov --cov-report=term-missing:skip-covered
+          uv run --no-sync python -m pytest -q tests/server --ignore-glob='tests/server/src/teamup_server/test_member_*.py'
+          --cov --cov-report= --cov-fail-under=0
+          -p scripts.ci.pytest_outcomes --outcomes-file=results/linux-ut-server.jsonl
+      - name: Keep outcomes
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: outcomes-linux-ut-server
+          path: results/*.jsonl
+          overwrite: true
+          retention-days: 30
+          if-no-files-found: error
+      - name: Keep coverage
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-linux-ut-server
+          path: results/linux-ut-server.coverage
+          overwrite: true
+          retention-days: 30
+          if-no-files-found: error
+
+  linux-ut-client:
+    name: 3 · Linux UT · Client
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        run: python -m pip install uv==0.11.14
+      - name: Sync the locked workspace
+        run: uv sync --frozen --all-packages
+      - name: Client unit tests
+        env:
+          COVERAGE_FILE: results/linux-ut-client.coverage
+        run: >-
+          uv run --no-sync python -m pytest -q tests/client/shared
+          --cov --cov-report= --cov-fail-under=0
+          -p scripts.ci.pytest_outcomes --outcomes-file=results/linux-ut-client.jsonl
+      - name: Keep outcomes
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: outcomes-linux-ut-client
+          path: results/*.jsonl
+          overwrite: true
+          retention-days: 30
+          if-no-files-found: error
+      - name: Keep coverage
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-linux-ut-client
+          path: results/linux-ut-client.coverage
+          overwrite: true
+          retention-days: 30
+          if-no-files-found: error
+
+  linux-ut:
+    name: 3 · Linux UT
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.12.0'
+      - name: Install uv
+        run: python -m pip install uv==0.11.14
+      - name: Sync the locked workspace
+        run: uv sync --frozen --all-packages
+      - name: Server member, CI, operations and WSL desktop unit tests
+        env:
+          COVERAGE_FILE: results/linux-ut.coverage
+        run: >-
+          uv run --no-sync python -m pytest -q tests/server/src/teamup_server/test_member_*.py
+          tests/scripts tests/client/windows-wsl
+          --cov --cov-report= --cov-fail-under=0
           -p scripts.ci.pytest_outcomes --outcomes-file=results/linux-ut.jsonl
+      - name: Node tests that need no desktop
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          paths=(
+            tests/client/windows-wsl/desktop
+            tests/client/windows/desktop
+            tests/dashboards
+            tests/server
+          )
+          for path in "${paths[@]}"; do
+            test -d "$path" || { echo "missing test directory: $path" >&2; exit 1; }
+          done
+          # An assignment fails the step when find or sort fails; a process substitution would not.
+          found=$(find "${paths[@]}" -type f \( -name '*.test.cjs' -o -name '*.test.mjs' -o -name '*.test.js' \) | sort)
+          test -n "$found" || { echo "no JavaScript tests found" >&2; exit 1; }
+          mapfile -t files <<< "$found"
+          node --test "${files[@]}"
       - name: Keep outcomes
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
@@ -168,6 +280,43 @@ jobs:
           overwrite: true
           retention-days: 30
           if-no-files-found: error
+      - name: Keep coverage
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-linux-ut
+          path: results/linux-ut.coverage
+          overwrite: true
+          retention-days: 30
+          if-no-files-found: error
+
+  linux-coverage:
+    name: 3 · Linux Coverage
+    needs: [linux-ut-server, linux-ut-client, linux-ut]
+    # Runs whatever the unit jobs' results are and fails unless all passed; skipped only on
+    # a draft or in a cancelled run (docs/ci/contract.md, "Linux unit coverage").
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        run: python -m pip install uv==0.11.14
+      - name: Sync the locked workspace
+        run: uv sync --frozen --all-packages
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: coverage-*
+          path: coverage
+      - name: The unit jobs together reach the coverage minimum
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: uv run --no-sync python -m scripts.ci.linux_coverage --dir coverage
 
   linux-st:
     name: 3 · Linux ST
@@ -187,7 +336,9 @@ jobs:
       - name: Sync the locked workspace
         run: uv sync --frozen --all-packages
       - name: Cross-process tests (server, clients, MCP sessions)
-        run: uv run --no-sync python -m pytest -q tests/integration tests/plugin/mcp -p scripts.ci.pytest_outcomes --outcomes-file=results/linux-st.jsonl
+        run: >-
+          uv run --no-sync python -m pytest -q tests/integration tests/plugin/mcp
+          -p scripts.ci.pytest_outcomes --outcomes-file=results/linux-st.jsonl
       - name: Keep outcomes
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
@@ -507,7 +658,8 @@ jobs:
           mapfile -t deselect < <(uv run --no-sync python -m scripts.ci.windows_pytest deselect | tr -d '\r')
           uv run --no-sync python -m pytest -v -rfEs --continue-on-collection-errors -o faulthandler_timeout=300 \
             --junitxml=results/windows-unit.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes --outcomes-file=results/windows-unit.jsonl \
-            "${deselect[@]}" tests/scripts/ci 2>&1 | tee results/windows-unit.log
+            "${deselect[@]}" tests/scripts/ci \
+            tests/scripts/ops/test_check_windows_migration.py tests/scripts/ops/test_restore_backup.py tests/scripts/ops/test_snapshot_sqlite.py 2>&1 | tee results/windows-unit.log
       - name: Run the listed exclusions (never fails the job)
         if: ${{ !cancelled() }}
         continue-on-error: true
@@ -515,7 +667,8 @@ jobs:
         run: |
           set -o pipefail
           uv run --no-sync python -m scripts.ci.windows_pytest run-excluded \
-            --out results/windows-unit.excluded.jsonl tests/scripts/ci 2>&1 | tee results/windows-unit.excluded.log
+            --out results/windows-unit.excluded.jsonl tests/scripts/ci \
+            tests/scripts/ops/test_check_windows_migration.py tests/scripts/ops/test_restore_backup.py tests/scripts/ops/test_snapshot_sqlite.py 2>&1 | tee results/windows-unit.excluded.log
       - name: Keep logs and JUnit
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
@@ -821,8 +974,11 @@ jobs:
             tests/client/windows/native-desktop; do
             test -d "$directory" || { echo "missing test directory: $directory" >&2; exit 1; }
           done
-          test -f tests/client/windows-wsl/desktop/console-protocol.test.cjs \
-            || { echo "missing WSL console-protocol test" >&2; exit 1; }
+          for file in \
+            tests/client/windows-wsl/desktop/console-protocol.test.cjs \
+            tests/client/windows-wsl/desktop/install-win.test.cjs; do
+            test -f "$file" || { echo "missing test file: $file" >&2; exit 1; }
+          done
           mapfile -t files < <(
             find \
               tests/client/shared/desktop \
@@ -830,7 +986,9 @@ jobs:
               tests/client/shared/harnesses \
               tests/client/windows/native-desktop \
               -type f \( -name '*.test.cjs' -o -name '*.test.mjs' -o -name '*.test.js' \)
-            printf '%s\n' tests/client/windows-wsl/desktop/console-protocol.test.cjs
+            printf '%s\n' \
+              tests/client/windows-wsl/desktop/console-protocol.test.cjs \
+              tests/client/windows-wsl/desktop/install-win.test.cjs
           )
           test "${#files[@]}" -gt 0 || { echo "no JavaScript tests found" >&2; exit 1; }
           node --test \
@@ -850,7 +1008,7 @@ jobs:
 
   windows-coverage:
     name: 3 · Windows Coverage
-    needs: [linux-ut, linux-st, linux-st-cross, contract, install, windows-server-members, windows-server, windows-client, windows-unit, windows-st, windows-st-cross, windows-contract, windows-install]
+    needs: [linux-ut-server, linux-ut-client, linux-ut, linux-st, linux-st-cross, contract, install, windows-server-members, windows-server, windows-client, windows-unit, windows-st, windows-st-cross, windows-contract, windows-install]
     # Runs only when every upstream job finished; otherwise ends skipped, which the gate
     # treats as no verdict (docs/ci/contract.md, "Pull request Windows coverage").
     if: ${{ always() && !contains(needs.*.result, 'cancelled') && !contains(needs.*.result, 'skipped') }}
@@ -870,7 +1028,8 @@ jobs:
       - name: Windows covers what Linux covers
         run: |
           python3 -m scripts.ci.windows_pytest coverage \
-            --linux outcomes/outcomes-linux-ut/linux-ut.jsonl outcomes/outcomes-linux-st/linux-st.jsonl outcomes/outcomes-linux-st-cross/linux-st-cross.jsonl outcomes/outcomes-linux-contract/linux-contract.jsonl outcomes/outcomes-linux-install/linux-install.jsonl \
+            --linux outcomes/outcomes-linux-ut-server/linux-ut-server.jsonl outcomes/outcomes-linux-ut-client/linux-ut-client.jsonl outcomes/outcomes-linux-ut/linux-ut.jsonl \
+            outcomes/outcomes-linux-st/linux-st.jsonl outcomes/outcomes-linux-st-cross/linux-st-cross.jsonl outcomes/outcomes-linux-contract/linux-contract.jsonl outcomes/outcomes-linux-install/linux-install.jsonl \
             --windows outcomes/outcomes-windows-server-members/windows-server-members.jsonl outcomes/outcomes-windows-server-members/windows-server-members.excluded.jsonl \
             outcomes/outcomes-windows-server/windows-server.jsonl outcomes/outcomes-windows-server/windows-server.excluded.jsonl \
             outcomes/outcomes-windows-client/windows-client.jsonl outcomes/outcomes-windows-client/windows-client.excluded.jsonl \
