@@ -1,6 +1,7 @@
 """Run the fast contributor checks or add the model-free PR test suites."""
 
 import argparse
+import json
 import os
 import subprocess
 import sys
@@ -9,12 +10,34 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def commands(full: bool) -> list[list[str]]:
+# The operations tests 3 · Windows UT runs. The other files under tests/scripts/ops, and
+# tests/client/windows-wsl, test POSIX-only tools; some cannot even be imported on Windows.
+WINDOWS_OPS = (
+    "tests/scripts/ops/test_check_windows_migration.py",
+    "tests/scripts/ops/test_restore_backup.py",
+    "tests/scripts/ops/test_snapshot_sqlite.py",
+)
+
+
+def _operations(platform: str) -> str:
+    """The operations and WSL desktop tests, as 3 · Linux ST or 3 · Windows UT runs them."""
+    if platform != "win32":
+        return "tests/client/windows-wsl tests/scripts/ops"
+    policy = json.loads((ROOT / ".github/ci/policy.json").read_text(encoding="utf-8"))
+    listed = [
+        f"--deselect={node}"
+        for node in policy["windows_exclusions"]["pytest"]
+        if node.split("::", 1)[0] in WINDOWS_OPS
+    ]
+    return " ".join([*WINDOWS_OPS, *listed])
+
+
+def commands(full: bool, platform: str = sys.platform) -> list[list[str]]:
     checks = [["ruff", "check", "."], ["mypy"], ["pytest", "-q", "tests/test_boundaries.py"]]
     if full:
         for suite in (
             "tests/server tests/client/shared tests/scripts/ci --cov",
-            "tests/integration tests/plugin/mcp tests/client/windows-wsl tests/scripts/ops",
+            "tests/integration tests/plugin/mcp " + _operations(platform),
             "tests/system",
             "tests/contract",
             "tests/install",

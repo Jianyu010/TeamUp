@@ -5,11 +5,12 @@
 A Python test file (``test_*.py``, ``*_test.py``) under ``tests/`` must be at or below a path
 some workflow step passes to ``pytest``, in a job that does not deselect every test in it by
 marker. A Node test file (``*.test.cjs``, ``*.test.mjs``, ``*.test.js``) must be at or below
-a path named in a step that runs ``node --test``. A file no job runs must be under an entry
-of ``manual_tests`` in ``.github/ci/policy.json``, which maps a path to the reason and the
-command that runs it by hand. An entry whose reason lacks that command, one that matches no
-test file, and one with a file that a job does run are errors. So is a file named like a test
-that no job would collect: one outside ``tests/``, or one with another runner's naming.
+a path given to a ``node --test`` command, directly or in a variable the step fills. A file no
+job runs must be under an entry of ``manual_tests`` in ``.github/ci/policy.json``, which maps
+a path to the reason and the command that runs it by hand. An entry whose reason lacks that
+command, one that matches no test file, and one with a file that a job does run are errors.
+So is a file named like a test that no job would collect: one outside ``tests/``, or one with
+another runner's naming. So is a command the check cannot read: it does not guess.
 
 What the check cannot see is listed under "Limits" in the contract. Standard library only.
 """
@@ -22,6 +23,7 @@ import fnmatch
 import json
 import os
 import re
+import shlex
 import sys
 from pathlib import Path
 from typing import Any
@@ -53,14 +55,41 @@ _ON = re.compile(r"^on:.*?(?=^\S)", re.MULTILINE | re.DOTALL)
 _JOB = re.compile(r"^  (?=[\w-]+:\s*$)", re.MULTILINE)
 _STEP = re.compile(r"^\s*- (?=[\w-]+:)", re.MULTILINE)
 _NEVER = re.compile(r"^\s*if:\s*(?:\$\{\{\s*)?false(?:\s*\}\})?\s*$", re.MULTILINE)
-_PYTEST = re.compile(r"(?<![\w.])pytest(?=\s)")
-_END = re.compile(r"\s(?:&&|\|\||\||;)(?=\s|$)|;|\n")
-# A tests/ path given as an argument, not as the value of an option such as --deselect=.
-_PATH = re.compile(r"(?<![\w./=-])tests(?:/[\w.*?\[\]-]+)+")
-_IGNORE = re.compile(r"--ignore(-glob)?[=\s]\s*['\"]?([^\s'\"]+)")
-_NOT = re.compile(r"-m\s+\\?['\"]?not\s+(\w+)")
+# A tests/ path with a directory below tests/, as a whole argument.
+_PATH = re.compile(r"tests(?:/[\w.*?\[\]-]+)+")
+_NOT = re.compile(r"not\s+(\w+)")
 _SUITES = re.compile(r"TEAMUP_SCENARIOS[:=]\s*['\"]?([\w,]+)")
 _HOW = re.compile(r"`[^`]*\b(?:pytest|npm|node)\b[^`]*`")
+_ADDOPTS = "PYTEST_ADDOPTS"
+_VALUE = re.compile(
+    r"""\s*PYTEST_ADDOPTS:\s+(?:'((?:[^']|'')*)'|"((?:[^"\\]|\\.)*)"|([^\s'"|>#][^#]*?))"""
+    r"""(?:\s+\#.*)?\s*"""
+)
+_ASSIGN = re.compile(r"[A-Za-z_]\w*=(?!\().*", re.DOTALL)
+_REDIRECT = re.compile(r"\d*(?:&>>?|>>?|<<?)")
+_VARIABLE = re.compile(r"\$\{?(\w+)(?:\[[@*]\])?\}?")
+# Shell words that come before a command without changing what it runs.
+KEYWORDS = {"{", "!", "if", "then", "else", "elif", "do", "while", "until", "time", "exec"}
+# What may stand between the start of a command and ``pytest``, besides options.
+LAUNCHERS = {"uv", "run", "python", "python3", "py"}
+# pytest options that take no value. Any other option without ``=`` is read as taking the
+# next argument, so a path after an option the check does not know never counts.
+FLAGS = {
+    "--quiet", "--verbose", "--exitfirst", "--continue-on-collection-errors", "--showlocals",
+    "--strict-markers", "--strict-config", "--no-header", "--no-summary", "--no-cov",
+    "--last-failed", "--lf", "--failed-first", "--ff", "--new-first", "--nf", "--cache-clear",
+    "--disable-warnings", "--runxfail", "--stepwise", "--sw",
+}
+# Options with which pytest runs no test.
+DRY = {"--collect-only", "--co", "--fixtures", "--markers", "--setup-plan", "--help", "--version"}
+_SHORT_FLAGS = re.compile(r"-(?:[qvxsl]+|r\w+)")
+# node options that take no value; the rule for the others is the one above.
+NODE_FLAGS = {"--test", "--test-only", "--watch"}
+NODE_FLAG_PREFIXES = ("--no-", "--experimental-", "--enable-")
+
+
+class Unreadable(ValueError):
+    """Something the check will not guess at; the message says what to write instead."""
 
 
 def _under(file: str, path: str) -> bool:
@@ -114,23 +143,312 @@ class Run:
         return any(_matches(file, path) for path in self.paths)
 
 
-def _script(step: str) -> str | None:
-    """A step's shell script as one command per line, or None when it has none."""
-    _, colon, script = step.partition("run:")
-    if not colon:
+def _shell(script: str, split: bool = True) -> list[str]:
+    """A script without comments and line continuations, cut into its commands.
+
+    A command ends at a new line, ``;``, ``&&``, ``||``, ``|``, ``&`` and a parenthesis.
+    The words of an array assignment, ``name=( ... )``, are no command. With ``split``
+    false the cleaned text comes back whole, for the caller to search.
+    """
+    done: list[str] = []
+    now: list[str] = []
+    quote, at, size = "", 0, len(script)
+    while at < size:
+        char, after = script[at], script[at + 1 : at + 2]
+        if quote:
+            if char == "\\" and quote == '"' and after:
+                now.append(char + after)
+                at += 2
+                continue
+            if char == quote:
+                quote = ""
+        elif char == "\\" and after:
+            now.append(" " if after == "\n" else char + after)
+            at += 2
+            continue
+        elif char in "'\"":
+            quote = char
+        elif char == "#" and (at == 0 or script[at - 1].isspace()):
+            end = script.find("\n", at)
+            at = size if end < 0 else end
+            continue
+        elif char == "$" and after == "{":
+            end = script.find("}", at)
+            end = size if end < 0 else end + 1
+            now.append(script[at:end])
+            at = end
+            continue
+        elif split and char == "(" and script[at - 1 : at] == "=":
+            end = script.find(")", at)
+            at = size if end < 0 else end + 1
+            continue
+        elif split and char in "\n;()":
+            done.append("".join(now))
+            now = []
+            at += 1
+            continue
+        elif split and char in "&|" and not (char == "&" and ">" in (script[at - 1 : at], after)):
+            done.append("".join(now))
+            now = []
+            at += 2 if after == char else 1
+            continue
+        now.append(char)
+        at += 1
+    return [*done, "".join(now)]
+
+
+def _words(command: str) -> list[str] | None:
+    try:
+        return shlex.split(command)
+    except ValueError:
         return None
-    if script.lstrip().startswith(">"):
-        return " ".join(script.split("\n")[1:])
-    return re.sub(r"\\\n", " ", script)
 
 
-def _addopts(text: str) -> set[str]:
-    return {
-        marker
-        for line in text.splitlines()
-        if "PYTEST_ADDOPTS" in line
-        for marker in _NOT.findall(line)
-    }
+def _path(word: str) -> str | None:
+    word = word.removeprefix("./")
+    return word if _PATH.fullmatch(word) else None
+
+
+def _enclosed(text: str, start: int) -> str:
+    """The text from ``start`` to the parenthesis that closes the one before it."""
+    depth, quote, at = 1, "", start
+    while at < len(text):
+        char = text[at]
+        if quote:
+            quote = "" if char == quote else quote
+        elif char == "\\":
+            at += 1
+        elif char in "'\"":
+            quote = char
+        elif char in "()":
+            depth += 1 if char == "(" else -1
+            if not depth:
+                break
+        at += 1
+    return text[start:at]
+
+
+def _fed(text: str, word: str, depth: int = 0) -> list[str]:
+    """The tests/ paths a word stands for: itself, or what its variable was filled from.
+
+    A variable is read from an array assignment and from the ``find``, ``printf``, ``echo``
+    and ``ls`` commands of a ``mapfile`` or ``$( )`` that fills it, in the same step.
+    """
+    literal = _path(word)
+    if literal:
+        return [literal]
+    variable = _VARIABLE.fullmatch(word)
+    if not variable or depth > 3:
+        return []
+    name = re.escape(variable.group(1))
+    found = []
+    for match in re.finditer(rf"(?<![\w$]){name}=\(", text):
+        for item in _words(_enclosed(text, match.end())) or []:
+            found += _fed(text, item, depth + 1)
+    filled = rf"(?:mapfile|readarray)\s+(?:-\w+\s+)*{name}\s*<\s*<\(|(?<![\w$]){name}=\"?\$\("
+    for match in re.finditer(filled, text):
+        for command in _shell(_enclosed(text, match.end())):
+            words = _words(command) or []
+            if not words:
+                continue
+            if words[0] == "find":
+                items = []
+                for item in words[1:]:
+                    if item.startswith(("-", "(", "!")):
+                        break
+                    items.append(item)
+            elif words[0] == "printf":
+                items = words[2:]
+            elif words[0] in ("echo", "ls"):
+                items = [item for item in words[1:] if not item.startswith("-")]
+            else:
+                continue
+            for item in items:
+                found += _fed(text, item, depth + 1)
+    return found
+
+
+def _deselected(expression: str) -> set[str]:
+    """The markers a ``-m`` expression leaves out: ``not a``, or several joined by ``and``."""
+    names = set()
+    for term in re.split(r"\s+and\s+", expression.strip()) if expression.strip() else []:
+        match = _NOT.fullmatch(term)
+        if not match:
+            raise Unreadable(
+                f"cannot tell what -m {expression!r} leaves out; "
+                "use only `not <marker>` terms joined by `and`"
+            )
+        names.add(match.group(1))
+    return names
+
+
+def _pytest(arguments: list[str], suites: set[str]) -> Run | None:
+    """The run that pytest arguments describe, or None when they run nothing."""
+    paths: list[str] = []
+    ignored: list[tuple[bool, str]] = []
+    expression, at = "", 0
+
+    def value(always: bool) -> str:
+        nonlocal at
+        if at < len(arguments) and (always or not arguments[at].startswith("-")):
+            at += 1
+            return arguments[at - 1]
+        return ""
+
+    while at < len(arguments):
+        word = arguments[at]
+        at += 1
+        redirect = _REDIRECT.match(word)
+        if redirect:
+            if redirect.end() == len(word):
+                at += 1
+        elif word.startswith("--"):
+            name, given, text = word.partition("=")
+            if name in DRY:
+                return None
+            if name in FLAGS:
+                continue
+            if not given:
+                text = value(name in ("--ignore", "--ignore-glob"))
+            if name in ("--ignore", "--ignore-glob"):
+                if not text or any(char in text for char in "$`"):
+                    raise Unreadable(
+                        f"cannot tell what {name} {text} leaves out; "
+                        "write the path from the repository root, without a variable"
+                    )
+                ignored.append((name == "--ignore-glob", text))
+        elif word.startswith("-") and len(word) > 1:
+            if _SHORT_FLAGS.fullmatch(word):
+                continue
+            text = word[2:] or value(word in ("-m", "-k", "-p", "-o", "-c", "-W", "-n", "-r"))
+            if word[:2] == "-m":
+                expression = text
+        else:
+            path = _path(word)
+            if path:
+                paths.append(path)
+    return Run(PYTHON, paths, ignored, _deselected(expression), suites)
+
+
+def _node(arguments: list[str], text: str) -> Run:
+    paths: list[str] = []
+    at = 0
+    while at < len(arguments):
+        word = arguments[at]
+        at += 1
+        redirect = _REDIRECT.match(word)
+        if redirect:
+            if redirect.end() == len(word):
+                at += 1
+        elif word.startswith("-"):
+            takes_value = (
+                "=" not in word
+                and word not in NODE_FLAGS
+                and not word.startswith(NODE_FLAG_PREFIXES)
+            )
+            if takes_value and at < len(arguments) and not arguments[at].startswith("-"):
+                at += 1
+        else:
+            paths += _fed(text, word)
+    return Run(NODE, paths)
+
+
+def _addopts(lines: list[str]) -> list[str] | None:
+    """The arguments ``PYTEST_ADDOPTS`` holds in these YAML lines, or None when unset."""
+    found = None
+    for number, line in enumerate(lines):
+        if _ADDOPTS not in line:
+            continue
+        match = _VALUE.fullmatch(line)
+        below = next((later for later in lines[number + 1 :] if later.strip()), "")
+        indent = len(line) - len(line.lstrip())
+        folded = len(below) - len(below.lstrip()) > indent
+        single, double, plain = match.groups() if match else (None, None, None)
+        if single is not None:
+            text = single.replace("''", "'")
+        elif double is not None:
+            text = re.sub(r"\\(.)", r"\1", double)
+        else:
+            text = plain or ""
+        words = None if not match or folded or "${{" in text else _words(text)
+        if words is None:
+            raise Unreadable(
+                f"cannot read {_ADDOPTS} from `{line.strip()}`; "
+                "give it as one quoted value on the key's own line"
+            )
+        found = words
+    return found
+
+
+def _step(step: str) -> tuple[str | None, list[str]]:
+    """A step's shell script, or None when it has none, and the step's other lines."""
+    lines = step.split("\n")
+    for number, line in enumerate(lines):
+        match = re.match(r"\s*run:(?:\s+(.*))?$", line)
+        if not match:
+            continue
+        inline = (match.group(1) or "").strip()
+        if inline and inline[0] not in "|>":
+            return inline, lines[:number] + lines[number + 1 :]
+        body = lines[number + 1 :]
+        first = next((item for item in body if item.strip()), "")
+        indent = len(first) - len(first.lstrip())
+        end = next(
+            (
+                index for index, item in enumerate(body)
+                if item.strip() and len(item) - len(item.lstrip()) < indent
+            ),
+            len(body),
+        )
+        script = (" " if inline.startswith(">") else "\n").join(body[:end])
+        return script, lines[:number] + body[end:]
+    return None, lines
+
+
+def _commands(script: str, suites: set[str], addopts: list[str]) -> list[Run]:
+    """The test runs in one step's script."""
+    text = _shell(script, split=False)[0]
+    found, understood = [], 0
+    for command in _shell(script):
+        words = _words(command)
+        if words is None:
+            if re.search(r"(?<![\w.])pytest(?!\w)|node\s+--test", command):
+                raise Unreadable(f"cannot read the quoting of `{command.strip()}`")
+            continue
+        while words and words[0] in KEYWORDS:
+            del words[0]
+        options = addopts
+        while words and _ASSIGN.fullmatch(words[0]):
+            name, _, value = words.pop(0).partition("=")
+            if name == _ADDOPTS and "$" not in value and _words(value) is not None:
+                options = _words(value) or []
+                understood += 1
+        if not words or words[0] in INERT:
+            continue
+        if words[0] == "node" and "--test" in words:
+            found.append(_node(words[1:], text))
+        runner = next(
+            (at for at, word in enumerate(words) if word.rsplit("/", 1)[-1] == "pytest"), None
+        )
+        if runner is None:
+            continue
+        before = words[:runner]
+        if "install" in before:
+            continue
+        if any(word not in LAUNCHERS and not word.startswith("-") for word in before):
+            raise Unreadable(
+                f"cannot tell whether `{command.strip()}` runs pytest; "
+                "start the command with pytest, python -m pytest or uv run"
+            )
+        run = _pytest([*options, *words[runner + 1 :]], suites)
+        if run:
+            found.append(run)
+    if text.count(_ADDOPTS) > understood:
+        raise Unreadable(
+            f"a script sets {_ADDOPTS} in a way the check does not read; "
+            "set it under env: or in front of the pytest command"
+        )
+    return found
 
 
 def _uncommented(workflow: str) -> str:
@@ -139,39 +457,63 @@ def _uncommented(workflow: str) -> str:
     )
 
 
+def scan(workflow: str) -> tuple[list[Run], list[str]]:
+    """Every pytest and ``node --test`` run of one workflow's text, and what was unreadable.
+
+    A job with something unreadable counts for nothing, and the second list says what to
+    rewrite, each line starting with `` job <id>:`` or ``:``.
+    """
+    text = _uncommented(workflow)
+    head, jobs, body = text.partition("\njobs:\n")
+    found: list[Run] = []
+    errors: list[str] = []
+    try:
+        top = _addopts(head.split("\n")) if jobs else None
+    except Unreadable as error:
+        return [], [f": {error}"]
+    for job in _JOB.split(body if jobs else text):
+        name = job.split(":", 1)[0].strip() or "?"
+        lines = job.split("\n")
+        start = next(
+            (at for at, line in enumerate(lines) if re.fullmatch(r"\s*steps:\s*", line)), None
+        )
+        if start is None:
+            header, steps = lines, []
+        else:
+            indent = len(lines[start]) - len(lines[start].lstrip())
+            end = next(
+                (
+                    at for at in range(start + 1, len(lines))
+                    if lines[at].strip() and len(lines[at]) - len(lines[at].lstrip()) <= indent
+                ),
+                len(lines),
+            )
+            header, steps = lines[:start] + lines[end:], lines[start + 1 : end]
+        if _NEVER.search("\n".join(header)):
+            continue
+        suites = {suite for group in _SUITES.findall(job) for suite in group.split(",")}
+        kept = len(found)
+        try:
+            of_job = _addopts(header)
+            for step in _STEP.split("\n".join(steps)):
+                script, rest = _step(step)
+                of_step = _addopts(rest)
+                if script is None or _NEVER.search("\n".join(rest)):
+                    continue
+                options = next(
+                    (value for value in (of_step, of_job, top) if value is not None), []
+                )
+                found += _commands(script, suites, options)
+        except Unreadable as error:
+            # Nothing the job runs counts until it can be read.
+            del found[kept:]
+            errors.append(f" job {name}: {error}")
+    return found, errors
+
+
 def runs(workflow: str) -> list[Run]:
     """Every pytest and ``node --test`` step of one workflow's text that can run."""
-    text = _uncommented(workflow)
-    head, _, body = text.partition("\njobs:\n")
-    found = []
-    for job in _JOB.split(body or text):
-        header, _, steps = job.partition("steps:")
-        if _NEVER.search(header):
-            continue
-        suites = {name for group in _SUITES.findall(job) for name in group.split(",")}
-        deselected = _addopts(head) | _addopts(header)
-        for step in _STEP.split(steps or header):
-            script = _script(step)
-            if script is None or _NEVER.search(step.partition("run:")[0]):
-                continue
-            if NODE in script:
-                lines = [
-                    line for line in script.splitlines()
-                    if not line.strip().startswith(tuple(word + " " for word in INERT))
-                ]
-                found.append(Run(NODE, _PATH.findall("\n".join(lines))))
-            for match in _PYTEST.finditer(script):
-                rest = script[match.end():]
-                end = _END.search(rest)
-                command = rest[: end.start()] if end else rest
-                found.append(Run(
-                    PYTHON,
-                    _PATH.findall(command),
-                    [(bool(glob), value) for glob, value in _IGNORE.findall(command)],
-                    deselected | _addopts(step) | set(_NOT.findall(command)),
-                    suites,
-                ))
-    return found
+    return scan(workflow)[0]
 
 
 def scheduled(workflow: str, name: str, cadence: Any) -> bool:
@@ -278,12 +620,15 @@ def problems(root: Path = ROOT, policy: Path | None = None) -> list[str]:
     manual: Any = data.get("manual_tests", {})
     if not isinstance(manual, dict):
         return ["manual_tests must map a path under tests/ to the reason no job runs it"]
-    found = []
+    found: list[Run] = []
+    errors: list[str] = []
     folder = root / ".github/workflows"
     for workflow in sorted([*folder.glob("*.yml"), *folder.glob("*.yaml")]):
         text = workflow.read_text(encoding="utf-8")
         if scheduled(text, workflow.stem, data.get("cadence")):
-            found += runs(text)
+            readable, unreadable = scan(text)
+            found += readable
+            errors += [workflow.name + error for error in unreadable]
     files = test_files(root)
     marks = {
         file: file_marks(root / file) for file, kind in files.items() if kind == PYTHON
@@ -313,7 +658,7 @@ def problems(root: Path = ROOT, policy: Path | None = None) -> list[str]:
         for file in sorted(files)
         if file not in run_files and not any(_under(file, entry) for entry in manual)
     ]
-    return issues + misnamed(root)
+    return errors + issues + misnamed(root)
 
 
 def main(argv: list[str] | None = None) -> int:

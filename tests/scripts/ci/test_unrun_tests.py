@@ -336,3 +336,201 @@ def test_the_local_full_check_runs_the_linux_job_paths():
         assert run.paths == paths, job
     # The unit job is at its time limit, so the newly run tests are in the other one.
     assert local[0] == ["tests/server", "tests/client/shared", "tests/scripts/ci"]
+
+
+def _job(script: str, env: str = "", top: str = """'-m "not macos"'""") -> str:
+    """A workflow with one job, ``only``, whose single step runs ``script``."""
+    lines = "".join(f"          {line}\n" for line in script.splitlines())
+    return (
+        f"on: push\nenv:\n  PYTEST_ADDOPTS: {top}\n\njobs:\n  only:\n{env}"
+        f"    steps:\n      - name: Tests\n        run: |\n{lines}"
+    )
+
+
+def _problems(tmp_path: Path, files: list[str], workflow: str) -> list[str]:
+    root = tmp_path / f"r{len(list(tmp_path.iterdir()))}"
+    root.mkdir()
+    return unrun_tests.problems(_repository(root, files, workflow=workflow))
+
+
+def test_a_pytest_path_in_a_comment_or_an_inert_command_does_not_count(tmp_path):
+    unrun = [
+        "tests/quoted/test_a.py",
+        "tests/echoed/test_b.py",
+        "tests/remarked/test_c.py",
+        "tests/installed/test_d.py",
+    ]
+    workflow = _job(
+        'echo "pytest tests/quoted"\n'
+        "echo pytest tests/echoed\n"
+        "pytest tests/server  # tests/remarked is next\n"
+        "pip install pytest tests/installed\n"
+        "{ pytest tests/plain; } 2>&1 | tee log\n"
+        "if ! FOO=1 uv run --no-sync python3 -m pytest tests/install; then exit 1; fi\n"
+    )
+    files = ["tests/server/test_a.py", "tests/plain/test_p.py", "tests/install/test_w.py"]
+    assert _problems(tmp_path, [*files, *unrun], workflow) == _unrun(unrun)
+
+    # A command the check cannot read as a pytest run is an error, not a silent guess.
+    # Nothing else in that job counts until it is rewritten.
+    unreadable = _job("pytest tests/server") + "      - run: retry 3 pytest tests/plain\n"
+    issue, *rest = _problems(tmp_path, files[:1], unreadable)
+    assert issue.startswith("pr.yml job only: cannot tell whether `retry 3 pytest")
+    assert rest == _unrun(files[:1])
+
+
+def test_only_the_node_command_and_the_files_it_is_fed_count(tmp_path):
+    workflow = _job(
+        "rm -rf tests/stale\n"
+        "node scripts/build.js tests/built\n"
+        "cp tests/copied/x.test.cjs out/\n"
+        "paths=(\n  tests/web\n  tests/dash\n)\n"
+        'mapfile -t files < <(\n  find "${paths[@]}" tests/found -type f \\( -name \'*.test.cjs\' \\) | sort\n'
+        "  printf '%s\\n' \\\n    tests/one/only.test.mjs\n)\n"
+        "other=( tests/unused )\n"
+        'node --test --test-reporter=spec --test-reporter-destination tests/report "${files[@]}" '
+        "tests/direct 2>&1 | tee tests/teed/x.test.cjs\n"
+    )
+    run = [
+        "tests/web/a.test.cjs", "tests/dash/b.test.cjs", "tests/found/c.test.cjs",
+        "tests/one/only.test.mjs", "tests/direct/d.test.js",
+    ]
+    unrun = [
+        "tests/stale/a.test.cjs", "tests/built/b.test.cjs", "tests/copied/x.test.cjs",
+        "tests/unused/c.test.cjs", "tests/report/d.test.cjs", "tests/teed/x.test.cjs",
+    ]
+    assert _problems(tmp_path, [*run, *unrun], workflow) == _unrun(unrun)
+
+
+def test_every_not_term_deselects_and_any_other_marker_expression_is_an_error(tmp_path):
+    files = {
+        "tests/server/test_a.py": "def test_a(): pass\n",
+        "tests/server/test_slow.py": "import pytest\npytestmark = pytest.mark.slow\ndef test_a(): pass\n",
+        "tests/server/test_mac.py": "import pytest\npytestmark = pytest.mark.macos\ndef test_a(): pass\n",
+    }
+
+    def problems(script: str, top: str = "''") -> list[str]:
+        root = tmp_path / f"r{len(list(tmp_path.iterdir()))}"
+        root.mkdir()
+        _repository(root, [], workflow=_job(script, top=top))
+        for file, text in files.items():
+            _file(root, file, text)
+        return unrun_tests.problems(root)
+
+    assert problems("pytest tests/server") == []
+    assert problems("pytest -m 'not macos and not slow' tests/server") == _unrun(
+        ["tests/server/test_mac.py", "tests/server/test_slow.py"]
+    )
+    assert problems("pytest tests/server", top="""'-m "not slow and not macos"'""") == _unrun(
+        ["tests/server/test_mac.py", "tests/server/test_slow.py"]
+    )
+    # The command line comes after PYTEST_ADDOPTS, and the last -m is the one pytest uses.
+    assert problems("pytest -m 'not slow' tests/server", top="""'-m "not macos"'""") == _unrun(
+        ["tests/server/test_slow.py"]
+    )
+    for expression in ("macos", "not macos or slow", "not (macos)", "not macos and slow"):
+        issues = problems(f"pytest -m '{expression}' tests/server")
+        assert issues[0].startswith(f"pr.yml job only: cannot tell what -m '{expression}'"), issues
+        # The command counts for nothing until someone can read it.
+        assert issues[1:] == _unrun(list(files))
+        issues = problems("pytest tests/server", top=f"'-m \"{expression}\"'")
+        assert issues[0].startswith(f"pr.yml job only: cannot tell what -m '{expression}'")
+
+
+def test_pytest_arguments_are_read_as_pytest_reads_them(tmp_path):
+    unrun = [
+        "tests/cc/test_a.py", "tests/bt/test_b.py", "tests/de/test_c.py", "tests/rd/test_d.py",
+        "tests/cfg/test_e.py", "tests/unk/test_f.py", "tests/attached/test_g.py",
+        "tests/node/test_h.py", "tests/ig/test_i.py", "tests/cov/test_j.py",
+    ]
+    workflow = _job(
+        "pytest ./tests/dot -q -x tests/after-flags --confcutdir tests/cc --basetemp tests/bt \\\n"
+        "  --deselect tests/de/test_c.py::test_one --rootdir tests/rd -k tests/cfg \\\n"
+        "  --frobnicate tests/unk -ptests/attached --junitxml=tests/attached/x.xml \\\n"
+        "  tests/node/test_h.py::test_one --ignore tests/ig --cov tests/cov -rfEs tests/last\n"
+    )
+    run = [
+        "tests/dot/test_a.py", "tests/after-flags/test_b.py", "tests/last/test_c.py",
+    ]
+    assert _problems(tmp_path, [*run, *unrun], workflow) == _unrun(unrun)
+
+    # A command that only lists tests runs none.
+    for option in ("--collect-only", "--co"):
+        workflow = _job(f"pytest tests/dot {option}")
+        assert _problems(tmp_path, run[:1], workflow) == _unrun(run[:1])
+
+    # An ignored path the check cannot read is an error.
+    issue, *rest = _problems(
+        tmp_path, run[:1], _job('pytest tests/dot --ignore "$PWD/tests/dot/x"')
+    )
+    assert issue.startswith("pr.yml job only: cannot tell what --ignore $PWD/tests/dot/x")
+    assert rest == _unrun(run[:1])
+
+
+def test_the_nearest_pytest_addopts_wins_and_an_unreadable_one_is_an_error(tmp_path):
+    mac = "tests/server/test_mac.py"
+    text = "import pytest\npytestmark = pytest.mark.macos\ndef test_a(): pass\n"
+
+    def problems(workflow: str) -> list[str]:
+        root = tmp_path / f"r{len(list(tmp_path.iterdir()))}"
+        root.mkdir()
+        _repository(root, [], workflow=workflow)
+        _file(root, mac, text)
+        return unrun_tests.problems(root)
+
+    plain = _job("pytest tests/server")
+    assert problems(plain) == _unrun([mac])
+    # The job's value replaces the workflow's, and the step's replaces the job's.
+    job = "    env:\n      PYTEST_ADDOPTS: '-q'\n"
+    assert problems(_job("pytest tests/server", env=job)) == []
+    after = plain + "    env:\n      PYTEST_ADDOPTS: \"-q\"  # after the steps\n"
+    assert problems(after) == []
+    step = plain + "        env:\n          PYTEST_ADDOPTS: -q\n"
+    assert problems(step) == []
+    again = _job("pytest tests/server", env=job) + (
+        "        env:\n          PYTEST_ADDOPTS: '-m \"not macos\"'\n"
+    )
+    assert problems(again) == _unrun([mac])
+    assert problems(_job("PYTEST_ADDOPTS= pytest tests/server")) == []
+    assert problems(_job("PYTEST_ADDOPTS='-m \"not macos\"' pytest tests/server", top="''")) == _unrun(
+        [mac]
+    )
+
+    for value in (
+        ">-\n    -m\n    \"not macos\"", "|\n    -q", "\n    -q", "-q\n    -x", "${{ vars.ADDOPTS }}",
+        "'-m \"not macos\"\n    -q'", "'-m \"not macos'",
+    ):
+        issues = problems(_job("pytest tests/server", top=value))
+        assert issues[0].startswith("pr.yml: cannot read PYTEST_ADDOPTS"), (value, issues)
+    flow = plain.replace("env:\n  PYTEST_ADDOPTS: ", "env: {PYTEST_ADDOPTS: '-q'}\nx:\n  y: ", 1)
+    assert problems(flow)[0].startswith("pr.yml: cannot read PYTEST_ADDOPTS")
+    for script in (
+        "export PYTEST_ADDOPTS=-q\npytest tests/server",
+        'echo "PYTEST_ADDOPTS=-q" >> "$GITHUB_ENV"\npytest tests/server',
+    ):
+        issues = problems(_job(script))
+        assert issues[0].startswith("pr.yml job only: a script sets PYTEST_ADDOPTS"), issues
+
+
+def test_the_local_full_check_on_windows_runs_what_the_windows_unit_job_runs():
+    """On Windows, check --full leaves out the modules that cannot be imported there."""
+    workflow = (ROOT / ".github/workflows/pr.yml").read_text(encoding="utf-8")
+    text = workflow.split("\n  windows-unit:\n", 1)[1].split("\n  windows-st:\n", 1)[0]
+    (run,) = [run for run in unrun_tests.runs(text) if run.kind == unrun_tests.PYTHON]
+    assert run.paths == ["tests/scripts/ci", *check.WINDOWS_OPS]
+
+    linux = check.commands(True, "linux")
+    windows = check.commands(True, "win32")
+    assert linux == check.commands(True, "darwin")
+    assert [len(linux), linux[:4], linux[5:]] == [len(windows), windows[:4], windows[5:]]
+    assert [arg for arg in windows[4] if arg.startswith("tests/")] == [
+        "tests/integration", "tests/plugin/mcp", *check.WINDOWS_OPS,
+    ]
+    # The listed exclusions in those files are deselected, as the Windows job does.
+    policy = json.loads((ROOT / ".github/ci/policy.json").read_text(encoding="utf-8"))
+    listed = [
+        f"--deselect={node}"
+        for node in policy["windows_exclusions"]["pytest"]
+        if node.split("::")[0] in check.WINDOWS_OPS
+    ]
+    assert listed and [arg for arg in windows[4] if arg.startswith("--deselect=")] == listed
