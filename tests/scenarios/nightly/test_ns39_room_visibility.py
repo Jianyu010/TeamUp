@@ -11,6 +11,9 @@
 - NS-41: a database written by the release before hidden rooms is served by this
   Server: its old members get the answers that release gave, a real Client signs in
   to an old account and reads old history, and a hidden room made afterwards is hidden.
+- NS-42: real Clients create, read and widen a hidden room through their MCP tools.
+- NS-43: a real Client against a Server that runs without its reconciliation ledger
+  refuses hidden-room requests in plain words, sends nothing and creates no room.
 """
 
 from __future__ import annotations
@@ -465,5 +468,139 @@ def test_database_from_the_previous_release_is_served_and_hides_new_rooms(ws):
                 assert (await server.client.post(
                     f"/v1/rooms/{hidden_id}/join", headers=_auth(tokens["legacy"])
                 )).status_code == 404
+
+    asyncio.run(asyncio.wait_for(scenario(), allow(180)))
+
+
+@pytest.mark.scenario(
+    "NS-42",
+    "Real Clients create, read and widen a hidden room through their MCP tools",
+)
+def test_real_clients_manage_a_hidden_room_through_mcp(ws):
+    async def scenario() -> None:
+        clock = RoomClock()
+        keys = Crew.accounts("lead", "friend", "outsider")
+        server = FocusedServer(ws, keys, clock, accounts=True)
+        server.ledger_path = ws.path("reconciliation.jsonl")
+        stand_in = SimpleNamespace(url=f"http://127.0.0.1:{server.port}", tls=None)
+        desks = {name: Developer(ws, f"{name}-desk", stand_in, notify=False) for name in keys}
+        async with server:
+            crew = Crew(FocusedApi(server.client), server, clock, keys)
+            async with AsyncExitStack() as stack:
+                lead, _, _ = await _start_client(stack, crew, desks["lead"], "lead", "Release Lead")
+                friend, _, _ = await _start_client(stack, crew, desks["friend"], "friend", "Friend")
+                outsider, _, _ = await _start_client(stack, crew, desks["outsider"], "outsider", "Outsider")
+                names = {name: server.username(name) for name in keys}
+
+                # Create: the creator's account is added without being named.
+                created = await tool(lead, "create_room", name="Launch plan", visible_to=[names["friend"]])
+                room_id = created["room_id"]
+                assert created["visible_to_enabled"] is True
+                assert created["visible_to"] == sorted([names["lead"], names["friend"]])
+                board = await tool(lead, "get_board", room_id=room_id)
+                await tool(lead, "ack_board", room_id=room_id, version=board["version"])
+                listing = await tool(lead, "room_visible_to", room_id=room_id)
+                assert listing["visible_to"] == created["visible_to"] and listing["can_grant"] is True
+                mine = next(r for r in (await tool(lead, "list_rooms"))["rooms"] if r["room_id"] == room_id)
+                assert mine["visible_to_enabled"] is True
+
+                # A listed account finds and joins it; an unlisted one learns nothing.
+                assert room_id in json.dumps(await tool(friend, "list_joinable_rooms"))
+                await tool(friend, "join_room", room_id=room_id)
+                board = await tool(friend, "get_board", room_id=room_id)
+                await tool(friend, "ack_board", room_id=room_id, version=board["version"])
+                assert (await tool(friend, "room_visible_to", room_id=room_id))["can_grant"] is False
+                assert room_id not in json.dumps(await tool(outsider, "list_joinable_rooms"))
+                for operation, extra in (
+                    ("join_room", {}), ("room_visible_to", {}),
+                    ("grant_room_visibility", {"username": names["outsider"]}),
+                ):
+                    await tool(outsider, operation, error="not_found", room_id=room_id, **extra)
+
+                # Only the trusted leader widens the list, and a repeat changes nothing.
+                await tool(
+                    friend, "grant_room_visibility", error="forbidden",
+                    room_id=room_id, username=names["outsider"],
+                )
+                await tool(
+                    lead, "grant_room_visibility", error="invalid_request",
+                    room_id=room_id, username="nobody-by-this-name",
+                )
+                widened = await tool(lead, "grant_room_visibility", room_id=room_id, username=names["outsider"])
+                assert widened["visible_to"] == sorted(names.values())
+                assert await tool(
+                    lead, "grant_room_visibility", room_id=room_id, username=names["outsider"]
+                ) == widened
+                await server.restart()
+                assert room_id in json.dumps(await tool(outsider, "list_joinable_rooms"))
+                await tool(outsider, "join_room", room_id=room_id)
+
+                # A child is hidden with its parent and names no accounts of its own.
+                child = await tool(
+                    lead, "create_linked_room", parent_room_id=room_id, name="Side room",
+                    client_request_id=str(uuid4()),
+                )
+                children = (await tool(lead, "list_child_rooms", room_id=room_id))["rooms"]
+                assert [(c["room_id"], c.get("visible_to_enabled")) for c in children] == [
+                    (child["room_id"], True)
+                ]
+                await tool(
+                    lead, "create_linked_room", error="conflict", parent_room_id=room_id,
+                    name="Other", client_request_id=str(uuid4()), visible_to=[names["friend"]],
+                )
+
+    asyncio.run(asyncio.wait_for(scenario(), allow(240)))
+
+
+@pytest.mark.scenario(
+    "NS-43",
+    "A real Client refuses hidden rooms on a Server without the ledger and creates nothing",
+)
+def test_real_client_refuses_hidden_rooms_on_a_server_without_the_ledger(ws):
+    async def scenario() -> None:
+        clock = RoomClock()
+        keys = Crew.accounts("lead")
+        server = FocusedServer(ws, keys, clock, accounts=True)  # no reconciliation ledger
+        stand_in = SimpleNamespace(url=f"http://127.0.0.1:{server.port}", tls=None)
+        desk = Developer(ws, "lead-desk", stand_in, notify=False)
+        async with server:
+            crew = Crew(FocusedApi(server.client), server, clock, keys)
+            async with AsyncExitStack() as stack:
+                lead, _, token = await _start_client(stack, crew, desk, "lead", "Release Lead")
+                plain = await tool(lead, "create_room", name="Open room")
+                assert "visible_to_enabled" not in plain
+
+                async def rooms_on_server() -> bytes:
+                    listed = await server.client.get(
+                        "/v1/rooms?include_membership=true", headers=_auth(token)
+                    )
+                    directory = await server.client.get("/v1/room-directory", headers=_auth(token))
+                    return listed.content + directory.content
+
+                before = await rooms_on_server()
+                requests = [
+                    ("teamup_create_room", {"name": "Launch plan", "visible_to": []}),
+                    ("teamup_create_room", {"name": "Launch plan", "visible_to": [server.username("lead")]}),
+                    ("teamup_create_linked_room", {
+                        "parent_room_id": plain["room_id"], "name": "Side",
+                        "client_request_id": str(uuid4()), "visible_to": [],
+                    }),
+                    ("teamup_room_visible_to", {"room_id": plain["room_id"]}),
+                    ("teamup_grant_room_visibility", {
+                        "room_id": plain["room_id"], "username": server.username("lead"),
+                    }),
+                ]
+                for name, arguments in requests:
+                    answer = await lead.call_tool(name, arguments)
+                    text = json.dumps([getattr(part, "text", None) for part in answer.content])
+                    assert answer.isError, (name, text)
+                    assert "unsupported_capability" in text, (name, text)
+                    assert "does not offer hidden rooms" in text, (name, text)
+                    assert "nothing was sent and no room was created or changed" in text, (name, text)
+                # No room appeared, hidden or ordinary, and ordinary work goes on.
+                assert await rooms_on_server() == before
+                await tool(lead, "create_room", name="Another open room")
+                private = await tool(lead, "create_room", name="Private room", visibility="private")
+                assert "visible_to_enabled" not in private
 
     asyncio.run(asyncio.wait_for(scenario(), allow(180)))

@@ -942,6 +942,8 @@ class RoomCommands[ActiveBinding: Binding]:
                 keys.append("history_policy")
             if any(key not in result for key in keys):
                 raise unavailable()
+            # A hidden room says so, and who can see it (room-visibility.md#operations).
+            keys += [key for key in ("visible_to_enabled", "visible_to") if key in result]
             result = {key: result[key] for key in keys}
         elif kind == "send_message":
             message_id = receipt["message_id"]

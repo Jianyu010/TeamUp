@@ -29,6 +29,16 @@ MEMBER_REJECTION_MAX_RETRY_SECONDS = 60
 MEMBER_REJECTIONS = frozenset({"not_registered", "unauthorized", "member_identity_changed"})
 
 
+# Requests that need a Server with the `room_visibility` capability, besides any
+# request that carries `visible_to`.
+HIDDEN_ROOM_METHODS = frozenset({"room_visible_to", "grant_room_visibility"})
+HIDDEN_ROOMS_UNSUPPORTED = (
+    "This TeamUp Server does not offer hidden rooms (room_visibility), so nothing was "
+    "sent and no room was created or changed. The Server must be upgraded and run with "
+    "its reconciliation ledger; ask the person who runs it."
+)
+
+
 class Coordinator:
     def __init__(
         self, bindings, delivery, inbox, lifecycle, upstream, notices, *,
@@ -171,7 +181,7 @@ class Coordinator:
                 "revoke_room_invitation", "list_my_invitations", "private_retention_policy",
                 "revive_room",
             }
-            or params.get("visibility") == "private"
+            or params.get("visibility") == "private" or "visible_to" in params
             or "invitation_id" in params or "invitation_token" in params
             or "room_id" in params or "parent_room_id" in params
             or method in {"list_rooms", "list_joinable_rooms", "list_archived_rooms",
@@ -404,6 +414,8 @@ class Coordinator:
             fields["include_membership"] = "true"
         if method in {"join_room", "leave_room"}:
             fields.pop("client_request_id", None)
+        if method in HIDDEN_ROOM_METHODS or "visible_to" in params:
+            await self._require_hidden_rooms(session, revision, binding)
         if method == "publish_board":
             # The durable command, shared with the Console, calls this field `version`.
             params = {**params, "version": params["expected_version"]}
@@ -446,6 +458,25 @@ class Coordinator:
                 "The Server does not filter tasks by inactivity; upgrade the Server.",
             )
         return result
+
+    async def _require_hidden_rooms(self, session, revision, binding):
+        """Refuse a hidden-room request locally unless the Server offers hidden rooms.
+
+        Nothing is sent, and ``visible_to`` is never dropped to create an ordinary room
+        instead (room-visibility.md#compatibility). A Server from before hidden rooms
+        and a Server that runs without its reconciliation ledger look the same here.
+        """
+        try:
+            capabilities = await self._upstream.request(
+                "GET", "/sync/capabilities", binding.member_token
+            )
+        except ClientError as exc:
+            if exc.code != "not_found":
+                raise
+            capabilities = None
+        self.bindings.require_binding(session, revision)
+        if not isinstance(capabilities, dict) or capabilities.get("room_visibility") is not True:
+            raise ClientError("unsupported_capability", HIDDEN_ROOMS_UNSUPPORTED)
 
     async def _check_retirement(self, session):
         if self.bindings.suspended(session):

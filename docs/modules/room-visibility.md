@@ -1,6 +1,6 @@
 # Room visibility (`visible_to`)
 
-Status: **agreed contract. The Server implements everything on this page except [conversion of an existing room](#converting-an-existing-room).** Client, MCP and Console support, and conversion, land in follow-up changes; until then a hidden room is created and managed through the HTTP routes below. The repository owner asked for this feature on 2026-12-25. The lead decided the open choices of the first draft and an independent check compared the draft with every caller on the same day; this page includes both.
+Status: **agreed contract. The Server, the Client IPC and the MCP tools implement everything on this page except [conversion of an existing room](#converting-an-existing-room).** Console support and conversion land in follow-up changes; until then a hidden room is created and widened through the MCP tools or the HTTP routes below, and an account is removed only through the HTTP route. The repository owner asked for this feature on 2026-12-25. The lead decided the open choices of the first draft and an independent check compared the draft with every caller on the same day; this page includes both.
 
 A room can carry a list of accounts, `visible_to`. A room with this list is a **hidden room**. Only members of the listed accounts can find it, join it, read it, or learn that it exists. To an account that was never listed, it does not exist.
 
@@ -319,8 +319,8 @@ Upgrade the Server first, then the Client and MCP.
 
 ## Callers
 
-- **Client IPC.** `create_room` and `create_linked_room` accept `visible_to`. New operations `room_visible_to` and `grant_room_visibility` mirror the member routes. All four check the capability first.
-- **MCP.** `teamup_create_room` and `teamup_create_linked_room` gain optional `visible_to` (usernames). New tools `teamup_room_visible_to(room_id)` and `teamup_grant_room_visibility(room_id, username)`. Room lists pass `visible_to_enabled` through. There is no revoke or conversion tool.
+- **Client IPC.** `create_room` and `create_linked_room` accept `visible_to`. New operations `room_visible_to` and `grant_room_visibility` mirror the member routes. A request that carries `visible_to`, and either new operation, reads `GET /v1/sync/capabilities` first and is refused locally with `unsupported_capability` when the Server does not advertise `room_visibility`. The refusal says in plain words that the Server does not offer hidden rooms, that nothing was sent and no room was created or changed, and that the Server must be upgraded and run with its reconciliation ledger. A Server from before this contract and a Server without the ledger get the same words, because the Client cannot tell them apart. A failed capability read is reported as it is and nothing is sent. These requests also need the private transport, like other private-room requests. The result of a durable `create_room` adds `visible_to_enabled` and `visible_to` for a hidden room.
+- **MCP.** `teamup_create_room` gains optional `visible_to` (usernames). `teamup_create_linked_room` does not: a child takes its parent's list and the Server accepts only an empty list there, so the tool offers nothing an agent could use; its description says that a child of a hidden room is hidden. New tools `teamup_room_visible_to(room_id)` and `teamup_grant_room_visibility(room_id, username)`. Room lists pass `visible_to_enabled` through. There is no revoke or conversion tool, and the descriptions say that removing an account is for a trusted human. When an older local Client rejects a hidden-room request as `invalid_request`, the plugin adds that nothing was created, that the Client may be older than the plugin, and not to create an ordinary room instead.
 - **Local Console.** The create-room dialog offers "Only chosen accounts can see this room". A hidden room carries a "Hidden" label wherever the room is named. Room Settings shows "Who can see this room" with the accounts, an **Add account** action, and for a signed-in trusted human **Remove** and, after conversion ships, **Hide this room**. Every control is reachable and operable from the keyboard. The Console shows only what the Server returned for the acting session or signed-in account. These existing behaviors change so that a projection never outlives or widens the Server's answer:
   - The Workspace takes the room directory from one ready session and shows it for every session. It must take a hidden entry only from a session owned by the signed-in Console account, so one account's directory is never shown under another's.
   - A room stays in the list after the last local membership ends when the directory still has it. A room the directory no longer returns is removed at once, without waiting for a later refresh.
@@ -362,7 +362,14 @@ Every night, in `tests/scenarios/nightly/test_ns39_room_visibility.py`, on Linux
 | NS-40 | Three seeded histories of 60 steps with Server restarts, checked against the model after every step |
 | NS-41 | The database written by the previous release is served: old members get that release's answers, a real Client signs in to an old account, and a hidden room made afterwards is hidden |
 
-The new Client operations and MCP tools join the NS-39 sweep in the change that adds them; the sweep reads the tool list, so a tool that takes a room and has no entry fails it.
+The NS-39 sweep reads the Client's tool list, so it covers `teamup_room_visible_to` and `teamup_grant_room_visibility` since they exist, and a later tool that takes a room and has no entry fails it. Two more scenarios run through real Clients:
+
+| Scenario | Guard |
+| --- | --- |
+| NS-42 | Real Clients create a hidden room with `visible_to` through MCP (the durable `create_room` command), read the list, join from a listed account, are refused from an unlisted one, widen the list as the trusted leader only, and create a hidden child |
+| NS-43 | A real Client against a Server without the ledger refuses every hidden-room request with `unsupported_capability` in plain words, and the Server holds no new room afterwards |
+
+Per pull request, `tests/client/shared/src/teamup_client/test_room_visibility_ipc.py` covers the Client against a Server that offers hidden rooms and against capability answers of an older Server or one without the ledger, and `tests/plugin/mcp/src/teamup_mcp/test_room_visibility_tools.py` covers the tools, their descriptions and an older local Client. An older Server is represented by its capability answer; no real older Server process is run.
 
 ### Implementation notes
 

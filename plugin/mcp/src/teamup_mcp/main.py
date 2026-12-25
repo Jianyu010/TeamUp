@@ -35,6 +35,18 @@ PAGE = {
 }
 HISTORY = PAGE | {"before": {"type": "integer", "minimum": 1}}
 RETRY = {"type": "string", "minLength": 1, "maxLength": 128}
+USERNAME = {"type": "string", "minLength": 1, "maxLength": 64}
+VISIBLE_TO = {
+    "type": "array",
+    "items": USERNAME,
+    "maxItems": 50,
+    "description": (
+        "Makes a hidden room: only members of these TeamUp accounts (sign-in usernames), "
+        "and of your own account, can find, join or read it. Nobody else can tell it "
+        "exists. Pass [] to hide it from every account but your own. This cannot be "
+        "undone, and an account can be removed later only by a trusted human in the Console."
+    ),
+}
 DESCRIPTION = {"type": ["string", "null"], "minLength": 1, "maxLength": 8_000}
 TASK_STATUS = {"type": "string", "enum": ["open", "finished"]}
 TASK_OUTCOME = {
@@ -210,7 +222,10 @@ TOOLS = [
         "Create and join a team-visible task room (or invite-only private room). "
         "Before creating a private room, call teamup_private_retention_policy and ask the human "
         "whether to use ordinary backups (default) or opt-in indefinite archival. "
-        "The room has a required board.",
+        "The room has a required board. Pass visible_to only when your human asks for a "
+        "room that other accounts must not know about: it creates a hidden room, which is "
+        "always private (leave visibility out or set it to private). A Server that does "
+        "not offer hidden rooms answers unsupported_capability and creates nothing.",
         {"name": NAME},
         {
             "rules": TEXT,
@@ -219,12 +234,14 @@ TOOLS = [
             "visibility": {"type": "string", "enum": ["public", "private"]},
             "retention_choice": {"type": "string", "enum": ["ordinary_backups", "indefinite_archive"]},
             "retention_approval_id": UUID,
+            "visible_to": VISIBLE_TO,
         },
     ),
     tool(
         "create_linked_room",
         "Create and join a focused child of a joined root room. Its initial lease lasts "
-        "five hours. Private parents always create private children. "
+        "five hours. Private parents always create private children. A child of a hidden "
+        "room is hidden too and is visible to the same accounts as its parent. "
         "Use a fresh client_request_id and reuse it on retry.",
         {"parent_room_id": UUID, "name": NAME, "client_request_id": RETRY},
         {
@@ -322,6 +339,25 @@ TOOLS = [
         "Read the room's trusted account pool, eligible account candidates, policy revision, "
         "and pending human-confirmation proposals.",
         ROOM,
+    ),
+    tool(
+        "room_visible_to",
+        "Read which TeamUp accounts can find and join a hidden room you are a member of. "
+        "Returns visible_to_enabled (false for a room that is not hidden), the usernames in "
+        "visible_to, per-account detail, and can_grant: whether you may add an account. "
+        "For a child room this is its parent's list.",
+        ROOM,
+    ),
+    tool(
+        "grant_room_visibility",
+        "Let every member of one more TeamUp account find and join a hidden root room, by "
+        "the account's sign-in username. Only the room's leader or deputy whose own account "
+        "is in the room's trusted pool may do this (can_grant in teamup_room_visible_to). "
+        "It gives no role in the room and invites nobody: tell the account's members, or "
+        "invite one with teamup_invite_to_room. Do it only when your human asks. It cannot "
+        "be undone from here: only a trusted human can remove an account, in the Console. "
+        "Repeating it for a listed account changes nothing.",
+        ROOM | {"username": USERNAME},
     ),
     tool(
         "propose_trusted_pool_change",
@@ -717,6 +753,30 @@ async def unread_hint(
     return hint
 
 
+HIDDEN_ROOM_TOOLS = ("teamup_room_visible_to", "teamup_grant_room_visibility")
+
+
+def hidden_room_support_hint(name, arguments, code):
+    """Say what an invalid_request may mean when the local Client predates hidden rooms.
+
+    A Server that does not offer hidden rooms is reported by a current Client as
+    unsupported_capability, in its own plain words. An older local Client knows
+    neither the new tools nor ``visible_to`` and rejects them as a bare
+    invalid_request, which a current Client also returns for wrong arguments, so this
+    is worded as a possibility.
+    """
+    if code != "invalid_request" or not isinstance(arguments, dict):
+        return ""
+    if name not in HIDDEN_ROOM_TOOLS and "visible_to" not in arguments:
+        return ""
+    return (
+        " Nothing was created or changed. If these arguments are right, the TeamUp Client "
+        "on this computer may be older than this plugin and not know hidden rooms: tell "
+        "your human to update the TeamUp Client. Do not create an ordinary room instead "
+        "unless your human asks for one."
+    )
+
+
 def outcome_support_hint(name, arguments, code):
     """Say what to do when a close is unsettled or a peer predates task outcomes.
 
@@ -980,6 +1040,7 @@ def create_mcp(
                         "launch and the existing installation key."
                     )
             detail += outcome_support_hint(name, arguments, error.code)
+            detail += hidden_room_support_hint(name, arguments, error.code)
             return CallToolResult(
                 isError=True,
                 content=[
