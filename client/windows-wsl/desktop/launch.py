@@ -284,6 +284,10 @@ def main():
                 "The Console URL must be handed to the launcher over a private pipe."
             )
         path = args.config.expanduser().absolute()
+        if not os.path.lexists(path):
+            # First run (#571): the desktop offers to create the profile.
+            print(json.dumps({"state": "setup_required", "intent": "disconnected"}), flush=True)
+            return 0
         value = ensure_console(
             path,
             args.client.expanduser().absolute(),
