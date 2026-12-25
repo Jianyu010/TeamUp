@@ -288,19 +288,189 @@ def test_the_coverage_job_reads_every_outcome_file_a_job_writes():
     assert sorted(windows.replace("\\", " ").split()) == sorted(written["windows"])
 
 
-def test_the_fast_drive_holds_a_private_folder_for_later_steps(tmp_path, monkeypatch, capsys):
+NETWORK_SERVICE = "S-1-5-20"
+
+
+class _Drive:
+    """A drive root whose owner the fake Windows commands read and change."""
+
+    def __init__(self, monkeypatch, root, *, setowner=0, after="S-1-5-32-544", read=0):
+        self.root, self.owner, self.after = root, NETWORK_SERVICE, after
+        self.setowner, self.read, self.calls = setowner, read, []
+        real = subprocess.run
+
+        def run(command, **options):
+            if command[0] == "powershell":
+                assert f"'{root}'" in command[-1] and "SecurityIdentifier" in command[-1]
+                self.calls.append("owner")
+                return subprocess.CompletedProcess(
+                    command, self.read, f"{self.owner}\n", "denied")
+            if command[0] == "icacls":
+                assert command[1] == str(root)
+                self.calls.append(" ".join(command[2:]) or "list")
+                if command[2:] and not self.setowner:
+                    self.owner = self.after
+                return subprocess.CompletedProcess(command, self.setowner if command[2:] else 0)
+            assert command[1:4] == ["-m", "teamup_server.main", "provision"]
+            assert options.get("check") is True
+            self.calls.append("provision")
+            return real(command, **options)
+
+        monkeypatch.setattr(windows_pytest.subprocess, "run", run)
+        monkeypatch.setattr(windows_pytest, "FAST_DRIVE", root)
+
+
+@pytest.fixture
+def github_env(tmp_path, monkeypatch):
+    # A drive that no test path is on, on any platform.
+    monkeypatch.setenv("SystemDrive", "Q:")
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
     env = tmp_path / "env"
     monkeypatch.setenv("GITHUB_ENV", str(env))
-    monkeypatch.setattr(windows_pytest, "FAST_DRIVE", tmp_path / "missing")
+    return env
+
+
+@pytest.fixture
+def root(tmp_path):
+    folder = tmp_path / "root"
+    folder.mkdir()
+    return folder
+
+
+CHANGE = "/setowner *S-1-5-32-544"
+
+
+def test_a_runner_without_the_fast_drive_changes_nothing(
+    tmp_path, monkeypatch, github_env, capsys
+):
+    drive = _Drive(monkeypatch, tmp_path / "missing")
     assert windows_pytest.main(["use-fast-drive"]) == 0
     assert "::warning::" in capsys.readouterr().out
-    assert not env.exists()
+    assert drive.calls == [] and not github_env.exists()
 
-    monkeypatch.setattr(windows_pytest, "FAST_DRIVE", tmp_path)
-    assert windows_pytest.main(["use-fast-drive"]) == 0
-    folder = tmp_path / "tu-ci-tests"
-    assert folder.is_dir()
-    assert env.read_text(encoding="utf-8") == f"TEMP={folder}\nTMP={folder}\n"
+
+@pytest.mark.parametrize(("arguments", "name", "variables"), [
+    ([], "tu-ci-tests", ["TEMP", "TMP"]),
+    (["tu-ci-np", "--env", "TEAMUP_SCENARIO_TMPDIR"], "tu-ci-np",
+     ["TEMP", "TMP", "TEAMUP_SCENARIO_TMPDIR"]),
+    (["tu-ci-np", "--env", "TEAMUP_SCENARIO_TMPDIR", "--env", "TMPDIR"], "tu-ci-np",
+     ["TEMP", "TMP", "TEAMUP_SCENARIO_TMPDIR", "TMPDIR"]),
+], ids=["pull-request", "nightly", "weekly"])
+def test_the_fast_drive_holds_a_private_folder_for_later_steps(
+    root, monkeypatch, github_env, capsys, arguments, name, variables
+):
+    drive = _Drive(monkeypatch, root)
+    assert windows_pytest.main(["use-fast-drive", *arguments]) == 0
+    # The owner is printed, changed for the root alone and read back before anything is made.
+    assert drive.calls == ["owner", "list", CHANGE, "owner", "provision"]
+    out = capsys.readouterr().out
+    assert f"is owned by {NETWORK_SERVICE}" in out and "is now owned by S-1-5-32-544" in out
+    folder = root / name
+    assert [path.name for path in root.iterdir()] == [name] and folder.is_dir()
+    assert github_env.read_text(encoding="utf-8") == "".join(
+        f"{variable}={folder}\n" for variable in variables)
+
+
+@pytest.mark.parametrize(("fault", "calls", "message"), [
+    ({"setowner": 5}, ["owner", "list", CHANGE], "/setowner exited 5"),
+    ({"after": NETWORK_SERVICE}, ["owner", "list", CHANGE, "owner"],
+     f"is owned by {NETWORK_SERVICE} after the change"),
+    ({"after": "S-1-5-32-5440"}, ["owner", "list", CHANGE, "owner"],
+     "is owned by S-1-5-32-5440 after the change"),
+    ({"read": 1}, ["owner", "list", CHANGE, "owner"],
+     "is owned by an unknown account after the change"),
+], ids=["setowner-fails", "owner-unchanged", "another-owner", "owner-unreadable"])
+def test_a_drive_whose_owner_cannot_be_put_right_stops_the_job(
+    root, monkeypatch, github_env, capsys, fault, calls, message
+):
+    drive = _Drive(monkeypatch, root, **fault)
+    assert windows_pytest.main(["use-fast-drive"]) == 1
+    errors = [line for line in capsys.readouterr().out.splitlines()
+              if line.startswith("::error::")]
+    assert len(errors) == 1 and message in errors[0]
+    # Nothing is provisioned, and no later step is pointed at another place.
+    assert drive.calls == calls and list(root.iterdir()) == [] and not github_env.exists()
+
+
+@pytest.mark.parametrize(("variable", "value"), [
+    ("GITHUB_ACTIONS", None), ("GITHUB_ACTIONS", ""), ("GITHUB_ACTIONS", "false"),
+    ("GITHUB_ENV", None), ("GITHUB_ENV", ""),
+])
+def test_outside_github_actions_the_drive_is_left_alone(
+    root, monkeypatch, github_env, capsys, variable, value
+):
+    drive = _Drive(monkeypatch, root)
+    if value is None:
+        monkeypatch.delenv(variable)
+    else:
+        monkeypatch.setenv(variable, value)
+    assert windows_pytest.main(["use-fast-drive"]) == 1
+    out = capsys.readouterr().out
+    assert out.startswith("::error::") and "only in GitHub Actions" in out
+    assert drive.calls == [] and drive.owner == NETWORK_SERVICE
+    assert list(root.iterdir()) == [] and not github_env.exists()
+
+
+def test_a_folder_that_cannot_be_provisioned_stops_the_job(root, monkeypatch, github_env):
+    drive = _Drive(monkeypatch, root)
+    (root / "tu-ci-tests").write_text("in the way", encoding="utf-8")
+    # Nothing catches this, so the command exits with an error.
+    with pytest.raises(subprocess.CalledProcessError) as failed:
+        windows_pytest.main(["use-fast-drive"])
+    assert failed.value.returncode != 0 and drive.calls[-1] == "provision"
+    assert not github_env.exists()
+
+
+@pytest.mark.parametrize("system", ["D:", "d:", None])
+def test_the_system_drive_is_never_touched(monkeypatch, github_env, capsys, system):
+    drive = _Drive(monkeypatch, Path("D:/"))
+    if system is None:
+        monkeypatch.delenv("SystemDrive")
+    else:
+        monkeypatch.setenv("SystemDrive", system)
+    assert windows_pytest.main(["use-fast-drive"]) == 1
+    assert "::error::" in capsys.readouterr().out
+    assert drive.calls == [] and not github_env.exists()
+
+
+@pytest.mark.parametrize("arguments", [
+    [""], [".."], ["tu-ci-"], ["other"], ["tu-ci-x/../y"], ["tu-ci-x\\y"], ["C:\\tu-ci-x"],
+    ["--env", "A=B"], ["--env", ""], ["--env", "A\nB"],
+])
+def test_a_folder_or_variable_of_another_form_is_refused(
+    root, monkeypatch, github_env, arguments
+):
+    drive = _Drive(monkeypatch, root)
+    with pytest.raises(SystemExit) as stop:
+        windows_pytest.main(["use-fast-drive", *arguments])
+    assert stop.value.code == 2 and drive.calls == []
+
+
+def _fails_the_job(job):
+    """The step that prepares the drive always runs, and its failure stops the job."""
+    (step,) = [part for part in job.split("\n      - ") if "use-fast-drive" in part]
+    assert not re.search(r"^\s+(continue-on-error|if|shell):", step, re.MULTILINE), step
+    assert "||" not in step, step
+
+
+@pytest.mark.parametrize(("workflow", "job", "arguments"), [
+    ("nightly", "windows-perf", "tu-ci-np --env TEAMUP_SCENARIO_TMPDIR"),
+    ("weekly", "windows", "tu-ci-np --env TEAMUP_SCENARIO_TMPDIR --env TMPDIR"),
+])
+def test_the_performance_jobs_use_the_same_command_in_bash(workflow, job, arguments):
+    text = (ROOT / f".github/workflows/{workflow}.yml").read_text(encoding="utf-8")
+    # No workflow prepares the drive by itself, whatever the job.
+    assert text.count("use-fast-drive") == 1
+    assert "teamup_server.main provision" not in text and "D:\\" not in text
+    (body,) = [part for part in re.split(r"\n  (?=[\w-]+:\n)", text)
+               if part.startswith(f"{job}:\n")]
+    command = "        run: uv run --no-sync python -m scripts.ci.windows_pytest use-fast-drive"
+    assert f"{command} {arguments}\n" in body
+    assert body.index("uv sync") < body.index(command) < body.index("tests.scenarios.perf")
+    _fails_the_job(body)
+    # A folder made from pwsh has an owner that provision refuses.
+    assert re.search(r"    defaults:\n      run:\n        shell: bash\n", body)
+    assert "shell: pwsh" not in body
 
 
 def test_every_windows_pytest_job_keeps_its_files_on_the_faster_drive():
@@ -311,6 +481,9 @@ def test_every_windows_pytest_job_keeps_its_files_on_the_faster_drive():
     for job in tested:
         drive = job.index("python -m scripts.ci.windows_pytest use-fast-drive")
         assert job.index("uv sync") < drive < job.index("python -m pytest"), job[:40]
+        _fails_the_job(job)
+        assert "    defaults:\n      run:\n        shell: bash\n" in job, job[:40]
+        assert "shell: pwsh" not in job, job[:40]
 
 
 def test_coverage_lists_every_uncovered_node_on_its_own_line(tmp_path, capsys, monkeypatch):
