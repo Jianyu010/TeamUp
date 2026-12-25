@@ -148,11 +148,11 @@ class ReleaseServer:
         }
 
 
-def manager_for(store, server, *, legacy=False, auto_approve=True):
+def manager_for(store, server, *, legacy=False, auto_approve=True, account=ACCOUNT):
     install = Install("installer", "codex-mac", auto_approve=auto_approve)
     config = SimpleNamespace(
         server_url=SERVER,
-        account_token=None if legacy else ACCOUNT,
+        account_token=None if legacy else account,
         enrollment_key="legacy" if legacy else None,
         bindings=(),
         installs=(install,),
@@ -1421,5 +1421,26 @@ def test_rejecting_again_keeps_the_release_owed_for_a_credential_still_watched(
         server.bound[own] = MEMBER  # The enrollment lands, and is released.
         assert await manager.release_rejected(IDENTITY) == "released"
         assert server.bound == {} and owing(store) == []
+
+    run(scenario, tmp_path)
+
+
+def test_a_read_that_gets_no_answer_is_not_a_refusal_however_long_it_lasts(tmp_path, monkeypatch):
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(_bindings, "monotonic", lambda: clock.now)
+
+    async def scenario(store):
+        server = ReleaseServer()
+        manager, install = manager_for(store, server)
+        session = await enrolled(manager, install, server)
+        manager.decide_session(IDENTITY, "rejected")
+        server.fail = {"read": "unavailable"}  # The account route still answers.
+
+        for _ in range(3):
+            assert await manager.release_rejected(IDENTITY) == "pending"
+            clock.now += _bindings.REJECTED_RELEASE_QUIET_SECONDS + 10
+        assert owing(store) == [IDENTITY]
+        assert server.bound == {session.binding.member_token: MEMBER}
+        assert ("GET", "/auth/capabilities") not in server.requests
 
     run(scenario, tmp_path)
