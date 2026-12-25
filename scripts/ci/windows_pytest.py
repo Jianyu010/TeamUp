@@ -4,13 +4,14 @@
     python3 -m scripts.ci.windows_pytest run-excluded --out results/x.excluded.jsonl \
         [--ignore-glob GLOB] PATH...
     python3 -m scripts.ci.windows_pytest coverage --linux FILE... --windows FILE...
-    python -m scripts.ci.windows_pytest use-fast-drive
+    python -m scripts.ci.windows_pytest use-fast-drive [FOLDER] [--env NAME]...
 
 ``deselect`` prints one ``--deselect=<node ID>`` per ``windows_exclusions.pytest`` entry.
 ``run-excluded`` runs the listed IDs that fall under PATH (and not under an ignored glob),
 writing their outcome file; it writes an empty file when none do. ``coverage`` applies the
 shared ``results.windows_coverage`` rule to the outcome files. ``use-fast-drive`` points the
-job's later steps at a private temporary folder on ``D:``. Standard library only.
+job's later steps at a private temporary folder on ``D:``, after giving that drive's root a
+owner the Server trusts; ``--env`` names further variables to point there. Standard library only.
 """
 
 from __future__ import annotations
@@ -19,9 +20,10 @@ import argparse
 import fnmatch
 import os
 import posixpath
+import re
 import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from scripts.ci import pytest_outcomes, results
@@ -30,6 +32,7 @@ from scripts.ci.results import covered_by
 
 SUITE = "pytest"
 FAST_DRIVE = Path("D:/")
+ADMINISTRATORS = "S-1-5-32-544"
 PREFIXES = ("covered-by:", "no-equivalent:")
 # The options every Windows pytest step uses; pr.yml's main steps spell out the same ones
 # (tests/scripts/ci/test_windows_pytest.py checks that they match).
@@ -243,20 +246,75 @@ def _coverage(args: argparse.Namespace) -> int:
     return 1 if issues else 0
 
 
+def _owner(root: Path) -> str:
+    """The SID that owns a folder, or an empty string when it cannot be read."""
+    sid = "[System.Security.Principal.SecurityIdentifier]"
+    script = f"(Get-Acl -LiteralPath '{root}').GetOwner({sid}).Value"
+    done = subprocess.run(
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+        capture_output=True, text=True, check=False,
+    )
+    if done.returncode:
+        print(f"Get-Acl {root} exited {done.returncode}: {done.stderr.strip()}", flush=True)
+        return ""
+    return done.stdout.strip()
+
+
+def _own_drive_root(root: Path) -> str:
+    """Give a drive's root to Administrators; what went wrong, or an empty string.
+
+    The hosted runner's ``D:`` belongs to NETWORK SERVICE, which the Server refuses to
+    keep storage under (#767). Only the root's owner changes: no entry, nothing below it.
+    """
+    print(f"{root} is owned by {_owner(root) or 'an unknown account'}", flush=True)
+    subprocess.run(["icacls", str(root)], check=False)
+    changed = subprocess.run(
+        ["icacls", str(root), "/setowner", f"*{ADMINISTRATORS}"], check=False
+    )
+    if changed.returncode:
+        return f"icacls {root} /setowner exited {changed.returncode}"
+    owner = _owner(root)
+    if owner != ADMINISTRATORS:
+        return f"{root} is owned by {owner or 'an unknown account'} after the change"
+    print(f"{root} is now owned by {owner}", flush=True)
+    return ""
+
+
 def _use_fast_drive(args: argparse.Namespace) -> int:
-    """C: can stall for seconds on one flush, long enough to time out a healthy Client (#640)."""
+    """C: can stall for seconds on one flush, long enough to time out a healthy Client (#640).
+
+    Run it from a bash step. In a pwsh step of the elevated runner a new folder belongs to
+    Administrators, not to the runner's account, and ``provision`` refuses it.
+    """
+    system = os.environ.get("SystemDrive", "")
+    if not system or PureWindowsPath(FAST_DRIVE).drive.upper() == system.upper():
+        print(f"::error::{FAST_DRIVE} is or may be the system drive; its owner is not changed.")
+        return 1
     if not FAST_DRIVE.is_dir():
         print("::warning::This runner has no D: drive, so the tests use the slower C:.")
         return 0
-    folder = FAST_DRIVE / "tu-ci-tests"
+    problem = _own_drive_root(FAST_DRIVE)
+    if problem:
+        print(f"::error::The Server would refuse the test files' drive: {problem}.")
+        return 1
+    folder = FAST_DRIVE / args.folder
     # The Server and Client refuse a folder that other accounts can write to.
     subprocess.run(
         [sys.executable, "-m", "teamup_server.main", "provision", "--path", str(folder)],
         check=True,
     )
     with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
-        env.write(f"TEMP={folder}\nTMP={folder}\n")
+        env.writelines(f"{name}={folder}\n" for name in ("TEMP", "TMP", *args.env))
     return 0
+
+
+def _matching(pattern: str):
+    """An argparse type that accepts only text the whole pattern matches."""
+    def check(value: str) -> str:
+        if not re.fullmatch(pattern, value):
+            raise argparse.ArgumentTypeError(f"{value!r} does not match {pattern}")
+        return value
+    return check
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -273,7 +331,13 @@ def main(argv: list[str] | None = None) -> int:
     cover.add_argument("--linux", type=Path, nargs="+", required=True)
     cover.add_argument("--windows", type=Path, nargs="+", required=True)
     cover.set_defaults(run=_coverage)
-    commands.add_parser("use-fast-drive").set_defaults(run=_use_fast_drive)
+    fast = commands.add_parser("use-fast-drive")
+    # The nightly clean-up step deletes only a folder with this prefix.
+    fast.add_argument("folder", nargs="?", default="tu-ci-tests",
+                      type=_matching(r"tu-ci-[a-z0-9-]+"))
+    fast.add_argument("--env", action="append", default=[], metavar="NAME",
+                      type=_matching(r"[A-Z][A-Z0-9_]*"))
+    fast.set_defaults(run=_use_fast_drive)
     args = parser.parse_args(argv)
     return int(args.run(args))
 
