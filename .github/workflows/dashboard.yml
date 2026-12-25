@@ -1,7 +1,8 @@
 # Dashboards (docs/ci/README.md): a daily line of repository statistics (stars, watchers, issues,
 # PRs, releases, traffic) to data/repo.jsonl and of CI health (pass rates per workflow, merges)
 # to data/ci.jsonl on the ci-data branch, and the static pages from
-# dashboards/site/ synced to that branch's root, which GitHub Pages serves.
+# dashboards/site/ synced to that branch's root, which GitHub Pages serves. The daily run also
+# warns about jobs that come close to their own time limit, in its job summary only.
 #
 # Dispatched daily by gate-tick.yml (09:30 Asia/Shanghai) and on every push to main that changes
 # the pages. Runs main's scripts only, on a trusted runner.
@@ -41,7 +42,7 @@ jobs:
             -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
             -o "$RUNNER_TEMP/tree.tar.gz" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA"
           tar -xzf "$RUNNER_TEMP/tree.tar.gz" -C "$GITHUB_WORKSPACE" --strip-components=1 --no-same-owner \
-            --wildcards '*/scripts/ci/*' '*/.github/ci/*' '*/dashboards/site/*'
+            --wildcards '*/scripts/ci/*' '*/.github/ci/*' '*/.github/workflows/*' '*/dashboards/site/*'
           rm -f "$RUNNER_TEMP/tree.tar.gz"
       - name: Repository statistics
         if: ${{ github.event_name == 'workflow_dispatch' }}
@@ -67,3 +68,11 @@ jobs:
             python3 -E -s -m scripts.ci.results publish --kind ci ci.json
           fi
           python3 -E -s -m scripts.ci.results sync-site dashboards/site
+      # Last, and never a failure: a report on yesterday's jobs must not cost the published data.
+      - name: Job time limits
+        if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' }}
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -E -s -m scripts.ci.job_limits

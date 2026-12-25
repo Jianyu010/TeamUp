@@ -197,6 +197,22 @@ Results and statistics are published to the `ci-data` branch. GitHub Pages serve
 | Performance | Nightly performance, including DM latency, five-agent rooms at three load levels, and performance degradation as history grows |
 | Agents | Weekly scenarios and metrics from real agents |
 
+### Job time limits
+
+A job that runs out of time reports as cancelled and blocks the gate, so it looks like a flaky check. The daily `Dashboard` run therefore compares how long each job ran the day before (UTC) with that job's own `timeout-minutes`, and shows a warning on the run and a table in its job summary for every job that reached 70 percent. When a job is listed there, split it rather than raise the limit. This is a report only: it never fails a run, the gate does not read it, and it is not published to `ci-data` or the pages.
+
+- The limits come from the workflow files on `main`. A job without `timeout-minutes` has GitHub's 360 minutes. Durations from a pull request that changes a limit are compared with the limit on `main`.
+- Only job limits are compared. A step with its own shorter `timeout-minutes` can run out of time while its job is still below 70 percent.
+- Every attempt of a run counts. A cancelled job that ran for its whole limit is shown as cancelled at its limit. The linked job page says whether the limit was the reason or, rarely, a newer run. One that was cancelled below 70 percent is unknown, because nobody knows how long it would have run.
+- Unknown is never shown as fine. It covers jobs that had not finished, times or limits that cannot be read, job names that no workflow on `main` has, and runs that could not be read.
+
+Run it for any day with a token that can read Actions.
+
+```bash
+GITHUB_REPOSITORY=Jianyu010/TeamUp GITHUB_TOKEN=$(gh auth token) \
+  python3 -m scripts.ci.job_limits --date 2026-12-24
+```
+
 ## Labels
 
 `issues.yml` processes new issues in this order.
