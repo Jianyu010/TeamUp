@@ -203,9 +203,10 @@ async function createSettings({base, directory, namespace = "", storage, invoke,
       if (id && selected && unsupported(selected)) return {error: "unsupported_connection"};
       const form = providers?.find(x => x.id === input.provider);
       // First run (#571): a save addressed to the original entry publishes
-      // the original profile. It is accepted only while this process runs
-      // that entry, and never on a host without connection types.
-      const firstRun = op === "save" && selected === original && current === original && !noConnectionTypes;
+      // the original profile, and a test addressed to it also reports what
+      // that save would refuse. Both are accepted only while this process
+      // runs that entry, and never on a host without connection types.
+      const firstRun = selected === original && current === original && !noConnectionTypes;
       if (!form || form.mode !== "native" || !input.fields || typeof input.fields !== "object" || Array.isArray(input.fields)
           || (id && (!selected || (selected === original && !firstRun)))) return {error: "invalid_request"};
       const fields = {...input.fields};
@@ -216,9 +217,11 @@ async function createSettings({base, directory, namespace = "", storage, invoke,
       const same = selected?.provider === form.id && isDeepStrictEqual(selected.fields, fields);
       const secret = credential || (same ? unseal(selected) : "");
       const values = secret ? {...fields, credential: secret} : fields;
-      if (op === "test") return invoke({op, provider: form.id, values});
+      if (firstRun && (credential || input.name !== undefined)) return {error: "invalid_request"};
+      // The helper checks the base path of a first-run test; one that
+      // predates the check ignores the path and only probes.
+      if (op === "test") return invoke({op, provider: form.id, values, ...(firstRun ? {config: base} : {})});
       if (firstRun) {
-        if (credential || input.name !== undefined) return {error: "invalid_request"};
         // The Client configuration owner probes the draft and then publishes
         // by exclusive creation, so it alone decides that nothing is
         // replaced. The catalog is not written: this entry already runs.

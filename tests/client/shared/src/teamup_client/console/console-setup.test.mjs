@@ -171,8 +171,9 @@ test("the screen never asks for a password and sends nothing to sign-in", async 
   assert.equal(fx.connected, 0);
   await fx.connect();
   assert.deepEqual(fx.requests.map(request => request.path), ["/api/settings", "/api/settings", "/api/settings"]);
-  // Test carries no id and saves nothing; Connect publishes the original profile.
-  assert.deepEqual(fx.requests[1].body, {op: "test", provider: "https", fields: {url: "https://team.example", ca_file: ""}});
+  // Test names the original entry, as Connect does, and saves nothing; Connect publishes the original profile.
+  assert.deepEqual(fx.requests[1].body,
+    {op: "test", id: "default", provider: "https", fields: {url: "https://team.example", ca_file: ""}});
   assert.deepEqual(fx.requests[2].body,
     {op: "save", id: "default", provider: "https", fields: {url: "https://team.example", ca_file: ""}});
   assert.equal(fx.connected, 1);
@@ -215,7 +216,9 @@ test("a failed check is reported in plain words and can be retried", async () =>
   assert.equal(fx.connected, 1);
   assert.equal(status.dataset.error, "false");
   for (const [code, text] of [
-    ["profile_exists", /already exists/], ["client_running", /still running/], ["update_required", /Update the TeamUp Client runtime/],
+    ["profile_exists", /already exists/], ["client_running", /still running in the background.*Restart this computer/],
+    ["profile_location_unusable", /cannot use the place where it keeps its profile/],
+    ["update_required", /Update the TeamUp Client runtime/],
     ["host_verification_failed", /host key/], ["file_unavailable", /missing or inaccessible/],
     ["some_new_code", /Could not complete the request/],
   ]) {
@@ -226,6 +229,10 @@ test("a failed check is reported in plain words and can be retried", async () =>
     assert.match(failing.node("setup-status").textContent, text);
     // A code is never shown raw.
     assert.ok(!failing.node("setup-status").textContent.includes(code));
+    // Test connection reports the same refusal, and never says to choose Connect.
+    await failing.testConnection();
+    assert.match(failing.node("setup-status").textContent, text);
+    assert.equal(failing.node("setup-status").dataset.error, "true");
   }
 });
 
@@ -266,7 +273,11 @@ test("with a deleted named profile the saved connections are offered by name onl
   await fx.settle();
   assert.deepEqual(fx.requests.at(-1).body, {op: "select", id: "lab"});
   assert.equal(fx.connected, 0);
-  // A new connection here is a named one; the original profile is not published.
+  // A new connection here is a named one; the original profile is not published, and a test names no entry.
+  fx.fill({name: "Work 2", url: "https://team.example"});
+  await fx.testConnection();
+  assert.deepEqual(fx.requests.at(-1).body,
+    {op: "test", provider: "https", fields: {url: "https://team.example", ca_file: ""}});
   assert.deepEqual(fx.fields().map(field => field.box.name), ["name", "url", "ca_file"]);
   fx.fill({name: "Work 2", url: "https://team.example"});
   await fx.connect();

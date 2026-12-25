@@ -12,7 +12,8 @@ const messages = {
   secure_storage_unavailable: "Protected credential storage is unavailable.",
   invalid_request: "Check your input and try again.",
   profile_exists: "A TeamUp profile already exists on this computer. Quit TeamUp and open it again to use it.",
-  client_running: "An earlier TeamUp Client is still running for this profile. Quit TeamUp, stop that Client, then try again.",
+  client_running: "TeamUp is still running in the background from an earlier setup, so it cannot connect yet. Restart this computer, then open TeamUp and connect again.",
+  profile_location_unusable: "TeamUp cannot use the place where it keeps its profile on this computer. Ask the person who set up TeamUp here to check that folder, then try again.",
   update_required: "Update the TeamUp Client runtime, then try again.",
   switching: "TeamUp is already opening a connection.",
 };
@@ -214,7 +215,9 @@ export function startSetup({onConnected}) {
     const fields = Object.fromEntries(boxes.map(box => [box.name, box.value.trim()]));
     const name = fields.name;
     delete fields.name;
-    const target = op === "test" ? {} : named() ? {name} : {id: "default"};
+    // A first-run test names the original entry, as the save does, so the
+    // host also reports what Connect would refuse.
+    const target = named() ? (op === "test" ? {} : {name}) : {id: "default"};
     void run(async () => {
       const result = await request(op, {...target, provider: chosen.id, fields});
       if (op === "test") return showStatus("Connection verified. Choose Connect to continue.");

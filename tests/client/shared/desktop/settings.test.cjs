@@ -561,12 +561,16 @@ test("the native Windows shell publishes no destination route", async () => {
 // First run (#571): a save addressed to the original entry publishes the
 // original profile through the helper's `setup` operation.
 function firstRun(t, overrides = {}) {
-  const state = {published: false, reopened: 0, setups: []};
+  const state = {published: false, reopened: 0, setups: [], tests: []};
   const providers = [{id: "https", mode: "native", fields: [{id: "url"}, {id: "ca_file", type: "file", optional: true}]}];
   return fixture(t, {
     invoke: async input => {
       if (input.op === "describe") return {providers};
-      if (input.op !== "setup") return input.values.url === "offline" ? {error: "server_unavailable"} : {state: "ready"};
+      if (input.op !== "setup") {
+        state.tests.push(input);
+        return input.values.url === "offline" ? {error: "server_unavailable"}
+          : input.config && state.refusal ? {error: state.refusal} : {state: "ready"};
+      }
       state.setups.push(input);
       if (state.published) return {error: "profile_exists"};
       if (input.values.url === "offline") return {error: "server_unavailable"};
@@ -643,9 +647,11 @@ test("a first-run save is refused from elsewhere, with extra input, and outside 
     {fields: {...draft.fields, credential: "secret"}},
     {name: "Mine"},
     {provider: "chat-test"},
-    {op: "test"},
+    {op: "test", name: "Mine"},
+    {op: "test", fields: {...draft.fields, credential: "secret"}},
   ]) assert.deepEqual(await send({...draft, ...extra}), {error: "invalid_request"}, JSON.stringify(extra));
   assert.deepEqual(state.setups, []);
+  assert.deepEqual(state.tests, []);
 
   // A named entry is running: the original profile is not published behind it.
   assert.equal((await send({op: "save", name: "Work", provider: "https", fields: draft.fields})).state, "switching");
@@ -658,7 +664,26 @@ test("a first-run save is refused from elsewhere, with extra input, and outside 
   // A host that offers no connection types never publishes a profile.
   const native = await firstRun(t, {noConnectionTypes: true});
   assert.deepEqual(await native.send(draft), {error: "invalid_request"});
+  assert.deepEqual(await native.send({...draft, op: "test"}), {error: "invalid_request"});
   assert.deepEqual(native.state.setups, []);
+  assert.deepEqual(native.state.tests, []);
+});
+
+test("a first-run test names the base path so the helper reports what Connect would refuse", async t => {
+  const {send, state, directory} = await firstRun(t);
+  // The renderer's path is ignored: the helper is handed the bridge's own.
+  assert.deepEqual(await send({...draft, op: "test", config: "/untrusted/client.json"}), {state: "ready"});
+  assert.deepEqual(state.tests, [{op: "test", provider: "https", values: draft.fields, config: base}]);
+  state.refusal = "client_running";
+  assert.deepEqual(await send({...draft, op: "test"}), {error: "client_running"});
+  // A test from Settings names no entry, so the helper only probes.
+  state.tests.length = 0;
+  assert.deepEqual(await send({op: "test", provider: "https", fields: draft.fields}), {state: "ready"});
+  assert.deepEqual(state.tests, [{op: "test", provider: "https", values: draft.fields}]);
+  // Nothing was published, reopened or written.
+  assert.deepEqual(state.setups, []);
+  assert.equal(state.reopened, 0);
+  assert.deepEqual(await readdir(directory), []);
 });
 
 test("a Client runtime without the setup operation asks for an update and publishes nothing", async t => {
