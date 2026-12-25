@@ -227,7 +227,7 @@ def test_the_owner_keeps_the_members_of_a_server_that_moved(ws, relays):
         listed = json.loads(await client.owner("server-moved"))
         assert listed == {"server": relay.url, "other_addresses": [
             {"address": server.url, "label": server.url},
-        ]}
+        ], "set_aside": []}
         assert json.loads(await client.owner("server-moved", "--from", server.url + "/")) == {
             "server": relay.url, "from": server.url, "sessions": 1, "set_aside": 1,
         }
