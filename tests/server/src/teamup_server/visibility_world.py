@@ -51,6 +51,7 @@ class World:
     root: Path
     clock: Clock = field(default_factory=Clock)
     allow_private: bool = True
+    ledger: bool = True  # hidden rooms need the reconciliation ledger
 
     def __post_init__(self) -> None:
         self.db_path = self.root / "teamup.sqlite3"
@@ -61,7 +62,10 @@ class World:
         self.core = Collaboration(self.db_path, {}, clock=self.clock)
         self.client = TestClient(
             create_app(
-                self.db_path, clock=self.clock, allow_private_room_creation=self.allow_private
+                self.db_path, clock=self.clock, allow_private_room_creation=self.allow_private,
+                reconciliation_ledger_path=(
+                    self.root / "reconciliation.jsonl" if self.ledger else None
+                ),
             )
         )
 
@@ -367,7 +371,9 @@ class HiddenRoomModel:
         member = rng.choice(outside)
         username = member.account.username
         response = self.world.post(member, f"/v1/rooms/{self.room_id}/join")
-        expected = 404 if username not in self.listed else 403 if username in self.fenced else 200
+        # A fence never binds an account in the room's trusted pool.
+        held_out = username in self.fenced and username not in self.trusted
+        expected = 404 if username not in self.listed else 403 if held_out else 200
         assert response.status_code == expected, (username, response.text)
         if expected == 200:
             self.inside.add(member.member_id)

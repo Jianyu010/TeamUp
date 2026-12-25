@@ -368,3 +368,20 @@ Promotion is blocked (nonzero exit) if the ledger is missing, unreadable, trunca
 A private closure in the verified ledger takes precedence over a public room in an older snapshot with the same ID. Reconciliation applies private admission and the original closure and production expiry times, including the deadline in the closure notice. Replaying the decision cannot reopen the room or extend that deadline. Each private room has its own closure record. For recoverable closures the ledger stores the trusted account IDs at closure. If an older record omits them and the snapshot was still active, the restored room stays closed without revival authority.
 
 The backup and restore commands run outside TeamUp Server and Client. Deploy them independently of application releases.
+
+### Hidden rooms need the ledger (#795)
+
+A [hidden room](room-visibility.md) is a room that only the accounts on its `visible_to` list can find. Two decisions about such a room are recorded only in the reconciliation ledger: removing an account from the list (`visible_to_revoked`) and the rejoin fence set when a member is removed from the room (`visible_to_fenced`). A snapshot taken earlier does not hold them, so a restore without the ledger would let those accounts back in.
+
+- **Run the Server with the ledger.** Hidden rooms are offered only by a Server started with `--reconciliation-ledger /path/to/reconciliation.jsonl`. Without the option the Server does not advertise the feature and refuses to create a hidden room. Nothing else changes for such a Server.
+- **Keep the option once hidden rooms exist.** If a Server that holds hidden rooms is started without its ledger, the rooms stay hidden and readable, but granting, revoking, removing a member from a hidden room and creating a room under one are refused with `conflict` and the reason `reconciliation_ledger_required`. Start the Server with `--reconciliation-ledger` again to fix it.
+- **Restore.** `teamup-server reconcile-restore` always takes `--ledger`, and for a database that holds a hidden room there is no way around it. Reconciliation run without a ledger is refused and changes nothing in the restored database:
+
+  ```text
+  Reconciliation blocked: this database holds a hidden room (visible_to). Accounts removed from its list and rejoin fences set after the backup are recorded only in the reconciliation ledger. Run reconcile-restore again with --ledger and the path of this deployment's ledger file.
+  ```
+
+  Run `teamup-server reconcile-restore --db /path/to/private-restore/teamup.db --ledger /path/to/reconciliation.jsonl` with the ledger of this deployment, not a new empty file: an empty ledger verifies and replays nothing. A database with no hidden room is reconciled exactly as before.
+- **What a restore replays.** Revokes and fences made after the snapshot are applied again. An account added to a list after the snapshot is not on the restored list, and a fence lifted after the snapshot is in place again; a trusted human grants the account again. Both directions fail closed.
+- **Rollback.** A Server from before hidden rooms cannot read a ledger that contains a `visible_to_revoked` or `visible_to_fenced` entry: it will not start with that ledger and cannot run `reconcile-restore` against it. Once the first such entry is written, this release is the oldest that can be rolled back to. Before that, a rollback works as for earlier releases.
+

@@ -61,7 +61,7 @@ def test_admin_entry_checks_live_grants_and_credential_purpose(ws, admin_workspa
     enrollment = sign_in(api, "reader", password)
     console_token = sign_in(api, "reader", password, console=True)
     exchange = "/v1/auth/console-session"
-    assert api.call("GET", ENTRY, enrollment) == {"admin": False, "room_visibility": True}
+    assert api.call("GET", ENTRY, enrollment) == {"admin": False}
     assert api.call("GET", ENTRY, console_token, error="unauthorized") == 401
     assert api.call("GET", ROOMS, enrollment, error="unauthorized") == 401
     assert api.call("GET", ROOMS, console_token, error="forbidden") == 403
@@ -183,8 +183,7 @@ def test_admin_account_creation_and_permissions(admin_workspace):
     )
     assert api.call("POST", ACCOUNTS, admin, json=create, error="conflict") == 409
     assert api.call("GET", ENTRY, sign_in(api, "new-user", create["password"])) == {
-        "admin": False,
-        "room_visibility": True,
+        "admin": False
     }
     assert (
         api.call(
@@ -254,7 +253,7 @@ def test_admin_password_reset_revokes_human_sessions(managed_account):
         )
         == 401
     )
-    assert api.call("GET", ENTRY, sign_in(api, "managed", updated)) == {"admin": False, "room_visibility": True}
+    assert api.call("GET", ENTRY, sign_in(api, "managed", updated)) == {"admin": False}
     assert (
         api.call("GET", "/v1/members/me", member.token)["member_id"] == member.member_id
     )

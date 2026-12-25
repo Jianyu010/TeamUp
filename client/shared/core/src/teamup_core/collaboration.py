@@ -1528,7 +1528,9 @@ def _notice_visible_sql(room: str, owner: str) -> str:
     """Who may still be served a notice about room alias ``room`` (a ``rooms`` row).
 
     A live hidden room serves its effective list. A closed one serves the accounts that
-    were listed at closure and, until the purge removes the list rows, are still listed.
+    were listed at closure and are still listed. The purge deletes every notice that this
+    rule would not serve and then drops the frozen list, so what is left of a purged
+    room is served as it stands.
     """
     live = _visible_to_sql(f"{room}.room_id", owner)
     return f"""(
@@ -1536,11 +1538,16 @@ def _notice_visible_sql(room: str, owner: str) -> str:
         OR ({room}.archived_at IS NULL AND {live})
         OR (
             {room}.archived_at IS NOT NULL
-            AND EXISTS (
-                SELECT 1 FROM json_each(COALESCE({room}.frozen_visible_to, '[]')) AS fv
-                WHERE fv.value = {owner}
+            AND (
+                {room}.purged_at IS NOT NULL
+                OR (
+                    EXISTS (
+                        SELECT 1 FROM json_each(COALESCE({room}.frozen_visible_to, '[]')) AS fv
+                        WHERE fv.value = {owner}
+                    )
+                    AND {live}
+                )
             )
-            AND ({room}.purged_at IS NOT NULL OR {live})
         )
     )"""
 
@@ -1585,6 +1592,21 @@ def _hidden_from(connection: sqlite3.Connection, room_id: str, owner_id: str | N
     )
 
 
+def _fenced(connection: sqlite3.Connection, room_id: str, owner_id: str | None) -> bool:
+    """Whether a rejoin fence keeps ``owner_id``'s members from joining ``room_id`` openly.
+
+    A fence on the root room also covers its children. A fence never binds an account
+    in the trusted pool of the room being joined (room-visibility.md#removal-and-the-rejoin-fence).
+    """
+    if owner_id is None:
+        return False
+    fence = connection.execute(
+        "SELECT 1 FROM room_visible_to_fences WHERE owner_id = ? AND room_id IN (?, ?)",
+        (owner_id, room_id, _visible_root(connection, room_id)),
+    ).fetchone()
+    return fence is not None and not _is_trusted_owner(connection, room_id, owner_id)
+
+
 def _with_visible_flag(row: sqlite3.Row, fields: tuple[str, ...]) -> dict:
     """Project ``fields`` and mark a hidden room; other rooms keep their existing shape."""
     entry = {field: row[field] for field in fields}
@@ -1607,7 +1629,7 @@ def _visible_accounts(connection: sqlite3.Connection, room_id: str) -> list[dict
         SELECT v.owner_id, a.username, v.granted_at, v.source,
             EXISTS (
                 SELECT 1 FROM room_visible_to_fences AS f
-                WHERE f.room_id = ?1 AND f.owner_id = v.owner_id
+                WHERE f.room_id IN (?1, ?2) AND f.owner_id = v.owner_id
             ) AS fenced
         FROM room_visible_to AS v JOIN accounts AS a ON a.owner_id = v.owner_id
         WHERE v.room_id = ?2
@@ -3008,6 +3030,15 @@ class Collaboration:
             self._reconciliation_ledger = ReconciliationLedger(
                 self._reconciliation_ledger_path, self._deployment_id
             )
+
+    def _hidden_rooms_supported(self) -> bool:
+        """Hidden rooms need the reconciliation ledger: revokes and fences made after a
+        backup exist nowhere else (room-visibility.md#a-server-without-the-ledger)."""
+        return self._reconciliation_ledger is not None
+
+    def _require_visibility_ledger(self) -> None:
+        if not self._hidden_rooms_supported():
+            raise CollaborationError("conflict", reason="reconciliation_ledger_required")
 
     def _record_ledger(self, kind: str, payload: dict[str, object], recorded_at: str) -> None:
         if self._reconciliation_ledger is not None:
@@ -4466,7 +4497,7 @@ class Collaboration:
             ).fetchone()
             return {
                 "admin": console_read is not None,
-                "room_visibility": True,
+                **({"room_visibility": True} if self._hidden_rooms_supported() else {}),
                 **({"owner_id": owner_id} if include_owner else {}),
             }
 
@@ -6648,6 +6679,12 @@ class Collaboration:
         # room is hidden and uses its parent's list (room-visibility.md#create).
         hidden = visible_to is not None or hidden_child
         listed: list[sqlite3.Row] = []
+        if visible_to is not None and not self._hidden_rooms_supported():
+            # The answer an older Server gives for the unknown field, so a Client has
+            # one path for "not supported here".
+            raise CollaborationError("invalid_request")
+        if hidden:
+            self._require_visibility_ledger()
         if visible_to is not None:
             if (
                 not isinstance(visible_to, list)
@@ -6811,6 +6848,8 @@ class Collaboration:
                 "SELECT visibility FROM rooms WHERE room_id = ?", (parent_room_id,)
             ).fetchone()["visibility"]
             parent_hidden = _visible_to_enabled(connection, parent_room_id)
+            if visible_to is not None and not self._hidden_rooms_supported():
+                raise CollaborationError("invalid_request")
             # The list belongs to the parent: a child names no accounts, and a hidden
             # room never sits under a room that is not hidden.
             if visible_to is not None and (visible_to or not parent_hidden):
@@ -8726,10 +8765,9 @@ class Collaboration:
             # In a hidden room the list is the admission list: a listed account's member
             # joins without an invitation unless a forced removal fenced its account
             # (room-visibility.md#admission).
-            open_to_listed = bool(room["visible_to_enabled"]) and connection.execute(
-                "SELECT 1 FROM room_visible_to_fences WHERE room_id = ? AND owner_id = ?",
-                (room_id, member["owner_id"]),
-            ).fetchone() is None
+            open_to_listed = bool(room["visible_to_enabled"]) and not _fenced(
+                connection, room_id, member["owner_id"]
+            )
             if (
                 not already_member
                 and room["visible_to_enabled"]
@@ -9144,31 +9182,47 @@ class Collaboration:
 
         The removed member's account stays listed. Its members outside the room need an
         invitation issued after this point, so every invitation pending now is revoked.
+        The fence is also written to the ledger, so a restore cannot let the account back.
         """
         owner_id = _member_owner(connection, member_id)
         if owner_id is None or connection.execute(
             "SELECT 1 FROM accounts WHERE owner_id = ?", (owner_id,)
         ).fetchone() is None:
             return
+        self._require_visibility_ledger()
+        now = self._now_datetime()
         connection.execute(
             """
             INSERT OR REPLACE INTO room_visible_to_fences (room_id, owner_id, fenced_at_us)
             VALUES (?, ?, ?)
             """,
-            (room_id, owner_id, _utc_micros(self._now_datetime())),
+            (room_id, owner_id, _utc_micros(now)),
         )
-        for sibling in connection.execute(
-            """
-            SELECT DISTINCT i.invitee_member_id FROM room_invitations AS i
+        # A fence on the root room covers its live children too.
+        covered = (
+            self._visible_family(connection, room_id)
+            if _visible_root(connection, room_id) == room_id else [room_id]
+        )
+        for pending in connection.execute(
+            f"""
+            SELECT DISTINCT i.room_id, i.invitee_member_id FROM room_invitations AS i
             JOIN members AS m ON m.member_id = i.invitee_member_id
-            WHERE i.room_id = ? AND i.status = 'pending' AND m.owner_id = ?
+            WHERE i.status = 'pending' AND m.owner_id = ?
+                AND i.room_id IN ({",".join("?" for _ in covered)})
             """,
-            (room_id, owner_id),
+            (owner_id, *covered),
         ).fetchall():
-            self._revoke_pending_grants(connection, room_id, sibling["invitee_member_id"], actor)
+            self._revoke_pending_grants(
+                connection, pending["room_id"], pending["invitee_member_id"], actor
+            )
         self._log_room_event(
             connection, room_id, "visible_to_fenced", actor=actor, subject=member_id,
             detail={"owner_id": owner_id},
+        )
+        self._record_ledger(
+            "visible_to_fenced",
+            {"room_id": room_id, "owner_id": owner_id, "fenced_at": _rfc3339(now)},
+            _rfc3339(now),
         )
 
     @staticmethod
@@ -9229,8 +9283,16 @@ class Collaboration:
         ]
 
     @staticmethod
-    def _visible_to_result(connection: sqlite3.Connection, room_id: str) -> dict:
+    def _visible_to_result(
+        connection: sqlite3.Connection, room_id: str, show_fences_to: str | None
+    ) -> dict:
+        """The list as served. ``fenced`` is shown only to an account that may lift it."""
         accounts = _visible_accounts(connection, room_id)
+        if not _is_trusted_owner(connection, room_id, show_fences_to):
+            accounts = [
+                {key: value for key, value in account.items() if key != "fenced"}
+                for account in accounts
+            ]
         return {
             "room_id": room_id,
             "visible_to": sorted(account["username"] for account in accounts),
@@ -9240,11 +9302,12 @@ class Collaboration:
     def room_visible_to(self, token: _Actor, room_id: str) -> dict:
         """A current member reads who can see the room."""
         with self._transaction() as connection:
-            member_id = _member(connection, token)["member_id"]
+            member = _member(connection, token)
+            member_id = member["member_id"]
             room = _room_member(connection, room_id, member_id)
             enabled = _visible_to_enabled(connection, room_id)
             result = (
-                self._visible_to_result(connection, room_id)
+                self._visible_to_result(connection, room_id, member["owner_id"])
                 if enabled
                 else {"room_id": room_id, "visible_to": [], "accounts": []}
             )
@@ -9269,6 +9332,7 @@ class Collaboration:
         """List one account. Idempotent; the caller has already been authorized."""
         if not _visible_to_enabled(connection, room_id) or _visible_root(connection, room_id) != room_id:
             raise CollaborationError("conflict")
+        self._require_visibility_ledger()
         account = _enabled_account(connection, username)
         notified: set[str] = set()
         now_text = self._now()
@@ -9301,7 +9365,8 @@ class Collaboration:
                 f"(added by {granter_name}).",
                 {"change": "granted", "owner_id": account["owner_id"]},
             ))
-        elif lift_fence:
+        elif lift_fence and account["owner_id"] != by_owner_id:
+            # A human lifts a fence only on another account, never on their own.
             family = self._visible_family(connection, room_id)
             lifted = connection.execute(
                 f"""
@@ -9328,7 +9393,7 @@ class Collaboration:
                 connection, room_id, username,
                 by_owner_id=member["owner_id"], by_member_id=member["member_id"], lift_fence=False,
             )
-            result = self._visible_to_result(connection, room_id)
+            result = self._visible_to_result(connection, room_id, member["owner_id"])
         self._notify(notified)
         return result
 
@@ -9362,7 +9427,7 @@ class Collaboration:
                 connection, room_id, username,
                 by_owner_id=owner_id, by_member_id=None, lift_fence=True,
             )
-            result = self._visible_to_result(connection, room_id)
+            result = self._visible_to_result(connection, room_id, owner_id)
         self._notify(notified)
         return result
 
@@ -9380,10 +9445,11 @@ class Collaboration:
             ).fetchone()
             if target is None:
                 raise CollaborationError("invalid_request")
+            self._require_visibility_ledger()
             notified: set[str] = set()
             if _on_visible_list(connection, room_id, target["owner_id"]):
                 notified = self._revoke_visible(connection, room_id, target, owner_id)
-            result = self._visible_to_result(connection, room_id)
+            result = self._visible_to_result(connection, room_id, owner_id)
         self._notify(notified)
         return result
 
@@ -9438,6 +9504,19 @@ class Collaboration:
             self._revoke_pending_grants(
                 connection, pending["room_id"], pending["invitee_member_id"], None
             )
+        # A closed child's notice is served without a membership check, so it goes too.
+        connection.execute(
+            """
+            DELETE FROM room_control_notices
+            WHERE kind = 'private_room_closed'
+                AND member_id IN (SELECT member_id FROM members WHERE owner_id = ?1)
+                AND (
+                    room_id = ?2
+                    OR room_id IN (SELECT room_id FROM child_rooms WHERE parent_room_id = ?2)
+                )
+            """,
+            (target_owner, room_id),
+        )
         now_text = self._now()
         self._log_room_event(
             connection, room_id, "visible_to_revoked",
@@ -9684,7 +9763,7 @@ class Collaboration:
                 "commands": list(ROOM_COMMAND_KINDS),
                 "task_paging": True,
                 "task_outcomes": True,
-                "room_visibility": True,
+                **({"room_visibility": True} if self._hidden_rooms_supported() else {}),
             }
 
     def rotate_server_generation(self) -> None:
@@ -10418,6 +10497,31 @@ class Collaboration:
         connection: sqlite3.Connection, room_id: str, now_text: str
     ) -> None:
         """Purge all production content and projections for an expired private room (#291, #315)."""
+        if _visible_to_enabled(connection, room_id):
+            # Revival is no longer possible, so the frozen list goes. First drop every
+            # closed-room notice it would have withheld; the rest are served as they stand.
+            root_id = _visible_root(connection, room_id)
+            root_purged = root_id != room_id and connection.execute(
+                "SELECT purged_at FROM rooms WHERE room_id = ?", (root_id,)
+            ).fetchone()["purged_at"] is not None
+            frozen = json.loads(connection.execute(
+                "SELECT frozen_visible_to FROM rooms WHERE room_id = ?", (room_id,)
+            ).fetchone()["frozen_visible_to"] or "[]")
+            kept = [
+                owner for owner in frozen
+                if root_purged or _on_visible_list(connection, room_id, owner)
+            ]
+            connection.execute(
+                """
+                DELETE FROM room_control_notices
+                WHERE room_id = ? AND kind = 'private_room_closed'
+                    AND member_id NOT IN (
+                        SELECT member_id FROM members
+                        WHERE owner_id IN (SELECT value FROM json_each(?))
+                    )
+                """,
+                (room_id, json.dumps(kept)),
+            )
         connection.execute(
             "DELETE FROM inbox_events WHERE message_id IN (SELECT message_id FROM messages WHERE room_id = ?)",
             (room_id,),
@@ -10485,8 +10589,8 @@ class Collaboration:
             """
             UPDATE rooms
             SET name = '', rules = '', protocol = '', archive_roster = NULL,
-                frozen_trusted_pool = NULL, leadership_grace_deadline_us = NULL,
-                purged_at = ?
+                frozen_trusted_pool = NULL, frozen_visible_to = NULL,
+                leadership_grace_deadline_us = NULL, purged_at = ?
             WHERE room_id = ?
             """,
             (now_text, room_id),
@@ -11108,29 +11212,8 @@ class Collaboration:
 
     @staticmethod
     def _archived_visible_to(connection: sqlite3.Connection, room_id: str) -> dict:
-        """What an archive export records about who could read a hidden room."""
-        if not _visible_to_enabled(connection, room_id):
-            return {}
-        frozen = connection.execute(
-            "SELECT frozen_visible_to FROM rooms WHERE room_id = ?", (room_id,)
-        ).fetchone()["frozen_visible_to"]
-        owners = (
-            json.loads(frozen) if frozen is not None
-            else [account["owner_id"] for account in _visible_accounts(connection, room_id)]
-        )
-        names = {
-            row["owner_id"]: row["username"]
-            for row in connection.execute(
-                "SELECT owner_id, username FROM accounts WHERE owner_id IN (SELECT value FROM json_each(?))",
-                (json.dumps(owners),),
-            )
-        }
-        return {
-            "visible_to_enabled": True,
-            "visible_to": [
-                {"owner_id": owner, "username": names.get(owner)} for owner in sorted(owners)
-            ],
-        }
+        """An archive export says that a room was hidden, and names no account."""
+        return {"visible_to_enabled": True} if _visible_to_enabled(connection, room_id) else {}
 
     @staticmethod
     def _operator_hidden_mark(connection: sqlite3.Connection, room_id: str) -> dict:
@@ -11230,6 +11313,7 @@ class Collaboration:
         purged_rooms = 0
         revoked_invitations = 0
         applied_visibility_revocations = 0
+        applied_visibility_fences = 0
         applied_closures = 0
         applied_account_disables = 0
         applied_membership_revocations = 0
@@ -11246,7 +11330,10 @@ class Collaboration:
                 # so a hidden room is never promoted without the recorded revokes
                 # (room-visibility.md#backup-restore).
                 raise ReconciliationLedgerError(
-                    "Reconciliation blocked: a verified reconciliation ledger is required before promotion"
+                    "Reconciliation blocked: this database holds a hidden room (visible_to). "
+                    "Accounts removed from its list and rejoin fences set after the backup are "
+                    "recorded only in the reconciliation ledger. Run reconcile-restore again "
+                    "with --ledger and the path of this deployment's ledger file."
                 )
             # A backup cannot prove a share has not already been spent or revoked.
             connection.execute("UPDATE room_shares SET revoked = 1 WHERE claimed_by IS NULL")
@@ -11316,13 +11403,74 @@ class Collaboration:
                             self._reconcile_room_roles(connection, rid, now_us, cause="restore_reconcile")
                         )
                         applied_membership_revocations += 1
+                elif entry.kind == "visible_to_fenced":
+                    rid = str(payload["room_id"])
+                    oid = str(payload["owner_id"])
+                    fenced_at = str(payload["fenced_at"])
+                    listed = connection.execute(
+                        """
+                        SELECT v.granted_at FROM room_visible_to AS v JOIN rooms AS r ON r.room_id = ?1
+                        WHERE v.owner_id = ?2 AND r.archived_at IS NULL AND v.room_id = COALESCE(
+                            (SELECT parent_room_id FROM child_rooms WHERE room_id = ?1), ?1
+                        )
+                        """,
+                        (rid, oid),
+                    ).fetchone()
+                    # The snapshot may already hold a later lift, or a later revoke and
+                    # new grant. Only then is the fence not put back.
+                    lifted_later = listed is not None and (
+                        _parse_rfc3339(listed["granted_at"]) > _parse_rfc3339(fenced_at)
+                        or any(
+                            json.loads(row["detail"]).get("owner_id") == oid
+                            and json.loads(row["detail"]).get("fence_lifted")
+                            and _parse_rfc3339(row["at"]) >= _parse_rfc3339(fenced_at)
+                            for row in connection.execute(
+                                """
+                                SELECT at, detail FROM room_log
+                                WHERE kind = 'visible_to_granted' AND room_id = COALESCE(
+                                    (SELECT parent_room_id FROM child_rooms WHERE room_id = ?1), ?1
+                                )
+                                """,
+                                (rid,),
+                            )
+                        )
+                    )
+                    if listed is not None and not lifted_later:
+                        cur = connection.execute(
+                            """
+                            INSERT OR IGNORE INTO room_visible_to_fences (room_id, owner_id, fenced_at_us)
+                            VALUES (?, ?, ?)
+                            """,
+                            (rid, oid, _utc_micros(_parse_rfc3339(fenced_at))),
+                        )
+                        applied_visibility_fences += cur.rowcount
+                        covered = (
+                            self._visible_family(connection, rid)
+                            if _visible_root(connection, rid) == rid else [rid]
+                        )
+                        connection.execute(
+                            f"""
+                            UPDATE room_invitations SET status = 'revoked', resolved_at = ?
+                            WHERE status = 'pending' AND room_id IN ({",".join("?" for _ in covered)})
+                                AND invitee_member_id IN (SELECT member_id FROM members WHERE owner_id = ?)
+                                AND created_at <= ?
+                            """,
+                            (now_text, *covered, oid, fenced_at),
+                        )
                 elif entry.kind == "visible_to_revoked":
                     rid = str(payload["room_id"])
                     oid = str(payload["owner_id"])
+                    # A grant the snapshot holds from after this revoke is a later decision.
                     cur = connection.execute(
-                        "DELETE FROM room_visible_to WHERE room_id = ? AND owner_id = ?", (rid, oid)
-                    )
-                    if cur.rowcount:
+                        "SELECT granted_at FROM room_visible_to WHERE room_id = ? AND owner_id = ?",
+                        (rid, oid),
+                    ).fetchone()
+                    if cur is not None and (
+                        _parse_rfc3339(cur["granted_at"]) <= _parse_rfc3339(str(payload["revoked_at"]))
+                    ):
+                        connection.execute(
+                            "DELETE FROM room_visible_to WHERE room_id = ? AND owner_id = ?", (rid, oid)
+                        )
                         applied_visibility_revocations += 1
                         family = self._visible_family(connection, rid)
                         marks = ",".join("?" for _ in family)
@@ -11440,6 +11588,7 @@ class Collaboration:
             "applied_invitation_decisions": applied_invitation_decisions,
             "applied_credential_revocations": applied_credential_revocations,
             "applied_visibility_revocations": applied_visibility_revocations,
+            "applied_visibility_fences": applied_visibility_fences,
             "purged_private_rooms": purged_rooms,
             "expired_invitations": revoked_invitations,
             "cleaned_disabled_accounts": cleaned_accounts,

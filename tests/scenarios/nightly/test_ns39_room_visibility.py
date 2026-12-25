@@ -217,6 +217,7 @@ def test_hidden_room_leaks_nothing_to_unlisted_and_revoked_accounts(ws):
         clock = RoomClock()
         keys = Crew.accounts("lead", "friend", "outsider", "former")
         server = FocusedServer(ws, keys, clock, accounts=True)
+        server.ledger_path = ws.path("reconciliation.jsonl")  # hidden rooms need the ledger
         stand_in = SimpleNamespace(url=f"http://127.0.0.1:{server.port}", tls=None)
         insider_dev = Developer(ws, "insider", stand_in, notify=False)
         outsider_dev = Developer(ws, "outsider", stand_in, notify=False)
@@ -361,6 +362,7 @@ class _ServedWorld(World):
 def test_hidden_room_invariant_holds_through_random_histories(ws, seed):
     async def scenario() -> None:
         server = FocusedServer(ws, {}, RoomClock())
+        server.ledger_path = ws.path("reconciliation.jsonl")  # hidden rooms need the ledger
         async with server:
             loop = asyncio.get_running_loop()
 
@@ -395,6 +397,7 @@ def test_database_from_the_previous_release_is_served_and_hides_new_rooms(ws):
     async def scenario() -> None:
         clock = RoomClock()
         server = FocusedServer(ws, {"legacy-owner": main_fixture.LEGACY_KEY}, clock)
+        server.ledger_path = ws.path("reconciliation.jsonl")  # hidden rooms need the ledger
         recorded = main_fixture.load(server.db)
         assert recorded["user_version"] == 19
         clock.now = datetime.fromisoformat(recorded["clock"])

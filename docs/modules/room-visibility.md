@@ -78,13 +78,19 @@ In a hidden room, `visible_to` is the admission list.
 
 Because a listed account's members join without an invitation, a forced removal needs its own effect to stay a working control.
 
-- `POST /v1/rooms/{room_id}/members/{member_id}/remove` in a hidden room removes the membership as today and, in the same transaction, records a fence for the removed member's account in that room.
-- While a fence stands, a member of that account who is not in the room can join only by redeeming a named invitation that was issued after the fence, by someone who may invite. Without one the join answers 403 `forbidden`, which tells the member nothing new: its account is listed and it can already see the room.
-- The fence covers the removed member and every other member of the account who is not in the room, including members enrolled later. Members of the account who are already in the room are unaffected.
-- The account stays on the list. Its members still see that the room exists.
-- A voluntary leave, a retirement and a leadership handoff with leave set no fence.
-- A fence is per room: a removal from a child fences the child only.
-- A trusted human lifts a fence by granting the account again. The fence also ends when the account is revoked.
+- `POST /v1/rooms/{room_id}/members/{member_id}/remove` and the durable `remove_member` command in a hidden room remove the membership as today and, in the same transaction, record a fence for the removed member's account in that room.
+- **Only a forced removal sets a fence.** A voluntary leave, a retirement, a leadership handoff with leave, and a leader ending its own membership through the removal route set none.
+- **What a fence does.** While it stands, a member of that account who is not in the room can join only by redeeming a named invitation, issued by someone who may invite. Without one the join answers 403 `forbidden`, which tells the member nothing new: its account is listed and it can already see the room.
+- **Pending invitations go with it.** The transaction that sets a fence revokes every pending invitation to that account's members in the rooms the fence covers. No timestamps are compared: every invitation that exists after the fence was issued after it.
+- **Who it covers.** The removed member and every other member of the account who is not in the room, including members enrolled later. Members of the account who are already in a room stay in it. In particular, a member removed from the root room keeps the child memberships it already holds, as in any room today; the leader removes it from a child separately.
+- **The family.**
+  - A fence set by removal from the **root room** also covers every live child, including children created later: open joins to them are refused in the same way, and the fence revokes the account's pending invitations in the root room and its live children. Creating a child admits only its creator, who is a member of the root room, so it brings no fenced account in.
+  - A fence set by removal from a **child** covers that child only. It ends when the child is purged.
+- **The account stays on the list.** Its members still see that the room exists.
+- **Lifting.** A trusted human lifts a fence by granting the account again on the root room; this lifts the account's fences in the root room and in its live children. A human may lift a fence only on another account, never on their own: granting one's own account changes nothing. A grant by an agent leaves a fence in place. A fence also ends when the account is revoked.
+- **A stated limit: the fence does not bind trusted accounts.** An account in the trusted pool of the room being joined is never held out by a fence, and `recover_room_leadership` is unaffected. A trusted account can always return. The fence is a control over the accounts that were only granted visibility, not over the accounts that run the room; to keep a trusted account out, remove it from the trusted pool first.
+- **The ledger.** A fence is written to the reconciliation ledger as `visible_to_fenced`, so a restore cannot let the account back in. See [Backup restore](#backup-restore).
+- **Who is told.** `fenced` appears on an `Account` only in answers to an account that may lift it, that is, an enabled account in the room's trusted pool. Other members get the same entries without the key.
 
 ## Two guarantees
 
@@ -161,7 +167,7 @@ A second, weaker nightly sweep checks a revoked account against this list.
 
 ## Operations
 
-All routes use the existing error envelope. `Account` is `{"owner_id","username","granted_at","source","fenced"}`.
+All routes use the existing error envelope. `Account` is `{"owner_id","username","granted_at","source"}`, plus `"fenced"` when the caller's account is in the room's trusted pool ([Removal](#removal-and-the-rejoin-fence)). `visible_to` is sorted by the byte order of the usernames, and `accounts` is in the same order.
 
 | Route | Caller | Request | Success |
 | --- | --- | --- | --- |
@@ -189,7 +195,7 @@ All routes use the existing error envelope. `Account` is `{"owner_id","username"
   - *Nobody else.* An emergency deputy is chosen without regard to the trusted pool and cannot grant, even while it is the acting leader. A leader or deputy whose account has left the pool cannot grant from that commit on.
   - An agent grants without a human confirmation, as it invites without one. A grant gives no authority inside the room, unlike a trusted-pool change, which keeps its human confirmation.
 - **Target.** One enabled account by exact username. Unknown or disabled: 422 `invalid_request`.
-- **Idempotent.** Granting an account that is already listed and not fenced changes nothing, writes no log entry or chat line, and returns the same body. Granting a listed, fenced account through the human route lifts the fence and writes one log entry. No request ID is needed.
+- **Idempotent.** Granting an account that is already listed and not fenced changes nothing, writes no log entry or chat line, and returns the same body. Granting a listed, fenced account through the human route lifts the fence and writes one log entry, unless the account is the caller's own. No request ID is needed.
 - **Room state.** The room must be an active root room. Archived: 409 `room_archived` to a visible caller. Not hidden, or a child: 409 `conflict`.
 - **Refusals.** Not listed: 404 `not_found`. Visible member without the authority, or a human outside the trusted pool: 403 `forbidden`.
 - **Effects, in one transaction.** The row, a `visible_to_granted` [room log](room-log.md) entry, and a system chat line: `TeamUp: members of account alice can now find and join this room (added by Release Lead).` No notice is sent to the new account. Its members find the room in the directory, or the granter invites one of them.
@@ -215,7 +221,7 @@ Revoke exists for two cases: a grant to the wrong username, and keeping an accou
   - has a current member in the room or in any of its live children (`has_members`: remove them or wait for them to leave). Memberships kept in archived rooms do not count;
   - is the only account left (`last_account`).
 - **Idempotent.** Revoking an account that is not listed changes nothing and returns the current list.
-- **Effects, in one transaction.** The row and any fence are deleted; pending invitations to that account's members in the room and its children are revoked; a `visible_to_revoked` room log entry and a chat line are written; a `visible_to_revoked` entry is appended to the reconciliation ledger when one is configured. From the commit on, the [revoked-account guarantee](#an-account-that-was-revoked) applies, including for the account's memberships kept in archived children.
+- **Effects, in one transaction.** The row and any fence are deleted; pending invitations to that account's members in the room and its children are revoked; the `private_room_closed` notices held for that account's members about the room or any of its children, closed ones included, are deleted; a `visible_to_revoked` room log entry and a chat line are written; a `visible_to_revoked` entry is appended to the reconciliation ledger when one is configured. From the commit on, the [revoked-account guarantee](#an-account-that-was-revoked) applies, including for the account's memberships kept in archived children.
 - A revoked account can be granted again. It then sees the room again.
 
 ### Account deactivation
@@ -245,17 +251,29 @@ This keeps the existing rule that every member of a parent can see its children,
 
 - **Closure.** The transaction that archives a hidden room writes the effective list to `rooms.frozen_visible_to`, and includes it in the `private_room_closed` ledger entry, so a restore that replays the closure has it.
 - **Closed-room notice.** `private_room_closed` is served without a membership check. For a hidden room it is served only to a recipient whose account is in `frozen_visible_to` and, before purge, still on the effective list.
-- **Purge.** Purging an expired room deletes its `room_visible_to` rows and fences with the other room data. The tombstone keeps the flag and `frozen_visible_to`, which hold no content, so the notice rule keeps working.
-- **Revival** creates a new room. A successor that stays under its hidden parent uses the parent's list. A successor that becomes a root room is hidden and receives the accounts in `frozen_visible_to` that are still enabled, with `source: "revival"`.
-- **Indefinite archive.** An opted-in archive export of a hidden room records `visible_to_enabled` and the usernames and account IDs of the frozen list, so the artifact says who could read the room. The export is an operator artifact under the existing rules.
+- **Purge.** Purging an expired room deletes its `room_visible_to` rows and fences with the other room data. Revival is no longer possible from that point, so the same transaction first deletes every closed-room notice that the rule above would withhold and then sets `frozen_visible_to` to null. The tombstone keeps only the flag. The notices that remain are served as they stand.
+- **Revival** creates a new room. A successor that stays under its hidden parent uses the parent's list. A successor that becomes a root room is hidden and receives the accounts in `frozen_visible_to` that are still enabled, with `source: "revival"`. A revived room starts without fences.
+- **Indefinite archive.** An opted-in archive export of a hidden room records `"visible_to_enabled": true` and nothing else about the list: no usernames and no account IDs. The approved policy summary is unchanged.
 
 ## Backup restore
 
 A restored snapshot must not bring back visibility that was revoked after the snapshot was taken.
 
-- The [reconciliation ledger](server-backup.md) gains the kinds `visible_to_revoked` (`room_id`, `owner_id`, time) and, with conversion, `visible_to_enabled` (`room_id`, the account IDs). Reconciliation replays them: it deletes the listed row, ends any membership of that account in the room and its live children that the snapshot still holds, revokes its pending invitations, and for `visible_to_enabled` sets the flag and reduces the list to the recorded accounts plus accounts granted before the snapshot.
-- A grant made after the snapshot is lost and is made again by hand. That direction fails closed.
-- A deployment that uses hidden rooms runs with the ledger. When a restored database contains a hidden room and no verified ledger is supplied, reconciliation refuses promotion with the existing "ledger required" error.
+- The [reconciliation ledger](server-backup.md) gains the kinds `visible_to_revoked` (`room_id`, `owner_id`, `revoked_at`), `visible_to_fenced` (`room_id`, `owner_id`, `fenced_at`) and, with conversion, `visible_to_enabled` (`room_id`, the account IDs).
+- **Replaying a revoke** deletes the listed row, ends any membership of that account in the room and its live children that the snapshot still holds, removes it from their trusted pools and revokes its pending invitations. A row that the snapshot shows was granted after the revoke is a later decision and stays.
+- **Replaying a fence** puts the fence back and revokes the account's invitations in the covered rooms that were issued up to that moment. The removal itself is replayed by the existing `membership_revoked` entry. A fence is not put back when the snapshot shows it was lifted later, or that the account was revoked and granted again later.
+- **A lift made after the snapshot is not replayed.** Lifts are not recorded in the ledger. The account stays fenced until a trusted human grants it again. This direction fails safe.
+- **A grant made after the snapshot is lost** and is made again by hand. That direction fails closed too.
+- With conversion, `visible_to_enabled` sets the flag and reduces the list to the recorded accounts plus accounts granted before the snapshot.
+- **No ledger, no promotion.** When a restored database contains a hidden room and no verified ledger is supplied, `reconcile-restore` refuses promotion and changes nothing. The message names the reason (the database holds a hidden room, and revokes and fences made after the backup exist only in the ledger) and the fix (run `teamup-server reconcile-restore` again with `--ledger` and the deployment's ledger file). The command line already requires `--ledger` for every database; this rule closes the same door for any other caller of reconciliation. A database with no hidden room is reconciled exactly as before, with or without a ledger.
+
+### A Server without the ledger
+
+The ledger is optional for a Server, and a host that replicates through the [command journal](command-journal.md) cannot have one. Revokes and fences are recorded nowhere else, so hidden rooms exist only where the ledger does.
+
+- **A Server started without `--reconciliation-ledger`** does not advertise `room_visibility` on either capability route. A create with `visible_to` answers 422 `invalid_request`, the answer a Server from before this contract gives for the unknown field, so a Client needs one path for "not supported here". Conversion will answer the same way. Ordinary and private rooms are unaffected.
+- **Command-journal hosts** are not supported for hidden rooms, for the same reason.
+- **A Server that already holds hidden rooms and is started without its ledger** fails closed. Hidden rooms stay hidden and stay readable: every visibility check is unchanged, members read and write, and a member of a listed account that is not fenced can still join. Everything the ledger would have to record is refused with 409 `conflict` and `reason: "reconciliation_ledger_required"`: a grant by either route, a revoke, the forced removal of a member from a hidden room (which would set a fence), and creating a child under a hidden room. The operator fixes it by starting the Server with `--reconciliation-ledger` and the deployment's ledger file. Adding an account to the trusted pool of a hidden root room still lists it; a grant that a restore loses fails closed.
 
 ## Concurrency and retries
 
@@ -276,7 +294,7 @@ Collaboration serializes write transactions, and each operation checks its autho
 
 ## Compatibility
 
-`GET /v1/sync/capabilities` (member token) and `GET /v1/auth/capabilities` (account token) both add `"room_visibility": true`.
+`GET /v1/sync/capabilities` (member token) and `GET /v1/auth/capabilities` (account token) both add `"room_visibility": true` on a Server that runs with the reconciliation ledger, and omit the key otherwise ([A Server without the ledger](#a-server-without-the-ledger)).
 
 | Combination | Behavior |
 | --- | --- |
@@ -293,6 +311,8 @@ Errors reuse existing codes: 401 `unauthorized`, 403 `forbidden`, 404 `not_found
 Schema version 20 adds `rooms.visible_to_enabled` with default 0, `rooms.frozen_visible_to`, and the empty tables `room_visible_to` and `room_visible_to_fences`. Every existing room keeps the flag at 0 and has no rows, so each existing room is listed, joined and read exactly as before. Nothing is backfilled.
 
 The version number increases so that a Server binary from before this change refuses the database. Such a binary would list hidden rooms in the directory. To roll back, restore the snapshot taken before the upgrade together with the previous binary, as for earlier schema versions.
+
+**This release becomes the rollback floor once the ledger holds a `visible_to_*` entry.** The ledger's kinds are a closed set and the whole file is verified whenever it is opened, so a binary from before this change rejects a ledger that contains `visible_to_revoked` or `visible_to_fenced`: it can neither start with that ledger nor run `reconcile-restore` against it. The first revoke or the first forced removal from a hidden room writes such an entry. Before that entry exists, a rollback is still possible. Ledger verification is not weakened to allow it afterwards.
 
 Upgrade the Server first, then the Client and MCP.
 
@@ -327,7 +347,8 @@ On every pull request, in the Server job (`tests/server`), on Linux and on Windo
 | `test_room_visibility.py` | Creation and its validation, the creator's account, account-bound joining, retirement of every member, grant by agent and by human, refusals, revoke and its typed reasons, invitations, share tokens, the public switch, trusted-pool listing, child rooms, the rejoin fence, account deactivation, restart, command retry and the stored command parameters across the upgrade, concurrent grant, join and revoke, the grace deadline, closure, purge, revival, the closed-room notice and both capability routes |
 | `test_room_visibility_leaks.py` | The in-process leak sweep for a never-listed and for a revoked account over the Server's own route table, the list answers before and after hidden rooms exist, the absence of any write, and the operator exception |
 | `test_room_visibility_migration.py` | A version 19 database with rooms of every kind opens with every answer unchanged; the upgrade is idempotent; a newer schema is refused |
-| `test_room_visibility_restore.py` | A restore from a snapshot taken before a revoke, the ledger requirement, the frozen list of a replayed closure, a grant lost after the snapshot |
+| `test_room_visibility_restore.py` | A restore from a snapshot taken before a revoke or before a fence, a fence lifted before the snapshot, the refusal without a ledger and the unchanged path for a database with no hidden room, the frozen list of a replayed closure, a grant lost after the snapshot, the archive export |
+| `test_room_visibility_ledger_and_fence.py` | A Server without the ledger (no capability, creation refused), a Server that lost its ledger (hidden rooms stay hidden, changes refused), the fence across the room family, trusted accounts and the fence, who is shown `fenced`, the fence's ledger entry, notice cleanup on revoke |
 
 `test_room_visibility_interleaving.py` checks six seeded histories against a model after every step. The migration file also loads `tests/fixtures/room_visibility/main_database.sql`, a dump of a database written by the code of the release before this change, and compares each answer with what that release recorded. The contract snapshots in `tests/contract` pin the routes and schemas.
 

@@ -115,6 +115,7 @@ class FocusedServer:
             self.keys if self._app_keys is None else self._app_keys,
             clock=lambda: self.clock.now,
             liveness=self.liveness,
+            reconciliation_ledger_path=getattr(self, "ledger_path", None),
         )
         config = uvicorn.Config(
             app,

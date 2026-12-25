@@ -812,16 +812,22 @@ def test_closure_freezes_the_list_and_purge_and_revival_keep_it(world: World) ->
     )) == (404, "not_found", None)
     world.join(dave, successor_id)
 
-    # Purge of the closed room removes its list rows and keeps the tombstone's facts.
+    # Purge of the closed room removes its list rows; the tombstone keeps only the flag.
     world.clock.advance(hours=24, minutes=1)
     world.core.sweep_private_rooms()
     ((purged_at, flag, still_frozen),) = world.rows(
         "SELECT purged_at, visible_to_enabled, frozen_visible_to FROM rooms WHERE room_id = ?", room_id
     )
-    assert purged_at is not None and flag == 1 and still_frozen == frozen
+    # Revival is no longer possible, so the frozen list is dropped with the content.
+    assert purged_at is not None and flag == 1 and still_frozen is None
+    kept = {row[0] for row in world.rows(
+        "SELECT member_id FROM room_control_notices WHERE room_id = ? AND kind = 'private_room_closed'",
+        room_id,
+    )}
+    assert bob.member_id in kept and kept <= {lead.member_id, bob.member_id}
     assert world.rows("SELECT COUNT(*) FROM room_visible_to WHERE room_id = ?", room_id) == [(0,)]
     assert world.rows("SELECT COUNT(*) FROM room_visible_to_fences WHERE room_id = ?", room_id) == [(0,)]
-    # The notice outlives the purge for the accounts frozen at closure, and only for them.
+    # The notice outlives the purge for the accounts it was served to, and only for them.
     assert [
         n["room_id"] for n in world.ok(bob, "GET", "/v1/room-notices")["notices"]
         if n["kind"] == "private_room_closed"

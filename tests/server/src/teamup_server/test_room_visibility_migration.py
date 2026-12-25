@@ -200,7 +200,10 @@ def test_a_database_written_by_the_previous_release_answers_as_that_release_did(
 
     clock = _Clock()
     clock.now = datetime.fromisoformat(recorded["clock"])
-    svc = Collaboration(db_path, {"legacy-owner": main_fixture.LEGACY_KEY}, clock=clock)
+    svc = Collaboration(
+        db_path, {"legacy-owner": main_fixture.LEGACY_KEY}, clock=clock,
+        reconciliation_ledger_path=tmp_path / "reconciliation.jsonl",
+    )
     members = {
         name: {"member_id": member_id, "token": main_fixture.member_token(name)}
         for name, member_id in recorded["members"].items()
@@ -288,7 +291,10 @@ def test_upgrade_is_idempotent_and_survives_reopening(tmp_path: Path) -> None:
 
 def test_hidden_room_works_on_an_upgraded_database(tmp_path: Path) -> None:
     db_path, clock, members, _rooms, before = _old_database(tmp_path)
-    svc = Collaboration(db_path, {"legacy-owner": before.pop("_legacy_key")}, clock=clock)
+    svc = Collaboration(
+        db_path, {"legacy-owner": before.pop("_legacy_key")}, clock=clock,
+        reconciliation_ledger_path=tmp_path / "reconciliation.jsonl",
+    )
     alice, bobby, carol, legacy = (members[n] for n in ("alice", "bobby", "carol", "legacy"))
 
     hidden = svc.create_room(
