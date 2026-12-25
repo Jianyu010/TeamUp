@@ -116,7 +116,7 @@ function runHelper(command, request, environment) {
 }
 
 async function createSettings({base, directory, namespace = "", storage, invoke, actions, restart,
-    noConnectionTypes = false}) {
+    reopen, noConnectionTypes = false}) {
   const key = createHash("sha256").update(JSON.stringify([base, namespace])).digest("hex").slice(0, 16);
   const file = join(directory, "connections-" + key + ".json");
   const original = {id: "default", name: "Original TeamUp profile", mode: "native", config: base};
@@ -202,8 +202,13 @@ async function createSettings({base, directory, namespace = "", storage, invoke,
       // provider the request names.
       if (id && selected && unsupported(selected)) return {error: "unsupported_connection"};
       const form = providers?.find(x => x.id === input.provider);
+      // First run (#571): a save addressed to the original entry publishes
+      // the original profile, and a test addressed to it also reports what
+      // that save would refuse. Both are accepted only while this process
+      // runs that entry, and never on a host without connection types.
+      const firstRun = selected === original && current === original && !noConnectionTypes;
       if (!form || form.mode !== "native" || !input.fields || typeof input.fields !== "object" || Array.isArray(input.fields)
-          || (id && (!selected || selected === original))) return {error: "invalid_request"};
+          || (id && (!selected || (selected === original && !firstRun)))) return {error: "invalid_request"};
       const fields = {...input.fields};
       const credential = fields.credential || "";
       delete fields.credential;
@@ -212,7 +217,26 @@ async function createSettings({base, directory, namespace = "", storage, invoke,
       const same = selected?.provider === form.id && isDeepStrictEqual(selected.fields, fields);
       const secret = credential || (same ? unseal(selected) : "");
       const values = secret ? {...fields, credential: secret} : fields;
-      if (op === "test") return invoke({op, provider: form.id, values});
+      if (firstRun && (credential || input.name !== undefined)) return {error: "invalid_request"};
+      // The helper checks the base path of a first-run test; one that
+      // predates the check ignores the path and only probes.
+      if (op === "test") return invoke({op, provider: form.id, values, ...(firstRun ? {config: base} : {})});
+      if (firstRun) {
+        // The Client configuration owner probes the draft and then publishes
+        // by exclusive creation, so it alone decides that nothing is
+        // replaced. The catalog is not written: this entry already runs.
+        const result = await invoke({op: "setup", provider: form.id, values: fields, config: base});
+        // Only a helper that predates the operation rejects it this way.
+        if (result.error === "invalid_request") return {error: "update_required"};
+        if (result.state !== "ready") return result;
+        if (reopen) {
+          await reopen();
+          return {state: "ready"};
+        }
+        switching = true;
+        setImmediate(restart);
+        return {state: "switching"};
+      }
       const name = typeof input.name === "string" && input.name.trim();
       if (!name || name.length > 64 || [original,...profiles].some(p => p.id !== id &&
           p.name.toLowerCase() === name.toLowerCase())) return {error: "invalid_name"};

@@ -11,6 +11,7 @@ import pytest
 from teamup_client._config import create_connection_profile
 from teamup_client._local import (
     LocalError,
+    endpoint_in_use,
     lock_endpoint,
     open_endpoint,
     private_directory,
@@ -124,6 +125,59 @@ def test_lock_endpoint_works_in_an_empty_folder(tmp_path):
         endpoint = folder / "client.sock"
         with lock_endpoint(endpoint, remove_stale_socket=True):
             assert not endpoint.exists()
+
+
+HOLD_THE_LOCK = """
+import sys
+from pathlib import Path
+from teamup_client._local import lock_endpoint
+
+with lock_endpoint(Path(sys.argv[1]), remove_stale_socket=False):
+    print("held", flush=True)
+    sys.stdin.read()
+"""
+
+
+def test_endpoint_in_use_without_a_lock_is_false_and_creates_nothing(tmp_path):
+    with _endpoint_parent(tmp_path) as folder:
+        assert endpoint_in_use(folder / "absent" / "client.sock") is False
+        assert endpoint_in_use(folder / "client.sock") is False
+        assert list(folder.iterdir()) == []
+
+
+def test_endpoint_in_use_reports_a_live_holder_and_not_one_that_exited(tmp_path):
+    # A Client holds this lock while it waits for sign-in, before it has a
+    # socket (#571). The holder is a separate process, as a Client is.
+    with _endpoint_parent(tmp_path) as folder:
+        endpoint = folder / "client.sock"
+        holder = subprocess.Popen(
+            [sys.executable, "-c", HOLD_THE_LOCK, str(endpoint)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+            env=minimal_env({key: os.environ[key] for key in ("PYTHONPATH",) if key in os.environ}),
+        )
+        try:
+            assert holder.stdout.readline().strip() == "held"
+            assert not endpoint.exists()
+            before = sorted(path.name for path in folder.iterdir())
+            assert endpoint_in_use(endpoint) is True
+            # Asking takes nothing from the holder and changes no file.
+            assert endpoint_in_use(endpoint) is True
+            with pytest.raises(LocalError, match="already in use"), lock_endpoint(endpoint, remove_stale_socket=False):
+                pytest.fail("took a lock that a live process holds")
+            assert sorted(path.name for path in folder.iterdir()) == before
+        finally:
+            holder.kill()
+            holder.wait(timeout=30)
+            holder.stdin.close()
+            holder.stdout.close()
+        # The lock file outlives its holder; it alone is not a running Client.
+        assert endpoint.with_name("client.sock.lock").exists()
+        assert endpoint_in_use(endpoint) is False
+        # Asking kept nothing: a Client can take the lock afterwards.
+        with lock_endpoint(endpoint, remove_stale_socket=False):
+            pass
 
 
 @windows_only
