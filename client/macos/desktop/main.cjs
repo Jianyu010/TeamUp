@@ -2,6 +2,7 @@ const { app, BrowserWindow, Menu, dialog, ipcMain, protocol, safeStorage, sessio
 const { execFile } = require("node:child_process");
 const { userInfo } = require("node:os");
 const { join, resolve } = require("node:path");
+const { performance } = require("node:perf_hooks");
 const { promisify } = require("node:util");
 const {
   CONSOLE_URL, connectionView, createConsoleHandler, parseConsoleEndpoint, readAdminAccess,
@@ -97,15 +98,36 @@ async function prepareConsole(settings) {
 }
 
 function resetEndpoint(stale) {
-  if (endpointPromise === stale) endpointPromise = null;
+  if (endpointPromise === stale && stale !== failedLaunch) endpointPromise = null;
 }
+
+// A profile can be created outside this window while the setup screen is shown
+// (#831), so a setup answer, like a failed launch, only serves the requests that
+// belong to the same attempt.
+const attemptReuse = 1000;
+// The renderer waits 6.5 seconds. The answer of a launch this slow may have come
+// too late for it, and is kept beyond the renderer's 5 second poll.
+const slowLaunch = 6000;
+const lateAnswerReuse = 10000;
+let answerExpires = Infinity;
+let failedLaunch;
 
 function getEndpoint() {
   if (preparingUpdate || unconfirmedUpdate) return Promise.resolve(null);
-  if (!endpointPromise) {
+  if (!endpointPromise || performance.now() >= answerExpires) {
+    const started = performance.now();
     const pending = prepareConsole();
     endpointPromise = pending;
-    pending.catch(() => resetEndpoint(pending));
+    answerExpires = Infinity;
+    pending.then(endpoint => {
+      if (!endpoint.setupStatus || endpointPromise !== pending) return;
+      const now = performance.now();
+      answerExpires = now + (now - started < slowLaunch ? attemptReuse : lateAnswerReuse);
+    }, () => {
+      if (endpointPromise !== pending) return;
+      failedLaunch = pending;
+      answerExpires = performance.now() + attemptReuse;
+    });
   }
   return endpointPromise;
 }
@@ -125,6 +147,7 @@ function setupConnection(settings) {
     if (!before.setupStatus) return readConnection(before);
     const endpoint = await prepareConsole(settings);
     endpointPromise = Promise.resolve(endpoint);
+    answerExpires = Infinity;
     return readConnection(endpoint);
   })().finally(() => { setupPending = null; });
   return setupPending;
@@ -293,7 +316,7 @@ async function prepareForUpdate() {
   let endpoint;
   try {
     if (setupPending) await setupPending;
-    cached = endpointPromise;
+    cached = endpointPromise === failedLaunch ? null : endpointPromise;
     endpoint = unconfirmedUpdate ?? await cached ?? lastEndpoint;
     const ready = endpoint?.setupStatus ||
       await requestUpdateStop(endpoint, {retry: Boolean(unconfirmedUpdate)});
@@ -373,8 +396,8 @@ if (!app.requestSingleInstanceLock()) {
       base: baseProfile, directory: stateDirectory, storage: safeStorage, actions,
       invoke: input => runHelper([join(runtime, "python"), "-IB", "-m", "teamup_client.settings", sshProvider], input),
       restart: () => { app.relaunch(); app.quit(); },
-      // First run published the profile this process already selected: ask
-      // the launcher again in place of the cached setup state.
+      // The profile this process selected exists now, published by first run
+      // or found there: ask the launcher again in place of the setup state.
       reopen: () => { endpointPromise = null; },
     });
     profile = settings.config ?? baseProfile;

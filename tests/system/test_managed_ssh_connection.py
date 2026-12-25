@@ -389,11 +389,17 @@ def test_first_run_setup_publishes_the_original_ssh_profile_and_the_launcher_ope
     assert profile.read_bytes() == before
 
     # The desktop launcher now opens the Client, which waits for sign-in.
-    opened = launch(ws, provider)
-    pid_file = agent_socket.with_name(agent_socket.name + ".desktop").joinpath("client.pid")
-    pid = None
+    started = []
 
-    def exited():
+    def open_client(socket_path):
+        opened = launch(ws, provider)
+        with suppress(OSError, ValueError):
+            pid_file = socket_path.with_name(socket_path.name + ".desktop") / "client.pid"
+            started.append(int(pid_file.read_text()))
+        assert opened.returncode == 0, opened.stderr
+        return opened.stdout
+
+    def exited(pid):
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
@@ -401,38 +407,44 @@ def test_first_run_setup_publishes_the_original_ssh_profile_and_the_launcher_ope
         return False
 
     try:
-        assert opened.returncode == 0, opened.stderr
-        pid = int(pid_file.read_text())
-        with private_console(opened.stdout) as (console, _):
+        with private_console(open_client(agent_socket)) as (console, _):
             assert console.get("/api/login").json()["state"] == "sign_in_required"
             assert console.get("/api/destination").json() == {
                 "destination": {"transport": "ssh", "host": ssh.host, "port": server.port},
             }
-        # That Client waits for sign-in: it holds the Client lock and has no
-        # socket yet. With its profile deleted, neither a first-run test nor a
-        # save may answer ready, or the desktop would attach to this Client.
-        assert not agent_socket.exists()
-        profile.unlink()
-        for op in ({"op": "test", "first_run": True}, {"op": "setup"}):
-            with pytest.raises(ProviderError, match="client_running"):
-                asyncio.run(handle({**draft, **op, "values": values}, provider))
-        assert not profile.exists()
+            # That Client waits for sign-in, with no socket yet. The person
+            # disconnects, and then the profile file is deleted.
+            assert not agent_socket.exists()
+            disconnected = {"state": "disconnected", "intent": "disconnected"}
+            assert console.post("/api/connection", json={"intent": "disconnected"}).json() == disconnected
+            intent = agent_socket.with_name(agent_socket.name + ".connection.intent")
+            assert intent.read_text() == "disconnected\n"
+            profile.unlink()
+
+            # Setting up again is not refused, and the launcher opens a Client of
+            # the new profile, which has no saved intent (#762).
+            first_run_test = {**draft, "op": "test", "first_run": True, "values": values}
+            assert asyncio.run(handle(first_run_test, provider)) == {"state": "ready"}
+            assert not profile.exists()
+            assert asyncio.run(handle({**draft, "values": values}, provider)) == {"state": "ready"}
+            new_socket = Path(json.loads(profile.read_text())["socket_path"])
+            assert new_socket.parent != agent_socket.parent
+            with private_console(open_client(new_socket)) as (new_console, _):
+                assert len(set(started)) == 2
+                assert new_console.get("/api/login").json()["state"] == "sign_in_required"
+                assert new_console.get("/api/connection").json()["intent"] == "connected"
+                # The Client of the deleted profile still has its own state.
+                assert console.get("/api/connection").json() == disconnected
+                assert intent.read_text() == "disconnected\n"
     finally:
         # Whatever failed above, no Client this test started is left running.
-        if pid is None:
-            with suppress(OSError, ValueError):
-                pid = int(pid_file.read_text())
-        if pid is not None:
+        for pid in started:
             with suppress(ProcessLookupError):
                 os.kill(pid, signal.SIGTERM)
+        for pid in started:
             try:
-                wait_for(exited, None, 10, "first-run Client shutdown")
+                wait_for(lambda pid=pid: exited(pid), None, 10, "first-run Client shutdown")
             except BaseException:
                 with suppress(ProcessLookupError):
                     os.kill(pid, signal.SIGKILL)
                 raise
-    # What the Client left behind is not a running Client.
-    assert agent_socket.with_name(agent_socket.name + ".lock").exists()
-    first_run_test = {**draft, "op": "test", "first_run": True, "values": values}
-    assert asyncio.run(handle(first_run_test, provider)) == {"state": "ready"}
-    assert not profile.exists()

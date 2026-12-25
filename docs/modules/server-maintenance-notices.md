@@ -10,6 +10,8 @@ The host-local `teamup-server maintenance-notice` command is the public write in
 
 On Windows the same rules are enforced with owner-only ACLs instead of POSIX modes. The directory containing `--db` and the notice database and journal files must be owned by the service identity and grant no access to other principals, and each file must have one link. Reparse points (junctions and symlinks) at the storage path or anywhere in its ancestry are refused, so a directory alias cannot redirect notice storage there. Dangling journal or database links are refused like any other unsafe entry.
 
+On every platform, only a definite "not found" means that there is no notice database or journal file. If the owner cannot look at one of them for any other reason, the storage is unavailable, as it is when it is unsafe: the read returns 503 `unavailable` and never a null notice, and the command exits with status 2, also with `--if-present` ([#844](https://github.com/Jianyu010/TeamUp/issues/844)).
+
 | Command | Use |
 | --- | --- |
 | `teamup-server maintenance-notice --db PATH announce --id ID --starts-at RFC3339 --ends-at RFC3339 --message TEXT` | Announce a pending maintenance window before the Server stops. |
