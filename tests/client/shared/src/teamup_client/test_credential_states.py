@@ -661,7 +661,11 @@ def test_every_state_has_the_same_way_back(tmp_path, monkeypatch):
     # The place is retired in one account, while the credential in use works in another.
     (("register", "answered"), ("retire",), ("configure", "moved"), ("sign", SECOND),
      ("register", "lost")),
-], ids=["released_twice", "two_accounts", "ended_bind", "retired_bind", "retired_elsewhere"])
+    # Moved by mistake: two Servers took the same credential, each for a member of its own.
+    (("register", "lost"), ("configure", "else"), ("moved", "a"), ("register", "answered"),
+     ("configure", "a")),
+], ids=["released_twice", "two_accounts", "ended_bind", "retired_bind", "retired_elsewhere",
+        "two_servers"])
 def test_states_further_away(tmp_path, monkeypatch, events):
     async def body(world):
         await world.manager.resolve(IDENTITY, INSTALL, {"kind": "codex", "id": IDENTITY[1]})

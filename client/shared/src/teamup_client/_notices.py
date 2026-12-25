@@ -3,6 +3,7 @@ import json
 import os
 import sqlite3
 from contextlib import contextmanager
+from dataclasses import replace
 from typing import NamedTuple
 
 from ._local import private_file
@@ -1698,8 +1699,12 @@ class NoticeStore:
         if self.credential_belongs(binding, source):
             self._assign_credential(binding.member_token, target)
         self._copy_server_rows("pending_member_binds", old, new, _OF_SESSION, identity)
-        self._save_binding_row(new, identity, saved)
         member = saved["member_id"] or (self.binding_member(saved["scope"]) or (None,))[0]
+        if member is None:
+            # Nobody's yet. A scope for both addresses would record one Server's member at both.
+            binding = replace(binding, member_token=saved["member_token"])
+            saved = {**saved, "scope": binding_scope(target, binding)}
+        self._save_binding_row(new, identity, saved)
         if member is not None:
             self._bring_member(source, target, member)
 
