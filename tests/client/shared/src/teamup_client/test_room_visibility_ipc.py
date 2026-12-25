@@ -169,7 +169,6 @@ def test_ordinary_room_requests_do_not_depend_on_the_capability():
     ("method", "params"),
     [
         ("create_room", {"name": "Plan", "visible_to": "bobby"}),
-        ("create_room", {"name": "Plan", "visible_to": None}),
         ("create_room", {"name": "Plan", "visible_to": [1]}),
         ("create_room", {"name": "Plan", "visible_to": [""]}),
         ("create_room", {"name": "Plan", "visible_to": [f"user{n}" for n in range(51)]}),
@@ -178,6 +177,7 @@ def test_ordinary_room_requests_do_not_depend_on_the_capability():
         ("grant_room_visibility", {"room_id": ROOM, "username": ["bobby"]}),
         ("grant_room_visibility", {"room_id": "not-a-room", "username": "bobby"}),
         ("room_visible_to", {"room_id": ROOM, "username": "bobby"}),
+        ("room_visible_to", {"room_id": ROOM, "visible_to": None}),
         ("revoke_room_visibility", {"room_id": ROOM, "username": "bobby"}),
     ],
 )
@@ -188,6 +188,30 @@ def test_malformed_requests_are_refused_before_anything_is_read_or_sent(method, 
             await client.execute("key-a", method, params)
         assert refused.value.code == "invalid_request"
         assert upstream.calls == []
+
+    run(scenario)
+
+
+@pytest.mark.parametrize("capabilities", [NEW_SERVER, OLD_SERVER], ids=["offers", "does-not-offer"])
+@pytest.mark.parametrize("private_transport", [True, False])
+def test_a_null_visible_to_is_the_same_as_leaving_it_out(capabilities, private_transport):
+    """An ordinary room: no capability is read, and the Server never sees the field."""
+    async def scenario():
+        sent = []
+        for extra in ({}, {"visible_to": None}):
+            client, upstream = coordinator(capabilities)
+            client.secure_private = private_transport
+            params = {"name": "Plan", **extra}
+            await client.execute("key-a", "create_room", params)
+            assert params == {"name": "Plan", **extra}  # the caller's own request is untouched
+            sent.append(upstream.calls)
+        assert sent[0] == sent[1] == [("POST", "/rooms", "token-a", None, {"name": "Plan"})]
+        client, upstream = coordinator(capabilities)
+        await client.execute("key-a", "create_linked_room", {
+            "parent_room_id": ROOM, "name": "Side", "client_request_id": "r1", "visible_to": None,
+        })
+        assert CAPABILITIES not in [call[:2] for call in upstream.calls]
+        assert "visible_to" not in upstream.calls[-1][4]
 
     run(scenario)
 

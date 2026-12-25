@@ -273,6 +273,13 @@ class Coordinator:
         if is_owner:
             return await self._owner(method, params)
         operation = OPERATIONS.get(method)
+        if (
+            operation is not None and "visible_to" in operation.optional
+            and params.get("visible_to", ()) is None
+        ):
+            # Null is the same as leaving it out (room-visibility.md#create): an ordinary
+            # room, which every Server offers.
+            params = {name: value for name, value in params.items() if name != "visible_to"}
         if operation is None or not valid_params(operation, params):
             self.bindings.identity(key, session_ref)
             raise ClientError("invalid_request", "Invalid method or parameters")

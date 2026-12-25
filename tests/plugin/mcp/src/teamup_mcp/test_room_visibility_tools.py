@@ -53,6 +53,19 @@ def test_the_tools_pass_their_arguments_to_the_client_unchanged(monkeypatch):
     assert seen == [(name.removeprefix("teamup_"), arguments) for name, arguments in HIDDEN_REQUESTS]
 
 
+def test_a_null_visible_to_is_left_out_of_the_request(monkeypatch):
+    """So a local Client from before hidden rooms creates the ordinary room too."""
+    seen, session = _session(monkeypatch, {"value": {"room_id": ROOM}})
+
+    async def exercise():
+        async with session as client:
+            result = await client.call_tool("teamup_create_room", {"name": "Plan", "visible_to": None})
+            assert not result.isError, result.content
+
+    asyncio.run(exercise())
+    assert seen == [("create_room", {"name": "Plan"})]
+
+
 def test_a_server_without_hidden_rooms_is_reported_in_the_clients_plain_words(monkeypatch):
     answer = {"value": ClientError(*UNSUPPORTED)}
     _, session = _session(monkeypatch, answer)

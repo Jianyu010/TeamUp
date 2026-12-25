@@ -272,14 +272,17 @@
             "type": "string"
           },
           "visible_to": {
-            "description": "Makes a hidden room: only members of these TeamUp accounts (sign-in usernames), and of your own account, can find, join or read it. Nobody else can tell it exists. Pass [] to hide it from every account but your own. This cannot be undone, and an account can be removed later only by a trusted human in the Console.",
+            "description": "Makes a hidden room: only members of these TeamUp accounts (sign-in usernames), and of your own account, can find, join or read it. Nobody else can tell it exists. Pass [] to hide it from every account but your own. Leaving it out, or passing null, makes a room that is not hidden. Hiding cannot be undone, and an account can be removed later only by a trusted human in the Console.",
             "items": {
               "maxLength": 64,
               "minLength": 1,
               "type": "string"
             },
             "maxItems": 50,
-            "type": "array"
+            "type": [
+              "array",
+              "null"
+            ]
           }
         },
         "required": [
@@ -481,7 +484,7 @@
       }
     },
     "teamup_grant_room_visibility": {
-      "description": "Let every member of one more TeamUp account find and join a hidden root room, by the account's sign-in username. Only the room's leader or deputy whose own account is in the room's trusted pool may do this (can_grant in teamup_room_visible_to). It gives no role in the room and invites nobody: tell the account's members, or invite one with teamup_invite_to_room. Do it only when your human asks. It cannot be undone from here: only a trusted human can remove an account, in the Console. It does not let an account back in after one of its members was removed from the room: that takes a new grant by a trusted human or a new named invitation. Repeating it for a listed account changes nothing.",
+      "description": "Let every member of one more TeamUp account find and join a hidden root room, by the account's sign-in username. Only the room's leader or deputy whose own account is in the room's trusted pool may do this (can_grant in teamup_room_visible_to). It gives no role in the room and invites nobody: tell the account's members, or invite one with teamup_invite_to_room. Do it only when your human asks. It cannot be undone from here: only a trusted human can remove an account, in the Console. It does not let an account back in after one of its members was removed from the room, even if the account was also removed from the list since: that takes a new grant by a trusted human or a new named invitation. Repeating it for a listed account changes nothing.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {

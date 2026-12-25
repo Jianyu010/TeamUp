@@ -37,14 +37,15 @@ HISTORY = PAGE | {"before": {"type": "integer", "minimum": 1}}
 RETRY = {"type": "string", "minLength": 1, "maxLength": 128}
 USERNAME = {"type": "string", "minLength": 1, "maxLength": 64}
 VISIBLE_TO = {
-    "type": "array",
+    "type": ["array", "null"],
     "items": USERNAME,
     "maxItems": 50,
     "description": (
         "Makes a hidden room: only members of these TeamUp accounts (sign-in usernames), "
         "and of your own account, can find, join or read it. Nobody else can tell it "
-        "exists. Pass [] to hide it from every account but your own. This cannot be "
-        "undone, and an account can be removed later only by a trusted human in the Console."
+        "exists. Pass [] to hide it from every account but your own. Leaving it out, or "
+        "passing null, makes a room that is not hidden. Hiding cannot be undone, and an "
+        "account can be removed later only by a trusted human in the Console."
     ),
 }
 DESCRIPTION = {"type": ["string", "null"], "minLength": 1, "maxLength": 8_000}
@@ -357,7 +358,8 @@ TOOLS = [
         "invite one with teamup_invite_to_room. Do it only when your human asks. It cannot "
         "be undone from here: only a trusted human can remove an account, in the Console. "
         "It does not let an account back in after one of its members was removed from the "
-        "room: that takes a new grant by a trusted human or a new named invitation. "
+        "room, even if the account was also removed from the list since: that takes a new "
+        "grant by a trusted human or a new named invitation. "
         "Repeating it for a listed account changes nothing.",
         ROOM | {"username": USERNAME},
     ),
@@ -1004,6 +1006,10 @@ def create_mcp(
                 if not session and not identity_source and (session := antigravity_session()):
                     pin = antigravity_pin()
                 session = session or dsh or codex_session(server.request_context.meta)
+            if name == "teamup_create_room" and arguments.get("visible_to", ()) is None:
+                # Null is the same as leaving it out. Dropped here, after the ticket's digest
+                # was checked, so a local Client from before hidden rooms accepts it too.
+                arguments = {key: value for key, value in arguments.items() if key != "visible_to"}
             result = await call(
                 socket_path, binding_key, methods[name], arguments, session=session
             )
