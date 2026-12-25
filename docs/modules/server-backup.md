@@ -389,7 +389,7 @@ python3 "$HOME/.local/lib/teamup-backup/restore_backup.py" \
 
 ### Backing up the reconciliation ledger (#897)
 
-A database copy does not hold the decisions made after it. If the Server runs with [`--reconciliation-ledger`](#reconcile-surviving-decisions-before-promotion-316), the scheduled backup therefore keeps a copy of the ledger with every database copy. Without a ledger nothing changes: the same files, manifest and SSH response as before.
+A database copy does not hold the decisions made after it. If the Server runs with [`--reconciliation-ledger`](#reconcile-surviving-decisions-before-promotion-316), the scheduled backup therefore keeps a copy of the ledger with every database copy. For a Server that runs without a ledger nothing changes: the same files, manifest and SSH response as before.
 
 **What a run does.** The capture first takes the database snapshot and only then copies the ledger, under the ledger's shared lock and in whole lines. A decision made between the two is in the ledger copy, and a restore applies it. Then the capture runs `teamup-server reconcile-restore` with both copies, on the snapshot in its private scratch directory. That is the restore test: the Server's own release decides whether the pair fits. The live database and the live ledger are only read.
 
@@ -400,7 +400,13 @@ The receiver stores the copy as `<source>.reconciliation.jsonl` with mode `0600`
 1. The `ledger` setting of the source in `sources.json`: the absolute path of the ledger, or `"none"`.
 2. The arguments of the running Server of that database, from `/proc`. Only processes of the database owner count.
 
-If both give an answer, they must agree. If neither does, for example because the Server is stopped, the source sends no ledger. The receiver reports that as `not_sent` if the generation before it had an entry for the ledger, and goes on doing so until the source sends one or says `"none"`. So set `ledger` wherever the option is in use, or the first backups can miss it without a message.
+If both give an answer, they must agree. If neither does, for example because the Server is stopped or was started in a way that the capture does not recognize, the source never assumes that there is no ledger. It sends `unknown`:
+
+- With `teamup_server` set, the capture runs `reconcile-restore` on the snapshot with an empty ledger. That command refuses a database that has applied hidden-room decisions. The problem is then `needed`, and the job fails.
+- Otherwise the job warns and succeeds. The manifest keeps `unknown`. Without `teamup_server` this is also the answer for a database with such decisions, because only the Server's release can tell. Other decisions, such as a disabled account, leave no such mark in the database.
+- If the generation before it had a ledger, the receiver reports `not_sent` instead, and the job fails. It goes on doing so until the source sends a ledger or says `"none"`.
+
+So set `ledger` for every source. `"none"` also ends the warning.
 
 ```json
 {
@@ -413,7 +419,7 @@ If both give an answer, they must agree. If neither does, for example because th
 }
 ```
 
-`teamup_server` is the command of the installed release for the restore test. It is needed only for a backup while the Server is stopped; otherwise the command of the running Server is used. Each setting adds an argument to the capture command, so the exact sudo rule of the source must end with the same arguments in this order: `--timeout-seconds N`, `--ledger PATH`, `--teamup-server PATH`.
+`teamup_server` is the command of the installed release for the restore test. Without it the command of the running Server is used, if that is recognized. Each setting adds an argument to the capture command, so the exact sudo rule of the source must end with the same arguments in this order: `--timeout-seconds N`, `--ledger PATH`, `--teamup-server PATH`.
 
 **If the ledger fails.** The database copy is still published, because it is better than none. The `pull` service then fails, and so do both check services, until a later generation is complete. The manifest and the message name the problem:
 
@@ -422,15 +428,16 @@ If both give an answer, they must agree. If neither does, for example because th
 | `missing` | The ledger file does not exist. | The Server creates it with the first decision. For a new ledger, create an empty file as the Server's user with mode `0600`. If the ledger had decisions, find that file. |
 | `unreadable` | The database owner cannot read it, it is not a regular file, or it stayed locked. | Correct the path or the rights. |
 | `incomplete` | The last entry is cut off. The copy holds the whole lines before it. | The Server refuses new decisions in this state. Recover the ledger as described [below](#reconcile-surviving-decisions-before-promotion-316). |
-| `not_copied` | The copy failed, for example because the source's scratch directory or the receiver's disk is full. | Free space. |
+| `not_copied` | The copy failed, for example because the source's scratch directory or the receiver's disk is full. The receiver keeps the database if there is room for that. | Free space. |
 | `differs` | The setting and the running Server, or two running Servers, name different ledgers. The copy is the one that the running Server uses, if there is just one. | Correct `sources.json` or the service. |
 | `refused` | `reconcile-restore` did not accept the pair. | Restore the pair into a private directory as below. The command prints the reason. |
+| `needed` | It is not known which ledger the Server uses, and `reconcile-restore` does not accept the database with an empty one. | Set `ledger` for the source. |
 | `untested` | The restore test could not run or finish: no `teamup-server` command is known, or the time was used up. | Set `teamup_server`, or raise `timeout_seconds` together with the receiver's SSH deadline. |
 | `not_sent` | Earlier generations had a ledger and the source sends none now. | Set `ledger` for the source: the path, or `"none"` if the option was removed. |
 
 The time limit of the source covers the snapshot, the transfer and the restore test together. Retention keeps an older generation of the same day if it has a complete ledger and the newer one does not.
 
-**Installing.** Update the receiver first, then the source. A receiver from before this change rejects a response that contains a ledger, and its previous generations stay. A source from before this change sends no ledger and cannot say so. After both are updated, run one pull and look for the `ledger` entry in `manifest.json`.
+**Installing.** Update the receiver first, then the source. A receiver from before this change rejects a response that says anything about a ledger, and its previous generations stay. A source from before this change sends no ledger and cannot say so. After both are updated, run one pull and look for the `ledger` entry in `manifest.json`.
 
 **Restoring from both.** Use the two files and the two digests of one generation:
 
@@ -447,7 +454,7 @@ teamup-server reconcile-restore \
   --ledger /path/to/private-restore/reconciliation.jsonl
 ```
 
-`restore_backup.py` checks both digests first and publishes the database last, so a restored database always has its ledger beside it. Start the Server only after `reconcile-restore` succeeded, with `--reconciliation-ledger` and the restored ledger. The ledger options work on POSIX, like the scheduled backup.
+`restore_backup.py` checks both digests first and publishes the database last, so a restored database always has its ledger beside it. Start the Server only after `reconcile-restore` succeeded, with `--reconciliation-ledger` and the restored ledger. On Windows the ledger follows the same [storage privacy rules](#windows-host-492) as the database: both the stored copy and the destination directory must be private to your account.
 
 If the live ledger survived, use it instead: it is newer. Restore the database alone and reconcile with the live file. The command then reminds you that the backup holds a ledger. Decisions made after the ledger copy are lost with the disk, as are database writes made after the snapshot.
 
