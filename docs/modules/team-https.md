@@ -118,9 +118,9 @@ The desktop app says which check failed and keeps showing the HTTPS address it t
 
 | What the app says | What it means | What to do |
 | --- | --- | --- |
-| TeamUp could not reach the address | The Server gave no usable answer: the name did not resolve, the connection was refused, timed out or broke off, or the port does not speak TLS. | Check your network or VPN and try again. If it keeps failing, ask the administrator whether the address and port are still right. |
+| TeamUp could not reach the address | TeamUp could not complete the connection: the name did not resolve, the connection was refused, timed out or broke off, or the port does not speak TLS. | Check your network or VPN and try again. If it keeps failing, ask the administrator whether the address and port are still right. |
 | TeamUp could not confirm that the address is your team's Server | The Server's certificate could not be verified, so TeamUp sent nothing. This happens when your team uses a private CA and the connection has no CA file or the wrong one, when the certificate has expired or was issued for another name, and also on a guest network, behind a network sign-in page, or behind a security proxy that intercepts TLS. | Try another network. If it still fails, ask the administrator. Use only the CA certificate file the administrator gave you, in the connection's **Custom CA certificate path**. Do not install or trust a certificate that a network or a web page offers you. |
-| The address answered, but not as a TeamUp Server | Something answered over a verified connection, but it was not TeamUp: the Server behind the proxy is down or restarting, or the address belongs to another service. | Try again later, or ask the administrator. |
+| The address did not give a usable TeamUp answer | The connection worked and the certificate was verified, but the answer was not one TeamUp can use: the Server is down, restarting or has a problem, or the address belongs to another service. | Try again later, or ask the administrator. |
 | Wrong username or password | The TeamUp Server was reached and refused the sign-in. | Check your TeamUp username and password. This is not a network problem. |
 
 ### Switching to a saved SSH connection

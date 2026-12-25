@@ -172,6 +172,22 @@ def test_the_saved_account_check_is_about_the_profile_the_client_loaded():
     asyncio.run(scenario())
 
 
+def test_the_end_of_a_sign_in_removes_the_class():
+    outcome = [_upstream.unavailable("connection_failed"), ClientError("session_revoked", "revoked")]
+
+    async def verify():
+        raise outcome.pop(0)
+
+    async def scenario():
+        session = ConsoleSession(None, None, "scope", verify_saved_account=verify, destination=HTTPS)
+        await session._check_saved_account()
+        assert session.destination_status() == {"destination": HTTPS, "failure": "connection_failed"}
+        await session._check_saved_account()
+        assert session.destination_status() == {"destination": HTTPS}
+
+    asyncio.run(scenario())
+
+
 class _Reader:
     """A signed-in reader whose account check ends the way the test says."""
 

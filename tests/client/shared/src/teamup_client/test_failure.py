@@ -142,6 +142,28 @@ def test_a_sign_in_answer_that_is_not_teamups_is_server_unavailable(tmp_path, an
         assert _failed(lambda: asyncio.run(scenario())) == expected
 
 
+@pytest.mark.parametrize("status,code,expected", [
+    (403, "forbidden", "forbidden"),
+    (403, "sign_in_disabled", "sign_in_disabled"),
+    (401, "account_locked", "account_locked"),
+    # Sign-in names no session, so this must not reach the code that ends one.
+    (401, "session_revoked", "unavailable"),
+])
+def test_a_teamup_refusal_of_a_sign_in_never_gets_a_class(tmp_path, status, code, expected):
+    config = SimpleNamespace(tls=None, managed_ssh=None, server_socket=None)
+
+    async def scenario():
+        async with _upstream.connect(config) as upstream:
+            await upstream.login_workspace("alice", "a password")
+
+    with listener(lambda _handler: (status, {"error": {"code": code}})) as (port, seen):
+        config.server_url = f"http://127.0.0.1:{port}"
+        with pytest.raises(ClientError) as refused:
+            asyncio.run(scenario())
+    assert (refused.value.code, getattr(refused.value, "failure", None)) == (expected, None)
+    assert len(seen) == 1
+
+
 def test_a_send_keeps_its_own_outcome_when_the_certificate_fails(tmp_path):
     trusted, unknown = Authority(tmp_path, "trusted"), Authority(tmp_path, "unknown")
     with listener(tls=unknown.server_context()) as (port, seen), pytest.raises(ClientError) as failed:

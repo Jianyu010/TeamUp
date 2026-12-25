@@ -6,7 +6,7 @@ const messages = {
   host_verification_failed: "Verify the host key with your operator and add it to OpenSSH known hosts.",
   authentication_failed: "SSH authentication failed. Check the username, key and SSH agent.",
   ssh_unavailable: "OpenSSH could not reach this host.",
-  server_unavailable: "The endpoint did not respond as a TeamUp server.",
+  server_unavailable: "The endpoint did not give a usable TeamUp answer.",
   connection_failed: "TeamUp could not reach this address. Check the address and your network.",
   certificate_untrusted: "TeamUp could not confirm that this address is your team's Server. Try another network or ask your team operator.",
   file_unavailable: "The file is missing or inaccessible. Use an absolute path.",
@@ -64,9 +64,9 @@ const probeMessages = {
   // An older helper (WSL installs it separately) gives this code for every
   // direct failure, so the line must not say that something answered.
   server_unavailable: {
-    https: "No TeamUp Server answered at this address. Check the address and port with your team operator.",
-    ssh: "SSH connected, but no TeamUp Server answered on that port. Check the TeamUp server port.",
-    http: "No TeamUp Server answered at this address. Check the address and that the Server is running.",
+    https: "This address did not give a usable TeamUp answer. Check the address and port with your team operator.",
+    ssh: "SSH connected, but that port did not give a usable TeamUp answer. Check the TeamUp server port.",
+    http: "This address did not give a usable TeamUp answer. Check the address and that the Server is running.",
   },
 };
 

@@ -742,9 +742,9 @@ operation, and every existing profile file stays byte-for-byte as it was.
 | `profile_location_unusable` | The profile's location cannot be used. It cannot hold the private sockets: the socket path would be too long, the path contains a colon, or a leftover socket directory or Client lock file there is not private to the current user. Or the profile cannot be created there: a directory is not writable, something else has its place, or the write failed. The message says that TeamUp cannot use the place where it keeps its profile and never shows the path. |
 | `invalid_provider` | The helper does not know the provider |
 | `file_unavailable` | A key or certificate file is missing, unreadable or not an absolute path. A leading `~` is expanded first; a path whose home directory cannot be found, such as `~name` for an unknown user, counts as not absolute |
-| `connection_failed` | HTTPS and Local: the address could not be reached, or gave no usable answer (#572) |
+| `connection_failed` | HTTPS and Local: the address could not be reached, or the connection broke off before an answer (#572) |
 | `certificate_untrusted` | HTTPS: the certificate of the address could not be verified (#572) |
-| `server_unavailable` | The destination was reached but did not answer as a TeamUp Server |
+| `server_unavailable` | The destination was reached but did not give a usable TeamUp answer |
 | `host_verification_failed`, `authentication_failed`, `ssh_unavailable`, `socket_conflict`, `transport_unavailable` | The SSH probe failed |
 | `profile_exists` | Something exists at the original profile path. The helper maps the failed exclusive creation, and its earlier existence check, to this code and never replaces the file. Reopen TeamUp to use that profile. |
 | `client_running` | A live process holds the Client lock beside the profile path: a Client started for a deleted profile at the same path, signed in or still waiting for sign-in. The message says that TeamUp is still running in the background from an earlier setup and to restart the computer, which ends that Client; stopping the `teamup-client` process does the same. |
@@ -1212,9 +1212,9 @@ the five SSH rows and `server_unavailable`:
 | `ssh_unavailable` | SSH | OpenSSH could not reach the host |
 | `socket_conflict` | SSH | The private forward socket is in use |
 | `transport_unavailable` | SSH | The forward could not be started, or an unknown transport failure |
-| `connection_failed` | HTTPS, Local | New. The origin could not be reached or gave no usable answer: name lookup, refused or reset connection, timeout, a response that broke off, or a TLS failure other than certificate verification. A request may already have been written when the connection broke |
+| `connection_failed` | HTTPS, Local | New. The origin could not be reached or the connection gave no complete answer: name lookup, refused or reset connection, timeout, a response that broke off, or a TLS failure other than certificate verification. A request may already have been written when the connection broke |
 | `certificate_untrusted` | HTTPS | New. The connection reached a host, but its certificate failed verification: unknown authority, expired, or issued for another name |
-| `server_unavailable` | all | The transport worked, with a verified certificate where one applies, but the endpoint did not answer as a TeamUp Server. For SSH the meaning is unchanged: the forward is up and nothing answered as TeamUp on the port. For HTTPS and Local it no longer covers the two rows above |
+| `server_unavailable` | all | The transport worked, with a verified certificate where one applies, but the endpoint did not give a usable TeamUp answer. A TeamUp Server's own 5xx is one of these, so no message says that the endpoint is not TeamUp. For SSH the meaning is unchanged: the forward is up and the port gave no usable TeamUp answer. For HTTPS and Local it no longer covers the two rows above |
 
 **Settings**, in the `error` of a settings result: `invalid_request`,
 `invalid_configuration`, `invalid_provider`, `invalid_name`,
@@ -1261,8 +1261,8 @@ never get a class from this rule; their codes and states are unchanged.
 | `ssl.SSLCertVerificationError` anywhere in the exception's cause or context chain | `certificate_untrusted` |
 | Any other transport exception: name lookup failure, refused or reset connection, connect or read timeout, a response that breaks off or cannot be decoded as HTTP, a TLS handshake that fails for another reason (for example plain HTTP on the port) | `connection_failed` |
 | One of the Console's account checks (4 seconds) reaches its time limit before any answer | `connection_failed` |
-| An HTTP answer that is not a TeamUp answer: a 5xx or 3xx status, an error body that is not TeamUp's, a body that is not a JSON object, a sign-in answer without the expected fields, or a TeamUp code that sign-in does not define | `server_unavailable` |
-| A TeamUp refusal (`unauthorized`, `invalid_request`, `rate_limited` and the other Server codes) | no class; the existing code or state |
+| An HTTP answer that TeamUp cannot use: a 5xx or 3xx status, an error body that is not TeamUp's, a body that is not a JSON object, a sign-in answer without the expected fields, or a TeamUp code that sign-in does not define with a status other than 401 or 403 | `server_unavailable` |
+| A TeamUp refusal (`unauthorized`, `invalid_request`, `rate_limited` and the other Server codes), including any TeamUp error body with 401 or 403 on a sign-in, such as `forbidden` | no class; its own code. `POST /api/login` answers state `unavailable` without `failure` for a code it has no state for. `session_expired` and `session_revoked` on a sign-in become `unavailable`: a sign-in names no session, so they must not end a saved one |
 | A local failure: profile lock, local storage, a request that waited too long inside the Client for a connection slot, the sign-in time limit | no class |
 
 A certificate failure is tested first, so it can never be reported as
@@ -1333,7 +1333,7 @@ Wording is the renderer's and comes from the class alone. `{origin}` is the
 | `connection_failed`, HTTPS | TeamUp could not reach {origin}. Check your network or VPN, then try again. If it keeps failing, ask your team operator whether this address is still right. |
 | `connection_failed`, Local | TeamUp could not reach {origin}. Check that a TeamUp Server is running at this address. |
 | `certificate_untrusted` | TeamUp could not confirm that {origin} is your team's Server, so it sent nothing. This can happen on a guest network, behind a network sign-in page or a security proxy, or when the Server's certificate has expired or changed. Try another network, or ask your team operator. |
-| `server_unavailable` | {origin} answered, but not as a TeamUp Server. The Server may be restarting or down for maintenance. Try again later, or ask your team operator. |
+| `server_unavailable` | {origin} did not give a usable TeamUp answer. The Server may be restarting or down for maintenance. Try again later, or ask your team operator. |
 
 - The **connection problem notice** sits under the Live status, on the sign-in
   screen and in the Workspace alike, for as long as `GET /api/destination`
@@ -1344,7 +1344,9 @@ Wording is the renderer's and comes from the class alone. `{origin}` is the
   on the #573 triggers, so the notice follows the class without a change of
   the Live text. A read that finds the same failure changes nothing on the
   screen: the buttons keep the keyboard focus and a screen reader does not
-  repeat the message.
+  repeat the message. The line under the buttons is a status of its own, so
+  the warning about another Server, "Opening…" and a refused switch are
+  announced, and each switch button names it as its description.
 - The **Live panel** (#573) adds a **Problem** row with the same sentence,
   beside the profile, transport and destination rows it already shows.
 - The **sign-in form** shows, after a failed attempt, one short line per class
@@ -1353,9 +1355,9 @@ Wording is the renderer's and comes from the class alone. `{origin}` is the
   notice is on screen. `wrong_credentials` keeps
   **Wrong username or password.**
 - **Settings** and the **first-run screen** word the three classes for the
-  connection type being tested. For `server_unavailable` they say that no
-  TeamUp Server answered at the address, not that something else did: an older
-  helper gives that code for every direct failure.
+  connection type being tested. For `server_unavailable` they say that the
+  address did not give a usable TeamUp answer, not that something answered: an
+  older helper gives that code for every direct failure.
 
 No message tells the person to install or trust a certificate themselves. A
 network sign-in page or an intercepting proxy shows up as
@@ -1461,7 +1463,7 @@ HTTP 503 with state `unavailable` and retries every class alike.
 | Older renderer, newer Client, in any host | Ignores `failure` and the `alternatives` operation, and never offers a switch |
 | Browser Console | The Client serves its own renderer, so there is no skew. The notice and the sign-in line appear; there is no settings bridge, so no offer and no **Open Settings** |
 | Native Windows | Publishes neither the destination route nor connection types. Unchanged |
-| CLI and MCP | `ClientError` code `unavailable` and its message are unchanged. `teamup-client login` prints what it printed before |
+| CLI and MCP | `ClientError` code `unavailable` and its message are unchanged. `teamup-client login` prints what it printed before, except that a TeamUp 401 or 403 with another code is reported as the refusal it is |
 | Existing profiles and catalogs | Nothing is migrated or rewritten. `transport` is read from the profile file each time |
 | Server | No route, field or permission changes; classification happens in the Client |
 

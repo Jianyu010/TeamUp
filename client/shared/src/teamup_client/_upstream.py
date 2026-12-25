@@ -149,13 +149,15 @@ def _status_error(response, *, member_auth):
         error = decode_json(response.content)["error"]
         code = error["code"]
         if isinstance(code, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", code):
-            return ClientError(
+            refusal = ClientError(
                 code,
                 ERROR_MESSAGES.get(code, "Server rejected the request"),
                 reason=refusal_reason(
                     error.get("reason") if isinstance(error, dict) else None
                 ),
             )
+            refusal.denied = response.status_code in (401, 403)
+            return refusal
     except (KeyError, TypeError, ValueError, RecursionError):
         pass
     return unavailable(SERVER_UNAVAILABLE)
@@ -346,6 +348,12 @@ class Upstream:
                 "unavailable",
             }:
                 raise
+            if exc.code in {"session_expired", "session_revoked"}:
+                # Sign-in names no session, so this says nothing about a saved
+                # one and must not end it. The Server did answer: no class.
+                raise unavailable() from None
+            if getattr(exc, "denied", False):
+                raise  # A refusal this Client does not know is still TeamUp's own.
             raise unavailable(SERVER_UNAVAILABLE) from None
         if (
             set(result) != {"access_token", "expires_at"}

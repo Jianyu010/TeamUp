@@ -192,7 +192,7 @@ test("a failed check is reported in plain words and can be retried", async () =>
   focused = undefined;
   await fx.connect();
   const status = fx.node("setup-status");
-  assert.equal(status.textContent, "No TeamUp Server answered at this address. Check the address and that the Server is running.");
+  assert.equal(status.textContent, "This address did not give a usable TeamUp answer. Check the address and that the Server is running.");
   assert.equal(status.dataset.error, "true");
   assert.equal(status.scrolls, 1);
   assert.equal(fx.connected, 0);
@@ -208,11 +208,11 @@ test("a failed check is reported in plain words and can be retried", async () =>
   await fx.pick("ssh");
   fx.fill({host: "office"});
   await fx.connect();
-  assert.match(status.textContent, /^SSH connected, but no TeamUp Server answered on that port\./);
+  assert.match(status.textContent, /^SSH connected, but that port did not give a usable TeamUp answer\./);
   await fx.pick("https");
   fx.fill({url: "https://team.example"});
   await fx.connect();
-  assert.equal(status.textContent, "No TeamUp Server answered at this address. Check the address and port with your team operator.");
+  assert.equal(status.textContent, "This address did not give a usable TeamUp answer. Check the address and port with your team operator.");
   await fx.pick("http");
   reachable = true;
   await fx.connect();
@@ -395,10 +395,10 @@ test("a failed check says whether the network, the certificate or the Server was
   for (const [type, error, text] of [
     ["https", "connection_failed", /^TeamUp could not reach this address\. Check the address and your network or VPN\.$/],
     ["https", "certificate_untrusted", /could not confirm that this address is your team's Server, so it sent nothing\. If your team operator gave you a CA certificate file, choose it under Custom CA certificate path\./],
-    ["https", "server_unavailable", /^No TeamUp Server answered at this address\./],
+    ["https", "server_unavailable", /^This address did not give a usable TeamUp answer\./],
     ["http", "connection_failed", /could not reach this address\. Check the address and that a TeamUp Server is running there\.$/],
-    ["http", "server_unavailable", /^No TeamUp Server answered at this address\./],
-    ["ssh", "server_unavailable", /^SSH connected, but no TeamUp Server answered on that port\./],
+    ["http", "server_unavailable", /^This address did not give a usable TeamUp answer\./],
+    ["ssh", "server_unavailable", /^SSH connected, but that port did not give a usable TeamUp answer\./],
   ]) {
     code = error;
     await fx.pick(type);

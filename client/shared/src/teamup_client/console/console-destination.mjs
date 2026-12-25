@@ -32,9 +32,9 @@ const problems = {
       "Server's certificate has expired or changed. Try another network, or ask your team operator.",
   },
   server_unavailable: {
-    https: origin => origin + " answered, but not as a TeamUp Server. The Server may be restarting or down " +
+    https: origin => origin + " did not give a usable TeamUp answer. The Server may be restarting or down " +
       "for maintenance. Try again later, or ask your team operator.",
-    http: origin => origin + " answered, but not as a TeamUp Server. The Server may be restarting or down " +
+    http: origin => origin + " did not give a usable TeamUp answer. The Server may be restarting or down " +
       "for maintenance. Try again later, or ask your team operator.",
   },
 };
@@ -43,7 +43,7 @@ const problems = {
 const signInProblems = {
   connection_failed: "TeamUp could not reach the Server, so sign-in did not finish.",
   certificate_untrusted: "TeamUp could not confirm the Server's identity, so your password was not sent.",
-  server_unavailable: "The address answered, but not as a TeamUp Server, so sign-in did not finish.",
+  server_unavailable: "The address did not give a usable TeamUp answer, so sign-in did not finish.",
 };
 
 // `explained` says that the connection problem notice is on screen. A host
@@ -149,6 +149,8 @@ function problemNotice({notice, message, actions, note, create, alternatives, se
       buttons = offers.map(offer => {
         const button = create("button");
         button.textContent = "Switch this window to \u201c" + offer.name + "\u201d (SSH)";
+        // The sentence that warns about another Server belongs to this choice.
+        button.setAttribute("aria-describedby", note.id);
         button.addEventListener("click", () => { void choose(offer); });
         return button;
       });
@@ -163,9 +165,10 @@ function problemNotice({notice, message, actions, note, create, alternatives, se
     }
     // aria-disabled, not disabled: a disabled button drops the focus too.
     for (const button of buttons) button.setAttribute("aria-disabled", String(busy));
+    // A status of its own, never hidden inside the notice: a screen reader
+    // announces words that change in a status it already knows.
     const words = noteText();
     if (note.textContent !== words) note.textContent = words;
-    note.hidden = !words;
   }
 
   async function choose(offer) {
@@ -207,7 +210,6 @@ function problemNotice({notice, message, actions, note, create, alternatives, se
         buttons = [];
         actions.replaceChildren();
         note.textContent = "";
-        note.hidden = true;
         return;
       }
       profile = text(answer.profile_name) ? "\u201c" + answer.profile_name + "\u201d" : "this connection";

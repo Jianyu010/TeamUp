@@ -8,7 +8,7 @@ from unittest.mock import patch
 import httpx
 import pytest
 from teamup_client import settings
-from teamup_client._config import ConfigError, read_config
+from teamup_client._config import ConfigError, private_socket_directory, read_config
 from teamup_client._connection import SSHProvider, SSHSettings
 from teamup_client.communication import ProviderError
 
@@ -299,6 +299,17 @@ def test_first_run_refuses_a_place_where_the_profile_cannot_be_created_before_pr
         finally:
             locked.chmod(0o700)
             unsearchable.chmod(0o700)
+        if sys.platform != "win32":
+            # The folder is fine, but the socket directory left there by an
+            # earlier profile is not writable.
+            target = Path(directory) / "client.json"
+            sockets = private_socket_directory(target)
+            sockets.mkdir(mode=0o500)
+            for op in ("setup", "test"):
+                with pytest.raises(ProviderError, match="profile_location_unusable"):
+                    call(op, "http", values=values, config=str(target), first_run=True)
+            probe.assert_not_called()
+            assert not target.exists()
         assert [path.name for path in locked.iterdir()] == ["inside"]
         assert (Path(directory) / "file").read_bytes() == b"mine"
         assert not (Path(directory) / "nowhere").exists()
@@ -427,7 +438,6 @@ def test_setup_refuses_a_relative_path_a_shared_socket_directory_and_a_running_c
     import socket
     import subprocess
 
-    from teamup_client._config import private_socket_directory
 
     with short_socket_dir() as directory, patch("teamup_client._server_settings._probe") as probe:
         target = Path(directory) / "client.json"
