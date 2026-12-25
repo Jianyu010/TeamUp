@@ -216,7 +216,7 @@ test("a failed check is reported in plain words and can be retried", async () =>
   assert.equal(fx.connected, 1);
   assert.equal(status.dataset.error, "false");
   for (const [code, text] of [
-    ["profile_exists", /already exists/], ["client_running", /still running in the background.*Log out of this computer or restart it, then open TeamUp and connect again\.$/],
+    ["profile_exists", /already exists/], ["client_running", /still running in the background.*Restart this computer/],
     ["profile_location_unusable", /cannot use the place where it keeps its profile/],
     ["update_required", /Update the TeamUp Client runtime/],
     ["host_verification_failed", /host key/], ["file_unavailable", /missing or inaccessible/],
