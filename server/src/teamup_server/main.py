@@ -162,7 +162,9 @@ def _compose(
             collaboration.hold_database_open()
             # None leaves maintenance out, for tests that move the clock themselves.
             with (
-                Maintenance(collaboration.maintain_rooms, maintenance_cadence)
+                Maintenance(
+                    collaboration.maintain_rooms, maintenance_cadence, collaboration.write_turn
+                )
                 if maintenance_cadence is not None
                 else nullcontext()
             ):
