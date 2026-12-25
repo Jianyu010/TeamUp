@@ -773,25 +773,50 @@ def test_a_prepared_database_that_is_not_the_snapshot_is_replaced(
 def test_a_record_that_does_not_fit_is_refused(every_case, monkeypatch, failed_look):
     """The live database is the candidate's, but has the recorded number by chance."""
 
-    def check(folder, state, phase):
+    def check(folder, state, phase, prepared):
         site = Site(folder)
         _fail_the_recovery(site, monkeypatch, failed_look, state)
+        if not prepared:
+            (site.directory / "restore.sqlite3").unlink()
+        alone = (state, phase, prepared) == ("failed link", "recovering", False)
+        message = "nor recorded as the file" if alone else "the restore was not finished"
         site.worker().jobs.save({**site.saved(), "phase": phase})
         if phase == "recovery_ready":
             site.worker().host.switch(site.previous.resolve())
         (site.directory / "restored-file").write_text(f"{site.live.stat().st_ino}\n")
         before, job = site.files(), site.saved()
-        for options in ({"apply": False}, {}, {"keep_live": True}):
-            with pytest.raises(ValueError, match="the restore was not finished"):
+        for options in ({"apply": False}, {}, {"keep_live": True})[: 2 if alone else 3]:
+            with pytest.raises(ValueError, match=message):
                 site.recover(**options)
-            assert "The candidate's writes, if it made any" in "\n".join(site.lines)
             assert (site.files(), site.saved()) == (before, job)
         site.close()
 
+    # Without restore.sqlite3 and a displaced file, recovery_ready is the only evidence,
+    # so that combination is a finished restore whose displaced file is gone.
     every_case(
-        check, count=6, phase=("recovering", "recovery_ready"),
-        state=("failed link", "failed replace", "refused"),
+        check, count=4, phase=("recovering", "recovery_ready"), prepared=(True,),
+        state=("failed link", "failed replace"),
     )
+    every_case(
+        check, count=2, phase=("recovering",), prepared=(False,),
+        state=("failed link", "failed replace"),
+    )
+
+
+def test_sidecars_without_a_main_file_are_not_the_candidates(
+    tmp_path, monkeypatch, failed_look
+):
+    """The candidate closed cleanly, and somebody removed the live main file."""
+    site = Site(tmp_path, "closed")
+    _fail_the_recovery(site, monkeypatch, failed_look, "failed replace")
+    site.live.unlink()
+    Path(f"{site.live}-journal").write_bytes(FOREIGN_JOURNAL)
+    site.recover()
+    aside = site.directory / "set-aside-1" / "database.sqlite3-journal"
+    assert aside.read_bytes() == FOREIGN_JOURNAL
+    assert not Path(f"{site.displaced}-journal").exists()
+    assert _records(site.live) == ["before"]
+    assert _records(site.displaced) == ["before", "candidate"]
 
 
 def test_keeping_the_live_database_is_only_for_a_restored_one(

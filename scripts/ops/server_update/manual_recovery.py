@@ -226,7 +226,10 @@ class ManualRecovery:
                     " the restored one. This is another state"
                 )
             return False
-        if files.same or not (keep_live or self.host.is_restored_file(self.job)):
+        # A restore that was not recorded as finished always leaves a displaced file.
+        finished = files.displaced or self.job["phase"] == "recovery_ready"
+        recorded = finished and self.host.is_restored_file(self.job)
+        if files.same or not (keep_live or recorded):
             raise ValueError(
                 "the live database is neither the snapshot nor recorded as the file"
                 " that this job restored. Nothing is restored over it. Look at a copy"

@@ -16,7 +16,7 @@ def every_case(tmp_path, monkeypatch):
         ran, failures = 0, []
         for case in product(*values.values()):
             arguments = dict(zip(values, case, strict=True))
-            folder = tmp_path / f"case-{ran}"
+            folder = tmp_path / f"case-{len(list(tmp_path.iterdir()))}"
             folder.mkdir()
             try:
                 check(folder, **arguments)
