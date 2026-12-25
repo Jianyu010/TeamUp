@@ -13,7 +13,10 @@ _LATEST = "messages, latest created_at"
 
 
 def _look(database: Path) -> dict[str, object]:
-    with closing(sqlite3.connect(database)) as connection:
+    if not database.is_file() or database.stat().st_size == 0:
+        raise sqlite3.DatabaseError("it is missing or empty")
+    # Never create a file. Read-only is not enough to undo what a journal holds.
+    with closing(sqlite3.connect(f"{database.absolute().as_uri()}?mode=rw", uri=True)) as connection:
         problem = connection.execute("PRAGMA integrity_check").fetchone()[0]
         if problem != "ok":
             raise sqlite3.DatabaseError("the integrity check failed")

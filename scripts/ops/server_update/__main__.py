@@ -39,7 +39,7 @@ def main() -> int:
     acknowledge.add_argument(
         "--files-checked",
         action="store_true",
-        help="Go on although database files that may belong together are still there",
+        help="Go on although WAL or journal files without their main file are still there",
     )
     restore = subcommands.add_parser(
         "restore-by-hand", help="Finish a recovery that the worker could not finish"

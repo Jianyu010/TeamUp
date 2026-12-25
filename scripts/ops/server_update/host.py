@@ -466,8 +466,6 @@ class Host:
         published = live and not prepared and not same and (
             linked or self.is_restored_file(job, displaced_nothing=True)
         )
-        if not prepared and not published:
-            self.prepare_restored_database(job, restore)
         # Every look comes before the first change, so that a refusal changes
         # nothing. The main file is linked before a sidecar moves, so that either
         # the live or the displaced set is complete at any time (#844).
@@ -501,6 +499,8 @@ class Host:
                 changes.append((os.unlink, source))
             else:
                 self._refuse_live(suffix)
+        if not prepared and not published:
+            self.prepare_restored_database(job, restore)
         for change, *paths in changes:
             change(*paths)
         if not published:
@@ -543,6 +543,16 @@ class Host:
             return False
         alone = f"{number} {_DISPLACED_NOTHING}\n"
         return recorded == alone or (not displaced_nothing and recorded == f"{number}\n")
+
+    def has_restored_database(self, job: dict) -> bool:
+        """Whether the live database is recorded as restored, and no other file contradicts it."""
+        job_dir = self.config.state_dir / job["job_id"]
+        displaced = job_dir / "displaced.sqlite3"
+        return (
+            self.is_restored_file(job)
+            and entry_mode(job_dir / "restore.sqlite3") is None
+            and not (entry_mode(displaced) is not None and self.config.database.samefile(displaced))
+        )
 
     @staticmethod
     def _refuse_live(suffix: str) -> None:
