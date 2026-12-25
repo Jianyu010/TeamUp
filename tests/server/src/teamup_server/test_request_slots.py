@@ -538,7 +538,9 @@ def test_only_members_and_valid_sessions_are_signed_in(tmp_path):
     asked = [*session.values(), active, retired, disabled, key, token_urlsafe(32), "", "short", "\xe9"]
     assert core.signed_in(asked) == {*session.values(), active, retired, disabled}
     core.retire_self(retired)
-    core.disable_account("bobby")
+    # Disabling an account also retires its members; here each condition counts alone.
+    with core._transaction(write=True) as connection:
+        connection.execute("UPDATE accounts SET disabled = 1 WHERE username = 'bobby'")
     assert core.signed_in(asked) == {session["alice"], active}
     now[0] = core_module._session_now() + core_module._SESSION_SECONDS + 1
     with pytest.MonkeyPatch.context() as patched:
