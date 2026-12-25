@@ -9,6 +9,7 @@ from contextlib import closing, contextmanager
 import pytest
 
 from tests._env import allow
+from tests.scenarios import _stack
 from tests.scenarios._stack import Server, Workspace, free_port, tcp_ready, wait_for
 
 # Holds a port until someone sends it a byte, so that a survivor can always be ended.
@@ -169,45 +170,88 @@ def test_only_a_stop_lets_the_program_leave_gracefully(ws, end, says_goodbye):
     assert ("goodbye" in proc.text(), proc.returncode() == 0) == (says_goodbye, says_goodbye)
 
 
-def never_ends(monkeypatch, proc):
-    """Let every wait for ``proc`` run out of time; it is still killed."""
-    def expire(*_args, timeout=5):
-        raise subprocess.TimeoutExpired("secret-command-line", timeout)
+# Ignores the request to end, so only a kill ends it.
+STUBBORN = """
+import signal, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+print("ready", flush=True)
+while True:
+    time.sleep(0.05)
+"""
 
-    if sys.platform == "win32":
-        from tests.integration import _windows_server
 
-        monkeypatch.setattr(_windows_server, "_stop", expire)
-    else:
-        monkeypatch.setattr(proc.child, "wait", expire)
+def spawn_stubborn(ws):
+    proc = ws.spawn("stubborn", [sys.executable, "-c", STUBBORN])
+    wait_for(lambda: "ready" in proc.text(), proc, what="the stubborn program")
+    return proc
+
+
+def expire(timeout):
+    raise subprocess.TimeoutExpired("secret-command-line", timeout)
 
 
 @pytest.mark.parametrize("end", ["stop", "kill"])
-def test_a_process_that_does_not_end_is_named(ws, port, monkeypatch, end):
-    proc = listen(ws, port)
-    with monkeypatch.context() as patch:
-        never_ends(patch, proc)
-        with pytest.raises(AssertionError, match=rf"^listener \(process {proc.child.pid}\) has not ended"):
-            getattr(proc, end)()
-    proc.child.wait(timeout=allow(10))
+def test_a_process_that_does_not_end_is_named_on_every_call(monkeypatch, end):
+    with closing(Workspace()) as ws:
+        proc = spawn_stubborn(ws)
+        ws.procs.clear()  # On Windows its end stays unproven, which close() would report.
+        named = rf"^stubborn \(process {proc.child.pid}\) has not ended {allow(5):g}s after"
+        with monkeypatch.context() as patch:
+            patch.setattr(proc.child, "wait", expire)
+            if os.name != "nt":
+                patch.setattr(proc.child, "kill", lambda: None)
+            for call in (end, "stop", "kill"):
+                with pytest.raises(AssertionError, match=named):
+                    getattr(proc, call)()
+                assert proc.alive() and proc.returncode() is None
+        if os.name == "nt":
+            with pytest.raises(AssertionError, match=named):
+                proc.stop()
+        else:
+            proc.kill()
+            assert not proc.alive()
+        proc.child.wait(timeout=allow(10))
 
 
-def test_closing_a_workspace_stops_every_process_and_names_a_survivor(monkeypatch, port):
+def test_a_server_does_not_start_while_its_earlier_process_runs(ws):
+    server = Server(ws, {})
+    server.proc = busy = spawn_stubborn(ws)  # It runs, but nothing answers on the port.
+    with pytest.raises(AssertionError, match=f"earlier process {busy.child.pid} has not ended"):
+        server.start()
+    assert ws.procs == [busy] and server.proc is busy
+    busy.kill()
+    server.start()
+    assert server.proc is not busy
+
+
+@pytest.mark.parametrize("removal_raises", [False, True])
+def test_closing_a_workspace_names_a_survivor_and_a_folder_it_left(monkeypatch, port, removal_raises):
+    """The survivor really runs on, so Windows cannot remove the folder either."""
     workspace = Workspace()
     other = listen(workspace, port)
-    stubborn = workspace.spawn("stubborn", [sys.executable, "-c", "input()"])
-
-    end = stubborn.stop
+    stubborn = spawn_stubborn(workspace)
 
     def survive():
-        end()  # Really end it: Windows cannot remove the folder of a running process.
-        raise AssertionError("stubborn has not ended")
+        raise AssertionError("has not ended")
 
-    with monkeypatch.context() as patch:
-        patch.setattr(stubborn, "stop", survive)
-        with pytest.raises(AssertionError, match="stubborn has not ended"):
-            workspace.close()
-    assert not other.alive() and not tcp_ready(port)
+    def refuse(_root):
+        raise PermissionError("a file is in use")
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(stubborn, "stop", survive)
+            if removal_raises:
+                patch.setattr(_stack, "remove_folder", refuse)
+            with pytest.raises(AssertionError) as failure:
+                workspace.close()
+        message = str(failure.value)
+        assert "stubborn: has not ended" in message
+        assert ("a file is in use" in message) == removal_raises
+        assert (workspace.root.name in message) == workspace.root.exists()
+        assert stubborn.alive() and not other.alive() and not tcp_ready(port)
+    finally:
+        stubborn.kill()
+        _stack.remove_folder(workspace.root)
     assert not workspace.root.exists()
 
 
