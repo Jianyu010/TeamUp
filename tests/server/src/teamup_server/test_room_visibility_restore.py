@@ -20,6 +20,8 @@ from teamup_server.reconciliation_ledger import (
     ReconciliationLedgerError,
 )
 
+from tests.server.src.teamup_server.visibility_world import prepared_database
+
 _PASSWORD = "a sufficiently long password"
 
 
@@ -47,17 +49,13 @@ class _Deployment:
         self.clock = _Clock()
         self.live_db = root / "live.db"
         self.ledger = root / "reconciliation.jsonl"
+        database, accounts = prepared_database()
+        self.live_db.write_bytes(database)
         self.svc = Collaboration(
             self.live_db, {}, clock=self.clock, reconciliation_ledger_path=self.ledger
         )
-        self.sessions: dict[str, str] = {}
-        self.owners: dict[str, str] = {}
-        for user in ("alice", "bobby", "carol"):
-            self.svc.create_account(user, _PASSWORD)
-            self.sessions[user] = self.svc.login(user, _PASSWORD, purpose="enrollment")[
-                "access_token"
-            ]
-        self.owners = {row["username"]: row["owner_id"] for row in self.svc.list_accounts()}
+        self.sessions = {user: account.session for user, account in accounts.items()}
+        self.owners = {user: account.owner_id for user, account in accounts.items()}
         self.lead = self.enroll("alice", "Lead")
 
     def enroll(self, user: str, name: str) -> dict[str, str]:

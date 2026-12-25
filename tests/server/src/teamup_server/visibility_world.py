@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
+import atexit
 import hashlib
 import random
 import secrets
 import sqlite3
 import tempfile
+import threading
 import weakref
 from contextlib import closing
 from dataclasses import dataclass, field
@@ -15,6 +18,7 @@ from functools import cache
 from pathlib import Path
 from uuid import uuid4
 
+import httpx
 from fastapi.testclient import TestClient
 from teamup_server.collaboration import Collaboration
 from teamup_server.gateway import Gateway
@@ -79,11 +83,20 @@ class _SharedGateway:
     def __init__(self) -> None:
         self.current = _Current()
         self.gateway = Gateway(self.current, Presence(self.current))
-        self.client = TestClient(self.gateway.app)
+        self.loop = asyncio.new_event_loop()
+        atexit.register(self.loop.close)
 
-    def request(self, collaboration: Collaboration, *args, **kwargs):
+    def request(self, collaboration: Collaboration, method: str, path: str, **options):
         self.current.collaboration = collaboration
-        return self.client.request(*args, **kwargs)
+        # One event loop for all requests; ``TestClient`` starts a thread and a loop for each.
+        if threading.current_thread() is threading.main_thread():
+            return self.loop.run_until_complete(self._request(method, path, options))
+        return asyncio.run(self._request(method, path, options))
+
+    async def _request(self, method: str, path: str, options: dict) -> httpx.Response:
+        transport = httpx.ASGITransport(self.gateway.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            return await client.request(method, path, **options)
 
 
 @cache
@@ -92,7 +105,7 @@ def _shared_gateway() -> _SharedGateway:
 
 
 @cache
-def _prepared() -> tuple[bytes, dict[str, Account]]:
+def prepared_database() -> tuple[bytes, dict[str, Account]]:
     """A migrated database with the ``PREPARED`` accounts, made once per process."""
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as root:
         path = private_data_dir(Path(root)) / "teamup.sqlite3"
@@ -128,7 +141,7 @@ class World:
         self._watch: sqlite3.Connection | None = None
         self._version: int | None = None
         self._digests: dict[str, str] = {}
-        database, self.prepared = _prepared()
+        database, self.prepared = prepared_database()
         self.db_path.write_bytes(database)
         self.start()
 
@@ -161,7 +174,7 @@ class World:
         if username in self.prepared:
             return self.prepared[username]
         self.core.create_account(username, PASSWORD)
-        with sqlite3.connect(self.db_path) as connection:
+        with closing(sqlite3.connect(self.db_path)) as connection:
             owner_id = connection.execute(
                 "SELECT owner_id FROM accounts WHERE username = ?", (username,)
             ).fetchone()[0]
@@ -263,7 +276,7 @@ class World:
         return sorted(name for name, digest in self._digests.items() if digest != before.get(name))
 
     def rows(self, sql: str, *parameters) -> list[tuple]:
-        with sqlite3.connect(self.db_path) as connection:
+        with closing(sqlite3.connect(self.db_path)) as connection:
             return connection.execute(sql, parameters).fetchall()
 
 
@@ -370,7 +383,7 @@ def room_requests(ids: dict[str, str]) -> dict[str, list[tuple[str, dict | None]
 def table_digests(db_path: Path) -> dict[str, str]:
     """A content hash of every table, to see exactly what a request wrote."""
     digests = {}
-    with sqlite3.connect(db_path) as connection:
+    with closing(sqlite3.connect(db_path)) as connection:
         tables = [
             row[0] for row in connection.execute(
                 "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
@@ -386,7 +399,7 @@ def room_rows(db_path: Path, room_ids: list[str]) -> dict[str, list[str]]:
     """Every stored row that belongs to the given rooms."""
     marks = ",".join("?" for _ in room_ids)
     state = {}
-    with sqlite3.connect(db_path) as connection:
+    with closing(sqlite3.connect(db_path)) as connection:
         tables = [
             row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
         ]
