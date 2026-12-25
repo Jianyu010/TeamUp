@@ -163,7 +163,7 @@ SQLite 把最近的提交保存在数据库旁边的 `-wal` 文件里，等检�
 
 ## 无法读取的数据库文件（#781）
 
-WAL 检查之后，Collaboration 会打开数据库并把表结构更新到当前版本。这第一次打开过程中 SQLite 报告的失败同样以类别拒绝，所有平台都一样，覆盖的命令也相同：`teamup-server` 以及 `accounts`、`rotate-sync-generation` 和 `reconcile-restore` 命令。拒绝时只输出类别，不输出路径，命令行以退出码 2 结束。类别就是 WAL 检查已经使用的那两个。
+WAL 检查之后，Collaboration 会打开数据库并把表结构更新到当前版本。这第一次打开过程中 SQLite 报告的失败同样以类别拒绝，所有平台都一样，覆盖的命令也相同：`teamup-server` 以及 `accounts`、`rotate-sync-generation` 和 `reconcile-restore` 命令。拒绝时只输出类别，不输出路径，命令行以退出码 2 结束。类别就是 WAL 检查已经使用的那两个。类别取决于 SQLite 的结果码而不是错误消息，无论失败发生在这次打开的哪一步，包括表结构迁移：损坏的页面通常正是在那里被读到的。迁移中的其他失败，例如 SQL 错误或并非来自 SQLite 的错误，不属于拒绝，保留其原有的错误。
 
 - `database_unreadable`：SQLite 无法打开主文件或它的 `-wal`、`-shm`、`-journal` 文件，在读写其中某个文件时报告 I/O 错误，或者认定主文件不是数据库或已经损坏（SQLite 的“unable to open database file”“file is not a database”和“database disk image is malformed”）。因此这个类别涵盖两种不同的情形。一种是数据库已损坏或根本不是数据库：数据库路径上是一个文本文件、被截断的数据库、全零的文件、启动时读到的损坏页面。另一种是数据库可能完好，只是 SQLite 无法访问它：路径上是一个目录或其他不是普通文件的对象（这种情况在询问 SQLite 之前就被拒绝），Server 的账户无权打开主文件或 `-wal`、`-shm`、`-journal` 文件（例如另一个账户运行 `sqlite3` 命令行工具后留下的 `-shm` 文件），或者遗留的 `-journal` 文件所在的目录该账户无权写入。
 - `database_busy`：SQLite 按自身约五秒的锁等待之后仍然报告数据库忙或被锁定，因为另一个进程持有写锁。这种拒绝是暂时的：等那个进程结束后重新启动即可。
