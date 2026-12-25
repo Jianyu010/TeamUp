@@ -28,6 +28,7 @@ class Hold:
     def __init__(self, matches, at, drop):
         self.matches, self.at, self.drop = matches, at, drop
         self.arrived, self.go = threading.Event(), threading.Event()
+        self.delivered = None  # Whether the Client got the answer, once that is known.
 
 
 class Door:
@@ -85,14 +86,11 @@ class Door:
                 threading.Thread(target=self._serve, args=(client,), daemon=True).start()
 
     def _serve(self, client):
-        with client, suppress(OSError):
-            # A Server that is down refuses this, and the Client's connection just ends.
-            server = socket.create_connection(("127.0.0.1", self.port))
-            with server, client.makefile("rb") as requests, server.makefile("rb") as answers:
-                while self._exchange(client, server, requests, answers):
-                    pass
+        with client, suppress(OSError), client.makefile("rb") as requests:
+            while self._exchange(client, requests):
+                pass
 
-    def _exchange(self, client, server, requests, answers):
+    def _exchange(self, client, requests):
         head, first, headers = self._head(requests)
         if not head:
             return False
@@ -107,18 +105,22 @@ class Door:
         if hold is not None:
             self.holds.remove(hold)
             if hold.at == "request":
-                self._stop(hold, f"{method} {path}")
-        server.sendall(head + body)
-        head, first, headers = self._head(answers)
-        if not head:
-            return False
-        status = int(first.split(" ")[1])
-        if headers.get("content-type", "").startswith("text/event-stream"):
-            self._stream(client, server, answers, head)
-            return False
-        body = self._body(answers, headers, status)
-        if hold is not None and hold.at == "answer":
-            self._stop(hold, f"answer {status} to {method} {path}")
+                self._stop(hold, client, f"{method} {path}")
+        # Only now: the Server closes a connection that stays idle while a request is held.
+        # One that is down refuses this, and the Client's connection just ends.
+        server = socket.create_connection(("127.0.0.1", self.port))
+        with server, server.makefile("rb") as answers:
+            server.sendall(head + body)
+            head, first, headers = self._head(answers)
+            if not head:
+                return False
+            status = int(first.split(" ")[1])
+            if headers.get("content-type", "").startswith("text/event-stream"):
+                self._stream(client, server, answers, head)
+                return False
+            body = self._body(answers, headers, status)
+            if hold is not None and hold.at == "answer":
+                self._stop(hold, client, f"answer {status} to {method} {path}")
         # A Client that gave up on the answer has closed its connection by now.
         gone = bool(select.select([client], [], [], 0)[0]) and not client.recv(1, socket.MSG_PEEK)
         delivered = not gone and (hold is None or not hold.drop)
@@ -130,12 +132,21 @@ class Door:
             f"{method} {path} of {thread or 'the account'}: {status}"
             + ("" if delivered else ", and the Client did not get this answer")
         )
+        if hold is not None:
+            hold.delivered = delivered
         return delivered
 
-    def _stop(self, hold, what):
+    def _stop(self, hold, client, what):
+        """Hold it for as long as the test needs, however slow the machine is.
+
+        The Client gives up when it reads nothing for its read limit. An interim response
+        is something to read, and HTTP lets any number of them come before the answer.
+        """
         self.note(f"held: {what}")
         hold.arrived.set()
-        hold.go.wait()
+        while not hold.go.wait(1):
+            with suppress(OSError):
+                client.sendall(b"HTTP/1.1 102 Processing\r\n\r\n")
         self.note(f"let go: {what}")
 
     @staticmethod
@@ -243,6 +254,12 @@ async def released(client, door, member_id, thread):
     while "server_release" in (row := await session_row(client, thread)):
         assert time.monotonic() < deadline, f"still owed after its answer: {row}{door.story()}"
         await asyncio.sleep(0.05)
+
+
+async def held_was_delivered(door, held):
+    """The order was made only if the Client still waited when the door let go."""
+    await door.until(lambda: held.delivered is not None, "end of the held exchange")
+    assert held.delivered, f"the Client had given up on the held exchange{door.story()}"
 
 
 async def enter_room(call, room, *, join):
@@ -389,6 +406,9 @@ def test_a_release_the_server_could_not_take_is_owed_until_it_is_made(stack):
 
 UNAPPROVED = "not_found: Unknown or unapproved session"
 UNAVAILABLE = "not_found: Local session is unavailable"
+# mcp-client-v1.md, *In-flight calls*: the message stands and its result is hidden. No contract
+# names the error for it, so any error will do here.
+HIDDEN = "an error"
 UNREADABLE = "command_result_unavailable: The command committed but its result is unavailable"
 CHECK, CAPABILITIES = ("GET", "/members/me"), ("GET", "/sync/capabilities")
 MEMBERSHIP, MESSAGE = ("GET", "/rooms/{room}/membership-state"), ("POST", "/room-commands")
@@ -410,10 +430,10 @@ RESULT = ("GET", "/rooms/{room}/messages")
             MEMBERSHIP, "answer", "released", UNAVAILABLE, False, id="release-then-membership"
         ),
         # Between the release's read of the binding and the release itself.
-        pytest.param(MESSAGE, "request", "rejected", UNAVAILABLE, True, id="message-then-release"),
+        pytest.param(MESSAGE, "request", "rejected", HIDDEN, True, id="message-then-release"),
         pytest.param(MESSAGE, "request", "released", UNAPPROVED, False, id="release-then-message"),
-        # The Server took the message, and the Client hides that from the rejected session.
-        pytest.param(MESSAGE, "answer", "released", UNAVAILABLE, True, id="release-then-posted"),
+        # The Server took the message before the release.
+        pytest.param(MESSAGE, "answer", "released", HIDDEN, True, id="release-then-posted"),
         pytest.param(RESULT, "answer", "released", UNREADABLE, True, id="release-then-result"),
     ],
 )
@@ -441,12 +461,13 @@ def test_rejecting_while_the_session_is_sending_leaves_no_bound_member(
 
             async def attempt():
                 try:
-                    return await rejected(
-                        "send_message", room_id=room, client_message_id="race", text="race",
-                        error=answer.partition(":")[0],
+                    result = await rejected(
+                        "send_message", room_id=room, client_message_id="race", text="race"
                     )
-                except AssertionError as other:
-                    return str(other)
+                except AssertionError as refused:
+                    _, content = refused.args[0]
+                    return HIDDEN if answer == HIDDEN else content[0].text
+                return f"a result: {result}"
 
             send = asyncio.create_task(attempt())
             await door.until(held.arrived.is_set, "request to hold")
@@ -464,6 +485,7 @@ def test_rejecting_while_the_session_is_sending_leaves_no_bound_member(
             door.note(f"the send answered {found['answer']}")
             release.go.set()
             await released(client, door, member_id, thread)
+            await held_was_delivered(door, held)
             # Nothing is accepted for the member once the rejection has answered.
             await rejected(
                 "send_message", room_id=room, client_message_id="late", text="late",
@@ -487,6 +509,56 @@ def test_rejecting_while_the_session_is_sending_leaves_no_bound_member(
                 "releases": 1,
                 "decision": {"state": "rejected", "server_release": "pending"},
             }, f"found {found}{door.story()}"
+
+    client.start()
+    asyncio.run(asyncio.wait_for(exercise(), allow(120)))
+
+
+def test_rejecting_while_six_sends_are_queued_posts_none_that_was_still_waiting(stack):
+    _, client, door = stack("queue657")
+    thread, witness_thread = str(uuid4()), str(uuid4())
+
+    async def exercise():
+        async with (
+            client.session(thread=witness_thread) as witness,
+            client.session(thread=thread) as rejected,
+        ):
+            await witness("register", name="Witness", description="Asks the Server.")
+            room = (await witness("create_room", name="Queue 657"))["room_id"]
+            await enter_room(witness, room, join=False)
+            member_id = (
+                await rejected("register", name="Sender", description="Is rejected.")
+            )["member_id"]
+            await enter_room(rejected, room, join=True)
+            method, path = MESSAGE
+            posts = method, path, door.tokens[thread]
+            held = door.hold(*posts)
+
+            async def attempt(number):
+                try:
+                    result = await rejected(
+                        "send_message", room_id=room, client_message_id=f"race-{number}",
+                        text=f"race-{number}",
+                    )
+                except AssertionError:
+                    return HIDDEN
+                return f"a result: {result}"
+
+            sends = [asyncio.create_task(attempt(number)) for number in range(6)]
+            await door.until(held.arrived.is_set, "message to hold")
+            release = door.hold("POST", release_path(member_id))
+            await client.owner("sessions", "reject", client.name, thread)
+            await door.until(release.arrived.is_set, "release request")
+            held.go.set()
+            answers = await asyncio.gather(*sends)
+            release.go.set()
+            await released(client, door, member_id, thread)
+            await held_was_delivered(door, held)
+            messages = (await witness("read_messages", room_id=room, limit=100))["messages"]
+            view = await server_view(witness, member_id)
+            # The Client sends one at a time: the Server has the first, and no other left.
+            found = answers, len(messages), view["bound"], view["wake_connected"]
+            assert found == ([HIDDEN] * 6, 1, False, False), f"found {found}{door.story()}"
 
     client.start()
     asyncio.run(asyncio.wait_for(exercise(), allow(120)))
