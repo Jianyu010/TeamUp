@@ -2613,6 +2613,22 @@ def _sqlite_busy(error: sqlite3.Error) -> bool:
     )
 
 
+# These say that the storage does not work, not that a statement was refused.
+_STORAGE_ERRORS = {
+    sqlite3.SQLITE_BUSY: "SQLITE_BUSY",
+    sqlite3.SQLITE_LOCKED: "SQLITE_LOCKED",
+    sqlite3.SQLITE_READONLY: "SQLITE_READONLY",
+    sqlite3.SQLITE_IOERR: "SQLITE_IOERR",
+    sqlite3.SQLITE_CORRUPT: "SQLITE_CORRUPT",
+    sqlite3.SQLITE_FULL: "SQLITE_FULL",
+    sqlite3.SQLITE_CANTOPEN: "SQLITE_CANTOPEN",
+    sqlite3.SQLITE_PROTOCOL: "SQLITE_PROTOCOL",
+    sqlite3.SQLITE_NOTADB: "SQLITE_NOTADB",
+}
+_DATABASE_FULL = "SQLITE_FULL"
+_STORAGE_TEST_BYTES = 64 * 1024
+
+
 def _open_refusal(error: BaseException) -> str | None:
     """The category for a SQLite failure of the first open, or ``None`` for any other error.
 
@@ -2808,7 +2824,9 @@ class Collaboration:
         self._write_lock = WriteTurns()
         # The running write turn: its method's name and its monotonic start.
         self._write_turn: tuple[str, float] | None = None
-        self._write_turn_ended: float | None = None
+        self._committed_at: float | None = None
+        # The first storage error since the last commit: its name and its monotonic time.
+        self._storage_error: tuple[str, float] | None = None
         self._stopping = False
         # The maintenance work that a stop may interrupt; the lock keeps it from closing meanwhile.
         self._interruptible: sqlite3.Connection | None = None
@@ -4035,12 +4053,14 @@ class Collaboration:
             with self._storage_condition:
                 if self._storage_state in ("open", "closing"):
                     self._storage_state = "failed"
+                    self._note_storage_error("storage_closed")
             raise
 
     def _storage_failed(self) -> None:
         with self._storage_condition:
             if self._storage_state == "open":
                 self._storage_state = "failed"
+                self._note_storage_error("storage_closed")
             storage = None
             if self._storage_active == 0:
                 storage = self._take_storage()
@@ -4111,7 +4131,7 @@ class Collaboration:
                         self._held_connection = connection
                         held = True
             except sqlite3.Error as error:
-                self._record_sqlite_busy(error)
+                self._record_sqlite_error(error)
                 if not _sqlite_busy(error):
                     raise
                 _LOGGER.warning("The database was busy; the idle connection opens later")
@@ -4306,6 +4326,10 @@ class Collaboration:
                     else:
                         connection.commit()
                     self._checkpoint_due = True
+                    self._committed_at = monotonic()
+                    # A full database still commits changes that need no new space.
+                    if (error := self._storage_error) and error[0] != _DATABASE_FULL:
+                        self._storage_error = None
                 else:
                     connection.commit()
             except BaseException:
@@ -4325,8 +4349,7 @@ class Collaboration:
                     yield
                 finally:
                     self._write_turn = None
-                    self._write_turn_ended = monotonic()
-                    seconds = self._write_turn_ended - started
+                    seconds = monotonic() - started
             finally:
                 self._write_lock.release()
         finally:
@@ -4379,19 +4402,51 @@ class Collaboration:
         turn = self._write_turn
         return None if turn is None else (turn[0], monotonic() - turn[1])
 
-    def seconds_since_write_turn(self) -> float | None:
-        """Return the seconds since a write turn last ended, if one has. Takes no lock."""
-        ended = self._write_turn_ended
-        return None if ended is None else monotonic() - ended
+    def seconds_since_commit(self) -> float | None:
+        """Return the seconds since a write was last committed, if one was. Takes no lock."""
+        committed = self._committed_at
+        return None if committed is None else monotonic() - committed
+
+    def storage_error(self) -> tuple[str, float] | None:
+        """Return the first storage error since the last commit and its age. Takes no lock."""
+        error = self._storage_error
+        return None if error is None else (error[0], monotonic() - error[1])
+
+    def _note_storage_error(self, name: str) -> None:
+        if self._storage_error is None:
+            self._storage_error = (name, monotonic())
+
+    def retry_storage(self) -> bool:
+        """After a storage error, find out with one small write whether it is over."""
+        if self._storage_error is None or self._stopping:
+            return False
+        with suppress(sqlite3.Error, CollaborationError, OSError):
+            with self._transaction(write=True) as connection:
+                # New space, because a full database can still change what it has.
+                connection.execute("CREATE TABLE storage_test (content BLOB)")
+                connection.execute(
+                    "INSERT INTO storage_test VALUES (zeroblob(?))", (_STORAGE_TEST_BYTES,)
+                )
+                connection.execute("DROP TABLE storage_test")
+            self._storage_error = None
+        return False
 
     def probe_storage(self) -> None:
-        """Read, then take an empty write turn, however long it takes to get one."""
+        """Read, then lock the database for writing, however long that takes. Writes nothing."""
         with self._transaction() as connection:
             connection.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone()
         patient = _PATIENT.set(True)
         try:
-            with self._transaction(write=True):
-                pass
+            with (
+                self._storage_use(),
+                self._transaction_metrics(),
+                closing(self._connect()) as connection,
+                self._take_write_turn(),
+                closing(connection),
+            ):
+                # Not `_transaction`, whose room change group writes even when empty.
+                connection.execute("BEGIN IMMEDIATE")
+                connection.rollback()
         finally:
             _PATIENT.reset(patient)
 
@@ -4403,14 +4458,16 @@ class Collaboration:
         try:
             yield
         except sqlite3.Error as error:
-            self._record_sqlite_busy(error)
+            self._record_sqlite_error(error)
             raise
         finally:
             duration = monotonic() - started
             with self._metrics_lock:
                 self._transaction_duration_seconds_total += duration
 
-    def _record_sqlite_busy(self, error: sqlite3.Error) -> None:
+    def _record_sqlite_error(self, error: sqlite3.Error) -> None:
+        if name := _STORAGE_ERRORS.get(getattr(error, "sqlite_errorcode", 0) & 0xFF):
+            self._note_storage_error(name)
         if _sqlite_busy(error):
             with self._metrics_lock:
                 self._sqlite_busy_errors_total += 1
@@ -6116,7 +6173,7 @@ class Collaboration:
         except OSError:
             return None
         except sqlite3.Error as error:
-            self._record_sqlite_busy(error)
+            self._record_sqlite_error(error)
             return None
 
         with self._metrics_lock:
@@ -6168,7 +6225,7 @@ class Collaboration:
                     {"room_id": room_id},
                 ).fetchone()
             except sqlite3.Error as error:
-                self._record_sqlite_busy(error)
+                self._record_sqlite_error(error)
                 return {"room": room}
 
             last_activity = counts["last_activity_micros"]

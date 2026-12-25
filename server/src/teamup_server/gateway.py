@@ -959,13 +959,16 @@ class Gateway:
 
         checks = health.Health(
             collaboration.probe_storage, collaboration.write_turn,
-            collaboration.seconds_since_write_turn,
+            collaboration.seconds_since_commit, collaboration.storage_error,
+            self._slots.signed_in_blocked,
         )
 
         @app.get(health.PATH, responses={503: {"model": _Health}})
         async def server_health(response: Response) -> _Health:
             _no_store(response)
             status = await checks.status()
+            if self._slots.stopping:
+                raise CollaborationError("unavailable")
             if status == "stuck":
                 response.status_code = 503
             return _Health(status=status)

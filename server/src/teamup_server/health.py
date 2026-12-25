@@ -2,7 +2,7 @@
 
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from time import monotonic
 from typing import Literal
 
@@ -25,17 +25,23 @@ class Health:
         self,
         probe: Callable[[], None],
         write_turn: Callable[[], tuple[str, float] | None],
-        since_write_turn: Callable[[], float | None],
+        since_commit: Callable[[], float | None],
+        storage_error: Callable[[], tuple[str, float] | None],
+        blocked: Callable[[], float],
     ) -> None:
         self._probe = probe
         self._write_turn = write_turn
-        self._since_write_turn = since_write_turn
+        self._since_commit = since_commit
+        self._storage_error = storage_error
+        self._blocked = blocked  # Seconds since signed-in requests have had no room.
+        self._reported = ("ok", "")
         self._running: asyncio.Task[None] | None = None
         self._has_thread = False
         self._ended: float | None = None
         self._seconds = 0.0
         # Since when no probe has succeeded; None after a success.
         self._waiting_since: float | None = None
+        self._failure: str | None = None
 
     async def status(self) -> Status:
         now = monotonic()
@@ -47,7 +53,7 @@ class Health:
         if self._running is not None:
             # Not cancelled with the caller, because others may wait for the same probe.
             await asyncio.wait({self._running}, timeout=SLOW_SECONDS)
-        return self._judge()
+        return self._report()
 
     async def _run(self, started: float) -> None:
         def probe() -> None:
@@ -57,25 +63,47 @@ class Health:
         try:
             await run_in_threadpool(probe)
         except Exception as error:  # noqa: BLE001 - whatever it is, the probe failed
-            reason = getattr(error, "code", None) or type(error).__name__
-            _LOGGER.warning("The health probe failed (%s)", reason)
+            self._failure = getattr(error, "code", None) or type(error).__name__
         else:
-            self._waiting_since = None
+            self._waiting_since = self._failure = None
         finally:
             self._ended = monotonic()
             self._seconds = self._ended - started
             self._running = None
 
-    def _judge(self) -> Status:
-        turn = self._write_turn()
-        if turn is not None and turn[1] >= STUCK_SECONDS:
-            return "stuck"
+    def _report(self) -> Status:
+        """Judge, and log each change of the answer or its reason."""
+        status, reason = judged = self._judge()
+        if judged != self._reported:
+            self._reported = judged
+            level = logging.INFO if status == "ok" else logging.WARNING
+            _LOGGER.log(level, "Health is %s%s", status, reason and f": {reason}")
+        return status
+
+    def _judge(self) -> tuple[Status, str]:
+        slow: str | None = None
+        for reason, seconds, limit in self._signs():
+            if seconds >= STUCK_SECONDS:
+                return "stuck", reason
+            if slow is None and seconds >= limit:
+                slow = reason
+        return ("ok", "") if slow is None else ("slow", slow)
+
+    def _signs(self) -> Iterator[tuple[str, float, float]]:
+        """What is wrong, for how many seconds, and from how many on it is slow."""
+        if turn := self._write_turn():
+            yield "a write turn does not end", turn[1], STUCK_SECONDS
+        if error := self._storage_error():
+            yield f"storage error ({error[0]})", error[1], 0.0
+        yield "no slot for signed-in requests", self._blocked(), SLOW_SECONDS
         if self._waiting_since is None:
-            return "slow" if self._seconds >= SLOW_SECONDS else "ok"
+            yield "the probe took long", 0.0, SLOW_SECONDS - self._seconds
+            return
         waited = monotonic() - self._waiting_since
-        if self._has_thread:
-            # Writes that finish are progress. Without a thread they prove nothing,
-            # because maintenance writes on a thread of its own.
-            since = self._since_write_turn()
-            waited = waited if since is None else min(waited, since)
-        return "stuck" if waited >= STUCK_SECONDS else "slow"
+        if not self._has_thread:
+            # Commits prove nothing here: maintenance writes on a thread of its own.
+            yield "no worker thread", waited, 0.0
+            return
+        since = self._since_commit()
+        waited = waited if since is None else min(waited, since)
+        yield f"the probe {f'failed ({self._failure})' if self._failure else 'waits'}", waited, 0.0

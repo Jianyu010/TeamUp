@@ -23,7 +23,7 @@ from .gateway import Gateway
 from .host_observations import HostObservations
 from .http_limits import IDLE_CONNECTION_SECONDS
 from .liveness import LivenessPolicy
-from .maintenance import MAINTENANCE_CADENCE, Maintenance
+from .maintenance import MAINTENANCE_CADENCE, STORAGE_RETRY_CADENCE, Maintenance
 from .maintenance_notices import MaintenanceNotices
 from .maintenance_notices import cli as maintenance_notice_cli
 from .operational_events import OperationalEvents
@@ -166,7 +166,10 @@ def _compose(
                     collaboration.maintain_rooms, maintenance_cadence, collaboration.write_turn
                 )
                 if maintenance_cadence is not None
-                else nullcontext()
+                else nullcontext(),
+                Maintenance(collaboration.retry_storage, STORAGE_RETRY_CADENCE)
+                if maintenance_cadence is not None
+                else nullcontext(),
             ):
                 async with gateway_lifespan(app):
                     yield

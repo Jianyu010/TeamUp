@@ -3,10 +3,13 @@
 import asyncio
 import sqlite3
 import threading
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+from datetime import timedelta
+from pathlib import Path
 
 import pytest
 import teamup_server.health as health_module
+import teamup_server.main as main_module
 from fastapi.testclient import TestClient
 from teamup_core import collaboration as core_module
 from teamup_server.collaboration import Collaboration, CollaborationError
@@ -22,12 +25,16 @@ class World:
 
     def __init__(self, monkeypatch):
         self.now, self.turn, self.since = 1000.0, None, 0.0
+        self.storage_error, self.blocked = None, 0.0
         self.probes, self.error, self.takes = 0, None, 0.0
         self.free = threading.Event()  # Set: the probe can go on.
         self.free.set()
         monkeypatch.setattr(health_module, "monotonic", lambda: self.now)
         monkeypatch.setattr(health_module, "SLOW_SECONDS", 1.0)
-        self.health = Health(self.probe, lambda: self.turn, lambda: self.since)
+        self.health = Health(
+            self.probe, lambda: self.turn, lambda: self.since,
+            lambda: self.storage_error, lambda: self.blocked,
+        )
 
     def probe(self):
         self.probes += 1
@@ -36,12 +43,15 @@ class World:
         if self.error:
             raise self.error
 
+    def judge(self):
+        return self.health._judge()[0]
+
     async def later(self, seconds):
         """Ask again, without waiting a second for a probe that is known to be stuck."""
         self.now += seconds
         while self.health._running is not None and not self.probes:
             await asyncio.sleep(0.001)
-        return self.health._judge()
+        return self.judge()
 
 
 @pytest.fixture
@@ -100,7 +110,7 @@ def test_a_waiting_probe_is_stuck_only_if_no_write_finishes(world):
         assert await world.later(29.9) == "slow"
         assert await world.later(0.1) == "stuck"
         world.since = 29.9  # Another write has finished meanwhile.
-        assert world.health._judge() == "slow"
+        assert world.judge() == "slow"
         assert await world.later(3600) == "slow"
         assert world.probes == 1
         world.free.set()
@@ -122,14 +132,16 @@ def test_a_probe_without_a_thread_is_stuck_although_writes_finish(world, monkeyp
         monkeypatch.setattr(health_module, "run_in_threadpool", no_thread)
         assert await world.health.status() == "slow"
         world.now += 29.9
-        assert world.health._judge() == "slow"
+        assert world.judge() == "slow"
         world.now += 0.1
-        assert world.health._judge() == "stuck"
+        assert world.judge() == "stuck"
 
     run(scenario())
 
 
 def test_failing_probes_are_slow_and_then_stuck_and_recover(world, caplog):
+    caplog.set_level("INFO", "teamup_server.health")
+
     async def scenario():
         world.error, world.since = CollaborationError("storage_closed"), None
         assert await world.health.status() == "slow"
@@ -141,9 +153,30 @@ def test_failing_probes_are_slow_and_then_stuck_and_recover(world, caplog):
         assert await world.health.status() == "ok"
 
     run(scenario())
-    assert [(r.getMessage(), r.exc_info) for r in caplog.records] == [
-        ("The health probe failed (storage_closed)", None)
-    ] * 2
+    # One line per change, although the probe failed twice.
+    assert [r.getMessage() for r in caplog.records] == [
+        "Health is slow: the probe failed (storage_closed)",
+        "Health is stuck: the probe failed (storage_closed)",
+        "Health is ok",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("error", "blocked", "status"),
+    [
+        (None, 0.9, "ok"), (None, 1.0, "slow"), (None, 29.9, "slow"), (None, 30.0, "stuck"),
+        (("SQLITE_FULL", 0.0), 0.0, "slow"), (("SQLITE_FULL", 29.9), 0.0, "slow"),
+        (("SQLITE_FULL", 30.0), 0.0, "stuck"), (("SQLITE_FULL", 1.0), 30.0, "stuck"),
+    ],
+)
+def test_storage_errors_and_missing_room_count_although_the_probe_succeeds(
+    world, error, blocked, status
+):
+    async def scenario():
+        world.storage_error, world.blocked = error, blocked
+        assert await world.health.status() == status
+
+    run(scenario())
 
 
 def test_a_caller_that_goes_away_does_not_end_the_shared_probe(world):
@@ -239,10 +272,13 @@ def test_the_probe_uses_a_worker_thread_and_a_write_turn_but_changes_nothing(ser
         return threading.current_thread()
 
     monkeypatch.setattr(core, "_wait_for_write_turn", wait)
-    assert core.seconds_since_write_turn() is not None
+    wal = Path(f"{core._db_path}-wal")
+    written, committed = wal.read_bytes(), core._committed_at
     assert client.get("/v1/health").json() == {"status": "ok"}
     assert len(used) == 1 and used[0] is not client.portal.call(loop_thread)
     monkeypatch.undo()
+    assert wal.read_bytes() == written  # Not one byte goes to the disk.
+    assert core._committed_at == committed
     assert _content(core) == before
 
 
@@ -292,15 +328,178 @@ def test_the_probe_waits_longer_than_other_writes_and_a_stop_ends_it(server, mon
         assert results == ["unavailable"]
 
 
-def test_a_refused_write_is_no_progress(server, monkeypatch):
+def test_only_a_commit_is_progress_and_it_counts_from_its_end(server, monkeypatch):
     core, _, _ = server
-    monkeypatch.setattr(core_module, "_WRITE_WAIT_SECONDS", 0.05)
+    now = [1000.0]
+    monkeypatch.setattr(core_module, "monotonic", lambda: now[0])
+    core.create_account("first", "a sufficiently long password")
+    now[0] += 7
+    assert core.seconds_since_commit() == 7
+    with pytest.raises(CollaborationError):  # A refusal is neither progress nor a fault.
+        core.create_account("first", "a sufficiently long password")
     core.probe_storage()
-    ended = core._write_turn_ended
-    with held_turn(core, monkeypatch, 0):
-        with pytest.raises(CollaborationError):
-            core.create_account("late", "a sufficiently long password")
-        assert core._write_turn_ended == ended
-    assert core._write_turn_ended > ended
+    assert core.seconds_since_commit() == 7
+    assert core.storage_error() is None
+    with core._transaction(write=True):
+        now[0] += 5  # A turn that takes long counts from its end.
+    assert core.seconds_since_commit() == 0
 
 
+@contextmanager
+def locked(core):
+    """Another process holds the database's write lock."""
+    with closing(sqlite3.connect(core._db_path, isolation_level=None)) as other:
+        other.execute("BEGIN IMMEDIATE")
+        yield
+        other.rollback()
+
+
+@contextmanager
+def limited(core, monkeypatch, pages=0):
+    """The database cannot grow, as if the disk were full."""
+    real = core._configure
+
+    def configure(connection):
+        real(connection)
+        size = connection.execute("PRAGMA page_count").fetchone()[0]
+        connection.execute(f"PRAGMA max_page_count = {size + pages}")
+
+    monkeypatch.setattr(core, "_configure", configure)
+    yield
+    monkeypatch.setattr(core, "_configure", real)
+
+
+def test_a_locked_database_is_an_error_until_a_commit_succeeds(server, monkeypatch):
+    core, _, client = server
+    now = [1000.0]
+    monkeypatch.setattr(core_module, "monotonic", lambda: now[0])
+    real = core._configure
+
+    def impatient(connection):
+        real(connection)
+        connection.execute("PRAGMA busy_timeout = 1")
+
+    monkeypatch.setattr(core, "_configure", impatient)
+    with locked(core):
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            core.probe_storage()  # It notices without anybody writing.
+        core._storage_error = None
+        for _ in range(2):  # Failed turns are no progress, and the first error counts.
+            with pytest.raises(sqlite3.OperationalError):
+                core.create_account("late", "a sufficiently long password")
+            now[0] += 10
+        assert core.storage_error() == ("SQLITE_BUSY", 20)
+        assert core.retry_storage() is False
+        assert core.storage_error() == ("SQLITE_BUSY", 20)
+        assert client.get("/v1/health").json() == {"status": "slow"}
+        now[0] += 10
+        answer = client.get("/v1/health")
+        assert (answer.status_code, answer.json()) == (503, {"status": "stuck"})
+    core.create_account("late", "a sufficiently long password")
+    assert core.storage_error() is None
+
+
+def test_a_full_database_is_an_error_until_there_is_space(server, monkeypatch):
+    core, _, _ = server
+    before = _content(core)
+    with limited(core, monkeypatch):
+        with pytest.raises(sqlite3.OperationalError, match="full"), core._transaction(
+            write=True
+        ) as connection:
+            connection.execute("CREATE TABLE big AS SELECT zeroblob(1000000) AS content")
+        with core._transaction(write=True):
+            pass  # It commits, but needs no new space.
+        assert core.storage_error()[0] == "SQLITE_FULL"
+        core.retry_storage()
+        assert core.storage_error()[0] == "SQLITE_FULL"
+    with limited(core, monkeypatch, pages=4):  # Too little to work with.
+        core.retry_storage()
+        assert core.storage_error()[0] == "SQLITE_FULL"
+    core.retry_storage()
+    assert core.storage_error() is None
+    assert _content(core) == before
+
+
+@pytest.mark.parametrize(
+    ("raised", "noted"),
+    [
+        *((name, name) for name in core_module._STORAGE_ERRORS.values()),
+        ("SQLITE_READONLY_DBMOVED", "SQLITE_READONLY"), ("SQLITE_IOERR_WRITE", "SQLITE_IOERR"),
+        ("SQLITE_CONSTRAINT_UNIQUE", None), ("SQLITE_ERROR", None), ("SQLITE_INTERRUPT", None),
+    ],
+)
+@pytest.mark.parametrize("write", [False, True])
+def test_only_errors_of_the_storage_itself_count(server, raised, noted, write):
+    core, _, _ = server
+    error = sqlite3.OperationalError("failed")
+    error.sqlite_errorcode = getattr(sqlite3, raised)
+    with pytest.raises(sqlite3.OperationalError), core._transaction(write=write):
+        raise error
+    assert (core.storage_error() or (None,))[0] == noted
+
+
+def test_without_a_storage_error_nothing_is_written(server):
+    core, _, _ = server
+    committed = core._committed_at
+    assert core.retry_storage() is False
+    assert core._committed_at == committed
+
+
+def test_a_storage_error_is_retried_without_any_request(tmp_path, monkeypatch):
+    monkeypatch.setattr(main_module, "STORAGE_RETRY_CADENCE", timedelta(seconds=0.02))
+    app = main_module.create_app(tmp_path / "team.sqlite3", maintenance_cadence=timedelta(hours=1))
+    retried = threading.Event()
+    real = Collaboration.retry_storage
+
+    def retry(core):
+        had = core.storage_error() is not None
+        real(core)
+        if had and core.storage_error() is None:
+            retried.set()
+        return False
+
+    noted = []
+
+    def hold(core):
+        if not noted:
+            noted.append(core)
+            core._note_storage_error("SQLITE_FULL")
+        return retry(core)
+
+    monkeypatch.setattr(Collaboration, "retry_storage", hold)
+    with TestClient(app) as client:
+        assert retried.wait(WAIT)
+        assert client.get("/v1/health").json() == {"status": "ok"}
+
+
+def test_a_guard_that_closes_the_storage_is_an_error(server, monkeypatch):
+    core, _, _ = server
+
+    class Moved:
+        def verify(self):
+            raise CollaborationError("private_path_changed")
+
+        def release(self):
+            pass
+
+    monkeypatch.setattr(core, "_storage", Moved())
+    monkeypatch.setattr(core, "_storage_state", "open")
+    with pytest.raises(CollaborationError):
+        core._verify_storage()
+    assert core.storage_error()[0] == "storage_closed"
+    monkeypatch.undo()
+
+
+def test_a_health_request_under_way_at_a_stop_gets_no_word(server, monkeypatch):
+    core, gateway, client = server
+    entered, stopped, answers = threading.Event(), threading.Event(), []
+    monkeypatch.setattr(core, "_wait_for_write_turn", lambda: (entered.set(), stopped.wait(WAIT)))
+    asking = threading.Thread(target=lambda: answers.append(client.get("/v1/health")))
+    asking.start()
+    assert entered.wait(WAIT)
+    client.portal.call(gateway._slots.stop)
+    stopped.set()
+    asking.join(WAIT)
+    assert answers[0].status_code == 503
+    assert answers[0].json()["error"]["code"] == "unavailable"
+    monkeypatch.undo()

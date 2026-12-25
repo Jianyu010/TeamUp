@@ -7,6 +7,7 @@ from collections.abc import Callable, Collection
 from enum import Enum
 from hashlib import sha256
 from random import randint
+from time import monotonic
 from typing import NamedTuple
 
 from anyio import CapacityLimiter
@@ -131,6 +132,7 @@ class _Lane:
     def __init__(self, limits: Limits) -> None:
         self.limits = limits
         self.active = {True: 0, False: 0}  # By whether the request may write.
+        self.taken = {True: 0.0, False: 0.0}  # When a slot was last taken.
         self.queues: dict[bool, deque[asyncio.Future[bool]]] = {True: deque(), False: deque()}
 
     def free(self, writes: bool) -> bool:
@@ -139,6 +141,21 @@ class _Lane:
             self.active[writes] < self.limits.kind_slots
             and sum(self.active.values()) < self.limits.slots
         )
+
+    def take(self, writes: bool) -> None:
+        self.active[writes] += 1
+        self.taken[writes] = monotonic()
+
+    def full_since(self, writes: bool) -> float | None:
+        """Since when this kind has had no slot free and none of those in its way has finished.
+
+        A request that finishes frees a slot, so a full group was last changed by a take.
+        """
+        if self.free(writes):
+            return None
+        if self.active[writes] >= self.limits.kind_slots:
+            return self.taken[writes]
+        return max(self.taken.values())
 
 
 class RequestSlots:
@@ -161,7 +178,7 @@ class RequestSlots:
         if self.stopping:
             return False
         if self.at_once(group, writes):
-            lane.active[writes] += 1
+            lane.take(writes)
             return True
         if len(queue) >= lane.limits.queue:
             return False
@@ -186,8 +203,14 @@ class RequestSlots:
         for kind in (writes, not writes):
             queue = lane.queues[kind]
             while queue and lane.free(kind):
-                lane.active[kind] += 1
+                lane.take(kind)
                 queue.popleft().set_result(True)
+
+    def signed_in_blocked(self) -> float:
+        """The seconds since signed-in requests have found no slot and none has finished."""
+        lane, now = self.lanes[Group.SIGNED_IN], monotonic()
+        since = [at for writes in (True, False) if (at := lane.full_since(writes)) is not None]
+        return now - min(since) if since else 0.0
 
     def stop(self) -> None:
         """Refuse everything that waits, now and from now on."""
