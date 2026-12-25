@@ -1,0 +1,359 @@
+"""Restoring a backup never brings back revoked room visibility.
+
+See docs/modules/room-visibility.md#backup-restore.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import sqlite3
+from contextlib import closing
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from secrets import token_urlsafe
+
+import pytest
+from teamup_server.collaboration import Collaboration, CollaborationError
+from teamup_server.reconciliation_ledger import ReconciliationLedgerError
+
+_PASSWORD = "a sufficiently long password"
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.now = datetime(2026, 12, 13, 12, 0, tzinfo=UTC)
+
+    def __call__(self) -> datetime:
+        return self.now
+
+    def advance(self, **delta: float) -> None:
+        self.now += timedelta(**delta)
+
+
+def _snapshot(source: Path, target: Path) -> None:
+    with closing(sqlite3.connect(source)) as live, closing(sqlite3.connect(target)) as copy:
+        live.backup(copy)
+
+
+class _Deployment:
+    """A live Server with a reconciliation ledger, and accounts alice (lead), bobby, carol."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.clock = _Clock()
+        self.live_db = root / "live.db"
+        self.ledger = root / "reconciliation.jsonl"
+        self.svc = Collaboration(
+            self.live_db, {}, clock=self.clock, reconciliation_ledger_path=self.ledger
+        )
+        self.sessions: dict[str, str] = {}
+        self.owners: dict[str, str] = {}
+        for user in ("alice", "bobby", "carol"):
+            self.svc.create_account(user, _PASSWORD)
+            self.sessions[user] = self.svc.login(user, _PASSWORD, purpose="enrollment")[
+                "access_token"
+            ]
+        self.owners = {row["username"]: row["owner_id"] for row in self.svc.list_accounts()}
+        self.lead = self.enroll("alice", "Lead")
+
+    def enroll(self, user: str, name: str) -> dict[str, str]:
+        token = token_urlsafe(32)
+        profile = self.svc.enroll(
+            self.sessions[user],
+            harness_instance_id=f"h-{name}",
+            session_key=f"s-{name}",
+            member_token=token,
+            name=name,
+            description=f"{name} role",
+        )
+        return {"member_id": profile["member_id"], "token": token}
+
+    def hidden_room(self, *visible_to: str) -> str:
+        room_id = self.svc.create_room(
+            self.lead["token"], "Launch plan", "R", "P", visibility="private",
+            retention_choice="ordinary_backups", visible_to=list(visible_to),
+        )["room_id"]
+        self.ack(self.lead, room_id)
+        return room_id
+
+    def ack(self, member: dict[str, str], room_id: str, svc: Collaboration | None = None) -> None:
+        svc = svc or self.svc
+        svc.confirm_board(
+            member["token"], room_id, svc.read_board(member["token"], room_id)["version"]
+        )
+
+    def backup(self, name: str = "backup.db") -> Path:
+        target = self.root / name
+        _snapshot(self.live_db, target)
+        return target
+
+    def restore(self, backup: Path, name: str = "restored.db") -> tuple[Collaboration, Path]:
+        restored_db = self.root / name
+        shutil.copy2(backup, restored_db)
+        return Collaboration(restored_db, {}, clock=self.clock), restored_db
+
+    def ledger_entries(self, kind: str) -> list[dict]:
+        records = [json.loads(line) for line in self.ledger.read_text(encoding="utf-8").splitlines()]
+        return [record for record in records if record.get("kind") == kind]
+
+
+def _query(db_path: Path, sql: str, *parameters) -> list[tuple]:
+    with closing(sqlite3.connect(db_path)) as connection:
+        return connection.execute(sql, parameters).fetchall()
+
+
+def _listed(db_path: Path, room_id: str) -> set[str]:
+    return {
+        row[0]
+        for row in _query(
+            db_path,
+            "SELECT a.username FROM room_visible_to AS v JOIN accounts AS a USING (owner_id) "
+            "WHERE v.room_id = ?",
+            room_id,
+        )
+    }
+
+
+def _directory(svc: Collaboration, member: dict[str, str]) -> set[str]:
+    return {room["room_id"] for room in svc.room_directory(member["token"], None, 100)["rooms"]}
+
+
+def _code(call) -> str:
+    with pytest.raises(CollaborationError) as refused:
+        call()
+    return refused.value.code
+
+
+def _revoked_after_snapshot(tmp_path: Path) -> tuple[_Deployment, str, Path, dict, dict]:
+    """Bobby is listed, a member and has a pending invitation at the snapshot; then is revoked."""
+    world = _Deployment(tmp_path)
+    room_id = world.hidden_room("bobby")
+    bob = world.enroll("bobby", "Bob")
+    bob_two = world.enroll("bobby", "Bob Two")
+    world.svc.join_room(bob["token"], room_id)
+    world.ack(bob, room_id)
+    world.svc.send_message(world.lead["token"], room_id, "m1", "The plan")
+    world.svc.invite_to_room(world.lead["token"], room_id, bob_two["member_id"], "inv-bob-two")
+    backup = world.backup()
+
+    world.svc.leave_room(bob["token"], room_id)
+    result = world.svc.revoke_room_visibility(world.sessions["alice"], room_id, "bobby")
+    assert result["visible_to"] == ["alice"]
+    assert _code(lambda: world.svc.room_detail(bob["token"], room_id)) == "not_found"
+    return world, room_id, backup, bob, bob_two
+
+
+def test_restore_with_the_ledger_keeps_a_later_revoke(tmp_path: Path) -> None:
+    world, room_id, backup, bob, bob_two = _revoked_after_snapshot(tmp_path)
+    recorded = world.ledger_entries("visible_to_revoked")
+    assert len(recorded) == 1
+    assert recorded[0]["payload"]["room_id"] == room_id
+    assert recorded[0]["payload"]["owner_id"] == world.owners["bobby"]
+
+    restored, restored_db = world.restore(backup)
+    # The snapshot alone would hand everything back.
+    assert _listed(restored_db, room_id) == {"alice", "bobby"}
+    assert _query(
+        restored_db,
+        "SELECT COUNT(*) FROM room_members WHERE room_id = ? AND member_id = ?",
+        room_id, bob["member_id"],
+    ) == [(1,)]
+    assert _query(
+        restored_db,
+        "SELECT status FROM room_invitations WHERE room_id = ? AND invitee_member_id = ?",
+        room_id, bob_two["member_id"],
+    ) == [("pending",)]
+
+    summary = restored.reconcile_restored_database(ledger_path=world.ledger, require_ledger=True)
+
+    assert summary["applied_visibility_revocations"] == 1
+    assert _listed(restored_db, room_id) == {"alice"}
+    assert _query(
+        restored_db,
+        "SELECT COUNT(*) FROM room_members AS rm JOIN members AS m USING (member_id) "
+        "WHERE rm.room_id = ? AND m.owner_id = ?",
+        room_id, world.owners["bobby"],
+    ) == [(0,)]
+    assert _query(
+        restored_db,
+        "SELECT status FROM room_invitations WHERE room_id = ? AND invitee_member_id = ?",
+        room_id, bob_two["member_id"],
+    ) == [("revoked",)]
+    assert _query(
+        restored_db,
+        "SELECT COUNT(*) FROM room_visible_to_fences WHERE room_id = ? AND owner_id = ?",
+        room_id, world.owners["bobby"],
+    ) == [(0,)]
+    for member in (bob, bob_two):
+        assert room_id not in _directory(restored, member)
+        assert _code(lambda member=member: restored.room_detail(member["token"], room_id)) == "not_found"
+        assert _code(lambda member=member: restored.join_room(member["token"], room_id)) == "not_found"
+        assert _code(
+            lambda member=member: restored.history(member["token"], room_id, 0, 50)
+        ) == "not_found"
+        assert all(
+            room["room_id"] != room_id for room in restored.list_rooms(member["token"])
+        )
+    assert restored.list_my_invitations(bob_two["token"])["invitations"] == []
+    # The room itself is intact for the account that stayed listed.
+    assert restored.room_visible_to(world.lead["token"], room_id)["visible_to"] == ["alice"]
+    assert [
+        message["text"]
+        for message in restored.history(world.lead["token"], room_id, 0, 50)["messages"]
+        if message["text"] == "The plan"
+    ] == ["The plan"]
+
+    again = restored.reconcile_restored_database(ledger_path=world.ledger, require_ledger=True)
+    assert again["applied_visibility_revocations"] == 0
+    assert _listed(restored_db, room_id) == {"alice"}
+    assert room_id not in _directory(restored, bob)
+
+
+def test_restore_without_a_ledger_is_refused_when_a_hidden_room_exists(tmp_path: Path) -> None:
+    world, room_id, backup, bob, _bob_two = _revoked_after_snapshot(tmp_path)
+    restored, restored_db = world.restore(backup)
+
+    def state() -> list:
+        return [
+            _query(restored_db, f"SELECT * FROM {table} ORDER BY 1, 2")
+            for table in ("room_visible_to", "room_members", "room_invitations", "room_shares")
+        ]
+
+    untouched = state()
+    with pytest.raises(ReconciliationLedgerError, match="ledger is required"):
+        restored.reconcile_restored_database()
+    with pytest.raises(ReconciliationLedgerError, match="ledger is required"):
+        restored.reconcile_restored_database(ledger_path=None, require_ledger=False)
+    # Nothing was promoted or half-applied.
+    assert state() == untouched
+    assert _query(restored_db, "SELECT COUNT(*) FROM reconciliation_attestations") == [(0,)]
+    # Bobby's snapshot access is still there, which is exactly why promotion is refused.
+    assert _listed(restored_db, room_id) == {"alice", "bobby"}
+    assert bob["member_id"] in {
+        row[0] for row in _query(
+            restored_db, "SELECT member_id FROM room_members WHERE room_id = ?", room_id
+        )
+    }
+
+
+def test_restore_without_a_ledger_still_works_when_no_room_is_hidden(tmp_path: Path) -> None:
+    world = _Deployment(tmp_path)
+    room_id = world.svc.create_room(
+        world.lead["token"], "Board room", "R", "P", visibility="private",
+        retention_choice="ordinary_backups",
+    )["room_id"]
+    world.ack(world.lead, room_id)
+    public = world.svc.create_room(world.lead["token"], "Town square", "R", "P")["room_id"]
+    backup = world.backup()
+
+    restored, restored_db = world.restore(backup)
+    summary = restored.reconcile_restored_database()
+
+    assert summary["applied_visibility_revocations"] == 0
+    assert summary["ledger_entries_applied"] == 0
+    assert {room["room_id"] for room in restored.list_rooms(world.lead["token"])} == {
+        room_id, public,
+    }
+    assert _query(restored_db, "SELECT COUNT(*) FROM rooms WHERE visible_to_enabled = 1") == [(0,)]
+
+
+def test_a_purged_hidden_room_alone_does_not_demand_a_ledger(tmp_path: Path) -> None:
+    """Only a hidden room that still holds a list blocks a ledger-less restore."""
+    world = _Deployment(tmp_path)
+    room_id = world.hidden_room()
+    world.clock.advance(hours=1)
+    world.svc.archive_room(world.lead["token"], room_id)
+    world.clock.advance(hours=25)
+    world.svc.sweep_private_rooms()
+    assert _query(world.live_db, "SELECT purged_at IS NOT NULL FROM rooms WHERE room_id = ?", room_id) == [(1,)]
+    assert _listed(world.live_db, room_id) == set()
+    backup = world.backup()
+
+    restored, _restored_db = world.restore(backup)
+    assert restored.reconcile_restored_database()["applied_visibility_revocations"] == 0
+
+
+def test_replayed_closure_freezes_the_list_without_an_account_revoked_before_it(
+    tmp_path: Path,
+) -> None:
+    world = _Deployment(tmp_path)
+    room_id = world.hidden_room("bobby", "carol")
+    bob = world.enroll("bobby", "Bob")
+    carol = world.enroll("carol", "Carol")
+    world.svc.join_room(carol["token"], room_id)
+    world.ack(carol, room_id)
+    backup = world.backup()
+
+    # After the snapshot: bobby is revoked, then the room is closed.
+    world.svc.revoke_room_visibility(world.sessions["alice"], room_id, "bobby")
+    world.clock.advance(hours=1)
+    world.svc.archive_room(world.lead["token"], room_id)
+    closed = [
+        entry for entry in world.ledger_entries("private_room_closed")
+        if entry["payload"]["room_id"] == room_id
+    ]
+    assert len(closed) == 1
+    assert sorted(closed[0]["payload"]["frozen_visible_to"]) == sorted(
+        [world.owners["alice"], world.owners["carol"]]
+    )
+    live_frozen = json.loads(
+        _query(world.live_db, "SELECT frozen_visible_to FROM rooms WHERE room_id = ?", room_id)[0][0]
+    )
+    assert sorted(live_frozen) == sorted([world.owners["alice"], world.owners["carol"]])
+
+    restored, restored_db = world.restore(backup)
+    assert _listed(restored_db, room_id) == {"alice", "bobby", "carol"}
+    summary = restored.reconcile_restored_database(ledger_path=world.ledger, require_ledger=True)
+
+    assert summary["applied_visibility_revocations"] == 1
+    assert summary["applied_private_closures"] == 1
+    archived, frozen = _query(
+        restored_db,
+        "SELECT archived_at IS NOT NULL, frozen_visible_to FROM rooms WHERE room_id = ?",
+        room_id,
+    )[0]
+    assert archived == 1
+    assert sorted(json.loads(frozen)) == sorted([world.owners["alice"], world.owners["carol"]])
+    assert world.owners["bobby"] not in json.loads(frozen)
+    # The closed room is served to the accounts that were listed at closure, not to bobby.
+    assert room_id in {
+        room["room_id"]
+        for room in restored.list_archived_rooms(carol["token"], None, 100)["rooms"]
+    }
+    assert room_id not in {
+        room["room_id"]
+        for room in restored.list_archived_rooms(bob["token"], None, 100)["rooms"]
+    }
+    assert all(
+        notice["room_id"] != room_id for notice in restored.room_notices(bob["token"])["notices"]
+    )
+    assert any(
+        notice["room_id"] == room_id and notice["kind"] == "private_room_closed"
+        for notice in restored.room_notices(carol["token"])["notices"]
+    )
+
+
+def test_a_grant_made_after_the_snapshot_is_lost_and_fails_closed(tmp_path: Path) -> None:
+    world = _Deployment(tmp_path)
+    room_id = world.hidden_room("bobby")
+    carol = world.enroll("carol", "Carol")
+    # A revoke from before the snapshot: the ledger exists and replaying it changes nothing.
+    world.svc.revoke_room_visibility(world.sessions["alice"], room_id, "bobby")
+    backup = world.backup()
+
+    world.svc.grant_room_visibility(world.lead["token"], room_id, "carol")
+    world.svc.join_room(carol["token"], room_id)
+    assert _listed(world.live_db, room_id) == {"alice", "carol"}
+
+    restored, restored_db = world.restore(backup)
+    summary = restored.reconcile_restored_database(ledger_path=world.ledger, require_ledger=True)
+
+    assert summary["applied_visibility_revocations"] == 0
+    assert _listed(restored_db, room_id) == {"alice"}
+    assert room_id not in _directory(restored, carol)
+    assert _code(lambda: restored.join_room(carol["token"], room_id)) == "not_found"
+    assert _code(lambda: restored.room_detail(carol["token"], room_id)) == "not_found"
+    # Granting again by hand is all it takes.
+    restored.grant_room_visibility(world.lead["token"], room_id, "carol")
+    restored.join_room(carol["token"], room_id)
