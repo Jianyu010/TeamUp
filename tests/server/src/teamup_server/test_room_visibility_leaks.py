@@ -55,6 +55,10 @@ def _answer(world: World, token: str, method: str, path: str, body, room_id: str
     return response.status_code, headers, response.content.replace(room_id.encode(), b"<room>"), wrote
 
 
+# Member-scoped routes that a signed-in human calls with the account session.
+ACCOUNT_SESSION_ROUTES = frozenset({"PATCH /v1/rooms/{room_id}/members/{member_id}/responsibility"})
+
+
 def _sweep(world: World, caller: Member, hidden_room_id: str, ids: dict[str, str]) -> int:
     """Send every room request for the hidden room and for an unused ID; demand equality."""
     ids = {
@@ -69,15 +73,21 @@ def _sweep(world: World, caller: Member, hidden_room_id: str, ids: dict[str, str
     )
     compared = 0
     malformed: list[tuple] = []
+    unauthenticated: list[tuple] = []
     for route in routes:
         method, template = route.split(" ", 1)
-        token = caller.account.session if template.startswith("/v1/account/") else caller.token
+        # Routes a signed-in human calls take the account session, and act on the
+        # caller's own member. A probe with the wrong kind of token is answered 401
+        # for both IDs and compares nothing.
+        human = template.startswith("/v1/account/") or route in ACCOUNT_SESSION_ROUTES
+        token = caller.account.session if human else caller.token
+        member_id = caller.member_id if route in ACCOUNT_SESSION_ROUTES else ids["member_id"]
         for query, body in table[route]:
             unused = str(uuid4())
             answers = []
             for room_id in (unused, hidden_room_id):
                 path = template.format(
-                    room_id=room_id, task_id=ids["task_id"], member_id=ids["member_id"],
+                    room_id=room_id, task_id=ids["task_id"], member_id=member_id,
                     invitation_id=ids["invitation_id"], proposal_id=ids["proposal_id"],
                     share_id=GHOST,
                 ) + query
@@ -87,10 +97,15 @@ def _sweep(world: World, caller: Member, hidden_room_id: str, ids: dict[str, str
             # The request itself is well formed: the answer is about the room, not the body.
             if status == 422:
                 malformed.append((route, query, body))
+            if status == 401:
+                unauthenticated.append((route, query, body))
             assert status != 200 or route.endswith("/leave"), (route, content)
             assert hidden_room_id.encode() not in content
             compared += 1
     assert not malformed, f"These probes were rejected for their shape, not for the room: {malformed}"
+    assert not unauthenticated, (
+        f"These probes were rejected for their token, not for the room: {unauthenticated}"
+    )
     return compared
 
 
@@ -248,15 +263,17 @@ def test_revoked_account_gets_no_further_access_and_no_new_data(cast) -> None:
     # Retired history is closed as well.
     world.ok(former, "POST", "/v1/members/me/retire")
     successor = world.member(former.account, "Former Again")
-    archive = world.get(successor, f"/v1/members/{former.member_id}/archive")
+    # These routes take the account session of the retired member's human.
+    human = successor.account.session
+    archive = world.get(human, f"/v1/members/{former.member_id}/archive")
+    assert archive.status_code == 200, archive.text
     assert room_id.encode() not in archive.content
-    history = world.get(
-        successor, f"/v1/members/{former.member_id}/archive/room/{room_id}/messages"
-    )
-    unknown = world.get(
-        successor, f"/v1/members/{former.member_id}/archive/room/{uuid4()}/messages"
-    )
-    assert (history.status_code, history.content) == (unknown.status_code, unknown.content)
+    assert target["child_id"].encode() not in archive.content
+    for hidden_id in (room_id, target["child_id"]):
+        history = world.get(human, f"/v1/members/{former.member_id}/archive/room/{hidden_id}/messages")
+        unknown = world.get(human, f"/v1/members/{former.member_id}/archive/room/{uuid4()}/messages")
+        assert history.status_code not in (200, 401), history.text
+        assert (history.status_code, history.content) == (unknown.status_code, unknown.content)
 
 
 def test_operators_still_see_hidden_rooms_and_every_surface_says_so(cast) -> None:

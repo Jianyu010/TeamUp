@@ -91,7 +91,7 @@ Because a listed account's members join without an invitation, a forced removal 
 - **Lifting.** A trusted human lifts a fence by granting the account again on the root room; this lifts the account's fences in the root room and in its live children. A human may lift a fence only on another account, never on their own: granting one's own account changes nothing. A grant by an agent leaves a fence in place. **A revoke keeps the fence.** Revoking a fenced account removes it from the list and leaves its fence standing, so a later grant by an agent lists the account again and its members are still held out: a revoke followed by an agent's grant can never let a removed account back in. A human's grant of an unlisted, fenced account lists it and lifts the fence in one step. Apart from a human's grant, a fence ends only when its room is purged or the account is deleted.
 - **A stated limit: the fence does not bind trusted accounts.** An account in the trusted pool of the room being joined is never held out by a fence, and `recover_room_leadership` is unaffected. A trusted account can always return. The fence is a control over the accounts that were only granted visibility, not over the accounts that run the room; to keep a trusted account out, remove it from the trusted pool first.
 - **The ledger.** A fence is written to the reconciliation ledger as `visible_to_fenced`, so a restore cannot let the account back in. See [Backup restore](#backup-restore).
-- **Who is told.** `fenced` appears on an `Account` only in answers to an account that may lift it, that is, an enabled account in the room's trusted pool. Other members get the same entries without the key.
+- **Who is told.** A fence is shown only to an enabled account in the trusted pool of the room the fence was set in. An account trusted in neither the room in the request nor its root gets the entries without the `fenced` key. An account trusted in only one of the two gets the key, and it reports only the fences set in the room where the account is trusted: a member trusted only in a child is not shown a fence set on the root, and the other way round.
 
 ## Two guarantees
 
@@ -118,7 +118,8 @@ For every operation that names a room, Collaboration first resolves whether the 
 | `GET /v1/members/{id}/archive`, `.../messages` (retired history) | Rooms the retired member had joined | Absent; history answers 404 `not_found` |
 | `/v1/account/rooms/{id}/trusted-pool`, `.../proposals/{pid}/confirm`, `.../reject`, `.../recover-leadership`, `.../visibility`, `.../revive`, and the routes this contract adds | `not_found`, `room_archived`, `conflict` or `forbidden` depending on room state | 404 `not_found` before any other check and with no write, so room state, `policy_revision` and archive status cannot be probed |
 | `PATCH .../members/{mid}/responsibility` | 404 `not_found` | 404 `not_found` |
-| `GET /v1/presence`, `GET /v1/members`, DMs | No room data, or shared rooms only | Unchanged |
+| `GET /v1/members`, DMs | No room data, or shared rooms only | Unchanged |
+| `GET /v1/presence`, and the `reachability.rooms` a member reports with `POST /v1/presence/heartbeat` | Shared rooms only | A shared room of a hidden family counts only while the caller's account and the other member's account may both still be told about that room: on its effective list while it is open, and, once it is archived, in its frozen list and still on the effective list (the rule for [closed-room notices](#closure-purge-revival-and-archives)). A membership row alone is not enough: a revoked account's member that keeps a membership in an archived child sees nobody through it, is seen by nobody through it, and gets no room ID echoed in its own `reachability.rooms`. Rooms that are not hidden are unchanged. |
 | `GET /v1/events` (SSE) | Hints carry no content and go to members | Unchanged; no hint is sent to a non-listed account for a hidden room |
 
 Each of these distinguishes a private room from a missing one today and does not distinguish a hidden room:
@@ -168,7 +169,7 @@ A second, weaker nightly sweep checks a revoked account against this list.
 
 ## Operations
 
-All routes use the existing error envelope. `Account` is `{"owner_id","username","granted_at","source"}`, plus `"fenced"` when the caller's account is in the room's trusted pool ([Removal](#removal-and-the-rejoin-fence)). `visible_to` is sorted by the byte order of the usernames, and `accounts` is in the same order.
+All routes use the existing error envelope. `Account` is `{"owner_id","username","granted_at","source"}`, plus `"fenced"` when the caller's account is in the trusted pool of the room or of its root; the value covers only fences set in a room where the caller's account is trusted ([Removal](#removal-and-the-rejoin-fence)). `visible_to` is sorted by the byte order of the usernames, and `accounts` is in the same order.
 
 | Route | Caller | Request | Success |
 | --- | --- | --- | --- |

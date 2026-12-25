@@ -330,6 +330,34 @@ def test_only_an_account_that_may_lift_a_fence_is_shown_it(world: World) -> None
     assert all("fenced" in account for account in human_view)
 
 
+def test_an_account_trusted_only_in_a_child_is_not_shown_a_fence_set_on_the_root(world: World) -> None:
+    lead, bob, _, carol = _cast(world)
+    dave = world.member(world.account("dave"), "Dave")
+    room_id = world.hidden_room(lead, visible_to=["bobby", "carol", "dave"])
+    for member in (bob, carol, dave):
+        world.join(member, room_id)
+    # Carol makes a child, so her account is trusted there and nowhere else.
+    child_id = _child(world, carol, room_id).json()["room_id"]
+    world.ack(carol, child_id)
+    world.join(bob, child_id)
+    world.join(dave, child_id)
+    world.remove(lead, room_id, bob)      # a fence on the root: only alice may lift it
+    world.remove(carol, child_id, dave)   # a fence on the child, set by carol's member
+
+    def fenced(viewer: Member, target: str) -> dict[str, bool | None]:
+        accounts = world.ok(viewer, "GET", f"/v1/rooms/{target}/visible-to")["accounts"]
+        return {a["username"]: a.get("fenced") for a in accounts}
+
+    # Carol, in the child: the child's fence, not the root's.
+    assert fenced(carol, child_id) == {"alice": False, "bobby": False, "carol": False, "dave": True}
+    # Carol, in the root, where her account is not trusted: no key at all.
+    assert fenced(carol, room_id) == {"alice": None, "bobby": None, "carol": None, "dave": None}
+    # Alice is trusted in the root only: the root's fence, in either room.
+    assert fenced(lead, room_id) == {"alice": False, "bobby": True, "carol": False, "dave": False}
+    # The stored fences are as set; only the display differs.
+    assert _fences(world) == {(room_id, bob.account.owner_id), (child_id, dave.account.owner_id)}
+
+
 def test_a_fence_is_written_to_the_ledger(world: World) -> None:
     lead, bob, _, _ = _cast(world)
     room_id = world.hidden_room(lead, visible_to=["bobby"])

@@ -7,7 +7,7 @@ import re
 import sqlite3
 from base64 import urlsafe_b64decode, urlsafe_b64encode
 from collections import deque
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from contextlib import (
     AbstractContextManager,
     closing,
@@ -1622,20 +1622,29 @@ def _member_owner(connection: sqlite3.Connection, member_id: str) -> str | None:
     return row["owner_id"] if row is not None else None
 
 
-def _visible_accounts(connection: sqlite3.Connection, room_id: str) -> list[dict]:
-    """The effective list of ``room_id`` with per-account detail, by username."""
+def _visible_accounts(
+    connection: sqlite3.Connection, room_id: str, fences_of: Collection[str] | None = None
+) -> list[dict]:
+    """The effective list of ``room_id`` with per-account detail, by username.
+
+    ``fenced`` reports the fences set in the rooms ``fences_of`` (default: the room and
+    its root, which is every fence that holds at the room's door).
+    """
+    root_id = _visible_root(connection, room_id)
+    fence_rooms = sorted({room_id, root_id} if fences_of is None else set(fences_of))
     rows = connection.execute(
-        """
+        f"""
         SELECT v.owner_id, a.username, v.granted_at, v.source,
             EXISTS (
                 SELECT 1 FROM room_visible_to_fences AS f
-                WHERE f.room_id IN (?1, ?2) AND f.owner_id = v.owner_id
+                WHERE f.owner_id = v.owner_id
+                    AND f.room_id IN ({",".join("?" for _ in fence_rooms) or "NULL"})
             ) AS fenced
         FROM room_visible_to AS v JOIN accounts AS a ON a.owner_id = v.owner_id
-        WHERE v.room_id = ?2
+        WHERE v.room_id = ?
         ORDER BY a.username, v.owner_id
         """,
-        (room_id, _visible_root(connection, room_id)),
+        (*fence_rooms, root_id),
     ).fetchall()
     return [
         {
@@ -5699,14 +5708,21 @@ class Collaboration:
         """Read room visibility and the current wake binding in one authorization snapshot."""
         with self._transaction() as connection:
             member_id = _member(connection, token)["member_id"]
+            # A membership row is not enough in a hidden family: a revoked account's
+            # member can keep one in an archived child. A shared hidden room counts
+            # only while both accounts may still be told about it, by the rule that
+            # decides who is served a notice about the room. Other rooms are unchanged.
+            own_listed = _notice_visible_sql("shared", _OWNER_OF_MEMBER.format(member="own.member_id"))
+            peer_listed = _notice_visible_sql("shared", _OWNER_OF_MEMBER.format(member="peer.member_id"))
             rows = connection.execute(
-                """
+                f"""
                 WITH visible(member_id, room_id) AS (
                     SELECT ?, NULL
                     UNION
                     SELECT peer.member_id, own.room_id FROM room_members AS own
                     JOIN room_members AS peer ON peer.room_id = own.room_id
-                    WHERE own.member_id = ?
+                    JOIN rooms AS shared ON shared.room_id = own.room_id
+                    WHERE own.member_id = ? AND {own_listed} AND {peer_listed}
                 )
                 SELECT v.member_id, v.room_id, b.binding_epoch, b.wake_connected
                 FROM visible AS v JOIN members AS m USING (member_id)
@@ -9358,9 +9374,18 @@ class Collaboration:
     def _visible_to_result(
         connection: sqlite3.Connection, room_id: str, show_fences_to: str | None
     ) -> dict:
-        """The list as served. ``fenced`` is shown only to an account that may lift it."""
-        accounts = _visible_accounts(connection, room_id)
-        if not _is_trusted_owner(connection, room_id, show_fences_to):
+        """The list as served.
+
+        A fence is shown only to an account in the trusted pool of the room the fence
+        was set in. An account trusted in neither the room nor its root gets no
+        ``fenced`` key; one trusted in only one of them is shown that room's fences.
+        """
+        trusted_in = [
+            candidate for candidate in {room_id, _visible_root(connection, room_id)}
+            if _is_trusted_owner(connection, candidate, show_fences_to)
+        ]
+        accounts = _visible_accounts(connection, room_id, trusted_in)
+        if not trusted_in:
             accounts = [
                 {key: value for key, value in account.items() if key != "fenced"}
                 for account in accounts
