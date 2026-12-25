@@ -113,9 +113,10 @@ def test_requests_reach_a_server_that_offers_hidden_rooms():
 
 @pytest.mark.parametrize(
     "capabilities",
-    [OLD_SERVER, {**OLD_SERVER, "room_visibility": False}, {}, None, ["room_visibility"],
+    [OLD_SERVER, {**OLD_SERVER, "room_visibility": False}, {**OLD_SERVER, "room_visibility": "true"}, {}, None,
+     ["room_visibility"],
      ClientError("not_found", "Resource missing or inaccessible")],
-    ids=["older-or-no-ledger", "false", "empty", "null", "not-an-object", "no-capability-route"],
+    ids=["older-or-no-ledger", "false", "not-a-boolean", "empty", "null", "not-an-object", "no-capability-route"],
 )
 @pytest.mark.parametrize(("method", "params"), HIDDEN_REQUESTS)
 def test_nothing_is_sent_to_a_server_that_does_not_offer_hidden_rooms(capabilities, method, params):
