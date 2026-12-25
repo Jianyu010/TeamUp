@@ -238,9 +238,13 @@ async def packaged_desktop(ws, archive, ssh, feed_flags):
 
 
 async def connect_and_sign_in(page, expect, server, ssh, password, *, configure=None):
-    await page.locator("#ssh-host").fill(ssh.host)
-    await page.locator("#ssh-port").fill(str(server.port))
-    await page.locator("#ssh-connect").click()
+    # The first-run screen (#571) offers HTTPS, SSH and Local; this scenario
+    # uses SSH with the host alias and TeamUp port only.
+    setup = page.locator("#connection-setup")
+    await setup.locator('input[name="setup-type"][value="ssh"]').check()
+    await setup.locator('input[name="host"]').fill(ssh.host)
+    await setup.locator('input[name="remote_port"]').fill(str(server.port))
+    await setup.get_by_role("button", name="Connect", exact=True).click()
     form = page.locator("#sign-in")
     await expect(form).to_be_visible(timeout=30_000)
     if configure is not None:

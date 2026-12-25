@@ -1,6 +1,6 @@
 # macOS Client package
 
-The macOS desktop packager under `client/macos/desktop/packaging/` provides the Client-only pilot artifact for [#217](https://github.com/Jianyu010/TeamUp/issues/217). It builds on the [local Client Console](client-console.md) and the existing [Client and local MCP](client-mcp.md) entry points. SSH setup and sign-in belong to the Console and Client.
+The macOS desktop packager under `client/macos/desktop/packaging/` provides the Client-only pilot artifact for [#217](https://github.com/Jianyu010/TeamUp/issues/217). It builds on the [local Client Console](client-console.md) and the existing [Client and local MCP](client-mcp.md) entry points. Connection setup and sign-in belong to the Console and Client.
 
 ## Artifact
 
