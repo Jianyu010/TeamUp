@@ -48,23 +48,40 @@ Set `TEAMUP_SERVER_UPDATE_SOCKET` in the application unit to the worker's config
 
 ### Recover by hand after `rollback_failed`
 
-This section gives no command that moves or replaces a database, because pasted commands are unsafe to repeat after an interruption. [#862](https://github.com/Jianyu010/TeamUp/issues/862) tracks a command for it.
+1. Stop the worker, the application service, and every other program that uses the live database, scheduled backups included. Leave `recovery.pending` in place. Consult the service and worker journals for the cause. Keep the job directory.
+2. Look at the state. This changes nothing.
 
-**Stop everything first.** Stop the worker, the application service, and every other program that uses the live database, scheduled backups included. Do not start the service, and leave `state_dir/recovery.pending` in place if it exists. Consult the service and worker journals for the cause.
+   ```sh
+   python3 -m scripts.ops.server_update restore-by-hand --config /absolute/config.json
+   ```
 
-**Read the job.** It is the `details` JSON of the row with the highest `sequence` in table `jobs` of `state_dir/jobs.sqlite3`. Keep the job directory, `state_dir/<job_id>`, and everything in it. `quiesced.sqlite3` there is the snapshot taken before the switch, and `snapshot_digest` in the job is its SHA-256. `displaced.sqlite3` is there if the restore got as far as setting the live database aside.
+   It prints the job, which files hold the candidate's writes, and what would be done.
+3. Run the same command with `--apply`. After an interruption or a failure, run it again; it goes on where it stopped.
+4. Start the application service and check that it reports the previous version.
+5. Acknowledge the recovery, then start the worker. The acknowledgment checks that the `current` symlink and the live version match the job's prior release, and it preserves the original receipt.
 
-**Copy before any file is moved.** A set is a main file and the `-wal`, `-shm` and `-journal` files that have its name. Copy the live set and the displaced set, each with every file that exists, into two new private directories, and check that both copies are complete. The two main files can be one file under two names. Never overwrite a file, and never put a sidecar of one set next to the other main file.
+   ```sh
+   python3 -m scripts.ops.server_update acknowledge-recovery --config /absolute/config.json
+   ```
 
-**Find the candidate's writes.** They are never in the snapshot. After an interrupted restore, use the set whose `-wal` or `-journal` file has content. If both have one, the displaced set is the candidate's, and the live one holds what another program wrote later. If neither has one, use the displaced set if it exists, otherwise the live set. Open only a second copy, because SQLite changes the files it opens.
+Run the commands as the worker's OS user. `restore-by-hand` exits with 0 when it did its work or has nothing left to do, and with 1 when it refuses or fails. Its output names files for the operator. It never prints database content, and its log entries name no path.
 
-**Decide whether to restore.** Leave the live database as it is if `phase` is `recovery_ready`, because the restored database is already in place, or if `restore_database` is recorded as `false`, because the candidate never ran on it. Without a `snapshot_digest` there is no verified snapshot of this job, and the candidate never ran. Otherwise restore `quiesced.sqlite3` with that digest into a new private directory, as in [Restore a stored generation](server-backup.md#restore-a-stored-generation). The result may become the live database only when no live file is left at its path, sidecars included. Set the live files aside together, under names that are not in use.
+**What it does.** It holds the worker lock and uses the worker's own operations on the latest job: it arms `recovery.pending`, restores the verified snapshot, points `current` to the previous release, records `recovery_ready`, and removes `recovery.pending`. It does not start or stop a service and does not change the receipt. It restores the database in the cases in which the worker does: `current` points to the candidate, or the job records that the database must be restored. If the job records that the candidate never ran on the database, the database stays as it is.
 
-**Return to service.** `install_root/current` must point to the job's `previous_release`. Then remove `recovery.pending` if it names this job, start the application service and check that it reports the previous version. Acknowledge the recovery before you start the worker. The acknowledgment checks that the `current` symlink and the live version match the job's prior release, and it preserves the original receipt.
+**What the worker refuses and this command does.** When another program wrote to the live database during the recovery, the live files are set aside first, together, as `set-aside-<n>.sqlite3` with their sidecars in the job directory. `<n>` is a number that no file uses yet. The candidate's set stays separate in `displaced.sqlite3`. This applies when a live `-wal` or `-journal` has content although a `-wal` or `-journal` was already displaced, and when the live main file is not the displaced one before the restored database is in place. No file with content is overwritten. Only an empty `-wal` or `-journal`, a `-shm`, and a second name of a file that keeps another name are removed.
 
-```sh
-python3 -m scripts.ops.server_update acknowledge-recovery --config /absolute/config.json
-```
+**When it refuses.** It changes nothing when:
+
+- the service listens or the worker runs
+- the latest job is not `rollback_failed`, or its recovery is acknowledged
+- `current` points to neither the previous release nor the candidate, or the job does not record whether the candidate may have run on the database
+- the snapshot does not match its recorded digest
+- the state of a file cannot be determined; a failed look is not "absent"
+- **the restored database was used after the restore.** It then differs from the snapshot, or has a sidecar with content. The command never restores over these newer writes. To keep them, point `current` to the previous release if it does not already, remove `recovery.pending` if it names this job, and continue with step 4. To give them up, first copy the live set to a private directory, and get help with the restore.
+
+A restore is recognised as finished when the restored database is in place and its pages equal those of the snapshot with the recorded digest. SQLite's change counters and version in the file header may differ, because the restore writes them again.
+
+**Where the candidate's writes are.** They are not in the restored database. After the restore they are in `displaced.sqlite3` in the job directory, with the sidecars of that name. A set that another program wrote to can share its main file with the displaced set. Copy a set to a new private directory and open only the copy. Never combine files of two sets.
 
 ## Assemble a bundle on the target platform
 
