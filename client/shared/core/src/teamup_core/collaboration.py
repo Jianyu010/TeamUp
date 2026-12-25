@@ -11300,7 +11300,11 @@ class Collaboration:
                 ).fetchone()
                 is not None
             )
-            if reviver_in_parent:
+            # A fence on the parent keeps its people in charge there: an account they removed
+            # does not lead a live child of theirs (room-visibility.md#what-a-revival-copies).
+            if reviver_in_parent and not (
+                hidden and _fenced(connection, old_child["parent_room_id"], owner_id)
+            ):
                 successor_parent_id = old_child["parent_room_id"]
         standing = (
             _revival_standing(connection, room_id, successor_parent_id, owner_id) if hidden else None

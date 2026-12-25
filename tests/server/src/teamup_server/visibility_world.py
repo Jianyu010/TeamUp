@@ -549,6 +549,19 @@ class HiddenRoomModel:
         self.fenced.add(member.account.username)
         return f"remove {member.name}"
 
+    def readmit(self, rng: random.Random) -> str:
+        """The leader's agent names one member of a removed account in an invitation."""
+        member = rng.choice([m for m in self.members if m.member_id not in self.inside])
+        invitation = self.world.ok(
+            self.lead, "POST", f"/v1/rooms/{self.room_id}/invitations",
+            {"member_id": member.member_id, "client_request_id": str(uuid4())},
+        )
+        self.world.ok(
+            member, "POST", f"/v1/rooms/{self.room_id}/join", {"invitation_id": invitation["invitation_id"]}
+        )
+        self.inside.add(member.member_id)
+        return f"readmit {member.name}"
+
     def retire(self, rng: random.Random) -> str:
         if not self.members:
             return "retire: nobody"
@@ -716,9 +729,10 @@ class HiddenRoomModel:
         )
         assert revived["parent_room_id"] == parent_id, self.history
         # alice's own agents, and the members of accounts that are listed and not fenced.
-        invitable = {self.lead.member_id, self.side.member_id} - {reviver.member_id} | {
+        invitable = {self.lead.member_id, self.side.member_id} | {
             m.member_id for m in self.members if m.account.username in self.listed - fenced
         }
+        invitable.discard(reviver.member_id)
         assert set(revived["invited_member_ids"]) == inside & invitable, self.history
         return revived["successor_room_id"]
 
@@ -730,7 +744,16 @@ class HiddenRoomModel:
             return "revive lost child under its parent: there is another child"
         return self._revive_lost(under_parent=True)
 
-    def _revive_lost(self, *, under_parent: bool) -> str:
+    def revive_lost_child_by_removed(self, rng: random.Random) -> str:
+        """A readmitted member of a removed account revives the child that still trusts it."""
+        reviver = rng.choice([m for m in self.members if m.member_id in self.inside])
+        username = reviver.account.username
+        assert username in self.fenced and self.lost is not None and username in self.lost.trusted
+        assert self._parent_is_open(self.lost), self.history
+        self._revive_lost(under_parent=False, reviver=reviver)
+        return f"revive lost child by the removed account {username}"
+
+    def _revive_lost(self, *, under_parent: bool, reviver: Member | None = None) -> str:
         lost = self.lost
         # Under its parent only while that very parent is open.
         if lost is None or (under_parent and not self._parent_is_open(lost)):
@@ -738,14 +761,15 @@ class HiddenRoomModel:
         self.lost = None
         # What the root says today counts, and not what it said when the child closed.
         fenced = lost.fenced | self.fenced
-        reviver = self.side if under_parent else self.away
+        reviver = reviver or (self.side if under_parent else self.away)
+        leading = {reviver.account.username}
         successor = self._revive(
             lost.room_id, lost.inside, fenced, reviver, self.room_id if under_parent else None
         )
         self.world.ack(reviver, successor)
-        own_list = set() if under_parent else (lost.listed & self.listed) | {"alice"}
+        own_list = set() if under_parent else (lost.listed & self.listed) | leading
         own_fences = lost.fenced if under_parent else fenced
-        trusted = ((lost.trusted & self.listed) - fenced) | {"alice"}
+        trusted = ((lost.trusted & self.listed) - fenced) | leading
         assert self._stored("room_visible_to", successor) == own_list, self.history
         assert self._stored("room_visible_to_fences", successor) == own_fences, self.history
         assert self._stored("room_trusted_pool", successor) == trusted, self.history
@@ -937,6 +961,13 @@ REVIVAL_HISTORIES = {
     "fence lifted before the child": (
         *_CHILD_WITH_EVERYBODY, ("remove", "dave"), ("revive", ""), ("grant_by_human", "dave"),
         ("revive_lost_child_as_root", ""),
+    ),
+    # dave was removed from the root and is trusted in the closed child. Readmitted by an
+    # agent, he revives it as a room of his own, and the root can still be rid of him.
+    "child revived by a removed account": (
+        *_CHILD_WITH_EVERYBODY, ("lose_child", ""), ("remove", "dave"), ("readmit", "dave"),
+        ("revive_lost_child_by_removed", "dave"),
+        ("restart", ""), ("remove", "dave"), ("revoke", "dave"),
     ),
     # A revoke keeps the fence: an agent lists the account again and it stays held out.
     "revoke of a fenced account": (
