@@ -125,7 +125,7 @@ The desktop app says which check failed and keeps showing the HTTPS address it t
 
 ### Switching to a saved SSH connection
 
-If this computer already has an SSH connection saved in TeamUp, for example from before your team moved to HTTPS, the app offers **Switch this window to "<name>" (SSH)** next to the failure message. Nothing switches on its own.
+If this computer already has an SSH connection saved in TeamUp, for example from before your team moved to HTTPS, the app offers **Switch this window to "{name}" (SSH)** next to the failure message. Nothing switches on its own.
 
 - Only the window switches. Agents that are connected through the HTTPS connection stay on it and reconnect when it works again.
 - The SSH connection checks the Server's host key as usual and uses its own TeamUp sign-in. It asks for your username and password unless you saved a sign-in for that connection. A password saved for the HTTPS connection is never used for it.

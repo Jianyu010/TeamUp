@@ -127,7 +127,7 @@ python3 -m scripts.ci.version --local --sha "$revision" > "$stage/TEAMUP-VERSION
 
 ### 切换到已保存的 SSH 连接
 
-如果这台电脑上的 TeamUp 已经保存过 SSH 连接，例如团队改用 HTTPS 之前留下的连接，应用会在失败提示旁边提供 **Switch this window to "<name>" (SSH)**。应用不会自行切换。
+如果这台电脑上的 TeamUp 已经保存过 SSH 连接，例如团队改用 HTTPS 之前留下的连接，应用会在失败提示旁边提供 **Switch this window to "{name}" (SSH)**。应用不会自行切换。
 
 - 只切换当前窗口。通过 HTTPS 连接接入的 Agent 仍留在该连接上，HTTPS 恢复后会重新连上。
 - SSH 连接照常校验服务器的主机密钥，并使用它自己的 TeamUp 登录。除非你为该连接保存过登录信息，否则它会要求输入用户名和密码。为 HTTPS 连接保存的密码绝不会用于它。
