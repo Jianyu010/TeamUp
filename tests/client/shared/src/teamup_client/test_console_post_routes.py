@@ -34,7 +34,8 @@ added by hand:
   whose path is composed at run time and kept only in an object's attribute;
 * a new `/api/<word>/<id>/<action>` family that answers 404 to an unknown action
   and does not test the action against a set of words in the function that names
-  the family (`action == "close"`, a tuple, a set in another function). Probed
+  the family (`action == "close"`, a tuple, a set in another function, a table
+  nested deeper than `{word: actions}`). Probed
   there are the unknown action `probe` and one member of each such set; trying
   every word is about 12,000 requests a listener, against a budget of seconds;
 * a route that stays 404 unless a Console option neither Console here turns on.
@@ -285,7 +286,8 @@ def action_families(code):
     """Each word a function holds, with one member of each set of words that function tests.
 
     A dispatcher for `/api/<word>/<id>/<action>` names the word and the set, either
-    written in place or as a module-level constant.
+    written in place or in a module-level constant: a word, a collection of words, or
+    a table from one to the other (`{"tasks": {"join", "finish"}}`).
     """
     held, sets = set(), []
     for value in code.co_consts:
@@ -297,8 +299,12 @@ def action_families(code):
             sets.append(value)
     for name in code.co_names:
         value = getattr(_console, name, None)
-        if isinstance(value, (tuple, list, set, frozenset, dict)):
-            sets.append(value)
+        for part in (value, *value.values()) if isinstance(value, dict) else (value,):
+            if isinstance(part, (tuple, list, set, frozenset, dict)):
+                held.update(filter(is_word, part))
+                sets.append(part)
+            elif is_word(part):
+                held.add(part)
     actions = {min(group) for group in sets if group and all(map(is_word, group))}
     return {(word, action) for word in filter(is_word, held) for action in actions}
 
@@ -393,7 +399,9 @@ async def discover(listeners, credentials, calls, observed, *, expected=()):
         candidates[f"/api/{word}/{TASK}/probe"] = f"/api/{word}{ID}{ID}"
     for word, action in sorted(families):
         candidates[f"/api/{word}/{TASK}/{action}"] = f"/api/{word}{ID}{ID}"
-    candidates.update({text: text for text in texts if text.startswith("/api/")})
+    # Text with a control character (a docstring, a message) is no request path, and
+    # httpx refuses to send it.
+    candidates.update({text: text for text in texts if text.startswith("/api/") and text.isprintable()})
     limit = asyncio.Semaphore(16)
     routed = []
 
