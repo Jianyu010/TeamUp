@@ -2596,13 +2596,16 @@ _FOLD_MARKER = 0x54464C31
 
 def _write_turn_name() -> str:
     """Name the method that opened the write transaction: code, never data."""
-    frame = sys._getframe(2)
-    while frame.f_back is not None and (
-        frame.f_code.co_name in ("_take_write_turn", "_transaction")
-        or frame.f_globals.get("__name__") == "contextlib"
-    ):
-        frame = frame.f_back
-    return frame.f_code.co_name
+    try:
+        frame = sys._getframe(2)
+        while frame.f_back is not None and (
+            frame.f_code.co_name in ("_take_write_turn", "_transaction")
+            or frame.f_globals.get("__name__") == "contextlib"
+        ):
+            frame = frame.f_back
+        return frame.f_code.co_name
+    except Exception:  # noqa: BLE001 - no write may fail because of its name
+        return "unknown"
 
 
 def _sqlite_busy(error: sqlite3.Error) -> bool:

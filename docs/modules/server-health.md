@@ -15,7 +15,7 @@ Maintenance pass maintain_rooms is still running after 20 s; write turn _purge_e
 Maintenance pass maintain_rooms finished after 27 s
 ```
 
-While a pass runs, the line also names the [write turn](#slow-write-turns) that is running at that moment, or says `no write turn is running`. That turn can belong to a request the pass is waiting for, so it can be older than the pass.
+While a pass runs, the line also names the [write turn](#slow-write-turns) that is running at that moment, or says `no write turn is running`. If the turn cannot be read, it says `write turn unknown`, and the reports continue. That turn can belong to a request the pass is waiting for, so it can be older than the pass.
 
 `finished` means only that the pass returned, not that its sweeps succeeded: a pass goes on when one of its sweeps fails. `failed` means that the pass itself ended with an error. Errors of sweeps and of passes are logged separately, with their tracebacks.
 
@@ -46,7 +46,7 @@ A turn that never ends has no such line. The maintenance report above names it w
 
 Rules:
 
-- The name is the name of the method of Collaboration that asked for the turn, taken from the code. For room commands sent through the common command route it is `submit_room_command`, whatever the command. For the work at startup it is `_initialize`.
+- The name is the name of the method of Collaboration that asked for the turn, taken from the code. For room commands sent through the common command route it is `submit_room_command`, whatever the command. For the work at startup it is `_initialize`. If the name cannot be found out, it is `unknown`. A write never fails because of its name.
 - The line and the interface contain only that name and a time. They never contain room names, member names, IDs, parameters or message text.
 - The limit of 10 seconds is fixed and has no setting. Times come from a monotonic clock.
 - The line is written after the turn has been handed on, so logging never holds up another write. A log handler that raises an error loses the line and does not change the result of the write. A log handler that blocks holds up the request that was slow, and a stop that waits for it.
