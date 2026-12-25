@@ -697,6 +697,48 @@ def test_a_trailing_slash_names_the_same_directory(tmp_path):
         assert issue.startswith("pr.yml job only: cannot tell what --ignore"), value
 
 
+# Run once by a child interpreter: what real pytest collects for each list of arguments.
+PYTEST_DRIVER = """
+import json, sys, pytest
+
+class Seen:
+    def __init__(self):
+        self.files = set()
+    def pytest_itemcollected(self, item):
+        self.files.add(item.nodeid.split("::")[0])
+
+collected = {}
+for key, arguments in json.loads(sys.argv[1]).items():
+    seen = Seen()
+    pytest.main(
+        ["--collect-only", "-q", "-p", "no:cacheprovider", "-c", "empty.ini", "--rootdir", ".",
+         *arguments],
+        plugins=[seen],
+    )
+    collected[key] = sorted(seen.files)
+print("COLLECTED" + json.dumps(collected))
+"""
+
+
+def _real_pytest(tree: Path, files: list[str], cases: dict[str, list[str]]) -> dict[str, set[str]]:
+    """The files real pytest collects in ``tree`` for each case, from one child process."""
+    for file in files:
+        _file(tree, file, "def test_x(): pass\n")
+    _file(tree, "empty.ini", "[pytest]\n")
+    env = {key: value for key, value in os.environ.items() if not key.startswith("PYTEST")}
+    env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+    result = subprocess.run(
+        [sys.executable, "-c", PYTEST_DRIVER, json.dumps(cases)],
+        cwd=tree, env=env, capture_output=True, text=True, check=False,
+    )
+    (line,) = [line for line in result.stdout.splitlines() if line.startswith("COLLECTED")] or [
+        "COLLECTED" + json.dumps({"": [result.stdout + result.stderr]})
+    ]
+    collected = {key: set(found) for key, found in json.loads(line[len("COLLECTED"):]).items()}
+    assert set(collected) == set(cases), collected
+    return collected
+
+
 GLOB_TREE = [
     "test_slow_root.py",
     "tests/server/test_a.py",
@@ -705,27 +747,24 @@ GLOB_TREE = [
     "tests/server/whole_dir/test_d.py",
     "tests/client/test_e.py",
 ]
+GLOBS = [
+    "test_slow_*.py", "*test_slow_*.py", "tests/server/*.py", "*/whole_dir", "./tests/*/deep",
+    "tests/client", "*.py", "tests/server/test_?.py", "*/tests/server/test_a.py", "tests/client/",
+]
 
 
-@pytest.mark.parametrize(
-    "pattern",
-    ["test_slow_*.py", "*test_slow_*.py", "tests/server/*.py", "*/whole_dir", "./tests/*/deep",
-     "tests/client", "*.py", "tests/server/test_?.py", "*/tests/server/test_a.py", "tests/client/"],
-)
-def test_an_ignored_glob_leaves_out_what_pytest_leaves_out(tmp_path, pattern):
+@pytest.fixture(scope="module")
+def globs_in_real_pytest(tmp_path_factory):
+    cases = {pattern: [f"--ignore-glob={pattern}", "."] for pattern in GLOBS}
+    return _real_pytest(tmp_path_factory.mktemp("globs"), GLOB_TREE, cases)
+
+
+@pytest.mark.parametrize("pattern", GLOBS)
+def test_an_ignored_glob_leaves_out_what_pytest_leaves_out(globs_in_real_pytest, pattern):
     """pytest makes the glob absolute and tries it on each path it enters; so does the check."""
-    for file in GLOB_TREE:
-        _file(tmp_path, file, "def test_x(): pass\n")
-    _file(tmp_path, "empty.ini", "[pytest]\n")
-    env = {key: value for key, value in os.environ.items() if not key.startswith("PYTEST")}
-    result = subprocess.run(
-        [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider",
-         "-c", "empty.ini", "--rootdir", ".", f"--ignore-glob={pattern}", "."],
-        cwd=tmp_path, env=env, capture_output=True, text=True, check=False,
-    )
-    collected = {line.split("::")[0] for line in result.stdout.splitlines() if "::" in line}
     kept = {file for file in GLOB_TREE if not unrun_tests._ignored(file, True, pattern)}
-    assert collected == kept, result.stdout + result.stderr
+    assert globs_in_real_pytest[pattern] == kept
+    assert kept != set(GLOB_TREE) or pattern == "*/tests/server/test_a.py"
 
 
 def test_an_ignored_glob_from_the_file_system_root_is_an_error(tmp_path):
@@ -818,31 +857,36 @@ ODD_IGNORES = [
     "tests/a/../c", "tests//c", "tests/./c", "././tests/c", "tests/c/.", "tests/a/b/../../c",
     "tests/c//", "{here}/tests/c",
 ]
+ODD_FILES = ["tests/c/test_x.py", "tests/a/b/test_y.py"]
+
+
+@pytest.fixture(scope="module")
+def odd_ignores_in_real_pytest(tmp_path_factory):
+    tree = tmp_path_factory.mktemp("odd")
+    cases = {
+        f"{option}={spelling.format(here=f'../{tree.name}')}": []
+        for option in ("--ignore", "--ignore-glob")
+        for spelling in ODD_IGNORES
+    }
+    cases = {key: [key, "tests"] for key in cases}
+    return tree.name, _real_pytest(tree, ODD_FILES, cases)
 
 
 @pytest.mark.parametrize("option", ["--ignore", "--ignore-glob"])
 @pytest.mark.parametrize("spelling", ODD_IGNORES)
-def test_an_ignored_path_that_pytest_would_normalise_is_an_error(tmp_path, option, spelling):
+def test_an_ignored_path_that_pytest_would_normalise_is_an_error(
+    tmp_path, odd_ignores_in_real_pytest, option, spelling
+):
     """pytest ignores tests/c for each spelling; the check does not normalise, it refuses."""
-    for file in ("tests/c/test_x.py", "tests/a/b/test_y.py"):
-        _file(tmp_path, file, "def test_x(): pass\n")
-    _file(tmp_path, "empty.ini", "[pytest]\n")
-    value = spelling.format(here=f"../{tmp_path.name}")
-    env = {key: item for key, item in os.environ.items() if not key.startswith("PYTEST")}
-    result = subprocess.run(
-        [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider",
-         "-c", "empty.ini", "--rootdir", ".", f"{option}={value}", "tests"],
-        cwd=tmp_path, env=env, capture_output=True, text=True, check=False,
-    )
-    collected = {line.split("::")[0] for line in result.stdout.splitlines() if "::" in line}
-    assert collected == {"tests/a/b/test_y.py"}, result.stdout + result.stderr
+    name, collected = odd_ignores_in_real_pytest
+    value = spelling.format(here=f"../{name}")
+    assert collected[f"{option}={value}"] == {"tests/a/b/test_y.py"}
 
-    files = ["tests/c/test_x.py", "tests/a/b/test_y.py"]
     for form in (f"{option}={value}", f"{option} {value}"):
         workflow = _job(f"pytest {form} tests/a tests/c")
-        issue, *rest = _problems(tmp_path / "tests", files, workflow)
+        issue, *rest = _problems(tmp_path, ODD_FILES, workflow)
         assert issue.startswith(f"pr.yml job only: cannot tell what {option} {value} leaves out")
-        assert rest == _unrun(files)
+        assert rest == _unrun(ODD_FILES)
 
 
 def _marked(tmp_path: Path, text: str) -> list[str]:
@@ -896,9 +940,54 @@ def test_an_annotated_pytestmark_is_read(tmp_path, text):
         "import pytest\ndef test_a():\n    global pytestmark\n    pytestmark = 1\n",
         "import pytest\nfrom marks import macos as pytestmark\ndef test_a(): pass\n",
         "import pytest\nimport marks as pytestmark\ndef test_a(): pass\n",
+        "import pytest\ntry:\n    pass\nexcept Exception as pytestmark:\n    pass\ndef test_a(): pass\n",
+        "import pytest\nmatch [pytest.mark.macos]:\n    case pytestmark:\n        pass\ndef test_a(): pass\n",
+        "import pytest\nmatch [1]:\n    case [*pytestmark]:\n        pass\ndef test_a(): pass\n",
+        "import pytest\nmatch {}:\n    case {**pytestmark}:\n        pass\ndef test_a(): pass\n",
     ],
 )
 def test_any_other_binding_of_pytestmark_is_an_error_naming_the_file(tmp_path, text):
     issue, *rest = _marked(tmp_path, text)
     assert issue.startswith("tests/server/test_m.py: cannot tell which markers its tests carry"), issue
     assert rest == []
+
+
+def test_a_list_read_straight_from_a_command_is_read(tmp_path):
+    run = ["tests/web/a.test.cjs", "tests/dash/b.test.cjs"]
+    workflow = _job(
+        "mapfile -t files <<< \"$(find tests/web tests/dash -type f \\( -name '*.test.cjs' \\) | sort)\"\n"
+        'node --test "${files[@]}"\n'
+    )
+    assert _problems(tmp_path, [*run, "tests/other/c.test.cjs"], workflow) == _unrun(
+        ["tests/other/c.test.cjs"]
+    )
+    bare = workflow.replace('<<< "$(', "<<< $(").replace('sort)"', "sort)")
+    assert bare != workflow
+    assert _problems(tmp_path, run, bare) == []
+
+
+def test_a_comment_after_any_yaml_key_is_not_part_of_it(tmp_path):
+    marked = "import pytest\npytestmark = pytest.mark.macos\ndef test_a(): pass\n"
+    workflow = (
+        "on: push  # every push\n"
+        "env:  # for every job\n"
+        "  PYTEST_ADDOPTS: '-m \"not macos\" --ignore=tests/server/old'  # the Mac lane is manual\n"
+        "\njobs:  # two of them\n"
+        "  first:  # unit\n    name: 'First # not a comment'  # a comment\n"
+        "    steps:  # one\n"
+        "      - name: Tests  # the tests\n"
+        "        run: |  # a block\n"
+        "          pytest tests/server  # not tests/remarked\n"
+        "          echo 'tests # x'; pytest tests/plain\n"
+        "      - run:  # a plain value on the next lines\n"
+        "          pytest tests/install\n"
+        "      - run: pytest tests/inline  # not tests/after\n"
+    )
+    root = _repository(tmp_path, [], workflow=workflow)
+    run = ["tests/server/test_a.py", "tests/plain/test_p.py", "tests/install/test_w.py",
+           "tests/inline/test_i.py"]
+    unrun = ["tests/server/old/test_o.py", "tests/remarked/test_r.py", "tests/after/test_x.py"]
+    for file in [*run, *unrun]:
+        _file(root, file, "def test_a(): pass\n")
+    _file(root, "tests/server/test_mac.py", marked)
+    assert unrun_tests.problems(root) == _unrun([*unrun, "tests/server/test_mac.py"])

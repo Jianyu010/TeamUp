@@ -45,7 +45,7 @@ SCENARIOS = "tests/scenarios"
 # Events that start a workflow without a person; ``cadence`` in the policy adds the suites
 # that gate-tick.yml dispatches on schedule.
 TRIGGERS = re.compile(
-    r"""^['"]?on['"]?:[^#\n]*\b(pull_request|push|schedule)\b|^  (pull_request|push|schedule):""",
+    r"""^['"]?on['"]?:.*\b(pull_request|push|schedule)\b|^  (pull_request|push|schedule):""",
     re.MULTILINE,
 )
 PRUNED = {"node_modules", "dist", "build", "__pycache__"}
@@ -53,11 +53,9 @@ PRUNED = {"node_modules", "dist", "build", "__pycache__"}
 INERT = ("echo", "ls", "cat", "test", "[", ":")
 
 _ON = re.compile(r"""^['"]?on['"]?:.*?(?=^\S)""", re.MULTILINE | re.DOTALL)
-_JOB = re.compile(r"^  (?=[\w-]+:\s*(?:#.*)?$)", re.MULTILINE)
+_JOB = re.compile(r"^  (?=[\w-]+:\s*$)", re.MULTILINE)
 _STEP = re.compile(r"^\s*- (?=[\w-]+:)", re.MULTILINE)
-_NEVER = re.compile(
-    r"^\s*if:\s*(?:\$\{\{\s*)?false(?:\s*\}\})?\s*(?:#.*)?$", re.MULTILINE
-)
+_NEVER = re.compile(r"^\s*if:\s*(?:\$\{\{\s*)?false(?:\s*\}\})?\s*$", re.MULTILINE)
 # A tests/ path with a directory below tests/, as a whole argument.
 _PATH = re.compile(r"tests(?:/[\w.*?\[\]-]+)+")
 _NOT = re.compile(r"not\s+(\w+)")
@@ -253,8 +251,9 @@ def _fed(text: str, word: str, depth: int = 0) -> list[str]:
     for match in re.finditer(rf"(?<![\w$]){name}=\(", text):
         for item in _words(_enclosed(text, match.end())) or []:
             found += _fed(text, item, depth + 1)
-    filled = rf"(?:mapfile|readarray)\s+(?:-\w+\s+)*{name}\s*<\s*<\(|(?<![\w$]){name}=\"?\$\("
-    for match in re.finditer(rf"(?:mapfile|readarray)\s+(?:-\w+\s+)*{name}\s*<<<\s*(\S+)", text):
+    reads = rf"(?:mapfile|readarray)\s+(?:-\w+\s+)*{name}\s*"
+    filled = rf"{reads}<\s*<\(|{reads}<<<\s*\"?\$\(|(?<![\w$]){name}=\"?\$\("
+    for match in re.finditer(rf"{reads}<<<\s*(\S+)", text):
         for item in _words(match.group(1)) or []:
             found += _fed(text, item, depth + 1)
     for match in re.finditer(filled, text):
@@ -491,10 +490,31 @@ def _commands(script: str, suites: set[str], addopts: list[str]) -> list[Run]:
     return found
 
 
+def _bare(line: str) -> str:
+    """A line without the comment that follows ``#`` at its start or after a blank."""
+    quote, at = "", 0
+    while at < len(line):
+        char = line[at]
+        if quote:
+            if char == "\\" and quote == '"':
+                at += 1
+            elif char == quote:
+                quote = ""
+        elif char in "'\"":
+            quote = char
+        elif char == "#" and (at == 0 or line[at - 1] in " \t"):
+            return line[:at].rstrip()
+        at += 1
+    return line
+
+
 def _uncommented(workflow: str) -> str:
-    return "\n".join(
-        line for line in workflow.splitlines() if not line.lstrip().startswith("#")
-    )
+    """The workflow without its comments, outside quotes that open and close on one line.
+
+    One rule for YAML keys and shell lines: a line that was only a comment is dropped.
+    """
+    lines = ((line, _bare(line)) for line in workflow.splitlines())
+    return "\n".join(bare for line, bare in lines if bare.strip() or not line.strip())
 
 
 def scan(workflow: str) -> tuple[list[Run], list[str]]:
@@ -518,7 +538,7 @@ def scan(workflow: str) -> tuple[list[Run], list[str]]:
         name = job.split(":", 1)[0].strip() or "?"
         lines = job.split("\n")
         start = next(
-            (at for at, line in enumerate(lines) if re.fullmatch(r"\s*steps:\s*(?:#.*)?", line)), None
+            (at for at, line in enumerate(lines) if re.fullmatch(r"\s*steps:\s*", line)), None
         )
         if start is None:
             header, steps = lines, []
@@ -618,7 +638,8 @@ def file_marks(path: Path) -> set[str]:
     Raises Unreadable when the file binds ``pytestmark`` in a way this does not read.
     """
     try:
-        tree = ast.parse(path.read_text(encoding="utf-8"))
+        text = path.read_text(encoding="utf-8")
+        tree = ast.parse(text)
     except (OSError, SyntaxError, ValueError):
         return set()
     tests: list[set[str]] = []
@@ -639,6 +660,8 @@ def file_marks(path: Path) -> set[str]:
 
     module = _pytestmark(tree.body, understood)
     visit(tree.body, set())
+    if "pytestmark" not in text:
+        return set.intersection(*tests) if tests else set()
     for node in ast.walk(tree):
         if isinstance(node, ast.ClassDef):
             _pytestmark(node.body, understood)
@@ -646,10 +669,13 @@ def file_marks(path: Path) -> set[str]:
             getattr(node, "id", None),
             getattr(node, "attr", None),
             getattr(node, "asname", None) or getattr(node, "name", None),
+            getattr(node, "rest", None),
         )
         stored = isinstance(getattr(node, "ctx", None), ast.Store | ast.Del)
         is_binding = stored or isinstance(
-            node, ast.alias | ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef
+            node,
+            ast.alias | ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef
+            | ast.ExceptHandler | ast.MatchAs | ast.MatchStar | ast.MatchMapping,
         )
         if "pytestmark" in named and is_binding and id(node) not in understood:
             raise Unreadable(f"line {node.lineno} binds pytestmark in another way")
