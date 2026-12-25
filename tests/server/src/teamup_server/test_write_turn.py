@@ -220,6 +220,7 @@ def test_the_lines_contain_method_names_and_no_data(tmp_path, clock, monkeypatch
         member_token=token, name="Zora Lead", description="Keeps the zebra plans.",
     )
     room = core.create_room(token, "zebra-room", "zebra rules", "zebra protocol")
+    core.read_board(token, room["room_id"])
     core.confirm_board(token, room["room_id"], 1)
     core.send_message(token, room["room_id"], str(uuid4()), "zebra message")
     with pytest.raises(CollaborationError):
