@@ -13,16 +13,18 @@ from pathlib import Path
 def _size(path: Path) -> int | None:
     """The size of a file, or None only when Windows says it is not found (#844).
 
+    A link is there even if its target is not; then the size is an error.
     ``private_paths.name_is_absent`` holds the rule; the release that runs this
     check may not have it. Windows raises ``FileNotFoundError`` for further
     errors too, so there the number decides.
     """
     try:
-        return path.stat().st_size
+        path.lstat()
     except FileNotFoundError as failure:
         if getattr(failure, "winerror", 2) in (2, 3):
             return None
         raise
+    return path.stat().st_size
 
 
 def check(database: Path) -> dict:

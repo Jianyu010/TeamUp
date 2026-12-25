@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import socket
 import sqlite3
 import tarfile
@@ -13,6 +14,7 @@ from tempfile import TemporaryDirectory
 import pytest
 
 from scripts.ops.server_update import artifact, worker
+from scripts.ops.server_update import host as host_module
 from scripts.ops.server_update.host import UpdateConfig
 from scripts.ops.snapshot_sqlite import snapshot_database
 from tests._env import PROCESS_START_TIMEOUT
@@ -928,35 +930,213 @@ def test_a_database_link_that_cannot_be_looked_at_is_refused(
             operation()
 
 
+DATABASE_FILES = ("", "-wal", "-shm")
+
+
+@pytest.fixture
+def recovery(configuration):
+    """A candidate's database with real writes in its WAL, and the job to undo it."""
+    settings, _, _ = configuration
+    host = worker.Worker(settings, architecture=ARCH).host
+    job = {"job_id": "job"}
+    job["snapshot_digest"] = host.take_recovery_snapshot(job)
+    crashed = settings.database.with_name("crashed.db")
+    writer = sqlite3.connect(settings.database)
+    try:
+        assert writer.execute("PRAGMA journal_mode = WAL").fetchone() == ("wal",)
+        writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        writer.execute("PRAGMA wal_autocheckpoint = 0")
+        writer.execute("INSERT INTO records VALUES ('candidate')")
+        writer.commit()
+        # Closing would merge the WAL, so take the files as a crash leaves them.
+        for suffix in DATABASE_FILES:
+            Path(f"{crashed}{suffix}").write_bytes(
+                Path(f"{settings.database}{suffix}").read_bytes()
+            )
+    finally:
+        writer.close()
+    for suffix in DATABASE_FILES:
+        Path(f"{crashed}{suffix}").replace(f"{settings.database}{suffix}")
+    displaced = settings.state_dir / "job" / "displaced.sqlite3"
+    return host, job, settings.database, displaced
+
+
+def _records(database):
+    """The rows, read from a copy so that the files stay as they are."""
+    with TemporaryDirectory(dir=database.parent) as folder:
+        copy = Path(folder) / "copy.db"
+        for suffix in (*DATABASE_FILES, "-journal"):
+            if Path(f"{database}{suffix}").exists():
+                Path(f"{copy}{suffix}").write_bytes(Path(f"{database}{suffix}").read_bytes())
+        with sqlite3.connect(copy) as connection:
+            rows = connection.execute("SELECT value FROM records").fetchall()
+        connection.close()
+    return [value for (value,) in rows]
+
+
+def _files(*databases):
+    return {
+        path: path.read_bytes()
+        for database in databases
+        for path in database.parent.glob(f"{database.name}*")
+    }
+
+
+def _assert_restored(live, displaced):
+    assert _records(live) == ["before"]
+    assert not any(Path(f"{live}{suffix}").exists() for suffix in ("-wal", "-shm", "-journal"))
+    assert _records(displaced) == ["before", "candidate"]
+
+
 @FAILED_LOOKS
-@pytest.mark.parametrize(
-    "blocked", ["displaced", "prepared", "live", "live-wal", "displaced-wal"]
-)
-def test_a_restore_stops_at_a_file_it_cannot_look_at(
-    configuration, monkeypatch, failed_look, blocked, error
+@pytest.mark.parametrize("suffix", ["-wal", "-shm", "-journal", ""])
+@pytest.mark.parametrize("place", ["live", "displaced"])
+def test_a_failed_look_leaves_the_live_database_together(
+    recovery, monkeypatch, failed_look, place, suffix, error
+):
+    host, job, live, displaced = recovery
+    before = _files(live, displaced)
+    blocked = Path(f"{live if place == 'live' else displaced}{suffix}")
+    if (place, suffix) == ("displaced", "-journal"):
+        # Asked about only when the live one exists.
+        Path(f"{live}-journal").touch()
+        before = _files(live, displaced)
+    failed_look(blocked, error)
+    with pytest.raises(OSError, match="injected"):
+        host.restore_recovery_snapshot(job)
+    monkeypatch.undo()
+    assert _files(live, displaced) == before
+    assert _records(live) == ["before", "candidate"]
+    host.restore_recovery_snapshot(job)
+    _assert_restored(live, displaced)
+
+
+@FAILED_LOOKS
+@pytest.mark.parametrize("blocked", ["displaced", "prepared", "live"])
+def test_a_failed_look_does_not_decide_that_the_restore_was_published(
+    recovery, monkeypatch, failed_look, blocked, error
+):
+    host, job, live, displaced = recovery
+    prepared = displaced.with_name("restore.sqlite3")
+    displaced.hardlink_to(live)
+    if blocked == "prepared":
+        prepared.write_bytes(b"prepared")
+    monkeypatch.setattr(host, "_run", lambda *_, **__: pytest.fail("restored again"))
+    before = _files(live, displaced, prepared)
+    failed_look({"displaced": displaced, "prepared": prepared, "live": live}[blocked], error)
+    with pytest.raises(OSError, match="injected"):
+        host.restore_recovery_snapshot(job)
+    assert _files(live, displaced, prepared) == before
+
+
+class Interrupted(BaseException):
+    """The worker dies here."""
+
+
+def _interrupt(monkeypatch, step, *, after):
+    """Die at one of the changes that a restore makes; None counts them."""
+    count = [0]
+
+    def patched(real):
+        def change(*arguments, **options):
+            count[0] += 1
+            if count[0] == step and not after:
+                raise Interrupted
+            result = real(*arguments, **options)
+            if count[0] == step:
+                raise Interrupted
+            return result
+
+        return change
+
+    monkeypatch.setattr(host_module.os, "replace", patched(os.replace))
+    monkeypatch.setattr(host_module.os, "link", patched(os.link))
+    monkeypatch.setattr(host_module, "fsync_directory", patched(host_module.fsync_directory))
+    return count
+
+
+RESTORE_STEPS = 8  # -wal, -shm, the main file, two syncs, publish, two syncs
+
+
+def test_a_restore_has_the_steps_that_are_interrupted_below(recovery, monkeypatch):
+    host, job, live, displaced = recovery
+    count = _interrupt(monkeypatch, None, after=False)
+    host.restore_recovery_snapshot(job)
+    assert count == [RESTORE_STEPS]
+    _assert_restored(live, displaced)
+
+
+@pytest.mark.parametrize("after", [False, True], ids=["before", "after"])
+@pytest.mark.parametrize("step", range(1, RESTORE_STEPS + 1))
+def test_a_restore_interrupted_anywhere_is_finished(recovery, monkeypatch, step, after):
+    host, job, live, displaced = recovery
+    with monkeypatch.context() as patch:
+        _interrupt(patch, step, after=after)
+        with pytest.raises(Interrupted):
+            host.restore_recovery_snapshot(job)
+    host.restore_recovery_snapshot(job)
+    _assert_restored(live, displaced)
+    host.restore_recovery_snapshot(job)
+    _assert_restored(live, displaced)
+
+
+@pytest.mark.parametrize("step", [1, 2, 3, 4, 5])
+def test_a_database_written_to_during_the_recovery_is_refused(recovery, monkeypatch, step):
+    """Another program uses the live database after an interrupted restore."""
+    host, job, live, displaced = recovery
+    with monkeypatch.context() as patch:
+        _interrupt(patch, step, after=True)
+        with pytest.raises(Interrupted):
+            host.restore_recovery_snapshot(job)
+    outside = sqlite3.connect(live)
+    try:
+        outside.execute("PRAGMA wal_autocheckpoint = 0")
+        outside.execute("INSERT INTO records VALUES ('outside')")
+        outside.commit()
+        assert Path(f"{live}-wal").stat().st_size
+        before = _files(live, displaced)
+        with pytest.raises(ValueError, match="changed during recovery"):
+            host.restore_recovery_snapshot(job)
+        assert _files(live, displaced) == before
+        assert "outside" in _records(live)
+    finally:
+        outside.close()
+
+
+def test_another_main_file_in_place_of_the_live_one_is_refused(recovery):
+    host, job, live, displaced = recovery
+    displaced.with_name("restore.sqlite3").touch()
+    displaced.write_bytes(live.read_bytes())
+    before = _files(live, displaced)
+    with pytest.raises(ValueError, match="changed during recovery"):
+        host.restore_recovery_snapshot(job)
+    assert _files(live, displaced) == before
+
+
+@FAILED_LOOKS
+@pytest.mark.parametrize("blocked", ["alias", "saved"])
+def test_release_metadata_that_cannot_be_looked_at_is_kept(
+    configuration, failed_look, blocked, error
 ):
     settings, _, _ = configuration
     host = worker.Worker(settings, architecture=ARCH).host
-    folder = settings.state_dir / "job"
-    folder.mkdir()
-    files = {
-        "displaced": folder / "displaced.sqlite3",
-        "displaced-wal": folder / "displaced.sqlite3-wal",
-        "prepared": folder / "restore.sqlite3",
-        "live": settings.database,
-        "live-wal": Path(f"{settings.database}-wal"),
-    }
-    if blocked in ("displaced", "live"):
-        del files["prepared"]  # these two only decide something without it
-    for name, path in files.items():
-        path.write_text(name)
-    monkeypatch.setattr(host, "_run", lambda *_, **__: pytest.fail("restored again"))
-    failed_look(files[blocked], error)
+    candidate = host.releases / "candidate"
+    candidate.mkdir()
+    alias = settings.install_root / "REVISION"
+    saved = host.current_release() / "REVISION"
+    alias.write_text("alias")
+    if blocked == "saved":
+        saved.write_text("saved")
+    failed_look(alias if blocked == "alias" else saved, error)
     with pytest.raises(OSError, match="injected"):
-        host.restore_recovery_snapshot({"job_id": "job", "snapshot_digest": "0" * 64})
-    assert {name: path.read_text() for name, path in files.items()} == {
-        name: name for name in files
-    }
+        host.prepare_release_metadata(
+            {"previous_release": host.current_release(), "candidate": candidate}
+        )
+    with pytest.raises(OSError):
+        os.readlink(alias)
+    assert alias.read_text() == "alias"
+    if blocked == "saved":
+        assert saved.read_text() == "saved"
 
 
 @FAILED_LOOKS

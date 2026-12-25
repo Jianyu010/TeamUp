@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 from teamup_server import private_paths
 
-from scripts.ops import snapshot_sqlite
+from scripts.ops import check_windows_migration, snapshot_sqlite
 from tests._env import PROCESS_START_TIMEOUT, minimal_env
 
 SCRIPT = Path(__file__).resolve().parents[3] / "scripts/ops/snapshot_sqlite.py"
@@ -391,31 +391,84 @@ def test_windows_reports_a_copy_it_cannot_confirm_as_removed(
     assert not (tmp_path / "snapshot.sqlite3").exists()
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows ACL")
-def test_a_source_that_windows_really_refuses_to_look_at_is_not_absent(tmp_path):
-    folder = private_paths.create_private_directory(tmp_path / "hidden")
-    source = make_source(folder)
-    account = f"*{private_paths._current_sid_string()}"
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows error numbers")
+@pytest.mark.parametrize("cause", ["invalid name", "link loop"])
+def test_a_look_that_windows_really_fails_does_not_mean_absent(tmp_path, cause):
+    """A real failure, which lexists reads as "no" too.
 
-    def icacls(path, *arguments):
-        subprocess.run(
-            ["icacls", str(path), *arguments],
-            check=True, capture_output=True, env=minimal_env(),
-        )
+    Denying access to an existing file is not one: an elevated account with the
+    backup privilege enabled, as on the CI runner, can look at it anyway.
+    """
+    if cause == "invalid name":
+        source = tmp_path / "live|.db"
+    else:
+        loop = tmp_path / "loop"
+        loop.symlink_to(loop, target_is_directory=True)
+        source = loop / "live.db"
+    with pytest.raises(OSError) as look:
+        os.lstat(source)
+    assert look.value.winerror not in (None, 2, 3)
+    assert not os.path.lexists(source)
+    before = list(tmp_path.iterdir())
+    with pytest.raises(ValueError, match="^private_path_type$"):
+        snapshot_sqlite.snapshot_database(source, tmp_path / "snapshot.sqlite3")
+    assert list(tmp_path.iterdir()) == before
 
-    # Windows answers from the folder's list when the file refuses, so deny both.
-    icacls(source, "/deny", f"{account}:(RA)")
-    try:
-        icacls(folder, "/deny", f"{account}:(RD)")
+
+def answers(path, *looks) -> list:
+    """What each look says about a name: absent, present or no answer."""
+    found = []
+    for absent in looks:
         try:
-            assert not os.path.lexists(source)
-            with pytest.raises(OSError) as look:
-                os.lstat(source)
-            assert look.value.winerror == 5
-            with pytest.raises(ValueError, match="^private_path_type$"):
-                snapshot_sqlite.snapshot_database(source, tmp_path / "snapshot.sqlite3")
-        finally:
-            icacls(folder, "/remove:d", account)
-    finally:
-        icacls(source, "/remove:d", account)
-    assert list(tmp_path.iterdir()) == [folder]
+            found.append("absent" if absent(path) else "present")
+        except (OSError, private_paths.PrivatePathError):
+            found.append("no answer")
+    return found
+
+
+RULE = private_paths.name_is_absent
+
+
+def posix_rule(path):
+    return snapshot_sqlite.entry_mode(path) is None
+
+
+def migration_rule(path):
+    return check_windows_migration._size(path) is None
+
+
+@pytest.mark.parametrize("name,answer", [
+    ("missing", "absent"), ("missing/file", "absent"), ("file", "present"),
+    ("empty", "present"), ("folder", "present"), ("link", "present"),
+])
+def test_the_three_looks_agree_on_real_files(tmp_path, name, answer):
+    (tmp_path / "file").write_bytes(b"content")
+    (tmp_path / "empty").touch()
+    (tmp_path / "folder").mkdir()
+    (tmp_path / "link").symlink_to(tmp_path / "file")
+    assert answers(tmp_path / name, RULE, posix_rule, migration_rule) == [answer] * 3
+
+
+def test_the_three_looks_never_call_a_broken_link_absent(tmp_path):
+    (tmp_path / "dangling").symlink_to(tmp_path / "missing")
+    (tmp_path / "loop").symlink_to(tmp_path / "loop")
+    for name in ("dangling", "loop"):
+        # The migration check needs the size, and a broken link has none.
+        assert answers(tmp_path / name, RULE, posix_rule, migration_rule) == [
+            "present", "present", "no answer",
+        ]
+
+
+@pytest.mark.parametrize("error,answer", [
+    (2, "absent"), (3, "absent"), *((error, "no answer") for error in (
+        "EACCES", "EIO", "ELOOP", "ENAMETOOLONG", *WINDOWS_ERRORS, 67, 123, 161, 1921,
+    )),
+])
+def test_the_three_looks_agree_on_a_failed_look(tmp_path, failed_look, error, answer):
+    path = tmp_path / "file"
+    path.write_bytes(b"content")
+    failed_look(path, error)
+    assert answers(path, RULE, migration_rule) == [answer] * 2
+    # entry_mode only runs on POSIX, which has no Windows numbers.
+    if isinstance(error, str):
+        assert answers(path, posix_rule) == [answer]

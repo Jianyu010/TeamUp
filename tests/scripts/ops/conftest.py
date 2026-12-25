@@ -25,8 +25,8 @@ def _look_error(error):
         return OSError(getattr(errno, error), "injected")
     if sys.platform == "win32":
         return OSError(0, "injected", None, error)
-    # Python raises FileNotFoundError for 53 as well as for 2 and 3.
-    failure = OSError(errno.ENOENT if error in (2, 3, 53) else errno.EINVAL, "injected")
+    # Python raises FileNotFoundError for 53, 67 and 161 as well as for 2 and 3.
+    failure = OSError(errno.ENOENT if error in (2, 3, 53, 67, 161) else errno.EINVAL, "injected")
     failure.winerror = error
     return failure
 

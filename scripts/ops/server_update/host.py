@@ -480,14 +480,25 @@ class Host:
                 ],
                 code="snapshot_failed",
             )
+        # Every look comes before the first move, so that a refusal leaves the live
+        # database and its sidecars together (#844).
+        moves = []
         for suffix in ("-wal", "-shm", "-journal", ""):
             source = Path(f"{database}{suffix}")
             target = Path(f"{displaced}{suffix}")
-            if entry_mode(source) is not None and entry_mode(target) is None:
-                if suffix:
-                    os.replace(source, target)
-                else:
-                    os.link(source, target)
+            if entry_mode(source) is None:
+                continue
+            if entry_mode(target) is None:
+                moves.append((os.replace if suffix else os.link, source, target))
+            elif suffix or not os.path.samestat(source.lstat(), target.lstat()):
+                # An interrupted attempt leaves only the main file under both names.
+                LOGGER.error(
+                    "Live database%s exists although an earlier attempt displaced one",
+                    suffix,
+                )
+                raise ValueError("live database changed during recovery")
+        for move, source, target in moves:
+            move(source, target)
         fsync_directory(job_dir)
         fsync_directory(database.parent)
         os.replace(restore, database)
@@ -501,11 +512,16 @@ class Host:
         for name in ("REVISION", "previous-release"):
             alias = self.config.install_root / name
             target = Path("current") / name
-            if alias.is_symlink() and alias.readlink() == target:
+            if stat.S_ISLNK(entry_mode(alias) or 0) and alias.readlink() == target:
                 continue
             saved = previous / name
-            if alias.is_file() and not saved.exists():
-                _write_text(saved, alias.read_text())
+            if entry_mode(saved) is None:
+                try:
+                    content = alias.read_text()
+                except FileNotFoundError:
+                    pass
+                else:
+                    _write_text(saved, content)
             _publish_symlink(alias, target)
 
 
