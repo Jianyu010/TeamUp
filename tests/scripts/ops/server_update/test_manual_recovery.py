@@ -86,7 +86,11 @@ class Site:
         worker.jobs.save(self.job)
         worker.host.switch(self.candidate.resolve())
         self.open, self.lines = [], []
-        (self._crash_with_wal if mode == "wal" else self._crash_with_journal)()
+        {
+            "wal": self._crash_with_wal,
+            "journal": self._crash_with_journal,
+            "closed": self._close_cleanly,
+        }[mode]()
         self.mode = mode
 
     def _keep_as_after_a_crash(self, connection):
@@ -107,6 +111,11 @@ class Site:
         connection.execute("INSERT INTO records VALUES ('candidate')")
         connection.commit()
         self._keep_as_after_a_crash(connection)
+
+    def _close_cleanly(self):
+        with closing(sqlite3.connect(self.live)) as connection, connection:
+            connection.execute("PRAGMA journal_mode = WAL")
+            connection.execute("INSERT INTO records VALUES ('candidate')")
 
     def _crash_with_journal(self):
         """The main file has pages of an unfinished transaction; the journal undoes them."""
@@ -430,6 +439,36 @@ def test_a_second_foreign_set_gets_an_unused_name(tmp_path, monkeypatch, failed_
     assert _records(site.displaced) == ["before", "candidate"]
     for connection in site.open:
         connection.close()
+
+
+def test_the_writes_of_a_candidate_that_closed_cleanly(every_case, monkeypatch, failed_look):
+    """No sidecar shows whose set it is, so the main files decide."""
+
+    def check(folder, state):
+        site = Site(folder, "closed")
+        _fail_the_recovery(site, monkeypatch, failed_look, state)
+        if state == "published":
+            site.write_as_another_program()
+        before = site.files()
+        if state == "published":
+            assert _records(site.displaced) == ["before", "candidate"]
+            with pytest.raises(ValueError, match="used after the restore"):
+                site.recover()
+            assert site.files() == before
+        else:
+            site.recover(apply=False)
+            holder = site.displaced if state == "replaced" else site.live
+            assert f"writes are in: {holder}" in "\n".join(site.lines)
+            assert "candidate" in _records(holder)
+            site.recover()
+            assert _records(site.live) == ["before"]
+            assert _records(site.displaced) == [
+                "before", "candidate", *(["outside"] if state == "refused" else []),
+            ]
+        for connection in site.open:
+            connection.close()
+
+    every_case(check, count=5, state=("failed link", "failed replace", *WRITTEN_BY_ANOTHER[::2], "published"))
 
 
 def test_a_backup_of_the_restored_database_does_not_count_as_use(
