@@ -6,7 +6,10 @@ from teamup_core.reconciliation_ledger import (
     LedgerEntry,
     ReconciliationLedger,
     ReconciliationLedgerError,
+    UnterminatedLine,
     load_and_verify_ledger,
+    remove_unterminated_line,
+    unterminated_line,
 )
 
 __all__ = [
@@ -15,5 +18,8 @@ __all__ = [
     "LedgerEntry",
     "ReconciliationLedger",
     "ReconciliationLedgerError",
+    "UnterminatedLine",
     "load_and_verify_ledger",
+    "remove_unterminated_line",
+    "unterminated_line",
 ]
