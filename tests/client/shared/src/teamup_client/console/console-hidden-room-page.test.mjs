@@ -524,3 +524,18 @@ test("a lost connection still leaves a creation under way unconfirmed", async (t
   assert.match(page.get("hidden-room-status").textContent, /could not confirm the result. Create it again/);
   assert.notEqual(page.state.room, FOUND);
 });
+
+test("a refused room read still discards the answer of another read under way", async (t) => {
+  const page = await openConsole(t);
+  await page.open(HIDDEN, "visible-to");
+  assert.match(page.get("visible-to-list").textContent, /dana/);
+  const [list, chat] = [later(), later()];
+  page.server.planned = {"/api/room-visible-to": list.promise, "/api/room": chat.promise};
+  void page.refresh();
+  await settle();
+  chat.answer({state: "board_ack_required"});
+  await settle();
+  list.answer({state: "ready", accounts: [{username: "zoe", source: "grant", fenced: false}]});
+  await settle();
+  assert.doesNotMatch(page.get("visible-to-list").textContent, /zoe/);
+});
