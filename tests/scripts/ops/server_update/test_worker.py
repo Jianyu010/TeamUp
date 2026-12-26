@@ -27,6 +27,7 @@ PREVIOUS_VERSION = "1.2.3.dev3"
 COMMIT = "a" * 40
 ARCH = "arm64"
 PYTHON = "3.12"
+NO_LEDGER = {"path": None, "found": False}
 WHEEL = f"teamup_server-{VERSION}-py3-none-any.whl"
 
 
@@ -257,6 +258,8 @@ def test_jobs_verify_live_version_or_restore_previous_release(
     def finish(job, outcome):
         events.append(outcome)
 
+    monkeypatch.setattr(service.host, "find_ledger", lambda _: NO_LEDGER)
+    monkeypatch.setattr(service.host, "candidate_ledgers", set)
     monkeypatch.setattr(service.host, "stage", stage)
     monkeypatch.setattr(service.host, "stop", stop)
     monkeypatch.setattr(service.host, "start", start)
@@ -315,6 +318,7 @@ def test_reconciles_worker_restart_after_database_is_displaced(
         "observed_version": None,
         "failure": "health_failed",
         "asset": entry,
+        "ledger": NO_LEDGER,
     }
     job["snapshot_digest"] = service.host.take_recovery_snapshot(job)
     service.host.switch(candidate)
@@ -430,6 +434,7 @@ def _planned_job(service, settings, entry):
         "observed_version": PREVIOUS_VERSION,
         "failure": None,
         "asset": entry,
+        "ledger": NO_LEDGER,
     }
 
 
@@ -953,7 +958,7 @@ def _recovery(folder):
     """A candidate's database with real writes in its WAL, and the job to undo it."""
     settings, _, _ = _configuration(folder)
     host = worker.Worker(settings, architecture=ARCH).host
-    job = {"job_id": "job"}
+    job = {"job_id": "job", "ledger": NO_LEDGER}
     job["snapshot_digest"] = host.take_recovery_snapshot(job)
     crashed = settings.database.with_name("crashed.db")
     writer = sqlite3.connect(settings.database)

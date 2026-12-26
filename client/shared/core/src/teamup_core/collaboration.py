@@ -3534,6 +3534,7 @@ class Collaboration:
         actor: str | None = None,
         subject: str | None = None,
         detail: Mapping[str, object] | None = None,
+        at: str | None = None,
     ) -> int:
         """Append one admin-only room log entry in the caller's transaction.
 
@@ -3546,7 +3547,7 @@ class Collaboration:
             VALUES (?, ?, ?, ?, ?, ?) RETURNING log_id
             """,
             (
-                room_id, self._now(), kind, actor, subject,
+                room_id, at or self._now(), kind, actor, subject,
                 json.dumps(dict(detail or {}), ensure_ascii=False, separators=(",", ":")),
             ),
         ).fetchone()
@@ -9992,6 +9993,8 @@ class Collaboration:
             "DELETE FROM room_members WHERE room_id = ? AND member_id = ?",
             (room_id, member_id),
         )
+        # The ledger and the room log get the same time. On a restore it shows that the
+        # snapshot holds this very removal (server-backup.md#which-removals-a-restore-replays).
         revoked_at = _rfc3339(self._now_datetime())
         self._record_ledger(
             "membership_revoked",
@@ -10024,7 +10027,7 @@ class Collaboration:
         _liveness.forget_membership(connection, room_id, member_id)
         self._log_room_event(
             connection, room_id, "member_left", actor=actor, subject=member_id,
-            detail={"membership_id": existing["membership_id"], "reason": reason},
+            detail={"membership_id": existing["membership_id"], "reason": reason}, at=revoked_at,
         )
         if not notify:
             return None
@@ -11757,6 +11760,65 @@ class Collaboration:
         ).fetchone() is not None
 
     @staticmethod
+    def _undone_removals(connection: sqlite3.Connection, entries: list[LedgerEntry]) -> set[int]:
+        """The recorded removals that this snapshot proves to be older than its memberships.
+
+        Only a value that the ledger and the database both wrote for one act is proof.
+        That the snapshot knows some ending of the membership is not: when an older backup
+        was served in between, the entry can stem from another history.
+        See docs/modules/server-backup.md#which-removals-a-restore-replays.
+        """
+        by_digest = {entry.digest: entry.seq for entry in entries}
+        reconciled = max((
+            by_digest.get(row["ledger_digest"], 0)
+            for row in connection.execute("SELECT ledger_digest FROM reconciliation_attestations")
+        ), default=0)
+        endings = {
+            (row["membership_id"], row["at"]) for row in connection.execute(
+                """
+                SELECT json_extract(detail, '$.membership_id') AS membership_id, at FROM room_log
+                WHERE kind = 'member_left' AND membership_id IS NOT NULL
+                """
+            )
+        }
+        accepted: dict[tuple[object, object], int] = {}
+        for entry in entries:
+            if entry.kind == "invitation_finalized" and entry.payload.get("status") == "accepted":
+                act = (entry.payload.get("invitation_id"), entry.payload.get("resolved_at"))
+                accepted.setdefault(act, entry.seq)
+        # When each member was let in by invitation: the ledger entry, and the invitation's age.
+        admitted: dict[tuple[object, object], list[tuple[int, int]]] = {}
+        for row in connection.execute(
+            """
+            SELECT invitation_id, resolved_at, room_id, invitee_member_id, created_at
+            FROM room_invitations WHERE status = 'accepted'
+            """
+        ):
+            seq = accepted.get((row["invitation_id"], row["resolved_at"]))
+            issued = _expiry_micros(row["created_at"])
+            if seq is not None and issued is not None:
+                admitted.setdefault((row["room_id"], row["invitee_member_id"]), []).append((seq, issued))
+        undone = set()
+        for entry in entries:
+            if entry.kind != "membership_revoked":
+                continue
+            payload = entry.payload
+            revoked_us = _expiry_micros(payload.get("revoked_at"))
+            if (
+                entry.seq <= reconciled
+                or (payload.get("membership_id"), payload.get("revoked_at")) in endings
+                # Let in again later, which the ledger's order shows. That the invitation is
+                # from after the removal rests on the clock: if it was set back in between,
+                # an older invitation, accepted again on an unreconciled backup, passes too.
+                or revoked_us is not None and any(
+                    seq > entry.seq and issued > revoked_us
+                    for seq, issued in admitted.get((payload["room_id"], payload["member_id"]), ())
+                )
+            ):
+                undone.add(entry.seq)
+        return undone
+
+    @staticmethod
     def _operator_hidden_mark(connection: sqlite3.Connection, room_id: str) -> dict:
         """Operators keep seeing hidden rooms; every such surface says the room is hidden."""
         return {"visible_to_enabled": True} if _visible_to_enabled(connection, room_id) else {}
@@ -11858,6 +11920,7 @@ class Collaboration:
         applied_closures = 0
         applied_account_disables = 0
         applied_membership_revocations = 0
+        members_to_check: list[dict[str, str]] = []
         applied_invitation_decisions = 0
         applied_credential_revocations = 0
         if not self._ensure_delete_indexes():
@@ -11899,6 +11962,11 @@ class Collaboration:
             # A backup cannot prove a share has not already been spent or revoked.
             connection.execute("UPDATE room_shares SET revoked = 1 WHERE claimed_by IS NULL")
             notified_reconcile: set[str] = set()
+            undone_removals = self._undone_removals(connection, entries)
+            revoked_memberships = {
+                entry.payload.get("membership_id")
+                for entry in entries if entry.kind == "membership_revoked"
+            }
             for entry in entries:
                 payload = entry.payload
                 if entry.kind == "private_room_closed":
@@ -11955,6 +12023,20 @@ class Collaboration:
                 elif entry.kind == "membership_revoked":
                     rid = str(payload["room_id"])
                     mid = str(payload["member_id"])
+                    ended = payload.get("membership_id")
+                    held = connection.execute(
+                        "SELECT membership_id FROM room_members WHERE room_id = ? AND member_id = ?",
+                        (rid, mid),
+                    ).fetchone()
+                    if held is None:
+                        continue
+                    if held["membership_id"] != ended:
+                        # The member rejoined. Without proof that this came after the removal,
+                        # the removal is applied and the operator is told. A membership with
+                        # an entry of its own is left to that entry.
+                        if entry.seq in undone_removals or held["membership_id"] in revoked_memberships:
+                            continue
+                        members_to_check.append({"room_id": rid, "member_id": mid})
                     cur = connection.execute(
                         "DELETE FROM room_members WHERE room_id = ? AND member_id = ?",
                         (rid, mid),
@@ -12126,6 +12208,7 @@ class Collaboration:
             "applied_private_closures": applied_closures,
             "applied_account_disables": applied_account_disables,
             "applied_membership_revocations": applied_membership_revocations,
+            "members_to_check": members_to_check,
             "applied_invitation_decisions": applied_invitation_decisions,
             "applied_credential_revocations": applied_credential_revocations,
             "applied_visibility_revocations": applied_visibility_revocations,
