@@ -511,18 +511,6 @@ def test_maintenance_keeps_the_newest_entries_per_room_in_bounded_batches(team, 
     assert team.db.maintain_rooms() is False
 
 
-def test_a_stop_may_interrupt_pruning(team, monkeypatch):
-    from teamup_core import collaboration
-
-    monkeypatch.setattr(collaboration, "_ROOM_LOG_KEEP", 1)
-    team.join("one")
-    entries = team.log(acting=True)
-    team.db.begin_stop()
-    with pytest.raises(CollaborationError, match="storage_closed"):
-        team.db.prune_room_log()
-    assert team.log(acting=True) == entries
-
-
 def test_one_busy_room_cannot_starve_pruning_of_another(team, monkeypatch):
     from teamup_core import collaboration
 

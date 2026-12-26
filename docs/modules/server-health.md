@@ -15,7 +15,7 @@ Maintenance pass maintain_rooms is still running after 20 s; write turn _purge_e
 Maintenance pass maintain_rooms finished after 27 s
 ```
 
-While a pass runs, the line also names the [write turn](#slow-write-turns) that is running at that moment, or says `no write turn is running`. If the turn cannot be read, it says `write turn unknown`, and the reports continue. That turn can belong to a request the pass is waiting for, so it can be older than the pass.
+While a pass runs, the line also names the [write turn](#slow-write-turns) that is running at that moment, or says `no write turn is running`. That turn can belong to a request the pass is waiting for, so it can be older than the pass.
 
 `finished` means only that the pass returned, not that its sweeps succeeded: a pass goes on when one of its sweeps fails. `failed` means that the pass itself ended with an error. Errors of sweeps and of passes are logged separately, with their tracebacks.
 
@@ -40,64 +40,19 @@ A turn that took 10 seconds or longer, the time after which the Client gives up 
 Write turn _purge_expired_private_rooms took 27 s
 ```
 
-A turn that never ends has no such line. The maintenance report above names it while it runs, except for the work at startup (`_initialize`): maintenance has not started then, so a Server that is stuck there logs nothing. An idle Server starts a pass every 15 seconds and each pass needs a write turn, so a stuck turn is normally reported within about half a minute, even if it belongs to a request.
+A turn that never ends has no such line. The maintenance report above names it while it runs. An idle Server starts a pass every 15 seconds and each pass needs a write turn, so a stuck turn is normally reported within about half a minute, even if it belongs to a request.
 
 `Collaboration.write_turn()` is the public interface behind that report. It returns the name of the current turn and the seconds it has been running, or `None` when no turn is running. It never waits, neither for the write turn nor for any other lock, so it answers while the turn is stuck. The answer is a snapshot: the turn may have ended when the caller reads it.
 
 Rules:
 
-- The name is the name of the method of Collaboration that asked for the turn, taken from the code. For room commands sent through the common command route it is `submit_room_command`, whatever the command. For the work at startup it is `_initialize`. If the name cannot be found out, it is `unknown`. A write never fails because of its name.
+- The name is the name of the method of Collaboration that asked for the turn, taken from the code. For room commands sent through the common command route it is `submit_room_command`, whatever the command. For the work at startup it is `_initialize`.
 - The line and the interface contain only that name and a time. They never contain room names, member names, IDs, parameters or message text.
 - The limit of 10 seconds is fixed and has no setting. Times come from a monotonic clock.
 - The line is written after the turn has been handed on, so logging never holds up another write. A log handler that raises an error loses the line and does not change the result of the write. A log handler that blocks holds up the request that was slow, and a stop that waits for it.
 - Only this Server process's own turns are named. When another process holds the database, the waiting write has the turn and is the one named.
 
-## Limits on waiting
-
-One slow write must not collect requests without end. Tracked in [#829](https://github.com/Jianyu010/TeamUp/issues/829).
-
-**The write turn.** Writes get their turn in the order in which they asked for it. A write waits at most 4 seconds. If it does not get its turn by then, it is refused with `unavailable` and changes nothing: neither the database nor the reconciliation ledger was touched. Collaboration enforces this for every caller. The sweeps of a maintenance pass are the exception to the limit, not to the order. They wait as long as it takes, because giving up would only log errors, and the report above already names the turn they wait for.
-
-A sign-in or password change that is refused this way does not count as a failed attempt ([account login](account-login-v1.md)). Only a password that was checked and found wrong does.
-
-**Request slots.** The Gateway works on at most 38 requests at once, not counting those that need no slot. A request holds its slot from the time its body has arrived until its response starts, so an event stream holds one only while it opens. Of a body that no route reads in full, because the path or method is unknown or the request is a `GET`, the Gateway keeps only the start.
-
-| Requests | Slots | Of these at most for writes, and at most for reads | Queue, for writes and for reads each |
-| --- | --- | --- | --- |
-| Signed in | 30 | 22 | 200 |
-| Sign-in and enrollment | 4 | 4 | 100 |
-| All others | 4 | 3 | 100 |
-
-- **Signed in** means that the bearer credential belongs to a member who is not retired or to an account session that is still valid, on any route.
-- **Sign-in and enrollment** are `POST /v1/auth/login`, and `POST /v1/members` with an enrollment key or an unknown credential.
-- **All others** have no credential, an unknown, expired or displaced one, or an enrollment key, and use any other route.
-- Each group has slots of its own. So however many requests with bad credentials arrive, they take no place from signed-in requests, nor from people who sign in.
-- The version (`GET /v1/version`) and the Console's own files need no slot and are never refused, except during a stop. They use neither the database nor password checks.
-- **Too many sign-ins or enrollments at once** can still shut out each other. The surplus gets 503, and a person who signs in with the app then reads "TeamUp could not complete sign-in. Check the Server connection and try again." Trying again after a few seconds is right, and does not count as a failed attempt. The [limits on password checks](account-login-v1.md) apply as before: too many of those give 429 and "Too many sign-in attempts. Try again later."
-- Finding out whether a credential is signed in costs a read, so the Gateway does it only when it matters. While its route's group (sign-in and enrollment, or all others) has a free slot, a request takes that without being asked. Once none is free, the Gateway asks Collaboration about the credential, on a thread of its own and for all such requests together, and remembers a positive answer for 30 seconds. A signed-in request therefore never waits behind the other groups. This only chooses the slot. Every request is still authorized as before, so a credential revoked a moment ago gains nothing from it.
-- Requests that may need a write turn and requests that only read are counted apart, so some slots always remain for the other kind. A stuck write can therefore turn away writes, never reads.
-- `GET` requests only read, except those that record something: reading the current Board (`GET /v1/rooms/{room_id}/board`), the operator's transcript and the operator's log. Every other method counts as a write.
-- A request that finds no slot waits in its queue, in order of arrival. The check of its credential and this wait together take at most 4 seconds. A request that finds the queue full, or waits too long, is refused. It never reaches a handler.
-- Together with the wait for the write turn this stays below the 10 seconds after which the Client gives up, so an answer still finds its caller, and a write that nobody waits for any more is not carried out later.
-
-**The answer** is HTTP 503 `unavailable` with `Retry-After`. What a Client may conclude from it is in [Client-Server v1](client-server-v1.md#a-busy-or-stopping-server-829).
-
-## Stopping
-
-When the Server is told to stop:
-
-1. Requests that wait for a slot or for the write turn are answered with 503 at once, as are requests that still arrive on open connections. This includes requests whose credential is being checked and requests whose body has not fully arrived. The rest of such a body is thrown away for up to 1 second, so that the sender can read the answer before the connection closes. A write whose turn comes in that same moment is still carried out and answered as usual.
-2. Maintenance starts no further sweep. A running purge batch, the building of a purge index and the pruning of the room log are interrupted. The interrupted transaction is rolled back, and the next pass after the restart takes the work up again, because each of them starts from what it finds in the database. No other sweep is interrupted, because closing a room, for example, writes to the reconciliation ledger before it commits. Those are short, and the stop waits for them as before.
-3. Requests that are being worked on have 5 seconds to finish. After that they are cancelled and answered with 503 without `Retry-After`, because their write may still be applied.
-
-The stop logs one line for all of these requests, without a traceback, and only if there were any:
-
-```text
-The stop turned away 194 waiting requests and cancelled 1 running request
-```
-
-A write that is stuck inside its turn cannot be interrupted if it belongs to a request. The storage then closes only when the write ends, and the stop waits up to 30 seconds for that, as before.
-
 ## Planned, not implemented
 
+- Limits on waiting requests, and a shorter stop ([#829](https://github.com/Jianyu010/TeamUp/issues/829)).
 - A health check route ([#827](https://github.com/Jianyu010/TeamUp/issues/827)).

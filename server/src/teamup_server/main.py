@@ -181,7 +181,6 @@ def _compose(
                 async with gateway_lifespan(app):
                     yield
         finally:
-            gateway.stopped()  # Before the storage, which can take long to close.
             # The release itself has no limit, so a hang must not hang the stop.
             # Close in a daemon thread and wait a fixed time for it; the exit
             # code then comes from the core's public storage_released().
@@ -220,7 +219,7 @@ class _Server(uvicorn.Server):
                 raise SystemExit(_STORAGE_NOT_RELEASED)
 
     async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
-        self._gateway.stop()
+        self._gateway.stop_streams()
         await super().shutdown(sockets=sockets)
 
 

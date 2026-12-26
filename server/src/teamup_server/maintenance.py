@@ -29,13 +29,10 @@ def _warn(message: str, *args: object) -> None:
 def _during(write_turn: WriteTurn | None) -> str:
     if write_turn is None:
         return ""
-    try:
-        turn = write_turn()
-        if turn is None:
-            return "; no write turn is running"
-        return f"; write turn {turn[0]} has been running for {int(turn[1])} s"
-    except Exception:  # noqa: BLE001 - whatever it is, the watcher must go on
-        return "; write turn unknown"
+    turn = write_turn()
+    if turn is None:
+        return "; no write turn is running"
+    return f"; write turn {turn[0]} has been running for {int(turn[1])} s"
 
 
 def _watch(

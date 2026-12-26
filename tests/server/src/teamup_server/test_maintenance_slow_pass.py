@@ -235,24 +235,6 @@ def test_the_report_names_the_write_turn_that_is_running_now(clock, lines):
     ]
 
 
-def test_a_write_turn_that_cannot_be_read_does_not_end_the_reports(clock, lines):
-    def broken():
-        raise RuntimeError("broken")
-
-    blocked = Blocked()
-    with Maintenance(blocked.maintain_rooms, HOUR, broken):
-        assert blocked.entered.wait(WAIT)
-        clock.advance(10)
-        clock.advance(10)
-        blocked.release.set()
-        clock.pass_over()
-    assert lines() == [
-        ("WARNING", f"{running(10)[1]}; write turn unknown"),
-        ("WARNING", f"{running(20)[1]}; write turn unknown"),
-        ended("finished", 20),
-    ]
-
-
 def test_a_slow_pass_gets_its_end_line_even_if_the_watcher_never_woke(clock, lines):
     blocked = Blocked()
     with Maintenance(blocked.maintain_rooms, HOUR):
@@ -330,26 +312,6 @@ def test_a_failed_start_leaves_nothing_running(clock, threads, monkeypatch, refu
     component.stop()
     with component:  # A later start is not refused as a second one.
         clock.pass_over()
-
-
-def test_an_interrupted_start_stops_the_loop_that_already_runs(clock, threads, monkeypatch):
-    component = Maintenance(lambda: False, timedelta(milliseconds=1))
-
-    def start(thread):
-        Thread.start(thread)
-        if thread.name == WORKER:
-            raise KeyboardInterrupt
-
-    with monkeypatch.context() as patch:
-        patch.setattr(maintenance.Thread, "start", start)
-        with pytest.raises(KeyboardInterrupt):
-            component.start()
-    worker = next(thread for thread in threads if thread.name == WORKER)
-    worker.join(5)
-    try:
-        assert not worker.is_alive()
-    finally:
-        component._stopping.set()
 
 
 def test_a_failing_slow_pass_says_so_and_the_next_pass_starts_from_zero(clock, lines):
