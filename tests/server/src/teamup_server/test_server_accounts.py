@@ -1,4 +1,5 @@
 import errno
+import json
 import os
 import sqlite3
 import subprocess
@@ -554,3 +555,83 @@ def test_change_password(tmp_path):
         assert login(client, "alice", PASSWORD).status_code == 401
         assert login_token(client, "alice", NEW_PASSWORD)
         assert login_token(client, "bob", PASSWORD)
+
+
+def _kinds(ledger):
+    return [json.loads(line)["kind"] for line in ledger.read_text().splitlines()]
+
+
+def _accounts(db_path, *args):
+    result = subprocess.run(
+        account_command(db_path, *args),
+        env=server_env(), capture_output=True, check=False, text=True, timeout=PROCESS_START_TIMEOUT,
+    )
+    return result.returncode, " ".join(result.stderr.split())
+
+
+def _usernames(db_path):
+    return [account["username"] for account in collaboration.Collaboration(db_path, {}).list_accounts()]
+
+
+def test_an_account_disabled_offline_stays_disabled_after_a_restore(tmp_path):
+    db, backup, ledger = tmp_path / "teamup.db", tmp_path / "backup.db", tmp_path / "ledger.jsonl"
+    owner = collaboration.Collaboration(db, {})
+    for name in ("alice", "bobby"):
+        owner.create_account(name, PASSWORD)
+    with closing(sqlite3.connect(db)) as source, closing(sqlite3.connect(backup)) as target:
+        source.backup(target)
+    ledger.touch()
+
+    assert _accounts(db, "--ledger", str(ledger), "disable", "alice") == (0, "")
+    assert _usernames(db) == ["bobby"]
+    assert _kinds(ledger) == ["account_disabled"]
+
+    restored = collaboration.Collaboration(backup, {})
+    restored.reconcile_restored_database(ledger_path=ledger, require_ledger=True)
+    assert _usernames(backup) == ["bobby"]
+
+    # The reconciled database shows that a ledger is kept, so the option is now required.
+    code, message = _accounts(backup, "disable", "bobby")
+    assert code == 2 and "uses a reconciliation ledger. Nothing was changed" in message
+    assert _usernames(backup) == ["bobby"]
+
+
+def test_disabling_offline_without_a_ledger_warns(tmp_path):
+    db = tmp_path / "teamup.db"
+    collaboration.Collaboration(db, {}).create_account("alice", PASSWORD)
+    code, message = _accounts(db, "disable", "alice")
+    assert code == 0 and message.startswith("Warning: this command wrote nothing to a reconciliation ledger")
+    assert _usernames(db) == []
+
+
+def test_a_ledger_that_would_not_record_the_command_is_refused(tmp_path):
+    db, ledger = tmp_path / "teamup.db", tmp_path / "ledger.jsonl"
+    collaboration.Collaboration(db, {}).create_account("alice", PASSWORD)
+    code, message = _accounts(db, "--ledger", str(ledger), "disable", "alice")
+    assert code == 2 and "is not an existing file. Nothing was changed" in message
+    assert not ledger.exists()
+    ledger.touch()
+    code, message = _accounts(db, "--ledger", str(ledger), "revoke-console", "alice")
+    assert code == 2 and "--ledger applies only to disable" in message
+    assert _usernames(db) == ["alice"]
+
+
+def test_an_account_stays_enabled_if_the_ledger_cannot_be_written(tmp_path, monkeypatch):
+    from teamup_core import reconciliation_ledger
+    from teamup_server import account_cli
+
+    db, ledger = tmp_path / "teamup.db", tmp_path / "ledger.jsonl"
+    ledger.touch()
+    owner = collaboration.Collaboration(db, {}, reconciliation_ledger_path=ledger)
+    owner.create_account("alice", PASSWORD)
+
+    def full(fd, data):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(reconciliation_ledger, "_write_all", full)
+    args = account_cli.parser().parse_args(
+        ["--db", str(db), "--ledger", str(ledger), "disable", "alice"]
+    )
+    with pytest.raises(ValueError, match="No space left on device.*was not disabled"):
+        account_cli.run(args, owner)
+    assert _usernames(db) == ["alice"]

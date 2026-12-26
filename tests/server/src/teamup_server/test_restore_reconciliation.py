@@ -6,6 +6,7 @@ import json
 import shutil
 import sqlite3
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from pathlib import Path
 from secrets import token_urlsafe
 
@@ -262,3 +263,28 @@ def test_restore_uses_trusted_pool_at_closure(tmp_path: Path) -> None:
         restored.revive_private_room(alice, room, lead["member_id"])
     assert error.value.code == "forbidden"
     assert restored.revive_private_room(bob, room, successor["member_id"])["successor_room_id"]
+
+
+def test_a_ledger_with_a_kind_this_release_does_not_know_is_refused(tmp_path: Path) -> None:
+    """Nothing ever wrote credential_revoked, and its replay crashed (#893)."""
+    database, ledger = tmp_path / "teamup.db", tmp_path / "ledger.jsonl"
+    core = Collaboration(database, {})
+    with sqlite3.connect(database) as connection:
+        ((deployment,),) = connection.execute("SELECT deployment_id FROM deployment_identity").fetchall()
+    record = {
+        "schema": 1, "deployment_id": deployment, "seq": 1, "recorded_at": "2026-12-26T00:00:00Z",
+        "kind": "credential_revoked", "payload": {"token_digest": "00" * 32},
+    }
+    canonical = json.dumps(record, sort_keys=True, separators=(",", ":"))
+    record["digest"] = sha256(canonical.encode()).hexdigest()
+    ledger.write_text(json.dumps(record) + "\n", encoding="utf-8")
+
+    refusal = "ledger.jsonl:1 holds a decision of the kind 'credential_revoked', which this release does not know"
+    with pytest.raises(ReconciliationLedgerError, match=refusal):
+        core.reconcile_restored_database(ledger_path=ledger, require_ledger=True)
+    with pytest.raises(ReconciliationLedgerError, match=refusal):
+        Collaboration(database, {}, reconciliation_ledger_path=ledger)
+    with pytest.raises(ReconciliationLedgerError, match="Invalid reconciliation decision"):
+        ReconciliationLedger(tmp_path / "new.jsonl", deployment).append(
+            "credential_revoked", record["payload"], "2026-12-26T00:00:00Z"
+        )

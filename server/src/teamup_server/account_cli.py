@@ -24,6 +24,11 @@ def parser() -> argparse.ArgumentParser:
         prog="teamup-server accounts", description="Administer TeamUp accounts"
     )
     accounts.add_argument("--db", required=True, type=Path)
+    accounts.add_argument(
+        "--ledger", type=Path,
+        help="With 'disable': the file the Server runs with as --reconciliation-ledger, "
+        "so that a restore from an older backup keeps the account disabled",
+    )
     commands = accounts.add_subparsers(dest="command", required=True)
     for name in (
         "create",
@@ -43,6 +48,34 @@ def parser() -> argparse.ArgumentParser:
     commands.add_parser("list")
     return accounts
 
+
+def check_ledger(args: argparse.Namespace) -> None:
+    """Refuse a --ledger that would not record this command, before the database is opened."""
+    if args.ledger is None:
+        return
+    if args.command != "disable":
+        raise ValueError(
+            f"--ledger applies only to disable. {args.command} is not recorded in the ledger."
+        )
+    if not args.ledger.is_file():
+        # Creating it would hide a mistyped path: the Server would never read the entry.
+        raise ValueError(
+            f"The ledger {args.ledger} is not an existing file. Nothing was changed. Use the path "
+            "that the Server runs with. If the ledger is new, create it empty first."
+        )
+
+
+_LEDGER_REQUIRED = (
+    "This deployment uses a reconciliation ledger. Nothing was changed. Run the command again with "
+    "--ledger and the path that the Server runs with as --reconciliation-ledger. Without it, a "
+    "restore from an older backup would enable the account again."
+)
+_NOT_RECORDED = (
+    "Warning: this command wrote nothing to a reconciliation ledger. If the Server runs with "
+    "--reconciliation-ledger, a restore from an older backup enables the account again; disable it "
+    "again after such a restore, before the Server starts. Running the command again with --ledger "
+    "does not add the missing entry. Next time, pass --ledger."
+)
 
 _PASSWORD_LENGTH = range(12, 129)
 
@@ -103,10 +136,19 @@ def run(args: argparse.Namespace, collaboration: Collaboration) -> None:
         elif args.command == "revoke-transcript":
             collaboration.revoke_transcript_read(args.username, args.room_id)
         else:
-            collaboration.disable_account(args.username)
+            if args.ledger is None and collaboration.has_used_ledger():
+                raise ValueError(_LEDGER_REQUIRED)
+            try:
+                collaboration.disable_account(args.username)
+            except OSError as exc:  # The ledger is written before the database commits.
+                raise ValueError(
+                    f"The ledger could not be written ({exc.strerror}). The account was not disabled."
+                ) from None
     except CollaborationError as exc:
         raise ValueError(_failure_message(args.command, exc.code)) from None
     print(f"{args.command} succeeded for {args.username}")
+    if args.command == "disable" and args.ledger is None:
+        print(_NOT_RECORDED, file=sys.stderr)
 
 
 def _failure_message(command: str, code: str) -> str:

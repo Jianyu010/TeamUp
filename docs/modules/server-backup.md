@@ -389,7 +389,7 @@ python3 "$HOME/.local/lib/teamup-backup/restore_backup.py" \
 
 ### Reconcile surviving decisions before promotion (#316)
 
-Run `teamup-server` with `--reconciliation-ledger /path/to/reconciliation.jsonl` stored outside the SQLite database file so minimal, non-content security decisions (private-room closures and their original 24-hour deadlines, account disables, membership revocations, invitation finalizations, and credential revocations) survive database replacement. Each entry is scoped to the database's `deployment_id`, sequentially numbered, SHA-256 verified, and fsynced.
+Run `teamup-server` with `--reconciliation-ledger /path/to/reconciliation.jsonl` stored outside the SQLite database file so minimal, non-content security decisions (private-room closures and their original 24-hour deadlines, account disables, membership revocations and invitation finalizations) survive database replacement. Each entry is scoped to the database's `deployment_id`, sequentially numbered, SHA-256 verified, and fsynced.
 
 Use a regular file on a trusted local filesystem with reliable locking. All processes sharing a ledger must use the same deployment and locking protocol. Stop all writers before upgrade, restore, promotion or file replacement. Never rotate the file while it is open. Network shares and writers that bypass the lock are unsupported.
 
@@ -420,6 +420,29 @@ Promotion is blocked (nonzero exit) if the ledger is missing, unreadable, corrup
 A private closure in the verified ledger takes precedence over a public room in an older snapshot with the same ID. Reconciliation applies private admission and the original closure and production expiry times, including the deadline in the closure notice. Replaying the decision cannot reopen the room or extend that deadline. Each private room has its own closure record. For recoverable closures the ledger stores the trusted account IDs at closure. If an older record omits them and the snapshot was still active, the restored room stays closed without revival authority.
 
 The backup and restore commands run outside TeamUp Server and Client. Deploy them independently of application releases.
+
+### What a restore undoes (#821)
+
+The ledger does not record every decision that ends access. A restore from an older backup undoes the following, even with a complete ledger. Before the Server starts again, note which of them happened after the backup, and repeat them.
+
+| Undone by the restore | Repeat |
+|---|---|
+| A password change or reset. The old password works again, and so do the sessions that the change had ended, until they expire. | `teamup-server accounts --db PATH reset-password USERNAME`, before the Server starts. |
+| A revoked grant: Console, account management, Server updates, maintenance, logs or a transcript. | The matching `accounts` command, for example `revoke-console USERNAME`, before the Server starts. |
+| A released binding or a takeover. The token of the earlier session works again. | Release the binding or take it over again. |
+| A retired member. The member and its token are active again. | Retire the member again. |
+| A room made private. It is public again, and anybody can join. A private room that was closed is not affected: its closure is recorded. | Make the room private again. |
+| An account removed from a room's trusted accounts. It is trusted again. Removing the account from the list of a hidden room is recorded. | Remove it again. |
+
+The last four need a running Server. Repeat them before you let other people back in.
+
+**Disabling an account offline.** The Admin Console records a disabled account in the ledger. The local command does so only with the ledger that the Server runs with:
+
+```sh
+teamup-server accounts --db /path/to/teamup.db --ledger /path/to/reconciliation.jsonl disable USERNAME
+```
+
+Run it as the Server's user. It writes the ledger first and then the database, like the Server. The file must exist. Without `--ledger`, the command refuses if the database shows that the deployment uses a ledger, that is, if it holds a hidden-room decision or was reconciled after a restore. In every other case it cannot know, so it disables the account and prints a warning. An account disabled that way has no entry, and running the command again does not add one: disable the account again after a restore from an older backup. `--ledger` is refused with every other `accounts` command, because those are not recorded.
 
 ### Hidden rooms need the ledger (#795)
 

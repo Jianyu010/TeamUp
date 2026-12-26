@@ -26,7 +26,6 @@ VALID_DECISION_KINDS = frozenset(
         "account_disabled",
         "membership_revoked",
         "invitation_finalized",
-        "credential_revoked",
         "visible_to_revoked",
         "visible_to_fenced",
         "visible_to_trusted",
@@ -264,7 +263,6 @@ def _verify_entry(
     digest = obj.get("digest")
     if (
         not isinstance(kind, str)
-        or kind not in VALID_DECISION_KINDS
         or not isinstance(payload, dict)
         or not isinstance(recorded_at, str)
         or not isinstance(digest, str)
@@ -283,6 +281,12 @@ def _verify_entry(
     if digest != computed:
         raise ReconciliationLedgerError(
             f"Reconciliation blocked: digest mismatch at {ledger_path}:{line_no}"
+        )
+    if kind not in VALID_DECISION_KINDS:
+        raise ReconciliationLedgerError(
+            f"Reconciliation blocked: {ledger_path}:{line_no} holds a decision of the kind {kind[:64]!r}, "
+            "which this release does not know and cannot replay. If a later release wrote this "
+            "ledger, use that release or a newer one."
         )
     if kind == "visible_to_trusted" and payload.get("before") != []:
         # Only the first entry of a room is known here. A later change of trust must not be
