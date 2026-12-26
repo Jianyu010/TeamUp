@@ -42,15 +42,19 @@ def small_disk(tmp_path):
         ]
         unmount = ["hdiutil", "detach", "-quiet", "-force", str(folder)]
     elif sys.platform == "win32":
-        script, end = tmp_path / "mount.txt", tmp_path / "unmount.txt"
-        select = f'select vdisk file="{tmp_path / "disk.vhd"}"\n'
-        script.write_text(
-            f'create vdisk file="{tmp_path / "disk.vhd"}" maximum=64 type=fixed\n{select}'
-            "attach vdisk\ncreate partition primary\nformat fs=ntfs quick\n"
-            f'assign mount="{folder}"\n'
-        )
-        end.write_text(f"{select}detach vdisk\n")
-        mount, unmount = [["diskpart", "/s", str(script)]], ["diskpart", "/s", str(end)]
+        image, script = tmp_path / "disk.vhd", tmp_path / "create.txt"
+        script.write_text(f'create vdisk file="{image}" maximum=64 type=fixed\n')
+        shell = ["powershell", "-NoProfile", "-NonInteractive", "-Command"]
+        mount = [["diskpart", "/s", str(script)], [*shell, (
+            "$ErrorActionPreference = 'Stop'; "
+            f"$disk = Mount-DiskImage -ImagePath '{image}' -NoDriveLetter -PassThru"
+            " | Get-DiskImage | Get-Disk; "
+            "$disk | Initialize-Disk -PartitionStyle MBR; "
+            "$part = New-Partition -DiskNumber $disk.Number -UseMaximumSize; "
+            "$part | Format-Volume -FileSystem NTFS -Confirm:$false | Out-Null; "
+            f"$part | Add-PartitionAccessPath -AccessPath '{folder}'"
+        )]]
+        unmount = [*shell, f"Dismount-DiskImage -ImagePath '{image}' -ErrorAction Stop | Out-Null"]
     else:
         options = f"size=8m,mode=0700,uid={os.getuid()},gid={os.getgid()}"
         mount = [["sudo", "-n", "mount", "-t", "tmpfs", "-o", options, "tmpfs", str(folder)]]
