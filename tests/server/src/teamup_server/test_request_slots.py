@@ -258,6 +258,175 @@ def test_a_check_that_fails_or_hangs_counts_as_not_signed_in(monkeypatch):
     bench(test)
 
 
+def hold_checks(world):
+    """Let every check of a credential hang until the returned event is set."""
+    known, hang, entered = world.gate._signed_in, threading.Event(), threading.Event()
+    check = known._check
+
+    def hanging(credentials):
+        entered.set()
+        assert hang.wait(WAIT)
+        return check(credentials)
+
+    known._check = hanging
+    world.slots.lanes[Group.OTHERS].limits = request_slots.Limits(0, 0, 200)
+    return hang, entered
+
+
+def test_who_no_longer_waits_for_a_check_is_not_asked_about(monkeypatch):
+    async def test(world):
+        hang, entered = hold_checks(world)
+        try:
+            first = world.start("GET", headers={"Authorization": "Bearer first"})
+            await until(entered.is_set)
+            monkeypatch.setattr(request_slots, "QUEUE_SECONDS", 0.05)
+            late = [
+                world.start("GET", headers={"Authorization": f"Bearer s{n}"})[0] for n in range(50)
+            ]
+            assert {r.status_code for r in await asyncio.gather(*late)} == {503}
+            assert world.gate._signed_in._asked == {}
+            # Two share a credential: when one leaves, the other is still answered.
+            monkeypatch.setattr(request_slots, "QUEUE_SECONDS", 10 * WAIT)
+            leaves, stays = world.start("GET", 2)
+            await until(lambda: "member" in world.gate._signed_in._asked)
+            await asyncio.sleep(0.05)
+            leaves.cancel()
+            await asyncio.wait({leaves})
+        finally:
+            hang.set()
+        world.release.set()
+        async with asyncio.timeout(WAIT):
+            assert (await stays).status_code == 200
+        assert world.checks == [["first"], ["member"]]
+        first[0].cancel()
+
+    bench(test, remembered=False)
+
+
+def test_a_stop_does_not_wait_for_a_check_of_credentials():
+    async def test(world):
+        hang, entered = hold_checks(world)
+        try:
+            waiting = world.start("GET", 2)
+            await until(entered.is_set)
+            waiting += world.start("GET", 2)  # For the next check.
+            await until(lambda: world.gate._signed_in._asked)
+            world.slots.stop()
+            async with asyncio.timeout(WAIT / 3):
+                answers = await asyncio.gather(*waiting)
+            assert {r.status_code for r in answers} == {503}
+            assert all("retry-after" in r.headers for r in answers)
+            assert world.slots.refused == 4
+        finally:
+            hang.set()
+
+    bench(test, remembered=False)
+
+
+@pytest.mark.parametrize("ends", [False, True])
+@pytest.mark.parametrize("stopped_first", [False, True])
+def test_a_stop_does_not_wait_for_the_rest_of_a_body(monkeypatch, stopped_first, ends):
+    monkeypatch.setattr(request_slots, "LAST_BODY_SECONDS", WAIT if ends else 0.05, raising=False)
+
+    async def test(world):
+        rest, sent, asked, kept, take_in = asyncio.Queue(), [], [], [], world.gate._body
+
+        async def body(*args):
+            kept.append(await take_in(*args))
+
+        monkeypatch.setattr(world.gate, "_body", body)
+        rest.put_nowait({"type": "http.request", "body": b"start", "more_body": True})
+
+        async def receive():
+            asked.append(1)
+            return await rest.get()
+
+        async def send(message):
+            sent.append(message)
+
+        scope = {"type": "http", "method": "POST", "path": "/v1/x", "headers": []}
+        if stopped_first:
+            world.slots.stop()
+        request = asyncio.create_task(world.gate(scope, receive, send))
+        if not stopped_first:
+            await until(lambda: len(asked) == 2)
+            world.slots.stop()
+        try:
+            async with asyncio.timeout(WAIT / 3):
+                await until(lambda: len(sent) >= 2)  # The whole answer, though not its end.
+                assert sent[0]["status"] == 503
+                assert b"retry-after" in dict(sent[0]["headers"])
+                assert int(dict(sent[0]["headers"])[b"content-length"]) == len(sent[1]["body"])
+                if ends:
+                    assert len(sent) == 2 and sent[1]["more_body"]
+                    rest.put_nowait({"type": "http.request", "body": b"end", "more_body": False})
+                await request
+            assert sent[2:] == [{"type": "http.response.body", "body": b""}]
+            assert world.slots.refused == 1 and world.reached == []
+            assert not ends or [*kept[0]] == []  # The rest was thrown away.
+        finally:
+            request.cancel()
+
+    bench(test)
+
+
+def test_a_body_that_no_route_reads_is_not_kept(tmp_path):
+    collaboration = Collaboration(tmp_path / "team.sqlite3", {})
+    gateway = Gateway(collaboration, Presence(collaboration))
+    app, parts = gateway.app, 8
+
+    async def offered(target, method, path):
+        """How many parts of a body ``target`` takes."""
+        taken = [0]
+
+        async def receive():
+            taken[0] += 1
+            assert taken[0] <= parts
+            body = b"" if taken[0] == 1 else b"x" * 1024  # The empty part is not a body yet.
+            return {"type": "http.request", "body": body, "more_body": taken[0] < parts}
+
+        async def send(message):
+            pass
+
+        await target({
+            "type": "http", "http_version": "1.1", "method": method, "path": path, "app": app,
+            "raw_path": path.encode(), "root_path": "", "scheme": "http", "query_string": b"",
+            "headers": [], "client": None, "server": None,
+        }, receive, send)
+        return taken[0]
+
+    kept = []
+
+    async def inner(scope, receive, send):
+        size, more = 0, True
+        while more:
+            message = await receive()
+            size, more = size + len(message["body"]), message["more_body"]
+        kept.append(size // 1024)
+
+    async def run():
+        gate = SlotGate(inner, RequestSlots(), collaboration.signed_in, unavailable, "error_key")
+        app.user_middleware = [m for m in app.user_middleware if m.cls is not SlotGate]
+        targets = {("POST", "/nowhere"), ("GET", "/nowhere"), ("PATCH", "/v1/rooms")}
+        for route in app.routes:
+            targets |= {
+                (method, re.sub(r"\{[^}]*\}", "1", route.path))
+                for method in route.methods
+                if method != "GET" or route.path not in request_slots._NO_SLOT
+            }
+        seen = set()
+        for method, path in sorted(targets):
+            reads = await offered(app, method, path)
+            await offered(gate, method, path)
+            expected = parts - 1 if reads == parts and method != "GET" else 1
+            assert kept.pop() == expected, (method, path)
+            seen.add((method == "GET", reads))
+        assert seen == {(True, 0), (True, parts), (False, 0), (False, parts)}
+
+    asyncio.run(run())
+    assert collaboration.close()
+
+
 def test_an_open_stream_holds_no_slot():
     async def test(world):
         opened, close = asyncio.Event(), asyncio.Event()
@@ -653,6 +822,22 @@ def test_only_members_and_valid_sessions_are_signed_in(tmp_path):
         return token
 
     active, retired, disabled = member("alice", 1), member("alice", 2), member("bobby", 3)
+    for released in (False, True):
+        gone, successor = member("alice", 4 + released), token_urlsafe(32)
+        assert core.signed_in([gone]) == {gone}
+        if released:
+            core.release_member_binding(session["alice"], gone)
+        else:
+            core.bind_member(
+                session["alice"], core.get_member(gone)["member_id"], harness_instance_id="other",
+                session_key="successor", member_token=successor, force=True,
+            )
+        assert core.signed_in([gone, successor]) == (set() if released else {successor})
+    core.create_account("carol", "correct horse battery")
+    revoked = core.login("carol", "correct horse battery")["access_token"]
+    assert core.signed_in([revoked]) == {revoked}
+    core.reset_account_password("carol", "another horse battery")
+    assert core.signed_in([revoked]) == set()
     asked = [*session.values(), active, retired, disabled, key, token_urlsafe(32), "", "short", "\xe9"]
     assert core.signed_in(asked) == {*session.values(), active, retired, disabled}
     core.retire_self(retired)
