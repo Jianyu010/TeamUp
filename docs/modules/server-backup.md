@@ -399,7 +399,7 @@ Verifying the full prefix costs O(n) per append for n bytes of ledger history. L
 
 Append requires a supported decision kind, a string timestamp and a JSON object with string keys at every nesting level. Values must round-trip through JSON unchanged, including finite numbers. Invalid input raises a validation error before writing a record. The writer verifies the exact serialized record before appending it and returns the parsed snapshot.
 
-Each record must end in a newline. Short writes are completed under lock. A write or sync error fails the operation. A complete entry can survive a failed sync, so stop writers and verify the ledger before retrying. A partial or unterminated entry blocks further appends and promotion. Recover from a verified complete ledger without discarding any surviving security decisions.
+Each record must end in a newline. Short writes are completed under lock. A write or sync error, such as a full disk, fails the operation, and the writer cuts the ledger back to its earlier length before it releases the lock, so the decision can be tried again. If cutting back fails too, or the end of the file is not what this append wrote, the error names both problems: stop writers and verify the ledger before retrying. A process that is killed during an append can still leave a partial entry. A partial or unterminated entry blocks further appends and promotion. Recover from a verified complete ledger without discarding any surviving security decisions.
 
 The #401 regression suite passed on macOS arm64 with Python 3.13.13. It exercises competing writers, blocked readers, short writes, failed sync and recovery from incomplete records. Native Windows remains unverified. Reproduce from a synced checkout with
 
