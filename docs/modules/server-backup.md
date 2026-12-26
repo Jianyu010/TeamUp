@@ -109,7 +109,7 @@ This section states only how backup, restore and migration fit that policy.
   grants `Administrators` and `OWNER RIGHTS`, so the implementation must create
   with an explicit descriptor. Test fixtures follow the same rule.
 - **Every database-opening command.** `teamup-server`, `accounts`,
-  `rotate-sync-generation`, `reconcile-restore` and `maintenance-notice` verify
+  `rotate-sync-generation`, `reconcile-restore`, `repair-ledger` and `maintenance-notice` verify
   the directory, database, sidecars, maintenance-notice store and private
   archive before opening SQLite. A refusal uses
   a stable error category and never prints a raw path.
@@ -219,7 +219,7 @@ Off-host storage, hourly scheduling, and alerting are tracked in [issue #88](htt
 
 SQLite keeps recent commits in the `-wal` file beside the database until a checkpoint copies them into the main file. An idle Server can hold committed data there for a long time. If the first 32 bytes of that file (the WAL header) fail SQLite's own checks, SQLite reports no error: it treats the whole WAL as empty, serves the main file alone and deletes the WAL when the last connection closes. From that close on, the commits that were only in the WAL cannot be recovered.
 
-Collaboration, which owns the database, therefore inspects the WAL once each time it is constructed, before its first SQLite open, on every platform. This covers `teamup-server` and the `accounts`, `rotate-sync-generation` and `reconcile-restore` commands.
+Collaboration, which owns the database, therefore inspects the WAL once each time it is constructed, before its first SQLite open, on every platform. This covers `teamup-server` and the `accounts`, `rotate-sync-generation` and `reconcile-restore` commands. `repair-ledger` does the same inspection before it opens the database.
 
 **When the open is refused.** The command fails with the category `database_wal_header_damaged` when all of these hold:
 
@@ -399,7 +399,27 @@ Verifying the full prefix costs O(n) per append for n bytes of ledger history. L
 
 Append requires a supported decision kind, a string timestamp and a JSON object with string keys at every nesting level. Values must round-trip through JSON unchanged, including finite numbers. Invalid input raises a validation error before writing a record. The writer verifies the exact serialized record before appending it and returns the parsed snapshot.
 
-Each record must end in a newline. Short writes are completed under lock. A write or sync error, such as a full disk, fails the operation, and the writer cuts the ledger back to its earlier length before it releases the lock, so the decision can be tried again. If cutting back fails too, or the end of the file is not what this append wrote, the error names both problems: stop writers and verify the ledger before retrying. A process that is killed during an append can still leave a partial entry. A partial or unterminated entry blocks further appends and promotion. Recover from a verified complete ledger without discarding any surviving security decisions.
+Each record must end in a newline. Short writes are completed under lock. A write or sync error, such as a full disk, fails the operation, and the writer cuts the ledger back to its earlier length before it releases the lock, so the decision can be tried again. If cutting back fails too, or the end of the file is not what this append wrote, the error names both problems: stop writers and verify the ledger before retrying. A process that is killed during an append can still leave a partial entry. A partial or unterminated entry blocks further appends, the start of the Server and promotion. The error names `teamup-server repair-ledger`, described next. For any other damage, recover from a verified complete ledger without discarding any surviving security decisions.
+
+#### Remove an unterminated last line (#904)
+
+A Server that is killed while it appends can leave the beginning of a line at the end of the ledger. The decision was then refused or never answered, and the database does not hold it. Stop the Server and look at the line:
+
+```sh
+teamup-server repair-ledger --db /path/to/teamup.db --ledger /path/to/reconciliation.jsonl
+```
+
+This changes nothing. It verifies every complete line, checks that the ledger holds each hidden-room decision that the database has applied, and shows the unterminated line with its position, size and SHA-256. Without such a line it says that there is nothing to do. It refuses any other damage, and it refuses while a Server or another program has the database open.
+
+**Before you remove the line, consider how it came about.** After a kill or a power failure during an append it is safe to remove. If the file was damaged later, for example by a failing disk or an incomplete copy, the line can be a decision that was committed; then use a complete copy of the ledger instead. If the output says that the line is a complete record, only its newline is missing, and the decision may have been committed.
+
+To remove the line, pass the SHA-256 that was shown:
+
+```sh
+teamup-server repair-ledger --db /path/to/teamup.db --ledger /path/to/reconciliation.jsonl --remove <sha256>
+```
+
+The command first saves the line in a new file beside the ledger, `<ledger>.removed-<position>-<start of the SHA-256>`, readable by the owner only. It never overwrites a file. Then it cuts exactly those bytes, under the ledger's lock. If the line is no longer the one that was shown, nothing is changed. Complete lines are never removed.
 
 The #401 regression suite passed on macOS arm64 with Python 3.13.13. It exercises competing writers, blocked readers, short writes, failed sync and recovery from incomplete records. Native Windows remains unverified. Reproduce from a synced checkout with
 
