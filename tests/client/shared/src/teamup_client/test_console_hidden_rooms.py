@@ -17,8 +17,9 @@ CAPABILITIES = "/sync/capabilities"
 class Server:
     """Two members of two accounts; each sees its own account's hidden room."""
 
-    def __init__(self, offered=True, joined=()):
+    def __init__(self, offered=True, joined=(), directory=None):
         self.offered = offered
+        self.directory = directory
         self.joined = joined
         self.calls = []
 
@@ -33,6 +34,8 @@ class Server:
                 "latest_message_id": None, "acked_board_version": None, "current_board_version": None,
             }] if token in self.joined else []}
         if path == "/room-directory":
+            if self.directory is not None:
+                raise self.directory
             return {"rooms": [
                 {"room_id": ROOM, "name": f"Hidden from others by {token}", "visibility": "private",
                  "history_policy": "since_joining", "visible_to_enabled": True},
@@ -127,8 +130,12 @@ def test_a_hidden_room_that_cannot_be_remembered_is_not_shown(failure):
 
 def test_a_hidden_room_that_a_session_joined_is_remembered_without_the_directory():
     seen = []
-    asyncio.run(console(Server(joined={"token-a"}), sessions=(OWN,), saw=lambda *told: seen.append(told)).workspace())
-    assert seen == [(OWN, {ROOM})]
+    server = Server(joined={"token-a"}, directory=ClientError("unavailable", "No answer"))
+    workspace = asyncio.run(
+        console(server, own={OWN}, sessions=(OWN,), saw=lambda *told: seen.append(told)).workspace()
+    )
+    assert server.asked("/room-directory") and workspace["directory_available"] is False
+    assert seen == [(OWN, {ROOM})] and set(rooms(workspace)) == {ROOM}
 
 
 def refused(*_):
