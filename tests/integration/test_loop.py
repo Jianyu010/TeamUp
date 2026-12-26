@@ -76,7 +76,7 @@ def dump_if_slow(waiting_on):
         timer.cancel()
 
 
-def _launch_env(module, source, env, home, trigger=None):
+def _launch_env(module, source, env, home, trigger=None, prepend=()):
     pythonpath = (
         CLIENT_PYTHONPATH if module == "teamup_client.main" else
         SERVER_PYTHONPATH if module == "teamup_server.main" else str(ROOT / source)
@@ -93,6 +93,10 @@ def _launch_env(module, source, env, home, trigger=None):
         values["TEAMUP_TEST_SERVER_STALL_TRIGGER"] = str(trigger)
         if kept := os.environ.get(_STALL_DUMP_LOG):
             values[_STALL_DUMP_LOG] = kept
+    if prepend:
+        # Ahead of the stall watches; only one sitecustomize is imported, so a
+        # prepended one has to load theirs itself.
+        values["PYTHONPATH"] = f"{os.pathsep.join(map(str, prepend))}{os.pathsep}{values['PYTHONPATH']}"
     return minimal_env(values | (env or {}), home=home)
 
 
@@ -186,11 +190,12 @@ def _windows_tree(*args, **kwargs):
 
 
 @contextmanager
-def process(module, source, args, log, env=None, home=None):
+def process(module, source, args, log, env=None, home=None, *, prepend=()):
+    """``prepend`` goes first on ``PYTHONPATH``; the environment built here stays."""
     trigger = None
     if os.environ.get(_STALL_DUMP_FLAG) == "1" and module in ("teamup_server.main", "teamup_client.main"):
         trigger = Path(f"{log}.stall-dump")
-    with _process(module, source, args, log, env, home, trigger) as child:
+    with _process(module, source, args, log, env, home, trigger, prepend) as child:
         if trigger:
             _STALL_TRIGGERS.append(trigger)
         try:
@@ -201,7 +206,7 @@ def process(module, source, args, log, env=None, home=None):
 
 
 @contextmanager
-def _process(module, source, args, log, env, home, trigger):
+def _process(module, source, args, log, env, home, trigger, prepend=()):
     previous_endpoint = None
     if WINDOWS_ENDPOINT and module == "teamup_client.main" and args and args[0] == "serve" and "--config" in args:
         config = Path(args[args.index("--config") + 1])
@@ -213,7 +218,7 @@ def _process(module, source, args, log, env, home, trigger):
                 with _windows_tree(
                     [sys.executable, "-m", module, *map(str, args)],
                     cwd=ROOT,
-                    env=_launch_env(module, source, env, home, trigger),
+                    env=_launch_env(module, source, env, home, trigger, prepend),
                     stdout=output,
                     stderr=output,
                 ) as child:
@@ -229,7 +234,7 @@ def _process(module, source, args, log, env, home, trigger):
         child = subprocess.Popen(
             [sys.executable, "-m", module, *map(str, args)],
             cwd=ROOT,
-            env=_launch_env(module, source, env, home, trigger),
+            env=_launch_env(module, source, env, home, trigger, prepend),
             stdout=output,
             stderr=output,
         )

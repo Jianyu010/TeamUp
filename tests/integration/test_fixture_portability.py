@@ -153,6 +153,16 @@ def test_client_launch_arms_the_stall_watch_on_windows(monkeypatch):
     assert str(_STALL_WATCH) not in server["PYTHONPATH"]
 
 
+def test_launch_prepends_to_pythonpath_and_keeps_the_stall_watch(monkeypatch, tmp_path):
+    monkeypatch.setattr("test_loop.sys.platform", "win32")
+    injected = tmp_path / "_slow_flush"
+    env = _launch_env("teamup_client.main", "client/shared/src", None, None, prepend=[injected])
+    entries = env["PYTHONPATH"].split(os.pathsep)
+    assert entries[0] == str(injected)
+    assert env["TEAMUP_TEST_CLIENT_STALL_DUMP"] == "1"
+    assert str(_STALL_WATCH) in entries[1:]
+
+
 def _stall_watch_module():
     spec = importlib.util.spec_from_file_location(
         "stall_watch", _STALL_WATCH / "sitecustomize.py"

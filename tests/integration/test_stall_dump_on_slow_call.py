@@ -1,6 +1,7 @@
 """With the watcher armed, a slow tool call leaves the blocked frames in the logs."""
 
 import asyncio
+import json
 import os
 import re
 import subprocess
@@ -142,6 +143,29 @@ def test_the_windows_client_watcher_also_dumps_on_demand(tmp_path):
     # Every thread is in it: the sleeping main thread and the watcher itself.
     assert dump.count("most recent call first") >= 2
     assert "in <module>" in dump and "in dump" in dump
+
+
+def test_the_slow_flush_sitecustomize_keeps_the_client_watcher(tmp_path):
+    """A slow-flush child comes first on PYTHONPATH, so it loads the watcher itself."""
+    config = tmp_path / "client.json"
+    config.write_text(json.dumps({"socket_path": str(tmp_path / "client.sock")}))
+    child = subprocess.Popen(
+        [sys.executable, "-c", IDLE, "serve", "--config", str(config)],
+        env=minimal_env({
+            "PYTHONPATH": str(Path(__file__).resolve().parent / "_slow_flush"),
+            "TEAMUP_TEST_SLOW_FLUSH_FILE": str(tmp_path / "control"),
+            "TEAMUP_TEST_CLIENT_STALL_DUMP": "1",
+        }),
+        stdin=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        # The watcher arms before the main code runs, and IDLE exits once its
+        # input is closed: the child ends by itself, within the start budget.
+        child.stdin.close()
+        child.wait(timeout=PROCESS_START_TIMEOUT)
+        assert "stall-watch armed" in child.stderr.read()
+    finally:
+        stop(child)
 
 
 def test_processes_that_dump_together_all_reach_the_shared_log(tmp_path):
