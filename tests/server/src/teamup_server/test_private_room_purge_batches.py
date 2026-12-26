@@ -337,8 +337,11 @@ def _assert_gone(world: SimpleNamespace, svc: Collaboration) -> None:
     A call takes the code its contract names for it (#835), where it names one.
     """
     for codes, calls in (
-        # 404 `not_found` outside current membership, which closure ends
-        # (focused-rooms.md#invite-only-room-admission-290, room-archive.md#member-interface).
+        # 404 `not_found` for a caller outside the room
+        # (focused-rooms.md#invite-only-room-admission-290, room-archive.md#member-interface). For
+        # a member of an expired room the contract only says that these are denied
+        # (room-archive.md#private-room-closure-expiry-and-revival-291). The code answers
+        # `not_found` to them too.
         (("not_found",), (
             lambda: svc.revive_private_room_guidance(world.lead, world.room),
             lambda: svc.read_board(world.lead, world.room),
@@ -347,7 +350,6 @@ def _assert_gone(world: SimpleNamespace, svc: Collaboration) -> None:
             lambda: svc.list_tasks(world.lead, world.room, "open", 0, 20),
             lambda: svc.list_child_rooms(world.lead, world.room, None, 10),
             lambda: svc.sync_room(world.peer, world.room, world.peer_id, world.membership, None),
-            lambda: _leave(world, svc),
             # For an operator with `console_read` (control-console.md), and so does
             # `grant-transcript` for an expired private room (its table of subcommands).
             lambda: svc.console_room_detail(world.console, world.room),
@@ -366,6 +368,10 @@ def _assert_gone(world: SimpleNamespace, svc: Collaboration) -> None:
             lambda: svc.create_room_share(world.lead, world.room, "00000000-0000-4000-8000-000000000002"),
             lambda: svc.invite_to_room(world.lead, world.room, world.peer_id, "late"),
             lambda: svc.remove_room_member(world.lead, world.room, world.peer_id, world.membership),
+            # A member of a closed room gets `room_archived` and one who has not joined `not_found`
+            # (room-archive.md#member-interface, room-visibility.md#two-guarantees). The contract
+            # names none for a member of an expired room.
+            lambda: _leave(world, svc),
             lambda: svc.archive_room(world.lead, world.room),
         )),
     ):
