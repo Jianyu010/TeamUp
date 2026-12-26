@@ -231,6 +231,8 @@ def test_minimal_env_is_an_allowlist(poison):
             assert kept[key] == real[key]
     without_home = minimal_env(no_home=True)
     assert not set(without_home) & set(HOME_KEYS)
+    with pytest.raises(ValueError, match="not both"):
+        minimal_env(real_home=True, no_home=True)
 
 
 def test_shared_launchers_drop_the_ambient_environment(poison, root):

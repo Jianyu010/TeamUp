@@ -176,8 +176,12 @@ def minimal_env(extra=None, *, home=None, real_home=False, no_home=False):
     real home for a fixture that needs it, such as a wheel build.
     ``no_home=True`` leaves the home variables out, as for a service account
     (#813). POSIX then asks the password database, so the process still has a
-    home when the account has a passwd entry.
+    home when the account has a passwd entry; a child that must have none
+    imports ``tests._no_home`` before anything else. ``real_home`` and
+    ``no_home`` cannot be given together.
     """
+    if real_home and no_home:
+        raise ValueError("minimal_env(): give either real_home or no_home, not both")
     env = {key: os.environ[key] for key in BASE_KEYS if key in os.environ}
     if real_home:
         env.update(real_home_values())
