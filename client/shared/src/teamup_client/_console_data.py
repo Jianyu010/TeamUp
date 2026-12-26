@@ -966,7 +966,9 @@ class ConsoleReader:
         """What of this answer may be saved: of a hidden room only what a check will erase.
 
         It is asked when the view is saved, so an answer that was on its way while the
-        Client forgot the room does not bring the room back.
+        Client forgot the room does not bring the room back. Called only for OFFLINE_VIEWS:
+        with a room for the room pages, without one for the Workspace, which always has
+        `rooms`.
         """
         if room_id is not None:
             return view if self._erasable(room_id) else None
