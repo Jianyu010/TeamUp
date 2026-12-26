@@ -371,7 +371,7 @@ def launch_at(directory, paths, python=("-I",)):
         [sys.executable, *python, str(LAUNCHER),
          *(part for name, value in paths.items() for part in (f"--{name}", str(value)))],
         stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, check=False,
-        cwd=directory, env=minimal_env(home=directory),
+        cwd=directory, env=minimal_env({"PYTHONPATH": CLIENT_PYTHONPATH}, home=directory),
     )
 
 

@@ -52,7 +52,7 @@ async function request(op, body = {}) {
     if (response?.status === 401 || response?.status === 403) throw new Error("access_denied");
     throw new Error("unavailable");
   }
-  if (!response.ok || result.error) throw new Error(result.error || "unavailable");
+  if (!response.ok || result.error) throw Object.assign(new Error(result.error || "unavailable"), {answer: result});
   return result;
 }
 
@@ -83,7 +83,17 @@ export function checkMessage(code, type) {
     "Could not complete the request. Check the Client runtime and connection.";
 }
 
+// Which private socket has no room beside the profile, and by how much (#858).
+function pathTooLong({socket, over} = {}) {
+  const bytes = Number.isSafeInteger(over) && over > 0 ? over + (over === 1 ? " byte" : " bytes") + " " : "";
+  return "TeamUp cannot keep a connection in its profile folder: the path of the " +
+    (socket === "server" ? "SSH forward's" : "Client's") + " private socket would be " + bytes +
+    "too long for this computer. Nothing was saved. Use a profile folder with a shorter path: on Windows, set " +
+    "TEAMUP_DESKTOP_CONFIG to a shorter path inside WSL and open TeamUp again, which opens a separate list of connections; on a Mac, use an account with a shorter home folder.";
+}
+
 function report(error, type) {
+  if (error.message === "profile_path_too_long") return pathTooLong(error.answer);
   return checkMessage(error.message, type);
 }
 

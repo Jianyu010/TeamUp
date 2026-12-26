@@ -876,9 +876,9 @@ When the original profile is selected, **Connect** sends
       a dangling link included.
    d. It checks that the location can hold the profile and its
       [private directory](#the-private-directory-of-an-original-profile-762).
-      It refuses with `profile_location_unusable` when the socket path in that
-      directory would be too long or the path contains a colon. It refuses with
-      the same code when the current user cannot create the profile there: the
+      It refuses with `profile_path_too_long` when the socket path in that
+      directory would be too long, and with `profile_location_unusable` when the
+      path contains a colon. It refuses with the latter code when the current user cannot create the profile there: the
       profile's directory, or the nearest existing one above it when it is
       missing, is not a directory or gives this user no permission to create
       entries.
@@ -983,7 +983,8 @@ operation, and every existing profile file stays byte-for-byte as it was.
 | --- | --- |
 | `invalid_request` | Malformed request, unknown provider or field, or `id: "default"` where it is not accepted |
 | `invalid_configuration` | The draft fails the provider's validation, or the profile path is not absolute or names an unknown user after `~` |
-| `profile_location_unusable` | The profile's location cannot be used. It cannot hold the private sockets: the socket path would be too long or the path contains a colon. Or the profile cannot be created there: a directory is not writable, something else has its place, or the write failed. The message says that TeamUp cannot use the place where it keeps its profile and never shows the path. |
+| `profile_location_unusable` | The profile's location cannot be used. The path contains a colon, which the private sockets cannot have. Or the profile cannot be created there: a directory is not writable, something else has its place, or the write failed. The message says that TeamUp cannot use the place where it keeps its profile and never shows the path. |
+| `profile_path_too_long` | `setup`, a first-run `test`, and `create` for a named connection (#858): a private socket beside the profile would have a [path too long for this system](mcp-client-v1.md#socket-path-length). Refused before the probe. The answer adds `socket` (`client` or `server`) and `over`, the bytes above the limit, and the message says both and never shows the path. A Client runtime that predates the code answers `profile_location_unusable`, or `invalid_configuration` for `create`; those keep their meaning. An older desktop shows its general sentence for the new code. A Windows Client has no such limit; the Windows app with WSL has the limit of Linux. |
 | `invalid_provider` | The helper does not know the provider |
 | `file_unavailable` | A key or certificate file is missing, unreadable or not an absolute path. A leading `~` is expanded first; a path whose home directory cannot be found, such as `~name` for an unknown user, counts as not absolute |
 | `connection_failed` | HTTPS and Local: the address could not be reached, or the connection broke off before an answer (#572) |
@@ -1465,7 +1466,7 @@ the five SSH rows and `server_unavailable`:
 **Settings**, in the `error` of a settings result: `invalid_request`,
 `invalid_configuration`, `invalid_provider`, `invalid_name`,
 `file_unavailable`, `unsupported_connection`, `secure_storage_unavailable`,
-`profile_exists`, `profile_location_unusable`, `client_running`,
+`profile_exists`, `profile_location_unusable`, `profile_path_too_long`, `client_running`,
 `profile_present`, `profile_blocked`, `profile_not_private`,
 `profile_undecided`, `profile_unconfirmed`, `profile_in_use`,
 `update_required` and `switching`, all with HTTP 200. `unavailable` comes in two forms: HTTP 200 when the helper ran
