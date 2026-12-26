@@ -494,7 +494,7 @@ teamup-server repair-ledger --db /path/to/teamup.db --ledger /path/to/reconcilia
 teamup-server repair-ledger --db /path/to/teamup.db --ledger /path/to/reconciliation.jsonl --remove <sha256>
 ```
 
-`--finish` appends exactly the missing newline and syncs the file. `--remove` first saves the line in a new file beside the ledger, `<ledger>.removed-<position>-<start of the SHA-256>`, readable by the owner only. It never overwrites a file. Then it cuts exactly those bytes. Both work under the ledger's lock. If the line is no longer the one that was shown, nothing is changed. Complete lines are never removed.
+`--finish` appends exactly the missing newline and syncs the file. `--remove` first saves the line in a new file beside the ledger, `<ledger>.removed-<position>-<start of the SHA-256>`, readable by the owner only. It never overwrites a file. Then it cuts exactly those bytes. On Windows the new file gets the access rules of the ledger's folder, so `--remove` refuses, and changes nothing, unless that folder is [private to your account](#windows-host-492). Both work under the ledger's lock. If the line is no longer the one that was shown, nothing is changed. Complete lines are never removed.
 
 The #401 regression suite passed on macOS arm64 with Python 3.13.13. It exercises competing writers, blocked readers, short writes, failed sync and recovery from incomplete records. Native Windows remains unverified. Reproduce from a synced checkout with
 

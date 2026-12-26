@@ -422,7 +422,7 @@ teamup-server repair-ledger --db /path/to/teamup.db --ledger /path/to/reconcilia
 teamup-server repair-ledger --db /path/to/teamup.db --ledger /path/to/reconciliation.jsonl --remove <sha256>
 ```
 
-`--finish` 恰好追加缺少的换行符并同步文件。`--remove` 会先把这一行保存到账本旁边的新文件 `<账本文件名>.removed-<位置>-<SHA-256 的开头>`，只有所有者可以读取，并且绝不覆盖已有文件。然后它恰好截去这些字节。两者都在账本的锁内进行。如果这一行已经不是刚才显示的那一行，则不做任何更改。完整的行绝不会被移除。
+`--finish` 恰好追加缺少的换行符并同步文件。`--remove` 会先把这一行保存到账本旁边的新文件 `<账本文件名>.removed-<位置>-<SHA-256 的开头>`，只有所有者可以读取，并且绝不覆盖已有文件。然后它恰好截去这些字节。在 Windows 上，新文件沿用账本所在文件夹的访问权限；如果该文件夹不是[仅限你的账户访问](#windows-主机492)，`--remove` 会拒绝执行，且不做任何更改。两者都在账本的锁内进行。如果这一行已经不是刚才显示的那一行，则不做任何更改。完整的行绝不会被移除。
 
 在 macOS arm64 和 Python 3.13.13 环境中，#401 回归测试已通过，覆盖并发写入、读取等待、部分写入、同步失败和残缺记录的恢复处理。尚未在原生 Windows 环境中验证。在已同步依赖的仓库中运行以下命令可复现测试。
 
