@@ -1424,6 +1424,7 @@ class BindingManager:
         token = session.binding.member_token
         return (
             not self.is_static(session.identity)
+            # An older Client can have recorded the end of one that belongs to another address.
             and (session.withheld or not session.unbound and session.displaced_info is None)
             and not self._confirmed_members(session, token)
             and (
