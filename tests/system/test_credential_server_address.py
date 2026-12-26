@@ -21,6 +21,7 @@ from tests.scenarios._stack import (
     Api,
     Developer,
     Server,
+    Workspace,
     allow,
     new_secret,
     tool,
@@ -89,9 +90,17 @@ def relays():
         one.close()
 
 
+@pytest.fixture
+def elsewhere():
+    """A folder of its own for the second Server: Windows provisions one for each Server."""
+    workspace = Workspace()
+    yield workspace
+    workspace.close()
+
+
 def another_server(ws, name):
     """A second, unrelated Server and a signed-in account on it."""
-    server, password = Server(ws, {}, db=ws.path("other.db")), new_secret()
+    server, password = Server(ws, {}), new_secret()
     account_cli(server, "create", name, password=password)
     server.start()
     with closing(Api(server.url, trust_env=False)) as api:
@@ -127,9 +136,9 @@ def sent_none_of(relay, credentials):
 
 
 @pytest.mark.parametrize("way", ["edited_in_place", "inherited_directory"])
-def test_another_server_never_receives_a_stored_member_credential(ws, relays, way):
+def test_another_server_never_receives_a_stored_member_credential(ws, elsewhere, relays, way):
     server_a, client, _ = account_stack(ws, "owner854a")
-    server_b, token_b = another_server(ws, "owner854b")
+    server_b, token_b = another_server(elsewhere, "owner854b")
     relay = relays(server_b)
     agent, rotated, rejected = (str(uuid4()) for _ in range(3))
     seen = {}

@@ -347,7 +347,7 @@ def test_guarded_retirement_allows_its_own_revision_transition():
                 self.pending_retirements = {}
             signed_in_console = False
             def console_id(self, identity): return ACTOR
-            async def verify_member(self, selected, sync): pass
+            async def verify_member(self, selected, sync, *, ask=True): pass
             def require_binding(self, selected, revision): assert selected.revision == revision
             def begin_retirement(self, selected, generation):
                 selected.retirement_generation = generation
@@ -429,7 +429,7 @@ def test_retirement_rechecks_actor_after_waiting_for_member_verification():
                 self.retired = {}
                 self.pending_retirements = {}
             def console_id(self, identity): return ACTOR
-            async def verify_member(self, selected, sync):
+            async def verify_member(self, selected, sync, *, ask=True):
                 entered.set()
                 async with selected.verification: pass
         lifecycle = SessionLifecycle.__new__(SessionLifecycle)
@@ -831,7 +831,7 @@ def test_retirement_rechecks_binding_after_generation_before_mutation():
         class Bindings:
             def __init__(self): self.pending_retirements = {}
             def console_id(self, value): return ACTOR
-            async def verify_member(self, *args): pass
+            async def verify_member(self, *args, ask=True): pass
             def require_binding(self, *args): pass
             def begin_retirement(self, *args): mutations.append(args)
         bindings = Bindings()
