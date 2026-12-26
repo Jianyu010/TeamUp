@@ -1189,7 +1189,7 @@ def _stop_in_mid_purge(m: _Matrix) -> None:
         for room_id in rooms:
             while world.rows(held, room_id)[0][0] == full[room_id]:
                 with world.core._transaction(write=True) as connection:
-                    assert not world.core._purge_private_room_batch(connection, room_id)
+                    assert not world.core._purge_private_room_batch(connection, room_id, world.clock.now)
     for room_id in rooms:
         assert world.rows(held, room_id)[0][0] > 0
         assert world.rows(

@@ -806,13 +806,16 @@ def _create_delete_index(connection: sqlite3.Connection, name: str, table: str, 
 def _delete_index_state(
     connection: sqlite3.Connection, name: str, table: str, column: str
 ) -> bool | None:
-    """Whether SQLite can use the index for its foreign-key lookups; ``None`` if there is no such index."""
+    """Whether SQLite can use the index for its foreign-key lookups; ``None`` if there is no such index.
+
+    SQLite ignores case in a name, so an index is the one named whatever its case is (#835).
+    """
     if connection.execute(
-        "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?", (name,)
+        "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ? COLLATE NOCASE", (name,)
     ).fetchone() is None:
         return None
     complete = any(
-        index["name"] == name and not index["partial"]
+        index["name"].lower() == name.lower() and not index["partial"]
         for index in connection.execute(f"PRAGMA index_list({table})")
     )
     first = connection.execute(f"PRAGMA index_xinfo({name})").fetchone()
@@ -3289,6 +3292,19 @@ class Collaboration:
         backup exist nowhere else (room-visibility.md#a-server-without-the-ledger)."""
         return self._reconciliation_ledger is not None
 
+    def has_used_ledger(self) -> bool:
+        """Whether this database shows that its deployment keeps a reconciliation ledger.
+
+        False proves nothing: only hidden-room decisions and a reconciled restore leave a trace.
+        """
+        with self._transaction() as connection:
+            return connection.execute(
+                """
+                SELECT EXISTS (SELECT 1 FROM room_visible_to_decisions)
+                    OR EXISTS (SELECT 1 FROM reconciliation_attestations)
+                """
+            ).fetchone()[0] == 1
+
     def _require_visibility_ledger(self) -> None:
         if not self._hidden_rooms_supported():
             raise CollaborationError("conflict", reason="reconciliation_ledger_required")
@@ -4597,8 +4613,13 @@ class Collaboration:
             self._revoke_account_sessions(connection, account["owner_id"])
 
     def disable_account(
-        self, username: str, *, operator_token: str | None = None
+        self, username: str, *, operator_token: str | None = None, record_missing: bool = False
     ) -> None:
+        """Disable an account. A repeated request changes nothing.
+
+        With ``record_missing`` it still writes the ledger entry of an account that was
+        disabled without one, so that a restore keeps it disabled (#821).
+        """
         _validate_username(username)
         notified: set[str] = set()
         with self._transaction(write=True) as connection:
@@ -4608,12 +4629,15 @@ class Collaboration:
                 "SELECT owner_id, disabled FROM accounts WHERE username = ?", (username,)
             ).fetchone()
             if account is None:
-                if connection.execute(
-                    "SELECT 1 FROM revoked_accounts WHERE username_digest = ?",
+                revoked = connection.execute(
+                    "SELECT owner_id, revoked_at FROM revoked_accounts WHERE username_digest = ?",
                     (_username_digest(username),),
-                ).fetchone():
-                    return
-                raise CollaborationError("not_found")
+                ).fetchone()
+                if revoked is None:
+                    raise CollaborationError("not_found")
+                if record_missing:
+                    self._record_missing_disable(revoked, username)
+                return
             owner_id = account["owner_id"]
             if operator_token is not None and self._is_operator(connection, owner_id):
                 raise CollaborationError("forbidden")
@@ -4621,6 +4645,32 @@ class Collaboration:
             now_text = _rfc3339(now_dt)
             self._purge_account_record(connection, owner_id, username, now_dt, now_text, notified)
         self._notify(notified)
+
+    def _record_missing_disable(self, revoked: sqlite3.Row, username: str) -> None:
+        """Write the entry of an already disabled account, unless the ledger holds one.
+
+        Its ID and name are never used again, so the late entry cannot hit another account.
+        """
+        path = self._reconciliation_ledger_path
+        if path is None:
+            return
+        entries = (
+            load_and_verify_ledger(path, expected_deployment_id=self._deployment_id)
+            if path.exists() else []
+        )
+        if any(
+            entry.kind == "account_disabled" and entry.payload.get("owner_id") == revoked["owner_id"]
+            for entry in entries
+        ):
+            return
+        self._record_ledger(
+            "account_disabled",
+            {
+                "owner_id": revoked["owner_id"], "username": username,
+                "disabled_at": revoked["revoked_at"],
+            },
+            self._now(),
+        )
 
     def _purge_account_record(
         self,
@@ -6178,8 +6228,7 @@ class Collaboration:
             f"""
             SELECT COUNT(*) AS pending_inbox_events,
                 MIN(teamup_expiry_micros(m.created_at)) AS oldest_micros
-            -- The plus keeps the plan on the few pending events, not on all of a room's.
-            FROM inbox_events AS e JOIN messages AS m ON m.message_id = +e.message_id
+            FROM inbox_events AS e JOIN messages AS m USING (message_id)
             JOIN rooms AS r ON r.room_id = m.room_id
             WHERE e.acknowledged = 0 AND r.archived_at IS NULL {room_filter}
             """,
@@ -10941,10 +10990,10 @@ class Collaboration:
         return False
 
     def _purge_expired_private_room(
-        self, connection: sqlite3.Connection, room_id: str
+        self, connection: sqlite3.Connection, room_id: str, now_dt: datetime
     ) -> None:
         """Purge an expired private room completely in the caller's transaction."""
-        while not self._purge_private_room_batch(connection, room_id):
+        while not self._purge_private_room_batch(connection, room_id, now_dt):
             pass
 
     @staticmethod
@@ -10967,16 +11016,18 @@ class Collaboration:
         ]
 
     def _purge_private_room_batch(
-        self, connection: sqlite3.Connection, room_id: str
+        self, connection: sqlite3.Connection, room_id: str, now_dt: datetime
     ) -> bool:
         """Remove the next ``_PURGE_BATCH_ROWS`` rows; return whether the purge is complete (#824).
 
         Every batch starts from the top of the same order, so it needs no saved position.
+        ``now_dt`` is the time of the whole pass or restore, not a fresh reading: a clock that
+        steps back between the list of due rooms and a batch made the batch report a room
+        complete that it had left in place (#835).
         The order and the guarantees are in room-archive.md#purge-in-bounded-batches-824.
         A room that an earlier Server purged keeps only what its triggers wrote after that;
         a batch removes that too (#834).
         """
-        now_dt = self._now_datetime()
         room = connection.execute(
             """
             SELECT purged_at FROM rooms
@@ -11181,8 +11232,21 @@ class Collaboration:
                 with self._transaction(write=True) as connection:
                     started = monotonic()
                     _create_delete_index(connection, name, table, column)
-                _LOGGER.info("Built index %s in %.1f s", name, monotonic() - started)
+                    # The build made nothing when an index of that name, in another case,
+                    # came in between the look and the build. What is there now decides.
+                    states[name, table, column] = _delete_index_state(
+                        connection, name, table, column
+                    )
+                # Said only when what is there after the build is the index the purge needs:
+                # the build makes nothing when an index of that name, in another case, came
+                # in between.
+                if states[name, table, column]:
+                    _LOGGER.info("Built index %s in %.1f s", name, monotonic() - started)
                 sleep(_PURGE_PAUSE_SECONDS[1])
+            # An index that came in another case between the look and its build is left to the
+            # next pass, which reads the states first and so reports it like any wrong index.
+            if any(usable is False for usable in states.values()):
+                return False
         except sqlite3.Error as error:
             if _sqlite_busy(error):
                 retry = _DELETE_INDEX_BUSY_RETRY_SECONDS
@@ -11204,8 +11268,10 @@ class Collaboration:
         """
         if not self._ensure_delete_indexes():
             return False
+        # One time for the list and for every batch, whatever the clock does in between (#835).
+        now_dt = self._now_datetime()
         with self._transaction() as connection:
-            due = self._expired_private_rooms(connection, _utc_micros(self._now_datetime()))
+            due = self._expired_private_rooms(connection, _utc_micros(now_dt))
             # The rows that an earlier Server left in a purged room are taken after the due
             # rooms that did not fail, and before those that did.
             leftovers = self._purged_rooms_with_rows(connection)
@@ -11224,7 +11290,7 @@ class Collaboration:
             try:
                 with self._transaction(write=True) as connection:
                     started = monotonic()
-                    complete = self._purge_private_room_batch(connection, room_id)
+                    complete = self._purge_private_room_batch(connection, room_id, now_dt)
             except sqlite3.Error:
                 self._failed_purges[room_id] = None
                 complete = True
@@ -12054,11 +12120,10 @@ class Collaboration:
         applied_membership_revocations = 0
         members_to_check: list[dict[str, str]] = []
         applied_invitation_decisions = 0
-        applied_credential_revocations = 0
         if not self._ensure_delete_indexes():
             raise ReconciliationLedgerError(
                 "Reconciliation blocked: the database lacks an index that purging expired "
-                "private rooms needs. The log names the cause. Nothing was changed; correct "
+                "private rooms needs. The log names the cause. No decision was applied; correct "
                 "it and run the command again"
             )
         with self._transaction(write=True) as connection:
@@ -12284,21 +12349,9 @@ class Collaboration:
                         )
                         if cur.rowcount:
                             applied_invitation_decisions += 1
-                elif entry.kind == "credential_revoked":
-                    digest_hex = str(payload["token_digest"])
-                    digest_bytes = bytes.fromhex(digest_hex)
-                    cur = connection.execute(
-                        "DELETE FROM account_sessions WHERE token_digest = ?", (digest_bytes,)
-                    )
-                    connection.execute(
-                        "INSERT OR IGNORE INTO revoked_session_digests (token_digest, expires_at) VALUES (?, ?)",
-                        (digest_bytes, int(now_dt.timestamp()) + 86400 * 365),
-                    )
-                    if cur.rowcount:
-                        applied_credential_revocations += 1
 
             for expired_room in self._expired_private_rooms(connection, now_us):
-                self._purge_expired_private_room(connection, expired_room)
+                self._purge_expired_private_room(connection, expired_room, now_dt)
                 purged_rooms += 1
             cur = connection.execute(
                 """
@@ -12342,7 +12395,6 @@ class Collaboration:
             "applied_membership_revocations": applied_membership_revocations,
             "members_to_check": members_to_check,
             "applied_invitation_decisions": applied_invitation_decisions,
-            "applied_credential_revocations": applied_credential_revocations,
             "applied_visibility_revocations": applied_visibility_revocations,
             "applied_visibility_fences": applied_visibility_fences,
             "purged_private_rooms": purged_rooms,

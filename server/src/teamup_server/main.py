@@ -52,7 +52,7 @@ _STORAGE_NOT_RELEASED = 5  # The exit code, fixed by windows-server-storage-prop
 _EMPTY_LEDGER_WARNING = (
     "Warning: the reconciliation ledger is empty. This database holds no hidden room, because none was "
     "made yet or all were purged, so it cannot show whether a ledger was lost. If it was, the decisions made after the backup are lost too: accounts "
-    "that were disabled, memberships that ended, credentials and invitations that were revoked, and "
+    "that were disabled, memberships that ended, invitations that were revoked, and "
     "private rooms that were closed are back, and hidden rooms made since are missing. If this deployment "
     "had a ledger, find it and restore the backup again before the Server starts."
 )
@@ -312,12 +312,15 @@ def _storage_guard(setup: dict):
 
 
 @contextmanager
-def _offline_core(db_path: Path, setup: dict) -> Iterator[Collaboration]:
+def _offline_core(
+    db_path: Path, setup: dict, *, ledger: Path | None = None
+) -> Iterator[Collaboration]:
     """Open the database for one command, which exits with 5 if it cannot be released."""
     core = Collaboration(
         db_path, {},
         storage_guard=_storage_guard(setup),
         allow_create=bool(setup.get("allow_create")),
+        reconciliation_ledger_path=ledger,
     )
     try:
         yield core
@@ -417,10 +420,11 @@ def main() -> None:
         parser = account_cli.parser()
         args = parser.parse_args(sys.argv[2:])
         try:
+            account_cli.check_ledger(args)
             setup = _require_windows_database(
                 args.db, allow_create=args.command == "create"
             )
-            with _offline_core(args.db, setup) as core:
+            with _offline_core(args.db, setup, ledger=args.ledger) as core:
                 account_cli.run(args, core)
         except (ValueError, CollaborationError, PrivatePathError) as exc:
             parser.error(str(exc))
