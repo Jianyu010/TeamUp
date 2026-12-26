@@ -229,6 +229,16 @@ def test_a_wal_that_appears_before_the_lock_is_left_alone(stopped, monkeypatch):
     assert (main.read_bytes(), wal.read_bytes()) == (before, late)
 
 
+def test_an_unreadable_database_gets_no_new_files(stopped):
+    stopped.cut_short(40)
+    os.truncate(stopped.database, 5000)
+    before = stopped.files()
+    result = repair(stopped.database, stopped.ledger)
+    assert result.returncode == 2
+    assert "database_unreadable" in result.stderr
+    assert stopped.files() == before
+
+
 @pytest.mark.parametrize("remove", [False, True])
 def test_a_whole_ledger_needs_nothing(stopped, remove):
     before = stopped.files()
@@ -335,6 +345,8 @@ def test_a_ledger_that_is_not_one_is_refused_at_once(stopped, ledger):
     ("another deployment", "deployment_id mismatch"),
     ("a complete but damaged record", "digest mismatch"),
     ("an object that is no entry", "unsupported schema"),
+    ("a number", "invalid record"),
+    ("a list", "invalid record"),
     ("no ledger", "must point to the existing ledger"),
 ])
 def test_any_other_state_is_refused_and_left_alone(stopped, damage, says):
@@ -350,6 +362,10 @@ def test_any_other_state_is_refused_and_left_alone(stopped, damage, says):
     elif damage == "another deployment":
         raw = stopped.ledger.read_bytes()
         stopped.ledger.write_bytes(raw.replace(stopped.id.encode(), b"x" * len(stopped.id)))
+    elif damage in ("a number", "a list"):  # No part of a record is valid JSON.
+        tail = {"a number": b"123", "a list": b"[1,2]"}[damage]
+        stopped.ledger.write_bytes(stopped.whole + tail)
+        digest = sha(tail)
     elif damage == "a complete but damaged record":
         tail = stopped.cut_short(-1).replace(b'"account":3', b'"account":9')
         digest = sha(tail)

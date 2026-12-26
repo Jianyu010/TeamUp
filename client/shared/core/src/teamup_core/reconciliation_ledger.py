@@ -363,9 +363,13 @@ def _find_unterminated(
             digests.add(_verify_line(data, path, number, deployment_id).digest)
             offset += len(data)
     content: Literal["part", "record", "newer"] = "part"
-    entry = _json_object(tail)
-    if entry is not None:
-        # Every record ends with its closing brace, so a part of one is never an object.
+    try:
+        found = json.loads(tail)
+    except ValueError:  # Also for bytes that are not UTF-8.
+        pass
+    else:
+        # Every record ends with its closing brace, so a part of one is never valid JSON.
+        entry = found if isinstance(found, dict) else {}
         schema, kind = entry.get("schema"), entry.get("kind")
         if type(schema) is int and (schema > LEDGER_SCHEMA_VERSION or (
             schema == LEDGER_SCHEMA_VERSION
@@ -387,14 +391,6 @@ def _find_unterminated(
         line=number, offset=offset, data=tail, sha256=hashlib.sha256(tail).hexdigest(),
         content=content,
     )
-
-
-def _json_object(data: bytes) -> dict[str, Any] | None:
-    try:
-        found = json.loads(data)
-    except ValueError:  # Also for bytes that are not UTF-8.
-        return None
-    return found if isinstance(found, dict) else None
 
 
 def _save_beside(path: Path, name: str, data: bytes) -> Path:
