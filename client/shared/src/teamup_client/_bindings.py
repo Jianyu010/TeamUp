@@ -143,6 +143,7 @@ class Verdict:
     theirs: frozenset[str]  # They work for another owner's member and stay in use.
     refused: dict[str, frozenset[str]]  # They can still work, with their recorded members.
     retired: tuple[str, str, str] | None  # Nothing works: archive this member, name and scope.
+    unknown: frozenset[str] = frozenset()  # Refused, but never had a member here. It stays in use.
 
 
 @dataclass(frozen=True)
@@ -600,11 +601,14 @@ class BindingManager:
         return ClientError("member_retired", "This TeamUp identity has been retired")
 
     @staticmethod
-    def retired_place_error() -> ClientError:
+    def retired_place_error(unknown: bool = False) -> ClientError:
         return ClientError(
             "member_retired",
             "This session's TeamUp member was retired, and the Server does not let the session "
-            "join again. Use a new session.",
+            "join again. " + (
+                "If the wrong Server answered, waiting or correcting the address is enough. "
+                "Otherwise use a new session." if unknown else "Use a new session."
+            ),
         )
 
     @staticmethod
@@ -672,12 +676,11 @@ class BindingManager:
                 "This session's credential still works, but for a member of another account or of "
                 "the enrollment key. " if working else
                 "The Server does not accept this session's credential, and does not say that it "
-                "has ended. Either it is the wrong Server, or the credential was never used. The "
-                "Client cannot tell which. "
+                "has ended. It may be the wrong Server. "
             ) + "Nothing was changed. The release would delete the credential on this computer. If "
-            "the session never had a member, nothing is lost. If its member was registered with "
-            "the enrollment key, there is no way back to it; otherwise only its own account can "
-            "connect to it again. To go on, repeat the command with --discard-credential.",
+            "its member was registered with the enrollment key, there is no way back to it; "
+            "otherwise only its own account can connect to it again. To go on, repeat the "
+            "command with --discard-credential.",
         )
 
     @staticmethod
@@ -1096,13 +1099,8 @@ class BindingManager:
                 if session.member_id is not None:
                     self.suspend_binding(session, inconsistent=True)
                     error = self.member_changed_error()
-                if self._may_be_held(binding.member_token):
-                    session.last_refusal = monotonic(), error
-                    if session.refused_since is None:
-                        session.refused_since = datetime.now(UTC).isoformat(timespec="seconds")
-                        self._notices.mark_refused(
-                            binding.member_token, self.state_profile, session.refused_since
-                        )
+                if self._confirmed_members(session, binding.member_token):
+                    self._mark_refused(session, error)
                 if error is not exc:
                     raise error from None
             elif session.member_id is not None and not session.inconsistent:
@@ -1141,6 +1139,14 @@ class BindingManager:
             session.reconcile_hold = False
             self._transition(session, "verified")
         return confirmed
+
+    def _mark_refused(self, session: Session, error: ClientError) -> None:
+        session.last_refusal = monotonic(), error
+        if session.refused_since is None:
+            session.refused_since = datetime.now(UTC).isoformat(timespec="seconds")
+            self._notices.mark_refused(
+                session.binding.member_token, self.state_profile, session.refused_since
+            )
 
     async def _record_pin(self, session, profile) -> None:
         binding, theirs = session.binding, False
@@ -1227,9 +1233,13 @@ class BindingManager:
                         if refused.code != "member_identity_changed":
                             raise
                     raise self.other_account_error() from None
-                if verdict is not None and verdict.refused:
+                if verdict is not None and (verdict.refused or verdict.unknown):
                     self._still_withheld(session, joining)
-                    raise self.refused_error(session) from None
+                    error = self.refused_error(session)
+                    if code == "member_retired" and not verdict.refused:
+                        error = self.retired_place_error(unknown=True)
+                    self._mark_refused(session, error)
+                    raise error from None
                 if verdict is not None and verdict.retired is not None:
                     await self._archive(session, *verdict.retired)
                     raise self.retired_place_error() from None
@@ -1334,9 +1344,14 @@ class BindingManager:
 
     def _recorded_members(self, session: Session, token: str) -> frozenset[str]:
         """The members that this Client recorded for a credential at this address."""
-        found = {session.member_id} if token == session.binding.member_token else set()
+        found = self._confirmed_members(session, token)
         if session.pending_bind is not None and token == session.pending_bind[1]:
-            found.add(session.pending_bind[0])
+            found |= {session.pending_bind[0].lower()}
+        return found
+
+    def _confirmed_members(self, session: Session, token: str) -> frozenset[str]:
+        """Those that the Server named for it. An unanswered connection names none."""
+        found = {session.member_id} if token == session.binding.member_token else set()
         binding = replace(session.binding, member_token=token)
         for address in (self.state_profile, *self._server_aliases):
             found.add((self._notices.binding_member(binding_scope(address, binding)) or (None,))[0])
@@ -1390,6 +1405,22 @@ class BindingManager:
             return await self._member_of(token) is None
         return await self.may_drop(session, token)
 
+    async def _may_join(self, session: Session) -> bool:
+        """Whether the credential in use can take a member: it never had one here (#854).
+
+        Then a connection needs no second credential, and none has to give way for it.
+        """
+        token = session.binding.member_token
+        return (
+            not self.is_static(session.identity)
+            and (session.withheld or not session.unbound and session.displaced_info is None)
+            and not self._confirmed_members(session, token)
+            and (
+                not self._may_be_held(token)
+                or (await self._standing(session, token))[0] == "refused"
+            )
+        )
+
     async def _judge(self, session, held, *, place_retired=False) -> Verdict:
         """The one place that decides what happens to a session's credentials (#854).
 
@@ -1403,20 +1434,25 @@ class BindingManager:
             tokens.append(session.binding.member_token)
         if session.pending_bind is not None:
             tokens.append(session.pending_bind[1])
-        theirs, refused, retired = set(), {}, {}
+        theirs, unknown, refused, retired = set(), set(), {}, {}
         for token in dict.fromkeys(tokens):
             standing, member_id, role = await self._standing(session, token)
             if standing == "works":
                 if held is None or member_id != held["member_id"].lower():
                     theirs.add(token)
             elif standing == "refused":
-                refused[token] = self._recorded_members(session, token)
+                if token == session.binding.member_token and not self._confirmed_members(
+                    session, token
+                ):
+                    unknown.add(token)
+                else:
+                    refused[token] = self._recorded_members(session, token)
             elif standing == "retired":
                 retired[member_id] = role, binding_scope(
                     self.state_profile, replace(session.binding, member_token=token)
                 )
-        if theirs or refused or held is not None:
-            return Verdict(frozenset(theirs), refused, None)
+        if theirs or unknown or refused or held is not None:
+            return Verdict(frozenset(theirs), refused, None, frozenset(unknown))
         for member_id, (role, scope) in retired.items():
             if await self._owns_retired(member_id, place_retired):
                 return Verdict(frozenset(), {}, (member_id, role, scope))
@@ -2223,7 +2259,8 @@ class BindingManager:
         # configured here to observe the displacement itself.
         canceled = (
             association[2]
-            if association and not same_actor and previous_token != token
+            if association and not same_actor
+            and (previous_token != token or session.member_id is None)
             else None
         )
         self._notices.save_session_member_binding(
@@ -2248,6 +2285,7 @@ class BindingManager:
                     session, "verified" if session.wake_connected else "wake_changed"
                 )
             return confirmed
+        rescoped = session.scope != scope
         session.binding, session.scope = binding, scope
         session.refused_since = session.last_refusal = None
         session.identity_ready.clear()
@@ -2262,7 +2300,7 @@ class BindingManager:
         session.reconcile_hold = False
         if (
             self._stop_session is not None
-            and previous_token != token
+            and (previous_token != token or rescoped)
             and session.workers
         ):
             self._stop_session(session)
@@ -2340,9 +2378,10 @@ class BindingManager:
 
         The one way back from every state (mcp-client-v1.md#session-attachment, #854): the
         Server says which member it holds for the session, and the next registration or
-        connection starts with a new credential. Nothing local changes before the Server
-        has answered, and a repeat after an interruption finishes the local part. A credential
-        that the account could not get back is deleted only if a person confirmed it.
+        connection starts with a new credential, or with one that never had a member. Nothing
+        local changes before the Server has answered, and a repeat after an interruption finishes
+        the local part. A credential that the account could not get back is deleted only if a
+        person confirmed it.
         """
         listing = await self._account_members(account)
         held = self._held_in(session, listing)
@@ -2355,7 +2394,8 @@ class BindingManager:
         lost = any(not members & mine for members in verdict.refused.values())
         if (verdict.theirs - kept or lost) and not discard:
             raise self.loss_error(bool(verdict.theirs - kept))
-        stays = session.binding.member_token in kept
+        # One that never had a member here stays, and joins again. So nothing is lost (#854).
+        stays = session.binding.member_token in kept | verdict.unknown
         receipt: dict = {"member_id": None, "released": False}
         if held is not None:
             # The listed epoch keeps a delayed command from releasing a later binding.
@@ -2369,6 +2409,7 @@ class BindingManager:
         if session.pending_bind is not None and session.pending_bind[1] not in kept:
             self._clear_intent(session, session.pending_bind[1])
         if stays:
+            session.last_refusal = None  # The next call asks again.
             return receipt
         member_id = receipt["member_id"] or session.member_id
         session.withheld = False
@@ -2425,7 +2466,10 @@ class BindingManager:
             raise self.refused_error(session)
         if verdict.retired is not None:
             await self._archive(session, *verdict.retired)
-        raise self.retired_place_error()
+        error = self.retired_place_error(unknown=bool(verdict.unknown))
+        if verdict.unknown:
+            self._mark_refused(session, error)
+        raise error
 
     async def connect_binding(
         self,
@@ -2484,8 +2528,11 @@ class BindingManager:
             )
             # The Server owns exclusivity. A cached incumbent can have already
             # released or been displaced on another machine.
+            own = session.member_id == target_id or (
+                session.pending_bind is None and await self._may_join(session)
+            )
             if (
-                session.member_id != target_id
+                not own
                 and (session.pending_bind or (None, None))[1] != session.binding.member_token
                 and not await self._may_replace(session)
             ):
@@ -2496,10 +2543,9 @@ class BindingManager:
                         "teamup_register to use it, or release it before connecting to another.",
                     )
                 raise self.refused_error(session)
-            if session.pending_bind is None:
-                candidate = session.binding.member_token
-                if session.member_id != target_id:
-                    candidate = self._new_credential()
+            earlier = session.pending_bind is not None
+            if not earlier:
+                candidate = session.binding.member_token if own else self._new_credential()
                 session.pending_bind = self._notices.start_bind(
                     self._record_profile(session.identity),
                     session.identity,
@@ -2539,13 +2585,22 @@ class BindingManager:
                 if isinstance(exc, ClientError) and exc.code != "unavailable":
                     with suppress(ClientError, OSError):
                         # An earlier attempt whose answer was lost may have bound it.
-                        if session.pending_bind and await self.may_drop(session, token):
+                        if session.pending_bind and (
+                            # Only this request used it for that member, and it stays stored.
+                            not earlier
+                            and token == session.binding.member_token and not session.withheld
+                            or await self.may_drop(session, token)
+                        ):
                             self._clear_intent(session, token)
                 if held is not None:
                     await self._restore_after_rejection(held, sync_retirement, exc)
                 if isinstance(exc, ClientError) and exc.code == "conflict":
-                    if session.pending_bind is not None:
-                        raise self.refused_error(session) from None
+                    if session.pending_bind is not None or self._may_be_held(
+                        session.binding.member_token
+                    ) and not session.unbound:
+                        error = self.refused_error(session)
+                        self._mark_refused(session, error)
+                        raise error from None
                     raise self.held_error(session) from None
                 raise
             epoch = result.get("binding_epoch")
@@ -2680,12 +2735,8 @@ class BindingManager:
             # A session an older Client rejected may not have been looked at yet.
             self._notices.resolve_upgraded_releases(self._may_hold_binding)
             return {"state": state, "server_release": self._reject(identity)}
-        row = self._notices.session(*identity)
         if not self._notices.decide_session(*identity, state, server_url=self.state_profile):
             raise ClientError("not_found", "Unknown session")
-        if row is not None and row["state"] == "pending":
-            # Every version of the Client records the approval before the first use.
-            self._never_sent.add(row["member_token"])
         # No wait separates this from the store's transaction above.
         self._decisions[identity] = self._decisions.get(identity, 0) + 1
         self._refused_since.pop(identity, None)
