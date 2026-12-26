@@ -28,6 +28,15 @@ HIDDEN_REQUESTS = [
 
 
 class Notices:
+    def start_at(self, *_args):
+        return ()
+
+    def use_credential(self, binding, _server_url, **_kwargs):
+        return binding.member_token
+
+    def refused_since(self, _token, _server_url):
+        return None
+
     def session_member_binding(self, server_profile, identity):
         return None
 

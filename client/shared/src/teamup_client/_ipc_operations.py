@@ -354,6 +354,7 @@ MINT_TICKET = Operation(
 )
 OWNER_OPERATIONS = {
     "sessions": Operation(),
+    "server_address": Operation(),
     "decide_session": Operation(
         required={
             **IDENTITY,
@@ -371,7 +372,10 @@ OWNER_OPERATIONS = {
     }),
     "session_room_visible_to": Operation(required={**IDENTITY, **ROOM}),
     "retire_session": Operation(required=IDENTITY),
-    "release_session": Operation(required=IDENTITY, optional={"owner_override": _boolean}),
+    # `discard_credential` confirms that a credential nobody can get back may be deleted.
+    "release_session": Operation(
+        required=IDENTITY, optional={"owner_override": _boolean, "discard_credential": _boolean},
+    ),
     "bind_session": Operation(
         required={**IDENTITY, "member_id": is_uuid},
         optional={"owner_override": _boolean, "force": _boolean, "connect_wake": _boolean},

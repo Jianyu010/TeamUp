@@ -26,6 +26,7 @@ class ReleaseServer:
     """The Server routes a rejection and its reconciliation use, with the Server's own answers."""
 
     def __init__(self):
+        self.listed = []  # What the account sees of its members' bindings.
         self.bound = {}  # member token -> member ID
         self.epochs = {}  # member ID -> binding epoch, 1 when absent
         self.fail = {}  # route -> error code, raised until removed
@@ -124,7 +125,7 @@ class ReleaseServer:
                 "wake_connected": True, "displaced": False,
             }
         if path == "/account/members":
-            return {"members": []}
+            return {"members": self.listed}
         if path == "/invitations":
             return {"invitations": []}
         raise AssertionError((method, path))

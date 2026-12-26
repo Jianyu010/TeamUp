@@ -109,7 +109,7 @@ python3 -m scripts.ci.version --local --sha "$revision" > "$stage/TEAMUP-VERSION
 
 启用本路径后，成员不再需要服务器 SSH 账号或隧道，TeamUp 账号登录即为唯一访问入口；服务器 SSH 账号仍属服务器管理员的信任边界。Client 配置与 [可信团队试用](team-pilot.zh-CN.md) 相比只有两点区别：
 
-- `server_url` 写就绪检查命令输出的地址：`https://<DNS>`，端口不是 443 时写 `https://<DNS>:<port>`；
+- `server_url` 写就绪检查命令输出的地址：`https://<DNS>`，端口不是 443 时写 `https://<DNS>:<port>`；如果这个配置里已有同一台 Server 在旧地址下的 agent，请先停止 Client，再用 `teamup-client server-moved` [迁移它们](mcp-client-v1.md#owner-commands)；否则 Client 不会把它们的凭据发给新地址；
 - 使用私有 CA 时，增加 `ca_file` 指向管理员分发的 CA 证书，Client 据此校验服务器证书。请把这个文件的 SHA-256 与管理员的就绪检查命令输出的值对照。
 
 随后的 `login`、`serve` 与本机 MCP 装载步骤不变。
