@@ -13,6 +13,7 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from pathlib import Path
 
 import httpx
 import pytest
@@ -21,8 +22,14 @@ from teamup_core.reconciliation_ledger import (
     finish_unterminated_line,
     load_and_verify_ledger,
 )
-from teamup_server.collaboration import Collaboration
-from teamup_server.private_paths import FIRST_SETUP_MARKER, create_private_directory
+from teamup_server import ledger_repair
+from teamup_server.collaboration import Collaboration, ledger_state_offline
+from teamup_server.private_paths import (
+    FIRST_SETUP_MARKER,
+    PrivatePathError,
+    create_private_directory,
+    require_private,
+)
 
 from tests._env import PROCESS_START_TIMEOUT
 from tests.scenarios import _stack
@@ -151,6 +158,7 @@ def test_the_line_is_saved_and_removed(stopped):
     saved = taken.with_name(taken.name + ".1")
     assert saved.read_bytes() == tail
     assert str(saved.resolve()) in result.stdout
+    require_private(saved, directory=False)
     if sys.platform != "win32":
         assert saved.stat().st_mode & 0o777 == 0o600
     assert stopped.append(4).seq == 3
@@ -159,6 +167,66 @@ def test_the_line_is_saved_and_removed(stopped):
     assert again.returncode == 0, again.stderr
     assert "Nothing to do" in again.stdout
     assert len(load_and_verify_ledger(stopped.ledger, expected_deployment_id=stopped.id)) == 3
+
+
+def test_nothing_is_removed_when_the_saved_line_would_not_be_private(stopped, monkeypatch):
+    tail, checked = stopped.cut_short(40), []
+
+    def refuse(folder):
+        checked.append(folder)
+        raise PrivatePathError("private_path_acl_unsafe")
+
+    monkeypatch.setattr(ledger_repair, "require_windows_private", refuse, raising=False)
+    before = stopped.files()
+    paths = ["--db", str(stopped.database), "--ledger", str(stopped.ledger)]
+    with pytest.raises(ValueError, match="private_path_acl_unsafe.*Nothing was changed"):
+        ledger_repair.run(
+            ledger_repair.parser().parse_args([*paths, "--remove", sha(tail)]), None
+        )
+    assert checked == [stopped.folder.resolve()]
+    assert stopped.files() == before
+    ledger_repair.run(ledger_repair.parser().parse_args(paths), None)  # Showing saves nothing.
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows access rules")
+def test_a_shared_windows_folder_is_refused_for_the_saved_line(stopped):
+    tail = stopped.cut_short(40)
+    shared = create_private_directory(stopped.folder / "shared")
+    subprocess.run(
+        ["icacls", str(shared), "/grant", "Administrators:(OI)(CI)F"],
+        check=True, capture_output=True, env=_stack.clean_env(),
+    )
+    ledger = Path(shutil.copyfile(stopped.ledger, shared / "ledger.jsonl"))
+    refused = repair(stopped.database, ledger, "--remove", sha(tail))
+    assert refused.returncode == 2
+    assert "private_path_acl_unsafe" in refused.stderr
+    assert [path.name for path in shared.iterdir()] == ["ledger.jsonl"]
+    assert ledger.read_bytes() == stopped.whole + tail
+    shown = repair(stopped.database, ledger)
+    assert shown.returncode == 0, shown.stderr
+
+
+def test_a_wal_that_appears_before_the_lock_is_left_alone(stopped, monkeypatch):
+    # A process that commits and is killed after the WAL was inspected, before the lock.
+    main, wal = stopped.database, stopped.folder / "server.db-wal"
+    copy = stopped.folder / "copy.db"
+    shutil.copyfile(main, copy)
+    with closing(sqlite3.connect(copy)) as db:
+        with db:
+            db.execute("CREATE TABLE late (x)")
+        late = Path(f"{copy}-wal").read_bytes()
+    assert late
+    before, connect = main.read_bytes(), sqlite3.connect
+
+    def commit_first(*args, **kwargs):
+        if not wal.exists():
+            wal.write_bytes(late)
+        return connect(*args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", commit_first)
+    with ledger_state_offline(main) as (deployment, _):
+        assert deployment == stopped.id
+    assert (main.read_bytes(), wal.read_bytes()) == (before, late)
 
 
 @pytest.mark.parametrize("remove", [False, True])
@@ -322,7 +390,7 @@ raise SystemExit(main())
 
 def test_a_server_killed_during_an_append_starts_again_after_the_repair(ws, monkeypatch):
     data = create_private_directory(ws.path("server"))
-    database, ledger, password = data / "server.db", ws.path("ledger.jsonl"), new_secret()
+    database, ledger, password = data / "server.db", data / "ledger.jsonl", new_secret()
     with closing(Collaboration(database, {})) as core:
         sessions = {}
         for name in ("alice", "carol"):

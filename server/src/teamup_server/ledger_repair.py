@@ -7,6 +7,7 @@ import argparse
 from pathlib import Path
 
 from .collaboration import CollaborationError, StorageGuard, ledger_state_offline
+from .private_paths import PrivatePathError, require_windows_private
 from .reconciliation_ledger import (
     UnterminatedLine,
     finish_unterminated_line,
@@ -64,6 +65,15 @@ def run(args: argparse.Namespace, storage_guard: StorageGuard | None) -> None:
         raise ValueError("--ledger must point to the existing ledger, a regular file")
     if args.ledger.samefile(args.db):
         raise ValueError("--ledger points to the database, not to the ledger")
+    if args.remove is not None:
+        try:  # On Windows the saved line gets the access rules of this folder.
+            require_windows_private(args.ledger.resolve().parent)
+        except PrivatePathError as exc:
+            raise ValueError(
+                f"{exc.category}: the removed line is saved in the ledger's folder, which is "
+                "not private to your account. Nothing was changed. Move the ledger to a "
+                "private folder first"
+            ) from None
     try:
         with ledger_state_offline(args.db, storage_guard=storage_guard) as (deployment, applied):
             print(_repair(args, deployment, applied))
