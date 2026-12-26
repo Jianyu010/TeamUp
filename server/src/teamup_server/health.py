@@ -40,25 +40,23 @@ class Health:
         self._logged: dict[tuple[Status, str], tuple[float, int]] = {}
         self._running: asyncio.Task[None] | None = None
         self._has_thread = False
+        self._started = 0.0
         self._ended: float | None = None
-        self._seconds = 0.0
-        # Since when no probe has succeeded; None after a success.
-        self._waiting_since: float | None = None
-        self._failure: str | None = None
+        # The last failure, and the time from the first to the last of those in a row.
+        self._failure: tuple[str, float, float] | None = None
 
     async def status(self) -> Status:
         now = monotonic()
         if self._running is None and (self._ended is None or now - self._ended >= REUSE_SECONDS):
-            if self._waiting_since is None:
-                self._waiting_since = now
+            self._started = now
             self._has_thread = False
-            self._running = asyncio.create_task(self._run(now))
+            self._running = asyncio.create_task(self._run())
         if self._running is not None:
             # Not cancelled with the caller, because others may wait for the same probe.
             await asyncio.wait({self._running}, timeout=SLOW_SECONDS)
         return self._report()
 
-    async def _run(self, started: float) -> None:
+    async def _run(self) -> None:
         def probe() -> None:
             self._has_thread = True
             self._probe()
@@ -66,12 +64,13 @@ class Health:
         try:
             await run_in_threadpool(probe)
         except Exception as error:  # noqa: BLE001 - whatever it is, the probe failed
-            self._failure = getattr(error, "code", None) or type(error).__name__
+            first = self._failure[1] if self._failure else self._started
+            name = getattr(error, "code", None) or type(error).__name__
+            self._failure = name, first, monotonic()
         else:
-            self._waiting_since = self._failure = None
+            self._failure = None
         finally:
             self._ended = monotonic()
-            self._seconds = self._ended - started
             self._running = None
 
     def _report(self) -> Status:
@@ -106,14 +105,17 @@ class Health:
         if error := self._storage_error():
             yield f"storage error ({error[0]})", error[1], 0.0
         yield "no slot for signed-in requests", self._blocked(), SLOW_SECONDS
-        if self._waiting_since is None:
-            yield "the probe took long", 0.0, SLOW_SECONDS - self._seconds
-            return
-        waited = monotonic() - self._waiting_since
-        if not self._has_thread:
+        # Time when nobody asked counts only between two failures.
+        now, since = monotonic(), self._since_commit()
+        committed = float("-inf") if since is None else now - since
+        if self._failure:
+            name, first, last = self._failure
+            yield f"the probe failed ({name})", max(0.0, last - max(first, committed)), 0.0
+        if self._running is None:
+            if self._ended is not None and self._ended - self._started >= SLOW_SECONDS:
+                yield "the probe took long", 0.0, 0.0
+        elif self._has_thread:
+            yield "the probe waits", max(0.0, now - max(self._started, committed)), 0.0
+        else:
             # Commits prove nothing here: maintenance writes on a thread of its own.
-            yield "no worker thread", waited, 0.0
-            return
-        since = self._since_commit()
-        waited = waited if since is None else min(waited, since)
-        yield f"the probe {f'failed ({self._failure})' if self._failure else 'waits'}", waited, 0.0
+            yield "no worker thread", now - self._started, 0.0

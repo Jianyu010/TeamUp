@@ -140,6 +140,63 @@ def test_a_probe_without_a_thread_is_stuck_although_writes_finish(world, monkeyp
     run(scenario())
 
 
+@pytest.mark.parametrize("thread", [False, True])
+def test_an_old_failure_does_not_age_a_probe_that_only_begins_to_wait(world, monkeypatch, thread):
+    async def scenario():
+        world.error, world.since = OSError(), None
+        assert await world.health.status() == "slow"
+        world.error = None
+        world.free.clear()
+        world.probes = 0
+        world.now += 3600  # Nobody asks for an hour.
+        if not thread:
+
+            async def no_thread(call):
+                await asyncio.Event().wait()
+
+            monkeypatch.setattr(health_module, "run_in_threadpool", no_thread)
+        assert await world.health.status() == "slow"
+        world.now += 29.9
+        assert world.judge() == "slow"
+        world.now += 0.1
+        assert world.judge() == "stuck"
+        world.free.set()
+
+    run(scenario())
+
+
+def test_failures_that_each_take_long_are_stuck_too(world):
+    """Whoever asks sees only a probe that has just begun to wait, never its failure."""
+    async def scenario():
+        world.error, world.since = OSError(), None
+        for expected in ("slow", "slow", "stuck", "stuck"):
+            world.probes = 0
+            world.free.clear()
+            assert await world.health.status() == expected
+            world.now += 5
+            world.free.set()
+            while world.health._running is not None:
+                await asyncio.sleep(0.001)
+            world.now += 25
+
+    run(scenario())
+
+
+def test_a_commit_ends_what_was_counted_before_it(world):
+    async def scenario():
+        world.error, world.since = OSError(), None
+        assert await world.health.status() == "slow"
+        world.now += 40
+        assert await world.health.status() == "stuck"
+        world.now += 3600
+        world.since = 35.0  # After the failures, though more than 30 seconds ago.
+        world.free.clear()
+        assert await world.health.status() == "slow"
+        world.free.set()
+
+    run(scenario())
+
+
 def test_failing_probes_are_slow_and_then_stuck_and_recover(world, caplog):
     async def scenario():
         world.error, world.since = CollaborationError("storage_closed"), None
