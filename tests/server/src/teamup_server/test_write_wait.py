@@ -2,6 +2,7 @@
 
 import json
 import logging
+import sqlite3
 import threading
 import time
 from collections import deque
@@ -48,19 +49,26 @@ def held_turn(core):
 @contextmanager
 def in_thread(call):
     """Run ``call`` beside the test; yields its outcome and the event that it ended."""
-    outcome, ended = [], threading.Event()
+    outcome, unexpected, ended = [], [], threading.Event()
 
     def run():
         try:
             outcome.append(call())
         except CollaborationError as error:
             outcome.append(error)
-        ended.set()
+        except BaseException as error:  # noqa: BLE001 - raised again in the test's own thread.
+            unexpected.append(error)
+        finally:
+            ended.set()
 
     thread = threading.Thread(target=run, daemon=True)
     thread.start()
-    yield outcome, ended
-    thread.join(WAIT)
+    try:
+        yield outcome, ended
+    finally:
+        thread.join(WAIT)
+        if unexpected:
+            raise unexpected[0]
     assert not thread.is_alive()
 
 
@@ -71,12 +79,23 @@ def usernames(core):
 def test_a_write_gives_up_after_its_time_and_never_happens(core, monkeypatch):
     assert core_module._WRITE_WAIT_SECONDS == 4.0
     monkeypatch.setattr(core_module, "_WRITE_WAIT_SECONDS", 0.3)
-    started = time.monotonic()
-    with held_turn(core), in_thread(lambda: core.create_account("late", PASSWORD)) as (out, ended):
-        assert ended.wait(WAIT)
-        waited = time.monotonic() - started
-        # Each reading can be off by one step of the clock, which is 16 ms on Windows.
-        assert waited >= 0.3 - 2 * time.get_clock_info("monotonic").resolution
+    acquire, waits = core._write_lock.acquire, []
+
+    def timed(timeout):
+        started = time.monotonic()
+        got = acquire(timeout=timeout)
+        waits.append((timeout, got, time.monotonic() - started))
+        return got
+
+    with held_turn(core):
+        monkeypatch.setattr(core._write_lock, "acquire", timed)
+        with in_thread(lambda: core.create_account("late", PASSWORD)) as (out, ended):
+            assert ended.wait(WAIT)
+    # No upper bound for the time itself, which depends on the machine: the limit is exact.
+    ((limit, got, waited),) = waits
+    assert limit == 0.3 and not got
+    # Each reading can be off by one step of the clock, which is 16 ms on Windows.
+    assert waited >= 0.3 - 2 * time.get_clock_info("monotonic").resolution
     (error,) = out
     assert isinstance(error, CollaborationError) and error.code == "unavailable"
     assert 2 <= error.retry_after <= 8
@@ -208,14 +227,17 @@ def test_a_write_that_gets_its_turn_in_time_goes_on(core):
 
 def test_maintenance_waits_for_its_turn_without_giving_up(core, monkeypatch, caplog):
     monkeypatch.setattr(core_module, "_WRITE_WAIT_SECONDS", 0.0)
-    with held_turn(core) as release, in_thread(core.maintain_rooms) as (out, ended):
+
+    def maintain():
+        # Only maintenance is patient: the exception ends with it, on its own thread.
+        return core.maintain_rooms(), core_module._PATIENT.get()
+
+    with held_turn(core) as release, in_thread(maintain) as (out, ended):
         assert not ended.wait(0.6)
         release.set()
         assert ended.wait(WAIT)
-    assert out == [False]
+    assert out == [(False, False)]
     assert caplog.records == []
-    # Only maintenance is patient: the exception ends with it.
-    assert core_module._PATIENT.get() is False
 
 
 @pytest.mark.parametrize("patient", [False, True])
@@ -272,12 +294,36 @@ def test_a_stop_interrupts_only_work_that_allows_it(core):
     started.clear()
     with in_thread(lambda: endless(True)) as (out, ended):
         assert started.wait(WAIT)
+        latest = time.monotonic() + WAIT
         while not ended.wait(0.05):
+            assert time.monotonic() < latest, "the stop interrupted nothing"
             core.begin_stop()
     assert out[0].code == "storage_closed"
     with pytest.raises(CollaborationError, match="storage_closed"):  # Nor may new work begin.
         endless(True)
     assert core._interruptible is None
+
+
+@pytest.mark.parametrize("stopping", [False, True])
+def test_an_interrupt_that_sqlite_reports_as_a_plain_error_counts_too(core, stopping):
+    """SQLite says "vtable constructor failed" if it was just setting up ``json_each``."""
+    with (
+        pytest.raises(CollaborationError if stopping else sqlite3.OperationalError) as raised,
+        core._transaction(write=True) as connection,
+        core._interruptible_work(connection),
+    ):
+        if stopping:
+            core.begin_stop()
+        connection.execute("SELECT 1 FROM missing")  # The same error code, at will.
+    assert not stopping or raised.value.code == "storage_closed"
+
+
+def test_an_interrupt_after_the_last_statement_does_not_reach_the_commit(core):
+    with core._transaction(write=True) as connection, core._interruptible_work(connection):
+        connection.execute("CREATE TABLE probe (x)")
+        core.begin_stop()
+    with core._transaction() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM probe").fetchone()[0] == 0
 
 
 def test_closing_interrupts_a_statement_that_began_after_the_stop(core):

@@ -3,15 +3,16 @@
 import asyncio
 import re
 from collections import deque
-from collections.abc import Callable, Collection
+from collections.abc import Awaitable, Callable, Collection
 from enum import Enum
 from hashlib import sha256
 from random import randint
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 from anyio import CapacityLimiter
 from anyio.to_thread import run_sync
 from starlette.responses import JSONResponse
+from starlette.routing import Match
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 
@@ -35,6 +36,7 @@ LIMITS = {
 }
 QUEUE_SECONDS = 4.0
 REMEMBER_SECONDS = 30.0
+LAST_BODY_SECONDS = 1.0  # For the rest of a body whose request a stop has answered.
 _REMEMBER_AT_MOST = 10_000
 
 _READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
@@ -71,13 +73,34 @@ def _credential(scope: Scope) -> str | None:
     return None
 
 
+def _reads_whole_body(scope: Scope) -> bool:
+    """Whether a route uses the body; a ``GET`` route asks at most whether there is one."""
+    return scope["method"] not in _READ_METHODS and (
+        "app" not in scope
+        or any(route.matches(scope)[0] is Match.FULL for route in scope["app"].routes)
+    )
+
+
+class _Question:
+    """Whether one credential is signed in, for all requests that ask at the same time."""
+
+    def __init__(self) -> None:
+        self.answer: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+        self.waiting = 0
+
+
 class SignedIn:
     """Knows which credentials are signed in. Only chooses the slot; it authorizes nothing."""
 
-    def __init__(self, check: Callable[[Collection[str]], set[str]]) -> None:
+    def __init__(
+        self,
+        check: Callable[[Collection[str]], set[str]],
+        until_stop: Callable[[asyncio.Future[bool], float], Awaitable[bool]],
+    ) -> None:
         self._check = check
+        self._until_stop = until_stop
         self._known: dict[bytes, float] = {}  # Digest, and until when.
-        self._asked: dict[str, asyncio.Future[bool]] = {}
+        self._asked: dict[str, _Question] = {}  # Not yet part of a check.
         self._asking: asyncio.Task[None] | None = None
 
     def remembers(self, credential: str) -> bool:
@@ -91,14 +114,20 @@ class SignedIn:
         self._known[digest] = asyncio.get_running_loop().time() + REMEMBER_SECONDS
 
     async def includes(self, credential: str, seconds: float) -> bool:
-        loop = asyncio.get_running_loop()
-        answer = self._asked.get(credential)
-        if answer is None:
-            answer = self._asked[credential] = loop.create_future()
+        question = self._asked.get(credential)
+        if question is None:
+            question = self._asked[credential] = _Question()
         if self._asking is None:
             self._asking = asyncio.create_task(self._ask())
-        await asyncio.wait({answer}, timeout=seconds)
-        if not (answer.done() and answer.result()):
+        question.waiting += 1
+        try:
+            answered = await self._until_stop(question.answer, seconds)
+        finally:
+            question.waiting -= 1
+            # While a check hangs, the questions that nobody waits for must not pile up.
+            if not question.waiting and self._asked.get(credential) is question:
+                del self._asked[credential]
+        if not (answered and question.answer.result()):
             return False
         self.remember(credential)
         return True
@@ -115,8 +144,8 @@ class SignedIn:
                 except Exception:  # noqa: BLE001, S110 - the request itself meets and reports it.
                     pass
                 finally:
-                    for credential, answer in asked.items():
-                        answer.set_result(credential in found)
+                    for credential, question in asked.items():
+                        question.answer.set_result(credential in found)
         finally:
             self._asking = None
 
@@ -145,6 +174,7 @@ class RequestSlots:
         self.stopping = False
         self.refused = 0
         self.cancelled = 0
+        self._stops: set[asyncio.Future[None]] = set()  # One for each ``until_stop``.
 
     def at_once(self, group: Group, writes: bool) -> bool:
         lane = self.lanes[group]
@@ -185,9 +215,25 @@ class RequestSlots:
                 lane.active[kind] += 1
                 queue.popleft().set_result(True)
 
+    async def until_stop[T](self, wanted: asyncio.Future[T], seconds: float | None = None) -> bool:
+        """Wait for ``wanted``, but not past a stop; return whether it is done."""
+        if not self.stopping:
+            stop = asyncio.get_running_loop().create_future()
+            self._stops.add(stop)
+            try:
+                await asyncio.wait(
+                    {wanted, stop}, timeout=seconds, return_when=asyncio.FIRST_COMPLETED
+                )
+            finally:
+                self._stops.discard(stop)
+        return wanted.done()
+
     def stop(self) -> None:
         """Refuse everything that waits, now and from now on."""
         self.stopping = True
+        for stop in self._stops:
+            if not stop.done():
+                stop.set_result(None)
         for lane in self.lanes.values():
             for queue in lane.queues.values():
                 while queue:
@@ -207,6 +253,23 @@ class RequestSlots:
         )
 
 
+def _ending_after(body: asyncio.Future[Any], send: Send) -> Send:
+    """Send the whole answer at once, but end it only after the body, or a moment later.
+
+    The HTTP server closes the connection at the end. If the sender were still writing
+    then, it could lose the answer.
+    """
+
+    async def last(message: Message) -> None:
+        if message["type"] == "http.response.body":
+            await send({**message, "more_body": True})
+            await asyncio.wait({body}, timeout=LAST_BODY_SECONDS)
+            message = {"type": "http.response.body", "body": b""}
+        await send(message)
+
+    return last
+
+
 class SlotGate:
     """Lets a request reach the application only with a slot."""
 
@@ -220,7 +283,7 @@ class SlotGate:
     ) -> None:
         self._app = app
         self._slots = slots
-        self._signed_in = SignedIn(signed_in)
+        self._signed_in = SignedIn(signed_in, slots.until_stop)
         self._unavailable = unavailable
         self._error_key = error_key
 
@@ -232,6 +295,25 @@ class SlotGate:
             response.headers["Retry-After"] = str(randint(2, 8))
         await response(scope, receive, send)
 
+    async def _body(self, scope: Scope, receive: Receive) -> deque[Message] | None:
+        """Take the body in, or return nothing if the sender left. Keep only what is needed."""
+        arrived: deque[Message] = deque()
+        whole, more = _reads_whole_body(scope), True
+        while more:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return None
+            more = message.get("more_body", False)
+            if self._slots.stopping:
+                arrived.clear()  # It is refused, or about to be.
+            elif whole or not arrived:
+                arrived.append(message)
+            elif not arrived[0].get("body"):
+                arrived[0] = message
+        if arrived:
+            arrived[-1] = {**arrived[-1], "more_body": False}
+        return arrived
+
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self._app(scope, receive, send)
@@ -241,14 +323,17 @@ class SlotGate:
             await self._app(scope, receive, send)
             return
         # The body first: a slow sender must not hold a slot.
-        arrived: deque[Message] = deque()
-        while True:
-            message = await receive()
-            arrived.append(message)
-            if message["type"] == "http.disconnect":
+        body = asyncio.create_task(self._body(scope, receive))
+        try:
+            if not await slots.until_stop(body):
+                slots.refused += 1
+                await self._refuse(scope, receive, _ending_after(body, send), retry=True)
                 return
-            if not message.get("more_body", False):
-                break
+        finally:
+            body.cancel()
+        arrived = body.result()
+        if arrived is None:
+            return
 
         writes = may_write(method, path)
         clock = asyncio.get_running_loop().time

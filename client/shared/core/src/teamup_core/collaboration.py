@@ -4414,7 +4414,11 @@ class Collaboration:
                 raise CollaborationError("storage_closed")
             yield
         except sqlite3.OperationalError as error:
-            if getattr(error, "sqlite_errorcode", 0) != sqlite3.SQLITE_INTERRUPT:
+            code = getattr(error, "sqlite_errorcode", 0)
+            # An interrupt that meets SQLite setting up json_each comes back as a plain error.
+            if code != sqlite3.SQLITE_INTERRUPT and not (
+                self._stopping and code == sqlite3.SQLITE_ERROR
+            ):
                 raise
             raise CollaborationError("storage_closed") from None
         finally:

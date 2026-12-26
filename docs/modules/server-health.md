@@ -60,7 +60,7 @@ One slow write must not collect requests without end. Tracked in [#829](https://
 
 A sign-in or password change that is refused this way does not count as a failed attempt ([account login](account-login-v1.md)). Only a password that was checked and found wrong does.
 
-**Request slots.** The Gateway works on at most 38 requests at once, not counting those that need no slot. A request holds its slot from the time its body has arrived until its response starts, so an event stream holds one only while it opens.
+**Request slots.** The Gateway works on at most 38 requests at once, not counting those that need no slot. A request holds its slot from the time its body has arrived until its response starts, so an event stream holds one only while it opens. Of a body that no route reads in full, because the path or method is unknown or the request is a `GET`, the Gateway keeps only the start.
 
 | Requests | Slots | Of these at most for writes, and at most for reads | Queue, for writes and for reads each |
 | --- | --- | --- | --- |
@@ -86,7 +86,7 @@ A sign-in or password change that is refused this way does not count as a failed
 
 When the Server is told to stop:
 
-1. Requests that wait for a slot or for the write turn are answered with 503 at once, as are requests that still arrive on open connections. A write whose turn comes in that same moment is still carried out and answered as usual.
+1. Requests that wait for a slot or for the write turn are answered with 503 at once, as are requests that still arrive on open connections. This includes requests whose credential is being checked and requests whose body has not fully arrived. The rest of such a body is thrown away for up to 1 second, so that the sender can read the answer before the connection closes. A write whose turn comes in that same moment is still carried out and answered as usual.
 2. Maintenance starts no further sweep. A running purge batch, the building of a purge index and the pruning of the room log are interrupted. The interrupted transaction is rolled back, and the next pass after the restart takes the work up again, because each of them starts from what it finds in the database. No other sweep is interrupted, because closing a room, for example, writes to the reconciliation ledger before it commits. Those are short, and the stop waits for them as before.
 3. Requests that are being worked on have 5 seconds to finish. After that they are cancelled and answered with 503 without `Retry-After`, because their write may still be applied.
 
