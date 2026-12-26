@@ -53,12 +53,12 @@ _STALL_TRIGGERS: list[Path] = []
 
 def _append_stall_log(kept, text):
     """Append under the lock the watched processes use for the shared log."""
-    spec = importlib.util.spec_from_file_location(
-        "teamup_test_stall_log_turn", _ON_DEMAND_WATCH / "log_turn.py"
-    )
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
     try:
+        spec = importlib.util.spec_from_file_location(
+            "teamup_test_stall_log_turn", _ON_DEMAND_WATCH / "log_turn.py"
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
         module.append(kept, text)
     except (OSError, ImportError, AttributeError) as error:
         print(f"stall-watch: shared log skipped ({type(error).__name__})", file=sys.stderr)

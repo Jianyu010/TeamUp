@@ -5,6 +5,8 @@ import importlib.util
 import _live_server
 from _live_server import STALL_WATCH, append_stall_log
 
+from tests.integration import test_loop
+
 
 def _log_turn():
     """The lock module, loaded by path the way the parent loads it."""
@@ -56,3 +58,16 @@ def test_the_parent_says_when_the_lock_module_is_unavailable(
     append_stall_log(kept, "=== a test\n")
     assert not kept.exists()
     assert "shared log skipped (ImportError)" in capsys.readouterr().err
+
+
+def test_the_loop_parent_still_touches_the_triggers_when_the_lock_module_is_unavailable(
+    tmp_path, capsys, monkeypatch
+):
+    # A directory without log_turn.py: the load fails before anything is appended.
+    monkeypatch.setattr(test_loop, "_ON_DEMAND_WATCH", tmp_path)
+    monkeypatch.setenv("TEAMUP_TEST_STALL_DUMP_LOG", str(tmp_path / "stalls.log"))
+    trigger = tmp_path / "server.stall-dump"
+    monkeypatch.setattr(test_loop, "_STALL_TRIGGERS", [trigger])
+    test_loop._ask_for_stacks("teamup_create_room")
+    assert trigger.exists()
+    assert "shared log skipped (FileNotFoundError)" in capsys.readouterr().err
