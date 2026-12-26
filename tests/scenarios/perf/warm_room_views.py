@@ -32,6 +32,8 @@ PROFILE = {
     "nightly": (8, 6, 8),
     "weekly": (24, 16, 20),
 }
+# The Console follows new messages while less than this many pixels are below the view.
+FOLLOWS_BELOW = 30
 BROWSER_OBSERVER = """() => {
   const shown = new Map();
   const dead = new Map();
@@ -74,6 +76,7 @@ BROWSER_OBSERVER = """() => {
   const older = document.querySelector("#older");
   const historyState = () => ({
     top: Math.round(scroll.scrollTop), hidden: older.hidden,
+    below: Math.round(scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop),
     pending: older.getAttribute("aria-disabled") === "true",
     retry: Boolean(document.querySelector("#older-error").textContent),
     oldest: document.querySelector("#messages > [data-message]")?.dataset.message,
@@ -87,6 +90,8 @@ BROWSER_OBSERVER = """() => {
   window.roomPressure = {
     beginHistory: () => {lastAction = null;},
     history: () => ({lastAction, current: historyState()}),
+    settledHistory: () => new Promise(resolve => requestAnimationFrame(() =>
+      requestAnimationFrame(() => resolve({lastAction, current: historyState()})))),
     start: () => {watch = true;},
     stop: () => {watch = false;},
     startPresenceSample: () => dead.clear(),
@@ -293,6 +298,44 @@ def _switch(page, room, *, first=False):
     return painted
 
 
+def _scroll_to_older(page):
+    """Scroll to the oldest loaded message the way a person does.
+
+    A pane at the bottom follows new messages. Chromium scrolls before the page
+    knows about it, so messages rendered in that frame first move the bottom
+    down and the gesture then ends short of the top by their height. A person
+    scrolls on. This can happen only once: away from the bottom the pane no
+    longer follows, so the next gesture has to reach the top. At the top there
+    is no further gesture, and the Console has to load by itself.
+    """
+
+    def gesture():
+        page.evaluate("window.roomPressure.beginHistory()")
+        page.mouse.wheel(0, -1000000)
+        page.wait_for_function("window.roomPressure.history().lastAction !== null")
+        return page.evaluate("window.roomPressure.settledHistory()")["current"]
+
+    page.locator("#chat-scroll").hover()
+    before = page.evaluate("window.roomPressure.history()")["current"]
+    after = gesture()
+    if after["pending"] or after["top"] <= 8:
+        return
+    assert before["below"] < FOLLOWS_BELOW, (
+        f"A scroll away from the bottom missed the top: {before} to {after}"
+    )
+    assert after["below"] >= FOLLOWS_BELOW, (
+        f"New messages pulled the view back to the bottom: {before} to {after}"
+    )
+    added = after["top"] + after["below"] - before["top"] - before["below"]
+    assert after["top"] <= added + 2, (
+        f"New messages do not explain why the scroll missed the top: {before} to {after}"
+    )
+    after = gesture()
+    assert after["pending"] or after["top"] <= 8, (
+        f"The view moved back while scrolling to older messages: {before} to {after}"
+    )
+
+
 def _read_older(page, bridge, room, *, scroll):
     from playwright.sync_api import TimeoutError as BrowserTimeout
 
@@ -307,8 +350,7 @@ def _read_older(page, bridge, room, *, scroll):
             and parse_qs(urlsplit(req.url).query).get("room") == [room]
         ) as capture:
             if scroll:
-                page.locator("#chat-scroll").hover()
-                page.mouse.wheel(0, -1000000)
+                _scroll_to_older(page)
             else:
                 page.locator("#older").evaluate("button => button.click()")
         _browser_until(
