@@ -931,20 +931,39 @@ _ACCOUNT_CHILDREN = {
 
 
 def _unindexed_foreign_keys(connection: sqlite3.Connection) -> set[tuple[str, str, str]]:
-    """Every ``(parent, child, column)`` that a delete of the parent would scan for."""
+    """Every ``(parent, child, column)`` that a delete of the parent would scan for.
+
+    SQLite looks a key up through a complete index only when the key's columns are its leading
+    columns, in the key's order and with the default collation, as for the three purge indexes (#835).
+    """
     missing = set()
     tables = [row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
     for table in tables:
-        leading = {
-            column[1] for column in connection.execute(f"PRAGMA table_info({table})")
-            if column[5] == 1
-        }
-        for _, name, _, _, partial in connection.execute(f"PRAGMA index_list({table})").fetchall():
-            if not partial:
-                leading.add(connection.execute(f"PRAGMA index_info({name})").fetchone()[2])
+        leading = [
+            [
+                (column[2], column[4])
+                for column in connection.execute(f"PRAGMA index_xinfo({name})")
+                if column[5]
+            ]
+            for _, name, _, _, partial in connection.execute(f"PRAGMA index_list({table})").fetchall()
+            if not partial
+        ]
+        primary = sorted(
+            (column[5], column[1]) for column in connection.execute(f"PRAGMA table_info({table})")
+            if column[5]
+        )
+        leading.append([(name, "BINARY") for _, name in primary])
+        keys: dict[int, list[tuple[int, str, str]]] = {}
         for key in connection.execute(f"PRAGMA foreign_key_list({table})"):
-            if key[3] not in leading:
-                missing.add((key[2], table, key[3]))
+            keys.setdefault(key[0], []).append((key[1], key[2], key[3]))
+        for columns in keys.values():
+            columns.sort()
+            key = [(name, "BINARY") for _, _, name in columns]
+            # SQLite also takes an index of exactly the key's columns in another order.
+            if not any(
+                index[:len(key)] == key or set(index) == set(key) for index in leading
+            ):
+                missing.add((columns[0][1], table, columns[0][2]))
     return missing
 
 
@@ -962,6 +981,30 @@ def test_every_foreign_key_that_a_delete_checks_has_an_index(world) -> None:
         connection.execute("CREATE TABLE added (message_id INTEGER REFERENCES messages(message_id), live INTEGER)")
         connection.execute("CREATE INDEX added_live ON added (message_id) WHERE live = 1")
         assert ("messages", "added", "message_id") in _unindexed_foreign_keys(connection)
+        # Nor one in another collation.
+        connection.execute("CREATE INDEX added_nocase ON added (message_id COLLATE NOCASE)")
+        assert ("messages", "added", "message_id") in _unindexed_foreign_keys(connection)
+        # Nor, for a key of two columns, one that does not start with both, in the key's order.
+        connection.executescript(
+            """
+            CREATE TABLE pair (first TEXT, second TEXT, PRIMARY KEY (first, second));
+            CREATE TABLE added_pair (
+                one TEXT, two TEXT, other TEXT, FOREIGN KEY (one, two) REFERENCES pair(first, second)
+            )
+            """
+        )
+        assert ("pair", "added_pair", "one") in _unindexed_foreign_keys(connection)
+        connection.execute("CREATE INDEX added_pair_one_other ON added_pair (one, other)")
+        assert ("pair", "added_pair", "one") in _unindexed_foreign_keys(connection)
+        connection.execute("CREATE INDEX added_pair_one_two ON added_pair (one, two, other)")
+        assert ("pair", "added_pair", "one") not in _unindexed_foreign_keys(connection)
+        # An index of exactly the key's columns is taken in any order.
+        connection.execute(
+            "CREATE TABLE added_pair_swapped (one TEXT, two TEXT, "
+            "FOREIGN KEY (one, two) REFERENCES pair(first, second))"
+        )
+        connection.execute("CREATE INDEX added_pair_swapped_two_one ON added_pair_swapped (two, one)")
+        assert ("pair", "added_pair_swapped", "one") not in _unindexed_foreign_keys(connection)
 
 
 @pytest.mark.parametrize("indexed", [True, False])
