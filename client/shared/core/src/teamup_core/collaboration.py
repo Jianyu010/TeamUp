@@ -4544,8 +4544,13 @@ class Collaboration:
             self._revoke_account_sessions(connection, account["owner_id"])
 
     def disable_account(
-        self, username: str, *, operator_token: str | None = None
+        self, username: str, *, operator_token: str | None = None, record_missing: bool = False
     ) -> None:
+        """Disable an account. A repeated request changes nothing.
+
+        With ``record_missing`` it still writes the ledger entry of an account that was
+        disabled without one, so that a restore keeps it disabled (#821).
+        """
         _validate_username(username)
         notified: set[str] = set()
         with self._transaction(write=True) as connection:
@@ -4555,12 +4560,15 @@ class Collaboration:
                 "SELECT owner_id, disabled FROM accounts WHERE username = ?", (username,)
             ).fetchone()
             if account is None:
-                if connection.execute(
-                    "SELECT 1 FROM revoked_accounts WHERE username_digest = ?",
+                revoked = connection.execute(
+                    "SELECT owner_id, revoked_at FROM revoked_accounts WHERE username_digest = ?",
                     (_username_digest(username),),
-                ).fetchone():
-                    return
-                raise CollaborationError("not_found")
+                ).fetchone()
+                if revoked is None:
+                    raise CollaborationError("not_found")
+                if record_missing:
+                    self._record_missing_disable(revoked, username)
+                return
             owner_id = account["owner_id"]
             if operator_token is not None and self._is_operator(connection, owner_id):
                 raise CollaborationError("forbidden")
@@ -4568,6 +4576,32 @@ class Collaboration:
             now_text = _rfc3339(now_dt)
             self._purge_account_record(connection, owner_id, username, now_dt, now_text, notified)
         self._notify(notified)
+
+    def _record_missing_disable(self, revoked: sqlite3.Row, username: str) -> None:
+        """Write the entry of an already disabled account, unless the ledger holds one.
+
+        Its ID and name are never used again, so the late entry cannot hit another account.
+        """
+        path = self._reconciliation_ledger_path
+        if path is None:
+            return
+        entries = (
+            load_and_verify_ledger(path, expected_deployment_id=self._deployment_id)
+            if path.exists() else []
+        )
+        if any(
+            entry.kind == "account_disabled" and entry.payload.get("owner_id") == revoked["owner_id"]
+            for entry in entries
+        ):
+            return
+        self._record_ledger(
+            "account_disabled",
+            {
+                "owner_id": revoked["owner_id"], "username": username,
+                "disabled_at": revoked["revoked_at"],
+            },
+            self._now(),
+        )
 
     def _purge_account_record(
         self,

@@ -604,6 +604,50 @@ def test_disabling_offline_without_a_ledger_warns(tmp_path):
     assert _usernames(db) == []
 
 
+def test_an_account_disabled_without_an_entry_gets_one_later(tmp_path):
+    db, backup, ledger = tmp_path / "teamup.db", tmp_path / "backup.db", tmp_path / "ledger.jsonl"
+    owner = collaboration.Collaboration(db, {})
+    for name in ("alice", "bobby"):
+        owner.create_account(name, PASSWORD)
+    with closing(sqlite3.connect(db)) as source, closing(sqlite3.connect(backup)) as target:
+        source.backup(target)
+    owner.disable_account("alice")
+    ledger.touch()
+
+    online = collaboration.Collaboration(db, {}, reconciliation_ledger_path=ledger)
+    online.disable_account("alice")
+    assert _kinds(ledger) == []  # a repeated request to the Server writes nothing, as before
+    for name in ("alice", "bobby", "alice", "bobby"):  # each gets one entry, not two
+        assert _accounts(db, "--ledger", str(ledger), "disable", name) == (0, "")
+    assert _kinds(ledger) == ["account_disabled"] * 2
+
+    restored = collaboration.Collaboration(backup, {})
+    restored.reconcile_restored_database(ledger_path=ledger, require_ledger=True)
+    assert _usernames(backup) == []
+    with pytest.raises(collaboration.CollaborationError, match="conflict"):
+        restored.create_account("alice", PASSWORD)
+
+
+def test_a_hidden_room_decision_shows_that_a_ledger_is_used(tmp_path):
+    db, ledger = tmp_path / "teamup.db", tmp_path / "ledger.jsonl"
+    owner = collaboration.Collaboration(db, {}, reconciliation_ledger_path=ledger)
+    owner.create_account("alice", PASSWORD)
+    token = owner.login("alice", PASSWORD, "enrollment")["access_token"]
+    lead = credential("lead")
+    owner.enroll(
+        token, harness_instance_id="h", session_key="s", member_token=lead, name="Lead",
+        description="Leads",
+    )
+    owner.create_room(
+        lead, "Hidden", rules="R", protocol="P", visibility="private",
+        retention_choice="ordinary_backups", visible_to=["alice"],
+    )
+    assert _kinds(ledger) == ["visible_to_trusted"]
+    code, message = _accounts(db, "disable", "alice")
+    assert code == 2 and "uses a reconciliation ledger. Nothing was changed" in message
+    assert _usernames(db) == ["alice"]
+
+
 def test_a_ledger_that_would_not_record_the_command_is_refused(tmp_path):
     db, ledger = tmp_path / "teamup.db", tmp_path / "ledger.jsonl"
     collaboration.Collaboration(db, {}).create_account("alice", PASSWORD)
@@ -632,6 +676,6 @@ def test_an_account_stays_enabled_if_the_ledger_cannot_be_written(tmp_path, monk
     args = account_cli.parser().parse_args(
         ["--db", str(db), "--ledger", str(ledger), "disable", "alice"]
     )
-    with pytest.raises(ValueError, match="No space left on device.*was not disabled"):
+    with pytest.raises(ValueError, match="No space left on device.*changed nothing"):
         account_cli.run(args, owner)
     assert _usernames(db) == ["alice"]

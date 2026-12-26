@@ -72,9 +72,8 @@ _LEDGER_REQUIRED = (
 )
 _NOT_RECORDED = (
     "Warning: this command wrote nothing to a reconciliation ledger. If the Server runs with "
-    "--reconciliation-ledger, a restore from an older backup enables the account again; disable it "
-    "again after such a restore, before the Server starts. Running the command again with --ledger "
-    "does not add the missing entry. Next time, pass --ledger."
+    "--reconciliation-ledger, a restore from an older backup enables the account again. Run the "
+    "command again with --ledger and that path to add the entry."
 )
 
 _PASSWORD_LENGTH = range(12, 129)
@@ -139,10 +138,12 @@ def run(args: argparse.Namespace, collaboration: Collaboration) -> None:
             if args.ledger is None and collaboration.has_used_ledger():
                 raise ValueError(_LEDGER_REQUIRED)
             try:
-                collaboration.disable_account(args.username)
+                collaboration.disable_account(
+                    args.username, record_missing=args.ledger is not None
+                )
             except OSError as exc:  # The ledger is written before the database commits.
                 raise ValueError(
-                    f"The ledger could not be written ({exc.strerror}). The account was not disabled."
+                    f"The ledger could not be written ({exc.strerror}). The command changed nothing."
                 ) from None
     except CollaborationError as exc:
         raise ValueError(_failure_message(args.command, exc.code)) from None
