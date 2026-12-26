@@ -499,8 +499,9 @@ def test_the_last_transaction_is_bounded_in_a_room_with_many_members(world, monk
 
 
 # What a purge leaves of a room on purpose (room-archive.md#private-room-closure-expiry-and-revival-291):
-# its tombstone and its closed-room notices. The link of a child to its parent names rooms and
-# members, but holds no room data; no purge has removed it, and this is not changed here.
+# its tombstone, its closed-room notices, and for a linked room its row in child_rooms, which
+# names the room, its parent and member IDs and holds a fingerprint of the request that created
+# the room, but no room content.
 _LEFT_ON_PURPOSE = {"rooms", "room_control_notices", "child_rooms"}
 
 
@@ -762,6 +763,57 @@ def test_a_purged_room_whose_rows_do_not_go_does_not_hold_up_the_others(world, c
         connection.execute("DROP TRIGGER stuck")
     svc.sweep_private_rooms()
     _assert_nothing_left(world, world.room, world.child, due, failing)
+
+
+def _logged_failures(caplog) -> list[str]:
+    """The rooms whose purge batch failed, in the order the failures were logged."""
+    return [
+        record.args[0] for record in caplog.records
+        if record.getMessage().startswith("Failed to purge expired private room")
+    ]
+
+
+def test_a_purged_room_whose_rows_do_not_go_does_not_hold_up_another_purged_room(world, caplog) -> None:
+    """(#834) The purged rooms behind it are cleaned, near or far, and it is tried again every pass."""
+    _drain(_Service(world.path, world.clock))
+    # By ID: a room that fails, one behind it among the same hundred tombstones, a hundred
+    # clean tombstones, and one far behind. The trigger on rooms logs a change for each new one.
+    failing, behind, far = "purged-a-failing", "purged-b-behind", "purged-z-far"
+    with closing(sqlite3.connect(world.path)) as connection, connection:
+        columns = [row[1] for row in connection.execute("PRAGMA table_info(rooms)")]
+        others = [column for column in columns if column != "room_id"]
+        for room in (failing, behind, *(f"purged-y-{number:03d}" for number in range(100)), far):
+            connection.execute(
+                f"INSERT INTO rooms (room_id, {', '.join(others)}) "
+                f"SELECT ?, {', '.join(others)} FROM rooms WHERE room_id = ?",
+                (room, world.room),
+            )
+        for table in core._PURGE_SYNC_TABLES:
+            connection.execute(f"DELETE FROM {table} WHERE room_id LIKE 'purged-%'")
+    for room in (failing, behind, far):
+        _leave_what_an_earlier_server_left(world, room, members=1)
+    with closing(sqlite3.connect(world.path)) as connection, connection:
+        connection.execute(
+            f"CREATE TRIGGER stuck BEFORE DELETE ON room_changes WHEN OLD.room_id = '{failing}' "
+            "BEGIN SELECT RAISE(ABORT, 'stuck'); END"
+        )
+    svc = _Service(world.path, world.clock)  # A Server that starts on this database.
+    svc.sweep_private_rooms()
+    assert _sync_rows(world.path, behind) == 0  # The sweep went on with the next room.
+    assert _sync_rows(world.path, failing) == 5 and _sync_rows(world.path, far) == 5
+    assert _logged_failures(caplog) == [failing]
+    caplog.clear()
+    # The next hundred tombstones hold nothing: only the failed room is left, and it waits
+    # for the next tick, like a due room that failed.
+    assert not svc.sweep_private_rooms() and _logged_failures(caplog) == [failing]
+    caplog.clear()
+    svc.sweep_private_rooms()  # The search went past the failed room to the far one.
+    assert _sync_rows(world.path, far) == 0 and _logged_failures(caplog) == [failing]
+    with closing(sqlite3.connect(world.path)) as connection, connection:
+        connection.execute("DROP TRIGGER stuck")
+    svc.sweep_private_rooms()
+    left = {table: count for table, count in _rows_of_rooms(world.path, failing, behind, far).items() if count}
+    assert left == {"rooms": 3}  # Their tombstones only.
 
 
 def test_a_crash_at_every_batch_boundary_resumes_and_changes_nothing(world, tmp_path, monkeypatch) -> None:
