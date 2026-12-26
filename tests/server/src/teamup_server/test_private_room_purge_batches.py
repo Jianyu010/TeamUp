@@ -470,6 +470,105 @@ def test_the_last_transaction_is_bounded_in_a_room_with_many_members(world, monk
     assert max(changes for changes, _ in svc.writes) <= 6 * (100 + 250)
 
 
+# What a purge leaves of a room on purpose (room-archive.md#private-room-closure-expiry-and-revival-291):
+# its tombstone and its closed-room notices. The link of a child to its parent names rooms and
+# members, but holds no room data; no purge has removed it, and this is not changed here.
+_LEFT_ON_PURPOSE = {"rooms", "room_control_notices", "child_rooms"}
+
+
+def _rows_of_rooms(path: Path, *room_ids: str) -> dict[str, int]:
+    """How many rows each table with a ``room_id`` column holds for these rooms."""
+    rows = {}
+    with closing(sqlite3.connect(path)) as connection:
+        for (table,) in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+        ).fetchall():
+            if "room_id" in [column[1] for column in connection.execute(f"PRAGMA table_info({table})")]:
+                marks = ", ".join("?" for _ in room_ids)
+                rows[table] = connection.execute(
+                    f"SELECT COUNT(*) FROM {table} WHERE room_id IN ({marks})", room_ids
+                ).fetchone()[0]
+    return rows
+
+
+def _assert_nothing_left(world: SimpleNamespace, *room_ids: str) -> None:
+    left = {table: count for table, count in _rows_of_rooms(world.path, *room_ids).items() if count}
+    assert left.keys() == _LEFT_ON_PURPOSE, left
+    for room in room_ids:
+        (tombstone,) = _query(
+            world.path,
+            "SELECT name, rules, protocol, archive_roster, frozen_trusted_pool, frozen_visible_to, "
+            "leadership_grace_deadline_us, purged_at, production_expires_us FROM rooms WHERE room_id = ?",
+            room,
+        )
+        assert tombstone[:7] == ("", "", "", None, None, None, None) and tombstone[7] is not None
+    assert _query(
+        world.path,
+        f"SELECT DISTINCT kind FROM room_control_notices WHERE room_id IN ({', '.join('?' for _ in room_ids)})",
+        *room_ids,
+    ) == [("private_room_closed",)]
+
+
+def test_a_purged_room_leaves_nothing_but_the_tombstone_and_the_closed_notices(world) -> None:
+    """The last members and the last update of the room make the sync triggers write once more (#834)."""
+    with closing(sqlite3.connect(world.path)) as connection, connection:
+        connection.executemany(
+            "INSERT INTO room_members (room_id, member_id, joined_after, membership_id) VALUES (?, ?, 0, ?)",
+            [(world.room, f"m{number}", f"s{number}") for number in range(600)],
+        )
+    svc = _Service(world.path, world.clock)
+    _drain(svc)
+    assert _purged(world.path, world.room) and _purged(world.path, world.child)
+    _assert_nothing_left(world, world.room, world.child)
+
+
+def test_the_last_transaction_takes_the_last_members_only(world) -> None:
+    """(#834) The rows the triggers write for the other members go in an earlier batch, within the budget."""
+    with closing(sqlite3.connect(world.path)) as connection, connection:
+        connection.executemany(
+            "INSERT INTO room_members (room_id, member_id, joined_after, membership_id) VALUES (?, ?, 0, ?)",
+            [(world.room, f"m{number}", f"s{number}") for number in range(348)],  # With two: 350.
+        )
+    svc = _Service(world.path, world.clock)
+    left = []
+    svc.after_write = lambda: left.append(_query(
+        world.path, "SELECT COUNT(*) FROM room_members WHERE room_id = ?", world.room
+    )[0][0])
+    _drain(svc)
+    assert [before - after for before, after in pairwise(left) if before != after] == [100, 250]
+
+
+def test_a_large_trusted_pool_goes_in_batches_too(world, monkeypatch) -> None:
+    """(#834) A large pool goes in batches like the members, and outlives everything a member could read."""
+    with closing(sqlite3.connect(world.path)) as connection, connection:
+        connection.executemany(
+            "INSERT INTO room_trusted_pool (room_id, owner_id, added_at) VALUES (?, ?, '')",
+            [(world.room, f"owner-{number}") for number in range(300)],
+        )
+    monkeypatch.setattr(core, "_PURGE_BATCH_ROWS", 100)
+    svc = _Service(world.path, world.clock)
+    left = []
+
+    def between() -> None:
+        readable = _query(
+            world.path,
+            "SELECT (SELECT COUNT(*) FROM messages WHERE room_id = ?) "
+            "+ (SELECT COUNT(*) FROM tasks WHERE room_id = ?)",
+            world.room, world.room,
+        )[0][0]
+        pool = _query(
+            world.path, "SELECT COUNT(*) FROM room_trusted_pool WHERE room_id = ?", world.room
+        )[0][0]
+        assert not readable or pool
+        left.append(pool)
+
+    svc.after_write = between
+    _drain(svc)
+    assert _purged(world.path, world.room)
+    gone = [before - after for before, after in pairwise(left) if before != after]
+    assert max(gone) <= 100 and len(gone) >= 3
+
+
 def test_a_crash_at_every_batch_boundary_resumes_and_changes_nothing(world, tmp_path, monkeypatch) -> None:
     _add_room_rows(world, messages=25, deliveries=0)
     deadline = _query(world.path, "SELECT production_expires_us FROM rooms WHERE room_id = ?", world.room)

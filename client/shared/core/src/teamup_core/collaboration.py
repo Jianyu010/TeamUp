@@ -334,15 +334,19 @@ _PURGE_ROOM_TABLES = (
     "liveness_alert_marks", "liveness_alerts", "liveness_memberships",
     "room_shares", "room_share_fences", "room_share_owner_fences",
     "room_invitations", "room_invitation_requests", "room_pool_proposals",
+    "room_trusted_pool",
     "room_departures", "retired_room_access", "operator_grants", "room_log",
     "room_membership_revisions",  # One row for everybody who ever joined.
     "room_visible_to_decisions",
 )
 # Removed together with the tombstone: what decides who belongs to the room.
+# The members go first: their triggers write to the sync tables.
 _PURGE_FINAL_TABLES = (
-    "room_trusted_pool", "room_leadership", "room_changes", "room_change_heads",
-    "room_membership_revisions", "room_members", "room_visible_to", "room_visible_to_fences",
+    "room_members", "room_leadership", "room_visible_to", "room_visible_to_fences",
 )
+# The triggers fill these again for each of the last members and for the update of the room,
+# so the last transaction empties them after both (#834).
+_PURGE_SYNC_TABLES = ("room_changes", "room_change_heads", "room_membership_revisions")
 # Primary keys of the purged tables that have no rowid.
 _PURGE_KEYS = {
     "room_changes": "room_id, position, collection, entity_id",
@@ -10973,8 +10977,11 @@ class Collaboration:
                 "SELECT member_id FROM members WHERE owner_id IN (SELECT value FROM json_each(?)))",
                 room_id, json.dumps(self._closed_notice_accounts(connection, room_id)),
             )
+        before = left
         _drain("room_members", "room_id = ?", room_id, skip=_PURGE_FINAL_MEMBERS)
-        if left <= 0:
+        # Members that went here made their triggers write to the sync tables. The next batch
+        # removes those rows within its budget, so the last transaction has only the last members.
+        if left <= 0 or left < before:
             return False
         for table in _PURGE_FINAL_TABLES:
             connection.execute(f"DELETE FROM {table} WHERE room_id = ?", (room_id,))
@@ -10989,6 +10996,10 @@ class Collaboration:
             """,
             (_rfc3339(now_dt), room_id),
         )
+        # The triggers wrote a roster change and a revision for each of the last members,
+        # and a change for this update of the room, so the sync tables are emptied after both.
+        for table in _PURGE_SYNC_TABLES:
+            connection.execute(f"DELETE FROM {table} WHERE room_id = ?", (room_id,))
         return True
 
     @staticmethod
