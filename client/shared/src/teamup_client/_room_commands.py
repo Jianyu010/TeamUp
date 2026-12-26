@@ -671,9 +671,12 @@ class RoomCommands[ActiveBinding: Binding]:
         return self._refuse_unsent(command, _outcomes_unsupported())
 
     def _refuse_unsent(self, command: StoredCommand, refusal: ClientError) -> ClientError:
-        if not self._store.mark_command_dispatch(command):
+        # Another Client process can take the command before the claim, or between the claim
+        # and the refusal. It may have sent it, so nothing is known here.
+        if not self._store.mark_command_dispatch(command) or not self._store.reject_command(
+            command.operation_id, "unsupported_capability"
+        ):
             return ClientError("command_outcome_unknown", "The room command outcome is unknown")
-        self._store.reject_command(command.operation_id, "unsupported_capability")
         return refusal
 
     async def _settle_hidden_creation(self, binding: ActiveBinding, pending: StoredCommand) -> None:
@@ -750,11 +753,15 @@ class RoomCommands[ActiveBinding: Binding]:
             if command.attempts:
                 self._block_if_denied(command, exc)
                 raise _blocked(command) from None
-            self._store.reject_command(
+            if not self._store.reject_command(
                 command.operation_id,
                 exc.code,
                 keep_draft=exc.code in REVIEWABLE_REJECTIONS,
-            )
+            ):
+                # Sent again since, by another Client process: this refusal is out of date.
+                raise ClientError(
+                    "command_outcome_unknown", "The room command outcome is unknown"
+                ) from None
             raise
         receipt = self._validate_receipt(command, command.request, result)
         if receipt is None:

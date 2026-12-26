@@ -9,7 +9,7 @@ const failureStates=new Set(['unauthorized','wrong_credentials','rate_limited','
   'not_registered','forbidden','not_found','board_ack_required','conflict','member_retired',
   'membership_changed','room_archived','room_has_live_children','invalid_peer','invalid_request','unavailable']);
 const roomFields=['history_policy','parent_room_id','created_at','expires_at','archived_at','archive_reason',
-  'leader_member_id','leadership_epoch','leadership'];
+  'leader_member_id','leadership_epoch','leadership','visible_to_enabled'];
 const membershipId=/^[0-9a-f]{32}$/;
 const timestamp=/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])$/;
 const text=(value,limit)=>typeof value==='string'&&value.trim().length>0&&value.length<=limit;

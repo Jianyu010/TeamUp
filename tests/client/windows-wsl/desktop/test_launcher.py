@@ -16,6 +16,7 @@ from time import monotonic, sleep
 from urllib.parse import urlsplit
 
 import pytest
+from teamup_client._local import LocalError, require_socket_path
 
 from tests._env import minimal_env, short_socket_dir
 from tests._source import CLIENT_PYTHONPATH
@@ -375,7 +376,7 @@ def test_a_path_with_an_unknown_home_is_refused_and_nothing_is_created(tmp_path)
     for prefix, python in UNKNOWN_HOMES.items():
         for name in paths:
             result = launch_at(tmp_path, {**paths, name: prefix + "x"}, python)
-            assert (result.returncode, result.stdout) == (1, ""), (prefix, name, result.stderr)
+            assert (result.returncode, result.stdout) == (82, ""), (prefix, name, result.stderr)
             assert result.stderr == (
                 "TeamUp could not find the home directory of a path. Use an absolute path.\n"
             )
@@ -393,6 +394,120 @@ def test_a_home_or_relative_path_still_names_the_same_place(tmp_path, prefix):
             "config": prefix + "client.json", "client": prefix + "no-client",
             "state-dir": prefix + "state",
         })
-    assert (result.returncode, result.stdout) == (1, "")
+    assert (result.returncode, result.stdout) == (83, "")
     assert "runtime is missing" in result.stderr
     assert sorted(entry.name for entry in tmp_path.iterdir()) == ["client.json", "state"]
+
+
+def too_long(directory):
+    """A path below ``directory`` one byte over this system's socket limit."""
+    limit = 107 if sys.platform.startswith("linux") else 103
+    return directory / ("s" * (limit - len(os.fsencode(directory))))
+
+
+def test_the_socket_path_rule_is_the_one_of_the_client():
+    launcher = runpy.run_path(str(LAUNCHER))
+    path = too_long(Path("/tmp/\u00e9"))
+    for size, refused in ((path, True), (Path(str(path)[:-1]), False)):
+        for rule, error in ((require_socket_path, LocalError),
+                            (launcher["require_socket_path"], launcher["LaunchError"])):
+            if refused:
+                with pytest.raises(error, match="socket path"):
+                    rule(size)
+            else:
+                rule(size)
+
+
+def test_a_socket_path_that_is_too_long_is_reported_and_starts_nothing(tmp_path):
+    # #858: the exit status names the reason, the output stays private.
+    client = tmp_path / "client"
+    client.write_text(f"#!/bin/sh\ntouch '{tmp_path}/started'\n")
+    client.chmod(0o700)
+    profile = tmp_path / "client.json"
+    with short_socket_dir() as sockets:
+        profile.write_text(json.dumps({"socket_path": str(too_long(sockets))}))
+        profile.chmod(0o600)
+        result = launch_at(tmp_path, {
+            "config": profile, "client": client, "state-dir": tmp_path / "state",
+        })
+        assert str(sockets) not in result.stderr
+        # Also when a socket is there that a shorter spelling could reach.
+        (sockets / ("l" * 90)).symlink_to(sockets)
+        profile.write_text(json.dumps({"socket_path": str(sockets / ("l" * 90) / "c.sock")}))
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(sockets / "c.sock"))
+            (sockets / "c.sock").chmod(0o600)
+            linked = launch_at(tmp_path, {
+                "config": profile, "client": client, "state-dir": tmp_path / "state",
+            })
+        assert (linked.returncode, linked.stdout) == (81, ""), linked.stderr
+    assert (result.returncode, result.stdout) == (81, ""), result.stderr
+    assert not (tmp_path / "started").exists()
+
+
+def test_the_socket_is_reached_through_the_path_as_written(tmp_path):
+    # #858: the Client serves at the short spelling of a directory whose real
+    # path is too long for a socket.
+    launcher = runpy.run_path(str(LAUNCHER))
+    ensure_console = launcher["ensure_console"]
+    client = tmp_path / "client"
+    client.touch(mode=0o700)
+    with short_socket_dir() as short:
+        real = short / ("d" * 90)
+        real.mkdir(mode=0o700)
+        (short / "link").symlink_to(real)
+        written = short / "link" / "client.sock"
+        assert len(os.fsencode(real / "client.sock")) > 107
+        profile = tmp_path / "client.json"
+        profile.write_text(json.dumps({"socket_path": str(written)}))
+        profile.chmod(0o600)
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(written))
+            listener.listen()
+            written.chmod(0o600)
+            state = tmp_path / "state"
+            with pytest.raises(launcher["LaunchError"], match="already running"):
+                ensure_console(profile, client, state)
+            # The private state keeps the name of the resolved directory.
+            key = hashlib.sha256(os.fsencode(real.resolve() / "client.sock")).hexdigest()[:24]
+            assert [entry.name for entry in state.iterdir()] == [key]
+            # A socket that others can use is refused through this spelling too.
+            written.chmod(0o666)
+            with pytest.raises(launcher["LaunchError"], match="not a private Unix socket"):
+                ensure_console(profile, client, state)
+
+
+def test_the_advice_for_a_socket_path_that_is_too_long_works(tmp_path):
+    # #858: follows the text of client/shared/desktop/startup.cjs with a real Client.
+    provider = LAUNCHER.parents[2] / "shared/desktop/ssh.py"
+    managed = {"managed_ssh": {"host": "teamup.invalid", "remote_port": 8765}}
+    for number, extra in enumerate(({}, managed)):
+        with short_socket_dir() as short:
+            profile, state = tmp_path / f"client-{number}.json", tmp_path / f"state-{number}"
+
+            def launch(sockets, *, profile=profile, state=state, extra=extra):
+                data = {"server_url": "http://127.0.0.1:1", "bindings": [],
+                        "socket_path": str(sockets / "client.sock"), **extra}
+                if extra:
+                    data["server_socket"] = str(sockets / "server.sock")
+                profile.write_text(json.dumps(data))
+                profile.chmod(0o600)
+                return launch_at(tmp_path, {
+                    "config": profile, "client": Path(sys.executable).with_name("teamup-client"),
+                    "state-dir": state, "ssh-provider": provider,
+                })
+
+            assert launch(short / ("d" * 100)).returncode == 81
+            try:
+                result = launch(short / "s")
+                assert result.returncode == 0, result.stderr
+                assert result.stdout.startswith("http://127.0.0.1:")
+            finally:
+                for entry in (*state.rglob("client.pid"), *short.rglob("client.pid")):
+                    pid = int(entry.read_text())
+                    with suppress(ProcessLookupError):
+                        os.kill(pid, signal.SIGTERM)
+                        deadline = monotonic() + 15
+                        while monotonic() < deadline:
+                            os.kill(pid, 0)
+                            sleep(0.05)

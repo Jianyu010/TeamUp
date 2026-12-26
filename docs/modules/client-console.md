@@ -48,6 +48,52 @@ The [macOS Client package](macos-client-package.md) ships the matching Client ru
 
 The packaged Console stays open if the local launcher cannot establish a Client endpoint. A rejected launch returns HTTP 503 `client_startup_failed` on the macOS bridge's `GET /api/workspace` route. The Console shows a local startup message with **Try again**. It repeats the launch by itself three times, 5 seconds apart, and then every 60 seconds while its window is visible, so that a profile whose SSH forward comes up later is still picked up. It also tries again when the window gets the focus or the person chooses **Try again**. Three quick repeats are available again after a launch succeeded, after the setup screen was shown, and when the person asks after they were used up. On macOS and Windows (WSL2) a failed launch answers every request of the following second, so that the requests of one attempt start the launcher once. The message names what a person can do: stop a Client that was started in a terminal, check the profile file, any SSH connection the profile uses and the Client installation, or add another connection in Settings. A successful Client response clears the message and resumes the established Workspace or sign-in flow. The desktop release check remains available during Client startup recovery, including for a legacy enrollment-key profile with an unavailable Server.
 
+#### Why the Client could not start (#858)
+
+**Use case.** The launcher knows why it could not start the Client, and the
+person who can correct it reads only the window. **Provider:** the two desktop
+launchers (`launch.py` of each platform and the WSL bridge `launch-wsl.py`).
+**Callers:** the main processes of TeamUp.app and of the Windows (WSL2) app,
+through the shared desktop module `client/shared/desktop/startup.cjs`.
+
+A launcher reports the reason as its exit status, from this closed set:
+
+| Exit status | Reason | When |
+| --- | --- | --- |
+| 81 | `socket_path_too_long` | The profile's `socket_path` does not fit the system's limit for a Unix socket, by the same [rule as the Client](mcp-client-v1.md#socket-path-length). |
+| 82 | `home_unknown` | A path given to the launcher starts with `~` and names no home directory. In WSL also when the runtime is missing and its path starts with `~`, but that home does not exist or is only `/`. This includes the desktop's own defaults for a WSL user without a home directory. A missing home that only the profile or the state directory needs is not refused, because the launcher can create it. |
+| 83 | `runtime_missing` | The Client runtime that the desktop uses is not there or cannot be run. |
+| 1 | none | Every other refusal. |
+
+- The window shows a fixed text that the host keeps for the reason, in place of
+  the general startup message. It names only steps that work: a profile stores
+  its socket paths as absolute paths, so moving the Client does not shorten them,
+  and a managed SSH profile has `server_socket` beside `socket_path`. **Try again** and the repeats stay as they are.
+- Launcher output is never shown, neither standard output nor standard error: it
+  can hold paths, user names and other private details, and WSL can deliver it in
+  another encoding. The message on standard error and the Client log stay as they
+  were, for a person who runs the launcher or reads the log.
+- Everything else falls back to the general message: any other exit status, a
+  launcher that prints nothing or too much, does not end in time or is killed, a
+  missing WSL or a missing Python 3 inside WSL. On macOS the host itself reports
+  `runtime_missing` when the runtime's Python cannot be found, because no
+  launcher runs then.
+- The host changes only the text of the status element (`role="status"`) inside
+  `#client-startup` of its own bundled page, as text and never as markup. That
+  element is the page's published place for it; the page decides when it is
+  visible. The reason of a launch that has been replaced is ignored. A later
+  failure without a reason brings the general message back. Routes and their
+  answers do not change.
+
+**Compatibility.** Each app bundles its launcher, page and host together. An older
+launcher exits with status 1 and so gives the general message; an older host
+treats the new statuses as a failed launch and gives the general message too.
+
+The launchers connect to the Client socket through `socket_path` as the profile
+writes it, like the Client. They still refuse a socket that is not the current
+user's own private socket, and still resolve the directory to find their private
+state for the profile.
+
 ### Desktop Client updates on macOS
 
 The packaged TeamUp app checks for macOS Client releases when its Console opens and every 15 minutes while the window remains open. This check works before sign-in and when the TeamUp Server is unavailable. The selected channel is a preference for the current macOS user on this Mac. **Stable** is the default and shows eligible final releases. **Preview** also considers published development builds and offers whichever eligible release is newest. Closing the update dialog leaves the **NEW** badge visible while an update is eligible.
@@ -78,7 +124,7 @@ On Windows x64 the Electron window runs on Windows and the Client runs in WSL2. 
 
 The launcher calls `wsl.exe` with argument arrays, translates its bundled Python launcher paths with `wslpath`, and uses the selected distribution's Python 3 to enter the installed Client runtime. It uses the configured profile, private Client socket, launcher metadata and published loopback console API. The launcher reuses both pending sign-in and active sessions. Closing the Windows window leaves the Client running. The launch credential stays in the main process and never appears in a renderer URL or environment variable.
 
-Windows defaults are WSL paths: `~/.config/teamup/client.json`, `~/.local/share/teamup/clients/current/.venv/bin`, and `~/.local/state/teamup/launcher`. `TEAMUP_DESKTOP_CONFIG`, `TEAMUP_DESKTOP_RUNTIME`, and `TEAMUP_DESKTOP_STATE_DIR` override those paths inside WSL. Optional `TEAMUP_DESKTOP_WSL_DISTRO` selects an installed distribution; otherwise the user's default distribution is used. Missing WSL, Python, runtime, or an unmanaged existing Client produces a startup error. An absent selected profile is not an error: the launcher reports the [setup state](#setup-state) and the window shows the first-run connection screen. This Windows adapter does not add Server, IPC or authorization operations. WSL's localhost forwarding must make the Client's IPv4 loopback listener reachable from Windows.
+Windows defaults are WSL paths: `~/.config/teamup/client.json`, `~/.local/share/teamup/clients/current/.venv/bin`, and `~/.local/state/teamup/launcher`. `TEAMUP_DESKTOP_CONFIG`, `TEAMUP_DESKTOP_RUNTIME`, and `TEAMUP_DESKTOP_STATE_DIR` override those paths inside WSL. Optional `TEAMUP_DESKTOP_WSL_DISTRO` selects an installed distribution; otherwise the user's default distribution is used. Missing WSL, Python, runtime, or an unmanaged existing Client produces a startup error. The window [names the reason](#why-the-client-could-not-start-858) where the launcher reports one. An absent selected profile is not an error: the launcher reports the [setup state](#setup-state) and the window shows the first-run connection screen. This Windows adapter does not add Server, IPC or authorization operations. WSL's localhost forwarding must make the Client's IPv4 loopback listener reachable from Windows.
 
 The Windows portable package includes `Install-TeamUp.ps1` for a per-user desktop
 installation or upgrade. It stages the package, replaces only the selected TeamUp
@@ -191,7 +237,7 @@ unavailable; the visible Console retries. The native shell does not expose a
 combined login or wake-policy mutation. Sign in and approve sessions through each
 Client's existing owner interfaces before attaching.
 
-The native shell forwards the member-scoped invitation, trusted-pool, and private-retention routes `GET /api/my-invitations`, `GET /api/room-invitations`, `GET /api/room-trusted-pool`, `GET /api/private-retention-policy`, `POST /api/room-invitations/accept`, `POST /api/room-invitations/revoke`, and `POST /api/room-trusted-pool/proposals` to the selected source Client through the same session routing, membership and history-epoch checks, and `X-TeamUp-Expected-Member` actor guard as other named routes. For `POST /api/room-invitations/accept` and `POST /api/room-invitations/revoke`, the shared Console includes `expected_member` when the Workspace advertises `native_shell: true`. The native shell requires `session` and `expected_member` to appear once each and to equal the member of the source session named by `session`; missing, duplicate, or mismatched values return 409 `membership_changed` without forwarding. After validation, the native shell removes `expected_member` from the forwarded query and rewrites only `session` to the source local session ID, because the Python Console focused-room routes accept only `session` and `room`. Browser, macOS, and Python Console request shapes remain unchanged. The native shell does not provide the sessionless human-account routes `POST /api/room-trusted-pool/confirm`, `POST /api/room-trusted-pool/reject`, `POST /api/room-trusted-pool/update`, `POST /api/room-visibility`, `POST /api/room-recover-leadership`, `POST /api/room-revive`, and `POST /api/private-retention-approvals`, or the `GET /api/access` and `GET /api/room-previews` routes; these are known differences from the macOS desktop bridge.
+The native shell forwards the member-scoped invitation, trusted-pool, and private-retention routes `GET /api/my-invitations`, `GET /api/room-invitations`, `GET /api/room-trusted-pool`, `GET /api/room-visible-to`, `GET /api/private-retention-policy`, `POST /api/room-invitations/accept`, `POST /api/room-invitations/revoke`, `POST /api/room-trusted-pool/proposals`, and `POST /api/hidden-rooms` to the selected source Client through the same session routing, membership and history-epoch checks, and `X-TeamUp-Expected-Member` actor guard as other named routes. For `POST /api/room-invitations/accept` and `POST /api/room-invitations/revoke`, the shared Console includes `expected_member` when the Workspace advertises `native_shell: true`. The native shell requires `session` and `expected_member` to appear once each and to equal the member of the source session named by `session`; missing, duplicate, or mismatched values return 409 `membership_changed` without forwarding. After validation, the native shell removes `expected_member` from the forwarded query and rewrites only `session` to the source local session ID, because the Python Console focused-room routes accept only `session` and `room`. Browser, macOS, and Python Console request shapes remain unchanged. The native shell does not provide the sessionless human-account routes `POST /api/room-trusted-pool/confirm`, `POST /api/room-trusted-pool/reject`, `POST /api/room-trusted-pool/update`, `POST /api/room-visible-to/grant`, `POST /api/room-visible-to/revoke`, `POST /api/room-visibility`, `POST /api/room-recover-leadership`, `POST /api/room-revive`, and `POST /api/private-retention-approvals`, or the `GET /api/access` and `GET /api/room-previews` routes; these are known differences from the macOS desktop bridge.
 
 On Windows, room-pane reads can wait up to 60 seconds for authorized history,
 roster, Board, task, or archive data; the bridge and renderer allow 65 and 70
@@ -250,7 +296,8 @@ These rules apply to every checked listener in the table above. Once a revocatio
    - creating, revoking and redeeming a room share (`POST /api/room-share-tokens`, `/revoke`, `/redeem`);
    - sending and revoking an invitation (`POST /api/room-invitations`, `POST /api/room-invitations/revoke`), and accepting one that the request names by ID or token (`POST /api/room-invitations/accept`);
    - creating a linked room with `visibility: private` (`POST /api/child-rooms`);
-   - the human-account routes `POST /api/room-trusted-pool/confirm`, `/reject` and `/update`, `POST /api/room-visibility`, `POST /api/room-recover-leadership`, `POST /api/room-revive` and `POST /api/private-retention-approvals`.
+   - the human-account routes `POST /api/room-trusted-pool/confirm`, `/reject` and `/update`, `POST /api/room-visibility`, `POST /api/room-recover-leadership`, `POST /api/room-revive` and `POST /api/private-retention-approvals`;
+   - the [hidden-room](#hidden-rooms-795) routes `POST /api/hidden-rooms`, `POST /api/room-visible-to/grant` and `POST /api/room-visible-to/revoke`.
 3. **`unavailable`** when the check gets no answer, for every other write except turning wake off.
 4. Otherwise the write runs and gives its usual answer. On a Console with an offline cache that can be the cache's own `offline`; rules 1 to 3 come before it.
 
@@ -531,6 +578,47 @@ In an open room, a gear button in the top-right corner of the room header opens 
 In a discoverable unjoined private room, the room header checks `GET /api/my-invitations` across ready local sessions and offers **Accept invitation** (`POST /api/room-invitations/accept`) for the intended local member while keeping room content gated until membership and Board acknowledgment. In **Archived rooms**, a closed private room with `revivable: true` before its 24-hour production deadline offers **Revive room** (`POST /api/room-revive`) for an eligible signed-in trusted human.
 
 **Mark goal reached** (archiving the room) is placed at the bottom of the collapsible **Board** dropdown panel. The **Focused rooms** tab retains child-room creation, child-room listing, and lease renewal.
+
+### Hidden rooms (#795)
+
+A [hidden room](room-visibility.md) can be found and joined only by the accounts on its list. The Server owns the list and every decision about it. The Console shows what the Server returned to the acting session or the signed-in account and decides nothing.
+
+**What the Workspace adds.** The fields are additive, and an older page ignores them.
+
+- `visible_to_enabled: true` on a room that the Server marked as hidden, always with `visibility: "private"`. Other rooms have no such field. Archived rooms and child rooms pass the Server's own field through.
+- `hidden_rooms: true` on a ready session with a confirmed private path when the Server advertises `room_visibility`. The Client asks `GET /v1/sync/capabilities` once per connection, for all its sessions. Without a confirmed answer the field is absent, and the Console offers no hidden-room creation.
+- `bindings_pending: true` on a live Workspace answer from which a session can be missing although it has not ended: the Client lost its connection to the Server and has not confirmed the session's binding again, or that happened during the read. A session that was retired, displaced or released is not pending. The field is absent otherwise, and an older Client never sends it. The private Workspace answers **Connecting** instead of a list with a pending binding. The native Windows desktop merges several profiles and sends `profiles` instead: for each one an opaque `id`, `pending`, and `history`, an opaque marker of that profile's own `room_history_epoch`. `pending` is true when the profile sends `bindings_pending`, cannot be read, or has a session that cannot be read; a profile that cannot be read has no `history`. Each session there has `profile`, the `id` of its own. An older shell sends neither field, and nothing counts as pending.
+
+**Whose directory.** The Workspace reads the [room directory](#room-discovery) with one ready session, and it prefers a session of the Console's own account. It keeps a hidden entry only when that session belongs to that account: the signed-in account, or the account of a headless Client's saved token. A Console whose account is unknown shows no hidden entry from the directory. **A hidden room that a local session has joined is shown in the Workspace of this Client even when another account owns that session** and the signed-in account is not on the room's list: the person at this computer runs the session and already sees its work. Only the Server's answer to that session decides what the room shows. Each refresh is built from the current answers alone, so a hidden room that the Server no longer returns is gone with that refresh, and from the saved offline Workspace with the next save. Before the Console shows or saves a hidden entry of the directory, the Client remembers for the session that read it that the room is hidden, so a room that was only listed and never joined is checked like a joined one. When that cannot be stored, the answer keeps no hidden entry. The same is remembered for a hidden room that a session has joined, from the session's own room list, so it does not depend on the directory. A joined room is shown even when that cannot be stored. For offline use, the Client saves a page or a Workspace entry of a hidden room only while it is remembered, and saves no page of a room that no list has named yet. When the Client [forgets a hidden room](room-visibility.md#callers), it also deletes the saved pages of that room and its entry in the saved offline Workspace itself, so nothing waits for this Console to be opened or connected. The other rooms of the saved Workspace stay. A child room stays without the reference to its parent, and is forgotten for itself. Where a name or a description contains the ID of the forgotten room, the ID is replaced by `…`. The room stays under that check when the session that read the directory ends, as long as another session of its account is left; when none is left, the Client erases the entry at once, joined or only listed, unless a live session of another account remembers the room. A session has ended when it was retired, displaced or released, or when its binding was removed; the rooms of one that is connected again come back with the next refresh of a connected Console. The entry is erased for the room, not for one account, so a second account in the same Client that can still see the room has it again after the next refresh of a connected Console.
+
+**Local routes.** They follow the rules of the other focused-room routes: launch credential, exact loopback Origin and the [answer order](#answer-order-for-a-checked-write) for writes.
+
+| Route | Request | Server request |
+| --- | --- | --- |
+| `GET /api/room-visible-to?session=ID&room=UUID` | – | `GET /v1/rooms/{room_id}/visible-to` as the session's member. The Client adds `own: true` to the account that this Console acts as; without a confirmed account no entry has it |
+| `POST /api/hidden-rooms?session=ID` | `{name, visible_to, rules?, protocol?, history_policy?}`. `visible_to` is a list of at most 50 usernames and is required even when it is empty | The durable `create_room` command as the session's member |
+| `POST /api/room-visible-to/grant?room=UUID` | `{username}` | `POST /v1/account/rooms/{room_id}/visible-to` as the signed-in human |
+| `POST /api/room-visible-to/revoke?room=UUID` | `{username}` | `POST /v1/account/rooms/{room_id}/visible-to/revoke` as the signed-in human |
+
+- `POST /api/hidden-rooms` can never create a room that is not hidden. It answers the created room's `room_id`, `name`, `history_policy`, `visible_to_enabled` and `visible_to`. Any other field, for instance a visibility, is `invalid_request`.
+- The three writes read the Server's capability first. When the Server does not offer hidden rooms they answer 409 `unsupported`, and nothing was sent. The read has no such check, because a Server without its ledger still shows the list of an existing hidden room.
+- **Retry.** An unconfirmed creation is kept as the member's durable command. The same entries repeat that command and cannot create a second room. Different entries answer `command_pending` until it is settled. A grant and a revoke may be repeated freely.
+- **Reasons.** A refusal keeps its `state`. The hidden-room routes, a named invitation, a member removal and the trusted-pool and revival routes also add the Server's `reason` when it is one that [Hidden rooms](room-visibility.md#callers) or [Leadership](leadership.md#compatibility-and-errors) documents. Existing callers can ignore it.
+
+**In the page.**
+
+- A hidden room has the label **Hidden** beside its name in the Workspace, the room header, the list of child rooms and **Archived rooms**.
+- A hidden room without a local session says that this account can see it, that an agent can join with the room ID, and that an agent that was removed from the room needs an invitation; the directory does not say which agents were. It does not say "Invitation required".
+- **New hidden room** in the Workspace opens a dialog: the session that creates and leads the room, the name, the other accounts that can see it, and optional Rules and Protocol. Usernames can be typed or picked from the accounts in the Team directory. The dialog states that the creator's account is always included, that no other account can find the room, and that a hidden room cannot be made visible to everyone later. The button is shown only while a session has `hidden_rooms`. Closing the dialog discards the entries. While the connection is lost, the dialog stays open with its entries and every control but **Close** is disabled; it can be used again when the same session is ready for the same account. A sign-out, another account, an ended session and expired saved access close it and discard the entries. The session has ended when a successful refresh without `bindings_pending` no longer lists it, even when it was the only one. With the field, the connection counts as lost for a session that is not listed. On native Windows only the profile of the chosen session counts, for this and for a changed `room_history_epoch`: what happens to another profile neither closes the dialog nor keeps it open. A restored Server also discards the entries, with one limit: after an outage the page cannot tell a restored Server from the same one, so the same account keeps what it typed, and the Server checks the names again. The account of the chosen session is always included and never sent as another account; choosing another session applies that rule to the typed names again.
+- **Room Settings → Who can see this room** replaces **Room visibility** for a hidden room, which can never become public. Every member sees the accounts. For an account in the room's trusted pool the list also shows which accounts had a member removed, and offers **Add account**, **Remove** and **Let back in**. The Server says who that is: only then does its list carry `fenced`. The creator's account has no **Remove**, and neither has the account that this Console acts as, because a trusted account cannot be removed from the list. While the connection is lost, the pane keeps the list and the typed name, and its controls are disabled. When the room itself can no longer be shown, the pane closes and is cleared.
+- **Remove** asks once more in place, and says what follows: the account can no longer find or open the room, and what it already saved stays with it. **Let back in** is the same grant for an account whose member was removed; it lifts the [rejoin fence](room-visibility.md#removal-and-the-rejoin-fence) in the room and in its open child rooms. The page says that an account was let back in only when the list it read afterwards answers `fenced: false`. While that list could not be read, the page says that the change was made and that the list will be read again, and it gives the result with the next list it reads.
+- **Add account** also sends the grant for an account that is already listed, because that lifts a fence which only a child room shows. The pane of the root room says so.
+- The account that this Console acts as has no **Let back in**, because nobody lifts a fence on their own account. Its row names a person of another trusted account as the way back, or, when the pool has no other account, a named invitation to the room it was removed from. A trusted account is not held out of the room it is trusted in, so its row says that it can still join, and that a child room can still hold it out. The page reads who is trusted from the trusted pool, and says neither when it cannot read it.
+- A child of a hidden room shows its parent's list without controls. A row with a fence says that the account is let back in from the parent room, and **Open the parent room’s list** opens that pane.
+- **Trusted accounts** of a hidden root room states that adding an account also lets it see the room. One-time tokens are not offered in a hidden room.
+- Every control can be reached and used with the keyboard. After a change the focus returns to a control that still exists, and results are announced in a status line, which stays in the accessibility tree while it is empty. At a width of 390 pixels names wrap, the **Hidden** label stays visible beside a long name, and nothing scrolls sideways. When the page leaves a room, it also removes the room's name and ID from the room header.
+
+A grant and a revoke act as the signed-in human, a creation as the chosen session's member. A Console without a signed-in account answers `unauthorized`, and the page asks the person to sign in. The native Windows desktop creates hidden rooms and shows the list, and names `teamup-client rooms` for changing it, because it has no signed-in human route. The Windows page that works through MCP tools (`client/windows/desktop`) has no hidden-room routes: it shows the label and answers `unsupported`.
 
 ### Private room creation
 

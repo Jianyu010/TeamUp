@@ -130,6 +130,7 @@ class Site:
             "previous_version": "1.2.3.dev3",
             "observed_version": "1.2.3.dev3",
             "failure": None,
+            "ledger": {"path": None, "found": False},
         }
         self.job["snapshot_digest"] = worker.host.take_recovery_snapshot(self.job)
         worker.jobs.save(self.job)
@@ -1047,6 +1048,16 @@ def test_a_skip_in_a_case_is_not_a_failure(every_case):
         every_case(lambda folder, case: pytest.skip("not here"), count=1, case=(1,))
 
 
+@pytest.mark.parametrize("end", ["skip", "xfail"])
+def test_a_skip_does_not_hide_an_earlier_failure(every_case, end):
+    def check(folder, case):
+        assert case, "the first one"
+        getattr(pytest, end)("not here")
+
+    with pytest.raises(pytest.fail.Exception, match="1 of 1 cases failed: case=0"):
+        every_case(check, count=2, case=(0, 1))
+
+
 def test_the_check_needs_both_copies_and_reads_a_journal(tmp_path):
     """A copy that failed is not "ok", and nothing is created."""
     script = Path(host_module.__file__).with_name("compare_copies.py")
@@ -1943,6 +1954,11 @@ def test_what_is_written_right_before_a_change_is_kept(every_case, monkeypatch):
                 site.worker().host.restore_recovery_snapshot(site.job)
             assert site.files() == before
             assert f"Kept by an earlier run: {taken}" in site.recover(apply=False)
+            (site.directory / "restore.sqlite3").unlink()  # nor is a new one made for nothing
+            before = site.files()
+            with pytest.raises(ValueError, match="changed during recovery; see taken.partial"):
+                site.worker().host.restore_recovery_snapshot(site.job)
+            assert site.files() == before
         if stop:
             with monkeypatch.context() as patch, suppress(Interrupted):
                 _stop_at(patch, stop)
@@ -2073,6 +2089,48 @@ def test_a_write_in_the_last_moment_is_noticed(tmp_path, monkeypatch):
     os.replace(wal, kept / "late.db-wal")
     output = site.recover()
     assert "Not finished: check" in output and "--files-checked" in output
+
+
+def test_a_sidecar_that_appears_before_the_link_stops_it(tmp_path, monkeypatch):
+    """The live main file has been moved away. Nothing is put beside the sidecar."""
+    site = Site(tmp_path)
+    host, unlink = site.worker().host, os.unlink
+    wal = Path(f"{site.live}-wal")
+
+    def write(path, **options):
+        unlink(path, **options)
+        if Path(path) == site.directory / "taken.partial" / "database.sqlite3":
+            wal.write_bytes(b"late")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "unlink", write)
+        with pytest.raises(ValueError, match="changed during recovery"):
+            host.restore_recovery_snapshot({**site.job, "restore_database": True})
+    assert wal.read_bytes() == b"late" and not site.live.exists()
+    site.worker().jobs.save({
+        **site.job, "state": "rollback_failed", "phase": "recovering", "restore_database": True,
+    })
+    site.recover()
+    assert (site.directory / "set-aside-1" / "database.sqlite3-wal").read_bytes() == b"late"
+    assert _records(site.live) == ["before"] and not wal.exists()
+    assert _records(site.displaced) == ["before", "candidate"]
+
+
+def test_a_file_that_takes_a_displaced_name_is_not_replaced(tmp_path, monkeypatch):
+    site = Site(tmp_path)
+    host, linked = site.worker().host, os.link
+    taken = Path(f"{site.displaced}-wal")
+
+    def link(source, target):
+        linked(source, target)
+        taken.write_bytes(b"put there")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "link", link)
+        with pytest.raises(FileExistsError):
+            host.restore_recovery_snapshot({**site.job, "restore_database": True})
+    assert taken.read_bytes() == b"put there"
+    assert _records(site.live) == ["before", "candidate"]
 
 
 @pytest.mark.parametrize("by", ["worker", "command"])

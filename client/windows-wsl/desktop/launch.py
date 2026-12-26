@@ -18,8 +18,16 @@ from pathlib import Path
 LOCAL_URL = re.compile(r"http://127\.0\.0\.1:([0-9]{1,5})/#([A-Za-z0-9_-]{43})")
 
 
+# Exit statuses that name a reason the desktop window may show (#858).
+SOCKET_PATH_TOO_LONG = 81
+HOME_UNKNOWN = 82
+RUNTIME_MISSING = 83
+
+
 class LaunchError(Exception):
-    pass
+    def __init__(self, message, status=1):
+        super().__init__(message)
+        self.status = status
 
 
 def private_directory(path):
@@ -76,7 +84,21 @@ def configured_socket(config):
         ) from error
     if not path.is_absolute():
         raise LaunchError("The Client configuration must name an absolute socket path.")
-    return path.parent.resolve() / path.name
+    # As written, like the Client: the resolved path can be longer than a socket allows.
+    return path
+
+
+def require_socket_path(path):
+    """Refuse a socket path that this system cannot bind or connect to.
+
+    The Client's own rule (teamup_client._local), kept here because the launcher
+    also starts and attaches to other Client versions.
+    """
+    limit = (108 if sys.platform.startswith("linux") else 104) - 1
+    if len(os.fsencode(path)) > limit:
+        raise LaunchError(
+            "The Client socket path is too long for this system.", SOCKET_PATH_TOO_LONG
+        )
 
 
 def live_socket(path):
@@ -90,6 +112,7 @@ def live_socket(path):
         or info.st_mode & 0o077
     ):
         raise LaunchError("The configured Client socket is not a private Unix socket.")
+    require_socket_path(path)
     with socket.socket(socket.AF_UNIX) as probe:
         probe.settimeout(0.5)
         try:
@@ -167,8 +190,10 @@ def running_pid(pid):
 
 def ensure_console(config, client, state_dir, ssh_provider=None):
     socket_path = configured_socket(config)
+    # Names the private state, which every spelling of the directory shares.
+    resolved_socket = socket_path.parent.resolve() / socket_path.name
     private_directory(state_dir)
-    key = hashlib.sha256(os.fsencode(socket_path)).hexdigest()[:24]
+    key = hashlib.sha256(os.fsencode(resolved_socket)).hexdigest()[:24]
     profile_dir = state_dir / key
     private_directory(profile_dir)
     metadata = profile_dir / "endpoint.json"
@@ -224,8 +249,10 @@ def ensure_console(config, client, state_dir, ssh_provider=None):
 
         if not client.is_file() or not os.access(client, os.X_OK):
             raise LaunchError(
-                "The TeamUp Client runtime is missing from clients/current."
+                "The TeamUp Client runtime is missing from clients/current.",
+                RUNTIME_MISSING,
             )
+        require_socket_path(socket_path)
         write_private(metadata, b"")
         with (
             private_file(url_file, writable=True) as output,
@@ -276,7 +303,8 @@ def absolute_path(path):
     path = Path(os.path.expanduser(path))
     if str(path).startswith("~"):
         raise LaunchError(
-            "TeamUp could not find the home directory of a path. Use an absolute path."
+            "TeamUp could not find the home directory of a path. Use an absolute path.",
+            HOME_UNKNOWN,
         )
     return path.absolute()
 
@@ -307,7 +335,7 @@ def main():
         print(value, flush=True)
     except LaunchError as error:
         print(str(error), file=sys.stderr)
-        return 1
+        return error.status
     except OSError:
         print(
             "TeamUp could not access the selected profile or its local Console.",
