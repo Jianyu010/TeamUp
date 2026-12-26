@@ -2660,10 +2660,12 @@ def ledger_state_offline(
                 # there is nothing to move, and closing takes away the empty one made here.
                 # Only under the lock can no other process add one any more.
                 connection.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
-                connection.execute("PRAGMA locking_mode = EXCLUSIVE")
-                connection.execute("BEGIN EXCLUSIVE")
-                has_wal = wal.exists() and wal.stat().st_size > 0
-                connection.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, has_wal)
+                try:
+                    connection.execute("PRAGMA locking_mode = EXCLUSIVE")
+                    connection.execute("BEGIN EXCLUSIVE")
+                finally:
+                    has_wal = wal.exists() and wal.stat().st_size > 0
+                    connection.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, has_wal)
                 if storage is not None:
                     storage.verify()
                 tables = {
