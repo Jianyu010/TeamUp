@@ -304,27 +304,36 @@ SQLite's own recovery can still run during the refused open, as it does for ever
 
 Choose an independent Linux receiver with durable storage. The receiver starts each SSH connection to an operator-configured source and saves the resulting snapshots in its own local backup directory. The operator enables scheduled transfers by installing and starting the receiver timer. Each deployment supplies its own hosts, database paths, and SSH credentials in local configuration files kept out of Git.
 
-Use a dedicated SSH key restricted to a server-side dispatcher. The dispatcher accepts only the exact configured source names, runs the associated capture command as that database's owner, and permits no shell, forwarding, or arbitrary paths. Each capture takes a standalone snapshot in a private RAM-backed directory. The SSH response carries the snapshot on stdout and one `TEAMUP_BACKUP_SHA256 <hex>` line on stderr. A nonzero exit invalidates the response.
+Use a dedicated SSH key restricted to a server-side dispatcher. The dispatcher accepts only the exact configured source names, runs the associated capture command as that database's owner, and permits no shell, forwarding, or arbitrary paths. Each capture takes a standalone snapshot in a private RAM-backed directory. The SSH response carries the snapshot on stdout and one `TEAMUP_BACKUP_SHA256 <hex>` line on stderr. For a Server with a reconciliation ledger it also carries [a copy of the ledger](#backing-up-the-reconciliation-ledger-897): after the snapshot on stdout, with a second line on stderr. A nonzero exit invalidates the response.
 
-The receiver verifies the snapshot digest for each source before publishing one timestamped generation and its receipt. A failed run leaves previous generations available. Use a timer to request the configured sources hourly, keep all generations for seven days and the latest generation for each UTC day through day 30, and check for staleness after two hours. Keep the receiver directory private and run the restore command in an isolated recovery environment. Files are stored as SQLite on the receiver.
+The receiver verifies the snapshot digest for each source before publishing one timestamped generation and its receipt. A failed run leaves previous generations available. Use a timer to request the configured sources hourly, keep all generations for seven days and the latest generation for each UTC day through day 30, and check for staleness after two hours. Keep the receiver directory private and run the restore command in an isolated recovery environment. Database copies are stored as SQLite on the receiver, and ledger copies as JSON Lines.
 
 ### Install the source command
 
 1. Install `snapshot_sqlite.py`, `capture_backup.py`, and `dispatch_backup.py` together in a root-owned directory such as `/usr/local/libexec/teamup-backup`. Create a dedicated SSH account with a locked password and an empty, root-owned home. Install only the backup receiver's public key for this account.
-2. Put the allowed sources in a root-owned JSON file such as `/etc/teamup-backup/sources.json`. Each name maps to the existing database owner and configured database path. Replace the sample labels, owners, and paths with those from your own installation.
+2. Put the allowed sources in a root-owned JSON file such as `/etc/teamup-backup/sources.json`. Each name maps to the existing database owner and configured database path. Replace the sample labels, owners, and paths with those from your own installation. `ledger` is the file that the Server gets with `--reconciliation-ledger`, or `"none"` if it runs without that option, and `teamup_server` is the command of the installed release ([details](#backing-up-the-reconciliation-ledger-897)).
 
    ```json
    {
-     "primary": {"owner": "teamup-primary", "database": "/srv/example-teamup/primary.sqlite3"},
-     "secondary": {"owner": "teamup-secondary", "database": "/srv/example-teamup/secondary.sqlite3"}
+     "primary": {
+       "owner": "teamup-primary",
+       "database": "/srv/example-teamup/primary.sqlite3",
+       "ledger": "/srv/example-teamup/primary-reconciliation.jsonl",
+       "teamup_server": "/srv/example-teamup/current/.venv/bin/teamup-server"
+     },
+     "secondary": {
+       "owner": "teamup-secondary",
+       "database": "/srv/example-teamup/secondary.sqlite3",
+       "ledger": "none"
+     }
    }
    ```
 
 3. Prefix the receiver key in `authorized_keys` with `restrict,command="/usr/bin/python3 /usr/local/libexec/teamup-backup/dispatch_backup.py /etc/teamup-backup/sources.json"`. Give the dedicated account one exact sudo rule per source and validate the file with `visudo -cf` before installation. These are the only sudo rules the dedicated backup SSH account needs.
 
    ```sudoers
-   teamup-backup ALL=(teamup-primary) NOPASSWD: NOSETENV: /usr/bin/python3 /usr/local/libexec/teamup-backup/capture_backup.py --source /srv/example-teamup/primary.sqlite3
-   teamup-backup ALL=(teamup-secondary) NOPASSWD: NOSETENV: /usr/bin/python3 /usr/local/libexec/teamup-backup/capture_backup.py --source /srv/example-teamup/secondary.sqlite3
+   teamup-backup ALL=(teamup-primary) NOPASSWD: NOSETENV: /usr/bin/python3 /usr/local/libexec/teamup-backup/capture_backup.py --source /srv/example-teamup/primary.sqlite3 --ledger /srv/example-teamup/primary-reconciliation.jsonl --teamup-server /srv/example-teamup/current/.venv/bin/teamup-server
+   teamup-backup ALL=(teamup-secondary) NOPASSWD: NOSETENV: /usr/bin/python3 /usr/local/libexec/teamup-backup/capture_backup.py --source /srv/example-teamup/secondary.sqlite3 --ledger none
    ```
 
 ### Install the receiver
@@ -386,6 +395,67 @@ python3 "$HOME/.local/lib/teamup-backup/restore_backup.py" \
   --sha256 "$SNAPSHOT_SHA256" \
   --destination /path/to/private-restore/teamup.db
 ```
+
+### Backing up the reconciliation ledger (#897)
+
+A database copy does not hold the decisions made after it. If the Server runs with [`--reconciliation-ledger`](#reconcile-surviving-decisions-before-promotion-316), the scheduled backup therefore keeps a copy of the ledger with every database copy. For a Server that runs without a ledger nothing changes: the same files, manifest and SSH response as before.
+
+**What a run does.** The capture first takes the database snapshot and only then copies the ledger, under the ledger's shared lock and in whole lines. A decision made between the two is in the ledger copy, and a restore applies it. Then the capture runs `teamup-server reconcile-restore` with both copies, on the snapshot in its private scratch directory. That is the restore test: the Server's own release decides whether the pair fits. The live database and the live ledger are only read.
+
+The receiver stores the copy as `<source>.reconciliation.jsonl` with mode `0600` beside `<source>.sqlite3` and checks its SHA-256. The `ledger` entry of the source in `manifest.json` holds its name, digest and size, and such a manifest has `version` 2. Both files are in one generation directory, which is published with a single rename and deleted as a whole. An interrupted run publishes nothing.
+
+**How the capture learns the ledger.**
+
+1. The `ledger` setting of the source in `sources.json`: the absolute path of the ledger, or `"none"`.
+2. The arguments of the running Server of that database, from `/proc`. Only processes of the database owner count.
+
+If both give an answer, they must agree. If neither does, for example because the Server is stopped or was started in a way that the capture does not recognize, the source never assumes that there is no ledger. It sends `unknown`:
+
+- With `teamup_server` set, the capture runs `reconcile-restore` on the snapshot with an empty ledger. That command refuses a database that has applied hidden-room decisions. The problem is then `needed`, and the job fails.
+- If that test cannot run, the problem is `untested`, and the job fails too.
+- Otherwise the job warns and succeeds. The manifest keeps `unknown`. Without `teamup_server` this is also the answer for a database with such decisions, because only the Server's release can tell. Other decisions, such as a disabled account, leave no such mark in the database.
+- If the generation before it had a ledger, the receiver reports `not_sent` instead, and the job fails. It goes on doing so until the source sends a ledger or says `"none"`.
+
+So set `ledger` for every source. `"none"` also ends the warning. The [sample](#install-the-source-command) shows both.
+
+`teamup_server` is the command of the installed release for the restore test. The capture runs no other program for this: what it finds in `/proc` only tells which ledger the running Server uses. A ledger without `teamup_server` is therefore `untested`, and the job fails. Each setting adds an argument to the capture command, so the exact sudo rule of the source must end with the same arguments in this order: `--timeout-seconds N`, `--ledger PATH`, `--teamup-server PATH`.
+
+**If the ledger fails.** The database copy is still published, because it is better than none. The `pull` service then fails, and so do both check services, until a later generation is complete. The manifest and the message name the problem:
+
+| Problem | Meaning | What to do |
+| --- | --- | --- |
+| `missing` | The ledger file does not exist. | The Server creates it with the first decision. For a new ledger, create an empty file as the Server's user with mode `0600`. If the ledger had decisions, find that file. |
+| `unreadable` | The database owner cannot read it, it is not a regular file, or it stayed locked. | Correct the path or the rights. |
+| `incomplete` | The last entry is cut off. The copy holds the whole lines before it. | The Server refuses new decisions in this state. Recover the ledger as described [below](#reconcile-surviving-decisions-before-promotion-316). |
+| `not_copied` | The copy failed, for example because the source's scratch directory or the receiver's disk is full. The receiver publishes the database if there is room for that and the small manifest. | Free space. |
+| `differs` | The setting and the running Server, or two running Servers, name different ledgers. The copy is the one that the running Server uses, if there is just one. | Correct `sources.json` or the service. |
+| `refused` | `reconcile-restore` ran and said that the ledger is damaged, belongs to another deployment or lacks decisions of the database. | Restore the pair into a private directory as below. The command prints the reason. |
+| `needed` | It is not known which ledger the Server uses, and `reconcile-restore` does not accept the database with an empty one. | Set `ledger` for the source. |
+| `untested` | The restore test could not run or gave no verdict: `teamup_server` is not set, the command cannot run or failed for another reason, such as a full scratch directory, or the time was used up. | Set `teamup_server` for the source and check that the database owner can run it. Free space in the scratch directory, or raise `timeout_seconds` together with the receiver's SSH deadline. |
+| `not_sent` | Earlier generations had a ledger and the source sends none now. | Set `ledger` for the source: the path, or `"none"` if the option was removed. |
+
+The time limit of the source covers the snapshot, the transfer and the restore test together. Retention keeps an older generation of the same day if it has a complete ledger and the newer one does not.
+
+**Installing.** Update the receiver first, then the source. A receiver from before this change rejects a response that says anything about a ledger, and its previous generations stay. A source from before this change sends no ledger and cannot say so. After both are updated, run one pull and look for the `ledger` entry in `manifest.json`.
+
+**Restoring from both.** Use the two files and the two digests of one generation:
+
+```sh
+python3 "$HOME/.local/lib/teamup-backup/restore_backup.py" \
+  --snapshot /path/to/generation/primary.sqlite3 \
+  --sha256 "$SNAPSHOT_SHA256" \
+  --destination /path/to/private-restore/teamup.db \
+  --ledger /path/to/generation/primary.reconciliation.jsonl \
+  --ledger-sha256 "$LEDGER_SHA256" \
+  --ledger-destination /path/to/private-restore/reconciliation.jsonl
+teamup-server reconcile-restore \
+  --db /path/to/private-restore/teamup.db \
+  --ledger /path/to/private-restore/reconciliation.jsonl
+```
+
+`restore_backup.py` checks both digests first and publishes the database last, so a restored database always has its ledger beside it. An interrupted run can leave the ledger alone, never the database alone. Start the Server only after `reconcile-restore` succeeded, with `--reconciliation-ledger` and the restored ledger. On Windows the ledger follows the same [storage privacy rules](#windows-host-492) as the database: both the stored copy and the destination directory must be private to your account.
+
+If the live ledger survived, use it instead: it is newer. Restore the database alone and reconcile with the live file. The command then reminds you that the backup holds a ledger. Decisions made after the ledger copy are lost with the disk, as are database writes made after the snapshot.
 
 ### Reconcile surviving decisions before promotion (#316)
 
