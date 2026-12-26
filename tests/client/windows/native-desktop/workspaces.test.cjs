@@ -973,6 +973,8 @@ test('a revoked profile clears its rooms, also when no other profile is availabl
   const cleared = await workspaces.workspace();
   assert.deepEqual(cleared.rooms, []);
   assert.deepEqual(cleared.sessions.map(item => item.state), ['unavailable']);
+  // Its sessions have ended: nobody waits for them, unlike for a profile that cannot be read.
+  assert.deepEqual(cleared.profiles.map(item => item.pending), [false]);
   answer = () => Response.json({state: 'unavailable'}, {status: 503});
   await assert.rejects(workspaces.workspace(), /unavailable/);
 });
