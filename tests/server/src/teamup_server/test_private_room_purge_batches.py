@@ -1519,12 +1519,12 @@ def test_a_stop_rolls_back_the_running_batch_and_the_next_start_resumes(world, m
     real, batches = svc._purge_private_room_batch, []
     before = {}
 
-    def stuck(connection, room_id):
+    def stuck(connection, room_id, now_dt):
         batches.append(room_id)
         if len(batches) < 3:
-            return real(connection, room_id)
+            return real(connection, room_id, now_dt)
         before.update(_dump(world.path))
-        real(connection, room_id)  # Rolled back with the statement that is interrupted.
+        real(connection, room_id, now_dt)  # Rolled back with the statement that is interrupted.
         stopper.start()
         return connection.execute(
             "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) "
