@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import re
 import urllib.error
+from pathlib import Path
 from typing import Any
 
 import pytest
 
 from scripts.ci import autolabel, claims, freeze, gate, labels, release
 
+ROOT = Path(__file__).resolve().parents[3]
 MANIFEST = labels.read_manifest()
 DOC = labels.MANIFEST.read_text(encoding="utf-8")
 
@@ -121,6 +123,23 @@ def test_gate_labels_cover_the_required_checks() -> None:
     assert set(labels.GATE_LABELS) == set(gate.load_policy()["required_checks"])
     for label in [*labels.GATE_LABELS.values(), labels.REVIEW_LABEL]:
         assert label in MANIFEST
+
+
+# Jobs of pr.yml that are not required on purpose, by name, each with its reason. None today.
+OPTIONAL_JOBS: dict[str, str] = {}
+
+
+def test_every_job_of_the_pull_request_workflow_is_required() -> None:
+    """Otherwise a job left out of the policy and of the gate labels alike blocks nothing."""
+    workflow = (ROOT / ".github/workflows/pr.yml").read_text(encoding="utf-8")
+    jobs = re.split(r"\n(?=  [\w-]+:)", "\n" + workflow.split("\njobs:\n", 1)[1])[1:]
+    names = {}
+    for job in jobs:
+        (name,) = re.findall(r"^    name: (.+)$", job, re.MULTILINE)
+        names[job.split(":", 1)[0].strip()] = name
+    assert any(name.startswith("3 · ") for name in names.values())
+    assert set(OPTIONAL_JOBS) <= set(names.values())
+    assert set(names.values()) - set(OPTIONAL_JOBS) == set(gate.load_policy()["required_checks"])
 
 
 def test_labels_the_automation_writes_are_in_the_manifest() -> None:

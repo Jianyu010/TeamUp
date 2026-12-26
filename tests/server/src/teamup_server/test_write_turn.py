@@ -3,9 +3,11 @@
 import logging
 import re
 import sqlite3
+import sys
 import threading
 from contextlib import contextmanager
 from secrets import token_urlsafe
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -103,6 +105,17 @@ def test_a_turn_of_ten_seconds_or_longer_is_logged(core, lines, seconds, expecte
     core.takes = seconds
     core.create_account("alice", PASSWORD)
     assert lines() == expected
+
+
+def test_a_write_does_not_fail_because_its_name_cannot_be_found(core, lines, monkeypatch):
+    def broken(depth):
+        raise ValueError("call stack is not deep enough")
+
+    monkeypatch.setattr(core_module, "sys", SimpleNamespace(**{**vars(sys), "_getframe": broken}))
+    core.takes = 10
+    core.create_account("alice", PASSWORD)
+    assert usernames(core) == ["alice"]
+    assert lines() == [("WARNING", "Write turn unknown took 10 s")]
 
 
 def test_a_slow_turn_that_fails_is_logged_and_keeps_its_error(core, lines):

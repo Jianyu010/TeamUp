@@ -2596,13 +2596,16 @@ _FOLD_MARKER = 0x54464C31
 
 def _write_turn_name() -> str:
     """Name the method that opened the write transaction: code, never data."""
-    frame = sys._getframe(2)
-    while frame.f_back is not None and (
-        frame.f_code.co_name in ("_take_write_turn", "_transaction")
-        or frame.f_globals.get("__name__") == "contextlib"
-    ):
-        frame = frame.f_back
-    return frame.f_code.co_name
+    try:
+        frame = sys._getframe(2)
+        while frame.f_back is not None and (
+            frame.f_code.co_name in ("_take_write_turn", "_transaction")
+            or frame.f_globals.get("__name__") == "contextlib"
+        ):
+            frame = frame.f_back
+        return frame.f_code.co_name
+    except Exception:  # noqa: BLE001 - no write may fail because of its name
+        return "unknown"
 
 
 def _sqlite_busy(error: sqlite3.Error) -> bool:
@@ -3276,6 +3279,32 @@ class Collaboration:
         entry = self._reconciliation_ledger.append(kind, payload, recorded_at)
         self._note_visibility_decision(connection, room_id, entry)
         return entry.seq
+
+    @staticmethod
+    def _trusted_owners(connection: sqlite3.Connection, room_id: str) -> list[str]:
+        return [
+            row["owner_id"] for row in connection.execute(
+                "SELECT owner_id FROM room_trusted_pool WHERE room_id = ? ORDER BY owner_id", (room_id,)
+            )
+        ]
+
+    def _record_first_trust(self, connection: sqlite3.Connection, room_id: str, now_text: str) -> None:
+        """Write the first ledger entry of a new hidden room that has a list of its own.
+
+        From then on a lost ledger is noticed
+        (room-visibility.md#the-first-entry-of-a-hidden-room).
+        """
+        ((policy_revision,),) = connection.execute(
+            "SELECT policy_revision FROM rooms WHERE room_id = ?", (room_id,)
+        ).fetchall()
+        self._record_visibility_decision(
+            connection, room_id, "visible_to_trusted",
+            {
+                "room_id": room_id, "policy_revision": policy_revision, "before": [],
+                "trusted": self._trusted_owners(connection, room_id),
+            },
+            now_text,
+        )
 
     @staticmethod
     def _note_visibility_decision(
@@ -7304,6 +7333,7 @@ class Collaboration:
             result["visible_to_enabled"] = True
             if not hidden_child:
                 result["visible_to"] = _visible_usernames(connection, room_id)
+                self._record_first_trust(connection, room_id, _rfc3339(now))
         return result
 
     def create_linked_room(
@@ -11641,6 +11671,8 @@ class Collaboration:
                 "INSERT INTO room_visible_to_fences (room_id, owner_id, fenced_at_us) VALUES (?, ?, ?)",
                 [(successor_id, fenced, at_us) for fenced, at_us in standing.fences.items()],
             )
+            if successor_parent_id is None:
+                self._record_first_trust(connection, successor_id, now_text)
         # Copy tasks with their original visibility restrictions (task_addressees).
         old_tasks = connection.execute(
             """
@@ -12035,12 +12067,22 @@ class Collaboration:
                 # A ledger that lacks a decision this snapshot applied is not this
                 # deployment's full ledger; nothing is changed.
                 self._require_ledger_holds_decisions(self._applied_decisions(connection), entries)
-            if ledger_path is None and connection.execute(
+            if not entries and connection.execute(
                 "SELECT 1 FROM rooms WHERE visible_to_enabled = 1 AND purged_at IS NULL LIMIT 1"
             ).fetchone():
                 # A snapshot cannot prove that a listed account was not revoked afterwards,
-                # so a hidden room is never promoted without the recorded revokes
+                # so a hidden room is never promoted without the recorded revokes. An empty
+                # ledger is none either: every hidden room has an entry from its creation
                 # (room-visibility.md#backup-restore).
+                if ledger_path is not None:
+                    raise ReconciliationLedgerError(
+                        "Reconciliation blocked: this database holds a hidden room (visible_to), but "
+                        "the reconciliation ledger is empty. If this deployment has another ledger "
+                        "file, run reconcile-restore again with it. If hidden rooms were only tried "
+                        "with a development version that wrote no entry for them, no ledger can "
+                        "complete this backup: see 'Hidden rooms need the ledger' in the Server "
+                        "backup guide."
+                    )
                 raise ReconciliationLedgerError(
                     "Reconciliation blocked: this database holds a hidden room (visible_to). "
                     "Accounts removed from its list and rejoin fences set after the backup are "

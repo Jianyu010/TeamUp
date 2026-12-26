@@ -6,12 +6,13 @@ import logging
 import os
 import socket
 import sys
-from collections.abc import AsyncIterator, Iterator, Mapping
+from collections.abc import AsyncIterator, Generator, Iterator, Mapping
 from contextlib import asynccontextmanager, contextmanager, nullcontext
 from datetime import timedelta
 from ipaddress import ip_address
 from pathlib import Path
 from threading import Thread
+from typing import Any
 
 import uvicorn
 from fastapi import FastAPI
@@ -40,12 +41,21 @@ from .private_paths import (
     verify_private_tree,
 )
 
+_LOGGER = logging.getLogger(__name__)
 _TRACER_MAX_PERIOD_SECONDS = 60
 _MAX_LEGACY_RETENTION_HOURS = 876_000
 # The core drains running work for this long; the release itself has no limit.
 _STORAGE_CLOSE_TIMEOUT_SECONDS = 30.0
 # How long the stop waits for that close before it lets the process exit.
 _STORAGE_CLOSE_WAIT_SECONDS = 35.0
+_STORAGE_NOT_RELEASED = 5  # The exit code, fixed by windows-server-storage-proposal.md.
+_EMPTY_LEDGER_WARNING = (
+    "Warning: the reconciliation ledger is empty. This database holds no hidden room, because none was "
+    "made yet or all were purged, so it cannot show whether a ledger was lost. If it was, the decisions made after the backup are lost too: accounts "
+    "that were disabled, memberships that ended, credentials and invitations that were revoked, and "
+    "private rooms that were closed are back, and hidden rooms made since are missing. If this deployment "
+    "had a ledger, find it and restore the backup again before the Server starts."
+)
 
 
 def create_app(
@@ -198,13 +208,19 @@ class _Server(uvicorn.Server):
     ):
         super().__init__(config)
         self._gateway = gateway
-        self._collaboration = getattr(gateway, "_collaboration", None)
+        self._collaboration: Any = getattr(gateway, "_collaboration", None)
         self._storage_close = storage_close
 
-    def run(self, *args, **kwargs):
-        super().run(*args, **kwargs)
-        if self._storage_close.started and not self._collaboration.storage_released():
-            raise SystemExit(5)
+    @contextmanager
+    def capture_signals(self) -> Generator[None, None, None]:
+        with super().capture_signals():
+            yield
+            # Here, because uvicorn raises the stop signal again when this block ends,
+            # and the default handler would end the process with the signal instead.
+            if self._storage_close.started and not self._collaboration.storage_released():
+                _LOGGER.error("The storage was not released, so the Server exits with code %d",
+                              _STORAGE_NOT_RELEASED)
+                raise SystemExit(_STORAGE_NOT_RELEASED)
 
     async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
         self._gateway.stop()
@@ -383,6 +399,8 @@ def main() -> None:
                     require_ledger=True,
                 )
                 print(json.dumps(summary))
+                if not summary["ledger_entries_applied"]:
+                    print(_EMPTY_LEDGER_WARNING, file=sys.stderr)
         except (ValueError, CollaborationError, PrivatePathError) as exc:
             parser.error(str(exc))
         return
@@ -508,7 +526,14 @@ def main() -> None:
         # Polling Clients would fill the host's disk with one line per request (#719).
         access_log=False,
     )
-    _Server(config, gateway, storage_close=storage_close).run()
+    try:
+        _Server(config, gateway, storage_close=storage_close).run()
+    except SystemExit as stop:
+        if stop.code == _STORAGE_NOT_RELEASED:
+            # An ordinary exit would first wait for the request thread that is still
+            # stuck in the storage. The signal did not wait for it either.
+            os._exit(_STORAGE_NOT_RELEASED)
+        raise
 
 
 if __name__ == "__main__":

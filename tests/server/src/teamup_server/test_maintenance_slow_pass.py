@@ -235,6 +235,24 @@ def test_the_report_names_the_write_turn_that_is_running_now(clock, lines):
     ]
 
 
+def test_a_write_turn_that_cannot_be_read_does_not_end_the_reports(clock, lines):
+    def broken():
+        raise RuntimeError("broken")
+
+    blocked = Blocked()
+    with Maintenance(blocked.maintain_rooms, HOUR, broken):
+        assert blocked.entered.wait(WAIT)
+        clock.advance(10)
+        clock.advance(10)
+        blocked.release.set()
+        clock.pass_over()
+    assert lines() == [
+        ("WARNING", f"{running(10)[1]}; write turn unknown"),
+        ("WARNING", f"{running(20)[1]}; write turn unknown"),
+        ended("finished", 20),
+    ]
+
+
 def test_a_slow_pass_gets_its_end_line_even_if_the_watcher_never_woke(clock, lines):
     blocked = Blocked()
     with Maintenance(blocked.maintain_rooms, HOUR):

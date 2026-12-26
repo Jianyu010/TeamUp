@@ -74,7 +74,9 @@ def test_a_write_gives_up_after_its_time_and_never_happens(core, monkeypatch):
     started = time.monotonic()
     with held_turn(core), in_thread(lambda: core.create_account("late", PASSWORD)) as (out, ended):
         assert ended.wait(WAIT)
-        assert time.monotonic() - started >= 0.29
+        waited = time.monotonic() - started
+        # Each reading can be off by one step of the clock, which is 16 ms on Windows.
+        assert waited >= 0.3 - 2 * time.get_clock_info("monotonic").resolution
     (error,) = out
     assert isinstance(error, CollaborationError) and error.code == "unavailable"
     assert 2 <= error.retry_after <= 8

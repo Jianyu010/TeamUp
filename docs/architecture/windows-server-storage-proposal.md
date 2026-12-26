@@ -449,6 +449,16 @@ connections, so without another open connection each one pays that cost
   the Server closes in a background thread, waits at most 35 seconds for it, and
   then exits with code 5 without waiting for that thread. A clean stop still
   leaves no WAL.
+- **Exit status of a stop.** Code 5 is the same on every platform, whichever
+  signal asked for the stop, and the log says why
+  ([#837](https://github.com/Jianyu010/TeamUp/issues/837)). The process ends at
+  once, even while a request is still stuck in the storage. A committed write
+  stays and the unfinished one is rolled back at the next start. After a clean
+  stop the process ends as the signal itself would end it: by `SIGTERM` or
+  `SIGINT` on POSIX, with code 3 after Ctrl+Break on Windows. systemd therefore
+  shows a clean `systemctl stop` as inactive and one with code 5 as failed. A
+  second Ctrl+C while requests are still finishing skips the orderly close of
+  the storage, and such a stop never reports code 5.
 - **Storage failure.** A failed storage check, or SQLite failing to create a
   connection to guarded storage, stays final until restart, and the held
   connection closes with the guard. `SQLITE_BUSY` and `SQLITE_LOCKED` are never
