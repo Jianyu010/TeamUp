@@ -17,6 +17,7 @@ const assets = new Map([
   ["/console-updates.mjs", ["console-updates.mjs", "text/javascript; charset=utf-8"]],
   ["/console-history.mjs", ["console-history.mjs", "text/javascript; charset=utf-8"]],
   ["/console-sessions.mjs", ["console-sessions.mjs", "text/javascript; charset=utf-8"]],
+  ["/console-hidden-rooms.mjs", ["console-hidden-rooms.mjs", "text/javascript; charset=utf-8"]],
   ["/console-room-share.mjs", ["console-room-share.mjs", "text/javascript; charset=utf-8"]],
   ["/console-dms.mjs", ["console-dms.mjs", "text/javascript; charset=utf-8"]],
   ["/console-members.js", ["console-members.js", "text/javascript; charset=utf-8"]],
@@ -30,7 +31,7 @@ const reads = new Set([
   "/api/room-share-tokens",
   "/api/workspace", "/api/maintenance-notice", "/api/access", "/api/login", "/api/wake-settings", "/api/versions", "/api/retired", "/api/team", "/api/room", "/api/room-members",
   "/api/room-board", "/api/room-archive", "/api/tasks", "/api/task-events", "/api/task-count",
-  "/api/room-leadership", "/api/child-rooms", "/api/room-previews", "/api/room-trusted-pool",
+  "/api/room-leadership", "/api/child-rooms", "/api/room-previews", "/api/room-trusted-pool", "/api/room-visible-to",
   "/api/room-invitations", "/api/my-invitations", "/api/private-retention-policy",
   "/api/dms", "/api/dm-messages",
 ]);
@@ -42,6 +43,7 @@ const actions = new Set([
   "/api/room-trusted-pool/proposals", "/api/room-trusted-pool/confirm",
   "/api/room-trusted-pool/reject", "/api/room-trusted-pool/update", "/api/room-visibility", "/api/room-recover-leadership",
   "/api/room-revive", "/api/private-retention-approvals",
+  "/api/hidden-rooms", "/api/room-visible-to/grant", "/api/room-visible-to/revoke",
 ]);
 const requestLimit = 128 * 1024;
 const headers = {

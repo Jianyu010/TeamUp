@@ -34,6 +34,8 @@ const sshProvider = app.isPackaged
   : join(__dirname, "../../shared/desktop/ssh.py");
 const keychainHelper = join(app.isPackaged ? process.resourcesPath : join(__dirname, "dist"), "teamup-keychain");
 const {createSettings, runHelper} = require(app.isPackaged ? "./settings.cjs" : "../../shared/desktop/settings.cjs");
+const {createStartupNotice, startupReason} = require(app.isPackaged ? "./startup.cjs" : "../../shared/desktop/startup.cjs");
+const startupNotice = createStartupNotice();
 let profile = baseProfile;
 let desktopLogin;
 let settings;
@@ -79,7 +81,8 @@ async function prepareConsole(settings) {
     const detail = error.code === 1
       ? error.stderr.trim()
       : "Check the installed TeamUp Client runtime and try opening TeamUp again.";
-    throw new Error(detail || "TeamUp could not start the local Client console.");
+    throw Object.assign(new Error(detail || "TeamUp could not start the local Client console."),
+      {reason: startupReason(error, {localRuntime: true})});
   }
   if (stdout.trimStart().startsWith("{")) {
     const status = connectionView(JSON.parse(stdout));
@@ -120,11 +123,14 @@ function getEndpoint() {
     endpointPromise = pending;
     answerExpires = Infinity;
     pending.then(endpoint => {
-      if (!endpoint.setupStatus || endpointPromise !== pending) return;
+      if (endpointPromise !== pending) return;
+      startupNotice.show();
+      if (!endpoint.setupStatus) return;
       const now = performance.now();
       answerExpires = now + (now - started < slowLaunch ? attemptReuse : lateAnswerReuse);
-    }, () => {
+    }, error => {
       if (endpointPromise !== pending) return;
+      startupNotice.show(error.reason);
       failedLaunch = pending;
       answerExpires = performance.now() + attemptReuse;
     });
@@ -204,6 +210,7 @@ async function openConsole() {
     },
   });
   mainWindow = consoleWindow;
+  startupNotice.attach(consoleWindow.webContents);
   consoleWindow.once("closed", () => {
     mainWindow = null;
     endpointPromise = null;

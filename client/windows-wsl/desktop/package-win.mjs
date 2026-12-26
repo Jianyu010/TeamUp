@@ -17,7 +17,8 @@ try {
   await Promise.all([
     ...["main.cjs", "console-protocol.cjs", "launcher-command.cjs", "package.json"].map((name) =>
       copyFile(join(desktop, name), join(source, name))),
-    copyFile(join(desktop, "../../shared/desktop/settings.cjs"), join(source, "settings.cjs")),
+    ...["settings.cjs", "startup.cjs"].map((name) =>
+      copyFile(join(desktop, "../../shared/desktop", name), join(source, name))),
     cp(join(desktop, "../../shared/src/teamup_client/console"), join(source, "console"), { recursive: true }),
     copyFile(join(desktop, "../../../LICENSE"), join(source, "LICENSE")),
   ]);

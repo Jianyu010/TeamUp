@@ -198,6 +198,8 @@ class Workspaces {
     let available = 0;
     let revoked = false;
     let directory = false;
+    // What the page needs to know about each profile: only the one of a session says what happened to it.
+    const standings = [];
     const historyScopes = [];
     for (let i = 0; i < results.length; i++) {
       const result = results[i];
@@ -205,7 +207,9 @@ class Workspaces {
       if (!current.has(attachmentKey(profile))) continue;
       const snapshot = result.status === 'fulfilled' ? result.value : null;
       if (!snapshot || !Array.isArray(snapshot.sessions) || !Array.isArray(snapshot.rooms)) {
-        revoked ||= result.reason?.message === 'session_revoked';
+        const ended = result.reason?.message === 'session_revoked';
+        revoked ||= ended;
+        standings.push({id:identifier(profile,'profile'),pending:!ended});
         historyScopes.push([attachmentKey(profile), 'unavailable']);
         sessions.push({id:identifier(profile,'unavailable'),label:profile.name,harness:'native',state:'unavailable',member_id:null});
         continue;
@@ -213,6 +217,13 @@ class Workspaces {
       historyScopes.push([attachmentKey(profile), 'available', snapshot.room_history_epoch ?? null]);
       available++;
       directory ||= snapshot.directory_available === true;
+      const standing = identifier(profile, 'profile');
+      standings.push({
+        id:standing,
+        // A session that cannot be read has no member, so it is listed here under another ID.
+        pending:snapshot.bindings_pending === true || snapshot.sessions.some(({state}) => state === 'unavailable'),
+        history:identifier(profile, 'history', snapshot.room_history_epoch ?? ''),
+      });
       const localIds = new Map();
       const activeCounts = new Map();
       for (const session of snapshot.sessions) activeCounts.set(session.id, (activeCounts.get(session.id) ?? 0) + 1);
@@ -221,7 +232,7 @@ class Workspaces {
         const id = identifier(profile, session.id, session.member_id ?? '');
         localIds.set(session.id, id);
         routes.set(id, {profile, local:session.id, member:session.member_id ?? null, epoch:snapshot.room_history_epoch, memberships:new Map(), retired:false});
-        sessions.push(projectedSession(session, id, profile));
+        sessions.push({...projectedSession(session, id, profile),profile:standing});
       }
       const retiredCounts = new Map();
       for (const entry of snapshot.retired_sessions ?? []) retiredCounts.set(entry.id, (retiredCounts.get(entry.id) ?? 0) + 1);
@@ -262,7 +273,8 @@ class Workspaces {
     this.routes = routes;
     historyScopes.sort((a,b)=>a[0].localeCompare(b[0]));
     const room_history_epoch = createHash('sha256').update(JSON.stringify(historyScopes)).digest('hex');
-    return {sessions,rooms:[...rooms.values()],retired_sessions:retired,directory_available:directory,room_history_epoch,native_shell:true};
+    return {sessions,rooms:[...rooms.values()],retired_sessions:retired,directory_available:directory,room_history_epoch,native_shell:true,
+      profiles:standings};
   }
 
   async first(path) {

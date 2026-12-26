@@ -1,3 +1,5 @@
+import {hiddenLabel, isHidden, refusalReason} from "./console-hidden-rooms.mjs";
+
 const leadershipPath = "/api/room-leadership";
 const childPath = "/api/child-rooms";
 const invitationPath = "/api/room-invitations";
@@ -608,7 +610,7 @@ export function focusedRoomPanel(context) {
   function shareEligible() {
     const room = context.room();
     const actor = context.actor();
-    return scope?.visibility === "private" && room?.visibility === "private" &&
+    return scope?.visibility === "private" && room?.visibility === "private" && !isHidden(room) &&
       room.id === scope.room && actor?.id === scope.actor && scope.member &&
       actor.member_id === scope.member && inviter(room, actor);
   }
@@ -971,7 +973,8 @@ export function focusedRoomPanel(context) {
     }
     if (poolHint) {
       poolHint.textContent = "Policy revision " + String(pool.policy_revision) +
-        (manageable ? " · Right-click a trusted account to remove it." : "");
+        (manageable ? " · Right-click a trusted account to remove it." : "") +
+        (isHidden(room) && !room.parent_room_id ? " · A trusted account can always see this hidden room." : "");
     }
     renderVisibility(room, manageable);
     if (recoverSection && recoverMember && recoverBtn) {
@@ -1303,7 +1306,7 @@ export function focusedRoomPanel(context) {
     draw(children, JSON.stringify(entries), () => entries.length ? entries.map(([child, text, open]) => {
       const item = node("li", undefined, "focus-child");
       const summary = node("div");
-      summary.append(node("strong", child.name), node("small", text));
+      summary.append(node("strong", child.name), ...(isHidden(child) ? [hiddenLabel(node)] : []), node("small", text));
       item.append(summary, open
         ? button(child.room_id, "Open", () => context.openRoom(child.room_id), "focus-open")
         : node("small", child.room_id));
@@ -1421,7 +1424,7 @@ export function focusedRoomPanel(context) {
       } else {
         if (result.state !== "unavailable") settled?.();
         if (statusTarget === shareStatus && changed.includes(result.state)) clearOneTimeToken();
-        setStatus(failures[result.state] ?? failures.unavailable, statusTarget);
+        setStatus(refusalReason(result) ?? failures[result.state] ?? failures.unavailable, statusTarget);
         if (changed.includes(result.state)) {
           rows = null;
           leadState = "unknown";

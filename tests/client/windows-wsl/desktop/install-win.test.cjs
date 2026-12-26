@@ -55,3 +55,16 @@ test("Windows installer rejects an unrelated target directory before making chan
   assert.throws(() => install(value, join(value.root, "unrelated")), /must be named TeamUp/);
   assert.deepEqual(readdirSync(value.root), ["portable package"]);
 });
+
+test("the Windows package copies every module that the packaged app loads", () => {
+  const desktop = resolve(installer, "..");
+  const staging = readFileSync(join(desktop, "package-win.mjs"), "utf8").split("cp(")[0];
+  const copied = new Set([...staging.matchAll(/"([\w-]+\.cjs)"/g)].map(match => match[1]));
+  const loaded = new Set(["main.cjs"]);
+  for (const name of loaded) {
+    assert.ok(copied.has(name), name);
+    const folder = ["settings.cjs", "startup.cjs"].includes(name) ? join(desktop, "../../shared/desktop") : desktop;
+    for (const [, next] of readFileSync(join(folder, name), "utf8").matchAll(/"\.\/([\w-]+\.cjs)"/g)) loaded.add(next);
+  }
+  assert.ok(loaded.has("settings.cjs") && loaded.has("startup.cjs"));
+});

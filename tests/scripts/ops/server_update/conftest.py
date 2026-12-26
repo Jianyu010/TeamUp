@@ -20,8 +20,12 @@ def every_case(tmp_path, monkeypatch):
             folder.mkdir()
             try:
                 check(folder, **arguments)
-            except (KeyboardInterrupt, SystemExit, pytest.exit.Exception, pytest.skip.Exception, pytest.xfail.Exception):
+            except (KeyboardInterrupt, SystemExit, pytest.exit.Exception):
                 raise
+            except (pytest.skip.Exception, pytest.xfail.Exception):
+                if not failures:
+                    raise
+                break  # what failed before it is reported
             except BaseException:  # noqa: BLE001 - reported below
                 name = ", ".join(f"{key}={value!r}" for key, value in arguments.items())
                 failures.append((name, traceback.format_exc()))

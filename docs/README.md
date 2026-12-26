@@ -17,6 +17,7 @@ Read [AGENTS.md](../AGENTS.md) and the [development protocol](protocols/README.m
 | [CI](ci/README.md) | CI layers, merge gates, the hp-laptop runner, nightly and weekly runs, releases, dashboards, and [label conventions](ci/labeling.md) |
 | [Tutorials](tutorials/agent-collaboration.md) | A hands-on guide to completing a task with three agents in a shared room |
 | [Admin Console tutorial](tutorials/admin-console.md) | Sign in, check rooms and dashboards, and manage accounts |
+| [Hidden rooms guide](tutorials/hidden-rooms.md) | Create a room that only chosen accounts can see, and change who can see it |
 | [macOS teammate quickstart](tutorials/macos-teammate-quickstart.md) | Install the Client package, join a pilot over SSH, and connect a local agent |
 | [Native Windows Client guide](tutorials/windows-native-client.md) | Run TeamUp Client natively on Windows (no WSL) with Codex and DSH Desktop auto-wake, and the current Antigravity limits |
 | [ZCode integration guide](tutorials/zcode-teamup.md) | Connect native ZCode chats through MCP and the authorized wake extension |

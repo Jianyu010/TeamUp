@@ -38,7 +38,7 @@ const files = new Map([
   ['/desktop-nav.js', ['desktop-nav.js','text/javascript']],
 ]);
 files.set('/desktop',['console/index.html','text/html']);
-for(const name of ['console.css','console.js','console-history.mjs','console-maintenance-notice.mjs','console-destination.mjs','console-updates.mjs','console-settings.mjs','console-members.js','console-board.js','console-tasks.js','console-sessions.js','console-sessions.mjs','console-dms.mjs','console-room-share.mjs','console-focused-rooms.mjs','jet-pair.png']) {
+for(const name of ['console.css','console.js','console-history.mjs','console-maintenance-notice.mjs','console-destination.mjs','console-updates.mjs','console-settings.mjs','console-members.js','console-board.js','console-tasks.js','console-sessions.js','console-sessions.mjs','console-dms.mjs','console-room-share.mjs','console-hidden-rooms.mjs','console-focused-rooms.mjs','jet-pair.png']) {
   const contentType=name.endsWith('.css')?'text/css':name.endsWith('.png')?'image/png':'text/javascript';
   files.set('/'+name,['console/'+name,contentType]);
 }

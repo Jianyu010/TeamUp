@@ -38,7 +38,10 @@ def test_streams_validated_snapshot_and_hash_receipt(tmp_path):
 
     assert result.returncode == 0, result.stderr
     digest = hashlib.sha256(result.stdout).hexdigest()
-    assert result.stderr.decode().splitlines() == [f"TEAMUP_BACKUP_SHA256 {digest}"]
+    assert result.stderr.decode().splitlines() == [
+        f"TEAMUP_BACKUP_SHA256 {digest}",
+        "TEAMUP_BACKUP_LEDGER unknown",
+    ]
     restored = tmp_path / "restored.sqlite3"
     restored.write_bytes(result.stdout)
     with closing(sqlite3.connect(restored)) as db:

@@ -380,6 +380,9 @@ PRIVATE_WRITES = [
     ("/api/room-visibility", {"room": ROOM}, {"policy_revision": 1, "visibility": "private"}),
     ("/api/room-recover-leadership", {"room": ROOM}, {"member_id": OTHER}),
     ("/api/room-revive", {"room": ROOM}, {"member_id": OTHER}),
+    ("/api/hidden-rooms", {"session": AGENT}, {"name": "Quiet work", "visible_to": []}),
+    ("/api/room-visible-to/grant", {"room": ROOM}, {"username": "bob"}),
+    ("/api/room-visible-to/revoke", {"room": ROOM}, {"username": "bob"}),
     ("/api/private-retention-approvals", {}, {"member_id": OTHER, "policy_digest": "digest"}),
 ]
 PUBLIC_WRITE = ("/api/child-rooms", IN_ROOM, {"name": "Public", "client_request_id": "nested"})
@@ -411,6 +414,14 @@ class Profile:
 
     async def console_account_post(self, path, body):
         self.sent.append(("account", path))
+        return {}
+
+    async def console_create_hidden_room(self, identity, params):
+        self.sent.append(("command", "create_room"))
+        return {}
+
+    async def console_change_visible_to(self, room, username, *, revoke):
+        self.sent.append(("account", "revoke" if revoke else "grant"))
         return {}
 
     async def request(self, method, path, token, *, query=None, body=None):
