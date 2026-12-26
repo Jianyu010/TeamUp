@@ -225,6 +225,9 @@ class WorkspaceReader:
     def workspace_with_wake_status(self, workspace):
         return workspace
 
+    def for_offline_use(self, room_id, view):
+        return view  # no hidden rooms here
+
 
 async def open_workspace(cache, reader):
     async def sign_in(username, password, remember_scope):
@@ -358,6 +361,38 @@ def test_expired_grant_blocks_automatic_sign_in_across_restart(tmp_path):
         with open_console_cache(socket, clock=lambda: now[0]) as cache:
             console = ConsoleSession(None, sign_in, "scope", cache)
             assert await console.desktop_workspace(None) == {"state": "sign_in_required"}
+
+    asyncio.run(scenario())
+
+
+def test_what_the_reader_withholds_is_shown_and_not_saved(tmp_path):
+    class Reader(WorkspaceReader):
+        withheld = False
+
+        def for_offline_use(self, room_id, view):
+            if not self.withheld:
+                return view
+            return {**view, "rooms": []} if room_id is None else None
+
+    async def scenario():
+        with open_console_cache(tmp_path / "client.sock") as cache:
+            reader = Reader()
+            console, grant = await open_workspace(cache, reader)
+
+            async def page():
+                return {"state": "ready", "tasks": []}
+
+            def saved(path, query):
+                return cache.view(grant, "scope", path, query)
+
+            assert (await console.desktop_read(reader, "/api/tasks", "room=one", grant, page()))["state"] == "ready"
+            assert saved("/api/tasks", "room=one") is not None and saved("/api/workspace", "")["rooms"]
+            reader.withheld = True
+            assert (await console.desktop_read(reader, "/api/tasks", "room=one", grant, page()))["state"] == "ready"
+            assert saved("/api/tasks", "room=one") is None
+            shown = await console._refresh_desktop_workspace(reader, poll=False)
+            assert shown[0]["rooms"]
+            assert saved("/api/workspace", "")["rooms"] == []
 
     asyncio.run(scenario())
 

@@ -15,6 +15,7 @@ const assets = new Map([
   ["/console-updates.mjs", ["console-updates.mjs", "text/javascript; charset=utf-8"]],
   ["/console-history.mjs", ["console-history.mjs", "text/javascript; charset=utf-8"]],
   ["/console-sessions.mjs", ["console-sessions.mjs", "text/javascript; charset=utf-8"]],
+  ["/console-hidden-rooms.mjs", ["console-hidden-rooms.mjs", "text/javascript; charset=utf-8"]],
   ["/console-room-share.mjs", ["console-room-share.mjs", "text/javascript; charset=utf-8"]],
   ["/console-dms.mjs", ["console-dms.mjs", "text/javascript; charset=utf-8"]],
   ["/console-focused-rooms.mjs", ["console-focused-rooms.mjs", "text/javascript; charset=utf-8"]],
@@ -38,7 +39,7 @@ const reads = new Set([
   "/api/workspace", "/api/maintenance-notice", "/api/login", "/api/wake-settings", "/api/versions", "/api/retired", "/api/team", "/api/room", "/api/room-members",
   "/api/room-board", "/api/room-archive", "/api/tasks", "/api/task-count", "/api/task-events",
   "/api/child-rooms", "/api/room-leadership",
-  "/api/my-invitations", "/api/room-invitations", "/api/room-trusted-pool", "/api/private-retention-policy",
+  "/api/my-invitations", "/api/room-invitations", "/api/room-trusted-pool", "/api/room-visible-to", "/api/private-retention-policy",
   "/api/dms", "/api/dm-messages",
 ]);
 const taskAction = /^\/api\/tasks\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\/(?:join|progress|finish)$/i;
@@ -46,7 +47,7 @@ const actions = new Set([
   "/api/room-share-tokens", "/api/room-share-tokens/revoke", "/api/room-share-tokens/redeem",
   "/api/login", "/api/wake-settings", "/api/sessions/leave", "/api/sessions/retire", "/api/room-board", "/api/room-archive", "/api/room-members/remove",
   "/api/child-rooms", "/api/room-leadership", "/api/room-invitations", "/api/room-invitations/accept", "/api/room-invitations/revoke",
-  "/api/room-trusted-pool/proposals", "/api/room-lease", "/api/room-deputy",
+  "/api/room-trusted-pool/proposals", "/api/room-lease", "/api/room-deputy", "/api/hidden-rooms",
 ]);
 const requestLimit = 128 * 1024;
 const slowReads = new Set([

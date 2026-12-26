@@ -123,10 +123,15 @@ class Server:
         }[path.removeprefix(f"/rooms/{ROOM}")]
 
 
+async def own_sessions():
+    return frozenset()
+
+
 def console(*sessions):
     server = Server(*sessions)
     lifecycle = SimpleNamespace(
         secure_private=True, console_retired_sessions=list, console_inactive_read_errors=set,
+        console_account_sessions=own_sessions,
     )
     return server, ConsoleReader(
         lambda: sessions, server, lifecycle, secure_private=lambda identity: True,

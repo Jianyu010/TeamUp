@@ -19,8 +19,16 @@ LOCAL_URL = re.compile(r"http://127\.0\.0\.1:([0-9]{1,5})/#([A-Za-z0-9_-]{43})")
 LOGIN_SOCKET = re.compile(r"/tmp/teamup-console-[a-z0-9_]+/login\.sock")
 
 
+# Exit statuses that name a reason the desktop window may show (#858).
+SOCKET_PATH_TOO_LONG = 81
+HOME_UNKNOWN = 82
+RUNTIME_MISSING = 83
+
+
 class LaunchError(Exception):
-    pass
+    def __init__(self, message, status=1):
+        super().__init__(message)
+        self.status = status
 
 
 def private_directory(path):
@@ -77,7 +85,21 @@ def configured_profile(config):
         ) from error
     if not path.is_absolute():
         raise LaunchError("The Client configuration must name an absolute socket path.")
-    return path.parent.resolve() / path.name, "managed_ssh" in raw
+    # As written, like the Client: the resolved path can be longer than a socket allows.
+    return path, "managed_ssh" in raw
+
+
+def require_socket_path(path):
+    """Refuse a socket path that this system cannot bind or connect to.
+
+    The Client's own rule (teamup_client._local), kept here because the launcher
+    also starts and attaches to other Client versions.
+    """
+    limit = (108 if sys.platform.startswith("linux") else 104) - 1
+    if len(os.fsencode(path)) > limit:
+        raise LaunchError(
+            "The Client socket path is too long for this system.", SOCKET_PATH_TOO_LONG
+        )
 
 
 def live_socket(path):
@@ -91,6 +113,7 @@ def live_socket(path):
         or info.st_mode & 0o077
     ):
         raise LaunchError("The configured Client socket is not a private Unix socket.")
+    require_socket_path(path)
     with socket.socket(socket.AF_UNIX) as probe:
         probe.settimeout(0.5)
         try:
@@ -204,18 +227,20 @@ def attach_console(client, config, socket_path, running):
 def ensure_console(config, client, state_dir, *, ssh_provider=None, allow_stop_for_update=False):
     config = config.parent.resolve() / config.name
     socket_path, managed = configured_profile(config)
+    # Names the private state, which every spelling of the directory shares.
+    resolved_socket = socket_path.parent.resolve() / socket_path.name
     if managed:
         if ssh_provider is None or not ssh_provider.is_file():
             raise LaunchError("The TeamUp SSH provider is missing. Update TeamUp.app.")
-        private_directory(socket_path.parent)
-        profile_dir = socket_path.with_name(socket_path.name + ".desktop")
+        private_directory(resolved_socket.parent)
+        profile_dir = resolved_socket.with_name(resolved_socket.name + ".desktop")
         if sys.platform == "darwin":
             with private_file(config) as stream:
                 raw_path = fcntl.fcntl(stream.fileno(), fcntl.F_GETPATH, bytes(1024))
                 config = Path(os.fsdecode(raw_path.partition(b"\0")[0]))
     else:
         private_directory(state_dir)
-        key = hashlib.sha256(os.fsencode(socket_path)).hexdigest()[:24]
+        key = hashlib.sha256(os.fsencode(resolved_socket)).hexdigest()[:24]
         profile_dir = state_dir / key
     private_directory(profile_dir)
     metadata = profile_dir / "endpoint.json"
@@ -267,8 +292,10 @@ def ensure_console(config, client, state_dir, *, ssh_provider=None, allow_stop_f
 
         if not client.is_file() or not os.access(client, os.X_OK):
             raise LaunchError(
-                "The TeamUp Client runtime is missing from clients/current."
+                "The TeamUp Client runtime is missing from clients/current.",
+                RUNTIME_MISSING,
             )
+        require_socket_path(socket_path)
         def start_client(flag):
             with (
                 private_file(url_file, writable=True) as output,
@@ -361,7 +388,8 @@ def absolute_path(path):
     path = Path(os.path.expanduser(path))
     if str(path).startswith("~"):
         raise LaunchError(
-            "TeamUp could not find the home directory of a path. Use an absolute path."
+            "TeamUp could not find the home directory of a path. Use an absolute path.",
+            HOME_UNKNOWN,
         )
     return path.absolute()
 
@@ -395,7 +423,7 @@ def main():
         print(value, flush=True)
     except LaunchError as error:
         print(str(error), file=sys.stderr)
-        return 1
+        return error.status
     except OSError:
         print(
             "TeamUp could not access the selected profile or its local Console.",

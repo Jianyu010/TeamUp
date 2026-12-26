@@ -37,6 +37,12 @@ def capture_command(config: Path, requested: str) -> list[str]:
         if type(timeout) is not int or timeout <= 0:
             raise ValueError("invalid snapshot timeout")
         command.extend(("--timeout-seconds", str(timeout)))
+    for name, option in (("ledger", "--ledger"), ("teamup_server", "--teamup-server")):
+        if name in source:
+            value = source[name]
+            if not Path(value).is_absolute() and (name, value) != ("ledger", "none"):
+                raise ValueError(f"expected an absolute path for {name}")
+            command.extend((option, value))
     return command
 
 

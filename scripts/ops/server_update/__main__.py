@@ -3,12 +3,17 @@
 import argparse
 import logging
 import os
+import sqlite3
+import stat
 import sys
 import threading
 from pathlib import Path
 
+from scripts.ops.snapshot_sqlite import entry_mode
+
 from .artifact import ARCHITECTURES, package
-from .host import UpdateConfig, check_private
+from .host import HostFailure, UpdateConfig, check_private
+from .manual_recovery import ManualRecovery
 from .worker import Server, Worker, worker_lock
 
 
@@ -31,7 +36,35 @@ def main() -> int:
         "acknowledge-recovery", help="Verify and acknowledge a manual recovery"
     )
     acknowledge.add_argument("--config", required=True, type=Path)
+    acknowledge.add_argument(
+        "--files-checked",
+        action="store_true",
+        help="Go on although WAL or journal files without their main file are still there",
+    )
+    restore = subcommands.add_parser(
+        "restore-by-hand", help="Finish a recovery that the worker could not finish"
+    )
+    restore.add_argument("--config", required=True, type=Path)
+    restore.add_argument(
+        "--apply", action="store_true", help="Do it. Without this, only show the state"
+    )
+    restore.add_argument(
+        "--keep-live-database",
+        action="store_true",
+        help="Go on with a used live database that has no record of this job's restore",
+    )
+    ledger = restore.add_mutually_exclusive_group()
+    ledger.add_argument(
+        "--ledger", type=Path,
+        help="Reconciliation ledger of the Server, if the job does not record it or it has moved",
+    )
+    ledger.add_argument(
+        "--no-ledger", action="store_true",
+        help="The Server has no reconciliation ledger, and the job does not record that",
+    )
     args = parser.parse_args()
+    if args.operation == "restore-by-hand" and args.ledger and not args.ledger.is_absolute():
+        parser.error("--ledger requires an absolute path")
     logging.basicConfig(level=logging.INFO)
     try:
         if args.operation == "package":
@@ -49,13 +82,25 @@ def main() -> int:
         else:
             os.umask(0o077)
             config = UpdateConfig.read(args.config)
-            config.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if args.operation == "restore-by-hand":
+                # A wrong state_dir must not become a new, empty one.
+                if not stat.S_ISREG(entry_mode(config.state_dir / "jobs.sqlite3") or 0):
+                    raise ValueError("state_dir has no deployment jobs")
+            else:
+                config.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             check_private(config.state_dir)
             check_private(config.socket.parent)
+            if args.operation == "restore-by-hand":
+                with worker_lock(config.state_dir, create=args.apply):
+                    ManualRecovery(config).run(
+                        apply=args.apply, keep_live=args.keep_live_database,
+                        ledger=args.ledger, no_ledger=args.no_ledger,
+                    )
+                return 0
             with worker_lock(config.state_dir):
                 worker = Worker(config)
                 if args.operation == "acknowledge-recovery":
-                    worker.acknowledge_recovery()
+                    worker.acknowledge_recovery(files_checked=args.files_checked)
                 else:
                     job = worker.jobs.load() or {}
                     worker.host.ensure_paths(
@@ -78,7 +123,7 @@ def main() -> int:
                         finally:
                             server.shutdown()
                             thread.join()
-    except (OSError, ValueError, TypeError) as exc:
+    except (OSError, ValueError, TypeError, sqlite3.Error, HostFailure) as exc:
         print(f"Server update: {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
