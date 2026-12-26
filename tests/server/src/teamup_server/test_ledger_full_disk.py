@@ -1,4 +1,8 @@
-"""A ledger on a file system that is really full (#904).
+"""A ledger on a file system that is really full, and a Server that meets a write error (#904).
+
+macOS and Linux write the part of a line that still fits. NTFS, FAT and exFAT refuse the
+whole write, so on Windows a full disk alone leaves nothing behind. There the injected
+partial write is the case that needs the ledger to be cut back.
 
 Contract: docs/modules/server-backup.md, "Reconcile surviving decisions before promotion".
 """
@@ -7,7 +11,7 @@ import os
 import sqlite3
 import subprocess
 import sys
-from contextlib import closing
+from contextlib import closing, suppress
 
 import pytest
 from teamup_core.reconciliation_ledger import (
@@ -17,6 +21,7 @@ from teamup_core.reconciliation_ledger import (
 from teamup_server.collaboration import Collaboration
 from teamup_server.private_paths import create_private_directory
 
+from tests.scenarios import _stack
 from tests.scenarios._stack import Api, Server, Workspace, new_secret
 
 NOW = "2026-12-26T00:00:00Z"
@@ -25,53 +30,66 @@ UNIT = 4096
 ROOM_LEFT = 40
 
 
-@pytest.fixture
-def small_disk(tmp_path):
+def _mount_commands(folder, image):
+    """The steps that make a small disk at ``folder``, and the one that takes it away."""
+    if sys.platform == "darwin":
+        return [
+            ["hdiutil", "create", "-quiet", "-size", "8m", "-fs", "HFS+", str(image)],
+            ["hdiutil", "attach", "-quiet", "-nobrowse", "-mountpoint", str(folder), str(image)],
+        ], ["hdiutil", "detach", "-quiet", "-force", str(folder)]
+    if sys.platform != "win32":
+        options = f"size=8m,mode=0700,uid={os.getuid()},gid={os.getgid()}"
+        return [
+            ["sudo", "-n", "mount", "-t", "tmpfs", "-o", options, "tmpfs", str(folder)],
+        ], ["sudo", "-n", "umount", str(folder)]
+    script = image.with_suffix(".txt")
+    script.write_text(f'create vdisk file="{image}" maximum=64 type=fixed\n')
+    shell = ["powershell", "-NoProfile", "-NonInteractive", "-Command"]
+    return [["diskpart", "/s", str(script)], [*shell, (
+        "$ErrorActionPreference = 'Stop'; "
+        f"$disk = Mount-DiskImage -ImagePath '{image}' -NoDriveLetter -PassThru"
+        " | Get-DiskImage | Get-Disk; "
+        "$disk | Initialize-Disk -PartitionStyle MBR; "
+        "$part = New-Partition -DiskNumber $disk.Number -UseMaximumSize; "
+        "$part | Format-Volume -FileSystem NTFS -Confirm:$false | Out-Null; "
+        f"$part | Add-PartitionAccessPath -AccessPath '{folder}'"
+    )]], [*shell, f"Dismount-DiskImage -ImagePath '{image}' -ErrorAction Stop | Out-Null"]
+
+
+@pytest.fixture(scope="module")
+def mounted_disk(tmp_path_factory):
     """A small file system of its own, so that a test can really fill it.
 
     macOS mounts an image without more rights. Linux and Windows need an administrator: a
     hosted runner is one, and only there the test must not be left out.
     """
-    folder = tmp_path / "disk"
+    root = tmp_path_factory.mktemp("small-disk")
+    folder = root / "disk"
     folder.mkdir()
-    if sys.platform == "darwin":
-        image = tmp_path / "disk.dmg"
-        mount = [
-            ["hdiutil", "create", "-quiet", "-size", "8m", "-fs", "HFS+", str(image)],
-            ["hdiutil", "attach", "-quiet", "-nobrowse", "-mountpoint", str(folder), str(image)],
-        ]
-        unmount = ["hdiutil", "detach", "-quiet", "-force", str(folder)]
-    elif sys.platform == "win32":
-        image, script = tmp_path / "disk.vhd", tmp_path / "create.txt"
-        script.write_text(f'create vdisk file="{image}" maximum=64 type=fixed\n')
-        shell = ["powershell", "-NoProfile", "-NonInteractive", "-Command"]
-        mount = [["diskpart", "/s", str(script)], [*shell, (
-            "$ErrorActionPreference = 'Stop'; "
-            f"$disk = Mount-DiskImage -ImagePath '{image}' -NoDriveLetter -PassThru"
-            " | Get-DiskImage | Get-Disk; "
-            "$disk | Initialize-Disk -PartitionStyle MBR; "
-            "$part = New-Partition -DiskNumber $disk.Number -UseMaximumSize; "
-            "$part | Format-Volume -FileSystem NTFS -Confirm:$false | Out-Null; "
-            f"$part | Add-PartitionAccessPath -AccessPath '{folder}'"
-        )]]
-        unmount = [*shell, f"Dismount-DiskImage -ImagePath '{image}' -ErrorAction Stop | Out-Null"]
-    else:
-        options = f"size=8m,mode=0700,uid={os.getuid()},gid={os.getgid()}"
-        mount = [["sudo", "-n", "mount", "-t", "tmpfs", "-o", options, "tmpfs", str(folder)]]
-        unmount = ["sudo", "-n", "umount", str(folder)]
+    image = root / ("disk.dmg" if sys.platform == "darwin" else "disk.vhd")
+    mount, unmount = _mount_commands(folder, image)
     try:
         for command in mount:
-            subprocess.run(command, check=True, capture_output=True, timeout=90)
-    except (OSError, subprocess.CalledProcessError) as error:
+            subprocess.run(command, check=True, capture_output=True, timeout=120)
+    except (OSError, subprocess.SubprocessError) as error:
+        # A later step can fail when the disk is already attached.
+        with suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(unmount, check=False, capture_output=True, timeout=120)
         if "GITHUB_ACTIONS" in os.environ:
             print(getattr(error, "stdout", None), getattr(error, "stderr", None))
-            subprocess.run(unmount, check=False, capture_output=True, timeout=90)
             raise
         pytest.skip(f"a file system of its own needs more rights here: {error}")
     try:
         yield folder
     finally:
-        subprocess.run(unmount, check=True, capture_output=True, timeout=90)
+        subprocess.run(unmount, check=True, capture_output=True, timeout=120)
+
+
+@pytest.fixture
+def small_disk(mounted_disk):
+    yield mounted_disk
+    for name in ("filler", "probe", "ledger.jsonl"):
+        (mounted_disk / name).unlink(missing_ok=True)
 
 
 def pad(path, deployment):
@@ -103,7 +121,15 @@ def test_an_append_that_finds_the_disk_full_changes_nothing(small_disk):
     pad(path, "pilot")
     writer = ReconciliationLedger(path, "pilot")
     before = path.read_bytes()
-    filler = fill(small_disk)
+    with (small_disk / "probe").open("ab", buffering=0) as probe:
+        probe.write(b"x" * (UNIT - ROOM_LEFT))
+        filler = fill(small_disk)
+        # The disk ends inside a line, not before it.
+        if sys.platform == "win32":
+            with pytest.raises(OSError, match="No space left"):
+                probe.write(b"x" * 200)
+        else:
+            assert probe.write(b"x" * 200) == ROOM_LEFT
     for _ in range(2):
         with pytest.raises(OSError, match="No space left"):
             writer.append("account_disabled", {"account": 1}, NOW)
@@ -120,9 +146,9 @@ def ws():
     workspace.close()
 
 
-def test_a_server_goes_on_after_its_ledger_found_the_disk_full(ws, small_disk):
+def check_a_server_goes_on(ws, ledger, break_writes):
+    """``break_writes`` makes the ledger's writes fail, and returns what ends that."""
     data = create_private_directory(ws.path("server"))
-    ledger = small_disk / "ledger.jsonl"
     database, password = data / "server.db", new_secret()
     with closing(Collaboration(database, {})) as core:
         sessions = {}
@@ -157,15 +183,64 @@ def test_a_server_goes_on_after_its_ledger_found_the_disk_full(ws, small_disk):
                 json={"membership_id": membership},
             )
 
-        filler = fill(small_disk)
+        mend_writes = break_writes()
         assert remove(carol).status_code == 500
         assert ledger.read_bytes() == before
 
-        # The disk is still full, and the refused decision was not committed.
+        # The fault is still there, and the refused decision was not committed.
         server.restart()
-        filler.unlink()
+        mend_writes()
         answer = remove(carol)
         assert answer.status_code == 200, answer.text
     server.stop()
     *_, entry = load_and_verify_ledger(ledger, expected_deployment_id=deployment)
     assert (entry.seq, entry.kind) == (3, "membership_revoked")
+
+
+def test_a_server_goes_on_after_its_ledger_found_the_disk_full(ws, small_disk):
+    check_a_server_goes_on(
+        ws, small_disk / "ledger.jsonl", lambda: fill(small_disk).unlink
+    )
+
+
+# The Server as it is, except that while a file exists its ledger gets 40 bytes of a line
+# onto the disk and then an error.
+FAULTY_SERVER = """
+import errno, os, sys
+from pathlib import Path
+from types import SimpleNamespace
+from teamup_core import reconciliation_ledger
+from teamup_server.main import main
+
+fault, write = Path(sys.argv.pop(1)), os.write
+
+
+def partial(fd, data):
+    if not fault.exists():
+        return write(fd, data)
+    if len(data) > 40 and not partial.begun:
+        partial.begun = True
+        return write(fd, data[:40])
+    partial.begun = False
+    raise OSError(errno.ENOSPC, "No space left on device")
+
+
+partial.begun = False
+reconciliation_ledger.os = SimpleNamespace(**{**vars(os), "write": partial})
+raise SystemExit(main())
+"""
+
+
+def test_a_server_goes_on_after_a_partial_write_to_its_ledger(ws, monkeypatch):
+    fault, command = ws.path("fault"), _stack.command
+
+    def faulty(tool, bin_dir=None):
+        _, env = command(tool, bin_dir)
+        return [sys.executable, "-c", FAULTY_SERVER, str(fault)], env
+
+    def break_writes():
+        fault.touch()
+        return fault.unlink
+
+    monkeypatch.setattr(_stack, "command", faulty)
+    check_a_server_goes_on(ws, ws.path("ledger.jsonl"), break_writes)
