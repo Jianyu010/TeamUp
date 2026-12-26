@@ -12,6 +12,7 @@ import subprocess
 import sys
 from dataclasses import dataclass, fields
 from http.client import HTTPException
+from itertools import count
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
@@ -26,6 +27,8 @@ from . import artifact
 LOGGER = logging.getLogger(__name__)
 _RESTORE_BACKUP = Path(__file__).resolve().parents[1] / "restore_backup.py"
 RESTORED_FILE = "restored-file"
+MAIN = "database.sqlite3"  # the name of a main file in a set-aside directory
+TAKEN = "taken.partial"
 _DISPLACED_NOTHING = "displaced-nothing"
 _STAGING_ENVIRONMENT = {"PATH": os.defpath}
 
@@ -483,6 +486,7 @@ class Host:
         displaced = job_dir / "displaced.sqlite3"
         restore = job_dir / "restore.sqlite3"
         prepared = entry_mode(restore) is not None
+        self._refuse_taken(job)
         before = self._look_at_sets(job, prepared=prepared)
         if not prepared and not before.published:
             self.prepare_restored_database(job, restore)
@@ -497,15 +501,16 @@ class Host:
         written = {f"{database}{s}" for s, state in zip(_SET, before.files, strict=False) if state}
         moved = [
             source.name.removeprefix(database.name) for change, source, *_ in before.changes
-            if change is os.replace and str(source) in written
+            if change is _move and str(source) in written
         ]
         if before.together and moved:
             record_set(displaced, moved, database)
-        for change, source, *target in before.changes:
+        self.settle_taken(job)
+        for change, *arguments in before.changes:
             try:
-                change(source, *target)
+                change(*arguments)
             except FileNotFoundError:  # a reader takes its empty files away when it closes
-                if str(source) in written:
+                if str(arguments[0]) in written:
                     raise
         if not before.published:
             _record_file(
@@ -514,13 +519,91 @@ class Host:
             )
             fsync_directory(job_dir)
             fsync_directory(database.parent)
-            if self.file_states(job)[0] != before.files[0]:  # it is about to be replaced
+            if self.file_states(job)[0] != before.files[0]:  # it is about to be taken away
                 self._refuse_live("")
             self._refuse_sidecars()
-            os.replace(restore, database)
+            if before.live:
+                self._take(job, "")
+            self.settle_taken(job)
+            self._refuse_sidecars()
+            try:
+                os.link(restore, database)  # unlike a rename, it never replaces a file
+            except FileExistsError:
+                self._refuse_live("")
+        self.drop_prepared_name(job)
+        if not before.published:
             self._refuse_sidecars()
         fsync_directory(database.parent)
         fsync_directory(job_dir)
+
+    def _take(self, job: dict, suffix: str) -> None:
+        """Move a live file out of every program's way; what it holds is looked at after that.
+
+        A look at the live path proves nothing about the moment of a later deletion.
+        """
+        taken = self.config.state_dir / job["job_id"] / TAKEN
+        taken.mkdir(mode=0o700, exist_ok=True)
+        _move(Path(f"{self.config.database}{suffix}"), taken / f"{MAIN}{suffix}")
+
+    def _taken(self, job: dict) -> tuple[bool, list[str]]:
+        """Whether the main file taken away is the displaced one, and which others hold content."""
+        job_dir = self.config.state_dir / job["job_id"]
+        main, displaced = job_dir / TAKEN / MAIN, job_dir / "displaced.sqlite3"
+        there = entry_mode(main) is not None
+        second = there and entry_mode(displaced) is not None and main.samefile(displaced)
+        found = [s for s in ("-wal", "-journal") if has_content(Path(f"{main}{s}"))]
+        return second, [""] * (there and not second) + found
+
+    def _refuse_taken(self, job: dict) -> None:
+        if found := self._taken(job)[1]:
+            names = ", ".join(f"{TAKEN}/{MAIN}{suffix}" for suffix in found)
+            LOGGER.error(
+                "Another program wrote to the live database during the recovery. Its files"
+                " are in the job directory: %s. To go on, use restore-by-hand",
+                names,
+            )
+            raise ValueError(f"live database changed during recovery; see {names}")
+
+    def settle_taken(self, job: dict, *, keep: bool = False) -> Path | None:
+        """Finish with the files that were taken away; refuse if they hold something unexpected.
+
+        ``keep`` gives such files a lasting name instead, and returns it. An empty
+        file is kept too: a program that has it open can still write to it.
+        """
+        job_dir = self.config.state_dir / job["job_id"]
+        taken = job_dir / TAKEN
+        if entry_mode(taken) is None:
+            return None
+        if not keep:
+            self._refuse_taken(job)
+        second, found = self._taken(job)
+        if second:  # its content stays under the displaced name
+            os.unlink(taken / MAIN)
+        kept = None
+        if any(taken.iterdir()):
+            kept = unused_name(job_dir)
+            os.rename(taken, kept)
+        else:
+            taken.rmdir()
+        fsync_directory(job_dir)
+        return kept if found else None
+
+    def _is_placed(self, job: dict) -> bool:
+        """Whether the prepared file already has its live name, as a second one."""
+        restore = self.config.state_dir / job["job_id"] / "restore.sqlite3"
+        return (
+            entry_mode(restore) is not None and entry_mode(self.config.database) is not None
+            and restore.samefile(self.config.database)
+        )
+
+    def drop_prepared_name(self, job: dict) -> None:
+        if self._is_placed(job):
+            os.unlink(self.config.state_dir / job["job_id"] / "restore.sqlite3")
+
+    def has_unplaced_copy(self, job: dict) -> bool:
+        """Whether a prepared database waits for its place."""
+        restore = self.config.state_dir / job["job_id"] / "restore.sqlite3"
+        return entry_mode(restore) is not None and not self._is_placed(job)
 
     def _refuse_sidecars(self) -> None:
         """The restored database must not get the writes of another one."""
@@ -568,8 +651,9 @@ class Host:
         linked = entry_mode(displaced) is not None
         same = live and linked and os.path.samestat(database.lstat(), displaced.lstat())
         # A previous attempt may already have published the restored database.
-        published = live and not prepared and not same and (
-            linked or self.is_restored_file(job, displaced_nothing=True)
+        published = live and not same and (
+            self._is_placed(job) if prepared
+            else linked or self.is_restored_file(job, displaced_nothing=True)
         )
         changes = []
         orphans = not linked and any(
@@ -592,15 +676,18 @@ class Host:
             target = Path(f"{displaced}{suffix}")
             if entry_mode(source) is None:
                 continue
-            if suffix != "-shm" and closed and has_content(source):
+            occupied = entry_mode(target) is not None
+            if suffix != "-shm" and (closed or occupied or published) and has_content(source):
                 self._refuse_live(suffix)
-            elif entry_mode(target) is None and not published:
-                changes.append((os.replace, source, target))
-            elif suffix == "-shm" or not has_content(source):
-                # A reader such as the backup leaves these; they hold no writes.
-                changes.append((os.unlink, source))
+            elif published:
+                continue  # empty: its reader may still use it, with the restored database
+            elif suffix == "-shm" and occupied:
+                changes.append((os.unlink, source))  # it never holds data
+            elif closed and suffix != "-shm" or occupied:
+                # A reader such as the backup left it empty. It is not deleted on that look.
+                changes.append((self._take, job, suffix))
             else:
-                self._refuse_live(suffix)
+                changes.append((_move, source, target))
         return _Sets(live, linked, published, live and not published, tuple(changes), files)
 
     def prepare_restored_database(self, job: dict, destination: Path) -> None:
@@ -640,7 +727,7 @@ class Host:
         displaced = job_dir / "displaced.sqlite3"
         return (
             self.is_restored_file(job)
-            and entry_mode(job_dir / "restore.sqlite3") is None
+            and not self.has_unplaced_copy(job)
             and not (entry_mode(displaced) is not None and self.config.database.samefile(displaced))
         )
 
@@ -679,6 +766,22 @@ def _publish_symlink(path: Path, target: Path) -> None:
         pending.symlink_to(target)
         os.replace(pending, path)
     fsync_directory(path.parent)
+
+
+def _move(source: Path, target: Path) -> None:
+    """Move a file to a free name in a job directory.
+
+    Only the worker creates files there, under its lock, so the name stays free after
+    the look. The name in the live place can be taken by anybody; see ``os.link`` above.
+    """
+    if entry_mode(target) is not None:
+        raise FileExistsError("a recovered file already has this name")
+    os.rename(source, target)
+
+
+def unused_name(directory: Path) -> Path:
+    paths = (directory / f"set-aside-{number}" for number in count(1))
+    return next(path for path in paths if entry_mode(path) is None)
 
 
 def _set_record(main: Path) -> Path:

@@ -39,8 +39,9 @@ def main(directory: Path) -> int:
         try:
             found[name] = _look(directory / f"{name}.sqlite3")
             print(f"{name}: ok")
-        except sqlite3.Error as error:
-            print(f"{name}: this copy is damaged or cannot be read ({error}).")
+        except (sqlite3.Error, OSError) as error:
+            reason = getattr(error, "strerror", None) or error  # without the path
+            print(f"{name}: this copy is damaged or cannot be read ({reason}).")
     if len(found) < 2:
         print("The files may not belong together. Keep every original file.")
         return 1

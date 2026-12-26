@@ -5,7 +5,6 @@ import os
 import shutil
 from collections.abc import Callable
 from dataclasses import dataclass
-from itertools import count
 from pathlib import Path
 from time import sleep
 
@@ -14,15 +13,18 @@ from scripts.ops.snapshot_sqlite import entry_mode
 from .host import (
     LOOK_AGAIN_SECONDS,
     LOOKS,
+    MAIN,
+    TAKEN,
     Host,
     UpdateConfig,
     file_digest,
     fsync_directory,
     has_content,
     record_set,
+    unused_name,
 )
 from .split_sets import (
-    MAIN,
+    ORIGINAL,
     PARTIAL,
     WRITES,
     Split,
@@ -221,7 +223,7 @@ class ManualRecovery:
     def _look(self) -> _Files:
         live = entry_mode(self.live) is not None
         displaced = entry_mode(self.displaced) is not None
-        prepared = entry_mode(self.prepared) is not None
+        prepared = self.host.has_unplaced_copy(self.job)
         same = live and displaced and self.live.samefile(self.displaced)
         published = live and displaced and not same and not prepared
         recorded = live and self.host.is_restored_file(self.job)
@@ -305,6 +307,8 @@ class ManualRecovery:
         if not files.live:
             self.report("There is no live database.")
         stopped = [self.partial] if entry_mode(self.partial / MAIN) is not None else []
+        if entry_mode(self.directory / TAKEN) is not None:
+            stopped.append(self.directory / TAKEN)
         for kept in sorted(self.directory.glob("set-aside-*")) + stopped:
             self.report(f"Kept by an earlier run: {kept}")
         for left in self._temporaries():
@@ -337,7 +341,7 @@ class ManualRecovery:
                 else:
                     found = "Written by the candidate or by another program"
                 self.report(f"{found}: {self._names(self.live)}")
-                self.report(f"To do: move those files to {self._unused_name()}.")
+                self.report(f"To do: move those files to {unused_name(self.directory)}.")
             self.report("To do: put the verified snapshot in place of the live database.")
             # With neither file there is nothing to say; the state above says so.
             if (files.displaced or files.live and not files.foreign) and not split.alone:
@@ -358,6 +362,8 @@ class ManualRecovery:
         size = self.snapshot.lstat().st_size
         # The restore tool verifies a copy and publishes a second one.
         peak, left = (0, 0) if self._is_prepared() else (2 * size, size)
+        if peak and entry_mode(self.prepared) is not None:
+            left -= self.prepared.lstat().st_size  # the new copy replaces it
         if files.foreign and files.live:  # without a live main file they are only moved
             sidecars = _present(self.live, WRITES)
             peak = max(peak, left + sum(_sidecar(self.live, s).lstat().st_size for s in sidecars))
@@ -394,16 +400,16 @@ class ManualRecovery:
             for suffix in WRITES
         )
 
-    def _unused_name(self) -> Path:
-        paths = (self.directory / f"set-aside-{number}" for number in count(1))
-        return next(path for path in paths if entry_mode(path) is None)
-
     def _restore(self, keep_live: bool) -> bool:
         if entry_mode(self.partial / MAIN) is not None:
             self._finish_set(stopped=True)
+        if (kept := self.host.settle_taken(self.job, keep=True)) is not None:
+            self.report(f"Written by another program during an earlier run, and kept: {kept}")
         found = self.host.file_states(self.job)
         files = self._look()
-        if self._keeps_newer_writes(files, keep_live):
+        kept = self._keeps_newer_writes(files, keep_live)
+        self.host.drop_prepared_name(self.job)
+        if kept:
             return True
         if not files.in_place:
             # A missing prepared database would make a foreign one look restored,
@@ -411,7 +417,7 @@ class ManualRecovery:
             for path in self._temporaries():  # first, because the space check counts on it
                 shutil.rmtree(path) if path == self.partial else os.unlink(path)
             if entry_mode(self.partial) is not None:  # its originals have changed or are gone
-                os.rename(self.partial, self._unused_name())
+                os.rename(self.partial, unused_name(self.directory))
                 fsync_directory(self.directory)
             for _ in range(LOOKS):
                 self._prepare()  # it takes time, except when there is nothing left to do
@@ -425,11 +431,6 @@ class ManualRecovery:
             if files.foreign:
                 LOGGER.warning("Live database is not known to belong to the displaced files; setting it aside")
                 self._set_aside(files)
-            elif files.same and not _has_writes(self.live):
-                # The displaced set is complete. Without the second name of its
-                # main file, no later writer can reach it.
-                os.unlink(self.live)
-                fsync_directory(self.live.parent)
             shared = _sidecar(self.live, "-shm")
             if entry_mode(self.live) is None and entry_mode(shared) is not None:
                 shared.unlink(missing_ok=True)  # it belonged to the set that has moved
@@ -456,10 +457,13 @@ class ManualRecovery:
         the set in one step, and leaves no live name for a later writer.
         """
         if not files.live:
-            aside = self._unused_name()
+            aside = unused_name(self.directory)
             aside.mkdir(mode=0o700)
             self._move_sidecars(aside)
+            if entry_mode(self.live) is not None:
+                raise ValueError("another program is writing to the live database. Stop it")
             return
+        expected = self.live.lstat()
         self.partial.mkdir(mode=0o700)
         try:
             for suffix in _present(self.live, WRITES):
@@ -469,33 +473,46 @@ class ManualRecovery:
             shutil.rmtree(self.partial)  # it must not keep a full disk full
             raise
         os.rename(self.live, self.partial / MAIN)
-        self._finish_set(stopped=False)
+        self._finish_set(
+            stopped=False, known=os.path.samestat(expected, (self.partial / MAIN).lstat())
+        )
 
-    def _finish_set(self, *, stopped: bool) -> None:
+    def _finish_set(self, *, stopped: bool, known: bool = True) -> None:
         """Give a set its name after its main file has moved.
 
         Without a live main file, the live sidecars belong to the moved one. They
         take the place of their copies. If they differ, a program wrote in between.
+        A sidecar moves under a name of its own and is compared there, because the
+        file at the live path can become another one after a look. ``known`` says
+        that the main file is the one beside which the sidecars were copied.
         """
-        written = False
-        if entry_mode(self.live) is None:
-            for suffix in WRITES:
-                source = _sidecar(self.live, suffix)
-                copy = _sidecar(self.partial / MAIN, suffix)
-                here, copied = entry_mode(source) is not None, entry_mode(copy) is not None
-                if here and copied and _equal(source, copy):
-                    os.replace(source, copy)
-                elif not stopped and (here or copied):
-                    written = True
-                    if here:
-                        os.replace(source, copy)
-                    else:
-                        os.unlink(copy)
+        written = not known
+        for suffix in WRITES:
+            source = _sidecar(self.live, suffix)
+            copy = _sidecar(self.partial / MAIN, suffix)
+            original = _sidecar(self.partial / ORIGINAL, suffix)
+            here = entry_mode(self.live) is None and entry_mode(source) is not None
+            copied, taken = entry_mode(copy) is not None, entry_mode(original) is not None
+            if here and not taken and (not stopped or copied and _equal(source, copy)):
+                os.rename(source, original)
+                taken = True
+            if taken and copied and _equal(original, copy):
+                os.replace(original, copy)
+            elif not stopped and (taken or copied):
+                written = True
+                if entry_mode(self.live) is not None:
+                    continue  # it can belong to the new live main file, so it stays apart
+                if taken:
+                    os.replace(original, copy)
+                else:
+                    os.unlink(copy)
         moved = self.partial / MAIN
-        record_set(moved, _present(moved, WRITES), moved)
+        if known:
+            apart = _present(self.partial / ORIGINAL, WRITES)
+            record_set(moved, [s for s in _present(moved, WRITES) if s not in apart], moved)
         fsync_directory(self.partial)
         fsync_directory(self.live.parent)
-        os.rename(self.partial, self._unused_name())
+        os.rename(self.partial, unused_name(self.directory))
         fsync_directory(self.directory)
         if written:
             raise ValueError("another program is writing to the live database. Stop it")

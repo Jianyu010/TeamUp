@@ -20,7 +20,7 @@ def every_case(tmp_path, monkeypatch):
             folder.mkdir()
             try:
                 check(folder, **arguments)
-            except (KeyboardInterrupt, SystemExit, pytest.exit.Exception):
+            except (KeyboardInterrupt, SystemExit, pytest.exit.Exception, pytest.skip.Exception, pytest.xfail.Exception):
                 raise
             except BaseException:  # noqa: BLE001 - reported below
                 name = ", ".join(f"{key}={value!r}" for key, value in arguments.items())
