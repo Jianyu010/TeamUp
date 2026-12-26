@@ -1203,10 +1203,13 @@ _ACCOUNT_CHILDREN = {
 
 
 def _unindexed_foreign_keys(connection: sqlite3.Connection) -> set[tuple[str, str, str]]:
-    """Every ``(parent, child, column)`` that a delete of the parent would scan for.
+    """Every ``(parent, child, column)`` whose key has no index this guard accepts.
 
-    SQLite looks a key up through a complete index only when the key's columns are its leading
-    columns, in the key's order and with the default collation, as for the three purge indexes (#835).
+    The guard accepts a complete index whose leading columns are the key's columns, in the key's
+    order and with the default collation, or whose columns are exactly the key's in another order.
+    That is stricter than SQLite on purpose, because #835 asks for the collation and the order of
+    the columns to be checked: SQLite also searches through an index that starts with only the
+    first column of a key of two.
     """
     missing = set()
     tables = [row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
