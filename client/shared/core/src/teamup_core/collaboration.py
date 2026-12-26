@@ -806,13 +806,16 @@ def _create_delete_index(connection: sqlite3.Connection, name: str, table: str, 
 def _delete_index_state(
     connection: sqlite3.Connection, name: str, table: str, column: str
 ) -> bool | None:
-    """Whether SQLite can use the index for its foreign-key lookups; ``None`` if there is no such index."""
+    """Whether SQLite can use the index for its foreign-key lookups; ``None`` if there is no such index.
+
+    SQLite ignores case in a name, so an index is the one named whatever its case is (#835).
+    """
     if connection.execute(
-        "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?", (name,)
+        "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ? COLLATE NOCASE", (name,)
     ).fetchone() is None:
         return None
     complete = any(
-        index["name"] == name and not index["partial"]
+        index["name"].lower() == name.lower() and not index["partial"]
         for index in connection.execute(f"PRAGMA index_list({table})")
     )
     first = connection.execute(f"PRAGMA index_xinfo({name})").fetchone()
@@ -6169,8 +6172,7 @@ class Collaboration:
             f"""
             SELECT COUNT(*) AS pending_inbox_events,
                 MIN(teamup_expiry_micros(m.created_at)) AS oldest_micros
-            -- The plus keeps the plan on the few pending events, not on all of a room's.
-            FROM inbox_events AS e JOIN messages AS m ON m.message_id = +e.message_id
+            FROM inbox_events AS e JOIN messages AS m USING (message_id)
             JOIN rooms AS r ON r.room_id = m.room_id
             WHERE e.acknowledged = 0 AND r.archived_at IS NULL {room_filter}
             """,
@@ -10932,10 +10934,10 @@ class Collaboration:
         return False
 
     def _purge_expired_private_room(
-        self, connection: sqlite3.Connection, room_id: str
+        self, connection: sqlite3.Connection, room_id: str, now_dt: datetime
     ) -> None:
         """Purge an expired private room completely in the caller's transaction."""
-        while not self._purge_private_room_batch(connection, room_id):
+        while not self._purge_private_room_batch(connection, room_id, now_dt):
             pass
 
     @staticmethod
@@ -10958,16 +10960,18 @@ class Collaboration:
         ]
 
     def _purge_private_room_batch(
-        self, connection: sqlite3.Connection, room_id: str
+        self, connection: sqlite3.Connection, room_id: str, now_dt: datetime
     ) -> bool:
         """Remove the next ``_PURGE_BATCH_ROWS`` rows; return whether the purge is complete (#824).
 
         Every batch starts from the top of the same order, so it needs no saved position.
+        ``now_dt`` is the time of the whole pass or restore, not a fresh reading: a clock that
+        steps back between the list of due rooms and a batch made the batch report a room
+        complete that it had left in place (#835).
         The order and the guarantees are in room-archive.md#purge-in-bounded-batches-824.
         A room that an earlier Server purged keeps only what its triggers wrote after that;
         a batch removes that too (#834).
         """
-        now_dt = self._now_datetime()
         room = connection.execute(
             """
             SELECT purged_at FROM rooms
@@ -11172,8 +11176,21 @@ class Collaboration:
                 with self._transaction(write=True) as connection:
                     started = monotonic()
                     _create_delete_index(connection, name, table, column)
-                _LOGGER.info("Built index %s in %.1f s", name, monotonic() - started)
+                    # The build made nothing when an index of that name, in another case,
+                    # came in between the look and the build. What is there now decides.
+                    states[name, table, column] = _delete_index_state(
+                        connection, name, table, column
+                    )
+                # Said only when what is there after the build is the index the purge needs:
+                # the build makes nothing when an index of that name, in another case, came
+                # in between.
+                if states[name, table, column]:
+                    _LOGGER.info("Built index %s in %.1f s", name, monotonic() - started)
                 sleep(_PURGE_PAUSE_SECONDS[1])
+            # An index that came in another case between the look and its build is left to the
+            # next pass, which reads the states first and so reports it like any wrong index.
+            if any(usable is False for usable in states.values()):
+                return False
         except sqlite3.Error as error:
             if _sqlite_busy(error):
                 retry = _DELETE_INDEX_BUSY_RETRY_SECONDS
@@ -11195,8 +11212,10 @@ class Collaboration:
         """
         if not self._ensure_delete_indexes():
             return False
+        # One time for the list and for every batch, whatever the clock does in between (#835).
+        now_dt = self._now_datetime()
         with self._transaction() as connection:
-            due = self._expired_private_rooms(connection, _utc_micros(self._now_datetime()))
+            due = self._expired_private_rooms(connection, _utc_micros(now_dt))
             # The rows that an earlier Server left in a purged room are taken after the due
             # rooms that did not fail, and before those that did.
             leftovers = self._purged_rooms_with_rows(connection)
@@ -11215,7 +11234,7 @@ class Collaboration:
             try:
                 with self._transaction(write=True) as connection:
                     started = monotonic()
-                    complete = self._purge_private_room_batch(connection, room_id)
+                    complete = self._purge_private_room_batch(connection, room_id, now_dt)
             except sqlite3.Error:
                 self._failed_purges[room_id] = None
                 complete = True
@@ -12048,7 +12067,7 @@ class Collaboration:
         if not self._ensure_delete_indexes():
             raise ReconciliationLedgerError(
                 "Reconciliation blocked: the database lacks an index that purging expired "
-                "private rooms needs. The log names the cause. Nothing was changed; correct "
+                "private rooms needs. The log names the cause. No decision was applied; correct "
                 "it and run the command again"
             )
         with self._transaction(write=True) as connection:
@@ -12276,7 +12295,7 @@ class Collaboration:
                             applied_invitation_decisions += 1
 
             for expired_room in self._expired_private_rooms(connection, now_us):
-                self._purge_expired_private_room(connection, expired_room)
+                self._purge_expired_private_room(connection, expired_room, now_dt)
                 purged_rooms += 1
             cur = connection.execute(
                 """
