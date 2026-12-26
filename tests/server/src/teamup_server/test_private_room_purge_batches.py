@@ -1091,10 +1091,16 @@ def test_an_index_in_another_case_that_comes_before_the_build_is_seen_after_it(
         create(connection, name, table, column)
 
     monkeypatch.setattr(core, "_create_delete_index", racing)
-    assert not svc.sweep_private_rooms()
+    with caplog.at_level(logging.INFO):
+        assert not svc.sweep_private_rooms()
     assert "Index inbox_events_by_message is not a complete index" in caplog.text
     assert not _purged(world.path, world.room)
     assert set(_index_pages(world.path)) == _INDEXES - {"inbox_events_by_message"}
+    # The build made nothing under that name, so no line says it did; the other two were built.
+    assert [record.args[0] for record in caplog.records
+            if record.getMessage().startswith("Built index")] == [
+        name for name, _, _ in core._DELETE_INDEXES if name != "inbox_events_by_message"
+    ]
     monkeypatch.setattr(core, "_create_delete_index", create)
     with svc._transaction(write=True) as connection:
         connection.execute("DROP INDEX INBOX_EVENTS_BY_MESSAGE")

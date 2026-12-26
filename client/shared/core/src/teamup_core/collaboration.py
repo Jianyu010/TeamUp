@@ -11109,7 +11109,11 @@ class Collaboration:
                         states[name, table, column] = _delete_index_state(
                             connection, name, table, column
                         )
-                    _LOGGER.info("Built index %s in %.1f s", name, monotonic() - started)
+                    # Said only when what is there after the build is the index the purge needs:
+                    # the build makes nothing when an index of that name, in another case, came
+                    # in between.
+                    if states[name, table, column]:
+                        _LOGGER.info("Built index %s in %.1f s", name, monotonic() - started)
                     sleep(_PURGE_PAUSE_SECONDS[1])
             wrong = [index for index, usable in states.items() if usable is False]
             for name, table, column in wrong:
