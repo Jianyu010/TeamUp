@@ -175,6 +175,8 @@ _SLOW_WRITE_TURN_SECONDS = 10.0  # Fixed by docs/modules/server-health.md.
 _WRITE_WAIT_SECONDS = 4.0  # So is this.
 # Maintenance waits for its turn as long as it takes.
 _PATIENT: ContextVar[bool] = ContextVar("teamup_patient_writer", default=False)
+# When a caller's writes must have their turn, monotonic, if that is sooner (server-health.md).
+write_turn_by: ContextVar[float | None] = ContextVar("teamup_write_turn_by", default=None)
 # A maintenance backlog postpones checkpoints by at most this long.
 _CHECKPOINT_BACKLOG_SECONDS = 60
 _OBSERVATION_FIELDS = (
@@ -4487,7 +4489,10 @@ class Collaboration:
 
     def _wait_for_write_turn(self) -> None:
         """Take the write lock, or refuse while nothing has been written yet."""
-        if self._write_lock.acquire(timeout=None if _PATIENT.get() else _WRITE_WAIT_SECONDS):
+        seconds: float | None = _WRITE_WAIT_SECONDS
+        if (latest := write_turn_by.get()) is not None:
+            seconds = min(_WRITE_WAIT_SECONDS, latest - monotonic())
+        if self._write_lock.acquire(timeout=None if _PATIENT.get() else seconds):
             return
         # Spread, so that the refused do not all come back in the same second.
         raise CollaborationError("unavailable", retry_after=randint(2, 8))

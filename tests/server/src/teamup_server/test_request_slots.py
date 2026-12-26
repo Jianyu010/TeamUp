@@ -25,12 +25,14 @@ from teamup_server.presence import Presence
 from teamup_server.request_slots import Group, RequestSlots, SlotGate, may_write
 
 WAIT = 30
+QUEUE_SECONDS, LONGEST_SECONDS = request_slots.QUEUE_SECONDS, request_slots.LONGEST_SECONDS
 
 
 @pytest.fixture(autouse=True)
 def queues_do_not_time_out(monkeypatch):
     """However slow the machine is, a queue empties only when a test makes it."""
     monkeypatch.setattr(request_slots, "QUEUE_SECONDS", 10 * WAIT)
+    monkeypatch.setattr(request_slots, "LONGEST_SECONDS", 10 * WAIT)
 
 
 def unavailable():
@@ -176,7 +178,7 @@ def test_the_version_and_console_files_need_no_slot(tmp_path, monkeypatch, path)
 def test_credentials_are_checked_together_and_a_good_one_is_remembered(monkeypatch):
     slots = None
 
-    async def take_any(group, writes, seconds):
+    async def take_any(group, writes, *_):
         slots.lanes[group].active[writes] += 1
         return True
 
@@ -237,9 +239,9 @@ def test_a_check_that_fails_or_hangs_counts_as_not_signed_in(monkeypatch):
         world.release.set()
         lanes, take, hang = [], world.slots.take, threading.Event()
 
-        async def observed(group, writes, seconds):
+        async def observed(group, *rest):
             lanes.append(group)
-            return await take(group, writes, seconds)
+            return await take(group, *rest)
 
         def broken(credentials):
             raise CollaborationError("storage_closed")
@@ -494,6 +496,261 @@ def test_a_request_waits_only_for_a_limited_time(monkeypatch):
     bench(test)
 
 
+class Clock:
+    """The time by which queues are judged. It moves only when a test says so."""
+
+    def __init__(self, monkeypatch):
+        self.now = 1000.0
+        monkeypatch.setattr(request_slots, "monotonic", lambda: self.now)
+        monkeypatch.setattr(request_slots, "QUEUE_SECONDS", QUEUE_SECONDS)
+        monkeypatch.setattr(request_slots, "LONGEST_SECONDS", LONGEST_SECONDS)
+        real = asyncio.wait
+
+        async def wait(futures, *, timeout=None, **options):
+            """Look at the clock again after a moment, not after ``timeout`` real seconds."""
+            return await real(futures, timeout=timeout and min(timeout, 0.01), **options)
+
+        monkeypatch.setattr(request_slots.asyncio, "wait", wait)
+
+
+async def ask(app, path="/v1/x", method="POST", token="member", left=None, body=b""):
+    """Send a request with no client between. Set ``left`` to close the connection."""
+    rest, sent = [{"type": "http.request", "body": body, "more_body": False}], []
+
+    async def receive():
+        if rest:
+            return rest.pop()
+        await (left or asyncio.Event()).wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        sent.append(message)
+        if message.get("body") == b": ready\n\n":
+            left.set()  # The stream is open; that is all the caller wants.
+
+    await app({
+        "type": "http", "http_version": "1.1", "method": method, "path": path,
+        "raw_path": path.encode(), "root_path": "", "scheme": "http", "query_string": b"",
+        "headers": [(b"authorization", f"Bearer {token}".encode()), (b"accept", b"text/event-stream")],
+        "client": None, "server": None,
+    }, receive, send)
+    return sent
+
+
+async def refusals(tasks, count):
+    """The answers, once ``count`` of the tasks have one. The others hold their slots.
+
+    Which ones is open: credentials are checked in threads, so requests can overtake.
+    """
+    await until(lambda: sum(task.done() for task in tasks) == count)
+    return [task.result().status_code for task in tasks if task.done()]
+
+
+def test_a_burst_of_signed_in_requests_is_served_completely():
+    async def test(world):
+        world.start("GET", 700)
+        world.start("POST", 700)
+        await until(lambda: len(world.reached) + world.waiting() == 1400)
+        world.release.set()
+        answers = await asyncio.gather(*world.tasks)
+        assert [r.status_code for r in answers] == [200] * 1400
+
+    bench(test)
+
+
+def test_a_burst_of_event_streams_is_served_completely(tmp_path, monkeypatch):
+    """Everybody reconnects at once after a restart (#918)."""
+    count, key, token = 400, token_urlsafe(32), token_urlsafe(32)
+    core = Collaboration(tmp_path / "team.sqlite3", {"alice": key})
+    core.enroll(
+        key, harness_instance_id="harness", session_key="session", name="Worker",
+        description="Works.", member_token=token,
+    )
+    everybody, open_inbox = threading.Event(), core.inbox_changes
+
+    def hold(token):
+        assert everybody.wait(WAIT)
+        return open_inbox(token)
+
+    monkeypatch.setattr(core, "inbox_changes", hold)
+    gateway = Gateway(core, Presence(core))
+
+    async def run():
+        lanes = gateway._slots.lanes.values()
+        streams = [
+            asyncio.create_task(ask(gateway.app, "/v1/events", "GET", token, asyncio.Event()))
+            for _ in range(count)
+        ]
+        try:
+            await until(lambda: count == sum(task.done() for task in streams) + sum(
+                sum(lane.active.values()) + len(lane.queues[False]) for lane in lanes
+            ))
+        finally:
+            everybody.set()
+        return await asyncio.gather(*streams)
+
+    assert [sent[0]["status"] for sent in asyncio.run(run())] == [200] * count
+    assert core.close()
+
+
+@pytest.mark.parametrize(("stuck", "other"), [("POST", "GET"), ("GET", "POST")])
+def test_only_a_queue_that_moves_lets_its_requests_wait_longer(monkeypatch, stuck, other):
+    async def test(world):
+        clock = Clock(monkeypatch)
+        monkeypatch.setattr(request_slots, "LONGEST_SECONDS", 1000.0)
+        running = world.start(stuck, 22)
+        await until(lambda: len(world.reached) == 22)
+        waiting = world.start(stuck, 12)
+        await until(lambda: world.waiting() == 12)
+        for number in range(10):
+            clock.now += 3
+            await asyncio.sleep(0.05)  # Everybody looks at the clock.
+            assert world.waiting() == 12 - number
+            running[number].cancel()
+            await until(lambda n=number: world.waiting() == 11 - n)
+        # From now on only the other kind gets on, and other groups.
+        for _ in range(3):
+            clock.now += 1.5
+            for headers in ({}, {"Authorization": "Bearer stranger"}):
+                reached = len(world.reached)
+                quick = world.start(other, headers=headers)[0]
+                await until(lambda n=reached: len(world.reached) == n + 1)
+                quick.cancel()
+                await asyncio.wait({quick})
+        assert await refusals(waiting, 2) == [503] * 2
+
+    bench(test)
+
+
+@pytest.mark.parametrize("method", ["GET", "POST"])
+def test_a_trickle_does_not_let_a_request_outlast_its_sender(monkeypatch, method):
+    async def test(world):
+        clock, longest = Clock(monkeypatch), LONGEST_SECONDS
+        assert QUEUE_SECONDS == 4 < longest < 10  # When Clients give up.
+        running = world.start(method, 22)
+        await until(lambda: len(world.reached) == 22)
+        waiting = world.start(method, 50)
+        await until(lambda: world.waiting() == 50)
+        for number, step in enumerate((3.9, 3.9, longest - 7.81, 0.02)):
+            clock.now += step
+            await asyncio.sleep(0.05)
+            if step != 0.02:
+                assert world.waiting() == 50 - number
+                running[number].cancel()
+                await until(lambda n=number: world.waiting() == 49 - n)
+        assert await refusals(waiting, 47) == [503] * 47
+
+    bench(test)
+
+
+@pytest.mark.parametrize("moment", ["waiting", "left first", "slot first"])
+def test_a_request_whose_sender_has_left_never_starts(moment):
+    async def test(world):
+        slots, left = world.slots, asyncio.Event()
+        for _ in range(22):
+            assert await slots.take(Group.SIGNED_IN, True)
+        request = asyncio.create_task(ask(world.gate, left=left))
+        await until(lambda: world.waiting() == 1)
+        if moment == "slot first":
+            slots.release(Group.SIGNED_IN, True)
+        left.set()
+        if moment == "left first":
+            slots.release(Group.SIGNED_IN, True)
+        async with asyncio.timeout(WAIT / 3):
+            assert await request == []
+        assert world.reached == [] and world.waiting() == 0
+        kept = slots.lanes[Group.SIGNED_IN].active[True]
+        assert kept == (22 if moment == "waiting" else 21)
+        for _ in range(kept):
+            slots.release(Group.SIGNED_IN, True)
+
+    bench(test)
+
+
+def test_a_request_that_has_started_runs_to_its_end_although_its_sender_leaves():
+    async def test(world):
+        left = asyncio.Event()
+        request = asyncio.create_task(ask(world.gate, left=left))
+        await until(lambda: len(world.reached) == 1)
+        left.set()
+        await asyncio.sleep(0.05)
+        assert not request.done()
+        world.release.set()
+        assert (await request)[0]["status"] == 200
+
+    bench(test)
+
+
+def test_the_write_turn_gets_only_what_is_left_of_the_time(monkeypatch):
+    async def test(world):
+        clock, seen = Clock(monkeypatch), []
+
+        async def app(scope, receive, send):
+            seen.append(await asyncio.to_thread(core_module.write_turn_by.get) - clock.now)
+            await JSONResponse({})(scope, receive, send)
+
+        for _ in range(22):
+            assert await world.slots.take(Group.SIGNED_IN, True)
+        monkeypatch.setattr(world.gate, "_app", app)
+        waiting = world.start("POST")[0]
+        await until(lambda: world.waiting() == 1)
+        clock.now += 3
+        world.slots.release(Group.SIGNED_IN, True)
+        assert (await waiting).status_code == 200
+        assert seen == [request_slots.LONGEST_SECONDS - 3]
+        assert core_module.write_turn_by.get() is None
+        for _ in range(21):
+            world.slots.release(Group.SIGNED_IN, True)
+
+    bench(test)
+
+
+def test_waiting_bodies_have_a_limit_in_bytes(monkeypatch):
+    monkeypatch.setattr(request_slots, "WAITING_BYTES", 1000)
+
+    async def test(world):
+        world.start("POST", 22)
+        await until(lambda: len(world.reached) == 22)
+
+        def post(size):
+            return asyncio.create_task(ask(world.gate, left=asyncio.Event(), body=b"x" * size))
+
+        first = post(700)
+        await until(lambda: world.waiting() == 1)
+        assert (await post(400))[0]["status"] == 503
+        world.tasks += [first, post(300)]
+        await until(lambda: world.waiting() == 2)
+        assert (await post(1))[0]["status"] == 503
+        first.cancel()  # It gives its bytes back.
+        await asyncio.wait({first})
+        world.tasks.append(post(700))
+        await until(lambda: world.waiting() == 2)
+        world.release.set()
+        await asyncio.gather(*world.tasks[-2:])
+        assert {lane.bytes for lane in world.slots.lanes.values()} == {0}
+
+    bench(test)
+
+
+def test_a_long_queue_that_moves_is_no_lack_of_room_and_a_stop_answers_it(monkeypatch):
+    async def test(world):
+        clock = Clock(monkeypatch)
+        running = world.start("POST", 22)
+        await until(lambda: len(world.reached) == 22)
+        waiting = world.start("POST", 1000)
+        await until(lambda: world.waiting() == 1000)
+        clock.now += 3
+        assert world.slots.signed_in_blocked() == 3
+        running[0].cancel()
+        await until(lambda: world.waiting() == 999)
+        assert world.slots.signed_in_blocked() == 0
+        world.slots.stop()  # The clock stands still: only the stop can end the waiting.
+        assert await refusals(waiting, 999) == [503] * 999
+        assert world.slots.refused == 999
+
+    bench(test)
+
+
 def test_a_slow_body_holds_no_slot():
     async def test(world):
         sent, go_on = asyncio.Event(), asyncio.Event()
@@ -547,18 +804,18 @@ def test_signed_in_requests_are_blocked_only_while_none_finishes(monkeypatch):
         slots, member = RequestSlots(), Group.SIGNED_IN
         for group in (Group.OTHERS, Group.SIGNING_IN):  # Strangers raise no alarm.
             while slots.at_once(group, False):
-                await slots.take(group, False, 0)
+                await slots.take(group, False)
         for _ in range(21):
-            await slots.take(member, False, 0)
+            await slots.take(member, False)
         now[0] += 50
         assert slots.signed_in_blocked() == 0
-        await slots.take(member, False, 0)  # The last slot for reads.
+        await slots.take(member, False)  # The last slot for reads.
         now[0] += 10
         assert slots.signed_in_blocked() == 10
-        await slots.take(member, True, 0)
+        await slots.take(member, True)
         slots.release(member, True)  # Writes that finish do not help the reads.
         assert slots.signed_in_blocked() == 10
-        waiting = asyncio.create_task(slots.take(member, False, WAIT))
+        waiting = asyncio.create_task(slots.take(member, False))
         await asyncio.sleep(0)
         slots.release(member, False)
         assert await waiting
@@ -568,17 +825,17 @@ def test_signed_in_requests_are_blocked_only_while_none_finishes(monkeypatch):
         assert slots.signed_in_blocked() == 0
         # Together they fill the group: whichever kind finishes makes room.
         for _ in range(9):
-            await slots.take(member, True, 0)
+            await slots.take(member, True)
         now[0] += 5
         assert slots.signed_in_blocked() == 5
         slots.release(member, True)
-        await slots.take(member, False, 0)  # Now the reads are at their own limit,
+        await slots.take(member, False)  # Now the reads are at their own limit,
         now[0] += 3
         slots.release(member, True)
-        await slots.take(member, True, 0)  # and only the writes go on.
+        await slots.take(member, True)  # and only the writes go on.
         assert slots.signed_in_blocked() == 3
         slots.release(member, False)
-        await slots.take(member, True, 0)
+        await slots.take(member, True)
         assert slots.signed_in_blocked() == 0
 
     asyncio.run(test())
@@ -588,8 +845,8 @@ def test_a_slot_handed_over_while_its_request_is_cancelled_is_not_lost():
     async def test(world):
         slots = world.slots
         for _ in range(22):
-            assert await slots.take(Group.SIGNED_IN, True, WAIT)
-        waiting = asyncio.create_task(slots.take(Group.SIGNED_IN, True, WAIT))
+            assert await slots.take(Group.SIGNED_IN, True)
+        waiting = asyncio.create_task(slots.take(Group.SIGNED_IN, True))
         await until(lambda: world.waiting() == 1)
         slots.release(Group.SIGNED_IN, True)
         waiting.cancel()  # Before the task saw that it has the slot.

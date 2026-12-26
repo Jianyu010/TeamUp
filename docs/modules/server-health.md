@@ -56,7 +56,7 @@ Rules:
 
 One slow write must not collect requests without end. Tracked in [#829](https://github.com/Jianyu010/TeamUp/issues/829).
 
-**The write turn.** Writes get their turn in the order in which they asked for it. A write waits at most 4 seconds. If it does not get its turn by then, it is refused with `unavailable` and changes nothing: neither the database nor the reconciliation ledger was touched. Collaboration enforces this for every caller. The sweeps of a maintenance pass are the exception to the limit, not to the order. They wait as long as it takes, because giving up would only log errors, and the report above already names the turn they wait for.
+**The write turn.** Writes get their turn in the order in which they asked for it. A write waits at most 4 seconds, and less if its request has already used up its time (below). If it does not get its turn by then, it is refused with `unavailable` and changes nothing: neither the database nor the reconciliation ledger was touched. Collaboration enforces this for every caller. The sweeps of a maintenance pass are the exception to the limit, not to the order. They wait as long as it takes, because giving up would only log errors, and the report above already names the turn they wait for.
 
 A sign-in or password change that is refused this way does not count as a failed attempt ([account login](account-login-v1.md)). Only a password that was checked and found wrong does.
 
@@ -64,7 +64,7 @@ A sign-in or password change that is refused this way does not count as a failed
 
 | Requests | Slots | Of these at most for writes, and at most for reads | Queue, for writes and for reads each |
 | --- | --- | --- | --- |
-| Signed in | 30 | 22 | 200 |
+| Signed in | 30 | 22 | 2,000 |
 | Sign-in and enrollment | 4 | 4 | 100 |
 | All others | 4 | 3 | 100 |
 
@@ -77,8 +77,12 @@ A sign-in or password change that is refused this way does not count as a failed
 - Finding out whether a credential is signed in costs a read, so the Gateway does it only when it matters. While its route's group (sign-in and enrollment, or all others) has a free slot, a request takes that without being asked. Once none is free, the Gateway asks Collaboration about the credential, on a thread of its own and for all such requests together, and remembers a positive answer for 30 seconds. A signed-in request therefore never waits behind the other groups. This only chooses the slot. Every request is still authorized as before, so a credential revoked a moment ago gains nothing from it.
 - Requests that may need a write turn and requests that only read are counted apart, so some slots always remain for the other kind. A stuck write can therefore turn away writes, never reads.
 - `GET` requests only read, except those that record something: reading the current Board (`GET /v1/rooms/{room_id}/board`), the operator's transcript and the operator's log. Every other method counts as a write.
-- A request that finds no slot waits in its queue, in order of arrival. The check of its credential and this wait together take at most 4 seconds. A request that finds the queue full, or waits too long, is refused. It never reaches a handler.
-- Together with the wait for the write turn this stays below the 10 seconds after which the Client gives up, so an answer still finds its caller, and a write that nobody waits for any more is not carried out later.
+- A request that finds no slot waits in its queue, in order of arrival. What is limited first of all is the wait for a Server that does not get on, not the wait behind others ([#918](https://github.com/Jianyu010/TeamUp/issues/918)). A request is refused, and never reaches a handler, when one of these is true:
+  - **Its queue has stood still for 4 seconds:** since its arrival, or since the last request of the same group and kind got a slot, if that was later. Requests of another group or kind do not count, because they do not bring this one closer. The check of its credential counts as waiting. So a stuck Server still refuses within 4 seconds, while a burst is served to the end, also on a slow machine.
+  - **It has waited for 9 seconds in all**, although its queue moves. The wait for the write turn counts too. Every released Client gives an ordinary request up after 10 seconds (on Windows, reads after 30 since v0.4.10), so an answer still finds its caller. This is also the limit when only a few requests finish now and then.
+  - **There is no room to wait:** the queue is full, or the bodies that wait in its group would exceed 32 MiB. For signed-in requests this only protects the memory: a waiting request costs about 12 KiB and its body, so both full queues cost about 48 MiB and at most 32 MiB of bodies. After a restart every session reconnects at once, and that must fit. The other groups have short queues, because anybody can fill them.
+- One signed-in member can fill the queue for all others. The Server does not divide it by member.
+- A request whose sender has closed the connection leaves its queue and never starts. A request that has started runs to its end, whether or not its sender is still there.
 
 **The answer** is HTTP 503 `unavailable` with `Retry-After`. What a Client may conclude from it is in [Client-Server v1](client-server-v1.md#a-busy-or-stopping-server-829).
 
@@ -165,5 +169,6 @@ The check only reports. Do not let it restart the Server: a restart begins unfin
 - `seconds_since_commit()` returns the seconds since a write was last committed, or `None` if none was. A turn that failed or wrote nothing does not count.
 - `storage_error()` returns SQLite's name of the oldest storage error that is not over yet, and the seconds since then, or `None`. The name is `storage_closed` if the storage guard has closed the storage.
 - `retry_storage()` runs the write test if there is a storage error and does nothing otherwise. It always returns `False`, so it can be scheduled like a maintenance pass, and logs no error, because the health check reports it.
+- `write_turn_by` is a context variable. A caller sets it to the monotonic time by which its writes must have their turn; the usual 4 seconds apply as well. The Gateway sets it for each request. Maintenance ignores it.
 
 `write_turn()`, `seconds_since_commit()` and `storage_error()` never wait.

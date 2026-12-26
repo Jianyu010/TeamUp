@@ -102,6 +102,22 @@ def test_a_write_gives_up_after_its_time_and_never_happens(core, monkeypatch):
     assert usernames(core) == []
 
 
+@pytest.mark.parametrize(("left", "limit"), [(3.0, 3.0), (100.0, 4.0), (-1.0, -1.0)])
+def test_a_write_waits_no_longer_than_its_caller_allows(core, monkeypatch, left, limit):
+    waits = []
+    monkeypatch.setattr(core_module, "monotonic", lambda: 1000.0)
+    monkeypatch.setattr(core._write_lock, "acquire", lambda timeout: waits.append(timeout))
+    allowed = core_module.write_turn_by.set(1000.0 + left)
+    try:
+        with pytest.raises(CollaborationError, match="unavailable"):
+            core.create_account("late", PASSWORD)
+        core.maintain_rooms()  # Maintenance has no limit.
+    finally:
+        core_module.write_turn_by.reset(allowed)
+    assert waits[0] == limit and set(waits[1:]) == {None}
+    monkeypatch.undo()
+
+
 def test_turns_are_handed_on_first_come_first_served():
     asked, order, threads = [], [], []
 
