@@ -112,12 +112,17 @@ async function openConsole(t) {
     const id = /\sid="([^"]+)"/.exec(tag);
     if (id && /\shidden(\s|=|>)/.test(tag)) get(id[1]).hidden = true;
   }
-  const server = {workspace: workspace(), signedOut: false, down: false, requests: [], writes: []};
+  const server = {workspace: workspace(), signedOut: false, down: false, planned: {}, requests: [], writes: []};
   globalThis.fetch = async (url, options) => {
     const {pathname, searchParams} = new URL(url);
     if (server.down) throw new TypeError("connection refused");
+    const planned = server.planned[pathname];
     if (options?.method === "POST") server.writes.push([pathname, Object.fromEntries(searchParams), JSON.parse(options.body)]);
     server.requests.push(pathname + (searchParams.get("room") ? "?" + searchParams.get("room") : ""));
+    if (planned) {  // The test decides when this answer arrives.
+      const {status = 200, ...answer} = await planned;
+      return {ok: status === 200, status, headers: {get: () => "application/json"}, json: async () => answer};
+    }
     const refused = {state: "sign_in_required", reason: "session_revoked"};
     const answer = server.signedOut ? refused : {
       "/api/login": {state: "ready"},
@@ -446,4 +451,76 @@ test("a lost connection keeps the creation dialog and its entries", async (t) =>
     await c.update();
     assert.equal(c.get("hidden-room-create").disabled, false, String(restore));
   }
+});
+
+// NS-47 lost the answer this way (#909): the chat of a new room is refused until its Board is
+// read, and that refusal arrived while a change was under way.
+const later = () => { let answer; const promise = new Promise((resolve) => { answer = resolve; }); return {promise, answer}; };
+async function refuseChatDuring(page, path, begin) {
+  const [write, chat] = [later(), later()];
+  page.server.planned = {[path]: write.promise, "/api/room": chat.promise};
+  const seen = page.server.requests.length;
+  void page.refresh();
+  await settle();
+  assert(page.server.requests.slice(seen).includes("/api/room?" + HIDDEN), "the chat is being read");
+  void begin();
+  await settle();
+  assert.equal(page.server.writes.at(-1)?.[0], path, "the write is under way");
+  chat.answer({state: "board_ack_required"});
+  await settle();
+  return write;
+}
+
+for (const [answer, expected] of [
+  [{status: 422, state: "invalid_request"}, /Check the spelling/],
+  [{state: "ready"}, /dana can now see this room|dana can see this room/],
+]) test(`a grant keeps its answer ${answer.state} when a room read is refused meanwhile`, async (t) => {
+  const page = await openConsole(t);
+  await page.open(HIDDEN, "visible-to");
+  page.get("visible-to-username").value = "dana";
+  const write = await refuseChatDuring(page, "/api/room-visible-to/grant", () => page.get("visible-to-form").fire("submit"));
+  write.answer(answer);
+  await settle();
+  assert.match(page.get("visible-to-status").textContent, expected);
+});
+
+test("a creation keeps its answer when a room read is refused meanwhile", async (t) => {
+  const page = await openConsole(t);
+  await page.open(HIDDEN);
+  await typed(page);
+  const write = await refuseChatDuring(page, "/api/hidden-rooms", () => page.get("hidden-room-form").fire("submit"));
+  write.answer({status: 422, state: "invalid_request"});
+  await settle();
+  assert.match(page.get("hidden-room-status").textContent, /Check that every username exists/);
+});
+
+test("another account still discards the answer of a grant under way, also after a refused room read", async (t) => {
+  const page = await openConsole(t);
+  await page.open(HIDDEN, "visible-to");
+  page.get("visible-to-username").value = "dana";
+  const write = await refuseChatDuring(page, "/api/room-visible-to/grant", () => page.get("visible-to-form").fire("submit"));
+  page.server.planned = {};
+  page.server.workspace = {...workspace(), sessions: [{...session, member_id: "other", owner_username: "sam"}], room_history_epoch: "another"};
+  await page.refresh();
+  await settle();
+  write.answer({state: "ready"});
+  await settle();
+  assert.doesNotMatch(page.get("visible-to-status").textContent, /dana/);
+});
+
+test("a lost connection still leaves a creation under way unconfirmed", async (t) => {
+  const page = await openConsole(t);
+  await page.open(HIDDEN);
+  await typed(page);
+  const write = await refuseChatDuring(page, "/api/hidden-rooms", () => page.get("hidden-room-form").fire("submit"));
+  page.server.planned = {};
+  page.server.down = true;
+  await page.update();
+  page.server.down = false;
+  await page.update();
+  assert.equal(page.get("hidden-room-dialog").open, true);
+  write.answer({state: "ready", room_id: FOUND});
+  await settle();
+  assert.match(page.get("hidden-room-status").textContent, /could not confirm the result. Create it again/);
+  assert.notEqual(page.state.room, FOUND);
 });
