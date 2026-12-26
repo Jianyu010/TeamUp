@@ -1,6 +1,6 @@
 # Server health
 
-What the Server reports about itself when its own work is slow or stuck. Providers: the Server component for maintenance passes, Collaboration (`teamup_core`) for write turns. Readers: the operator, through the Server's log, and whatever watches the Server, through the [health check](#health-check). Tracked in [#828](https://github.com/Jianyu010/TeamUp/issues/828).
+What the Server reports about itself when its own work is slow or stuck. Providers: the Server component for maintenance passes, Collaboration (`teamup_core`) for write turns. Reader: the operator, through the Server's log. Tracked in [#828](https://github.com/Jianyu010/TeamUp/issues/828).
 
 ## Slow maintenance passes
 
@@ -72,7 +72,7 @@ A sign-in or password change that is refused this way does not count as a failed
 - **Sign-in and enrollment** are `POST /v1/auth/login`, and `POST /v1/members` with an enrollment key or an unknown credential.
 - **All others** have no credential, an unknown, expired or displaced one, or an enrollment key, and use any other route.
 - Each group has slots of its own. So however many requests with bad credentials arrive, they take no place from signed-in requests, nor from people who sign in.
-- The version (`GET /v1/version`) and the Console's own files need no slot and are never refused, except during a stop. They use neither the database nor password checks. The [health check](#health-check) needs no slot either, because it must answer when nothing else does, and one shared probe bounds its work.
+- The version (`GET /v1/version`) and the Console's own files need no slot and are never refused, except during a stop. They use neither the database nor password checks.
 - **Too many sign-ins or enrollments at once** can still shut out each other. The surplus gets 503, and a person who signs in with the app then reads "TeamUp could not complete sign-in. Check the Server connection and try again." Trying again after a few seconds is right, and does not count as a failed attempt. The [limits on password checks](account-login-v1.md) apply as before: too many of those give 429 and "Too many sign-in attempts. Try again later."
 - Finding out whether a credential is signed in costs a read, so the Gateway does it only when it matters. While its route's group (sign-in and enrollment, or all others) has a free slot, a request takes that without being asked. Once none is free, the Gateway asks Collaboration about the credential, on a thread of its own and for all such requests together, and remembers a positive answer for 30 seconds. A signed-in request therefore never waits behind the other groups. This only chooses the slot. Every request is still authorized as before, so a credential revoked a moment ago gains nothing from it.
 - Requests that may need a write turn and requests that only read are counted apart, so some slots always remain for the other kind. A stuck write can therefore turn away writes, never reads.
@@ -98,72 +98,6 @@ The stop turned away 194 waiting requests and cancelled 1 running request
 
 A write that is stuck inside its turn cannot be interrupted if it belongs to a request. The storage then closes only when the write ends, and the stop waits up to 30 seconds for that, as before.
 
-## Health check
+## Planned, not implemented
 
-`GET /v1/health` says whether the Server can still do its work. A running process proves little: in [#824](https://github.com/Jianyu010/TeamUp/issues/824) the service manager called the Server active while it answered nobody. Tracked in [#827](https://github.com/Jianyu010/TeamUp/issues/827).
-
-| Answer | Status | Meaning |
-| --- | --- | --- |
-| `{"status":"ok"}` | 200 | None of the signs below. |
-| `{"status":"slow"}` | 200 | One of the signs below, for less than 30 seconds. |
-| `{"status":"stuck"}` | 503 | One of the signs below, for 30 seconds or longer. |
-
-The answer needs no sign-in, so it contains that one word and nothing else: no names of operations, rooms or members, no times and no counts. It carries `Cache-Control: no-store`.
-
-**Progress** is only what really worked. A write that was committed is progress. A write turn that ended with an error is not.
-
-| Sign | `slow` | `stuck` |
-| --- | --- | --- |
-| **A write turn is running** | Through the probe, see below | When this one turn has been running for 30 seconds |
-| **Storage error:** the database is full, locked by another process, read-only, damaged or cannot be read or written | At once | When 30 seconds have passed since the first error that is not over yet. This needs no further request. |
-| **No room for signed-in requests:** all their [slots](#limits-on-waiting) for reads or for writes are taken | When none of these requests has finished for 1 second | When none has finished for 30 seconds |
-| **The probe waits for a worker thread** | After 1 second | After 30 seconds, even if maintenance still commits |
-| **The probe has a thread, but no result, or it failed** | After 1 second, or at once if it failed | After 30 seconds, if nothing was committed in that time either |
-
-- **No fault of the Server** are answers such as 401, 403, 404, 409 and 422. They do not count as storage errors.
-- **Bad credentials cause no alarm.** Slots that are full of sign-ins or of requests that are not signed in do not count, so a stranger cannot cause one.
-- **Recovery** is automatic. Each kind of storage error is remembered by itself, and the next commit ends all of them except a full database. An error that comes while a commit is finishing is not ended by it. A finished request ends the lack of room. The answer can stay `slow` for up to 5 seconds longer, until the next probe.
-- **A full database** ends only with a write test (below) that begins to commit after the last such error, whatever other errors came before or after it, because a full database can still commit changes that need no new space.
-
-**The probe** takes a worker thread like any request, reads from the database, then takes a write turn and locks the database for writing. It releases both without writing anything, so a Server without traffic stays `ok` and the check causes no writes to disk.
-
-- There is at most one probe at a time, and all callers share it. A finished probe is used again for 5 seconds, so frequent calls cause no extra load.
-- **Time when nobody asked** proves nothing by itself. A wait counts from the start of the probe that waits. Failures count from the first to the last of those in a row, however far apart. So one old failure does not make a probe `stuck` that has only just begun to wait. A commit ends what was counted before it, except for the wait for a worker thread.
-- The probe waits for its write turn as long as it takes, like maintenance. Once it has the turn, it waits at most 0.1 seconds for a lock that another process holds, so that it does not keep other writes waiting. Not getting the lock is the storage error "locked", as it is for any write, not a failed probe. A lock that is held for a moment can therefore show `slow` for a few seconds.
-- The answer itself needs no worker thread, no database and no slot. It comes within about 1 second, also while the probe is stuck.
-
-**The write test.** After a storage error somebody must write to find out whether it is over. A second maintenance loop does this every 5 seconds, and only while there is an error: it writes 64 KiB into a new table, removes the table and commits. A success means that writes of this size work again. A larger one can still fail, and then the error is back at once. It waits at most 0.1 seconds for a lock that another process holds, so it does not keep other writes waiting: not getting the lock is an answer too. Nothing remains in the data. The first test that succeeds can leave the file up to 100 KiB larger, and later writes use that space. A health request never causes such a write.
-
-**The log** gets one warning from `teamup_server.health` when the answer or its reason changes, noticed when somebody asks. The same line comes at most once a minute. If the answer changed to it more often, the next line says how many times. The answer itself is never held back. The lines contain no names. Which write turn is stuck is in the [maintenance report](#slow-maintenance-passes).
-
-```text
-Health is slow: storage error (SQLITE_FULL)
-Health is stuck: storage error (SQLITE_FULL)
-Health is ok
-Health is slow: no slot for signed-in requests (14 times since the last such line)
-```
-
-**Not shown:** a maintenance pass that is stuck while it holds no write turn. The answer stays `ok`, because requests are still served. Only the [maintenance report](#slow-maintenance-passes) in the log shows it.
-
-The limits are fixed and have no settings. A Server that is stopping answers 503 `unavailable`, like every other request, also when the health request was already under way.
-
-### Watching a Server
-
-Ask every 30 seconds with a time limit, and alert when two checks in a row fail:
-
-```bash
-curl --fail --silent --show-error --max-time 5 http://127.0.0.1:8765/v1/health
-```
-
-`curl` ends with an error for `stuck`, for a Server that does not run and for one that does not answer in time. All three need attention. The Server probes only when it is asked, so a check that runs rarely can see `slow` first and `stuck` only the next time. Through [Team HTTPS](team-https.md) the same path also checks the way in from outside.
-
-The check only reports. Do not let it restart the Server: a restart begins unfinished work again, which is what made #824 last. Look at the log first. TeamUp contains no watcher and restarts nothing by itself.
-
-## Interfaces of Collaboration
-
-- `probe_storage()` reads, then takes a write turn and SQLite's write lock, and writes nothing. It returns nothing and raises when any of that fails, except when another process holds the lock: that it only records for `storage_error()`. It can wait as long as another write holds the turn; a stop ends that wait.
-- `seconds_since_commit()` returns the seconds since a write was last committed, or `None` if none was. A turn that failed or wrote nothing does not count.
-- `storage_error()` returns SQLite's name of the oldest storage error that is not over yet, and the seconds since then, or `None`. The name is `storage_closed` if the storage guard has closed the storage.
-- `retry_storage()` runs the write test if there is a storage error and does nothing otherwise. It always returns `False`, so it can be scheduled like a maintenance pass, and logs no error, because the health check reports it.
-
-`write_turn()`, `seconds_since_commit()` and `storage_error()` never wait.
+- A health check route ([#827](https://github.com/Jianyu010/TeamUp/issues/827)).

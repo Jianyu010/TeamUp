@@ -11,7 +11,6 @@ from typing import Literal, Self
 
 _LOGGER = logging.getLogger(__name__)
 MAINTENANCE_CADENCE = timedelta(seconds=15)
-STORAGE_RETRY_CADENCE = timedelta(seconds=5)  # Fixed by docs/modules/server-health.md.
 _STOP_TIMEOUT = timedelta(seconds=5)
 _SLOW_PASS_SECONDS = 10.0  # Fixed by docs/modules/server-health.md.
 

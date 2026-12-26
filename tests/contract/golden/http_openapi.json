@@ -2120,33 +2120,6 @@
         "summary": "Events"
       }
     },
-    "/v1/health": {
-      "get": {
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/_Health"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "503": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/_Health"
-                }
-              }
-            },
-            "description": "Service Unavailable"
-          }
-        },
-        "summary": "Server Health"
-      }
-    },
     "/v1/inbox": {
       "get": {
         "parameters": [
@@ -7139,24 +7112,6 @@
         "expected_expires_at"
       ],
       "title": "_ExtendRoomLease",
-      "type": "object"
-    },
-    "_Health": {
-      "properties": {
-        "status": {
-          "enum": [
-            "ok",
-            "slow",
-            "stuck"
-          ],
-          "title": "Status",
-          "type": "string"
-        }
-      },
-      "required": [
-        "status"
-      ],
-      "title": "_Health",
       "type": "object"
     },
     "_Heartbeat": {

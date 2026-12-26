@@ -157,8 +157,7 @@ def test_a_flood_of_bad_credentials_keeps_nobody_from_signing_in():
 
 @pytest.mark.parametrize("path", sorted(request_slots._NO_SLOT))
 def test_the_version_and_console_files_need_no_slot(tmp_path, monkeypatch, path):
-    # The caller has no credential, so these are the groups it could need.
-    for group in (Group.OTHERS, Group.SIGNING_IN):
+    for group in Group:
         monkeypatch.setitem(request_slots.LIMITS, group, request_slots.Limits(0, 0, 0))
     collaboration = Collaboration(tmp_path / "team.sqlite3", {})
     gateway = Gateway(collaboration, Presence(collaboration))
@@ -537,51 +536,6 @@ def test_a_cancelled_or_failing_request_gives_its_slot_back():
         assert slots.lanes[Group.OTHERS].active[True] == 0
 
     bench(test)
-
-
-def test_signed_in_requests_are_blocked_only_while_none_finishes(monkeypatch):
-    now = [100.0]
-    monkeypatch.setattr(request_slots, "monotonic", lambda: now[0])
-
-    async def test():
-        slots, member = RequestSlots(), Group.SIGNED_IN
-        for group in (Group.OTHERS, Group.SIGNING_IN):  # Strangers raise no alarm.
-            while slots.at_once(group, False):
-                await slots.take(group, False, 0)
-        for _ in range(21):
-            await slots.take(member, False, 0)
-        now[0] += 50
-        assert slots.signed_in_blocked() == 0
-        await slots.take(member, False, 0)  # The last slot for reads.
-        now[0] += 10
-        assert slots.signed_in_blocked() == 10
-        await slots.take(member, True, 0)
-        slots.release(member, True)  # Writes that finish do not help the reads.
-        assert slots.signed_in_blocked() == 10
-        waiting = asyncio.create_task(slots.take(member, False, WAIT))
-        await asyncio.sleep(0)
-        slots.release(member, False)
-        assert await waiting
-        now[0] += 1
-        assert slots.signed_in_blocked() == 1
-        slots.release(member, False)
-        assert slots.signed_in_blocked() == 0
-        # Together they fill the group: whichever kind finishes makes room.
-        for _ in range(9):
-            await slots.take(member, True, 0)
-        now[0] += 5
-        assert slots.signed_in_blocked() == 5
-        slots.release(member, True)
-        await slots.take(member, False, 0)  # Now the reads are at their own limit,
-        now[0] += 3
-        slots.release(member, True)
-        await slots.take(member, True, 0)  # and only the writes go on.
-        assert slots.signed_in_blocked() == 3
-        slots.release(member, False)
-        await slots.take(member, True, 0)
-        assert slots.signed_in_blocked() == 0
-
-    asyncio.run(test())
 
 
 def test_a_slot_handed_over_while_its_request_is_cancelled_is_not_lost():

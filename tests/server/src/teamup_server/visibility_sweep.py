@@ -53,8 +53,7 @@ OTHER_ROUTES = {
     "creates": {"POST /v1/rooms"},
     # Neither accepts nor returns anything that belongs to a room.
     "no_room": {
-        "GET /dashboard/", "GET /v1/dms/{dm_id}/messages", "GET /v1/health",
-        "GET /v1/maintenance-notice",
+        "GET /dashboard/", "GET /v1/dms/{dm_id}/messages", "GET /v1/maintenance-notice",
         "GET /v1/members/me/displacement", "GET /v1/members/me/retirement",
         "GET /v1/rooms/private-retention-policy", "GET /v1/version", "PATCH /v1/members/{member_id}",
         "POST /v1/account/members/{member_id}/bind", "POST /v1/account/members/{member_id}/release",
