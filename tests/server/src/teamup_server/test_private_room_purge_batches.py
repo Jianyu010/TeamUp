@@ -1099,7 +1099,6 @@ def test_an_index_in_another_case_that_comes_before_the_build_is_seen_after_it(
     monkeypatch.setattr(core, "_create_delete_index", racing)
     with caplog.at_level(logging.INFO):
         assert not svc.sweep_private_rooms()
-    assert "Index inbox_events_by_message is not a complete index" in caplog.text
     assert not _purged(world.path, world.room)
     assert set(_index_pages(world.path)) == _INDEXES - {"inbox_events_by_message"}
     # The build made nothing under that name, so no line says it did; the other two were built.
@@ -1107,11 +1106,38 @@ def test_an_index_in_another_case_that_comes_before_the_build_is_seen_after_it(
             if record.getMessage().startswith("Built index")] == [
         name for name, _, _ in core._DELETE_INDEXES if name != "inbox_events_by_message"
     ]
+    # That pass purged nothing and said nothing about it. The next pass reads the states first
+    # and reports it like any wrong index.
+    assert "is not a complete index" not in caplog.text
+    assert not svc.sweep_private_rooms()
+    assert "Index inbox_events_by_message is not a complete index" in caplog.text
+    assert not _purged(world.path, world.room)
     monkeypatch.setattr(core, "_create_delete_index", create)
     with svc._transaction(write=True) as connection:
         connection.execute("DROP INDEX INBOX_EVENTS_BY_MESSAGE")
     timer.now += 601
     _drain(svc)
+    assert _purged(world.path, world.room)
+
+
+def test_a_wrong_index_holds_back_the_build_of_the_others(world, caplog, timer) -> None:
+    """One index is wrong and two are missing: nothing is built until the wrong one is dropped,
+    as on main. Then one attempt builds both, and the purge runs."""
+    _without_indexes(world)
+    with closing(sqlite3.connect(world.path)) as connection:
+        connection.execute("CREATE INDEX INBOX_EVENTS_BY_MESSAGE ON inbox_events (member_id)")
+    svc = _Service(world.path, world.clock)
+    with caplog.at_level(logging.INFO):
+        assert not svc.sweep_private_rooms()
+    assert "Index inbox_events_by_message is not a complete index" in caplog.text
+    assert _index_pages(world.path) == {}  # Not even the two that are missing.
+    assert "Built index" not in caplog.text
+    assert not _purged(world.path, world.room)
+    with svc._transaction(write=True) as connection:
+        connection.execute("DROP INDEX INBOX_EVENTS_BY_MESSAGE")
+    timer.now += 601
+    _drain(svc)
+    assert set(_index_pages(world.path)) == _INDEXES
     assert _purged(world.path, world.room)
 
 

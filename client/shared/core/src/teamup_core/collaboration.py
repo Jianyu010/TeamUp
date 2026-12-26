@@ -11093,28 +11093,6 @@ class Collaboration:
                     index: _delete_index_state(connection, *index) for index in _DELETE_INDEXES
                 }
             # An operator may have created them by hand, so the name alone proves nothing.
-            # Nothing is built while one of them is wrong: that one is dropped first.
-            if not any(usable is False for usable in states.values()):
-                for name, table, column in _DELETE_INDEXES:
-                    if states[name, table, column]:
-                        continue
-                    # Load the table into the system's cache first, without the write lock.
-                    with self._transaction() as connection:
-                        connection.execute(f"SELECT SUM({column}) FROM {table} NOT INDEXED").fetchone()
-                    with self._transaction(write=True) as connection:
-                        started = monotonic()
-                        _create_delete_index(connection, name, table, column)
-                        # The build made nothing when an index of that name, in another case,
-                        # came in between the look and the build. What is there now decides.
-                        states[name, table, column] = _delete_index_state(
-                            connection, name, table, column
-                        )
-                    # Said only when what is there after the build is the index the purge needs:
-                    # the build makes nothing when an index of that name, in another case, came
-                    # in between.
-                    if states[name, table, column]:
-                        _LOGGER.info("Built index %s in %.1f s", name, monotonic() - started)
-                    sleep(_PURGE_PAUSE_SECONDS[1])
             wrong = [index for index, usable in states.items() if usable is False]
             for name, table, column in wrong:
                 _LOGGER.error(
@@ -11124,6 +11102,30 @@ class Collaboration:
                 )
             if wrong:
                 self._delete_indexes_retry_at = monotonic() + retry
+                return False
+            for name, table, column in _DELETE_INDEXES:
+                if states[name, table, column]:
+                    continue
+                # Load the table into the system's cache first, without the write lock.
+                with self._transaction() as connection:
+                    connection.execute(f"SELECT SUM({column}) FROM {table} NOT INDEXED").fetchone()
+                with self._transaction(write=True) as connection:
+                    started = monotonic()
+                    _create_delete_index(connection, name, table, column)
+                    # The build made nothing when an index of that name, in another case,
+                    # came in between the look and the build. What is there now decides.
+                    states[name, table, column] = _delete_index_state(
+                        connection, name, table, column
+                    )
+                # Said only when what is there after the build is the index the purge needs:
+                # the build makes nothing when an index of that name, in another case, came
+                # in between.
+                if states[name, table, column]:
+                    _LOGGER.info("Built index %s in %.1f s", name, monotonic() - started)
+                sleep(_PURGE_PAUSE_SECONDS[1])
+            # An index that came in another case between the look and its build is left to the
+            # next pass, which reads the states first and so reports it like any wrong index.
+            if any(usable is False for usable in states.values()):
                 return False
         except sqlite3.Error as error:
             if _sqlite_busy(error):
