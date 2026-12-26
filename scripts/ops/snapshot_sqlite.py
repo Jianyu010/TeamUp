@@ -65,6 +65,11 @@ def copy_database(source: Path, snapshot: Path, timeout_seconds: float) -> None:
         with closing(sqlite3.connect(live_uri, uri=True, timeout=busy_timeout)) as live:
             if live.execute("PRAGMA page_count").fetchone() == (0,):
                 raise ValueError("source database is empty")
+            if live.execute("PRAGMA journal_mode").fetchone() == ("wal",):
+                # SQLite starts the copy over at every commit of another connection, unless
+                # the source is held at one moment. In WAL mode that blocks no writer.
+                live.execute("BEGIN")
+                live.execute("SELECT 1 FROM sqlite_schema").fetchone()
             live.backup(copy, pages=256, progress=check_deadline, sleep=0.05)
         if expired():
             raise TimeoutError("SQLite snapshot deadline exceeded")
