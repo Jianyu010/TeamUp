@@ -388,7 +388,8 @@ def test_an_old_hidden_room_without_an_entry_gets_none_and_needs_a_ledger_that_i
         _restore(world, backup, _ledger(world))
 
 
-def test_a_later_change_of_trust_is_refused_and_not_skipped(world: World) -> None:
+@pytest.mark.parametrize("before", ["somebody", "missing"])
+def test_a_later_change_of_trust_is_refused_and_not_skipped(world: World, before: str) -> None:
     """Only a newer release writes and replays one; ignoring it could give trust back."""
     lead = world.member(world.account("alice"), "Lead")
     room_id = world.hidden_room(lead)
@@ -396,7 +397,9 @@ def test_a_later_change_of_trust_is_refused_and_not_skipped(world: World) -> Non
     ((deployment,),) = world.rows("SELECT deployment_id FROM deployment_identity")
     ledger = ReconciliationLedger(_ledger(world), deployment)
     owner = lead.account.owner_id
-    later = {"room_id": room_id, "policy_revision": 2, "before": [owner], "trusted": []}
+    later = {"room_id": room_id, "policy_revision": 2, "trusted": []}
+    if before == "somebody":
+        later["before"] = [owner]
     newer = "a change of trust that only a newer release can replay"
     with pytest.raises(ReconciliationLedgerError, match=newer):
         ledger.append("visible_to_trusted", later, "2026-12-13T12:00:00Z")
@@ -415,6 +418,32 @@ def test_a_later_change_of_trust_is_refused_and_not_skipped(world: World) -> Non
         _start(world, world.db_path, _ledger(world))
     with pytest.raises(ReconciliationLedgerError, match=newer):
         _restore(world, backup, _ledger(world))
+
+
+def test_a_damaged_first_entry_is_reported_as_damaged(world: World) -> None:
+    """Not as the work of a newer release, which would send the operator looking for one."""
+    world.hidden_room(world.member(world.account("alice"), "Lead"))
+    whole = _ledger(world).read_bytes()
+    damaged = whole.replace(b'"before":[]', b'"before":[1]')
+    assert damaged != whole
+    _ledger(world).write_bytes(damaged)
+    with pytest.raises(ReconciliationLedgerError, match="digest mismatch"):
+        _start(world, world.db_path, _ledger(world))
+
+
+def test_an_empty_ledger_is_accepted_again_when_every_hidden_room_is_purged(world: World) -> None:
+    """The limit of the check: a purge removes the notes about its room."""
+    lead = world.member(world.account("alice"), "Lead")
+    room_id = world.hidden_room(lead)
+    world.ok(lead, "POST", f"/v1/rooms/{room_id}/archive")
+    world.clock.advance(hours=25)
+    world.core.sweep_private_rooms()
+    assert world.rows("SELECT purged_at IS NOT NULL FROM rooms") == [(1,)]
+    assert _noted(world) == set()
+    empty = world.root / "empty.jsonl"
+    empty.touch()
+    _restore(world, _backup(world), empty)
+    _start(world, world.db_path, empty)
 
 
 # --- The command line ---------------------------------------------------------------------

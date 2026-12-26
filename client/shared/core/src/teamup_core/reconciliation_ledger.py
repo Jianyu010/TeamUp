@@ -272,13 +272,6 @@ def _verify_entry(
         raise ReconciliationLedgerError(
             f"Reconciliation blocked: malformed entry at {ledger_path}:{line_no}"
         )
-    if kind == "visible_to_trusted" and payload.get("before") != []:
-        # Only the first entry of a room is known here. A later change of trust must not be
-        # skipped in silence (room-visibility.md#the-first-entry-of-a-hidden-room).
-        raise ReconciliationLedgerError(
-            f"Reconciliation blocked: {ledger_path}:{line_no} holds a change of trust that only a newer "
-            "release can replay. Use the release that wrote this ledger, or a later one."
-        )
     computed = _entry_digest(
         schema=LEDGER_SCHEMA_VERSION,
         deployment_id=dep_id,
@@ -290,6 +283,13 @@ def _verify_entry(
     if digest != computed:
         raise ReconciliationLedgerError(
             f"Reconciliation blocked: digest mismatch at {ledger_path}:{line_no}"
+        )
+    if kind == "visible_to_trusted" and payload.get("before") != []:
+        # Only the first entry of a room is known here. A later change of trust must not be
+        # skipped in silence (room-visibility.md#the-first-entry-of-a-hidden-room).
+        raise ReconciliationLedgerError(
+            f"Reconciliation blocked: {ledger_path}:{line_no} holds a change of trust that only a newer "
+            "release can replay. Use the release that wrote this ledger, or a later one."
         )
     return LedgerEntry(
         seq=seq,
