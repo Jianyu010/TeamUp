@@ -49,6 +49,13 @@ _STORAGE_CLOSE_TIMEOUT_SECONDS = 30.0
 # How long the stop waits for that close before it lets the process exit.
 _STORAGE_CLOSE_WAIT_SECONDS = 35.0
 _STORAGE_NOT_RELEASED = 5  # The exit code, fixed by windows-server-storage-proposal.md.
+_EMPTY_LEDGER_WARNING = (
+    "Warning: the reconciliation ledger is empty. A backup from before the first hidden room cannot show "
+    "whether a ledger was lost. If it was, the decisions made after the backup are lost too: accounts "
+    "that were disabled, memberships that ended, credentials and invitations that were revoked, and "
+    "private rooms that were closed are back, and hidden rooms made since are missing. If this deployment "
+    "had a ledger, find it and restore the backup again before the Server starts."
+)
 
 
 def create_app(
@@ -388,6 +395,8 @@ def main() -> None:
                     require_ledger=True,
                 )
                 print(json.dumps(summary))
+                if not summary["ledger_entries_applied"]:
+                    print(_EMPTY_LEDGER_WARNING, file=sys.stderr)
         except (ValueError, CollaborationError, PrivatePathError) as exc:
             parser.error(str(exc))
         return
