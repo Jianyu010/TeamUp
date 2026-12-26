@@ -1,0 +1,183 @@
+diff --git a/client/shared/core/src/teamup_core/collaboration.py b/client/shared/core/src/teamup_core/collaboration.py
+index 8dfba560..9035dd87 100644
+--- a/client/shared/core/src/teamup_core/collaboration.py
++++ b/client/shared/core/src/teamup_core/collaboration.py
+@@ -175,6 +175,8 @@ _SLOW_WRITE_TURN_SECONDS = 10.0  # Fixed by docs/modules/server-health.md.
+ _WRITE_WAIT_SECONDS = 4.0  # So is this.
+ # Maintenance waits for its turn as long as it takes.
+ _PATIENT: ContextVar[bool] = ContextVar("teamup_patient_writer", default=False)
++# When a caller's writes must have their turn, monotonic, if that is sooner (server-health.md).
++write_turn_by: ContextVar[float | None] = ContextVar("teamup_write_turn_by", default=None)
+ # A maintenance backlog postpones checkpoints by at most this long.
+ _CHECKPOINT_BACKLOG_SECONDS = 60
+ _OBSERVATION_FIELDS = (
+@@ -4487,7 +4489,10 @@ class Collaboration:
+ 
+     def _wait_for_write_turn(self) -> None:
+         """Take the write lock, or refuse while nothing has been written yet."""
+-        if self._write_lock.acquire(timeout=None if _PATIENT.get() else _WRITE_WAIT_SECONDS):
++        seconds: float | None = _WRITE_WAIT_SECONDS
++        if (latest := write_turn_by.get()) is not None:
++            seconds = min(_WRITE_WAIT_SECONDS, latest - monotonic())
++        if self._write_lock.acquire(timeout=None if _PATIENT.get() else seconds):
+             return
+         # Spread, so that the refused do not all come back in the same second.
+         raise CollaborationError("unavailable", retry_after=randint(2, 8))
+diff --git a/server/src/teamup_server/collaboration.py b/server/src/teamup_server/collaboration.py
+index 5e371f20..4a8f367e 100644
+--- a/server/src/teamup_server/collaboration.py
++++ b/server/src/teamup_server/collaboration.py
+@@ -12,6 +12,7 @@ from teamup_core.collaboration import (
+     RetentionPass,
+     StorageGuard,
+     ledger_state_offline,
++    write_turn_by,
+ )
+ 
+ __all__ = [
+@@ -26,4 +27,5 @@ __all__ = [
+     "RetentionPass",
+     "StorageGuard",
+     "ledger_state_offline",
++    "write_turn_by",
+ ]
+diff --git a/server/src/teamup_server/request_slots.py b/server/src/teamup_server/request_slots.py
+index dc579599..5eb037b9 100644
+--- a/server/src/teamup_server/request_slots.py
++++ b/server/src/teamup_server/request_slots.py
+@@ -16,6 +16,7 @@ from starlette.responses import JSONResponse
+ from starlette.routing import Match
+ from starlette.types import ASGIApp, Message, Receive, Scope, Send
+ 
++from .collaboration import write_turn_by
+ from .health import PATH as HEALTH_PATH
+ 
+ 
+@@ -33,11 +34,15 @@ class Group(Enum):
+ 
+ # Two worker threads remain for event streams that are already open.
+ LIMITS = {
+-    Group.SIGNED_IN: Limits(slots=30, kind_slots=22, queue=200),
++    Group.SIGNED_IN: Limits(slots=30, kind_slots=22, queue=2_000),
+     Group.SIGNING_IN: Limits(slots=4, kind_slots=4, queue=100),
+     Group.OTHERS: Limits(slots=4, kind_slots=3, queue=100),
+ }
+-QUEUE_SECONDS = 4.0
++QUEUE_SECONDS = 4.0  # How long a request waits while its queue stands still.
++# How long at most, while it moves, together with the wait for the write turn. All released
++# Clients give a request up after 10 seconds (server-health.md).
++LONGEST_SECONDS = 9.0
++WAITING_BYTES = 32 * 1024 * 1024  # For the bodies that wait in one group.
+ REMEMBER_SECONDS = 30.0
+ LAST_BODY_SECONDS = 1.0  # For the rest of a body whose request a stop has answered.
+ _REMEMBER_AT_MOST = 10_000
+@@ -163,6 +168,7 @@ class _Lane:
+         self.active = {True: 0, False: 0}  # By whether the request may write.
+         self.taken = {True: 0.0, False: 0.0}  # When a slot was last taken.
+         self.queues: dict[bool, deque[asyncio.Future[bool]]] = {True: deque(), False: deque()}
++        self.bytes = 0  # Of the bodies that wait.
+ 
+     def free(self, writes: bool) -> bool:
+         """Whether there is a slot, not counting the requests that wait for one."""
+@@ -201,8 +207,18 @@ class RequestSlots:
+         lane = self.lanes[group]
+         return lane.free(writes) and not lane.queues[writes]
+ 
+-    async def take(self, group: Group, writes: bool, seconds: float) -> bool:
+-        """Take a slot, waiting for a limited time; return whether there was one."""
++    async def take(
++        self,
++        group: Group,
++        writes: bool,
++        asked: float | None = None,
++        size: int = 0,
++        gone: asyncio.Future[None] | None = None,
++    ) -> bool:
++        """Take a slot; return whether there was one.
++
++        ``asked`` is when the request came, and ``gone`` ends its waiting.
++        """
+         lane = self.lanes[group]
+         queue = lane.queues[writes]
+         if self.stopping:
+@@ -210,17 +226,27 @@ class RequestSlots:
+         if self.at_once(group, writes):
+             lane.take(writes)
+             return True
+-        if len(queue) >= lane.limits.queue:
++        if len(queue) >= lane.limits.queue or lane.bytes + size > WAITING_BYTES:
+             return False
+         turn = asyncio.get_running_loop().create_future()
++        ends = {turn} if gone is None else {turn, gone}
++        asked = monotonic() if asked is None else asked
+         queue.append(turn)
++        lane.bytes += size
+         try:
+-            await asyncio.wait({turn}, timeout=max(seconds, 0))
++            # While others wait, a slot of this kind is only ever taken from their queue.
++            while not any(end.done() for end in ends) and 0 < (
++                seconds := min(
++                    max(asked, lane.taken[writes]) + QUEUE_SECONDS, asked + LONGEST_SECONDS
++                ) - monotonic()
++            ):
++                await asyncio.wait(ends, timeout=seconds, return_when=asyncio.FIRST_COMPLETED)
+         except asyncio.CancelledError:
+             if turn.done() and turn.result():
+                 self.release(group, writes)  # It was handed over in the same moment.
+             raise
+         finally:
++            lane.bytes -= size
+             if not turn.done():
+                 queue.remove(turn)
+         return turn.done() and turn.result()
+@@ -280,6 +306,12 @@ class RequestSlots:
+         )
+ 
+ 
++async def _until_gone(receive: Receive) -> None:
++    """Return when the sender, whose whole body is here, has closed the connection."""
++    while (await receive())["type"] != "http.disconnect":
++        pass
++
++
+ def _ending_after(body: asyncio.Future[Any], send: Send) -> Send:
+     """Send the whole answer at once, but end it only after the body, or a moment later.
+ 
+@@ -363,8 +395,7 @@ class SlotGate:
+             return
+ 
+         writes = may_write(method, path)
+-        clock = asyncio.get_running_loop().time
+-        latest = clock() + QUEUE_SECONDS
++        asked = monotonic()
+         credential = _credential(scope)
+         signing_in = method == "POST" and path in _SIGNING_IN
+         group = Group.SIGNING_IN if signing_in else Group.OTHERS
+@@ -378,11 +409,26 @@ class SlotGate:
+             )
+         ):
+             group = Group.SIGNED_IN
+-        if not await slots.take(group, writes, latest - clock()):
++        size = sum(len(message.get("body", b"")) for message in arrived)
++        gone = None
++        if not slots.at_once(group, writes):
++            gone = asyncio.create_task(_until_gone(receive))
++        try:
++            taken = await slots.take(group, writes, asked, size, gone)
++            left = gone is not None and gone.done()
++        finally:
++            if gone is not None:
++                gone.cancel()
++        if left:
++            if taken:  # In the same moment. The request has not started, and never will.
++                slots.release(group, writes)
++            return
++        if not taken:
+             slots.refused += slots.stopping
+             await self._refuse(scope, receive, send, retry=True)
+             return
+         holding, responded = True, False
++        write_turn_by.set(asked + LONGEST_SECONDS)  # Only for this request's own task.
+ 
+         def release() -> None:
+             nonlocal holding

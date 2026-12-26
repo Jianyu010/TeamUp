@@ -1,0 +1,42 @@
+name: trial-918-rate
+on:
+  push:
+    branches: [trial/918-rate]
+permissions:
+  contents: read
+jobs:
+  rate:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 35
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -m pip install uv==0.11.14
+          uv sync --frozen --all-packages
+      - if: runner.os == 'Windows'
+        run: uv run --no-sync python -m scripts.ci.windows_pytest use-fast-drive tu-ci-np --env TEAMUP_SCENARIO_TMPDIR --env TMPDIR
+      - run: |
+          O=$(python -c "import pathlib,os;print((pathlib.Path(os.environ['RUNNER_TEMP'])/'v').as_posix())")
+          python trial/make.py "$O"
+          bash trial/all.sh "$O"
+      - if: always()
+        run: |
+          T=$(python -c "import pathlib,os;print((pathlib.Path(os.environ['RUNNER_TEMP'])/'t').as_posix())")
+          git worktree add -q --detach "$T" 07722efc; R=$(pwd); cd "$T"; git apply "$R/trial/all.patch"; uv sync --frozen --all-packages -q
+          for i in 1 2; do uv run --no-sync pytest -q -p no:cacheprovider tests/server/src/teamup_server/test_request_slots.py tests/server/src/teamup_server/test_write_wait.py tests/server/src/teamup_server/test_health.py; done
