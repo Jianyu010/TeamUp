@@ -492,6 +492,272 @@ def test_the_last_transaction_is_bounded_in_a_room_with_many_members(world, monk
     assert max(changes for changes, _ in svc.writes) <= 6 * (100 + 250)
 
 
+# What a purge leaves of a room on purpose (room-archive.md#private-room-closure-expiry-and-revival-291):
+# its tombstone and its closed-room notices. The link of a child to its parent names rooms and
+# members, but holds no room data; no purge has removed it, and this is not changed here.
+_LEFT_ON_PURPOSE = {"rooms", "room_control_notices", "child_rooms"}
+
+
+def _rows_of_rooms(path: Path, *room_ids: str) -> dict[str, int]:
+    """How many rows each table with a ``room_id`` column holds for these rooms."""
+    rows = {}
+    with closing(sqlite3.connect(path)) as connection:
+        for (table,) in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+        ).fetchall():
+            if "room_id" in [column[1] for column in connection.execute(f"PRAGMA table_info({table})")]:
+                marks = ", ".join("?" for _ in room_ids)
+                rows[table] = connection.execute(
+                    f"SELECT COUNT(*) FROM {table} WHERE room_id IN ({marks})", room_ids
+                ).fetchone()[0]
+    return rows
+
+
+def _assert_nothing_left(world: SimpleNamespace, *room_ids: str) -> None:
+    left = {table: count for table, count in _rows_of_rooms(world.path, *room_ids).items() if count}
+    assert left.keys() == _LEFT_ON_PURPOSE, left
+    for room in room_ids:
+        (tombstone,) = _query(
+            world.path,
+            "SELECT name, rules, protocol, archive_roster, frozen_trusted_pool, frozen_visible_to, "
+            "leadership_grace_deadline_us, purged_at, production_expires_us FROM rooms WHERE room_id = ?",
+            room,
+        )
+        assert tombstone[:7] == ("", "", "", None, None, None, None) and tombstone[7] is not None
+    assert _query(
+        world.path,
+        f"SELECT DISTINCT kind FROM room_control_notices WHERE room_id IN ({', '.join('?' for _ in room_ids)})",
+        *room_ids,
+    ) == [("private_room_closed",)]
+
+
+def test_a_purged_room_leaves_nothing_but_the_tombstone_and_the_closed_notices(world) -> None:
+    """The last members and the last update of the room make the sync triggers write once more (#834)."""
+    with closing(sqlite3.connect(world.path)) as connection, connection:
+        connection.executemany(
+            "INSERT INTO room_members (room_id, member_id, joined_after, membership_id) VALUES (?, ?, 0, ?)",
+            [(world.room, f"m{number}", f"s{number}") for number in range(600)],
+        )
+    svc = _Service(world.path, world.clock)
+    _drain(svc)
+    assert _purged(world.path, world.room) and _purged(world.path, world.child)
+    _assert_nothing_left(world, world.room, world.child)
+
+
+def test_the_last_transaction_takes_the_last_members_only(world) -> None:
+    """(#834) The rows the triggers write for the other members go in an earlier batch, within the budget."""
+    with closing(sqlite3.connect(world.path)) as connection, connection:
+        connection.executemany(
+            "INSERT INTO room_members (room_id, member_id, joined_after, membership_id) VALUES (?, ?, 0, ?)",
+            [(world.room, f"m{number}", f"s{number}") for number in range(348)],  # With two: 350.
+        )
+    svc = _Service(world.path, world.clock)
+    left = []
+    svc.after_write = lambda: left.append(_query(
+        world.path, "SELECT COUNT(*) FROM room_members WHERE room_id = ?", world.room
+    )[0][0])
+    _drain(svc)
+    assert [before - after for before, after in pairwise(left) if before != after] == [100, 250]
+
+
+def test_a_large_trusted_pool_goes_in_batches_too(world, monkeypatch) -> None:
+    """(#834) A large pool goes in batches like the members, and outlives everything a member could read."""
+    with closing(sqlite3.connect(world.path)) as connection, connection:
+        connection.executemany(
+            "INSERT INTO room_trusted_pool (room_id, owner_id, added_at) VALUES (?, ?, '')",
+            [(world.room, f"owner-{number}") for number in range(300)],
+        )
+    monkeypatch.setattr(core, "_PURGE_BATCH_ROWS", 100)
+    svc = _Service(world.path, world.clock)
+    left = []
+
+    def between() -> None:
+        readable = _query(
+            world.path,
+            "SELECT (SELECT COUNT(*) FROM messages WHERE room_id = ?) "
+            "+ (SELECT COUNT(*) FROM tasks WHERE room_id = ?)",
+            world.room, world.room,
+        )[0][0]
+        pool = _query(
+            world.path, "SELECT COUNT(*) FROM room_trusted_pool WHERE room_id = ?", world.room
+        )[0][0]
+        assert not readable or pool
+        left.append(pool)
+
+    svc.after_write = between
+    _drain(svc)
+    assert _purged(world.path, world.room)
+    gone = [before - after for before, after in pairwise(left) if before != after]
+    assert max(gone) <= 100 and len(gone) >= 3
+
+
+def _leave_what_an_earlier_server_left(world: SimpleNamespace, room: str, members: int) -> None:
+    """End the purge of ``room`` as an earlier Server did (#834): sync tables first, members last.
+
+    The triggers filled them again, so the room keeps a roster change and a revision for each
+    member, a change of the room and one of its Board, and the head. All in one change group,
+    as in a Server transaction.
+    """
+    with closing(sqlite3.connect(world.path)) as connection, connection:
+        connection.execute("INSERT INTO room_change_transaction VALUES (1, 'earlier')")
+        connection.executemany(
+            "INSERT INTO room_members (room_id, member_id, joined_after, membership_id) VALUES (?, ?, 0, ?)",
+            [(room, f"m{number}", f"s{number}") for number in range(members)],
+        )
+        for table in core._PURGE_SYNC_TABLES:
+            connection.execute(f"DELETE FROM {table} WHERE room_id = ?", (room,))
+        connection.execute("DELETE FROM room_members WHERE room_id = ?", (room,))
+        connection.execute("UPDATE rooms SET name = '', rules = '', protocol = '' WHERE room_id = ?", (room,))
+        connection.execute("DELETE FROM room_change_transaction")
+
+
+def _sync_rows(path: Path, *room_ids: str) -> int:
+    """What an earlier Server left in purged rooms: the rows of the three sync tables."""
+    return sum(
+        _query(path, f"SELECT COUNT(*) FROM {table} WHERE room_id = ?", room)[0][0]
+        for table in core._PURGE_SYNC_TABLES
+        for room in room_ids
+    )
+
+
+def test_rows_that_an_earlier_server_left_in_a_purged_room_go_in_batches(world, monkeypatch) -> None:
+    """(#834) A Server that starts on such a database removes them a batch at a time, and nothing else."""
+    _drain(_Service(world.path, world.clock))
+    before = _dump(world.path)
+    _leave_what_an_earlier_server_left(world, world.room, members=2_500)
+    assert _sync_rows(world.path, world.room) == 2 * 2_500 + 3
+    monkeypatch.setattr(core, "_PURGE_BATCH_ROWS", 100)
+    svc = _Service(world.path, world.clock)  # The Server that starts on this database.
+    svc.writes.clear()
+    assert svc.sweep_private_rooms()  # It reports more work: other purged rooms may have rows too.
+    assert not svc.sweep_private_rooms()
+    _assert_nothing_left(world, world.room, world.child)
+    assert _dump(world.path) == before
+    batches = [changes for changes, _ in svc.writes if changes]  # Without the lifecycle steps.
+    assert max(batches) == 100 and len(batches) == 51
+
+
+def test_the_search_for_those_rows_is_bounded_and_passes_over_the_tombstones_once(
+    world, monkeypatch
+) -> None:
+    """(#834) A deployment keeps a tombstone for every purged room, so one pass looks at a few only."""
+    _drain(_Service(world.path, world.clock))
+    # Nine more tombstones; the rows are in the fifth of all tombstones by ID. The trigger on
+    # rooms logs a change for each one that is inserted, as for any other room.
+    with closing(sqlite3.connect(world.path)) as connection, connection:
+        columns = [row[1] for row in connection.execute("PRAGMA table_info(rooms)")]
+        others = [column for column in columns if column != "room_id"]
+        for number in range(9):
+            connection.execute(
+                f"INSERT INTO rooms (room_id, {', '.join(others)}) "
+                f"SELECT ?, {', '.join(others)} FROM rooms WHERE room_id = ?",
+                (f"tombstone-{number}", world.room),
+            )
+        for table in core._PURGE_SYNC_TABLES:
+            connection.execute(f"DELETE FROM {table} WHERE room_id LIKE 'tombstone-%'")
+    filled = "tombstone-4"
+    _leave_what_an_earlier_server_left(world, filled, members=1)
+    monkeypatch.setattr(core, "_ROOM_ARCHIVE_BATCH", 4)
+    tombstones = sorted([f"tombstone-{number}" for number in range(9)] + [world.room, world.child])
+    found = tombstones.index(filled) // 4 + 1  # The pass whose four tombstones hold it.
+    statements = []
+
+    svc = _Service(world.path, world.clock)  # The Server that starts on this database.
+    configure = svc._configure
+
+    def trace(connection: sqlite3.Connection) -> None:
+        configure(connection)
+        connection.set_trace_callback(statements.append)
+
+    def searches() -> int:
+        return sum(
+            "purged_at IS NOT NULL AND room_id >" in statement for statement in statements
+        )
+
+    svc._configure = trace
+    svc.writes.clear()
+    for _ in range(found - 1):
+        assert not svc.sweep_private_rooms()
+    assert len(svc.writes) == found - 1  # Only the lifecycle step of each pass.
+    assert svc.sweep_private_rooms() and _sync_rows(world.path, filled) == 0
+    for _ in range(len(tombstones) // 4 + 2):  # Enough passes to reach the last tombstone.
+        assert not svc.sweep_private_rooms()
+    looked = searches()
+    for _ in range(3):
+        assert not svc.sweep_private_rooms()
+    assert searches() == looked  # Every tombstone was seen once: the search is over.
+
+
+def test_a_crash_during_the_clean_up_changes_nothing_and_it_resumes(world, monkeypatch) -> None:
+    """(#834) A restart begins the search again, and every batch that was committed is final."""
+    _drain(_Service(world.path, world.clock))
+    before = _dump(world.path)
+    _leave_what_an_earlier_server_left(world, world.room, members=250)
+    monkeypatch.setattr(core, "_PURGE_BATCH_ROWS", 100)
+
+    def without_sync(dump: dict[str, list]) -> dict[str, list]:
+        return {table: rows for table, rows in dump.items() if table not in core._PURGE_SYNC_TABLES}
+
+    kept = without_sync(before)
+    left = []
+    for _ in range(10):
+        if not _sync_rows(world.path, world.room):
+            break
+        assert without_sync(_dump(world.path)) == kept  # Nothing else changed in between.
+        svc = _Service(world.path, world.clock)  # The restart after the crash.
+        writes = []
+
+        def stop(writes=writes) -> None:
+            writes.append(True)
+            if len(writes) == 2:
+                raise _Crash
+
+        svc.after_write = stop
+        with pytest.raises(_Crash):
+            svc.sweep_private_rooms()
+        left.append(_sync_rows(world.path, world.room))
+    assert left == [403, 303, 203, 103, 3, 0]  # One batch of at most 100 rows between two crashes.
+    assert _dump(world.path) == before
+
+
+def test_a_purged_room_whose_rows_do_not_go_does_not_hold_up_the_others(world, caplog) -> None:
+    """(#834) Like a due room that fails: it is logged, it is tried after the healthy rooms, and it is found again."""
+    svc = _Service(world.path, world.clock)
+    _drain(svc)
+    _leave_what_an_earlier_server_left(world, world.room, members=1)
+    due = _create_private_room(svc, world.lead, "Due")
+    failing = _create_private_room(svc, world.lead, "Failing")
+    for room in (due, failing):
+        svc.archive_room(world.lead, room)
+    with svc._transaction(write=True) as connection:
+        connection.execute(
+            "UPDATE rooms SET production_expires_us = 1 WHERE room_id IN (?, ?)", (due, failing)
+        )
+        connection.execute(
+            "CREATE TRIGGER stuck BEFORE DELETE ON room_changes WHEN OLD.room_id IN "
+            f"('{world.room}', '{failing}') BEGIN SELECT RAISE(ABORT, 'stuck'); END"
+        )
+    svc = _Service(world.path, world.clock)  # A Server that starts on this database.
+    svc.sweep_private_rooms()
+    assert _purged(world.path, due) and _sync_rows(world.path, world.room) == 5
+    assert not _purged(world.path, failing)
+    caplog.clear()
+    # Only failed rooms are left: wait for the next tick instead of trying again at once.
+    assert not svc.sweep_private_rooms()
+
+    def failures() -> list[str]:
+        return [
+            record.args[0] for record in caplog.records
+            if record.getMessage().startswith("Failed to purge expired private room")
+        ]
+
+    assert failures() == [failing, world.room]  # A due room that failed is still tried first.
+    with svc._transaction(write=True) as connection:
+        connection.execute("DROP TRIGGER stuck")
+    svc.sweep_private_rooms()
+    _assert_nothing_left(world, world.room, world.child, due, failing)
+
+
 def test_a_crash_at_every_batch_boundary_resumes_and_changes_nothing(world, tmp_path, monkeypatch) -> None:
     _add_room_rows(world, messages=25, deliveries=0)
     deadline = _query(world.path, "SELECT production_expires_us FROM rooms WHERE room_id = ?", world.room)

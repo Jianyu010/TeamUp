@@ -334,18 +334,23 @@ _PURGE_ROOM_TABLES = (
     "liveness_alert_marks", "liveness_alerts", "liveness_memberships",
     "room_shares", "room_share_fences", "room_share_owner_fences",
     "room_invitations", "room_invitation_requests", "room_pool_proposals",
+    "room_trusted_pool",
     "room_departures", "retired_room_access", "operator_grants", "room_log",
     "room_membership_revisions",  # One row for everybody who ever joined.
     "room_visible_to_decisions",
 )
 # Removed together with the tombstone: what decides who belongs to the room.
+# The members go first: their triggers write to the sync tables.
 _PURGE_FINAL_TABLES = (
-    "room_trusted_pool", "room_leadership", "room_changes", "room_change_heads",
-    "room_membership_revisions", "room_members", "room_visible_to", "room_visible_to_fences",
+    "room_members", "room_leadership", "room_visible_to", "room_visible_to_fences",
 )
+# The triggers fill these again for each of the last members and for the update of the room,
+# so the last transaction empties them after both (#834).
+_PURGE_SYNC_TABLES = ("room_changes", "room_change_heads", "room_membership_revisions")
 # Primary keys of the purged tables that have no rowid.
 _PURGE_KEYS = {
     "room_changes": "room_id, position, collection, entity_id",
+    "room_change_heads": "room_id",
     "room_membership_revisions": "room_id, member_id",
     "room_visible_to_decisions": "digest",
     "retired_room_access": "member_id, room_id",
@@ -2764,6 +2769,10 @@ class Collaboration:
         self._delete_indexes_retry_at = 0.0
         # Rooms whose last purge batch failed, the longest-waiting first.
         self._failed_purges: dict[str, None] = {}
+        # The search for rows that an earlier Server left in purged rooms (#834): the last
+        # tombstone it has passed and whether it has seen the last one.
+        self._purged_rows_after = ""
+        self._purged_rows_checked = False
         # A leader online but unwakeable in a room this long loses leadership (leadership.md).
         self._deaf_grace_micros = (leadership_deaf_grace or _LEADER_DEAF_GRACE_SECONDS) * 1_000_000
         self._room_log_cursor = ""
@@ -10910,24 +10919,19 @@ class Collaboration:
         steps back between the list of due rooms and a batch made the batch report a room
         complete that it had left in place (#835).
         The order and the guarantees are in room-archive.md#purge-in-bounded-batches-824.
+        A room that an earlier Server purged keeps only what its triggers wrote after that;
+        a batch removes that too (#834).
         """
         room = connection.execute(
             """
-            SELECT 1 FROM rooms
+            SELECT purged_at FROM rooms
             WHERE room_id = ? AND visibility = 'private' AND archived_at IS NOT NULL
-                AND purged_at IS NULL AND production_expires_us <= ?
+                AND (purged_at IS NOT NULL OR production_expires_us <= ?)
             """,
             (room_id, _utc_micros(now_dt)),
         ).fetchone()
         if room is None:
             return True
-        # A negative deadline has passed whatever the clock says, so nothing can revive
-        # or reopen the room once its first batch is committed.
-        connection.execute(
-            "UPDATE rooms SET production_expires_us = -production_expires_us "
-            "WHERE room_id = ? AND production_expires_us > 0",
-            (room_id,),
-        )
         left = _PURGE_BATCH_ROWS
 
         def _drain(table: str, condition: str, *values: str, skip: int = 0) -> None:
@@ -10959,6 +10963,20 @@ class Collaboration:
                     _drain(dependent, f"{column} IN (SELECT value FROM json_each(?))", selected)
                 _drain(table, f"{key} IN (SELECT value FROM json_each(?))", json.dumps(owners[:left]))
 
+        if room["purged_at"] is not None:
+            # An earlier Server emptied the sync tables before the last members went, so its
+            # triggers filled them again. Nothing else can be left of a purged room (#834).
+            for table in _PURGE_SYNC_TABLES:
+                _drain(table, "room_id = ?", room_id)
+            return left > 0
+        # A negative deadline has passed whatever the clock says, so nothing can revive
+        # or reopen the room once its first batch is committed.
+        connection.execute(
+            "UPDATE rooms SET production_expires_us = -production_expires_us "
+            "WHERE room_id = ? AND production_expires_us > 0",
+            (room_id,),
+        )
+
         # The sync triggers log a change for each removed message and task, so this also
         # removes what the previous batch logged. The last batch clears its own below.
         _drain("room_changes", "room_id = ?", room_id)
@@ -10977,8 +10995,11 @@ class Collaboration:
                 "SELECT member_id FROM members WHERE owner_id IN (SELECT value FROM json_each(?)))",
                 room_id, json.dumps(self._closed_notice_accounts(connection, room_id)),
             )
+        before = left
         _drain("room_members", "room_id = ?", room_id, skip=_PURGE_FINAL_MEMBERS)
-        if left <= 0:
+        # Members that went here made their triggers write to the sync tables. The next batch
+        # removes those rows within its budget, so the last transaction has only the last members.
+        if left <= 0 or left < before:
             return False
         for table in _PURGE_FINAL_TABLES:
             connection.execute(f"DELETE FROM {table} WHERE room_id = ?", (room_id,))
@@ -10993,6 +11014,10 @@ class Collaboration:
             """,
             (_rfc3339(now_dt), room_id),
         )
+        # The triggers wrote a roster change and a revision for each of the last members,
+        # and a change for this update of the room, so the sync tables are emptied after both.
+        for table in _PURGE_SYNC_TABLES:
+            connection.execute(f"DELETE FROM {table} WHERE room_id = ?", (room_id,))
         return True
 
     @staticmethod
@@ -11022,6 +11047,34 @@ class Collaboration:
             if row["room_id"] not in ordered:
                 place(row["room_id"])
         return list(ordered)
+
+    def _purged_room_with_rows(self, connection: sqlite3.Connection) -> str | None:
+        """The first room, by ID, that is purged and still has rows in the sync tables (#834).
+
+        An earlier Server emptied those tables before it deleted the last members, so its
+        triggers filled them again. The search passes over the tombstones ``_ROOM_ARCHIVE_BATCH``
+        at a time, once per Server run. It returns a room that has rows before it goes past it,
+        so a room that failed or ran out of batches is found again.
+        """
+        if self._purged_rows_checked:
+            return None
+        purged = connection.execute(
+            "SELECT room_id FROM rooms WHERE purged_at IS NOT NULL AND room_id > ? "
+            "ORDER BY room_id LIMIT ?",
+            (self._purged_rows_after, _ROOM_ARCHIVE_BATCH),
+        ).fetchall()
+        for row in purged:
+            for table in _PURGE_SYNC_TABLES:
+                if connection.execute(
+                    f"SELECT 1 FROM {table} WHERE room_id = ?", (row["room_id"],)
+                ).fetchone():
+                    return row["room_id"]
+        if len(purged) < _ROOM_ARCHIVE_BATCH:
+            # No purge of this Server leaves rows behind, so one look at every tombstone is enough.
+            self._purged_rows_checked = True
+        else:
+            self._purged_rows_after = purged[-1]["room_id"]
+        return None
 
     def _ensure_delete_indexes(self) -> bool:
         """Add the missing indexes to an existing database; return whether all of them exist (#824).
@@ -11089,8 +11142,11 @@ class Collaboration:
         now_dt = self._now_datetime()
         with self._transaction() as connection:
             due = self._expired_private_rooms(connection, _utc_micros(now_dt))
-        self._failed_purges = {room: None for room in list(self._failed_purges) if room in due}
-        healthy = [room for room in due if room not in self._failed_purges]
+            # Rows that an earlier Server left in a purged room go after the rooms that are due.
+            leftover = self._purged_room_with_rows(connection)
+        rooms = due if leftover is None else [*due, leftover]
+        self._failed_purges = {room: None for room in list(self._failed_purges) if room in rooms}
+        healthy = [room for room in rooms if room not in self._failed_purges]
         queue = deque([*healthy, *self._failed_purges])
         stop_at = monotonic() + _PURGE_PASS_SECONDS
         for _ in range(_PURGE_PASS_BATCHES):
@@ -11116,7 +11172,10 @@ class Collaboration:
             # The write lock is not fair: leave it free long enough for a waiting writer.
             shortest, longest = _PURGE_PAUSE_SECONDS
             sleep(min(max(monotonic() - started, shortest), longest))
-        return any(room not in self._failed_purges for room in queue)
+        # More purged rooms may stand behind the one whose rows are gone now.
+        return (leftover is not None and leftover not in self._failed_purges) or any(
+            room not in self._failed_purges for room in queue
+        )
 
     def sweep_private_rooms(self) -> bool:
         """Evaluate private-room leadership grace deadlines and purge expired production copies (#291, #315, #317)."""
