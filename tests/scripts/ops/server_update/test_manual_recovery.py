@@ -1954,6 +1954,8 @@ def test_what_is_written_right_before_a_change_is_kept(every_case, monkeypatch):
         assert _records(site.live) == ["before"]
         assert not taken.exists() and not site.guard.exists()
         assert (site.directory / "set-aside-1").exists()
+        if what != "publish" and not stop:
+            assert f"and kept: {site.directory / 'set-aside-1'}" in output
         if what == "sidecar":
             left = site.directory / "set-aside-1" / "database.sqlite3-wal"
             assert f"beside them: {left}" in output and "Not finished: check" in output
@@ -1965,6 +1967,48 @@ def test_what_is_written_right_before_a_change_is_kept(every_case, monkeypatch):
         check, count=66, by=("worker", "command"), what=("sidecar", "main", "publish"),
         stop=range(11),
     )
+
+
+def test_another_main_file_while_a_set_is_moved_does_not_join_it(
+    every_case, monkeypatch, failed_look
+):
+    """It takes the live name right before the main file moves, or while sidecars without one do."""
+
+    def check(folder, how):
+        site = Site(folder)
+        _fail_the_recovery(site, monkeypatch, failed_look, "replaced")
+        site.close()
+        wal = Path(f"{site.live}-wal")
+        wal.write_bytes(FOREIGN_JOURNAL)
+        if how == "without a main file":
+            site.live.unlink()
+        other = folder / "other.db"
+        with closing(sqlite3.connect(other)) as connection, connection:
+            connection.execute("CREATE TABLE records (value)")
+            connection.executemany("INSERT INTO records VALUES (?)", [("late",)] * 40)
+        functions = {name: getattr(os, name) for name in ("rename", "replace")}
+
+        def patched(real):
+            def change(source, target):
+                if source == (site.live if how == "swapped" else wal) and other.exists():
+                    functions["replace"](other, site.live)
+                real(source, target)
+
+            return change
+
+        with monkeypatch.context() as patch:
+            for name, function in functions.items():
+                patch.setattr(os, name, patched(function))
+            with pytest.raises(ValueError, match="is writing to the live database"):
+                site.recover()
+        output = site.recover()
+        assert _records(site.live) == ["before"]
+        aside = site.directory / "set-aside-1" / "database.sqlite3-wal"
+        assert aside.read_bytes() == FOREIGN_JOURNAL
+        assert f"beside them: {aside}" in output, "taken for the sidecar of the other main file"
+        assert ["late"] * 40 in site.sets().values()
+
+    every_case(check, count=2, how=("swapped", "without a main file"))
 
 
 def test_what_a_main_file_says_about_its_sidecar(every_case):
