@@ -90,8 +90,6 @@ BROWSER_OBSERVER = """() => {
   window.roomPressure = {
     beginHistory: () => {lastAction = null;},
     history: () => ({lastAction, current: historyState()}),
-    settledHistory: () => new Promise(resolve => requestAnimationFrame(() =>
-      requestAnimationFrame(() => resolve({lastAction, current: historyState()})))),
     start: () => {watch = true;},
     stop: () => {watch = false;},
     startPresenceSample: () => dead.clear(),
@@ -302,38 +300,59 @@ def _scroll_to_older(page):
     """Scroll to the oldest loaded message the way a person does.
 
     A pane at the bottom follows new messages. Chromium scrolls before the page
-    knows about it, so messages rendered in that frame first move the bottom
+    knows about it, so messages rendered in that moment first move the bottom
     down and the gesture then ends short of the top by their height. A person
     scrolls on. This can happen only once: away from the bottom the pane no
     longer follows, so the next gesture has to reach the top. At the top there
     is no further gesture, and the Console has to load by itself.
+
+    The page can receive the wheel before the pane moves, so each gesture is
+    judged by where the pane went, never by time. The caller holds the older
+    response, so a request that was sent stays pending here.
     """
 
-    def gesture():
-        page.evaluate("window.roomPressure.beginHistory()")
+    def view():
+        return page.evaluate("window.roomPressure.history()")["current"]
+
+    def arrived(current):
+        return current["pending"] or current["top"] <= 8
+
+    def gesture(done):
         page.mouse.wheel(0, -1000000)
-        page.wait_for_function("window.roomPressure.history().lastAction !== null")
-        return page.evaluate("window.roomPressure.settledHistory()")["current"]
+        seen = []
+
+        def finished():
+            seen.append(view())
+            return done(seen[-1])
+
+        try:
+            _browser_until(page, finished, timeout=8, message="")
+        except _stack.WaitTimeout:
+            raise AssertionError(
+                f"The scroll to older messages did not take effect: {before} to {seen[-1]}"
+            ) from None
+        return seen[-1]
 
     page.locator("#chat-scroll").hover()
-    before = page.evaluate("window.roomPressure.history()")["current"]
-    after = gesture()
-    if after["pending"] or after["top"] <= 8:
+    before = view()
+    follows = before["below"] < FOLLOWS_BELOW
+    after = gesture(
+        lambda current: (
+            arrived(current) or (follows and current["below"] >= FOLLOWS_BELOW)
+        )
+    )
+    if arrived(after):
         return
-    assert before["below"] < FOLLOWS_BELOW, (
-        f"A scroll away from the bottom missed the top: {before} to {after}"
-    )
-    assert after["below"] >= FOLLOWS_BELOW, (
-        f"New messages pulled the view back to the bottom: {before} to {after}"
-    )
+    # The gesture moved the pane by at least before["top"], from the new bottom.
     added = after["top"] + after["below"] - before["top"] - before["below"]
-    assert after["top"] <= added + 2, (
+    assert after["top"] <= added + before["below"] + 2, (
         f"New messages do not explain why the scroll missed the top: {before} to {after}"
     )
-    after = gesture()
-    assert after["pending"] or after["top"] <= 8, (
-        f"The view moved back while scrolling to older messages: {before} to {after}"
+    current = view()
+    assert abs(current["top"] - after["top"]) <= 2, (
+        f"The view moved after the scroll to older messages: {after} to {current}"
     )
+    gesture(arrived)
 
 
 def _read_older(page, bridge, room, *, scroll):
