@@ -346,6 +346,36 @@ def test_cleanup_has_one_audited_importer_and_only_stdlib_dependencies(tmp_path,
     }
 
 
+def test_the_stall_log_loader_has_one_audited_importer(tmp_path, monkeypatch):
+    from . import run_matrix
+
+    folder = tmp_path / "tests/contract/backend_parity"
+    folder.mkdir(parents=True)
+    integration = tmp_path / "tests/integration"
+    integration.mkdir()
+    scenarios = tmp_path / "tests/scenarios"
+    scenarios.mkdir()
+    loop = "tests.integration.test_loop"
+    assert loop in run_matrix.HARNESS_MODULES
+    loader = "importlib.util"
+    assert loader not in run_matrix.ALLOWED_IMPORTS
+    monkeypatch.setattr(run_matrix, "HERE", folder)
+    modules = (loop, "tests.integration.test_wake", "tests.scenarios._stack")
+    monkeypatch.setattr(run_matrix, "HARNESS_MODULES", modules)
+    (integration / "test_loop.py").write_text(f"import {loader}")
+    (integration / "test_wake.py").write_text("import asyncio")
+    (scenarios / "_stack.py").write_text("import asyncio")
+    assert not audit_sources()
+    (integration / "test_loop.py").write_text(f"import {loader}\nimport importlib")
+    (integration / "test_wake.py").write_text(f"from {loader} import spec_from_file_location")
+    (scenarios / "_stack.py").write_text(f"import {loader}")
+    assert audit_sources() == {
+        "test_loop.py unapproved import importlib",
+        f"test_wake.py unapproved import {loader}",
+        f"_stack.py unapproved import {loader}",
+    }
+
+
 @pytest.mark.parametrize("skip_setup", [False, True])
 def test_release_gate_rejects_skipped_setup(monkeypatch, skip_setup):
     from . import run_matrix
