@@ -99,6 +99,7 @@ def write_between_steps(monkeypatch, source: Path, commits: int) -> list[int]:
 def large_source(tmp_path: Path, journal_mode: str) -> Path:
     source = tmp_path / "live.db"
     with closing(sqlite3.connect(source)) as writer, writer:
+        writer.execute("PRAGMA page_size = 4096")  # The number of steps depends on it.
         writer.execute(f"PRAGMA journal_mode = {journal_mode}")
         writer.execute("CREATE TABLE messages (body BLOB)")
         writer.executemany("INSERT INTO messages VALUES (zeroblob(?))", [(1024 * 1024,)] * 8)

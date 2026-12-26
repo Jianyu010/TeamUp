@@ -69,7 +69,7 @@ def copy_database(source: Path, snapshot: Path, timeout_seconds: float) -> None:
                 # SQLite starts the copy over at every commit of another connection, unless
                 # the source is held at one moment. In WAL mode that blocks no writer.
                 live.execute("BEGIN")
-                live.execute("SELECT 1 FROM sqlite_schema").fetchone()
+                live.execute("SELECT 1 FROM sqlite_master").fetchone()
             live.backup(copy, pages=256, progress=check_deadline, sleep=0.05)
         if expired():
             raise TimeoutError("SQLite snapshot deadline exceeded")
