@@ -97,7 +97,7 @@ Change the option of the service only between updates.
 - Another `*_to_check` field: read the backup contract of the release that wrote it.
 - `earlier_result_lost: true`: a replay in a used database was stopped before its result was kept, so the lists can be incomplete. Check the members of every room.
 
-**What is not covered.** Password changes and offline `accounts` commands are not in the ledger, so a rollback undoes them ([#822](https://github.com/Jianyu010/TeamUp/issues/822)). If the worker was killed right after it started the new release, and that release ended by itself before the worker ran again, only the service definition tells what it ran with. The journal says so if that gives no answer.
+**What is not covered.** Password changes, revoked grants and some other decisions are not in the ledger, so a rollback undoes them; [What a restore undoes](server-backup.md#what-a-restore-undoes-821) lists them and how to repeat them. Of the offline `accounts` commands, only `disable` with `--ledger` is recorded ([#822](https://github.com/Jianyu010/TeamUp/issues/822)). If the worker was killed right after it started the new release, and that release ended by itself before the worker ran again, only the service definition tells what it ran with. The journal says so if that gives no answer.
 
 **A candidate that never went live.** If the switch did not happen, the live database is not replaced and holds every decision, so there is no replay. After the switch there is always one, also when the candidate did not start.
 
