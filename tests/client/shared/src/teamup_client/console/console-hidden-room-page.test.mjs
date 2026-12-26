@@ -484,6 +484,21 @@ for (const [answer, expected] of [
   assert.match(page.get("visible-to-status").textContent, expected);
 });
 
+test("a revoke keeps its answer when a room read is refused meanwhile", async (t) => {
+  const page = await openConsole(t);
+  page.server.lists = {state: "ready", can_grant: true, accounts: [
+    {username: "alex", source: "creator", fenced: false}, {username: "dana", source: "grant", fenced: false}]};
+  await page.open(HIDDEN, "visible-to");
+  const labelled = (element) => (element.ariaLabel ?? element.getAttribute?.("aria-label"))?.startsWith("Remove dana") ? element :
+    (element.children ?? []).map(labelled).find(Boolean);
+  const remove = () => labelled(page.get("visible-to-list")).fire("click");
+  await remove();
+  const write = await refuseChatDuring(page, "/api/room-visible-to/revoke", remove);  // Asked once more.
+  write.answer({state: "ready"});
+  await settle();
+  assert.match(page.get("visible-to-status").textContent, /dana can no longer see this room/);
+});
+
 test("a creation keeps its answer when a room read is refused meanwhile", async (t) => {
   const page = await openConsole(t);
   await page.open(HIDDEN);
