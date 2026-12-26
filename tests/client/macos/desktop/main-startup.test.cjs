@@ -85,6 +85,7 @@ test("packaged Console opens with a failed launcher and can retry without losing
   const fakeRequire = (id) => ({
     electron,
     "./settings.cjs": localRequire("../../shared/desktop/settings.cjs"),
+    "./startup.cjs": localRequire("../../shared/desktop/startup.cjs"),
     "./package.json": {teamupVersion: "0.3.0"},
     "node:perf_hooks": {performance: {now: () => now}},
     "node:child_process": {
@@ -180,6 +181,7 @@ test("only closing and reopening the window retries a blocked Keychain lookup", 
       launches++; done(null, {stdout: "synthetic"});
     }},
     "./settings.cjs": {createSettings: async () => ({config: "/fixture/profile"})},
+    "./startup.cjs": load("../../shared/desktop/startup.cjs"),
     "./console-protocol.cjs": protocol,
     "./console-login.cjs": login.exports,
     "./keychain.cjs": {createKeychain: () => ({get: async () => {

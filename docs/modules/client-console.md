@@ -48,6 +48,52 @@ The [macOS Client package](macos-client-package.md) ships the matching Client ru
 
 The packaged Console stays open if the local launcher cannot establish a Client endpoint. A rejected launch returns HTTP 503 `client_startup_failed` on the macOS bridge's `GET /api/workspace` route. The Console shows a local startup message with **Try again**. It repeats the launch by itself three times, 5 seconds apart, and then every 60 seconds while its window is visible, so that a profile whose SSH forward comes up later is still picked up. It also tries again when the window gets the focus or the person chooses **Try again**. Three quick repeats are available again after a launch succeeded, after the setup screen was shown, and when the person asks after they were used up. On macOS and Windows (WSL2) a failed launch answers every request of the following second, so that the requests of one attempt start the launcher once. The message names what a person can do: stop a Client that was started in a terminal, check the profile file, any SSH connection the profile uses and the Client installation, or add another connection in Settings. A successful Client response clears the message and resumes the established Workspace or sign-in flow. The desktop release check remains available during Client startup recovery, including for a legacy enrollment-key profile with an unavailable Server.
 
+#### Why the Client could not start (#858)
+
+**Use case.** The launcher knows why it could not start the Client, and the
+person who can correct it reads only the window. **Provider:** the two desktop
+launchers (`launch.py` of each platform and the WSL bridge `launch-wsl.py`).
+**Callers:** the main processes of TeamUp.app and of the Windows (WSL2) app,
+through the shared desktop module `client/shared/desktop/startup.cjs`.
+
+A launcher reports the reason as its exit status, from this closed set:
+
+| Exit status | Reason | When |
+| --- | --- | --- |
+| 81 | `socket_path_too_long` | The profile's `socket_path` does not fit the system's limit for a Unix socket, by the same [rule as the Client](mcp-client-v1.md#socket-path-length). |
+| 82 | `home_unknown` | A path given to the launcher starts with `~` and names no home directory. In WSL also when the runtime is missing and its path starts with `~`, but that home does not exist or is only `/`. This includes the desktop's own defaults for a WSL user without a home directory. A missing home that only the profile or the state directory needs is not refused, because the launcher can create it. |
+| 83 | `runtime_missing` | The Client runtime that the desktop uses is not there or cannot be run. |
+| 1 | none | Every other refusal. |
+
+- The window shows a fixed text that the host keeps for the reason, in place of
+  the general startup message. It names only steps that work: a profile stores
+  its socket paths as absolute paths, so moving the Client does not shorten them,
+  and a managed SSH profile has `server_socket` beside `socket_path`. **Try again** and the repeats stay as they are.
+- Launcher output is never shown, neither standard output nor standard error: it
+  can hold paths, user names and other private details, and WSL can deliver it in
+  another encoding. The message on standard error and the Client log stay as they
+  were, for a person who runs the launcher or reads the log.
+- Everything else falls back to the general message: any other exit status, a
+  launcher that prints nothing or too much, does not end in time or is killed, a
+  missing WSL or a missing Python 3 inside WSL. On macOS the host itself reports
+  `runtime_missing` when the runtime's Python cannot be found, because no
+  launcher runs then.
+- The host changes only the text of the status element (`role="status"`) inside
+  `#client-startup` of its own bundled page, as text and never as markup. That
+  element is the page's published place for it; the page decides when it is
+  visible. The reason of a launch that has been replaced is ignored. A later
+  failure without a reason brings the general message back. Routes and their
+  answers do not change.
+
+**Compatibility.** Each app bundles its launcher, page and host together. An older
+launcher exits with status 1 and so gives the general message; an older host
+treats the new statuses as a failed launch and gives the general message too.
+
+The launchers connect to the Client socket through `socket_path` as the profile
+writes it, like the Client. They still refuse a socket that is not the current
+user's own private socket, and still resolve the directory to find their private
+state for the profile.
+
 ### Desktop Client updates on macOS
 
 The packaged TeamUp app checks for macOS Client releases when its Console opens and every 15 minutes while the window remains open. This check works before sign-in and when the TeamUp Server is unavailable. The selected channel is a preference for the current macOS user on this Mac. **Stable** is the default and shows eligible final releases. **Preview** also considers published development builds and offers whichever eligible release is newest. Closing the update dialog leaves the **NEW** badge visible while an update is eligible.
@@ -78,7 +124,7 @@ On Windows x64 the Electron window runs on Windows and the Client runs in WSL2. 
 
 The launcher calls `wsl.exe` with argument arrays, translates its bundled Python launcher paths with `wslpath`, and uses the selected distribution's Python 3 to enter the installed Client runtime. It uses the configured profile, private Client socket, launcher metadata and published loopback console API. The launcher reuses both pending sign-in and active sessions. Closing the Windows window leaves the Client running. The launch credential stays in the main process and never appears in a renderer URL or environment variable.
 
-Windows defaults are WSL paths: `~/.config/teamup/client.json`, `~/.local/share/teamup/clients/current/.venv/bin`, and `~/.local/state/teamup/launcher`. `TEAMUP_DESKTOP_CONFIG`, `TEAMUP_DESKTOP_RUNTIME`, and `TEAMUP_DESKTOP_STATE_DIR` override those paths inside WSL. Optional `TEAMUP_DESKTOP_WSL_DISTRO` selects an installed distribution; otherwise the user's default distribution is used. Missing WSL, Python, runtime, or an unmanaged existing Client produces a startup error. An absent selected profile is not an error: the launcher reports the [setup state](#setup-state) and the window shows the first-run connection screen. This Windows adapter does not add Server, IPC or authorization operations. WSL's localhost forwarding must make the Client's IPv4 loopback listener reachable from Windows.
+Windows defaults are WSL paths: `~/.config/teamup/client.json`, `~/.local/share/teamup/clients/current/.venv/bin`, and `~/.local/state/teamup/launcher`. `TEAMUP_DESKTOP_CONFIG`, `TEAMUP_DESKTOP_RUNTIME`, and `TEAMUP_DESKTOP_STATE_DIR` override those paths inside WSL. Optional `TEAMUP_DESKTOP_WSL_DISTRO` selects an installed distribution; otherwise the user's default distribution is used. Missing WSL, Python, runtime, or an unmanaged existing Client produces a startup error. The window [names the reason](#why-the-client-could-not-start-858) where the launcher reports one. An absent selected profile is not an error: the launcher reports the [setup state](#setup-state) and the window shows the first-run connection screen. This Windows adapter does not add Server, IPC or authorization operations. WSL's localhost forwarding must make the Client's IPv4 loopback listener reachable from Windows.
 
 The Windows portable package includes `Install-TeamUp.ps1` for a per-user desktop
 installation or upgrade. It stages the package, replaces only the selected TeamUp
