@@ -31,6 +31,8 @@ PRESENCE_INTERVAL = 15
 REACHABILITY_RENEWAL_SPACING = 1
 MEMBER_REJECTION_RETRY_SECONDS = 5
 MEMBER_REJECTION_MAX_RETRY_SECONDS = 60
+# What a store or a saved file that cannot be used raises while a hidden room is forgotten.
+_FORGET_FAILURES = (LocalError, OSError, KeyError, TypeError, ValueError, sqlite3.Error)
 MEMBER_REJECTIONS = frozenset({"not_registered", "unauthorized", "member_identity_changed"})
 
 
@@ -569,7 +571,7 @@ class Coordinator:
             try:
                 if not await self._forget_unseen_rooms(session, request):
                     return
-            except (ClientError, LocalError, KeyError, TypeError, ValueError, OSError, sqlite3.Error):
+            except (ClientError, *_FORGET_FAILURES):
                 pass  # Nothing is deleted on doubt; the next check asks again.
             with suppress(TimeoutError):
                 await asyncio.wait_for(wake.wait(), timeout=_hidden_rooms.CHECK_INTERVAL)
@@ -599,7 +601,8 @@ class Coordinator:
         for room_id in sorted((hidden | notices.unplaced_rooms(scope)) - joined):
             room = await _hidden_rooms.look_up(get, room_id)
             if room is None and room_id in hidden:
-                self._forget_room(session, room_id)
+                with suppress(*_FORGET_FAILURES):  # Its mark stays for the next check.
+                    self._forget_room(session, room_id)
             elif room is not None and _hidden_rooms.hidden_ids([room]):
                 notices.remember_hidden_rooms(scope, {room_id})
             else:
@@ -656,16 +659,24 @@ class Coordinator:
         live = self._live_sessions()
         scopes = {session.scope for session in live}
         watched = {session.owner_id for session in live} - {None}
+        failed = False
         try:
             remembered = set().union(*map(self._notices.hidden_rooms, scopes))
-            for owner in self._notices.hidden_room_owners() - watched:
-                for room_id, ended in self._notices.ended_hidden_rooms(scopes, owner).items():
-                    if room_id in remembered:
-                        continue
-                    self._forget_saved_room(room_id)
-                    for scope, _member_id in ended:
-                        self._notices.forget_idle_room_kind(scope, room_id)
-        except (LocalError, OSError, ValueError, sqlite3.Error):
+            unwatched = [
+                (room_id, ended) for owner in self._notices.hidden_room_owners() - watched
+                for room_id, ended in self._notices.ended_hidden_rooms(scopes, owner).items()
+                if room_id not in remembered
+            ]
+        except _FORGET_FAILURES:
+            unwatched, failed = [], True
+        for room_id, ended in unwatched:
+            try:
+                self._forget_saved_room(room_id)
+                for scope, _member_id in ended:
+                    self._notices.forget_idle_room_kind(scope, room_id)
+            except _FORGET_FAILURES:
+                failed = True  # Its mark stays, and the other rooms still go.
+        if failed:
             logging.getLogger(__name__).warning("The saved Console Workspace could not be cleaned; the next start tries again")
 
     async def _check_retirement(self, session):

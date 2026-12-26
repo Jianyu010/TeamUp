@@ -532,6 +532,12 @@ class NoticeStore:
         if source_scope == target_scope:
             return
         with self._db:
+            # A hidden room stays hidden, also when the target scope knew it as another kind.
+            self._db.execute(
+                "UPDATE room_kinds SET hidden = 1 WHERE binding_scope = ? AND room_id IN"
+                " (SELECT room_id FROM room_kinds WHERE binding_scope = ? AND hidden = 1)",
+                (target_scope, source_scope),
+            )
             for table in (
                 "notices",
                 "dm_notices",

@@ -269,12 +269,14 @@ export function roomVisibleTo({get, node, request, subject, nativeShell, availab
   let suggested = false;
   let trustedNames = null;  // Read only while a fence is shown; null means unknown.
   let drawn = null;
+  let shown = 0;  // The reading whose list is shown.
+  let report = null;  // What to say about a change once a list that was read after it is shown.
   const key = (value) => value && [value.room.id, value.session, value.member].join("\n");
   const live = () => scope !== null && key(subject()) === key(scope);
 
   function reset() {
     epoch++;
-    scope = data = confirming = drawn = trustedNames = null;
+    scope = data = confirming = drawn = trustedNames = report = null;
     busy = paused = suggested = false;
     username.value = status.textContent = intro.textContent = hint.textContent = "";
     list.replaceChildren();
@@ -383,11 +385,7 @@ export function roomVisibleTo({get, node, request, subject, nativeShell, availab
     } catch {}
     return result ?? {state: "unavailable"};
   }
-  let reading;
-  function refreshList() {
-    return reading = readList();
-  }
-  async function readList() {
+  async function refreshList() {
     const now = subject();
     if (!now) return reset();
     if (key(now) !== key(scope)) reset();
@@ -414,6 +412,8 @@ export function roomVisibleTo({get, node, request, subject, nativeShell, availab
     if (!data.accounts.some((item) => item.username === confirming)) confirming = null;
     if (first) status.textContent = "";
     render();
+    shown = started;
+    report?.();
     if (!manageable() || suggested) return;
     suggested = true;
     let team;
@@ -434,6 +434,7 @@ export function roomVisibleTo({get, node, request, subject, nativeShell, availab
     const current = scope;
     busy = true;
     const ticket = ++epoch;
+    report = null;
     render();
     status.textContent = action === "grant" ? "Letting " + name + " see this room…" : "Removing " + name + "…";
     let result;
@@ -445,17 +446,24 @@ export function roomVisibleTo({get, node, request, subject, nativeShell, availab
     const done = result?.state === "ready";
     if (done && action === "grant") username.value = "";
     // The Server's list is read again in every case: an unconfirmed change may have happened.
-    refreshList();
-    // A Workspace refresh can read the list once more meanwhile. Only the last reading is shown.
-    for (let last; last !== reading;) await (last = reading);
-    if (key(scope) !== key(current) || !data) return;
+    await refreshList();
+    if (busy || key(scope) !== key(current) || !data) return;
     render();
-    status.textContent = done
-      ? action === "revoke" ? name + " can no longer see this room."
-        : !free(name) ? "TeamUp could not confirm that " + name + " can join. Check the list before trying again."
-        : known ? name + " can see this room. Its members can join again, here and in the open child rooms."
-          : name + " can now see this room."
-      : refusalReason(result) ?? refusals[result?.state] ?? unconfirmed + "Check the list before trying again.";
+    if (!done) {
+      status.textContent = refusalReason(result) ?? refusals[result?.state]
+        ?? unconfirmed + "Check the list before trying again.";
+    } else {
+      report = () => {
+        report = null;
+        status.textContent = action === "revoke" ? name + " can no longer see this room."
+          : !free(name) ? "TeamUp could not confirm that " + name + " can join. Check the list before trying again."
+          : known ? name + " can see this room. Its members can join again, here and in the open child rooms."
+            : name + " can now see this room.";
+      };
+      // The reading can fail, or a Workspace refresh can overtake it. Then the next one reports.
+      if (shown > ticket) report();
+      else status.textContent = "The change was made. The list will be read again.";
+    }
     if (action === "revoke" && !done) focusOn(name);
     else username.focus();
     if (done) await changed();

@@ -2,8 +2,11 @@
 
 import asyncio
 import json
+import os
 import secrets
 import sqlite3
+import subprocess
+import sys
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,13 +17,13 @@ import teamup_client.main as client_main
 from teamup_client import _hidden_rooms
 from teamup_client._config import Binding, read_config
 from teamup_client._console_cache import forget_saved_room, open_console_cache
-from teamup_client._local import LocalError
+from teamup_client._local import LocalError, private_directory
 from teamup_client._notices import open_store
 from teamup_client._upstream import _status_error
 from teamup_client.ipc import HIDDEN_ROOM_REFUSAL_REASONS, ClientError
 from teamup_client.main import build_coordinator, main
 
-from tests._env import isolated_client_config
+from tests._env import isolated_client_config, minimal_env
 
 ROOM = "a1b2c3d4-5e6f-4a7b-8c9d-0e1f2a3b4c5d"  # has letters: it is also compared in upper case
 OTHER = "00000000-0000-4000-8000-000000000004"
@@ -757,6 +760,11 @@ def test_what_is_known_about_rooms_moves_with_a_members_scope(tmp_path):
         assert notices.hidden_rooms("after") == {ROOM}
         notices.remember_hidden_rooms("after", {OTHER})
         assert notices.hidden_rooms("after") == {ROOM, OTHER}
+        # Also when the member's own scope looked the room up before it was hidden.
+        notices.remember_hidden_rooms("fresh", {CHILD})
+        notices.remember_looked_up_rooms("after", {CHILD})
+        notices.migrate_scope_rows("fresh", "after")
+        assert notices.hidden_rooms("after") == {ROOM, OTHER, CHILD}
 
 
 # Pages that the macOS Console saved for offline use ----------------------------------
@@ -1093,8 +1101,101 @@ def test_an_erasure_that_failed_at_the_end_is_done_when_the_client_starts(tmp_pa
     asyncio.run(scenario())
 
 
-def test_the_client_in_service_erases_the_pages_of_its_own_profile(tmp_path, monkeypatch, socket_dir):
-    """The composition root connects the check to the saved pages."""
+def share(path, shared=True):
+    """Let other users of this computer read the path, or no longer. The Client refuses such a path."""
+    if sys.platform == "win32":
+        change = ["/grant", "*S-1-5-32-545:(R)"] if shared else ["/remove", "*S-1-5-32-545"]
+        done = subprocess.run(["icacls", str(path), *change], capture_output=True, text=True, check=False, env=minimal_env())
+        assert done.returncode == 0, done.stdout
+    else:
+        path.chmod((0o755 if shared else 0o700) if path.is_dir() else (0o644 if shared else 0o600))
+
+
+def test_a_refused_folder_does_not_break_off_the_end_of_a_session(tmp_path, caplog):
+    async def scenario():
+        async with two_sessions(tmp_path) as app:
+            folder = tmp_path / "saved"
+            private_directory(folder, create=True)
+            save_pages(folder / "c.sock")
+            app.client.set_saved_room_eraser(lambda room: forget_saved_room(folder / "c.sock", room))
+            share(folder)
+            for session in (app.session, app.second):
+                end(app, session, "retired")
+            assert app.notices.hidden_rooms(app.scope) == {ROOM} and "could not be cleaned" in caplog.text
+            share(folder, False)
+            async with app.client.watching_inboxes():
+                assert not any("launch plan" in view for view in saved(folder / "c.sock"))
+                assert app.notices.hidden_rooms(app.scope) == set()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("ended", [True, False], ids=["nobody-is-left", "the-check"])
+def test_a_room_that_cannot_be_erased_keeps_its_mark_and_does_not_hold_up_the_others(tmp_path, ended):
+    async def scenario():
+        gone = GONE | {("GET", f"/rooms/{room}"): GONE["GET", f"/rooms/{ROOM}"] for room in (OTHER, CHILD)}
+        async with two_sessions(tmp_path, results=gone) as app:
+            app.notices.remember_hidden_rooms(app.scope, {ROOM, OTHER, CHILD})
+            erase = app.client._forget_saved_room
+            first = min(ROOM, OTHER, CHILD)
+
+            def refuse_one(room):
+                if room == first:
+                    raise ValueError("a saved page that cannot be read")
+                erase(room)
+
+            app.client.set_saved_room_eraser(refuse_one)
+            if ended:
+                for session in (app.session, app.second):
+                    end(app, session, "retired")
+            else:
+                await one_check(app.client, app.session, app.upstream)
+            assert app.notices.hidden_rooms(app.scope) == {first} and not app.shown()
+
+    asyncio.run(scenario())
+
+
+def test_saved_pages_that_cannot_be_looked_at_are_not_taken_for_erased(tmp_path, monkeypatch):
+    save_pages(tmp_path / "c.sock")
+
+    def refused(*_args, **_options):
+        raise PermissionError("not readable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "stat", refused)
+        patch.setattr(os, "lstat", refused)
+        with pytest.raises((OSError, LocalError)):
+            forget_saved_room(tmp_path / "c.sock", ROOM)
+
+
+def test_the_client_starts_although_the_saved_pages_are_refused_and_erases_them_later(
+    tmp_path, monkeypatch, socket_dir, caplog,
+):
+    """A real start: the profile, the stores and the saved file are the Client's own."""
+    profile, socket = client_profile(tmp_path, monkeypatch, socket_dir)
+    save_pages(socket)
+    with open_store(socket) as notices:
+        notices.remember_hidden_rooms("ended", {ROOM, OTHER})
+    pages = socket.with_name(f"{socket.name}.console.sqlite3")
+
+    async def start():
+        async with AsyncExitStack() as runtime:
+            await client_main._activate_client(runtime, read_config(profile), None)
+
+    share(pages)
+    asyncio.run(start())
+    assert "could not be cleaned" in caplog.text
+    share(pages, False)
+    assert any("launch plan" in view for view in saved(socket))
+    with open_store(socket) as notices:
+        assert notices.hidden_rooms("ended") == {ROOM, OTHER}
+    asyncio.run(start())
+    assert not any(name in view for view in saved(socket) for name in ("launch plan", "lunch"))
+    with open_store(socket) as notices:
+        assert notices.hidden_rooms("ended") == set()
+
+
+def client_profile(tmp_path, monkeypatch, socket_dir):
     profile = tmp_path / "client.json"
     socket = socket_dir / "c.sock"
     profile.touch(mode=0o600)
@@ -1108,6 +1209,12 @@ def test_the_client_in_service_erases_the_pages_of_its_own_profile(tmp_path, mon
         yield Upstream()
 
     monkeypatch.setattr(client_main, "connect", connect)
+    return profile, socket
+
+
+def test_the_client_in_service_erases_the_pages_of_its_own_profile(tmp_path, monkeypatch, socket_dir):
+    """The composition root connects the check to the saved pages."""
+    profile, socket = client_profile(tmp_path, monkeypatch, socket_dir)
 
     async def scenario():
         async with AsyncExitStack() as runtime:

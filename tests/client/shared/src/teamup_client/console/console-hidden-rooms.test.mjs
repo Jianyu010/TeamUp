@@ -442,11 +442,11 @@ test("a refresh during a change does not leave the pane stuck", async (t) => {
   assert.equal(p.el("status").textContent, "bo can now see this room.");
 });
 
-for (const [action, press, word, expected] of [
+for (const [action, press, word, expected, order] of [
   ["grant", "Let sam back in", "sam", /^sam can see this room\. Its members can join again/],
   ["revoke", "Remove dana", "dana", /^dana can no longer see this room\.$/],
-]) {
-  test("a " + action + " is reported from the last reading when a refresh overtakes the one after it", async (t) => {
+].flatMap((item) => [[...item, [0, 1]], [...item, [1, 0]]])) {
+  test("a " + action + " is reported from the last reading when a refresh overtakes the one after it, " + order, async (t) => {
     const p = pane(t, {answer: (path, params, options, state) => {
       if (action === "revoke") state.accounts = state.accounts.filter((item) => item.username !== options.body.username);
       return lift(path, params, options, state);
@@ -460,16 +460,44 @@ for (const [action, press, word, expected] of [
     if (action === "revoke") change = p.el("list").find("Remove dana from this room’s list").click();
     while (reads.length < 1) await new Promise(setImmediate);
     const overtaking = p.api.refresh();
-    reads[0]();
-    await new Promise(setImmediate);
-    assert.doesNotMatch(p.el("status").textContent, /could not confirm|no longer/);  // Not known yet.
-    reads[1]();
+    // Whichever of the two answers first, the later reading is the one that counts.
+    for (const read of order) {
+      reads[read]();
+      await new Promise(setImmediate);
+      assert.doesNotMatch(p.el("status").textContent, /could not confirm/);
+    }
     await Promise.all([change, overtaking]);
     assert.match(p.el("status").textContent, expected);
     if (action === "revoke") assert.doesNotMatch(p.el("list").textContent, new RegExp(word));
     assert.equal(p.el("add").disabled, false);
   });
 }
+
+test("a change whose list cannot be read again is reported when it can", async (t) => {
+  const p = pane(t);
+  await p.api.refresh();
+  p.state.read = () => ({state: "unavailable"});
+  await p.el("list").find("Let sam back in").click();
+  assert.equal(p.el("status").textContent, "The change was made. The list will be read again.");
+  p.state.read = null;
+  await p.api.refresh();
+  assert.match(p.el("status").textContent, /^sam can see this room\. Its members can join again/);
+  await p.el("list").find("Remove dana").click();
+  await p.api.refresh();
+  assert.equal(p.el("status").textContent, "");  // It is said once.
+});
+
+test("a change that was refused is explained although the list cannot be read again", async (t) => {
+  const p = pane(t, {answer: () => ({state: "unavailable"})});
+  await p.api.refresh();
+  p.state.read = () => ({state: "unavailable"});
+  await p.el("list").find("Let sam back in").click();
+  const said = p.el("status").textContent;
+  assert.doesNotMatch(said, /The change was made/);
+  p.state.read = null;
+  await p.api.refresh();
+  assert.equal(p.el("status").textContent, said);
+});
 
 test("an answer for another room or member is dropped", async (t) => {
   let finish;
