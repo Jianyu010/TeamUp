@@ -4,6 +4,7 @@ import ast
 import asyncio
 import re
 import threading
+import time
 from pathlib import Path
 from secrets import token_urlsafe
 from types import SimpleNamespace
@@ -205,9 +206,15 @@ def test_credentials_are_checked_together_and_a_good_one_is_remembered(monkeypat
             world.start("GET", headers={"Authorization": f"Bearer s{n}"})[0] for n in range(100)
         ]
         members = world.start("GET", 3)
-        while not entered or entered[0] + len(known._asked) < 101:
-            await asyncio.sleep(0)
-        everybody.set()
+        # Not `until`: the loop's own clock stands still here, so neither its timeouts nor
+        # its sleeps would end.
+        latest = time.monotonic() + WAIT
+        try:
+            while not entered or entered[0] + len(known._asked) < 101:
+                assert time.monotonic() < latest, "not everybody asked"
+                await asyncio.to_thread(time.sleep, 0.001)
+        finally:
+            everybody.set()
         await asyncio.gather(*strangers, *members)
         # Whoever asks during a check is in the next one, all together.
         assert len(world.checks) <= 2 and sum(map(len, world.checks)) == 101
@@ -536,8 +543,12 @@ def test_reads_are_answered_while_a_write_is_stuck(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("stuck", [False, True])
-def test_the_http_server_stops_with_one_line_and_no_traceback(tmp_path, caplog, stuck):
+def test_the_http_server_stops_with_one_line_and_no_traceback(
+    tmp_path, caplog, monkeypatch, stuck
+):
     """A real listener: one write holds the turn, others wait, then the Server is told to stop."""
+    # Only the stop ends the waiting, however long the requests take to arrive.
+    monkeypatch.setattr(core_module, "_WRITE_WAIT_SECONDS", 10 * WAIT)
     key, storage_close = token_urlsafe(32), _StorageClose()
     gateway = _compose(
         tmp_path / "team.sqlite3", {"alice": key}, maintenance_cadence=None,
@@ -562,8 +573,9 @@ def test_the_http_server_stops_with_one_line_and_no_traceback(tmp_path, caplog, 
         return close(**options)
 
     core.close = close_after_release
+    # Only a stuck write has to meet this limit; it is the Server's own then.
     config = uvicorn.Config(
-        gateway.app, host="127.0.0.1", port=0, timeout_graceful_shutdown=1,
+        gateway.app, host="127.0.0.1", port=0, timeout_graceful_shutdown=5 if stuck else WAIT,
         access_log=False, log_config=None,
     )
     server = _Server(config, gateway, storage_close=storage_close)
