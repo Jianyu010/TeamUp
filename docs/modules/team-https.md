@@ -107,7 +107,7 @@ python3 -m scripts.ci.version --local --sha "$revision" > "$stage/TEAMUP-VERSION
 
 TeamUp account login is the only entry point for members using direct HTTPS. Members need neither a server SSH account nor a tunnel. Server SSH accounts remain within the server administrators' trust boundary. The Client configuration differs from the [trusted team pilot](team-pilot.md) in two settings.
 
-- Set `server_url` to the address the readiness command prints: `https://<DNS>`, or `https://<DNS>:<port>` when the port is not 443.
+- Set `server_url` to the address the readiness command prints: `https://<DNS>`, or `https://<DNS>:<port>` when the port is not 443. If the profile already holds agents of the same Server under an earlier address, [move them](mcp-client-v1.md#owner-commands) with `teamup-client server-moved` while the Client is stopped. Otherwise the Client withholds their credentials from the new address.
 - With a private CA, add `ca_file` and point it to the CA certificate distributed by the administrator. The Client uses it to verify the server certificate. Compare the file's SHA-256 with the one the administrator's readiness command printed.
 
 Follow the same `login`, `serve`, and local MCP setup steps afterward.

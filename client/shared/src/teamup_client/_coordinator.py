@@ -147,8 +147,8 @@ class Coordinator:
                     *(verify_archive(record) for record in archives),
                 )
 
-    async def _verify_member(self, session):
-        return await self.bindings.verify_member(session, self.lifecycle.sync_retirement)
+    async def _verify_member(self, session, *, ask=False):
+        return await self.bindings.verify_member(session, self.lifecycle.sync_retirement, ask=ask)
 
     def _binding(self, session):
         self.bindings.require_binding(session)
@@ -702,6 +702,8 @@ class Coordinator:
             if warning := self.bindings.launcher_warning():
                 report["launcher_warning"] = warning
             return report
+        if method == "server_address":
+            return {"server": self.bindings.server_label}
         identity = (params["harness_instance_id"], params["session_key"])
         if retired := self.bindings.retired.get(identity):
             if method == "retire_session" and self.lifecycle.visible_retired(retired):
@@ -728,6 +730,7 @@ class Coordinator:
         if method == "release_session":
             return await self.bindings.release_binding(
                 session, self.lifecycle.sync_retirement, owner=True, owner_override=params.get("owner_override", False),
+                discard_credential=params.get("discard_credential", False),
             )
         if method == "bind_session":
             return await self.bindings.connect_binding(
@@ -975,7 +978,7 @@ class Coordinator:
                 if self.bindings.suspended(session):
                     await self.lifecycle.sync_retirement(session)
                 else:
-                    await self._verify_member(session)
+                    await self._verify_member(session, ask=True)
                     if binding is not session.binding:
                         return
                     watcher: ChangeWatcher = self._watcher(binding.member_token)

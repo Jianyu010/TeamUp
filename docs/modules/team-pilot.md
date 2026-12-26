@@ -46,7 +46,7 @@ ssh -N -o ExitOnForwardFailure=yes -o StreamLocalBindUnlink=yes \
   -L "$HOME/.config/teamup/server.sock:127.0.0.1:8765" ubuntu@SSH_HOST
 ```
 
-Add `"server_socket": "/absolute/path/to/server.sock"` to your private Client JSON, restart the Client, and sign in. Your user must own both the socket and its immediate parent directory, and neither can be accessible to other users.
+Add `"server_socket": "/absolute/path/to/server.sock"` to your private Client JSON. This changes the Server address the Client records, so an existing profile's agents need one more step: with the Client stopped, run `teamup-client server-moved --config /private/path/client.json --from http://127.0.0.1:18765`, using your earlier `server_url`. See [Owner commands](mcp-client-v1.md#owner-commands). Then start the Client and sign in. Your user must own both the socket and its immediate parent directory, and neither can be accessible to other users.
 
 For a headless terminal or background deployment, use the following commands.
 

@@ -72,7 +72,10 @@ class SessionLifecycle:
         return receipt
 
     async def _authorize_retirement_archive(self, session, receipt):
-        if self.bindings.signed_in_console and session.owner_id is None:
+        # An unanswered registration may be another account's, whose retirement ends only that
+        # credential (#854). A member that the session worked with is archived in any case.
+        unanswered = session.member_id is None and self.bindings.account_token is not None
+        if session.owner_id is None and (self.bindings.signed_in_console or unanswered):
             member_id = receipt.get("member_id")
             if receipt.get("retired") is not True or not is_uuid(member_id):
                 raise unavailable()
@@ -90,6 +93,8 @@ class SessionLifecycle:
         if pending is None:
             try:
                 receipt = await self._lookup_retirement(session)
+                if not await self._holds_nothing_else(session):
+                    return False
             except ClientError as error:
                 if expected_actor.get() is not None and error.code == "member_identity_changed":
                     raise
@@ -110,6 +115,15 @@ class SessionLifecycle:
             # The Server confirmed retirement. The watcher can retry the local archive.
             return True
         return True
+
+    async def _holds_nothing_else(self, session):
+        """An archived session could not come back to an unanswered connection (#854)."""
+        intent = session.pending_bind
+        return (
+            intent is None
+            or intent[1] == session.binding.member_token
+            or await self.bindings.may_drop(session, intent[1])
+        )
 
     async def retire(self, session):
         async with session.retirement:
@@ -162,6 +176,8 @@ class SessionLifecycle:
             if exc.code == "member_retired" and session.identity in self.bindings.retired:
                 return
             raise
+        if not await self._holds_nothing_else(session):
+            raise self.bindings.unsettled_error(session)
         self._require_expected_actor(session)
         revision = session.revision
         generation = await self._read_retirement_generation(session)
@@ -464,6 +480,12 @@ class SessionLifecycle:
                     ),
                 }
             )
+            if session is not None and session.withheld:
+                report[-1]["withheld"] = self.bindings.withheld_report(session)
+            if session is not None and session.refused_since is not None:
+                report[-1]["refused"] = {
+                    "server": self.bindings.server_label, "since": session.refused_since,
+                }
             if identity in owing:
                 # The Server may still report this session's member as bound.
                 report[-1]["server_release"] = "pending"

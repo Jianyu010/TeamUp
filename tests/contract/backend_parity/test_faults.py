@@ -405,7 +405,7 @@ class _Bindings:
     def suspended(self, session):
         return False
 
-    async def verify_member(self, session, sync_retirement):
+    async def verify_member(self, session, sync_retirement, *, ask=True):
         return session.member_id
 
     def require_binding(self, session, revision=None):

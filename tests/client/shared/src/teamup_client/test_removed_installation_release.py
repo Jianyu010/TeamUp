@@ -497,6 +497,10 @@ def test_a_pending_retirement_survives_the_removal_and_completes(
             earlier = (IDENTITY[0], str(uuid4()))
             first = await manager.resolve(earlier, install, {"kind": "codex", "id": earlier[1]})
             server.bound[first.binding.member_token] = MEMBER
+            server.listed = [{
+                "member_id": MEMBER, "binding_epoch": 1,
+                "bound_harness": earlier[0], "bound_session_key": earlier[1],
+            }]
             await manager.release_binding(first, not_retired, owner=True)
             await manager.connect_binding(await resolve(manager, install), MEMBER, not_retired)
             second = seen["second"] = (IDENTITY[0], str(uuid4()))
