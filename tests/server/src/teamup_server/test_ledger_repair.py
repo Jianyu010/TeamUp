@@ -232,6 +232,7 @@ def test_a_ledger_that_is_not_one_is_refused_at_once(stopped, ledger):
     ("a decision is missing", "lacks a decision"),
     ("another deployment", "deployment_id mismatch"),
     ("a complete but damaged record", "digest mismatch"),
+    ("an object that is no entry", "unsupported schema"),
     ("no ledger", "must point to the existing ledger"),
 ])
 def test_any_other_state_is_refused_and_left_alone(stopped, damage, says):
@@ -251,6 +252,9 @@ def test_any_other_state_is_refused_and_left_alone(stopped, damage, says):
         tail = stopped.cut_short(-1).replace(b'"account":3', b'"account":9')
         digest = sha(tail)
         stopped.ledger.write_bytes(stopped.whole + tail)
+    elif damage == "an object that is no entry":
+        digest = sha(b"{}")
+        stopped.ledger.write_bytes(stopped.whole + b"{}")
     else:
         stopped.ledger.unlink()
     before = stopped.files()

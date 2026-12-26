@@ -367,10 +367,11 @@ def _find_unterminated(
     entry = _json_object(tail)
     if entry is not None:
         # Every record ends with its closing brace, so a part of one is never an object.
-        kind = entry.get("kind")
-        if entry.get("schema") != LEDGER_SCHEMA_VERSION or (
-            isinstance(kind, str) and kind not in VALID_DECISION_KINDS
-        ):
+        schema, kind = entry.get("schema"), entry.get("kind")
+        if type(schema) is int and (schema > LEDGER_SCHEMA_VERSION or (
+            schema == LEDGER_SCHEMA_VERSION
+            and isinstance(kind, str) and kind not in VALID_DECISION_KINDS
+        )):
             content = "newer"
         else:
             _verify_line(tail + b"\n", path, number, deployment_id)  # Or it is damaged.
