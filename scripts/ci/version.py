@@ -68,23 +68,32 @@ def first_parents(gh: GitHub, base: str, head: str) -> list[str]:
     if base == head:
         return []
     parents: dict[str, list[str]] = {}
-    status = ""
-    for page in range(1, 11):
+    total: int | None = None
+    page = 0
+    # Oldest commit first, so ``head`` is on the last page. Each page must add a commit, which
+    # bounds the loop by the ``total_commits`` GitHub reports for the range.
+    while total is None or len(parents) < total:
+        page += 1
         data = (
             gh.call("GET", f"/compare/{base}...{head}?per_page=100&page={page}") or {}
         )
-        status = str(data.get("status") or "")
-        commits = data.get("commits") or []
-        for commit in commits:
+        if total is None:
+            status = str(data.get("status") or "")
+            if status not in ("ahead", "identical"):
+                raise ValueError(
+                    f"{base[:7]} is not an ancestor of {head[:7]} (compare: {status})"
+                )
+            total = int(data["total_commits"])
+        known = len(parents)
+        for commit in data.get("commits") or []:
             parents[str(commit["sha"])] = [
                 str(p["sha"]) for p in commit.get("parents") or []
             ]
-        if len(commits) < 100:
-            break
-    if status not in ("ahead", "identical"):
-        raise ValueError(
-            f"{base[:7]} is not an ancestor of {head[:7]} (compare: {status})"
-        )
+        if len(parents) == known and known < total:
+            raise ValueError(
+                f"compare {base[:7]}...{head[:7]}: page {page} adds no commit, "
+                f"{known} of {total} read"
+            )
     chain: list[str] = []
     sha = head
     while sha != base:

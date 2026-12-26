@@ -29,6 +29,7 @@ class FakeGitHub:
         }
         self.order = ["c", "p1", "m1", "p2", "m2", "d"]
         self.writes: list[tuple[str, str, Any]] = []
+        self.compared: list[int] = []  # the page of each compare call
 
     def pages(
         self, path: str, key: str | None = None, limit: int = 30
@@ -51,18 +52,27 @@ class FakeGitHub:
             self.writes.append((method, path, body))
             return {}
         if path.startswith("/compare/"):
-            base, head = path.split("/")[2].split("?")[0].split("...")
+            refs, query = path.split("/")[2].split("?")
+            base, head = refs.split("...")
+            args = dict(item.split("=") for item in query.split("&"))
+            size, page = int(args["per_page"]), int(args["page"])
+            self.compared.append(page)
             if base == head:
-                return {"status": "identical", "commits": []}
+                return {"status": "identical", "total_commits": 0, "commits": []}
             if base not in self._ancestors(head):
-                return {"status": "behind", "commits": []}
+                return {"status": "behind", "total_commits": 0, "commits": []}
             inside = self._ancestors(head) - self._ancestors(base)
             commits = [
                 {"sha": s, "parents": [{"sha": p} for p in self.history[s]]}
                 for s in self.order
                 if s in inside
             ]
-            return {"status": "ahead", "commits": commits}
+            # As GitHub does: the total on every page, and no commits past the last one.
+            return {
+                "status": "ahead",
+                "total_commits": len(commits),
+                "commits": commits[(page - 1) * size : page * size],
+            }
         if path.endswith("/pulls"):
             sha = path.split("/")[2]
             if sha in ("m1", "m2"):
@@ -133,6 +143,56 @@ def test_a_tag_off_the_history_is_refused() -> None:
     gh = FakeGitHub({"v0.1.0": "d"})
     with pytest.raises(ValueError, match="not an ancestor"):
         version.first_parents(gh, "d", "m1")
+
+
+def long_history(merges: int) -> FakeGitHub:
+    """``merges`` two-commit merges (t1, m1, t2, m2, ...) since the tag v0.1.0 at c."""
+    gh = FakeGitHub()
+    gh.history, gh.order = {"c": ["b"]}, ["c"]
+    tip = "c"
+    for n in range(1, merges + 1):
+        gh.history |= {f"t{n}": [tip], f"m{n}": [tip, f"t{n}"]}
+        gh.order += [f"t{n}", f"m{n}"]
+        tip = f"m{n}"
+    return gh
+
+
+def test_a_range_over_a_thousand_commits_is_read_whole() -> None:
+    gh = long_history(1130)  # 2,260 commits, as many as v0.4.0..1b021a87
+    chain = version.first_parents(gh, "c", "m1130")
+    assert chain == [f"m{n}" for n in range(1130, 0, -1)]
+    assert gh.compared == list(range(1, 24))
+    assert version.build(gh, "m1130").version == "0.1.1.dev1130"
+
+
+def test_a_full_last_page_needs_no_further_call() -> None:
+    gh = long_history(100)
+    assert len(version.first_parents(gh, "c", "m100")) == 100
+    assert gh.compared == [1, 2]
+
+
+@pytest.mark.parametrize("stuck", ["empty", "repeated"])
+def test_pages_that_stop_before_the_total_are_refused(stuck: str) -> None:
+    class Cut(FakeGitHub):
+        def call(self, method: str, path: str, body: Any = None) -> Any:
+            data = super().call(method, path, body)
+            if self.compared[-1] <= 2:
+                return data
+            if stuck == "empty":
+                return data | {"commits": []}
+            return super().call(method, path.replace("page=3", "page=2"), body)
+
+    gh = Cut()
+    whole = long_history(200)
+    gh.history, gh.order = whole.history, whole.order
+    with pytest.raises(ValueError, match="page 3 adds no commit, 200 of 400 read"):
+        version.first_parents(gh, "c", "m200")
+
+
+def test_a_tag_off_the_first_parent_line_is_refused() -> None:
+    gh = FakeGitHub()
+    with pytest.raises(ValueError, match="leaves the compared range"):
+        version.first_parents(gh, "p1", "d")  # p1 is an ancestor, by a merge only
 
 
 def test_release_plan_patch_and_minor() -> None:
