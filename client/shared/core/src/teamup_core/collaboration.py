@@ -10875,10 +10875,10 @@ class Collaboration:
         return False
 
     def _purge_expired_private_room(
-        self, connection: sqlite3.Connection, room_id: str
+        self, connection: sqlite3.Connection, room_id: str, now_dt: datetime
     ) -> None:
         """Purge an expired private room completely in the caller's transaction."""
-        while not self._purge_private_room_batch(connection, room_id):
+        while not self._purge_private_room_batch(connection, room_id, now_dt):
             pass
 
     @staticmethod
@@ -10901,14 +10901,16 @@ class Collaboration:
         ]
 
     def _purge_private_room_batch(
-        self, connection: sqlite3.Connection, room_id: str
+        self, connection: sqlite3.Connection, room_id: str, now_dt: datetime
     ) -> bool:
         """Remove the next ``_PURGE_BATCH_ROWS`` rows; return whether the purge is complete (#824).
 
         Every batch starts from the top of the same order, so it needs no saved position.
+        ``now_dt`` is the time of the whole pass or restore, not a fresh reading: a clock that
+        steps back between the list of due rooms and a batch made the batch report a room
+        complete that it had left in place (#835).
         The order and the guarantees are in room-archive.md#purge-in-bounded-batches-824.
         """
-        now_dt = self._now_datetime()
         room = connection.execute(
             """
             SELECT 1 FROM rooms
@@ -11083,8 +11085,10 @@ class Collaboration:
         """Run one bounded pass of purge batches; return whether a room that did not fail is left."""
         if not self._ensure_delete_indexes():
             return False
+        # One time for the list and for every batch, whatever the clock does in between (#835).
+        now_dt = self._now_datetime()
         with self._transaction() as connection:
-            due = self._expired_private_rooms(connection, _utc_micros(self._now_datetime()))
+            due = self._expired_private_rooms(connection, _utc_micros(now_dt))
         self._failed_purges = {room: None for room in list(self._failed_purges) if room in due}
         healthy = [room for room in due if room not in self._failed_purges]
         queue = deque([*healthy, *self._failed_purges])
@@ -11099,7 +11103,7 @@ class Collaboration:
             try:
                 with self._transaction(write=True) as connection:
                     started = monotonic()
-                    complete = self._purge_private_room_batch(connection, room_id)
+                    complete = self._purge_private_room_batch(connection, room_id, now_dt)
             except sqlite3.Error:
                 self._failed_purges[room_id] = None
                 complete = True
@@ -12093,7 +12097,7 @@ class Collaboration:
                         applied_credential_revocations += 1
 
             for expired_room in self._expired_private_rooms(connection, now_us):
-                self._purge_expired_private_room(connection, expired_room)
+                self._purge_expired_private_room(connection, expired_room, now_dt)
                 purged_rooms += 1
             cur = connection.execute(
                 """

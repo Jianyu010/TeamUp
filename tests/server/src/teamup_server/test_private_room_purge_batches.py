@@ -531,9 +531,42 @@ def test_a_batch_leaves_a_room_alone_that_is_not_due(world) -> None:
     before = _dump(world.path)
     world.clock.now += timedelta(minutes=5)
     with svc._transaction(write=True) as connection:
-        assert svc._purge_private_room_batch(connection, world.room)
-        assert svc._purge_private_room_batch(connection, world.live)
+        assert svc._purge_private_room_batch(connection, world.room, world.clock.now)
+        assert svc._purge_private_room_batch(connection, world.live, world.clock.now)
     assert _dump(world.path) == before
+
+
+def _step_back_after_listing(svc: Collaboration, clock: _Clock, monkeypatch, to: datetime) -> None:
+    """Move ``clock`` to ``to`` once the rooms due for purge are listed, before the first batch."""
+    listed = svc._expired_private_rooms
+
+    def stepping(connection: sqlite3.Connection, now_us: int) -> list[str]:
+        due = listed(connection, now_us)
+        clock.now = to
+        return due
+
+    monkeypatch.setattr(svc, "_expired_private_rooms", stepping)
+
+
+def test_a_clock_that_steps_back_after_the_rooms_due_were_listed_purges_them_anyway(
+    world, monkeypatch
+) -> None:
+    """The first batch read the clock again, so it found the room not due, reported it complete
+    without purging it, and the sweep took it up again on a later pass (#835)."""
+    svc = _Service(world.path, world.clock)
+    _step_back_after_listing(svc, world.clock, monkeypatch, world.closed + timedelta(hours=1))
+    assert not svc.sweep_private_rooms()
+    assert _purged(world.path, world.room) and _purged(world.path, world.child)
+
+
+@pytest.mark.parametrize("world", ["ordinary"], indirect=True)  # A hidden room needs a ledger.
+def test_a_restore_purges_the_rooms_it_counts_however_the_clock_moves(world, monkeypatch) -> None:
+    """The same left the room closed and expired, and the restore counted it as purged (#835)."""
+    svc = _Service(world.path, world.clock)
+    _step_back_after_listing(svc, world.clock, monkeypatch, world.closed + timedelta(hours=1))
+    summary = svc.reconcile_restored_database()
+    assert summary["purged_private_rooms"] == 2
+    assert _purged(world.path, world.room) and _purged(world.path, world.child)
 
 
 def test_a_deadline_that_an_older_server_left_negative_is_accepted(world) -> None:
@@ -999,7 +1032,7 @@ def test_a_child_purged_after_its_root_keeps_the_notices_of_the_list_at_closure(
     """The child's own purge failed, so its root went first and took the list along."""
     svc = _Service(world.path, world.clock)
     with svc._transaction(write=True) as connection:
-        svc._purge_expired_private_room(connection, world.room)
+        svc._purge_expired_private_room(connection, world.room, world.clock.now)
     before = _closed_notices(world.path, world.child)
     _drain(svc)
     assert _purged(world.path, world.child)
