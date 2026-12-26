@@ -2841,8 +2841,9 @@ class Collaboration:
         # The running write turn: its method's name and its monotonic start.
         self._write_turn: tuple[str, float] | None = None
         self._committed_at: float | None = None
-        # The storage errors that are not over: when each kind first came, monotonic.
-        self._storage_errors: dict[str, float] = {}
+        # The storage errors that are not over: when each kind first and last came, monotonic.
+        self._storage_errors: dict[str, tuple[float, float]] = {}
+        self._storage_errors_lock = Lock()  # For changes; held for a moment only.
         self._stopping = False
         # The maintenance work that a stop may interrupt; the lock keeps it from closing meanwhile.
         self._interruptible: sqlite3.Connection | None = None
@@ -4376,6 +4377,9 @@ class Collaboration:
                     end_room_change_group(connection)
                 if write:
                     self._verify_storage()
+                    earlier_errors = self._storage_errors.copy()
+                    # A full database still commits changes that need no new space.
+                    earlier_errors.pop(_DATABASE_FULL, None)
                     if self._storage is not None:
                         with self._storage_condition:
                             if self._storage_state not in (
@@ -4387,10 +4391,7 @@ class Collaboration:
                         connection.commit()
                     self._checkpoint_due = True
                     self._committed_at = monotonic()
-                    for name in list(self._storage_errors):
-                        # A full database still commits changes that need no new space.
-                        if name != _DATABASE_FULL:
-                            self._storage_errors.pop(name, None)
+                    self._end_storage_errors(earlier_errors)
                 else:
                     connection.commit()
             except BaseException:
@@ -4477,11 +4478,25 @@ class Collaboration:
         errors = list(self._storage_errors.items())
         if not errors:
             return None
-        name, since = min(errors, key=lambda error: error[1])
+        name, (since, _) = min(errors, key=lambda error: error[1])
         return name, monotonic() - since
 
     def _note_storage_error(self, name: str) -> None:
-        self._storage_errors.setdefault(name, monotonic())
+        now = monotonic()
+        with self._storage_errors_lock:
+            since, _ = self._storage_errors.get(name, (now, now))
+            self._storage_errors[name] = since, now
+
+    def _end_storage_errors(self, earlier: dict[str, tuple[float, float]]) -> None:
+        """End the errors of an earlier copy. One that has come again since then goes on."""
+        with self._storage_errors_lock:
+            for name, seen in earlier.items():
+                current = self._storage_errors.get(name)
+                if current is seen:  # Each time an error comes makes a new entry.
+                    del self._storage_errors[name]
+                elif current is not None:
+                    _, last = current
+                    self._storage_errors[name] = last, last
 
     def retry_storage(self) -> bool:
         """After a storage error, find out with one small write whether it is over."""
@@ -4497,7 +4512,8 @@ class Collaboration:
                     "INSERT INTO storage_test VALUES (zeroblob(?))", (_STORAGE_TEST_BYTES,)
                 )
                 connection.execute("DROP TABLE storage_test")
-            self._storage_errors.pop(_DATABASE_FULL, None)
+                earlier_errors = self._storage_errors.copy()
+            self._end_storage_errors(earlier_errors)
         return False
 
     def probe_storage(self) -> None:

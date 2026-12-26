@@ -477,6 +477,62 @@ def test_a_commit_ends_every_error_but_a_full_database_in_any_order(server, monk
     assert core.storage_error() is None
 
 
+def after_commit(core, monkeypatch, happens):
+    """Let something happen right after each commit, as if on another thread."""
+    real = core._connect
+
+    class Connection:
+        def __init__(self):
+            self._real = real()
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+        def commit(self):
+            self._real.commit()
+            happens()
+
+    monkeypatch.setattr(core, "_connect", Connection)
+
+
+@pytest.mark.parametrize("known", [False, True])
+def test_a_commit_does_not_end_an_error_that_came_after_it(server, monkeypatch, known):
+    core, _, _ = server
+    now = [1000.0]
+    monkeypatch.setattr(core_module, "monotonic", lambda: now[0])
+    if known:
+        core._note_storage_error("storage_closed")
+        now[0] += 29
+    with monkeypatch.context() as patched:
+        after_commit(core, patched, lambda: core._note_storage_error("storage_closed"))
+        with core._transaction(write=True):
+            pass
+    now[0] += 5
+    assert core.storage_error() == ("storage_closed", 5)  # The earlier one is over.
+    with core._transaction(write=True):
+        pass
+    assert core.storage_error() is None
+
+
+def test_a_database_that_fills_up_after_the_write_test_stays_an_error(server, monkeypatch):
+    core, _, _ = server
+    core._note_storage_error("SQLITE_FULL")
+    with monkeypatch.context() as patched:
+        after_commit(core, patched, lambda: core._note_storage_error("SQLITE_FULL"))
+        core.retry_storage()
+    assert (core.storage_error() or (None,))[0] == "SQLITE_FULL"
+    core.retry_storage()
+    assert core.storage_error() is None
+
+
+def test_the_write_test_records_another_error_that_it_meets(server, monkeypatch):
+    core, _, _ = server
+    core._note_storage_error("SQLITE_BUSY")
+    with limited(core, monkeypatch):
+        core.retry_storage()
+    assert set(core._storage_errors) == {"SQLITE_BUSY", "SQLITE_FULL"}
+
+
 def test_a_read_only_database_is_slow_until_it_can_be_written(server, monkeypatch):
     core, _, client = server
     real = core._configure

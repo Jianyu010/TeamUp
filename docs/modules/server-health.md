@@ -122,8 +122,8 @@ The answer needs no sign-in, so it contains that one word and nothing else: no n
 
 - **No fault of the Server** are answers such as 401, 403, 404, 409 and 422. They do not count as storage errors.
 - **Bad credentials cause no alarm.** Slots that are full of sign-ins or of requests that are not signed in do not count, so a stranger cannot cause one.
-- **Recovery** is automatic. Each kind of storage error is remembered by itself, and the first commit ends all of them except a full database. A finished request ends the lack of room. The answer can stay `slow` for up to 5 seconds longer, until the next probe.
-- **A full database** ends only with the write test below, whatever other errors came before or after it, because a full database can still commit changes that need no new space.
+- **Recovery** is automatic. Each kind of storage error is remembered by itself, and the next commit ends all of them except a full database. An error that comes while a commit is finishing is not ended by it. A finished request ends the lack of room. The answer can stay `slow` for up to 5 seconds longer, until the next probe.
+- **A full database** ends only with a write test (below) that begins to commit after the last such error, whatever other errors came before or after it, because a full database can still commit changes that need no new space.
 
 **The probe** takes a worker thread like any request, reads from the database, then takes a write turn and locks the database for writing. It releases both without writing anything, so a Server without traffic stays `ok` and the check causes no writes to disk.
 
