@@ -380,6 +380,113 @@ def test_a_move_brings_a_connection_in_progress_to_other_ssh_settings(scenario, 
     scenario(body)
 
 
+@pytest.mark.parametrize("working", [False, True])
+@pytest.mark.parametrize("address", [A, B])
+def test_a_moved_connection_in_progress_completes_as_it_does_without_the_move(
+    scenario, address, working
+):
+    """Its credential differs from that of the binding beside it, which works or was released."""
+    other = str(uuid4())
+
+    class Ending(Server):
+        released = None
+
+        async def request(self, method, path, token=None, **kwargs):
+            if path == "/members/me/displacement" and token == self.released:
+                self.seen.append(token)
+                return {"member_id": MEMBER, "kind": "released", "binding_epoch": 2}
+            return await super().request(method, path, token, **kwargs)
+
+    async def body(path):
+        with open_store(path) as store:
+            token = await confirmed(store)
+            store.save_session_member_binding(
+                A, IDENTITY, member_id=MEMBER, member_token=token,
+                scope=binding_scope(A, Binding("", token, *IDENTITY)),
+                state="bound" if working else "unbound",
+            )
+            store.start_bind(A, IDENTITY, other, "candidate")
+            if address == B:
+                assert server_moved(store, config(B), A)["sessions"] == 1
+        server = Ending(candidate=other, **({token: MEMBER} if working else {}))
+        for ended in (False, True):
+            with open_store(path) as store:
+                manager = manager_for(store, server, address)
+                session = manager.sessions[IDENTITY]
+                assert not session.withheld
+                if working and not ended:
+                    # Both work: the session keeps its own, and the connection stays recorded.
+                    await manager._recover_bind(session)
+                    assert "candidate" in server.seen
+                    assert session.binding.member_token == token
+                    assert store.pending_bind(address, IDENTITY) == (other, "candidate")
+                    server.released = token
+                    del server.members[token]
+                    continue
+                await manager.verify_member(session, not_retired)
+                assert "candidate" in server.seen
+                assert (session.member_id, session.binding.member_token) == (other, "candidate")
+                assert store.pending_bind(address, IDENTITY) is None
+                assert not session.withheld and not session.unbound
+
+    scenario(body)
+
+
+@pytest.mark.parametrize("own", [False, True])
+def test_a_move_leaves_a_refused_credential_in_its_place(scenario, own):
+    """A Server may still accept it, so its place is not empty."""
+
+    async def body(path):
+        with open_store(path) as store:
+            token = await confirmed(store)
+            store.save_session_member_binding(
+                A, IDENTITY, member_id=MEMBER, member_token="rebound", scope="scope"
+            )
+            here = token if own else "joined"
+            if not own:
+                store.save_session_member_binding(
+                    B, IDENTITY, member_id=str(uuid4()), member_token=here, scope="joined"
+                )
+            store.mark_refused(here, B, "2026-01-01T00:00:00+00:00")
+            assert server_moved(store, config(B), A)["sessions"] == 0
+            session = manager_for(store, Server(), B).sessions[IDENTITY]
+            assert session.binding.member_token == here
+            assert session.refused_since is not None and not session.withheld
+
+    scenario(body)
+
+
+def test_filling_a_released_place_takes_no_credential_out_of_use(scenario, tmp_path):
+    """The session's own one works under other SSH settings for the same Server."""
+
+    async def body(path):
+        beside, now = ssh_config(tmp_path), ssh_config(tmp_path, identity_file="/1")
+        source = ssh_config(tmp_path, ssh_port=2222).remember_scope
+        with open_store(path) as store:
+            store.add_session(*IDENTITY, "own", "approved", server_url=beside.remember_scope)
+            for place, token, state in (
+                (beside.remember_scope, "own", "bound"),
+                (now.remember_scope, "spent", "unbound"),
+                (source, "rebound", "bound"),
+            ):
+                store.save_session_member_binding(
+                    place, IDENTITY, member_id=MEMBER, member_token=token, scope=token, state=state,
+                )
+
+            def session(settings):
+                return BindingManager(settings, Server(), store, None, {}).sessions[IDENTITY]
+
+            before = session(now)
+            assert before.unbound and before.binding.member_token == "spent"  # Not its own.
+            kept = store.session_member_binding(beside.remember_scope, IDENTITY)
+            assert server_moved(store, now, source)["sessions"] == 1
+            assert session(now).binding.member_token == "rebound"
+            assert store.session_member_binding(beside.remember_scope, IDENTITY) == kept
+            assert session(beside).binding.member_token == "own" and not session(beside).unbound
+
+    scenario(body)
+
+
 @pytest.mark.parametrize("address", [A, B])
 def test_a_start_and_a_move_load_retired_sessions_once(scenario, address):
     async def body(path):

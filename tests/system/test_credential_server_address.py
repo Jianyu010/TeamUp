@@ -10,7 +10,6 @@ import json
 import socket
 import sqlite3
 import threading
-import time
 from contextlib import closing, suppress
 from types import SimpleNamespace
 from uuid import uuid4
@@ -40,6 +39,7 @@ class Relay:
         self.sent = bytearray()
         self.lose = None  # The start of a request whose answer never arrives.
         self.lost = 0
+        self.lock = threading.Lock()  # For what the threads of several connections change.
         self.accepted = {}  # The port of each connection, with the thread that keeps its bytes.
         self.listener = socket.create_server(("127.0.0.1", 0))
         self.url = f"http://127.0.0.1:{self.listener.getsockname()[1]}"
@@ -71,11 +71,13 @@ class Relay:
         stream = bytearray()
         with client, suppress(OSError):
             while data := client.recv(65536):
-                self.sent += data
+                with self.lock:
+                    self.sent += data
+                lose = self.lose  # A test can change it at any time.
                 # A request can arrive in pieces. Only what is new counts.
-                since = max(0, len(stream) - len(self.lose or b"") + 1)
+                since = max(0, len(stream) - len(lose or b"") + 1)
                 stream += data
-                if self.lose is not None and self.lose in stream[since:]:
+                if lose is not None and lose in stream[since:]:
                     losing.set()
                 if server is not None:
                     with suppress(OSError):
@@ -88,7 +90,8 @@ class Relay:
         with server, suppress(OSError):
             while data := server.recv(65536):
                 if losing.is_set():  # The Server has done it by now.
-                    self.lost += 1
+                    with self.lock:
+                        self.lost += 1
                     break
                 client.sendall(data)
         with suppress(OSError):
@@ -103,7 +106,8 @@ class Relay:
         for keeper in list(self.accepted.values()):
             keeper.join(allow(20))
             assert not keeper.is_alive(), "a connection of the Client is still open"
-        return bytes(self.sent)
+        with self.lock:
+            return bytes(self.sent)
 
     def close(self):
         self.listener.close()
@@ -194,14 +198,19 @@ def test_a_credential_sent_last_is_seen(raw_relay, monkeypatch):
         first.sendall(b"harmless")
         assert first.recv(64) == b"answer"
 
+    copy = threading.Event()
+
     def slow(*args):
-        time.sleep(0.5)
+        copy.wait()
         keep(*args)
 
     monkeypatch.setattr(raw_relay, "_keep", slow)
     with connect(address) as last:
         last.sendall(b"the credential")
     assert raw_relay.sent == b"harmless"  # Not copied yet.
+    # The check starts first in nearly every run. It has to wait for the copy in all of them.
+    release = threading.Timer(0.1, copy.set)
+    release.start()
     with pytest.raises(AssertionError, match="the credential"):
         sent_none_of(raw_relay, {"the credential"})
 
@@ -416,6 +425,53 @@ def test_a_move_keeps_a_member_that_joined_at_the_new_address(ws, relays, releas
     client.start()
     run(works)
     client.power_off()
+
+
+def test_a_connection_without_an_answer_completes_after_a_move(ws, relays):
+    """The Server took the connection, whose credential is not the session's earlier one."""
+    server, client, _ = account_stack(ws, "owner854u")
+    old, new = relays(server), relays(server)
+    agent = str(uuid4())
+    seen = {}
+
+    async def lose_the_answer():
+        async with client.session(thread=agent) as call:
+            seen["member"] = (await call("register", name="First", description="Works."))["member_id"]
+            seen["before"] = stored_credentials(client)
+            await call("release_binding")
+            old.lose = b" /v1/members/"  # The connection, and every question about it.
+            with pytest.raises(AssertionError):
+                await call("connect_binding", member_id=seen["member"])
+        assert old.lost
+
+    async def move():
+        moved = json.loads(await client.owner("server-moved", "--from", old.url))
+        assert moved["sessions"] == 1
+
+    async def completes():
+        async with client.session(thread=agent) as call:
+            await call("connect_binding", member_id=seen["member"])
+            assert (await call("list_rooms"))["rooms"] == []
+            assert (await call("binding_status"))["bound_member"]["member_id"] == seen["member"]
+
+    configure(client, server_url=old.url)
+    client.start()
+    run(lose_the_answer)
+    client.power_off()
+    (candidate,) = stored_credentials(client) - seen["before"]
+    with closing(sqlite3.connect(server.db)) as db:
+        bound = "SELECT bound, binding_epoch FROM member_bindings WHERE member_id = ?"
+        before = db.execute(bound, (seen["member"],)).fetchone()
+    assert before[0] == 1  # Only the answer was lost.
+    configure(client, server_url=new.url)
+    run(move)
+    client.start()
+    run(completes)
+    client.power_off()
+    assert candidate.encode() in new.all_sent()
+    assert stored_credentials(client) == seen["before"] | {candidate}
+    with closing(sqlite3.connect(server.db)) as db:
+        assert db.execute(bound, (seen["member"],)).fetchone() == before
 
 
 @pytest.mark.parametrize("lost_at", ["new_address", "old_address"])
