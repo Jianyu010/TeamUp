@@ -71,3 +71,35 @@ def test_the_loop_parent_still_touches_the_triggers_when_the_lock_module_is_unav
     test_loop._ask_for_stacks("teamup_create_room")
     assert trigger.exists()
     assert "shared log skipped (FileNotFoundError)" in capsys.readouterr().err
+
+
+def _broken_log_turn(folder):
+    """A log_turn.py whose contents are not valid Python."""
+    (folder / "log_turn.py").write_text("def append(kept, text:\n", encoding="utf-8")
+
+
+def test_the_parent_says_when_the_lock_module_is_broken_python(
+    tmp_path, capsys, monkeypatch
+):
+    _broken_log_turn(tmp_path)
+    monkeypatch.setattr(_live_server, "STALL_WATCH", tmp_path)
+    monkeypatch.setattr(_live_server, "_STALL_LOG_MODULE", None)
+    kept = tmp_path / "stalls.log"
+    append_stall_log(kept, "=== a test\n")
+    assert not kept.exists()
+    assert "shared log skipped (SyntaxError)" in capsys.readouterr().err
+
+
+def test_the_loop_parent_still_touches_the_triggers_when_the_lock_module_is_broken_python(
+    tmp_path, capsys, monkeypatch
+):
+    _broken_log_turn(tmp_path)
+    monkeypatch.setattr(test_loop, "_ON_DEMAND_WATCH", tmp_path)
+    kept = tmp_path / "stalls.log"
+    monkeypatch.setenv("TEAMUP_TEST_STALL_DUMP_LOG", str(kept))
+    trigger = tmp_path / "server.stall-dump"
+    monkeypatch.setattr(test_loop, "_STALL_TRIGGERS", [trigger])
+    test_loop._ask_for_stacks("teamup_create_room")
+    assert trigger.exists()
+    assert not kept.exists()
+    assert "shared log skipped (SyntaxError)" in capsys.readouterr().err

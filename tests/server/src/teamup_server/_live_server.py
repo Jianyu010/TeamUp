@@ -79,7 +79,7 @@ def append_stall_log(kept, text):
     """Append a block to the shared stall log under the lock the children use."""
     try:
         _stall_log().append(kept, text)
-    except (OSError, ImportError, AttributeError) as error:
+    except (OSError, ImportError, AttributeError, SyntaxError) as error:
         print(
             f"stall-watch: shared log skipped ({type(error).__name__})",
             file=sys.stderr,

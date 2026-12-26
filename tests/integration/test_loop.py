@@ -60,7 +60,7 @@ def _append_stall_log(kept, text):
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         module.append(kept, text)
-    except (OSError, ImportError, AttributeError) as error:
+    except (OSError, ImportError, AttributeError, SyntaxError) as error:
         print(f"stall-watch: shared log skipped ({type(error).__name__})", file=sys.stderr)
 
 
