@@ -119,7 +119,6 @@ def test_kimi_driver_rejects_invalid_addresses_and_endpoints(tmp_path):
     assert asyncio.run(kimi.submit_kimi(remote, CONVERSATION, None, "x")) is False
 
 
-@pytest.mark.macos
 def test_kimi_desktop_state_default(tmp_path, monkeypatch):
     desktop = tmp_path / "desktop"
     monkeypatch.setattr(kimi, "KIMI_DESKTOP_STATE", desktop)
