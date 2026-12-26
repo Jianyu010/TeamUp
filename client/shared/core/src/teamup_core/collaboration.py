@@ -11010,8 +11010,9 @@ class Collaboration:
             """,
             (_rfc3339(now_dt), room_id),
         )
-        # The triggers wrote a roster change and a revision for each of the last members,
-        # and a change for this update of the room, so the sync tables are emptied after both.
+        # The triggers wrote a roster change and a revision for each of the last members, and
+        # two changes for this update of the room, one of the room and one of its Board, so
+        # the sync tables are emptied after both.
         for table in _PURGE_SYNC_TABLES:
             connection.execute(f"DELETE FROM {table} WHERE room_id = ?", (room_id,))
         return True
@@ -11124,12 +11125,17 @@ class Collaboration:
         return True
 
     def _purge_expired_private_rooms(self) -> bool:
-        """Run one bounded pass of purge batches; return whether a room that did not fail is left."""
+        """Run one bounded pass of purge batches.
+
+        Return whether more work is due at once: a room that did not fail is still queued, or
+        the pass removed the rows of a purged room, of which more may follow.
+        """
         if not self._ensure_delete_indexes():
             return False
         with self._transaction() as connection:
             due = self._expired_private_rooms(connection, _utc_micros(self._now_datetime()))
-            # Rows that an earlier Server left in a purged room go after the rooms that are due.
+            # The rows that an earlier Server left in a purged room are taken after the due
+            # rooms that did not fail, and before those that did.
             leftover = self._purged_room_with_rows(connection)
         rooms = due if leftover is None else [*due, leftover]
         self._failed_purges = {room: None for room in list(self._failed_purges) if room in rooms}
