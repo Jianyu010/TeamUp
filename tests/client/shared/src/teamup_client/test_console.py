@@ -2499,8 +2499,8 @@ class NegotiatingUpstream:
             return profile
         if path == "/rooms":
             return {"rooms": []}
-        if path == "/room-directory":
-            raise ClientError("not_found", "Directory is unavailable on this Server")
+        if path in ("/room-directory", "/sync/capabilities"):
+            raise ClientError("not_found", "Unknown route")
         if path in self.deny:
             raise ClientError("not_found", "Unknown route")
         raise AssertionError(path)
@@ -2853,8 +2853,8 @@ class RaceUpstream:
                 ],
             }[token]
             return {"rooms": joined}
-        if path == "/room-directory":
-            raise ClientError("not_found", "Directory is unavailable on this Server")
+        if path in ("/room-directory", "/sync/capabilities"):
+            raise ClientError("not_found", "Unknown route")
         if path in (f"/rooms/{ROOM}/tasks", f"/rooms/{SHARED_ROOM}/tasks"):
             return {"tasks": [], "next_after": None}
         raise AssertionError(path)

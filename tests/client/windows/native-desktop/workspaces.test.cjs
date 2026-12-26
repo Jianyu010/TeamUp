@@ -46,6 +46,27 @@ test('one inventory merges rooms and namespaces colliding local session IDs',asy
   assert.equal(data.rooms[0].leadership_epoch,2);
   assert.equal(JSON.stringify(data).includes('private-owner'),false);
 });
+test('the merged Workspace says for each profile when its session may be missing only for now',async()=>{
+  const {workspaces,snapshots,failures}=setup();
+  const worker=(await workspaces.workspace()).sessions.find(s=>s.label==='Worker').profile;
+  const pending=async()=>{
+    const {profiles,sessions}=await workspaces.workspace();
+    assert.equal(profiles.length,2);
+    assert.equal(sessions.some(s=>s.label==='Lead'&&profiles.find(p=>p.id===s.profile).pending),false);
+    assert.equal(JSON.stringify(profiles).includes('worker'),false);  // Opaque, like the session IDs.
+    return profiles.find(p=>p.id===worker).pending;
+  };
+  assert.equal(await pending(),false);
+  snapshots.get('worker').bindings_pending=true;
+  assert.equal(await pending(),true);
+  delete snapshots.get('worker').bindings_pending;
+  Object.assign(snapshots.get('worker').sessions[0],{state:'unavailable',member_id:null});
+  assert.equal(await pending(),true);
+  snapshots.get('worker').sessions=[];
+  assert.equal(await pending(),false);
+  failures.add('worker');
+  assert.equal(await pending(),true);
+});
 test('selecting a worker forwards its exact original session and never writes through the lead',async()=>{
   const {workspaces,handler,calls}=setup();const data=await workspaces.workspace();
   const worker=data.sessions.find(s=>s.label==='Worker');
@@ -952,6 +973,8 @@ test('a revoked profile clears its rooms, also when no other profile is availabl
   const cleared = await workspaces.workspace();
   assert.deepEqual(cleared.rooms, []);
   assert.deepEqual(cleared.sessions.map(item => item.state), ['unavailable']);
+  // Its sessions have ended: nobody waits for them, unlike for a profile that cannot be read.
+  assert.deepEqual(cleared.profiles.map(item => item.pending), [false]);
   answer = () => Response.json({state: 'unavailable'}, {status: 503});
   await assert.rejects(workspaces.workspace(), /unavailable/);
 });
