@@ -10,7 +10,9 @@ import json
 import socket
 import sqlite3
 import threading
+import time
 from contextlib import closing, suppress
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -38,6 +40,7 @@ class Relay:
         self.sent = bytearray()
         self.lose = None  # The start of a request whose answer never arrives.
         self.lost = 0
+        self.accepted = {}  # The port of each connection, with the thread that keeps its bytes.
         self.listener = socket.create_server(("127.0.0.1", 0))
         self.url = f"http://127.0.0.1:{self.listener.getsockname()[1]}"
         threading.Thread(target=self._accept, daemon=True).start()
@@ -45,33 +48,62 @@ class Relay:
     def _accept(self):
         with suppress(OSError):
             while True:
-                client, _ = self.listener.accept()
+                client, (_, port) = self.listener.accept()
                 try:
                     server = socket.create_connection(("127.0.0.1", self.target))
                 except OSError:
-                    client.close()
-                    continue
+                    server = None  # What the Client sends is kept all the same.
                 losing = threading.Event()
-                for source, sink, kept in ((client, server, self.sent), (server, client, None)):
+                keeper = threading.Thread(
+                    target=self._keep, args=(client, server, losing), daemon=True
+                )
+                keeper.start()
+                self.accepted[port] = keeper
+                if server is None:
+                    client.shutdown(socket.SHUT_WR)
+                else:
                     threading.Thread(
-                        target=self._copy, args=(source, sink, kept, losing), daemon=True
+                        target=self._answer, args=(server, client, losing), daemon=True
                     ).start()
 
-    def _copy(self, source, sink, kept, losing):
-        with suppress(OSError):
-            while data := source.recv(65536):
-                if kept is not None:
-                    kept += data
-                    if self.lose is not None and data.startswith(self.lose):
-                        losing.set()
-                elif losing.is_set():  # The Server has done it by now.
+    def _keep(self, client, server, losing):
+        """Read until the Client has closed, also when the Server is gone."""
+        stream = bytearray()
+        with client, suppress(OSError):
+            while data := client.recv(65536):
+                self.sent += data
+                # A request can arrive in pieces. Only what is new counts.
+                since = max(0, len(stream) - len(self.lose or b"") + 1)
+                stream += data
+                if self.lose is not None and self.lose in stream[since:]:
+                    losing.set()
+                if server is not None:
+                    with suppress(OSError):
+                        server.sendall(data)
+        if server is not None:
+            with suppress(OSError):
+                server.shutdown(socket.SHUT_WR)
+
+    def _answer(self, server, client, losing):
+        with server, suppress(OSError):
+            while data := server.recv(65536):
+                if losing.is_set():  # The Server has done it by now.
                     self.lost += 1
                     break
-                sink.sendall(data)
-        for end in (source, sink):
-            with suppress(OSError):
-                end.shutdown(socket.SHUT_RDWR)
-        source.close()
+                client.sendall(data)
+        with suppress(OSError):
+            client.shutdown(socket.SHUT_WR)
+
+    def all_sent(self):
+        """Everything that was sent here. The Client must have stopped."""
+        # Connections are accepted in order, so after this one none is left waiting.
+        with socket.create_connection(self.listener.getsockname()) as last:
+            port = last.getsockname()[1]
+            wait_for(lambda: port in self.accepted, what="the relay to accept every connection")
+        for keeper in list(self.accepted.values()):
+            keeper.join(allow(20))
+            assert not keeper.is_alive(), "a connection of the Client is still open"
+        return bytes(self.sent)
 
     def close(self):
         self.listener.close()
@@ -130,9 +162,61 @@ def run(scenario):
 
 
 def sent_none_of(relay, credentials):
-    wait_for(lambda: relay.sent, what="a request from the Client")
-    assert credentials
-    assert not [value for value in credentials if value.encode() in relay.sent]
+    sent = relay.all_sent()
+    assert sent and credentials
+    assert not [value for value in credentials if value.encode() in sent]
+
+
+@pytest.fixture
+def raw_relay():
+    """A relay to a Server that answers each piece it receives."""
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        def serve():
+            with suppress(OSError):
+                while True:
+                    threading.Thread(target=answer, args=listener.accept()[:1], daemon=True).start()
+
+        def answer(connection):
+            with connection, suppress(OSError):
+                while connection.recv(65536):
+                    connection.sendall(b"answer")
+
+        threading.Thread(target=serve, daemon=True).start()
+        relay = Relay(SimpleNamespace(port=listener.getsockname()[1]))
+        yield relay
+        relay.close()
+
+
+def test_a_credential_sent_last_is_seen(raw_relay, monkeypatch):
+    """The relay is slow, and the Client has already stopped."""
+    address, keep, connect = raw_relay.listener.getsockname(), raw_relay._keep, socket.create_connection
+    with connect(address) as first:
+        first.sendall(b"harmless")
+        assert first.recv(64) == b"answer"
+
+    def slow(*args):
+        time.sleep(0.5)
+        keep(*args)
+
+    monkeypatch.setattr(raw_relay, "_keep", slow)
+    with connect(address) as last:
+        last.sendall(b"the credential")
+    assert raw_relay.sent == b"harmless"  # Not copied yet.
+    with pytest.raises(AssertionError, match="the credential"):
+        sent_none_of(raw_relay, {"the credential"})
+
+
+def test_an_answer_is_lost_also_if_the_request_arrives_in_pieces(raw_relay):
+    with socket.create_connection(raw_relay.listener.getsockname()) as client:
+        client.sendall(b"POST /v1/members HTTP/1.1")  # An earlier one does not count.
+        assert client.recv(64) == b"answer"
+        raw_relay.lose = b"POST /v1/members "
+        for piece in (b"GET /v1/other POST /v1", b"/mem"):
+            client.sendall(piece)
+            assert client.recv(64) == b"answer"
+        client.sendall(b"bers HTTP/1.1")
+        assert client.recv(64) == b""
+    assert raw_relay.lost == 1
 
 
 @pytest.mark.parametrize("way", ["edited_in_place", "inherited_directory"])
@@ -216,7 +300,7 @@ def test_another_server_never_receives_a_stored_member_credential(ws, elsewhere,
     run(join_server_b)
     client.power_off()
     sent_none_of(relay, credentials)
-    assert token_b.encode() in relay.sent
+    assert token_b.encode() in relay.all_sent()
 
     server_a.start()
     client.config_path.write_text(original)
@@ -618,7 +702,7 @@ def test_a_binding_of_another_account_that_nobody_pinned_still_answers(ws, relay
         run(answers)
         assert client.proc.text().count("works with a member of another account") == 1
         client.stop()
-        assert b"POST /v1/members " not in relay.sent  # The Server says whose member it is.
+        assert b"POST /v1/members " not in relay.all_sent()  # The Server says whose member it is.
         # Nothing was pinned or moved, and the signed-in account has no say over the member.
         assert stored() == before
         other = {**place, "session_key": "another", "member_token": new_secret(), "force": True}
