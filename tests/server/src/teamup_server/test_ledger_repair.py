@@ -23,7 +23,11 @@ from teamup_core.reconciliation_ledger import (
     load_and_verify_ledger,
 )
 from teamup_server import ledger_repair
-from teamup_server.collaboration import Collaboration, ledger_state_offline
+from teamup_server.collaboration import (
+    Collaboration,
+    CollaborationError,
+    ledger_state_offline,
+)
 from teamup_server.private_paths import (
     FIRST_SETUP_MARKER,
     PrivatePathError,
@@ -76,6 +80,17 @@ class Deployment:
                 "INSERT INTO room_visible_to_decisions (digest, room_id, kind, ledger_seq) "
                 "VALUES (?, 'r', 'visible_to_revoked', 1)", (digest,),
             )
+
+    def late_wal(self):
+        """The WAL of a process that committed to the database and was killed."""
+        copy = self.folder / "copy.db"
+        shutil.copyfile(self.database, copy)
+        with closing(sqlite3.connect(copy)) as db:
+            with db:
+                db.execute("CREATE TABLE late (x)")
+            late = Path(f"{copy}-wal").read_bytes()
+        assert late
+        return late
 
     def files(self):
         """Every file; the database by its digest, so that a failure stays readable."""
@@ -208,14 +223,7 @@ def test_a_shared_windows_folder_is_refused_for_the_saved_line(stopped):
 
 def test_a_wal_that_appears_before_the_lock_is_left_alone(stopped, monkeypatch):
     # A process that commits and is killed after the WAL was inspected, before the lock.
-    main, wal = stopped.database, stopped.folder / "server.db-wal"
-    copy = stopped.folder / "copy.db"
-    shutil.copyfile(main, copy)
-    with closing(sqlite3.connect(copy)) as db:
-        with db:
-            db.execute("CREATE TABLE late (x)")
-        late = Path(f"{copy}-wal").read_bytes()
-    assert late
+    main, wal, late = stopped.database, stopped.folder / "server.db-wal", stopped.late_wal()
     before, connect = main.read_bytes(), sqlite3.connect
 
     def commit_first(*args, **kwargs):
@@ -226,6 +234,47 @@ def test_a_wal_that_appears_before_the_lock_is_left_alone(stopped, monkeypatch):
     monkeypatch.setattr(sqlite3, "connect", commit_first)
     with ledger_state_offline(main) as (deployment, _):
         assert deployment == stopped.id
+    assert (main.read_bytes(), wal.read_bytes()) == (before, late)
+
+
+def refuse_to_look_at_the_wal(patch, error):
+    """From the next SQLite connection on; also when the file goes after ``exists``."""
+    connect, exists, look = sqlite3.connect, Path.exists, Path.stat
+
+    def stat(path, **kwargs):
+        if path.name.endswith("-wal"):
+            raise error("the WAL")
+        return look(path, **kwargs)
+
+    def connecting(*args, **kwargs):
+        patch.setattr(Path, "stat", stat)
+        patch.setattr(
+            Path, "exists", lambda path: path.name.endswith("-wal") or exists(path)
+        )
+        return connect(*args, **kwargs)
+
+    patch.setattr(sqlite3, "connect", connecting)
+
+
+@pytest.mark.parametrize("error", [FileNotFoundError, PermissionError])
+def test_a_busy_database_is_named_when_its_wal_cannot_be_looked_at(stopped, monkeypatch, error):
+    with closing(sqlite3.connect(stopped.database, isolation_level=None)) as other:
+        other.execute("BEGIN IMMEDIATE")
+        with monkeypatch.context() as patch:
+            refuse_to_look_at_the_wal(patch, error)
+            with pytest.raises(CollaborationError) as refused, ledger_state_offline(stopped.database):
+                pass
+    assert refused.value.code == "database_busy"
+
+
+def test_a_wal_that_cannot_be_looked_at_under_the_lock_stays(stopped, monkeypatch):
+    main, wal, late = stopped.database, stopped.folder / "server.db-wal", stopped.late_wal()
+    wal.write_bytes(late)
+    before = main.read_bytes()
+    with monkeypatch.context() as patch:
+        refuse_to_look_at_the_wal(patch, PermissionError)
+        with ledger_state_offline(main) as (deployment, _):
+            assert deployment == stopped.id
     assert (main.read_bytes(), wal.read_bytes()) == (before, late)
 
 

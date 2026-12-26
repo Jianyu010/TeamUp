@@ -2664,7 +2664,12 @@ def ledger_state_offline(
                     connection.execute("PRAGMA locking_mode = EXCLUSIVE")
                     connection.execute("BEGIN EXCLUSIVE")
                 finally:
-                    has_wal = wal.exists() and wal.stat().st_size > 0
+                    try:
+                        has_wal = wal.stat().st_size > 0
+                    except FileNotFoundError:  # The other process may just have removed it.
+                        has_wal = False
+                    except OSError:  # It may hold commits, so closing must not move them.
+                        has_wal = True
                     connection.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, has_wal)
                 if storage is not None:
                     storage.verify()
