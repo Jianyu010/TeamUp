@@ -34,7 +34,6 @@ def small_disk(tmp_path):
     """
     folder = tmp_path / "disk"
     folder.mkdir()
-    script = None
     if sys.platform == "darwin":
         image = tmp_path / "disk.dmg"
         mount = [
@@ -46,11 +45,11 @@ def small_disk(tmp_path):
         script, end = tmp_path / "mount.txt", tmp_path / "unmount.txt"
         select = f'select vdisk file="{tmp_path / "disk.vhd"}"\n'
         script.write_text(
-            f'create vdisk file="{tmp_path / "disk.vhd"}" maximum=16 type=fixed\n{select}'
-            "attach vdisk\ncreate partition primary\nformat fs=fat quick\n"
+            f'create vdisk file="{tmp_path / "disk.vhd"}" maximum=64 type=fixed\n{select}'
+            "attach vdisk\ncreate partition primary\nformat fs=ntfs quick\n"
             f'assign mount="{folder}"\n'
         )
-        end.write_text(f'{select}select partition 1\nremove mount="{folder}"\ndetach vdisk\n')
+        end.write_text(f"{select}detach vdisk\n")
         mount, unmount = [["diskpart", "/s", str(script)]], ["diskpart", "/s", str(end)]
     else:
         options = f"size=8m,mode=0700,uid={os.getuid()},gid={os.getgid()}"
@@ -62,6 +61,7 @@ def small_disk(tmp_path):
     except (OSError, subprocess.CalledProcessError) as error:
         if "GITHUB_ACTIONS" in os.environ:
             print(getattr(error, "stdout", None), getattr(error, "stderr", None))
+            subprocess.run(unmount, check=False, capture_output=True, timeout=90)
             raise
         pytest.skip(f"a file system of its own needs more rights here: {error}")
     try:
