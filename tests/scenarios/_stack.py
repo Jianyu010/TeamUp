@@ -18,7 +18,7 @@ import sys
 import tempfile
 import threading
 import time
-from contextlib import asynccontextmanager, closing, suppress
+from contextlib import ExitStack, asynccontextmanager, closing, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -204,33 +204,77 @@ def install_venv(venv, packages):
 
 
 class Proc:
+    """One started program. ``stop`` and ``kill`` return once it has ended, or raise.
+
+    On Windows ``child`` can be only a launcher: the ``python.exe`` of a venv and the
+    installed ``teamup*.exe`` start the real program as their own child, which outlives
+    them. There a Job Object owns the whole tree, and ending the job ends all of it.
+    """
+
     def __init__(self, name, argv, log, env=None, cwd=ROOT):
         self.name = name
         self.log = Path(log)
-        self._output = self.log.open("ab")
-        self.child = subprocess.Popen(
-            argv,
-            cwd=cwd,
-            env=clean_env() | (env or {}),
-            stdout=self._output,
-            stderr=self._output,
-        )
+        self._unproven = None
+        self._tree = ExitStack()
+        output = self._tree.enter_context(self.log.open("ab"))
+        launch_env = clean_env() | (env or {})
+        options = {"cwd": cwd, "stdout": output, "stderr": output}
+        try:
+            if os.name == "nt":
+                from tests.integration._windows_server import process_tree
+
+                self.child = self._tree.enter_context(process_tree(argv, env=launch_env, **options))
+            else:
+                self.child = subprocess.Popen(argv, env=launch_env, **options)
+        except BaseException:
+            self._tree.close()
+            raise
 
     def alive(self):
-        return self.child.poll() is None
+        return self.returncode() is None
 
     def returncode(self):
-        return self.child.poll()
+        """The exit status; None also after a failed ``stop``, whatever ``child`` says."""
+        return None if self._unproven else self.child.poll()
 
     def stop(self):
-        if self.child.poll() is None:
+        """End the program, gracefully where the system can, and wait until it is gone."""
+        self._end(graceful=True)
+
+    def kill(self):
+        """Cut the program's power and wait until it is gone."""
+        self._end(graceful=False)
+
+    def _end(self, *, graceful):
+        if self._unproven:
+            raise AssertionError(self._unproven)
+        if os.name == "nt":
+            # The job can be closed only once. Until that has proved the end, every
+            # further call fails with the name. POSIX asks the program itself again.
+            self._unproven = f"{self.name} (process {self.child.pid}) may still be running"
+        try:
+            # Closing the tree ends it on Windows, also when the launcher ended first.
+            with self._tree:
+                if os.name != "nt":
+                    self._end_child(graceful)
+        except subprocess.TimeoutExpired as error:
+            message = (
+                f"{self.name} (process {self.child.pid}) has not ended "
+                f"{error.timeout:g}s after it was killed"
+            )
+            if self._unproven:
+                self._unproven = message
+            raise AssertionError(message) from None
+        self._unproven = None
+
+    def _end_child(self, graceful):
+        if graceful and self.child.poll() is None:
             self.child.terminate()
-            try:
+            with suppress(subprocess.TimeoutExpired):
                 self.child.wait(timeout=allow(8))
-            except subprocess.TimeoutExpired:
-                self.child.kill()
-                self.child.wait(timeout=allow(5))
-        self._output.close()
+        if self.child.poll() is None:
+            self.child.kill()
+            self.child.wait(timeout=allow(5))
 
     def text(self):
         return self.log.read_text(errors="replace") if self.log.exists() else ""
@@ -288,10 +332,19 @@ class Workspace:
         return "\n".join(parts)
 
     def close(self):
+        problems = []
         for proc in reversed(self.procs):
-            with suppress(Exception):
+            try:
                 proc.stop()
-        remove_folder(self.root)
+            except (AssertionError, OSError) as error:
+                problems.append(f"{proc.name}: {error}")
+        try:
+            remove_folder(self.root)
+        except OSError as error:
+            problems.append(f"cleanup: {error}")
+        if problems and self.root.exists():
+            problems.append(f"the folder {self.root.name} is still there")
+        assert not problems, "; ".join(problems)
 
 
 # Server ----------------------------------------------------------------------
@@ -352,6 +405,20 @@ class Server:
         return ssl.create_default_context(cafile=self.tls[0]) if self.tls else True
 
     def start(self):
+        if self.proc is not None:
+            # A busy process may not answer on its port in time, so ask it directly.
+            if self.proc.alive():
+                raise AssertionError(
+                    "The Server was not started: its earlier process "
+                    f"{self.proc.child.pid} has not ended"
+                )
+            self.proc.stop()
+        if tcp_ready(self.port):
+            # The wait below would take whatever answers here for the new Server.
+            raise AssertionError(
+                f"The Server was not started: port {self.port} still answers, "
+                "so an earlier process has not ended"
+            )
         argv, env = command("server", self.bin_dir)
         argv += ["--db", str(self.db), "--port", str(self.port), *self.server_args]
         if self.tls:
