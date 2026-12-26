@@ -804,7 +804,7 @@ def test_a_revoke_leaves_a_child_alone_whose_purge_has_begun(world: World, monke
         world.core.record_leadership_heartbeat(family.lead.token)
     monkeypatch.setattr("teamup_core.collaboration._PURGE_BATCH_ROWS", 3)
     with world.core._transaction(write=True) as connection:
-        assert not world.core._purge_private_room_batch(connection, family.child)
+        assert not world.core._purge_private_room_batch(connection, family.child, world.clock.now)
     before = world.rows("SELECT * FROM rooms WHERE room_id = ?", family.child)
     assert world.rows("SELECT production_expires_us FROM rooms WHERE room_id = ?", family.child) == [(-deadline,)]
 
