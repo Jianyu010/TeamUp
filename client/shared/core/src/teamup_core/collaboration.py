@@ -11045,33 +11045,46 @@ class Collaboration:
                 place(row["room_id"])
         return list(ordered)
 
-    def _purged_room_with_rows(self, connection: sqlite3.Connection) -> str | None:
-        """The first room, by ID, that is purged and still has rows in the sync tables (#834).
+    def _purged_rooms_with_rows(self, connection: sqlite3.Connection) -> list[str]:
+        """Purged rooms that still have rows in the sync tables and need a batch (#834).
 
         An earlier Server emptied those tables before it deleted the last members, so its
-        triggers filled them again. The search passes over the tombstones ``_ROOM_ARCHIVE_BATCH``
-        at a time, once per Server run. It returns a room that has rows before it goes past it,
-        so a room that failed or ran out of batches is found again.
+        triggers filled them again. First every room whose batch failed before: it has its rows
+        still and is tried again, as a due room that failed is. Then the other rooms, by ID,
+        among the next ``_ROOM_ARCHIVE_BATCH`` tombstones. The search stays in front of a room
+        that has rows and did not fail, and goes past one that failed; a failed room holds up
+        none behind it. It passes over every tombstone once per Server run.
         """
+        # A purged room keeps its rows until its batch succeeds.
+        failed = [
+            room for room in self._failed_purges
+            if connection.execute(
+                "SELECT 1 FROM rooms WHERE room_id = ? AND purged_at IS NOT NULL", (room,)
+            ).fetchone()
+        ]
         if self._purged_rows_checked:
-            return None
+            return failed
         purged = connection.execute(
             "SELECT room_id FROM rooms WHERE purged_at IS NOT NULL AND room_id > ? "
             "ORDER BY room_id LIMIT ?",
             (self._purged_rows_after, _ROOM_ARCHIVE_BATCH),
         ).fetchall()
+        found: list[str] = []
         for row in purged:
+            if row["room_id"] in self._failed_purges:
+                continue
             for table in _PURGE_SYNC_TABLES:
                 if connection.execute(
                     f"SELECT 1 FROM {table} WHERE room_id = ?", (row["room_id"],)
                 ).fetchone():
-                    return row["room_id"]
-        if len(purged) < _ROOM_ARCHIVE_BATCH:
+                    found.append(row["room_id"])
+                    break
+        if not found and len(purged) < _ROOM_ARCHIVE_BATCH:
             # No purge of this Server leaves rows behind, so one look at every tombstone is enough.
             self._purged_rows_checked = True
-        else:
+        elif not found:
             self._purged_rows_after = purged[-1]["room_id"]
-        return None
+        return [*failed, *found]
 
     def _ensure_delete_indexes(self) -> bool:
         """Add the missing indexes to an existing database; return whether all of them exist (#824).
@@ -11136,8 +11149,8 @@ class Collaboration:
             due = self._expired_private_rooms(connection, _utc_micros(self._now_datetime()))
             # The rows that an earlier Server left in a purged room are taken after the due
             # rooms that did not fail, and before those that did.
-            leftover = self._purged_room_with_rows(connection)
-        rooms = due if leftover is None else [*due, leftover]
+            leftovers = self._purged_rooms_with_rows(connection)
+        rooms = [*due, *leftovers]
         self._failed_purges = {room: None for room in list(self._failed_purges) if room in rooms}
         healthy = [room for room in rooms if room not in self._failed_purges]
         queue = deque([*healthy, *self._failed_purges])
@@ -11165,10 +11178,8 @@ class Collaboration:
             # The write lock is not fair: leave it free long enough for a waiting writer.
             shortest, longest = _PURGE_PAUSE_SECONDS
             sleep(min(max(monotonic() - started, shortest), longest))
-        # More purged rooms may stand behind the one whose rows are gone now.
-        return (leftover is not None and leftover not in self._failed_purges) or any(
-            room not in self._failed_purges for room in queue
-        )
+        # More purged rooms may stand behind one whose rows this pass took.
+        return any(room not in self._failed_purges for room in (*leftovers, *queue))
 
     def sweep_private_rooms(self) -> bool:
         """Evaluate private-room leadership grace deadlines and purge expired production copies (#291, #315, #317)."""
