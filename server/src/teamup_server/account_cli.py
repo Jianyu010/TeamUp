@@ -57,7 +57,13 @@ def check_ledger(args: argparse.Namespace) -> None:
         raise ValueError(
             f"--ledger applies only to disable. {args.command} is not recorded in the ledger."
         )
-    if not args.ledger.is_file():
+    try:
+        found = args.ledger.is_file()
+    except OSError as exc:  # for example a directory that this user may not search
+        raise ValueError(
+            f"The ledger {args.ledger} could not be looked at ({exc.strerror}). Nothing was changed."
+        ) from None
+    if not found:
         # Creating it would hide a mistyped path: the Server would never read the entry.
         raise ValueError(
             f"The ledger {args.ledger} is not an existing file. Nothing was changed. Use the path "

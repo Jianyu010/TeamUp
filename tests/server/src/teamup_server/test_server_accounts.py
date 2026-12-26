@@ -629,6 +629,69 @@ def test_an_account_disabled_without_an_entry_gets_one_later(tmp_path):
         restored.create_account("alice", PASSWORD)
 
 
+def test_two_commands_at_once_add_one_missing_entry(tmp_path, monkeypatch):
+    db, ledger = tmp_path / "teamup.db", tmp_path / "ledger.jsonl"
+    owner = collaboration.Collaboration(db, {})
+    owner.create_account("alice", PASSWORD)
+    owner.disable_account("alice")
+    ledger.touch()
+    # Each has its own connections and locks, like a process of its own.
+    first, second = (
+        collaboration.Collaboration(db, {}, reconciliation_ledger_path=ledger) for _ in range(2)
+    )
+    read = collaboration.load_and_verify_ledger
+    other = Thread(target=second.disable_account, args=("alice",), kwargs={"record_missing": True})
+
+    def read_and_let_the_other_try(*args, **kwargs):
+        entries = read(*args, **kwargs)
+        monkeypatch.setattr(collaboration, "load_and_verify_ledger", read)
+        other.start()
+        other.join(0.5)  # The database's write lock must keep it from looking until this one is done.
+        return entries
+
+    monkeypatch.setattr(collaboration, "load_and_verify_ledger", read_and_let_the_other_try)
+    first.disable_account("alice", record_missing=True)
+    other.join(PROCESS_START_TIMEOUT)
+    assert not other.is_alive()
+    assert _kinds(ledger) == ["account_disabled"]
+
+
+@pytest.mark.parametrize("content", ["{nope\n", "foreign"])
+def test_a_ledger_that_does_not_verify_is_a_clean_refusal(tmp_path, content):
+    db, ledger = tmp_path / "teamup.db", tmp_path / "ledger.jsonl"
+    collaboration.Collaboration(db, {}).create_account("alice", PASSWORD)
+    if content == "foreign":
+        other = collaboration.Collaboration(tmp_path / "o.db", {}, reconciliation_ledger_path=ledger)
+        other.create_account("alice", PASSWORD)
+        other.disable_account("alice")
+    else:
+        ledger.write_text(content)
+    before = ledger.read_bytes()
+    code, message = _accounts(db, "--ledger", str(ledger), "disable", "alice")
+    assert code == 2 and "error: Reconciliation blocked: " in message and "Traceback" not in message
+    assert (_usernames(db), ledger.read_bytes()) == (["alice"], before)
+
+
+def test_a_ledger_that_cannot_be_looked_at_is_a_clean_refusal(tmp_path, monkeypatch, capsys):
+    from teamup_server import main as server_main
+
+    ledger = tmp_path / "ledger.jsonl"
+
+    def denied(path):
+        raise PermissionError(errno.EACCES, "Permission denied", str(path))
+
+    monkeypatch.setattr(type(ledger), "is_file", denied)
+    monkeypatch.setattr(sys, "argv", [
+        "teamup-server", "accounts", "--db", str(tmp_path / "teamup.db"), "--ledger", str(ledger),
+        "disable", "alice",
+    ])
+    with pytest.raises(SystemExit) as stop:
+        server_main.main()
+    assert stop.value.code == 2
+    assert "could not be looked at (Permission denied). Nothing was changed" in capsys.readouterr().err
+    assert not (tmp_path / "teamup.db").exists()
+
+
 def test_a_hidden_room_decision_shows_that_a_ledger_is_used(tmp_path):
     db, ledger = tmp_path / "teamup.db", tmp_path / "ledger.jsonl"
     owner = collaboration.Collaboration(db, {}, reconciliation_ledger_path=ledger)
