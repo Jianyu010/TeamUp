@@ -611,7 +611,8 @@ def test_an_account_disabled_without_an_entry_gets_one_later(tmp_path):
         owner.create_account(name, PASSWORD)
     with closing(sqlite3.connect(db)) as source, closing(sqlite3.connect(backup)) as target:
         source.backup(target)
-    owner.disable_account("alice")
+    for name in ("alice", "bobby"):
+        owner.disable_account(name)
     ledger.touch()
 
     online = collaboration.Collaboration(db, {}, reconciliation_ledger_path=ledger)
