@@ -416,7 +416,7 @@ class _Transport(httpx.AsyncBaseTransport):
 @asynccontextmanager
 async def connect(config, *, transport_ready=None):
     server_socket = None
-    refusal = server_socket_refusal(config.server_socket)
+    refusal = server_socket_refusal(config.server_socket, managed=config.managed_ssh is not None)
     if config.managed_ssh is not None:
         if transport_ready is None:
             raise unavailable(refusal=refusal)

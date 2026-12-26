@@ -386,6 +386,36 @@ def test_a_forward_that_can_never_work_is_not_retried(root, limited, monkeypatch
     assert started
 
 
+@pytest.mark.parametrize("over", [0, 1])
+def test_a_request_is_refused_for_length_only_when_the_forward_can_never_open(root, limited, monkeypatch, over):
+    # The refusal comes before the readiness check: both must judge the same path.
+    async def spawn(*_args, **_options):
+        raise OSError
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    # The socket itself can be a link that is removed later. The forward's own
+    # path has no other link left, so its target does not count.
+    server = folder_for(root.resolve(), LIMIT + over, below="server.sock") / "server.sock"
+    resolve = Path.resolve
+    monkeypatch.setattr(Path, "resolve", lambda path, **options:
+                        server.with_name("d" * LIMIT) if path == server else resolve(path, **options))
+    config = read_config(write_profile(root, root / "client.sock", server_socket=str(server),
+                                       managed_ssh={"host": "team", "remote_port": 1}))
+
+    async def exercise():
+        provider = SSHProvider(Path("/trusted/ssh.py"), config.server_socket, config.managed_ssh)
+        with pytest.raises(_connection.TransportError) as refusal:
+            async with provider.open():
+                pass
+        assert refusal.value.permanent is bool(over)
+        async with connect(config, transport_ready=lambda: False) as upstream:
+            with pytest.raises(ipc.ClientError) as error:
+                await upstream.request("GET", "/rooms", "k" * 43)
+        assert error.value.message.startswith("Use a shorter server_socket path") is bool(over)
+
+    asyncio.run(exercise())
+
+
 def test_serve_starts_and_ends_with_a_server_socket_that_can_never_work(root):
     """Every start that works while a Server is away works here too, and says why once."""
     folder = folder_for(root, LIMIT + 2, below="server.sock")

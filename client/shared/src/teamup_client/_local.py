@@ -180,16 +180,21 @@ def private_socket(path):
     return entry
 
 
-def server_socket_refusal(path) -> str | None:
+def server_socket_refusal(path, *, managed=False) -> str | None:
     """Why no connection through a profile's ``server_socket`` can ever work, or None.
 
     Measured with links resolved, because that is the path the Client connects
-    to. The text is fit for a person or an agent: it holds sizes, never the path.
+    to. A ``managed`` path already has its folder resolved and is used as it is,
+    by the SSH forward too, so a refused one never gets a forward.
+    The text is fit for a person or an agent: it holds sizes, never the path.
     """
     if path is None:
         return None
     try:
-        require_socket_path(path.resolve(), "Use a shorter server_socket path: with links resolved it")
+        require_socket_path(
+            path if managed else path.resolve(),
+            "Use a shorter server_socket path: with links resolved it",
+        )
     except SocketPathError as error:
         return f"{error}. Restart the TeamUp Client after correcting the profile"
     except (OSError, RuntimeError):
