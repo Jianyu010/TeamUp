@@ -10,11 +10,18 @@ from urllib.parse import urlsplit
 
 import websockets
 
-KIMI_DESKTOP_STATE = Path.home() / (
-    "Library/Application Support/kimi-desktop/daimon-share/daimon"
-    "/agents/main/runner.state.json"
-)
-KIMI_CLI_STATE = Path.home() / ".kimi/daimon/agents/main/runner.state.json"
+# None when the process has no home directory: it has no default state file,
+# so the Kimi Driver then needs an explicit `kimi_state`.
+KIMI_DESKTOP_STATE: Path | None
+KIMI_CLI_STATE: Path | None
+try:
+    KIMI_DESKTOP_STATE = Path.home() / (
+        "Library/Application Support/kimi-desktop/daimon-share/daimon"
+        "/agents/main/runner.state.json"
+    )
+    KIMI_CLI_STATE = Path.home() / ".kimi/daimon/agents/main/runner.state.json"
+except RuntimeError:
+    KIMI_DESKTOP_STATE = KIMI_CLI_STATE = None
 KIMI_TIMEOUT = 5
 KIMI_CONVERSATION = re.compile(
     r"[A-Za-z0-9._-]+(?::[A-Za-z0-9._-]+)*:conversation:[A-Za-z0-9._-]+"
@@ -22,9 +29,9 @@ KIMI_CONVERSATION = re.compile(
 
 
 def default_kimi_state(platform=sys.platform):
-    if platform == "darwin" and KIMI_DESKTOP_STATE.is_file():
+    if platform == "darwin" and KIMI_DESKTOP_STATE is not None and KIMI_DESKTOP_STATE.is_file():
         return str(KIMI_DESKTOP_STATE)
-    return str(KIMI_CLI_STATE) if KIMI_CLI_STATE.is_file() else ""
+    return str(KIMI_CLI_STATE) if KIMI_CLI_STATE is not None and KIMI_CLI_STATE.is_file() else ""
 
 
 def _kimi_endpoint(state_path):
