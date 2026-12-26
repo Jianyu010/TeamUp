@@ -750,7 +750,9 @@ def test_a_full_disk_during_the_build_leaves_the_server_working(world, timer, ca
 
 
 def test_the_new_index_does_not_slow_down_other_statements(world) -> None:
-    """Closing a room and counting pending deliveries read the few open events, not a room's whole past."""
+    """Closing a room reads the few open events, not the room's whole past, and the pending
+    deliveries of one room are read through that room's messages, not through every pending
+    event of the database."""
     svc = _Service(world.path, world.clock)
     statements = []
     configure = svc._configure
@@ -772,7 +774,13 @@ def test_the_new_index_does_not_slow_down_other_statements(world) -> None:
         connection.create_function("teamup_expiry_micros", 1, lambda value: 0)
         for statement in checked:
             plan = str(connection.execute(f"EXPLAIN QUERY PLAN {statement}").fetchall())
-            assert "INDEX pending_inbox" in plan or "INDEX outstanding_wake" in plan, plan
+            # ``pending_inbox`` holds every never-acknowledged delivery of the database, and a
+            # pin on it read them all for one room (#835).
+            wanted = (
+                ("room_history", "inbox_events_by_message")
+                if "pending_inbox_events" in statement else ("outstanding_wake",)
+            )
+            assert all(f"INDEX {name}" in plan for name in wanted), plan
 
 
 # Parents whose rows the core never deletes: SQLite then never looks for their children.

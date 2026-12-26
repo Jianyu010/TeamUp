@@ -6112,8 +6112,7 @@ class Collaboration:
             f"""
             SELECT COUNT(*) AS pending_inbox_events,
                 MIN(teamup_expiry_micros(m.created_at)) AS oldest_micros
-            -- The plus keeps the plan on the few pending events, not on all of a room's.
-            FROM inbox_events AS e JOIN messages AS m ON m.message_id = +e.message_id
+            FROM inbox_events AS e JOIN messages AS m USING (message_id)
             JOIN rooms AS r ON r.room_id = m.room_id
             WHERE e.acknowledged = 0 AND r.archived_at IS NULL {room_filter}
             """,
