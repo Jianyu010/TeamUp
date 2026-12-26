@@ -8,7 +8,7 @@ import sys
 import time
 from contextlib import closing
 from datetime import UTC, datetime
-from types import SimpleNamespace
+from pathlib import Path
 from unittest.mock import patch
 
 import httpx
@@ -296,7 +296,10 @@ def _capture_and_receive(source, scratch, receiver):
     ssh_config = scratch / "unused-ssh-config"
     capture_window = []
 
-    def local_transport(command, **kwargs):
+    run_capture = pull_backup.run_capture
+
+    def capture_locally(command, *args, **kwargs):
+        """Run the receiver's own capture, with only its SSH command replaced."""
         assert command == [
             "/usr/bin/ssh",
             "-F",
@@ -311,33 +314,26 @@ def _capture_and_receive(source, scratch, receiver):
             host,
             label,
         ]
+        local = [
+            sys.executable,
+            str(OPS / "capture_backup.py"),
+            "--source",
+            str(source),
+            "--scratch",
+            str(scratch),
+            "--timeout-seconds",
+            "20",
+            # The capture finds the Server's ledger itself and tests the pair with this.
+            "--teamup-server",
+            str(Path(sys.executable).with_name("teamup-server")),
+        ]
         capture_window.append(time.perf_counter())
-        result = _stack.run_process(
-            [
-                sys.executable,
-                str(OPS / "capture_backup.py"),
-                "--source",
-                str(source),
-                "--scratch",
-                str(scratch),
-                "--timeout-seconds",
-                "20",
-            ],
-            stdin=kwargs["stdin"],
-            stdout=kwargs["stdout"],
-            stderr=kwargs["stderr"],
-            timeout=kwargs["timeout"],
-        )
+        result = run_capture(local, *args, **kwargs)
         capture_window.append(time.perf_counter())
         return result
 
-    adapter = SimpleNamespace(
-        run=local_transport,
-        DEVNULL=subprocess.DEVNULL,
-        TimeoutExpired=subprocess.TimeoutExpired,
-    )
     started = time.perf_counter()
-    with patch.object(pull_backup, "subprocess", adapter):
+    with patch.object(pull_backup, "run_capture", capture_locally):
         assert (
             pull_backup.main(
                 [
@@ -431,6 +427,9 @@ async def backup_restore(ws, quick, profile):
             directory.mkdir(mode=0o700)
 
     ledger_path = ws.path("reconciliation.jsonl")
+    if sys.platform != "win32":
+        # A new ledger starts as an empty file (docs/modules/server-backup.md, `missing`).
+        ledger_path.touch(mode=0o600)
     keys = {"owner": _stack.new_secret(), "peer": _stack.new_secret()}
     source = _stack.Server(
         ws, keys, server_args=("--reconciliation-ledger", str(ledger_path))

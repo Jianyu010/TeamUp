@@ -1,4 +1,4 @@
-"""Weekly NP-10 must distinguish expired backup deadlines from broken backups."""
+"""Weekly NP-10 must capture through the real tools and tell late backups from broken ones."""
 
 import asyncio
 import hashlib
@@ -11,8 +11,33 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from tests._private import provision_private_root
+from tests.scenarios import _stack
 from tests.scenarios.perf import recovery
 from tests.scenarios.perf.benchmarks import ran_out_of_time
+
+
+def test_np10_captures_a_running_server_through_the_real_receiver():
+    # Only the weekly run uses this path as a whole, so a change of the tools shows here (#915).
+    with closing(_stack.Workspace()) as ws:
+        scratch, receiver = ws.path("capture"), ws.path("receiver")
+        if sys.platform == "win32":
+            provision_private_root(receiver)
+        else:
+            scratch.mkdir(mode=0o700)
+            receiver.mkdir(mode=0o700)
+        ledger = ws.path("reconciliation.jsonl")
+        if sys.platform != "win32":
+            ledger.touch(mode=0o600)
+        options = ("--reconciliation-ledger", str(ledger))
+        server = _stack.Server(ws, {}, server_args=options).start()
+        snapshot, digest, _, started, published, verified, window = (
+            recovery._capture_and_receive(server.db, scratch, receiver)
+        )
+        assert hashlib.sha256(snapshot.read_bytes()).hexdigest() == digest
+        with closing(sqlite3.connect(snapshot)) as db:
+            assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+            assert db.execute("SELECT count(*) FROM rooms").fetchone() == (0,)
+        assert started <= window[0] < window[1] <= published <= verified
 
 
 @pytest.mark.parametrize("script", ["snapshot_sqlite.py", "restore_backup.py"])
