@@ -30,8 +30,10 @@ from scripts.ops.server_update.manual_recovery import ManualRecovery
 from tests._env import PROCESS_START_TIMEOUT, minimal_env
 from tests.scripts.ops.server_update.test_manual_recovery import (
     SUFFIXES,
+    WATCHED,
     Interrupted,
     Site,
+    _watched,
 )
 from tests.scripts.ops.server_update.test_manual_recovery import (
     no_real_sync as no_real_sync,  # noqa: PLC0414 - an autouse fixture
@@ -43,6 +45,20 @@ SOURCES = [
     for path in ("client/shared/core/src", "client/shared/src", "server/src")
 ]
 PASSWORDS = {"operator": "operator password 1", "removed": "removed password 1"}
+
+
+def _as_another_program(run):
+    """The real reconcile-restore writes to the live database itself, not the code under test."""
+
+    def call(*arguments, **options):
+        watched = set(WATCHED)
+        WATCHED.clear()
+        try:
+            return run(*arguments, **options)
+        finally:
+            WATCHED.update(watched)
+
+    return call
 
 
 VERSIONS = {"prior": "1.2.3.dev3", "next": "1.2.3.dev4"}
@@ -899,7 +915,7 @@ class Replay:
                 "rooms_to_check": [], "applied": 1,
             }))
 
-        host._run = run
+        host._run = _as_another_program(run)
         def stop():
             shutil.rmtree(self.processes, ignore_errors=True)
             self.stop()
@@ -1087,7 +1103,8 @@ def test_no_state_starts_the_previous_release_without_the_ledger(every_case, mon
                     patch.setattr(os, name, patched(getattr(os, name)))
                 site.stop = stop
                 try:
-                    run()
+                    with _watched(site.site):
+                        run()
                 finally:
                     site.stop = lambda: None
             return count[0]
