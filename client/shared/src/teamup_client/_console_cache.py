@@ -100,9 +100,13 @@ def open_console_cache(socket_path, *, clock=time.time):
 
 def forget_saved_room(socket_path, room):
     """Delete a room from the views saved for this profile, whether or not a Console is open."""
-    if socket_path.with_name(f"{socket_path.name}.console.sqlite3").exists():
-        with open_console_cache(socket_path) as cache:
-            cache.forget_room(room)
+    try:
+        # Not exists(): from Python 3.14 it also says no when the file cannot be looked at.
+        os.lstat(socket_path.with_name(f"{socket_path.name}.console.sqlite3"))
+    except FileNotFoundError:
+        return
+    with open_console_cache(socket_path) as cache:
+        cache.forget_room(room)
 
 
 @contextmanager

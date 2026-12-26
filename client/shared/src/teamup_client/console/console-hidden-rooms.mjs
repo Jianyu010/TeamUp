@@ -270,6 +270,7 @@ export function roomVisibleTo({get, node, request, subject, nativeShell, availab
   let trustedNames = null;  // Read only while a fence is shown; null means unknown.
   let drawn = null;
   let shown = 0;  // The reading whose list is shown.
+  let changes = 0;
   let report = null;  // What to say about a change once a list that was read after it is shown.
   const key = (value) => value && [value.room.id, value.session, value.member].join("\n");
   const live = () => scope !== null && key(subject()) === key(scope);
@@ -433,6 +434,7 @@ export function roomVisibleTo({get, node, request, subject, nativeShell, availab
     if (busy || paused || !live() || !data || !manageable()) return;
     const current = scope;
     busy = true;
+    const turn = ++changes;
     const ticket = ++epoch;
     report = null;
     render();
@@ -444,10 +446,10 @@ export function roomVisibleTo({get, node, request, subject, nativeShell, availab
     busy = false;
     confirming = null;
     const done = result?.state === "ready";
-    if (done && action === "grant") username.value = "";
+    if (done && action === "grant" && username.value.trim() === name) username.value = "";
     // The Server's list is read again in every case: an unconfirmed change may have happened.
     await refreshList();
-    if (busy || key(scope) !== key(current) || !data) return;
+    if (turn !== changes || key(scope) !== key(current) || !data) return;  // A newer change speaks for itself.
     render();
     if (!done) {
       status.textContent = refusalReason(result) ?? refusals[result?.state]

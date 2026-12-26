@@ -107,6 +107,7 @@ def test_a_hidden_room_that_another_accounts_session_joined_stays_visible():
     """The person at this computer runs that session and already sees its work."""
     shown = rooms(asyncio.run(console(Server(joined={"token-b"}), own={OWN}, sessions=(OTHER,)).workspace()))
     assert shown[ROOM]["name"] == "Joined by token-b"
+    assert shown[ROOM]["visibility"] == "private"  # although its directory entry is not shown
     assert [item["session"] for item in shown[ROOM]["memberships"]] == [OTHER]
 
 

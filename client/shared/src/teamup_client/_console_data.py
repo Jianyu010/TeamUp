@@ -199,7 +199,8 @@ def _profile_fields(member: dict) -> dict:
 def _linked_room_fields(room: dict) -> dict:
     fields = {field: room[field] for field in ("parent_room_id", "created_at", "expires_at") if field in room}
     if room.get("visible_to_enabled") is True:
-        fields["visible_to_enabled"] = True
+        # A hidden room is always private, also where the answer does not say so.
+        fields.update(visible_to_enabled=True, visibility="private")
     return fields
 
 

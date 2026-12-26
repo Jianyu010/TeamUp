@@ -1912,7 +1912,10 @@ function applyWorkspace(snapshot, {revalidate = false, background = false} = {})
   const previousTaskScope = taskReadScope(previousRoom);
   const usedWarmRooms = warmRooms();
   if (workspaceHistoryChanged(previousWorkspace, snapshot)) {
-    clearCachedViews();
+    // On native Windows the marker also changes when a connection is lost, and again when it is back.
+    clearCachedViews({
+      keepEntries: snapshot.bindings_pending === true || previousWorkspace.bindings_pending === true,
+    });
   }
   state.workspace = snapshot;
   renderCapabilities();

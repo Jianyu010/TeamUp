@@ -1155,6 +1155,31 @@ def test_a_room_that_cannot_be_erased_keeps_its_mark_and_does_not_hold_up_the_ot
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("ended", [True, False], ids=["nobody-is-left", "the-check"])
+def test_a_locked_saved_file_is_waited_for_once(tmp_path, caplog, ended):
+    """SQLite waits some seconds for a locked file, and meanwhile the Client answers nobody."""
+    async def scenario():
+        rooms = {ROOM, OTHER, CHILD}
+        gone = GONE | {("GET", f"/rooms/{room}"): GONE["GET", f"/rooms/{ROOM}"] for room in rooms}
+        async with two_sessions(tmp_path, ("alice", "bobby"), gone) as app:
+            app.notices.remember_hidden_rooms(app.scope, rooms)
+            waits = []
+
+            def locked(room):
+                waits.append(room)
+                raise sqlite3.OperationalError("database is locked")
+
+            app.client.set_saved_room_eraser(locked)
+            if ended:
+                end(app, app.session, "retired")
+                assert caplog.text.count("could not be cleaned") == 1
+            else:
+                await one_check(app.client, app.session, app.upstream)
+            assert len(waits) == 1 and app.notices.hidden_rooms(app.scope) == rooms
+
+    asyncio.run(scenario())
+
+
 def test_saved_pages_that_cannot_be_looked_at_are_not_taken_for_erased(tmp_path, monkeypatch):
     save_pages(tmp_path / "c.sock")
 
@@ -1164,6 +1189,7 @@ def test_saved_pages_that_cannot_be_looked_at_are_not_taken_for_erased(tmp_path,
     with monkeypatch.context() as patch:
         patch.setattr(os, "stat", refused)
         patch.setattr(os, "lstat", refused)
+        patch.setattr(Path, "exists", lambda *_args, **_options: False)  # What Python 3.14 answers then.
         with pytest.raises((OSError, LocalError)):
             forget_saved_room(tmp_path / "c.sock", ROOM)
 

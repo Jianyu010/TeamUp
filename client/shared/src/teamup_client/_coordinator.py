@@ -601,8 +601,12 @@ class Coordinator:
         for room_id in sorted((hidden | notices.unplaced_rooms(scope)) - joined):
             room = await _hidden_rooms.look_up(get, room_id)
             if room is None and room_id in hidden:
-                with suppress(*_FORGET_FAILURES):  # Its mark stays for the next check.
+                try:
                     self._forget_room(session, room_id)
+                except sqlite3.OperationalError:
+                    raise  # A locked file: every other room would wait for it as long as this one.
+                except _FORGET_FAILURES:
+                    pass  # Its mark stays for the next check.
             elif room is not None and _hidden_rooms.hidden_ids([room]):
                 notices.remember_hidden_rooms(scope, {room_id})
             else:
@@ -674,6 +678,9 @@ class Coordinator:
                 self._forget_saved_room(room_id)
                 for scope, _member_id in ended:
                     self._notices.forget_idle_room_kind(scope, room_id)
+            except sqlite3.OperationalError:
+                failed = True  # A locked file: every other room would wait for it as long as this one.
+                break
             except _FORGET_FAILURES:
                 failed = True  # Its mark stays, and the other rooms still go.
         if failed:

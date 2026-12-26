@@ -473,6 +473,38 @@ for (const [action, press, word, expected, order] of [
   });
 }
 
+test("letting an account back in leaves another name that is being typed", async (t) => {
+  const p = pane(t);
+  await p.api.refresh();
+  p.el("username").value = "bo";
+  await p.el("list").find("Let sam back in").click();
+  assert.equal(p.el("username").value, "bo");
+  p.el("username").value = " sam ";
+  await p.el("form").submit();
+  assert.equal(p.el("username").value, "");
+});
+
+test("an older change says nothing once a newer one has begun", async (t) => {
+  const p = pane(t);
+  await p.api.refresh();
+  const reads = [];
+  p.state.read = () => new Promise((resolve) => {
+    reads.push(() => resolve({state: "ready", accounts: p.state.accounts}));
+  });
+  const older = p.el("list").find("Let sam back in").click();
+  while (reads.length < 1) await new Promise(setImmediate);
+  const overtaking = p.api.refresh();
+  reads[1]();
+  await overtaking;
+  p.state.read = null;
+  p.el("username").value = "bo";
+  await p.el("form").submit();
+  assert.equal(p.el("status").textContent, "bo can now see this room.");
+  reads[0]();
+  await older;
+  assert.equal(p.el("status").textContent, "bo can now see this room.");
+});
+
 test("a change whose list cannot be read again is reported when it can", async (t) => {
   const p = pane(t);
   await p.api.refresh();

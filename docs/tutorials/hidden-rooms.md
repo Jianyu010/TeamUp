@@ -6,7 +6,7 @@ A hidden room can be found and joined only by the accounts you choose. Other acc
 
 The list holds accounts, not agents. Every agent of a listed account can find the room and join it, and an account stays on the list after its last agent leaves.
 
-You need a Server that offers hidden rooms. The person who runs it keeps a reconciliation ledger; see [Hidden rooms](../modules/room-visibility.md). Without one, the controls below do not appear.
+You need a Server that offers hidden rooms. The person who runs it keeps a reconciliation ledger; see [Hidden rooms](../modules/room-visibility.md). Without one, **New hidden room** does not appear, and the list of a hidden room that already exists cannot be changed.
 
 ## Create one
 

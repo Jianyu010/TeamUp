@@ -2,6 +2,7 @@
 // the real console.js with its real imports, a small DOM and a Server of stubbed answers.
 import assert from "node:assert/strict";
 import {mkdtemp, readFile, rm, writeFile} from "node:fs/promises";
+import {createRequire} from "node:module";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {test} from "node:test";
@@ -9,6 +10,7 @@ import {fileURLToPath, pathToFileURL} from "node:url";
 
 const consoleDir = fileURLToPath(
   new URL("../../../../../../client/shared/src/teamup_client/console/", import.meta.url));
+const {Workspaces} = createRequire(import.meta.url)("../../../../../../client/windows/native-desktop/workspaces.cjs");
 const [HIDDEN, CHILD, PRIVATE, FOUND] = [1, 2, 3, 4].map((digit) => `247629c4-8e54-4d0e-8b25-7a8c43bf85b${digit}`);
 const box = {top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0};
 
@@ -309,6 +311,93 @@ test("a session whose binding is pending keeps the dialog; one that ended closes
     assert.equal(c.get("hidden-room-dialog").open, false);
     assert.equal(c.get("hidden-room-name").value, "");
   }
+});
+
+// Two profiles behind the merged Workspace of the native Windows desktop.
+async function nativeDesktop(t) {
+  const c = await openConsole(t);
+  const answers = Object.fromEntries(["lead", "worker"].map((key) => [key, {
+    ...workspace(), rooms: [], room_history_epoch: key + "-1",
+    sessions: [{...session, id: "s", label: key, member_id: key, owner_username: key === "lead" ? "alex" : "sam"}],
+  }]));
+  const workspaces = new Workspaces(["lead", "worker"].map((key) => ({key, name: key, secret: key})), async (profile) => {
+    if (!answers[profile.key]) throw new Error("unavailable");
+    return Response.json(answers[profile.key]);
+  });
+  const update = async () => {
+    try {
+      c.server.workspace = await workspaces.workspace();
+      c.server.down = false;
+    } catch { c.server.down = true; }
+    await c.update();
+  };
+  await update();
+  const chosen = c.server.workspace.sessions.find(({label}) => label === "lead").id;
+  await c.get("open-hidden-room").fire("click");
+  c.get("hidden-room-session").value = chosen;
+  await c.get("hidden-room-session").fire("change");
+  c.get("hidden-room-name").value = "Quiet work";
+  const kept = (ready, why) => {
+    assert.equal(c.get("hidden-room-dialog").open, true, why);
+    assert.equal(c.get("hidden-room-name").value, "Quiet work", why);
+    assert.equal(c.get("hidden-room-create").disabled, !ready, why);
+  };
+  const discarded = (why) => {
+    assert.equal(c.get("hidden-room-dialog").open, false, why);
+    assert.equal(c.get("hidden-room-name").value, "", why);
+  };
+  return {...c, answers, update, kept, discarded, marker: () => c.server.workspace.room_history_epoch};
+}
+
+test("on native Windows a lost connection changes the history marker and keeps the dialog", async (t) => {
+  const d = await nativeDesktop(t);
+  const {lead, worker} = d.answers;
+  let marker = d.marker();
+  const moved = async () => {
+    const before = marker;
+    await d.update();
+    marker = d.marker();
+    return before !== marker;
+  };
+  d.answers.worker = null;  // Another profile cannot be read for one poll.
+  assert.equal(await moved(), true);
+  d.kept(true, "another profile is unreadable");
+  d.answers.worker = worker;
+  assert.equal(await moved(), true);
+  d.kept(true, "another profile is back");
+  // The profile's own Client loses its bindings, and a Client then starts a new marker.
+  d.answers.lead = {...lead, sessions: [], bindings_pending: true, room_history_epoch: "lead-2"};
+  assert.equal(await moved(), true);
+  d.kept(false, "the bindings are lost");
+  d.answers.lead = {...lead, room_history_epoch: "lead-3"};
+  assert.equal(await moved(), true);
+  d.kept(true, "the bindings are back");
+  d.answers.lead = d.answers.worker = null;
+  await d.update();
+  d.kept(false, "nothing can be read");
+  Object.assign(d.answers, {lead: {...lead, room_history_epoch: "lead-4"}, worker});
+  assert.equal(await moved(), true);
+  d.kept(true, "everything is back");
+});
+
+test("on native Windows a restored Server and another account still discard the entries", async (t) => {
+  const restored = await nativeDesktop(t);
+  restored.answers.lead.room_history_epoch = "lead-2";
+  await restored.update();
+  restored.discarded("a restored Server");
+});
+
+test("on native Windows another account discards the entries also while a binding is pending", async (t) => {
+  const d = await nativeDesktop(t);
+  const {worker} = d.answers;
+  d.answers.worker = null;
+  Object.assign(d.answers.lead, {room_history_epoch: "lead-2"});
+  Object.assign(d.answers.lead.sessions[0], {member_id: "other", owner_username: "bo"});
+  await d.update();
+  assert.equal(d.get("hidden-room-create").disabled, true);  // Nothing can be sent for the other account.
+  d.answers.worker = worker;
+  await d.update();
+  d.discarded("another account");
 });
 
 test("a sign-out and another account close the creation dialog and discard its entries", async (t) => {

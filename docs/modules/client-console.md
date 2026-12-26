@@ -539,7 +539,7 @@ A [hidden room](room-visibility.md) can be found and joined only by the accounts
 
 **What the Workspace adds.** The fields are additive, and an older page ignores them.
 
-- `visible_to_enabled: true` on a room that the Server marked as hidden. Other rooms have no such field. Archived rooms and child rooms pass the Server's own field through.
+- `visible_to_enabled: true` on a room that the Server marked as hidden, always with `visibility: "private"`. Other rooms have no such field. Archived rooms and child rooms pass the Server's own field through.
 - `hidden_rooms: true` on a ready session with a confirmed private path when the Server advertises `room_visibility`. The Client asks `GET /v1/sync/capabilities` once per connection, for all its sessions. Without a confirmed answer the field is absent, and the Console offers no hidden-room creation.
 - `bindings_pending: true` on a live Workspace answer from which a session can be missing although it has not ended: the Client lost its connection to the Server and has not confirmed the session's binding again, or that happened during the read. A session that was retired, displaced or released is not pending. The field is absent otherwise, and an older Client never sends it. The private Workspace answers **Connecting** instead of a list with a pending binding. The native Windows desktop sets the field when one of its profiles sends it, cannot be read, or has a session that cannot be read.
 
