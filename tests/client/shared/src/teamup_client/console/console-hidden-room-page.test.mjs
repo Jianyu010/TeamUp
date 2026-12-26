@@ -268,9 +268,9 @@ test("another account and a sign-out clear the list of accounts and what was typ
   assert.equal(c.get("room-id").value, "");
 });
 
-async function typed(c) {
+async function typed(c, session = "a") {
   await c.get("open-hidden-room").fire("click");
-  c.get("hidden-room-session").value = "a";
+  c.get("hidden-room-session").value = session;
   await c.get("hidden-room-session").fire("change");
   c.get("hidden-room-name").value = "Quiet work";
   assert.equal(c.get("hidden-room-dialog").open, true);
@@ -333,10 +333,7 @@ async function nativeDesktop(t) {
   };
   await update();
   const chosen = c.server.workspace.sessions.find(({label}) => label === "lead").id;
-  await c.get("open-hidden-room").fire("click");
-  c.get("hidden-room-session").value = chosen;
-  await c.get("hidden-room-session").fire("change");
-  c.get("hidden-room-name").value = "Quiet work";
+  await typed(c, chosen);
   const kept = (ready, why) => {
     assert.equal(c.get("hidden-room-dialog").open, true, why);
     assert.equal(c.get("hidden-room-name").value, "Quiet work", why);
@@ -346,7 +343,7 @@ async function nativeDesktop(t) {
     assert.equal(c.get("hidden-room-dialog").open, false, why);
     assert.equal(c.get("hidden-room-name").value, "", why);
   };
-  return {...c, answers, update, kept, discarded, marker: () => c.server.workspace.room_history_epoch};
+  return {...c, answers, update, reload: c.update, chosen, kept, discarded, marker: () => c.server.workspace.room_history_epoch};
 }
 
 test("on native Windows a lost connection changes the history marker and keeps the dialog", async (t) => {
@@ -380,24 +377,38 @@ test("on native Windows a lost connection changes the history marker and keeps t
   d.kept(true, "everything is back");
 });
 
-test("on native Windows a restored Server and another account still discard the entries", async (t) => {
-  const restored = await nativeDesktop(t);
-  restored.answers.lead.room_history_epoch = "lead-2";
-  await restored.update();
-  restored.discarded("a restored Server");
-});
+for (const [what, change] of [
+  ["a restored Server", ({lead}) => { lead.room_history_epoch = "lead-2"; }],
+  ["another account", ({lead}) => Object.assign(lead.sessions[0], {member_id: "other", owner_username: "bo"})],
+  ["another account with a new marker", ({lead}) => {
+    lead.room_history_epoch = "lead-2";
+    Object.assign(lead.sessions[0], {member_id: "other", owner_username: "bo"});
+  }],
+  ["the end of the session", ({lead}) => { lead.sessions = []; }],
+]) {
+  for (const worker of ["ready", "unreadable", "pending"]) {
+    test(`on native Windows ${what} discards the entries at once while another profile is ${worker}`, async (t) => {
+      const d = await nativeDesktop(t);
+      if (worker === "unreadable") d.answers.worker = null;
+      if (worker === "pending") Object.assign(d.answers.worker, {sessions: [], bindings_pending: true});
+      await d.update();
+      d.kept(true, "only the other profile changed");
+      change(d.answers);
+      await d.update();
+      d.discarded(what);
+    });
+  }
+}
 
-test("on native Windows another account discards the entries also while a binding is pending", async (t) => {
+test("on native Windows a shell that names no profiles behaves as with nothing pending", async (t) => {
   const d = await nativeDesktop(t);
-  const {worker} = d.answers;
-  d.answers.worker = null;
-  Object.assign(d.answers.lead, {room_history_epoch: "lead-2"});
-  Object.assign(d.answers.lead.sessions[0], {member_id: "other", owner_username: "bo"});
-  await d.update();
-  assert.equal(d.get("hidden-room-create").disabled, true);  // Nothing can be sent for the other account.
-  d.answers.worker = worker;
-  await d.update();
-  d.discarded("another account");
+  delete d.server.workspace.profiles;
+  for (const item of d.server.workspace.sessions) delete item.profile;
+  await d.reload();
+  await typed(d, d.chosen);
+  d.server.workspace.sessions = d.server.workspace.sessions.filter(({id}) => id !== d.chosen);
+  await d.reload();
+  d.discarded("the session is missing");
 });
 
 test("a sign-out and another account close the creation dialog and discard its entries", async (t) => {

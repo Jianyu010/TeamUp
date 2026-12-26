@@ -100,6 +100,17 @@ export function hiddenRoomDialog({get, node, renderSessionChoices, request, refr
   const sessions = () => workspace().sessions
     .filter((session) => session.state === "ready" && session.member_id && session.hidden_rooms === true);
   const selected = () => sessions().find(({id}) => id === chooser.value);
+  // The native Windows Workspace merges several profiles, and only the chosen session's says
+  // whether that session can be missing for now, and whether its Server was restored.
+  function standing(from) {
+    const own = from.profiles?.find(({id}) => id === creator?.profile);
+    return own ?? {pending: from.bindings_pending === true, history: from.room_history_epoch};
+  }
+  // Whether the entries outlast a change of the history marker. A lost connection changes it too.
+  function outlasts(before, after) {
+    const [old, now] = [standing(before), standing(after)];
+    return old.pending || now.pending || old.history === now.history;
+  }
 
   function clear() {
     epoch++;
@@ -122,7 +133,7 @@ export function hiddenRoomDialog({get, node, renderSessionChoices, request, refr
     const known = workspace().sessions.find(({id}) => id === chooser.value);
     const changed = known?.member_id && (known.member_id !== creator?.member_id ||
       known.owner_username !== creator?.owner_username);
-    const ended = !known && !busy && available() && workspace().bindings_pending !== true;
+    const ended = !known && !busy && available() && !standing(workspace()).pending;
     if (changed || ended) return reset();
     const lost = !available() || !selected();
     // Another session that is ready shows that only the chosen one is missing.
@@ -247,7 +258,7 @@ export function hiddenRoomDialog({get, node, renderSessionChoices, request, refr
       unconfirmed + "Create it again with the same entries: that cannot create a second room.";
     create.focus();
   });
-  return {reset, observe};
+  return {reset, observe, outlasts};
 }
 
 export function roomVisibleTo({get, node, request, subject, nativeShell, available, changed, openParent, canOpen}) {

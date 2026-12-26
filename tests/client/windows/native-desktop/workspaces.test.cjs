@@ -46,17 +46,24 @@ test('one inventory merges rooms and namespaces colliding local session IDs',asy
   assert.equal(data.rooms[0].leadership_epoch,2);
   assert.equal(JSON.stringify(data).includes('private-owner'),false);
 });
-test('the merged Workspace says when a session may be missing only for now',async()=>{
+test('the merged Workspace says for each profile when its session may be missing only for now',async()=>{
   const {workspaces,snapshots,failures}=setup();
-  const pending=async()=>(await workspaces.workspace()).bindings_pending;
-  assert.equal(await pending(),undefined);
+  const worker=(await workspaces.workspace()).sessions.find(s=>s.label==='Worker').profile;
+  const pending=async()=>{
+    const {profiles,sessions}=await workspaces.workspace();
+    assert.equal(profiles.length,2);
+    assert.equal(sessions.some(s=>s.label==='Lead'&&profiles.find(p=>p.id===s.profile).pending),false);
+    assert.equal(JSON.stringify(profiles).includes('worker'),false);  // Opaque, like the session IDs.
+    return profiles.find(p=>p.id===worker).pending;
+  };
+  assert.equal(await pending(),false);
   snapshots.get('worker').bindings_pending=true;
   assert.equal(await pending(),true);
   delete snapshots.get('worker').bindings_pending;
   Object.assign(snapshots.get('worker').sessions[0],{state:'unavailable',member_id:null});
   assert.equal(await pending(),true);
   snapshots.get('worker').sessions=[];
-  assert.equal(await pending(),undefined);
+  assert.equal(await pending(),false);
   failures.add('worker');
   assert.equal(await pending(),true);
 });
