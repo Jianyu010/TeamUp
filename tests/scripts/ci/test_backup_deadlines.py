@@ -16,7 +16,7 @@ from tests.scenarios.perf import recovery
 from tests.scenarios.perf.benchmarks import ran_out_of_time
 
 
-def test_np10_captures_a_running_server_through_the_real_receiver():
+def test_np10_captures_a_running_server_through_the_real_receiver(monkeypatch):
     # Only the weekly run uses this path as a whole, so a change of the tools shows here (#915).
     with closing(_stack.Workspace()) as ws:
         scratch, receiver = ws.path("capture"), ws.path("receiver")
@@ -30,7 +30,14 @@ def test_np10_captures_a_running_server_through_the_real_receiver():
             ledger.touch(mode=0o600)
         options = ("--reconciliation-ledger", str(ledger))
         server = _stack.Server(ws, {}, server_args=options).start()
-        snapshot, digest, _, started, published, verified, window = (
+        if sys.platform != "win32":
+            with monkeypatch.context() as patch:
+                patch.setattr(recovery, "WRITE_DURING_SNAPSHOT_WITHIN", 0.05)
+                with pytest.raises(AssertionError, match="no source write"):
+                    recovery._capture_and_receive(server.db, scratch, receiver)
+            (scratch / "copying").unlink()
+            (scratch / "written").touch()  # Stands for the write that NP-10 makes now.
+        snapshot, digest, _, started, published, verified, window, _ = (
             recovery._capture_and_receive(server.db, scratch, receiver)
         )
         assert hashlib.sha256(snapshot.read_bytes()).hexdigest() == digest
