@@ -13,13 +13,17 @@ import subprocess
 import tarfile
 import threading
 import uuid
+from collections.abc import Callable
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from time import sleep
 
+from scripts.ops.snapshot_sqlite import entry_mode
+
 from . import artifact
 from .host import Host, HostFailure, UpdateConfig
+from .split_sets import describe_split, split_sets
 
 LOGGER = logging.getLogger(__name__)
 TERMINAL = {"completed", "failed", "rolled_back", "rollback_failed"}
@@ -45,8 +49,12 @@ def _uuid4(value: object) -> bool:
 
 
 @contextmanager
-def worker_lock(state_dir: Path):
-    with (state_dir / "worker.lock").open("a") as lock:
+def worker_lock(state_dir: Path, *, create: bool = True):
+    path = state_dir / "worker.lock"
+    if not create and entry_mode(path) is None:
+        yield  # no worker ever ran here
+        return
+    with path.open("a" if create else "r") as lock:
         try:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -55,8 +63,10 @@ def worker_lock(state_dir: Path):
 
 
 class Jobs:
-    def __init__(self, state_dir: Path):
+    def __init__(self, state_dir: Path, *, create: bool = True):
         self._database = state_dir / "jobs.sqlite3"
+        if not create:
+            return
         with closing(sqlite3.connect(self._database)) as connection, connection:
             connection.execute(
                 "CREATE TABLE IF NOT EXISTS jobs("
@@ -428,7 +438,9 @@ class Worker:
         else:
             self._save(job, pending_notice=False)
 
-    def acknowledge_recovery(self) -> None:
+    def acknowledge_recovery(
+        self, *, files_checked: bool = False, report: Callable[[str], None] = print
+    ) -> None:
         job = self.jobs.load()
         if (
             job is None
@@ -437,6 +449,17 @@ class Worker:
             or self.host.version() != job["previous_version"]
         ):
             raise ValueError("the previous Server release has not been recovered")
+        directory = self.config.state_dir / job["job_id"]
+        restored = self.host.has_restored_database(job)
+        # Somebody else may have put this database beside sidecars of the candidate.
+        known = restored or job.get("restore_database") is False
+        split = split_sets(directory, self.config.database, restored=restored, live_known=known)
+        if split.alone and not files_checked:
+            describe_split(split, directory, self.config.database, report)
+            raise ValueError(
+                "there are database files not known to be with their main file. The recovery is not"
+                " acknowledged. After the check, run this again with --files-checked"
+            )
         self._save(job, operator_recovered=True)
 
 
