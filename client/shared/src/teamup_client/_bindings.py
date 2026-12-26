@@ -1405,6 +1405,17 @@ class BindingManager:
             return await self._member_of(token) is None
         return await self.may_drop(session, token)
 
+    def _keeps(self, session: Session, token: str) -> bool:
+        """Whether it is the session's own and never had a member here, so that it can stay.
+
+        A withheld session's own may be stored only with the connection that it was sent for.
+        """
+        return (
+            token == session.binding.member_token
+            and not self._confirmed_members(session, token)
+            and not (session.withheld and session.pending_bind is not None)
+        )
+
     async def _may_join(self, session: Session) -> bool:
         """Whether the credential in use can take a member: it never had one here (#854).
 
@@ -1441,9 +1452,7 @@ class BindingManager:
                 if held is None or member_id != held["member_id"].lower():
                     theirs.add(token)
             elif standing == "refused":
-                if token == session.binding.member_token and not self._confirmed_members(
-                    session, token
-                ):
+                if self._keeps(session, token):
                     unknown.add(token)
                 else:
                     refused[token] = self._recorded_members(session, token)

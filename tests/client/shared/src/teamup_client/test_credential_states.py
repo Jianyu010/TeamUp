@@ -1054,6 +1054,20 @@ def test_a_discarded_connection_is_gone(tmp_path, monkeypatch):
     in_world(tmp_path, monkeypatch, False, body)
 
 
+def test_a_withheld_sessions_connection_is_not_released_at_a_wrong_server(tmp_path, monkeypatch):
+    async def body(world):
+        member = world.place.member(1)
+        await world.run(("configure", "moved"))
+        await world.run(("connect", "lost"))
+        await world.run(("wrong", "held"))
+        await world.unchanged("confirmation_required")
+        await world.run(("wrong", None))
+        await world.manager.verify_member(world.session, world.check)
+        assert world.session.member_id == member
+
+    in_world(tmp_path, monkeypatch, False, body)
+
+
 def test_a_refused_connection_does_not_block_another(tmp_path, monkeypatch):
     async def body(world):
         member = world.place.member(1)
