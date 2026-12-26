@@ -14,6 +14,7 @@ import teamup_client.main as client_main
 from teamup_client import _hidden_rooms
 from teamup_client._config import Binding, read_config
 from teamup_client._console_cache import forget_saved_room, open_console_cache
+from teamup_client._local import LocalError
 from teamup_client._notices import open_store
 from teamup_client._upstream import _status_error
 from teamup_client.ipc import HIDDEN_ROOM_REFUSAL_REASONS, ClientError
@@ -1068,18 +1069,23 @@ def test_a_mark_goes_with_the_saved_entry_unless_something_stored_still_needs_it
     asyncio.run(scenario())
 
 
-def test_an_erasure_that_failed_at_the_end_is_done_when_the_client_starts(tmp_path, caplog):
+@pytest.mark.parametrize("failure", [
+    sqlite3.OperationalError("database is locked"), LocalError("File must be private"),
+], ids=["locked", "not-private"])
+def test_an_erasure_that_failed_at_the_end_is_done_when_the_client_starts(tmp_path, caplog, failure):
     async def scenario():
         async with two_sessions(tmp_path) as app:
             erase = app.client._forget_saved_room
 
             def fail(_room):
-                raise sqlite3.OperationalError("database is locked")
+                raise failure
 
             app.client.set_saved_room_eraser(fail)
             for session in (app.session, app.second):
                 end(app, session, "retired")
             assert app.shown() and "could not be cleaned" in caplog.text and ROOM not in caplog.text
+            async with app.client.watching_inboxes():  # A start that fails to erase is still a start.
+                assert app.shown()
             app.client.set_saved_room_eraser(erase)
             async with app.client.watching_inboxes():
                 assert not app.shown()

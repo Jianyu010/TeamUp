@@ -442,6 +442,35 @@ test("a refresh during a change does not leave the pane stuck", async (t) => {
   assert.equal(p.el("status").textContent, "bo can now see this room.");
 });
 
+for (const [action, press, word, expected] of [
+  ["grant", "Let sam back in", "sam", /^sam can see this room\. Its members can join again/],
+  ["revoke", "Remove dana", "dana", /^dana can no longer see this room\.$/],
+]) {
+  test("a " + action + " is reported from the last reading when a refresh overtakes the one after it", async (t) => {
+    const p = pane(t, {answer: (path, params, options, state) => {
+      if (action === "revoke") state.accounts = state.accounts.filter((item) => item.username !== options.body.username);
+      return lift(path, params, options, state);
+    }});
+    await p.api.refresh();
+    const reads = [];
+    p.state.read = () => new Promise((resolve) => {
+      reads.push(() => resolve({state: "ready", accounts: p.state.accounts}));
+    });
+    let change = p.el("list").find(press).click();
+    if (action === "revoke") change = p.el("list").find("Remove dana from this room’s list").click();
+    while (reads.length < 1) await new Promise(setImmediate);
+    const overtaking = p.api.refresh();
+    reads[0]();
+    await new Promise(setImmediate);
+    assert.doesNotMatch(p.el("status").textContent, /could not confirm|no longer/);  // Not known yet.
+    reads[1]();
+    await Promise.all([change, overtaking]);
+    assert.match(p.el("status").textContent, expected);
+    if (action === "revoke") assert.doesNotMatch(p.el("list").textContent, new RegExp(word));
+    assert.equal(p.el("add").disabled, false);
+  });
+}
+
 test("an answer for another room or member is dropped", async (t) => {
   let finish;
   const p = pane(t);

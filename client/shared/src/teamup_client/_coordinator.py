@@ -665,7 +665,7 @@ class Coordinator:
                     self._forget_saved_room(room_id)
                     for scope, _member_id in ended:
                         self._notices.forget_idle_room_kind(scope, room_id)
-        except (OSError, ValueError, sqlite3.Error):
+        except (LocalError, OSError, ValueError, sqlite3.Error):
             logging.getLogger(__name__).warning("The saved Console Workspace could not be cleaned; the next start tries again")
 
     async def _check_retirement(self, session):

@@ -383,7 +383,11 @@ export function roomVisibleTo({get, node, request, subject, nativeShell, availab
     } catch {}
     return result ?? {state: "unavailable"};
   }
-  async function refreshList() {
+  let reading;
+  function refreshList() {
+    return reading = readList();
+  }
+  async function readList() {
     const now = subject();
     if (!now) return reset();
     if (key(now) !== key(scope)) reset();
@@ -441,7 +445,9 @@ export function roomVisibleTo({get, node, request, subject, nativeShell, availab
     const done = result?.state === "ready";
     if (done && action === "grant") username.value = "";
     // The Server's list is read again in every case: an unconfirmed change may have happened.
-    await refreshList();
+    refreshList();
+    // A Workspace refresh can read the list once more meanwhile. Only the last reading is shown.
+    for (let last; last !== reading;) await (last = reading);
     if (key(scope) !== key(current) || !data) return;
     render();
     status.textContent = done
