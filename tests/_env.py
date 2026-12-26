@@ -167,18 +167,21 @@ def short_socket_dir(prefix="tu-"):
         yield path
 
 
-def minimal_env(extra=None, *, home=None, real_home=False):
+def minimal_env(extra=None, *, home=None, real_home=False, no_home=False):
     """The environment for one test process.
 
     Only ``BASE_KEYS`` are inherited, plus ``extra``. The home directory is an
     isolated directory (``home``, or a fresh one) so that no home-derived
     discovery reaches the developer's machine. ``real_home=True`` keeps the
     real home for a fixture that needs it, such as a wheel build.
+    ``no_home=True`` leaves the home variables out, as for a service account
+    (#813). POSIX then asks the password database, so the process still has a
+    home when the account has a passwd entry.
     """
     env = {key: os.environ[key] for key in BASE_KEYS if key in os.environ}
     if real_home:
         env.update(real_home_values())
-    else:
+    elif not no_home:
         home = str(home or isolated_home())
         Path(home).mkdir(parents=True, exist_ok=True)
         env.update({key: home for key in HOME_KEYS})

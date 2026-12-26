@@ -23,7 +23,11 @@ ZCODE_SESSION = re.compile(r"(?:sess|session)_[A-Za-z0-9._-]+")
 
 
 def default_zcode_state():
-    return str(Path.home() / ".zcode/teamup-wake.state.json")
+    try:
+        return str(Path.home() / ".zcode/teamup-wake.state.json")
+    except RuntimeError:
+        # No home directory, so no default descriptor: no ZCode Driver.
+        return ""
 
 
 def _pid_alive(pid):

@@ -36,7 +36,11 @@ def default_antigravity_command(platform=sys.platform, environ=None):
     if found and not _is_windows_shell_wrapper(found, platform):
         return (found,)
     if platform != "win32":
-        bundled = Path.home() / ".gemini/antigravity/bin/agentapi"
+        try:
+            bundled = Path.home() / ".gemini/antigravity/bin/agentapi"
+        except RuntimeError:
+            # No home directory, so no bundled command to find.
+            return ()
         if bundled.is_file() and os.access(bundled, os.X_OK):
             return (str(bundled),)
     return ()

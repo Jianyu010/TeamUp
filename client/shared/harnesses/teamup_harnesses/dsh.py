@@ -19,7 +19,13 @@ DSH_TIMEOUT = 15
 # _dsh_endpoint accepts only loopback HTTP. This context trusts no certificate and is
 # shared, because HTTPX would otherwise load its trusted certificates for every request.
 _NO_TRUST = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-DSH_STATE = Path.home() / ".dsh/teamup-wake.state.json"
+# None when the process has no home directory: it has no default state file, so the
+# DSH Driver then needs `DSH_HOME` or an explicit `dsh_state`.
+DSH_STATE: Path | None
+try:
+    DSH_STATE = Path.home() / ".dsh/teamup-wake.state.json"
+except RuntimeError:
+    DSH_STATE = None
 DSH_SESSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 TRACKED_QUEUE = "tracked-queue-v1"
 _ITEM_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
@@ -54,7 +60,7 @@ def default_dsh_state(environ=None):
     env = os.environ if environ is None else environ
     dsh_home = env.get("DSH_HOME")
     candidate = Path(dsh_home) / "teamup-wake.state.json" if dsh_home else DSH_STATE
-    return str(candidate) if candidate.is_file() else ""
+    return str(candidate) if candidate is not None and candidate.is_file() else ""
 
 
 def _pid_alive(pid):

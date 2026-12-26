@@ -229,6 +229,8 @@ def test_minimal_env_is_an_allowlist(poison):
     for key in HOME_KEYS:
         if key in real:
             assert kept[key] == real[key]
+    without_home = minimal_env(no_home=True)
+    assert not set(without_home) & set(HOME_KEYS)
 
 
 def test_shared_launchers_drop_the_ambient_environment(poison, root):
