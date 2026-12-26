@@ -2295,7 +2295,6 @@ class BindingManager:
                     session, "verified" if session.wake_connected else "wake_changed"
                 )
             return confirmed
-        rescoped = session.scope != scope
         session.binding, session.scope = binding, scope
         session.refused_since = session.last_refusal = None
         session.identity_ready.clear()
@@ -2310,7 +2309,7 @@ class BindingManager:
         session.reconcile_hold = False
         if (
             self._stop_session is not None
-            and (previous_token != token or rescoped)
+            and previous_token != token
             and session.workers
         ):
             self._stop_session(session)
@@ -2597,8 +2596,7 @@ class BindingManager:
                         # An earlier attempt whose answer was lost may have bound it.
                         if session.pending_bind and (
                             # Only this request used it for that member, and it stays stored.
-                            not earlier
-                            and token == session.binding.member_token and not session.withheld
+                            not earlier and token == session.binding.member_token
                             or await self.may_drop(session, token)
                         ):
                             self._clear_intent(session, token)
