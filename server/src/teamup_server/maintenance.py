@@ -11,7 +11,6 @@ from typing import Literal, Self
 
 _LOGGER = logging.getLogger(__name__)
 MAINTENANCE_CADENCE = timedelta(seconds=15)
-STORAGE_RETRY_CADENCE = timedelta(seconds=5)  # Fixed by docs/modules/server-health.md.
 _STOP_TIMEOUT = timedelta(seconds=5)
 _SLOW_PASS_SECONDS = 10.0  # Fixed by docs/modules/server-health.md.
 
@@ -30,13 +29,10 @@ def _warn(message: str, *args: object) -> None:
 def _during(write_turn: WriteTurn | None) -> str:
     if write_turn is None:
         return ""
-    try:
-        turn = write_turn()
-        if turn is None:
-            return "; no write turn is running"
-        return f"; write turn {turn[0]} has been running for {int(turn[1])} s"
-    except Exception:  # noqa: BLE001 - whatever it is, the watcher must go on
-        return "; write turn unknown"
+    turn = write_turn()
+    if turn is None:
+        return "; no write turn is running"
+    return f"; write turn {turn[0]} has been running for {int(turn[1])} s"
 
 
 def _watch(

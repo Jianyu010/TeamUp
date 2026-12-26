@@ -24,7 +24,7 @@ from .gateway import Gateway
 from .host_observations import HostObservations
 from .http_limits import IDLE_CONNECTION_SECONDS
 from .liveness import LivenessPolicy
-from .maintenance import MAINTENANCE_CADENCE, STORAGE_RETRY_CADENCE, Maintenance
+from .maintenance import MAINTENANCE_CADENCE, Maintenance
 from .maintenance_notices import MaintenanceNotices
 from .maintenance_notices import cli as maintenance_notice_cli
 from .operational_events import OperationalEvents
@@ -176,15 +176,11 @@ def _compose(
                     collaboration.maintain_rooms, maintenance_cadence, collaboration.write_turn
                 )
                 if maintenance_cadence is not None
-                else nullcontext(),
-                Maintenance(collaboration.retry_storage, STORAGE_RETRY_CADENCE)
-                if maintenance_cadence is not None
-                else nullcontext(),
+                else nullcontext()
             ):
                 async with gateway_lifespan(app):
                     yield
         finally:
-            gateway.stopped()  # Before the storage, which can take long to close.
             # The release itself has no limit, so a hang must not hang the stop.
             # Close in a daemon thread and wait a fixed time for it; the exit
             # code then comes from the core's public storage_released().
@@ -223,7 +219,7 @@ class _Server(uvicorn.Server):
                 raise SystemExit(_STORAGE_NOT_RELEASED)
 
     async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
-        self._gateway.stop()
+        self._gateway.stop_streams()
         await super().shutdown(sockets=sockets)
 
 

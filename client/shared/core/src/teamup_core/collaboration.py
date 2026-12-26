@@ -25,7 +25,6 @@ from hmac import compare_digest
 from hmac import digest as hmac_digest
 from itertools import batched, pairwise
 from pathlib import Path
-from random import randint
 from secrets import token_bytes
 from threading import BoundedSemaphore, Condition, Lock
 from time import monotonic, sleep, time
@@ -56,7 +55,6 @@ from ._room_changes import (
     server_generation as _server_generation,
 )
 from ._wal_header import wal_header_problem
-from ._write_turns import WriteTurns
 from .liveness import Liveness, LivenessError, LivenessHost, LivenessPolicy
 from .ops_metrics import ObservationSource, SourceSnapshot
 from .reconciliation_ledger import (
@@ -172,9 +170,6 @@ _LOG_RESULT_LIMIT = 500
 # Checkpoints don't block writers, and 0.2 s is ordinary on Windows (#661).
 _SLOW_CHECKPOINT_MS = 1000
 _SLOW_WRITE_TURN_SECONDS = 10.0  # Fixed by docs/modules/server-health.md.
-_WRITE_WAIT_SECONDS = 4.0  # So is this.
-# Maintenance waits for its turn as long as it takes.
-_PATIENT: ContextVar[bool] = ContextVar("teamup_patient_writer", default=False)
 # A maintenance backlog postpones checkpoints by at most this long.
 _CHECKPOINT_BACKLOG_SECONDS = 60
 _OBSERVATION_FIELDS = (
@@ -1271,7 +1266,7 @@ class RetentionPass:
     more_due: bool
 
 
-@dataclass(eq=False)
+@dataclass
 class _LoginCheck:
     username: str
     started: float
@@ -2604,16 +2599,13 @@ _FOLD_MARKER = 0x54464C31
 
 def _write_turn_name() -> str:
     """Name the method that opened the write transaction: code, never data."""
-    try:
-        frame = sys._getframe(2)
-        while frame.f_back is not None and (
-            frame.f_code.co_name in ("_take_write_turn", "_transaction")
-            or frame.f_globals.get("__name__") == "contextlib"
-        ):
-            frame = frame.f_back
-        return frame.f_code.co_name
-    except Exception:  # noqa: BLE001 - no write may fail because of its name
-        return "unknown"
+    frame = sys._getframe(2)
+    while frame.f_back is not None and (
+        frame.f_code.co_name in ("_take_write_turn", "_transaction")
+        or frame.f_globals.get("__name__") == "contextlib"
+    ):
+        frame = frame.f_back
+    return frame.f_code.co_name
 
 
 def _sqlite_busy(error: sqlite3.Error) -> bool:
@@ -2622,23 +2614,6 @@ def _sqlite_busy(error: sqlite3.Error) -> bool:
         sqlite3.SQLITE_BUSY,
         sqlite3.SQLITE_LOCKED,
     )
-
-
-# These say that the storage does not work, not that a statement was refused.
-_STORAGE_ERRORS = {
-    sqlite3.SQLITE_BUSY: "SQLITE_BUSY",
-    sqlite3.SQLITE_LOCKED: "SQLITE_LOCKED",
-    sqlite3.SQLITE_READONLY: "SQLITE_READONLY",
-    sqlite3.SQLITE_IOERR: "SQLITE_IOERR",
-    sqlite3.SQLITE_CORRUPT: "SQLITE_CORRUPT",
-    sqlite3.SQLITE_FULL: "SQLITE_FULL",
-    sqlite3.SQLITE_CANTOPEN: "SQLITE_CANTOPEN",
-    sqlite3.SQLITE_PROTOCOL: "SQLITE_PROTOCOL",
-    sqlite3.SQLITE_NOTADB: "SQLITE_NOTADB",
-}
-_DATABASE_FULL = "SQLITE_FULL"
-_STORAGE_TEST_BYTES = 64 * 1024
-_STORAGE_CHECK_BUSY_MS = 100  # Real writes wait behind the write turn meanwhile.
 
 
 def _open_refusal(error: BaseException) -> str | None:
@@ -2902,17 +2877,9 @@ class Collaboration:
         )
         self._reconciliation_ledger: ReconciliationLedger | None = None
         self._deployment_id: str = ""
-        self._write_lock = WriteTurns()
+        self._write_lock = Lock()
         # The running write turn: its method's name and its monotonic start.
         self._write_turn: tuple[str, float] | None = None
-        self._committed_at: float | None = None
-        # The storage errors that are not over: when each kind first and last came, monotonic.
-        self._storage_errors: dict[str, tuple[float, float]] = {}
-        self._storage_errors_lock = Lock()  # For changes; held for a moment only.
-        self._stopping = False
-        # The maintenance work that a stop may interrupt; the lock keeps it from closing meanwhile.
-        self._interruptible: sqlite3.Connection | None = None
-        self._interruptible_lock = Lock()
         self._command_transaction: ContextVar[_CommandTransaction | None] = ContextVar(
             "room_command_transaction", default=None
         )
@@ -4175,14 +4142,12 @@ class Collaboration:
             with self._storage_condition:
                 if self._storage_state in ("open", "closing"):
                     self._storage_state = "failed"
-                    self._note_storage_error("storage_closed")
             raise
 
     def _storage_failed(self) -> None:
         with self._storage_condition:
             if self._storage_state == "open":
                 self._storage_state = "failed"
-                self._note_storage_error("storage_closed")
             storage = None
             if self._storage_active == 0:
                 storage = self._take_storage()
@@ -4253,7 +4218,7 @@ class Collaboration:
                         self._held_connection = connection
                         held = True
             except sqlite3.Error as error:
-                self._record_sqlite_error(error)
+                self._record_sqlite_busy(error)
                 if not _sqlite_busy(error):
                     raise
                 _LOGGER.warning("The database was busy; the idle connection opens later")
@@ -4325,8 +4290,6 @@ class Collaboration:
         """
         if self._storage_drain_timed_out:
             return False
-        if self._stopping:
-            self.begin_stop()  # Maintenance may have started a statement since.
         deadline = None if timeout is None else monotonic() + timeout
         if deadline is None:
             self._storage_condition.acquire()
@@ -4409,9 +4372,7 @@ class Collaboration:
                 self._release_storage(storage)
 
     @contextmanager
-    def _transaction(
-        self, *, write: bool = False, busy_timeout_ms: int | None = None
-    ) -> Iterator[sqlite3.Connection]:
+    def _transaction(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
         if command := self._command_transaction.get():
             yield command.connection
             return
@@ -4426,8 +4387,6 @@ class Collaboration:
             closing(connection),
         ):
             try:
-                if busy_timeout_ms is not None:
-                    connection.execute(f"PRAGMA busy_timeout = {busy_timeout_ms}")
                 if write:
                     self._verify_storage()
                 connection.execute("BEGIN IMMEDIATE" if write else "BEGIN")
@@ -4442,9 +4401,6 @@ class Collaboration:
                     end_room_change_group(connection)
                 if write:
                     self._verify_storage()
-                    earlier_errors = self._storage_errors.copy()
-                    # A full database still commits changes that need no new space.
-                    earlier_errors.pop(_DATABASE_FULL, None)
                     if self._storage is not None:
                         with self._storage_condition:
                             if self._storage_state not in (
@@ -4455,8 +4411,6 @@ class Collaboration:
                     else:
                         connection.commit()
                     self._checkpoint_due = True
-                    self._committed_at = monotonic()
-                    self._end_storage_errors(earlier_errors)
                 else:
                     connection.commit()
             except BaseException:
@@ -4468,8 +4422,7 @@ class Collaboration:
         """Hold the write lock, and say whose turn it is (server-health.md)."""
         name, seconds = _write_turn_name(), 0.0
         try:
-            self._wait_for_write_turn()
-            try:
+            with self._write_lock:
                 started = monotonic()
                 self._write_turn = (name, started)
                 try:
@@ -4477,53 +4430,11 @@ class Collaboration:
                 finally:
                     self._write_turn = None
                     seconds = monotonic() - started
-            finally:
-                self._write_lock.release()
         finally:
             # After the lock, so that a slow log handler holds up no other writer.
             if seconds >= _SLOW_WRITE_TURN_SECONDS:
                 with suppress(Exception):  # Nor may a raising one fail the write.
                     _LOGGER.warning("Write turn %s took %d s", name, seconds)
-
-    def _wait_for_write_turn(self) -> None:
-        """Take the write lock, or refuse while nothing has been written yet."""
-        if self._write_lock.acquire(timeout=None if _PATIENT.get() else _WRITE_WAIT_SECONDS):
-            return
-        # Spread, so that the refused do not all come back in the same second.
-        raise CollaborationError("unavailable", retry_after=randint(2, 8))
-
-    def begin_stop(self) -> None:
-        """Refuse writers that wait for their turn, and end maintenance soon.
-
-        Interrupts only work that the next pass takes up again. ``close()`` still
-        waits for the operations that already have the storage.
-        """
-        self._stopping = True
-        self._write_lock.stop()
-        with self._interruptible_lock:
-            if self._interruptible is not None:
-                self._interruptible.interrupt()
-
-    @contextmanager
-    def _interruptible_work(self, connection: sqlite3.Connection) -> Iterator[None]:
-        """Let a stop interrupt this maintenance work, which must write nothing to the ledger."""
-        with self._interruptible_lock:
-            self._interruptible = connection
-        try:
-            if self._stopping:
-                raise CollaborationError("storage_closed")
-            yield
-        except sqlite3.OperationalError as error:
-            code = getattr(error, "sqlite_errorcode", 0)
-            # An interrupt that meets SQLite setting up json_each comes back as a plain error.
-            if code != sqlite3.SQLITE_INTERRUPT and not (
-                self._stopping and code == sqlite3.SQLITE_ERROR
-            ):
-                raise
-            raise CollaborationError("storage_closed") from None
-        finally:
-            with self._interruptible_lock:
-                self._interruptible = None
 
     def write_turn(self) -> tuple[str, float] | None:
         """Return the running write turn's method name and its seconds so far, if any.
@@ -4533,80 +4444,6 @@ class Collaboration:
         turn = self._write_turn
         return None if turn is None else (turn[0], monotonic() - turn[1])
 
-    def seconds_since_commit(self) -> float | None:
-        """Return the seconds since a write was last committed, if one was. Takes no lock."""
-        committed = self._committed_at
-        return None if committed is None else monotonic() - committed
-
-    def storage_error(self) -> tuple[str, float] | None:
-        """Return the oldest storage error that is not over, and its age. Takes no lock."""
-        errors = list(self._storage_errors.items())
-        if not errors:
-            return None
-        name, (since, _) = min(errors, key=lambda error: error[1])
-        return name, monotonic() - since
-
-    def _note_storage_error(self, name: str) -> None:
-        now = monotonic()
-        with self._storage_errors_lock:
-            since, _ = self._storage_errors.get(name, (now, now))
-            self._storage_errors[name] = since, now
-
-    def _end_storage_errors(self, earlier: dict[str, tuple[float, float]]) -> None:
-        """End the errors of an earlier copy. One that has come again since then goes on."""
-        with self._storage_errors_lock:
-            for name, seen in earlier.items():
-                current = self._storage_errors.get(name)
-                if current is seen:  # Each time an error comes makes a new entry.
-                    del self._storage_errors[name]
-                elif current is not None:
-                    _, last = current
-                    self._storage_errors[name] = last, last
-
-    def retry_storage(self) -> bool:
-        """After a storage error, find out with one small write whether it is over."""
-        if not self._storage_errors or self._stopping:
-            return False
-        with suppress(sqlite3.Error, CollaborationError, OSError):
-            with self._transaction(
-                write=True, busy_timeout_ms=_STORAGE_CHECK_BUSY_MS
-            ) as connection:
-                # New space, because a full database can still change what it has.
-                connection.execute("CREATE TABLE storage_test (content BLOB)")
-                connection.execute(
-                    "INSERT INTO storage_test VALUES (zeroblob(?))", (_STORAGE_TEST_BYTES,)
-                )
-                connection.execute("DROP TABLE storage_test")
-                earlier_errors = self._storage_errors.copy()
-            self._end_storage_errors(earlier_errors)
-        return False
-
-    def probe_storage(self) -> None:
-        """Read, then take a write turn and lock the database. Writes nothing.
-
-        A lock that another process holds is recorded for ``storage_error()`` only.
-        """
-        with self._transaction() as connection:
-            connection.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone()
-        patient = _PATIENT.set(True)
-        try:
-            with (
-                self._storage_use(),
-                self._transaction_metrics(),
-                closing(self._connect()) as connection,
-                self._take_write_turn(),
-                closing(connection),
-            ):
-                # Not `_transaction`, whose room change group writes even when empty.
-                connection.execute(f"PRAGMA busy_timeout = {_STORAGE_CHECK_BUSY_MS}")
-                connection.execute("BEGIN IMMEDIATE")
-                connection.rollback()
-        except sqlite3.Error as error:
-            if not _sqlite_busy(error):
-                raise
-        finally:
-            _PATIENT.reset(patient)
-
     @contextmanager
     def _transaction_metrics(self) -> Iterator[None]:
         started = monotonic()
@@ -4615,16 +4452,14 @@ class Collaboration:
         try:
             yield
         except sqlite3.Error as error:
-            self._record_sqlite_error(error)
+            self._record_sqlite_busy(error)
             raise
         finally:
             duration = monotonic() - started
             with self._metrics_lock:
                 self._transaction_duration_seconds_total += duration
 
-    def _record_sqlite_error(self, error: sqlite3.Error) -> None:
-        if name := _STORAGE_ERRORS.get(getattr(error, "sqlite_errorcode", 0) & 0xFF):
-            self._note_storage_error(name)
+    def _record_sqlite_busy(self, error: sqlite3.Error) -> None:
         if _sqlite_busy(error):
             with self._metrics_lock:
                 self._sqlite_busy_errors_total += 1
@@ -4750,18 +4585,14 @@ class Collaboration:
             ).fetchone()["password_digest"]
 
         # Keep Argon2 work outside the database write transaction.
-        with self._password_attempt(session["username"]) as check:
-            with self._password_checks:
-                try:
-                    _PASSWORD_HASHER.verify(digest, current_password)
-                except VerifyMismatchError:
-                    raise CollaborationError("unauthorized") from None
-            self._password_was_right(check)
-            self._replace_password(token_digest, owner, digest, new_password)
-
-    def _replace_password(
-        self, token_digest: bytes | None, owner: str, digest: str, new_password: str
-    ) -> None:
+        check = self._start_password_check(session["username"])
+        with self._password_checks:
+            try:
+                _PASSWORD_HASHER.verify(digest, current_password)
+            except VerifyMismatchError:
+                raise CollaborationError("unauthorized") from None
+        with self._login_checks_lock:
+            check.succeeded = True
         replacement = self._new_password_digest(new_password, None)
         with self._transaction(write=True) as connection:
             live = self._enrollment_session(connection, token_digest, include_session_status=True)
@@ -5232,23 +5063,6 @@ class Collaboration:
             checks.append(check)
             return check
 
-    @contextmanager
-    def _password_attempt(self, username: str) -> Iterator[_LoginCheck]:
-        """Count an attempt while it runs, and keep it only if the Server answered it."""
-        check = self._start_password_check(username)
-        try:
-            yield check
-        except BaseException as error:
-            # Refused or broken off: this says nothing about the password.
-            if getattr(error, "code", None) != "unauthorized":
-                with self._login_checks_lock, suppress(ValueError):
-                    self._login_checks.remove(check)
-            raise
-
-    def _password_was_right(self, check: _LoginCheck) -> None:
-        with self._login_checks_lock:
-            check.succeeded = True
-
     def login(
         self, username: str, password: str, purpose: str = "enrollment", *,
         renewal_secret: str | None = None,
@@ -5263,29 +5077,28 @@ class Collaboration:
             if purpose != "enrollment" or renewal_digest is None:
                 raise CollaborationError("invalid_request")
         try:
-            with self._password_attempt(username) as check:
-                with self._transaction() as connection:
-                    account = connection.execute(
-                        """
-                        SELECT owner_id, password_digest FROM accounts
-                        WHERE username = ? AND disabled = 0 AND password_digest <> ''
-                        """,
-                        (username,),
-                    ).fetchone()
-                digest = (
-                    account["password_digest"] if account else self._unknown_password_digest
-                )
-                with self._password_checks:
-                    try:
-                        _PASSWORD_HASHER.verify(digest, password)
-                    except VerifyMismatchError:
-                        raise CollaborationError("unauthorized") from None
-                if account is None:
-                    raise CollaborationError("unauthorized")
-                self._password_was_right(check)
-                return self._issue_account_session(
-                    account["owner_id"], digest, purpose, renewal_digest
-                )
+            check = self._start_password_check(username)
+            with self._transaction() as connection:
+                account = connection.execute(
+                    """
+                    SELECT owner_id, password_digest FROM accounts
+                    WHERE username = ? AND disabled = 0 AND password_digest <> ''
+                    """,
+                    (username,),
+                ).fetchone()
+            digest = (
+                account["password_digest"] if account else self._unknown_password_digest
+            )
+            with self._password_checks:
+                try:
+                    _PASSWORD_HASHER.verify(digest, password)
+                except VerifyMismatchError:
+                    raise CollaborationError("unauthorized") from None
+            if account is None:
+                raise CollaborationError("unauthorized")
+            session = self._issue_account_session(
+                account["owner_id"], digest, purpose, renewal_digest
+            )
         except CollaborationError as error:
             with self._metrics_lock:
                 if error.code == "rate_limited":
@@ -5293,6 +5106,9 @@ class Collaboration:
                 elif error.code == "unauthorized":
                     self._login_failures_total += 1
             raise
+        with self._login_checks_lock:
+            check.succeeded = True
+        return session
 
     def _issue_account_session(
         self, owner_id: str, password_digest: str, purpose: str, renewal_digest: bytes | None
@@ -5400,29 +5216,6 @@ class Collaboration:
                 if compare_digest(digest, expected):
                     owner = candidate
         return owner
-
-    def signed_in(self, tokens: Iterable[str]) -> set[str]:
-        """Return the credentials of members who are not retired and of valid account sessions.
-
-        Only for deciding which requests to take up first. It authorizes nothing.
-        """
-        found = set()
-        with self._transaction() as connection:
-            now = _session_now()
-            for token in tokens:
-                digest = _credential_digest(token)
-                if digest is not None and connection.execute(
-                    """
-                    SELECT 1 FROM members AS m LEFT JOIN accounts AS a USING (owner_id)
-                    WHERE m.token_digest = ? AND NOT m.retired AND NOT COALESCE(a.disabled, 0)
-                    UNION ALL
-                    SELECT 1 FROM account_sessions AS s JOIN accounts AS a USING (owner_id)
-                    WHERE s.token_digest = ? AND s.expires_at > ? AND NOT a.disabled
-                    """,
-                    (digest, digest, now),
-                ).fetchone():
-                    found.add(token)
-        return found
 
     def _enrollment_session(
         self,
@@ -6364,7 +6157,7 @@ class Collaboration:
         except OSError:
             return None
         except sqlite3.Error as error:
-            self._record_sqlite_error(error)
+            self._record_sqlite_busy(error)
             return None
 
         with self._metrics_lock:
@@ -6416,7 +6209,7 @@ class Collaboration:
                     {"room_id": room_id},
                 ).fetchone()
             except sqlite3.Error as error:
-                self._record_sqlite_error(error)
+                self._record_sqlite_busy(error)
                 return {"room": room}
 
             last_activity = counts["last_activity_micros"]
@@ -11443,12 +11236,9 @@ class Collaboration:
                 if states[name, table, column]:
                     continue
                 # Load the table into the system's cache first, without the write lock.
-                with self._transaction() as connection, self._interruptible_work(connection):
+                with self._transaction() as connection:
                     connection.execute(f"SELECT SUM({column}) FROM {table} NOT INDEXED").fetchone()
-                with (
-                    self._transaction(write=True) as connection,
-                    self._interruptible_work(connection),
-                ):
+                with self._transaction(write=True) as connection:
                     started = monotonic()
                     _create_delete_index(connection, name, table, column)
                     # The build made nothing when an index of that name, in another case,
@@ -11507,10 +11297,7 @@ class Collaboration:
             # Forget an earlier failure now; a new one puts the room last again.
             self._failed_purges.pop(room_id, None)
             try:
-                with (
-                    self._transaction(write=True) as connection,
-                    self._interruptible_work(connection),
-                ):
+                with self._transaction(write=True) as connection:
                     started = monotonic()
                     complete = self._purge_private_room_batch(connection, room_id, now_dt)
             except sqlite3.Error:
@@ -14973,8 +14760,6 @@ class Collaboration:
             self._sweep_room_log, self.sweep_liveness,
         )
         due = [self._run_sweep(sweep) for sweep in sweeps]
-        if self._stopping:
-            return False
         # The Server repeats a pass with more work due at once, so checkpoint after
         # the last one, or when a long backlog has postponed it enough.
         more_due = any(due)
@@ -15030,10 +14815,7 @@ class Collaboration:
         share = max(1, _ROOM_LOG_PRUNE_BATCH // len(rooms))
         more = resumed or len(rooms) == _ROOM_LOG_PRUNE_BATCH
         for room in rooms:
-            with (
-                self._transaction(write=True) as connection,
-                self._interruptible_work(connection),
-            ):
+            with self._transaction(write=True) as connection:
                 connection.execute(
                     """
                     DELETE FROM room_log WHERE log_id IN (
@@ -15047,20 +14829,14 @@ class Collaboration:
         self._room_log_cursor = "" if len(rooms) < _ROOM_LOG_PRUNE_BATCH else rooms[-1]["room_id"]
         return more
 
-    def _run_sweep(self, sweep: Callable[[], bool]) -> bool:
+    @staticmethod
+    def _run_sweep(sweep: Callable[[], bool]) -> bool:
         """Run one maintenance sweep without letting its failure stop the others."""
-        if self._stopping:
-            return False
-        patient = _PATIENT.set(True)
         try:
             return sweep()
-        except Exception as error:
-            if self._stopping and isinstance(error, CollaborationError):
-                return False  # Given up for the stop; the next start takes it up again.
+        except Exception:
             _LOGGER.exception("The %s maintenance sweep failed", sweep.__name__)
             return False
-        finally:
-            _PATIENT.reset(patient)
 
     def inbox_changes(self, token: str) -> ObserveInbox:
         with self._transaction() as connection:

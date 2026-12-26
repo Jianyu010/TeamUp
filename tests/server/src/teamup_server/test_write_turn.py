@@ -3,11 +3,9 @@
 import logging
 import re
 import sqlite3
-import sys
 import threading
 from contextlib import contextmanager
 from secrets import token_urlsafe
-from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -107,17 +105,6 @@ def test_a_turn_of_ten_seconds_or_longer_is_logged(core, lines, seconds, expecte
     assert lines() == expected
 
 
-def test_a_write_does_not_fail_because_its_name_cannot_be_found(core, lines, monkeypatch):
-    def broken(depth):
-        raise ValueError("call stack is not deep enough")
-
-    monkeypatch.setattr(core_module, "sys", SimpleNamespace(**{**vars(sys), "_getframe": broken}))
-    core.takes = 10
-    core.create_account("alice", PASSWORD)
-    assert usernames(core) == ["alice"]
-    assert lines() == [("WARNING", "Write turn unknown took 10 s")]
-
-
 def test_a_slow_turn_that_fails_is_logged_and_keeps_its_error(core, lines):
     core.takes, core.error = 12, CollaborationError("conflict")
     with pytest.raises(CollaborationError, match="conflict"):
@@ -125,26 +112,6 @@ def test_a_slow_turn_that_fails_is_logged_and_keeps_its_error(core, lines):
     assert lines() == [("WARNING", "Write turn create_account took 12 s")]
     assert core.write_turn() is None
     assert usernames(core) == []
-
-
-def test_the_record_is_cleared_before_the_next_writer_can_begin(core):
-    at_release = []
-
-    class Lock:
-        def __init__(self, lock):
-            self.lock = lock
-
-        def acquire(self, **options):
-            return self.lock.acquire(**options)
-
-        def release(self):
-            at_release.append(core.write_turn())
-            self.lock.release()
-
-    core._write_lock = Lock(core._write_lock)
-    core.create_account("alice", PASSWORD)
-    # Cleared any later, it could erase the record of the turn that follows.
-    assert at_release == [None]
 
 
 def test_a_slow_read_is_not_a_write_turn(core, clock, lines):
@@ -164,12 +131,12 @@ def test_the_running_turn_is_named_with_its_own_time_only(core, clock, lines):
         def __init__(self, lock):
             self.lock = lock
 
-        def acquire(self, **options):
+        def __enter__(self):
             if threading.current_thread() is thread:
                 asked.set()
-            return self.lock.acquire(**options)
+            self.lock.acquire()
 
-        def release(self):
+        def __exit__(self, *_):
             self.lock.release()
 
     core._write_lock = Asked(core._write_lock)
