@@ -1,9 +1,11 @@
-"""Show and remove an unterminated last line of the reconciliation ledger (#904).
+"""Show, finish and remove an unterminated last line of the reconciliation ledger (#904).
 
-Contract: docs/modules/server-backup.md, "Remove an unterminated last line".
+Contract: docs/modules/server-backup.md, "Repair an unterminated last line".
 """
 
+import errno
 import hashlib
+import os
 import re
 import sqlite3
 import subprocess
@@ -15,6 +17,7 @@ import httpx
 import pytest
 from teamup_core.reconciliation_ledger import (
     ReconciliationLedger,
+    finish_unterminated_line,
     load_and_verify_ledger,
 )
 from teamup_server.collaboration import Collaboration
@@ -53,6 +56,7 @@ class Deployment:
 
     def cut_short(self, size):
         """Leave the first ``size`` bytes of a third entry behind; return them."""
+        self.ledger.write_bytes(self.whole)
         self.append(3)
         tail = self.ledger.read_bytes()[len(self.whole):][:size]
         self.ledger.write_bytes(self.whole + tail)
@@ -97,7 +101,7 @@ def test_the_line_is_shown_and_nothing_is_changed(stopped):
     assert result.returncode == 0, result.stderr
     assert f"40 bytes from byte {len(stopped.whole)}, SHA-256 {sha(tail)}" in result.stdout
     assert repr(tail) in result.stdout
-    assert "not a complete record" in result.stdout
+    assert "only a part of a record" in result.stdout
     assert "Nothing was changed" in result.stdout
     assert stopped.files() == before
 
@@ -133,22 +137,93 @@ def test_a_whole_ledger_needs_nothing(stopped, remove):
     assert stopped.files() == before
 
 
-def test_a_record_that_lacks_only_its_newline_is_named(stopped):
+@pytest.mark.parametrize("applied", [False, True])
+def test_a_complete_record_is_finished_and_never_removed(stopped, applied):
     tail = stopped.cut_short(-1)
-    result = repair(stopped.database, stopped.ledger)
-    assert result.returncode == 0, result.stderr
-    assert "complete, valid record: only its newline is missing" in result.stdout
-    # If the database holds the decision, it was committed.
-    stopped.note_applied(_digest_of(tail))
+    if applied:
+        stopped.note_applied(re.search(rb'"digest":"([0-9a-f]{64})"', tail)[1].decode())
     before = stopped.files()
-    result = repair(stopped.database, stopped.ledger, "--remove", sha(tail))
-    assert result.returncode == 2
-    assert "must not be removed" in result.stderr
+    shown = repair(stopped.database, stopped.ledger)
+    assert shown.returncode == 0, shown.stderr
+    assert "complete, valid record: only its newline is missing" in shown.stdout
+    assert f"--finish {sha(tail)}" in shown.stdout
+    assert "--remove" not in shown.stdout
+    assert "never committed" not in shown.stdout
+    refused = repair(stopped.database, stopped.ledger, "--remove", sha(tail))
+    assert refused.returncode == 2
+    assert "finish it instead" in refused.stderr
+    assert stopped.files() == before
+
+    finished = repair(stopped.database, stopped.ledger, "--finish", sha(tail))
+    assert finished.returncode == 0, finished.stderr
+    assert stopped.files() == before | {"ledger.jsonl": stopped.whole + tail + b"\n"}
+    assert stopped.append(4).seq == 4
+    again = repair(stopped.database, stopped.ledger, "--finish", sha(tail))
+    assert "Nothing to do" in again.stdout
+
+
+@pytest.mark.parametrize("change", [
+    (b'"kind":"account_disabled"', b'"kind":"visible_to_something_new"'),
+    (b'"schema":1', b'"schema":2'),
+], ids=["kind", "schema"])
+def test_an_entry_of_a_newer_version_is_left_to_that_version(stopped, change):
+    tail = stopped.cut_short(-1).replace(*change)
+    stopped.ledger.write_bytes(stopped.whole + tail)
+    before = stopped.files()
+    shown = repair(stopped.database, stopped.ledger)
+    assert shown.returncode == 0, shown.stderr
+    assert "written by a newer version" in shown.stdout
+    for wrong in ("never committed", "--remove", "--finish"):
+        assert wrong not in shown.stdout
+    for option in ("--remove", "--finish"):
+        refused = repair(stopped.database, stopped.ledger, option, sha(tail))
+        assert refused.returncode == 2
+        assert "written by a newer version" in refused.stderr
     assert stopped.files() == before
 
 
-def _digest_of(line):
-    return re.search(rb'"digest":"([0-9a-f]{64})"', line)[1].decode()
+def test_a_part_of_a_record_cannot_be_finished(stopped):
+    tail = stopped.cut_short(40)
+    before = stopped.files()
+    refused = repair(stopped.database, stopped.ledger, "--finish", sha(tail))
+    assert refused.returncode == 2
+    assert "only a part of a record" in refused.stderr
+    assert stopped.files() == before
+
+
+def test_a_newline_that_is_not_synced_is_taken_back(stopped, monkeypatch):
+    tail = stopped.cut_short(-1)
+    before, sync, failed = stopped.files(), os.fsync, []
+
+    def fail_once(fd):
+        if not failed:
+            failed.append(os.fstat(fd).st_size)
+            raise OSError(errno.EIO, "sync failed")
+        sync(fd)
+
+    monkeypatch.setattr(os, "fsync", fail_once)
+    with pytest.raises(OSError, match="sync failed"):
+        finish_unterminated_line(
+            stopped.ledger, expected_deployment_id=stopped.id, applied=set(), sha256=sha(tail)
+        )
+    assert failed == [len(stopped.whole + tail) + 1]
+    assert stopped.files() == before
+
+
+@pytest.mark.parametrize("ledger", ["database", "link to the database", "folder", "pipe"])
+def test_a_ledger_that_is_not_one_is_refused_at_once(stopped, ledger):
+    path = stopped.folder / "other"
+    if ledger == "database":
+        path = stopped.database
+    elif ledger == "link to the database":
+        os.link(stopped.database, path)
+    elif ledger == "folder" or not hasattr(os, "mkfifo"):
+        path.mkdir()
+    else:
+        os.mkfifo(path)
+    result = repair(stopped.database, path)
+    assert result.returncode == 2
+    assert "--ledger" in result.stderr
 
 
 @pytest.mark.parametrize(("damage", "says"), [
@@ -156,7 +231,8 @@ def _digest_of(line):
     ("an earlier line", "digest mismatch"),
     ("a decision is missing", "lacks a decision"),
     ("another deployment", "deployment_id mismatch"),
-    ("no ledger", "missing"),
+    ("a complete but damaged record", "digest mismatch"),
+    ("no ledger", "must point to the existing ledger"),
 ])
 def test_any_other_state_is_refused_and_left_alone(stopped, damage, says):
     tail = stopped.cut_short(40)
@@ -171,6 +247,10 @@ def test_any_other_state_is_refused_and_left_alone(stopped, damage, says):
     elif damage == "another deployment":
         raw = stopped.ledger.read_bytes()
         stopped.ledger.write_bytes(raw.replace(stopped.id.encode(), b"x" * len(stopped.id)))
+    elif damage == "a complete but damaged record":
+        tail = stopped.cut_short(-1).replace(b'"account":3', b'"account":9')
+        digest = sha(tail)
+        stopped.ledger.write_bytes(stopped.whole + tail)
     else:
         stopped.ledger.unlink()
     before = stopped.files()
@@ -210,6 +290,7 @@ def test_a_server_killed_during_an_append_starts_again_after_the_repair(ws, monk
         for name in ("alice", "carol"):
             core.create_account(name, password)
             sessions[name] = core.login(name, password, purpose="enrollment")["access_token"]
+    ledger.touch()
     server = Server(
         ws, {}, db=database, server_args=("--reconciliation-ledger", str(ledger))
     )
