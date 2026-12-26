@@ -7,6 +7,7 @@ import errno
 import hashlib
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -21,7 +22,7 @@ from teamup_core.reconciliation_ledger import (
     load_and_verify_ledger,
 )
 from teamup_server.collaboration import Collaboration
-from teamup_server.private_paths import create_private_directory
+from teamup_server.private_paths import FIRST_SETUP_MARKER, create_private_directory
 
 from tests._env import PROCESS_START_TIMEOUT
 from tests.scenarios import _stack
@@ -40,11 +41,10 @@ def ws():
 class Deployment:
     """A stopped Server's database and its ledger with two entries."""
 
-    def __init__(self, folder):
+    def __init__(self, folder, served):
         self.folder = folder
         self.database, self.ledger = folder / "server.db", folder / "ledger.jsonl"
-        with closing(Collaboration(self.database, {})):
-            pass
+        shutil.copyfile(served, self.database)
         with closing(sqlite3.connect(self.database)) as db:
             [(self.id,)] = db.execute("SELECT deployment_id FROM deployment_identity")
         self.writer = ReconciliationLedger(self.ledger, self.id)
@@ -71,12 +71,46 @@ class Deployment:
             )
 
     def files(self):
-        return {path.name: path.read_bytes() for path in self.folder.iterdir()}
+        """Every file; the database by its digest, so that a failure stays readable."""
+        return {
+            path.name: sha(data) if path.name.startswith("server.db") else data
+            for path in self.folder.iterdir()
+            for data in [path.read_bytes()]
+        }
+
+
+@pytest.fixture(scope="module")
+def served_database():
+    """The database that a real Server made in a provisioned folder and left on its stop.
+
+    On Windows ``provision`` leaves a marker that permits one new database, and the Server
+    consumes it before it makes that database. So no deployment with a database has one.
+    """
+    workspace = Workspace()
+    try:
+        folder = workspace.path("served")
+        argv, env = _stack.command("server")
+        subprocess.run(
+            [*argv, "provision", "--path", str(folder)], env=_stack.clean_env() | env,
+            check=True, capture_output=True, timeout=PROCESS_START_TIMEOUT,
+        )
+        assert (folder / FIRST_SETUP_MARKER).exists()
+        Server(workspace, {}, db=folder / "server.db").start().stop()
+        if sys.platform == "win32":
+            assert not (folder / FIRST_SETUP_MARKER).exists()
+        # Windows ends the Server without a clean stop, which leaves its WAL. Close the
+        # database as a clean stop does; the killed Server has its own test below.
+        with closing(sqlite3.connect(folder / "server.db")) as db:
+            db.execute("SELECT count(*) FROM deployment_identity").fetchone()
+        assert not (folder / "server.db-wal").exists()
+        yield folder / "server.db"
+    finally:
+        workspace.close()
 
 
 @pytest.fixture
-def stopped(tmp_path):
-    return Deployment(tmp_path)
+def stopped(tmp_path, served_database):
+    return Deployment(create_private_directory(tmp_path / "deployment"), served_database)
 
 
 def repair(database, ledger, *options):
