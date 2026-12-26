@@ -1,22 +1,27 @@
 """Route local agent and owner requests and supervise verified member sessions."""
 
 import asyncio
+import logging
 import secrets
 import sqlite3
+from collections.abc import Callable
 from contextlib import asynccontextmanager, suppress
 from functools import partial
 from random import uniform
 
+from . import _hidden_rooms
 from ._antigravity_tickets import Tickets
 from ._binding_types import ConfirmedBinding
 from ._console_data import ConsoleSession, expected_actor, require_expected_actor
 from ._ipc_operations import (
+    IDENTITY,
     MINT_TICKET,
     OPERATIONS,
     OWNER_OPERATIONS,
     REDEEM_TICKET,
     valid_params,
 )
+from ._local import LocalError
 from ._protocol import is_integer
 from .communication import ChangeWatcher, MessageSender, TextMessage
 from .ipc import ClientError, invalid_authorization
@@ -26,6 +31,8 @@ PRESENCE_INTERVAL = 15
 REACHABILITY_RENEWAL_SPACING = 1
 MEMBER_REJECTION_RETRY_SECONDS = 5
 MEMBER_REJECTION_MAX_RETRY_SECONDS = 60
+# What a store or a saved file that cannot be used raises while a hidden room is forgotten.
+_FORGET_FAILURES = (LocalError, OSError, KeyError, TypeError, ValueError, sqlite3.Error)
 MEMBER_REJECTIONS = frozenset({"not_registered", "unauthorized", "member_identity_changed"})
 
 
@@ -49,11 +56,13 @@ class Coordinator:
         self._inbox_reader = inbox_reader
         self._room_commands = None
         self._room_invalidator = None
+        self._forget_saved_room: Callable[[str], None] | None = None
         self._console_room_hints = set()
         self._room_revision = 0
         self._open_console = open_console
         self._reachability_supported = True
         self._workers: set[asyncio.Task] = set()
+        self._hidden_checks: dict[tuple[str, str], asyncio.Event] = {}  # one per open stream
 
     async def verify_account(self):
         return await self.bindings.verify_account()
@@ -74,6 +83,43 @@ class Coordinator:
         return await self._upstream.request(
             "POST", path, token, body=body, member_auth=False
         )
+
+    async def console_account_sessions(self) -> frozenset[str]:
+        """The Console sessions whose members belong to the Console's own account."""
+        owner = await self.console_account_owner()
+        return frozenset(
+            self._console_id(identity) for identity, session in self._sessions.items()
+            if owner is not None and session.owner_id == owner
+        )
+
+    async def console_account_owner(self) -> str | None:
+        return await self.bindings.console_account_owner()
+
+    def console_saw_hidden_rooms(self, session_id: str, room_ids: set[str]) -> None:
+        """The Console was told of these hidden rooms, so the check has to look after them too."""
+        session = self.bindings.console_session(session_id)
+        if session is None:
+            raise ClientError("not_found", "Unknown or unapproved session")
+        self._notices.remember_hidden_rooms(session.scope, room_ids - self._notices.hidden_rooms(session.scope))
+
+    def console_remembers_hidden_room(self, room_id: str) -> bool:
+        """Whether some check will forget this room, so that it may be saved for offline use."""
+        return self._notices.remembers_hidden_room(room_id)
+
+    async def console_create_hidden_room(self, session_id: str, params: dict) -> dict:
+        """Create a hidden root room as one approved session's member (client-console.md)."""
+        session = await self._console_actor(session_id)
+        return await self._owner_room_request(session, "create_room", params)
+
+    async def console_change_visible_to(self, room_id: str, username: str, *, revoke: bool) -> dict:
+        """The signed-in human lets an account see a hidden room, or no longer."""
+        path = f"/account/rooms/{room_id}/visible-to" + ("/revoke" if revoke else "")
+        if self.secure_private and self.bindings.account_token:
+            await _hidden_rooms.require_offered(partial(
+                self._upstream.request, "GET", "/auth/capabilities",
+                self.bindings.account_token, member_auth=False,
+            ))
+        return await self.console_account_post(path, {"username": username})
 
     async def verify_console_bindings(self):
         """Populate the first workspace with bindings checked at sign-in."""
@@ -135,6 +181,9 @@ class Coordinator:
     def set_room_invalidator(self, invalidate):
         self._room_invalidator = invalidate
 
+    def set_saved_room_eraser(self, forget):
+        self._forget_saved_room = forget
+
     def watch_console_room_hints(self, callback):
         self._console_room_hints.add(callback)
 
@@ -171,7 +220,7 @@ class Coordinator:
                 "revoke_room_invitation", "list_my_invitations", "private_retention_policy",
                 "revive_room",
             }
-            or params.get("visibility") == "private"
+            or params.get("visibility") == "private" or "visible_to" in params
             or "invitation_id" in params or "invitation_token" in params
             or "room_id" in params or "parent_room_id" in params
             or method in {"list_rooms", "list_joinable_rooms", "list_archived_rooms",
@@ -183,6 +232,14 @@ class Coordinator:
         self._require_transport(method, params)
         if self._room_commands is None or not self._room_commands.supports(method):
             return None
+        session = await self._console_actor(session_id)
+        result = await self._dispatch_room_command(session, method, params)
+        if result is not None:
+            self._remember_rooms(session, method, result)
+        return result
+
+    async def _console_actor(self, session_id):
+        """The approved session a Console write names, with its member confirmed."""
         session = self.bindings.console_session(session_id)
         if session is None:
             raise ClientError("not_found", "Unknown or unapproved session")
@@ -193,7 +250,7 @@ class Coordinator:
         if expected is not None and (self.bindings.console_session(session_id) is not session or
                                      (session_id, session.member_id, session.revision, session.binding.member_token) != expected):
             raise ClientError("member_identity_changed", "Local actor changed")
-        return await self._dispatch_room_command(session, method, params)
+        return session
 
     def room_archived(self, session_id, room_id):
         if self.bindings.console_session(session_id) is None:
@@ -263,6 +320,13 @@ class Coordinator:
         if is_owner:
             return await self._owner(method, params)
         operation = OPERATIONS.get(method)
+        if (
+            operation is not None and "visible_to" in operation.optional
+            and params.get("visible_to", ()) is None
+        ):
+            # Null is the same as leaving it out (room-visibility.md#create): an ordinary
+            # room, which every Server offers.
+            params = {name: value for name, value in params.items() if name != "visible_to"}
         if operation is None or not valid_params(operation, params):
             self.bindings.identity(key, session_ref)
             raise ClientError("invalid_request", "Invalid method or parameters")
@@ -365,7 +429,18 @@ class Coordinator:
                     raise self.bindings.retired_error() from None
                 if session.member_id is not None:
                     await self._verify_member(session)
-            raise
+            elif (
+                exc.code == "not_found" and method not in _hidden_rooms.METHODS
+                # For any session, registered or not. Without an open stream, the check
+                # runs when the next one opens.
+                and (check := self._hidden_checks.get(session.identity)) is not None
+                and str(params.get("room_id", "")).lower() in self._notices.hidden_rooms(session.scope)
+            ):
+                check.set()
+            explained = _hidden_rooms.explained(method, params, exc)
+            if explained is exc:
+                raise
+            raise explained from None
         # Legacy work started before the first member read can finish in the
         # same approved session. Work with a captured actor must match exactly.
         self.bindings.require_binding(session, revision)
@@ -377,7 +452,6 @@ class Coordinator:
                 self.invalidate_rooms(reader, params["room_id"])
         elif method in ("create_room", "create_linked_room", "join_room"):
             self._room_revision += 1
-            self.delivery.remember_room(session.scope, result)
         elif method == "leave_room":
             self._room_access_ended(session, params["room_id"])
         elif method == "archive_room":
@@ -390,6 +464,7 @@ class Coordinator:
                     )
         elif method == "find_members" and isinstance(result.get("members"), list):
             self.delivery.remember_members(session.scope, result["members"])
+        self._remember_rooms(session, method, result)
         self.delivery.note_session_activity(session, method, params, result)
         return result
 
@@ -404,6 +479,9 @@ class Coordinator:
             fields["include_membership"] = "true"
         if method in {"join_room", "leave_room"}:
             fields.pop("client_request_id", None)
+        # A durable command reads the capability itself: an earlier one may be unresolved.
+        if _hidden_rooms.concerns(method, params) and not durable:
+            await self._require_hidden_rooms(session, revision, binding)
         if method == "publish_board":
             # The durable command, shared with the Console, calls this field `version`.
             params = {**params, "version": params["expected_version"]}
@@ -447,6 +525,167 @@ class Coordinator:
             )
         return result
 
+    async def _require_hidden_rooms(self, session, revision, binding):
+        await _hidden_rooms.require_offered(partial(
+            self._upstream.request, "GET", "/sync/capabilities", binding.member_token
+        ))
+        self.bindings.require_binding(session, revision)
+
+    async def _owner_room_request(self, session, method, params):
+        """One room request the Client owner makes as an approved session's member."""
+        operation = OPERATIONS[method]
+        self._require_transport(method, params)
+        durable = self._room_commands is not None and self._room_commands.supports(method)
+        await self._verify_member(session)
+        self.bindings.require_binding(session)
+        revision = session.revision if session.member_id is not None else None
+        try:
+            result = await self._dispatch_operation(
+                session, revision, session.binding, method, operation, params, durable
+            )
+        except ClientError as exc:
+            raise _hidden_rooms.explained(method, params, exc) from None
+        self.bindings.require_binding(session, revision)
+        if method == "create_room":
+            self._room_revision += 1
+        self._remember_rooms(session, method, result)
+        return result
+
+    # Hidden rooms the account can no longer see ------------------------------
+
+    def _remember_rooms(self, session, method, result):
+        """Keep a room's name for notices, and that it is hidden, from what the Server answered."""
+        if method in ("create_room", "create_linked_room", "join_room"):
+            self.delivery.remember_room(session.scope, result)  # hidden or not, with its name
+            return
+        if method in ("list_rooms", "list_joinable_rooms"):
+            self._notices.remember_hidden_rooms(session.scope, _hidden_rooms.hidden_ids(result.get("rooms")))
+
+    async def _watch_hidden_rooms(self, session, request, wake):
+        """Forget hidden rooms that this session's account can no longer see.
+
+        The Server does not tell a revoked account (room-visibility.md#callers).
+        """
+        while True:
+            wake.clear()
+            try:
+                if not await self._forget_unseen_rooms(session, request):
+                    return
+            except (ClientError, *_FORGET_FAILURES):
+                pass  # Nothing is deleted on doubt; the next check asks again.
+            with suppress(TimeoutError):
+                await asyncio.wait_for(wake.wait(), timeout=_hidden_rooms.CHECK_INTERVAL)
+
+    async def _forget_unseen_rooms(self, session, request):
+        """Check once. False when this Server has no hidden rooms to check."""
+        token = session.binding.member_token
+
+        async def get(path, query):
+            return await request("GET", path, token, query=query)
+
+        try:
+            if not _hidden_rooms.offered(await get("/sync/capabilities", {})):
+                return False
+        except ClientError as exc:
+            if exc.code == "not_found":
+                return False
+            raise
+        notices, scope = self._notices, session.scope
+        rooms = (await get("/rooms", {}))["rooms"]
+        joined = {room["room_id"].lower() for room in rooms}
+        notices.remember_hidden_rooms(scope, _hidden_rooms.hidden_ids(rooms))
+        self._adopt_hidden_rooms(session)
+        # Joined and not marked as hidden. Rooms elsewhere are looked up one at a time.
+        notices.remember_looked_up_rooms(scope, joined & notices.unplaced_rooms(scope))
+        hidden = notices.hidden_rooms(scope)
+        for room_id in sorted((hidden | notices.unplaced_rooms(scope)) - joined):
+            room = await _hidden_rooms.look_up(get, room_id)
+            if room is None and room_id in hidden:
+                try:
+                    self._forget_room(session, room_id)
+                except sqlite3.OperationalError:
+                    raise  # A locked file: every other room would wait for it as long as this one.
+                except _FORGET_FAILURES:
+                    pass  # Its mark stays for the next check.
+            elif room is not None and _hidden_rooms.hidden_ids([room]):
+                notices.remember_hidden_rooms(scope, {room_id})
+            else:
+                # Ordinary, or gone and never known to be hidden: what is stored stays.
+                notices.remember_looked_up_rooms(scope, {room_id})
+        return True
+
+    def _forget_room(self, session, room_id):
+        # The mark goes last: whatever fails before that is done again by the next check.
+        if not self._notices.forget_room(
+            session.scope, room_id, server_url=self.bindings.state_profile,
+            member_id=session.member_id, identity=session.identity,
+        ):
+            return  # a wake is in progress; the next check tries again
+        self._room_access_ended(session, room_id, archived=True)
+        if self._forget_saved_room is not None:
+            self._forget_saved_room(room_id)
+        # A list belongs to an account, so its members whose sessions ended lost the room too.
+        for scope, member_id in self._ended_hidden_rooms(session.owner_id).get(room_id, ()):
+            if self._notices.forget_room(
+                scope, room_id, server_url=self.bindings.state_profile, member_id=member_id,
+                identity=(None, None),
+            ):
+                self._notices.forget_room_kind(scope, room_id)
+        self._notices.forget_room_kind(session.scope, room_id)
+
+    def _live_sessions(self):
+        return [
+            session for session in self._sessions.values()
+            if not session.unbound and session.displaced_info is None
+        ]
+
+    def _ended_hidden_rooms(self, owner):
+        if owner is None:
+            return {}
+        return self._notices.ended_hidden_rooms({session.scope for session in self._live_sessions()}, owner)
+
+    def _adopt_hidden_rooms(self, session):
+        """Look after the hidden rooms that only an ended session of the same account remembers."""
+        rooms = set(self._ended_hidden_rooms(session.owner_id))
+        for other in self._live_sessions():
+            if rooms and other.owner_id == session.owner_id:
+                rooms -= self._notices.hidden_rooms(other.scope)
+        self._notices.remember_hidden_rooms(session.scope, rooms)
+
+    def _erase_unwatched_rooms(self):
+        """Take the hidden rooms of accounts without a session out of the saved Workspace.
+
+        No session is left that could ask the Server whether the account still sees them. A
+        room that a live session remembers stays, because that session looks after it.
+        """
+        if self._forget_saved_room is None:
+            return
+        live = self._live_sessions()
+        scopes = {session.scope for session in live}
+        watched = {session.owner_id for session in live} - {None}
+        failed = False
+        try:
+            remembered = set().union(*map(self._notices.hidden_rooms, scopes))
+            unwatched = [
+                (room_id, ended) for owner in self._notices.hidden_room_owners() - watched
+                for room_id, ended in self._notices.ended_hidden_rooms(scopes, owner).items()
+                if room_id not in remembered
+            ]
+        except _FORGET_FAILURES:
+            unwatched, failed = [], True
+        for room_id, ended in unwatched:
+            try:
+                self._forget_saved_room(room_id)
+                for scope, _member_id in ended:
+                    self._notices.forget_idle_room_kind(scope, room_id)
+            except sqlite3.OperationalError:
+                failed = True  # A locked file: every other room would wait for it as long as this one.
+                break
+            except _FORGET_FAILURES:
+                failed = True  # Its mark stays, and the other rooms still go.
+        if failed:
+            logging.getLogger(__name__).warning("The saved Console Workspace could not be cleaned; the next start tries again")
+
     async def _check_retirement(self, session):
         if self.bindings.suspended(session):
             if await self.lifecycle.sync_retirement(session):
@@ -475,6 +714,13 @@ class Coordinator:
             await self._check_retirement(session)
         if method in {"leave_session_room", "retire_session"}:
             return await self._session_action(identity, params.get("room_id"))
+        if method in {"create_hidden_room", "session_room_visible_to"}:
+            if session is None:
+                raise ClientError("not_found", "Unknown or unapproved session")
+            request = {name: value for name, value in params.items() if name not in IDENTITY}
+            return await self._owner_room_request(
+                session, "create_room" if method == "create_hidden_room" else "room_visible_to", request
+            )
         if method == "decide_session":
             return self.bindings.decide_session(identity, params["state"])
         if session is None:
@@ -700,12 +946,14 @@ class Coordinator:
         session.workers.clear()
         if self.bindings.wake_target(session.identity) is None:
             self.delivery.forget_session(session.identity, session.scope, session.binding_epoch)
+        self._erase_unwatched_rooms()
 
     @asynccontextmanager
     async def watching_inboxes(self):
         self.bindings.set_watching(True)
         for session in self._sessions.values():
             self.start_session(session)
+        self._erase_unwatched_rooms()
         releases = asyncio.create_task(self.bindings.release_rejected_sessions())
         self._workers.add(releases)
         releases.add_done_callback(self._workers.discard)
@@ -844,10 +1092,19 @@ class Coordinator:
                 self.invalidate_rooms(session, room_id)
             else:
                 self._console_room_changed(session, room_id)
-        await self.inbox.drain_with_hints(
-            binding, session, signals, request, contact, room_changed,
-            inbox=self._inbox_reader(request, binding.member_token),
-        )
+        wake = self._hidden_checks[session.identity] = asyncio.Event()
+        hidden_rooms = asyncio.create_task(self._watch_hidden_rooms(session, request, wake))
+        try:
+            await self.inbox.drain_with_hints(
+                binding, session, signals, request, contact, room_changed,
+                inbox=self._inbox_reader(request, binding.member_token),
+            )
+        finally:
+            # A stream that has replaced this one keeps its own event.
+            if self._hidden_checks.get(session.identity) is wake:
+                del self._hidden_checks[session.identity]
+            hidden_rooms.cancel()
+            await asyncio.gather(hidden_rooms, return_exceptions=True)
 
     async def _watch_task_reminders(self, binding, wake, request):
         await self.inbox.watch_task_reminders(binding, wake, request)

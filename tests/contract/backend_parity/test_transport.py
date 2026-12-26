@@ -165,6 +165,8 @@ class AuthorityWire:
             return httpx.Response(200, json={"rooms": []})
         if path == "/v1/room-directory":
             return httpx.Response(200, json={"rooms": [], "next_after": None})
+        if path == "/v1/sync/capabilities":  # Whether hidden rooms are offered (#795).
+            return httpx.Response(200, json={})
         if path == "/v1/dms":
             return httpx.Response(200, json={"dms": [DM_ENTRY], "next_after": None})
         if path == f"/v1/dms/{DM}/messages":

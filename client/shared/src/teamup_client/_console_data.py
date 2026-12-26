@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import re
+import sqlite3
 import sys
 from collections import Counter, OrderedDict
 from collections.abc import Awaitable, Callable
@@ -14,6 +15,7 @@ from hashlib import sha256
 from importlib.metadata import PackageNotFoundError, version
 from typing import Protocol
 
+from . import _hidden_rooms
 from ._protocol import is_integer, is_string, is_uuid
 from ._room_sync import (
     RoomAccess,
@@ -195,7 +197,16 @@ def _profile_fields(member: dict) -> dict:
 
 
 def _linked_room_fields(room: dict) -> dict:
-    return {field: room[field] for field in ("parent_room_id", "created_at", "expires_at") if field in room}
+    fields = {field: room[field] for field in ("parent_room_id", "created_at", "expires_at") if field in room}
+    if room.get("visible_to_enabled") is True:
+        # A hidden room is always private, also where the answer does not say so.
+        fields.update(visible_to_enabled=True, visibility="private")
+    return fields
+
+
+def _refusal(error: ClientError) -> dict:
+    """A refused request, with the reason when the contract documents one."""
+    return {"state": error.code, **({"reason": error.reason} if error.reason else {})}
 
 
 _REACHABILITY_STATES = ("ready", "disabled", "no_driver", "restricted", "failing", "polling")
@@ -329,6 +340,18 @@ class SessionLifecycle(Protocol):
 
     async def console_account_post(self, path: str, body: dict | None) -> dict: ...
 
+    async def console_account_sessions(self) -> frozenset[str]: ...
+
+    async def console_account_owner(self) -> str | None: ...
+
+    def console_saw_hidden_rooms(self, session_id: str, room_ids: set[str]) -> None: ...
+
+    def console_remembers_hidden_room(self, room_id: str) -> bool: ...
+
+    async def console_create_hidden_room(self, session_id: str, params: dict) -> dict: ...
+
+    async def console_change_visible_to(self, room_id: str, username: str, *, revoke: bool) -> dict: ...
+
     async def console_maintenance_notice(self) -> dict: ...
 
     async def console_access(self, *, private: bool = False) -> dict: ...
@@ -387,6 +410,7 @@ class ConsoleReader:
             ConsoleSession, tuple[str, dict[str, _MessageMember]]
         ] = OrderedDict()
         self._version = installed_client_version()
+        self._hidden_by_room: dict[str, bool] = {}  # every room that a list named
         self._room_memberships: dict[
             str, dict[str, tuple[int, int, str | None, str | None]]
         ] = {}
@@ -399,6 +423,8 @@ class ConsoleReader:
         # Negotiated DM index support per session, keyed by the binding identity
         # and the Server scope it was confirmed under.
         self._dm_capabilities: dict[tuple[str, int, str, tuple, int, int], bool] = {}
+        # The same for hidden rooms (client-console.md#hidden-rooms-795).
+        self._hidden_rooms_answer: tuple[tuple, bool] | None = None
         self._connection_epoch = 0
         self._transport_faults = 0
 
@@ -812,6 +838,29 @@ class ConsoleReader:
         self._dm_capabilities[key] = supported
         return supported
 
+    async def _hidden_rooms_offered(self, references: list[ConsoleSession]) -> bool:
+        """Whether this Server offers hidden rooms: one answer serves every session.
+
+        Like the DM index, only a real answer is remembered, for this connection alone.
+        """
+        session = next(filter(self._session_secure_private, references), None)
+        if session is None:
+            return False
+        key = (self._current_version_scope(), self._connection_epoch, self._transport_faults)
+        if self._hidden_rooms_answer is None or self._hidden_rooms_answer[0] != key:
+            try:
+                async with asyncio.timeout(DM_NEGOTIATION_SECONDS):
+                    answer = await self._read(
+                        session, "/sync/capabilities",
+                        guard=self._private_queue_guard(session, session.member_id),
+                    )
+            except (ClientError, TimeoutError) as exc:
+                if not isinstance(exc, ClientError) or exc.code != "not_found":
+                    return False
+                answer = None  # A Server without the route is an older one.
+            self._hidden_rooms_answer = (key, _hidden_rooms.offered(answer))
+        return self._hidden_rooms_answer[1]
+
     async def _dm_index_flags(
         self, references: list[ConsoleSession]
     ) -> dict[str, bool]:
@@ -852,6 +901,7 @@ class ConsoleReader:
         except ClientError as exc:
             description["state"] = exc.code
             return session, description, []
+        self._remembered(session, listing["rooms"])
         return session, description, listing["rooms"]
 
     async def _directory_pages(self, session: ConsoleSession) -> list[dict]:
@@ -884,6 +934,56 @@ class ConsoleReader:
                 raise unavailable()
             after = cursor
 
+    async def _account_sessions(self) -> frozenset[str]:
+        if self._lifecycle is None:
+            return frozenset()
+        try:
+            return await self._lifecycle.console_account_sessions()
+        except (ClientError, OSError):
+            return frozenset()  # Unknown: no hidden room is shown from the directory.
+
+    def _name(self, rooms: list[dict]) -> set[str]:
+        """Note which rooms a list named, and answer which of them are hidden."""
+        hidden = _hidden_rooms.hidden_ids(rooms)
+        self._hidden_by_room.update({room["room_id"].lower(): room["room_id"].lower() in hidden for room in rooms})
+        return hidden
+
+    def _remembered(self, session: ConsoleSession, rooms: list[dict]) -> bool:
+        """Whether the Client will look after every hidden room of this answer.
+
+        A listed room can be saved for offline use without anyone joining it, so it is
+        remembered before it is shown (room-visibility.md#callers).
+        """
+        if hidden := self._name(rooms):
+            if self._lifecycle is None:
+                return False
+            try:
+                self._lifecycle.console_saw_hidden_rooms(session.id, hidden)
+            except (ClientError, OSError, sqlite3.Error):
+                return False
+        return True
+
+    def for_offline_use(self, room_id: str | None, view: dict) -> dict | None:
+        """What of this answer may be saved: of a hidden room only what a check will erase.
+
+        It is asked when the view is saved, so an answer that was on its way while the
+        Client forgot the room does not bring the room back. Called only for OFFLINE_VIEWS:
+        with a room for the room pages, without one for the Workspace, which always has
+        `rooms`.
+        """
+        if room_id is not None:
+            return view if self._erasable(room_id) else None
+        return {**view, "rooms": [room for room in view["rooms"] if self._erasable(room["id"])]}
+
+    def _erasable(self, room_id: str) -> bool:
+        hidden = self._hidden_by_room.get(room_id.lower())
+        if not hidden:
+            return hidden is False  # No list named the room yet, so it can be a hidden one.
+        try:
+            return self._lifecycle is not None and self._lifecycle.console_remembers_hidden_room(room_id)
+        except (OSError, sqlite3.Error):
+            return False
+
     async def _directory(
         self, candidates: list[ConsoleSession], deadline: float | None
     ) -> tuple[ConsoleSession | None, list[dict]]:
@@ -895,9 +995,17 @@ class ConsoleReader:
             return None, []
         try:
             async with asyncio.timeout_at(stop):
-                for session in candidates:
+                # One account's hidden rooms are never shown under another's
+                # (room-visibility.md#callers).
+                own = await self._account_sessions() if candidates else frozenset()
+                for session in sorted(candidates, key=lambda item: item.id not in own):
                     try:
-                        return session, await self._directory_pages(session)
+                        directory = await self._directory_pages(session)
+                        self._name(directory)  # Whoever read it: an ordinary room may be saved.
+                        shown = session.id in own and self._remembered(session, directory)
+                        return session, [
+                            room for room in directory if shown or room.get("visible_to_enabled") is not True
+                        ]
                     except ClientError as exc:
                         # Another approved member can replace a lost credential.
                         if (
@@ -1011,17 +1119,20 @@ class ConsoleReader:
                 (membership["session"], room_id): value
                 for (membership, room_id), value in zip(work, observations, strict=True)
             }
-        if require_confirmed_bindings and self._lifecycle and self._lifecycle.console_bindings_pending():
+        if require_confirmed_bindings and self._bindings_pending():
             raise ClientError("unavailable", "Previously active bindings are still reconnecting")
         # Negotiation finishes before the final current-session filter, so a
         # session revoked while another session's discovery is in flight cannot
         # leave any of its metadata in the response.
-        negotiated = await self._dm_index_flags([
+        candidates = [
             reference
             for reference, session, _ in reports
             if session["state"] == "ready" and reference.member_id is not None
             and self._current(reference.id) == reference
-        ])
+        ]
+        negotiated, hidden_rooms = await asyncio.gather(
+            self._dm_index_flags(candidates), self._hidden_rooms_offered(candidates),
+        )
         approved = {
             reference.id
             for reference, _, _ in reports
@@ -1043,12 +1154,14 @@ class ConsoleReader:
         for session in sessions:
             reference = by_reference.get(session["id"])
             if (
-                negotiated.get(session["id"]) is True
-                and reference is not None
+                reference is not None
                 and self._current(reference.id) == reference
                 and self._session_secure_private(reference)
             ):
-                session["dm_index"] = True
+                if negotiated.get(session["id"]) is True:
+                    session["dm_index"] = True
+                if hidden_rooms and session["state"] == "ready":
+                    session["hidden_rooms"] = True
         member_ids = {
             session["id"]: session.get("member_id")
             for session in sessions
@@ -1124,7 +1237,16 @@ class ConsoleReader:
         return {**workspace, "sessions": sessions}
 
     async def live_workspace(self, *, directory_deadline: float | None = None) -> dict:
-        return {**self.workspace_with_wake_status(await self.workspace(directory_deadline=directory_deadline)), "expected_actor_supported": True}
+        pending = self._bindings_pending()
+        workspace = await self.workspace(directory_deadline=directory_deadline)
+        listed = {session["id"] for session in workspace["sessions"]}
+        # A binding can be lost or come back during the read, and is then missing in this answer.
+        if pending or self._bindings_pending() or any(session.id not in listed for session in self._sessions()):
+            workspace["bindings_pending"] = True
+        return {**self.workspace_with_wake_status(workspace), "expected_actor_supported": True}
+
+    def _bindings_pending(self) -> bool:
+        return self._lifecycle is not None and self._lifecycle.console_bindings_pending()
 
     async def session_action(
         self, session_id: str, room_id: str | None, membership_id: str | None
@@ -1288,10 +1410,24 @@ class ConsoleReader:
         confirm = self._membership_fence(session, room_id)
         try:
             result = await self._read(session, f"/rooms/{room_id}/{operation}", query)
+            if operation == "visible-to":
+                result = await self._mark_own_account(result)
             confirm()
         except ClientError as exc:
             return {"state": exc.code}
         return {"state": "ready", **result}
+
+    async def _mark_own_account(self, result: dict) -> dict:
+        """Say which listed account this Console acts as (client-console.md#hidden-rooms-795)."""
+        try:
+            owner = await self._lifecycle.console_account_owner() if self._lifecycle is not None else None
+        except (ClientError, OSError):
+            owner = None
+        accounts = [
+            {**account, "own": True} if owner is not None and account.get("owner_id") == owner else account
+            for account in result.get("accounts", ())
+        ]
+        return {**result, "accounts": accounts}
 
     async def focused_room_write(
         self, identity: str, room_id: str, operation: str, body: dict
@@ -1307,7 +1443,7 @@ class ConsoleReader:
         try:
             result = await self._write(identity, path, body, command=command)
         except ClientError as exc:
-            return {"state": exc.code}
+            return _refusal(exc)
         return {"state": "ready", **result}
 
     async def revoke_room_invitation(
@@ -1491,8 +1627,38 @@ class ConsoleReader:
         try:
             result = await self._lifecycle.console_account_post(path, body)
         except ClientError as exc:
-            return {"state": exc.code}
+            return _refusal(exc)
         return {"state": "ready", **result}
+
+    async def _hidden_room_write(self, write: Callable[[SessionLifecycle], Awaitable[dict]]) -> dict:
+        """A write that needs a Server with hidden rooms (client-console.md#hidden-rooms-795)."""
+        if self._lifecycle is None:
+            return {"state": "unauthorized"}
+        if self.private_operations_disabled():
+            return {"state": "private_transport_unavailable"}
+        try:
+            async with self._reads:
+                result = await write(self._lifecycle)
+        except ClientError as exc:
+            if exc.code == "unsupported_capability":
+                return {"state": "unsupported"}
+            return _refusal(exc)
+        return {"state": "ready", **result}
+
+    async def create_hidden_room(self, identity: str, body: dict) -> dict:
+        return await self._hidden_room_write(
+            lambda lifecycle: lifecycle.console_create_hidden_room(identity, body)
+        )
+
+    async def grant_room_visibility(self, room_id: str, username: str) -> dict:
+        return await self._hidden_room_write(
+            lambda lifecycle: lifecycle.console_change_visible_to(room_id, username, revoke=False)
+        )
+
+    async def revoke_room_visibility(self, room_id: str, username: str) -> dict:
+        return await self._hidden_room_write(
+            lambda lifecycle: lifecycle.console_change_visible_to(room_id, username, revoke=True)
+        )
 
     async def confirm_trusted_pool(
         self, room_id: str, proposal_id: str, body: dict
@@ -1588,7 +1754,7 @@ class ConsoleReader:
                 command=("remove_room_member", {"room_id": room_id, "member_id": member_id}),
             )
         except ClientError as exc:
-            return {"state": exc.code}
+            return _refusal(exc)
         return {"state": "ready", **result}
 
     async def room_members(
@@ -1753,6 +1919,7 @@ class ConsoleReader:
         try:
             listing = await read("/rooms", {"include_membership": "true"})
             rooms = listing["rooms"]
+            self._remembered(session, rooms)
         except ClientError as exc:
             if sync is not None and access is not None:
                 sync.access_error(access, exc)

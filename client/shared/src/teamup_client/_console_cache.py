@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import secrets
 import sqlite3
 import time
@@ -38,6 +39,24 @@ def _digest(grant):
     if not isinstance(grant, str) or len(grant) != 43 or not grant.isascii():
         return None
     return sha256(grant.encode()).hexdigest()
+
+
+def _without_room(value, room):
+    """A saved answer without the room's entry, the fields that refer to it, and its ID in texts."""
+    def refers(item):
+        return isinstance(item, str) and item.lower() == room.lower()
+
+    if isinstance(value, dict):
+        return {
+            key: _without_room(item, room) for key, item in value.items()
+            if not (key.endswith("_id") and refers(item))
+        }
+    if isinstance(value, list):
+        return [
+            _without_room(item, room) for item in value
+            if not refers(item) and not (isinstance(item, dict) and refers(item.get("id")))
+        ]
+    return re.sub(re.escape(room), "…", value, flags=re.IGNORECASE) if isinstance(value, str) else value
 
 
 @contextmanager
@@ -77,6 +96,17 @@ def open_console_cache(socket_path, *, clock=time.time):
             END;
         """)
         yield ConsoleCache(db, clock)
+
+
+def forget_saved_room(socket_path, room):
+    """Delete a room from the views saved for this profile, whether or not a Console is open."""
+    try:
+        # Not exists(): from Python 3.14 it also says no when the file cannot be looked at.
+        os.lstat(socket_path.with_name(f"{socket_path.name}.console.sqlite3"))
+    except FileNotFoundError:
+        return
+    with open_console_cache(socket_path) as cache:
+        cache.forget_room(room)
 
 
 @contextmanager
@@ -271,6 +301,22 @@ class ConsoleCache:
                 )
             else:
                 self._db.execute("DELETE FROM views WHERE path = ? AND query = ?", (path, query))
+
+    def forget_room(self, room):
+        """Delete the room's own pages, and every trace of it in the saved Workspace.
+
+        Other rooms stay there, its child rooms too: each hidden child is forgotten for itself.
+        """
+        with self._db:
+            self._db.execute("DELETE FROM views WHERE instr(lower(query), ?) > 0", (room.lower(),))
+            for rowid, path, content in self._db.execute(
+                "SELECT rowid, path, content FROM views WHERE instr(lower(content), ?) > 0", (room.lower(),)
+            ).fetchall():
+                kept = json.dumps(_without_room(json.loads(content), room), separators=(",", ":"))
+                if path != "/api/workspace" or room.lower() in kept.lower():
+                    self._db.execute("DELETE FROM views WHERE rowid = ?", (rowid,))
+                else:
+                    self._db.execute("UPDATE views SET content = ? WHERE rowid = ?", (kept, rowid))
 
     def save(self, path, query, value, *, chat_scope=None):
         with self._db:
