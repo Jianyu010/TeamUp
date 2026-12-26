@@ -479,7 +479,7 @@ A Server that is killed while it appends can leave a last line without its newli
 teamup-server repair-ledger --db /path/to/teamup.db --ledger /path/to/reconciliation.jsonl
 ```
 
-This changes nothing. It verifies every complete line, checks that the ledger holds each hidden-room decision that the database has applied, and shows the unterminated line with its position, size and SHA-256. Without such a line it says that there is nothing to do. It refuses any other damage, and it refuses while a Server or another program has the database open.
+This changes neither the ledger nor the database. It verifies every complete line, checks that the ledger holds each hidden-room decision that the database has applied, and shows the unterminated line with its position, size and SHA-256. Without such a line it says that there is nothing to do. It refuses any other damage, and it refuses while a Server or another program has the database open.
 
 What to do depends on the line, and the output says which case it is:
 
