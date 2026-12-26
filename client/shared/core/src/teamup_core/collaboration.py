@@ -11872,7 +11872,7 @@ class Collaboration:
         if not self._ensure_delete_indexes():
             raise ReconciliationLedgerError(
                 "Reconciliation blocked: the database lacks an index that purging expired "
-                "private rooms needs. The log names the cause. Nothing was changed; correct "
+                "private rooms needs. The log names the cause. No decision was applied; correct "
                 "it and run the command again"
             )
         with self._transaction(write=True) as connection:

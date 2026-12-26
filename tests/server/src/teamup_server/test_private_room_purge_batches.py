@@ -704,6 +704,29 @@ def test_an_index_with_the_right_name_but_the_wrong_rows_stops_the_purge(
     assert _purged(world.path, world.room)
 
 
+def test_a_failed_build_keeps_the_indexes_built_before_it_and_applies_no_decision(
+    world, monkeypatch, caplog
+) -> None:
+    """Two indexes are missing and only the second build fails. The first one stays, so the
+    refusal cannot say that nothing was changed (#835)."""
+    _without_indexes(world)
+    create = core._create_delete_index
+
+    def failing(connection: sqlite3.Connection, name: str, table: str, column: str) -> None:
+        if name == "room_activity_by_message":
+            raise sqlite3.OperationalError("database or disk is full")
+        create(connection, name, table, column)
+
+    monkeypatch.setattr(core, "_create_delete_index", failing)
+    svc = _Service(world.path, world.clock)
+    before = _dump(world.path)
+    with pytest.raises(ReconciliationLedgerError, match="No decision was applied"):
+        svc.reconcile_restored_database()
+    assert "database or disk is full" in caplog.text
+    assert set(_index_pages(world.path)) == {"inbox_events_by_message"}
+    assert _dump(world.path) == before  # The expired room is still there.
+
+
 @pytest.mark.parametrize(("other", "usable"), [
     ("INBOX_EVENTS_BY_MESSAGE ON inbox_events (member_id)", False),
     ("INBOX_EVENTS_BY_MESSAGE ON inbox_events (message_id) WHERE kind = 'message'", False),
