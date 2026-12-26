@@ -53,7 +53,18 @@ def main() -> int:
         action="store_true",
         help="Go on with a used live database that has no record of this job's restore",
     )
+    ledger = restore.add_mutually_exclusive_group()
+    ledger.add_argument(
+        "--ledger", type=Path,
+        help="Reconciliation ledger of the Server, if the job does not record it or it has moved",
+    )
+    ledger.add_argument(
+        "--no-ledger", action="store_true",
+        help="The Server has no reconciliation ledger, and the job does not record that",
+    )
     args = parser.parse_args()
+    if args.operation == "restore-by-hand" and args.ledger and not args.ledger.is_absolute():
+        parser.error("--ledger requires an absolute path")
     logging.basicConfig(level=logging.INFO)
     try:
         if args.operation == "package":
@@ -82,7 +93,8 @@ def main() -> int:
             if args.operation == "restore-by-hand":
                 with worker_lock(config.state_dir, create=args.apply):
                     ManualRecovery(config).run(
-                        apply=args.apply, keep_live=args.keep_live_database
+                        apply=args.apply, keep_live=args.keep_live_database,
+                        ledger=args.ledger, no_ledger=args.no_ledger,
                     )
                 return 0
             with worker_lock(config.state_dir):

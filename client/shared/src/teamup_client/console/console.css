@@ -399,14 +399,17 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
   .dm-panel { left: 53%; width: 47%; }
   .dm-panel[data-transcript] { left: 0; width: 100%; }
   .stage[data-page="room"] .room-panel { left: 0; width: 100%; height: 43px; padding-block: 5px; }
-  .stage[data-page="room"] .room-panel .scroll-frame { display: none; }
+  .stage[data-page="room"] .room-panel :is(.scroll-frame, .room-actions) { display: none; }
   .stage[data-page="room"] .detail { top: 43px; grid-template-columns: minmax(0,1fr) minmax(75px, 23%); gap: 5px; }
   #roster .member-details { padding-inline: 4px; }
   .team-directory :is(th, td) { padding-inline: 4px; }
   :is(.team-directory, #sessions) .member-name,
   :is(.team-directory, #sessions) .member-name > * { display: block; }
   :is(.team-directory, #sessions) .member-name small { max-width: 100%; }
-  #compact-room { display: inline; color: var(--accent); padding-left: 4px; }
+  #back:not([hidden]) { display: flex; align-items: center; min-width: 0; white-space: nowrap; }
+  #compact-room { display: flex; align-items: center; min-width: 0; color: var(--accent); padding-left: 4px; }
+  #compact-room > span { overflow: hidden; text-overflow: ellipsis; }
+  #compact-room .room-hidden-label { flex: none; }
 }
 @media (max-width: 390px) {
   .chrome { gap: 7px; padding-inline: 8px; }
@@ -525,6 +528,7 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
 .archived-message time { font-size: 12px; color: var(--muted); }
 .archived-message p { white-space: pre-wrap; }
 .archive-notices { margin-top: 12px; }
+#room-archive-dialog select { max-width: 100%; }
 #archived-notices { overflow-wrap: anywhere; font-size: 12px; }
 
 #leadership-description span { overflow-wrap: anywhere; }
@@ -622,7 +626,7 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
   #connection[data-phase]::after { animation: none; }
 }
 :root:is([data-connection="connecting"], [data-connection="updating"]) :is(
-  #team-nav, #open-room-archive, #open-room-share, #retired-sessions, #focus-tab, #archive-room,
+  #team-nav, #open-room-archive, #open-room-share, #open-hidden-room, #retired-sessions, #focus-tab, #archive-room,
   #wake-settings, #board-publish, #board-edit, .task-actions, .task-expanded label
 ) { display: none; }
 #task-lanes[data-stale] :is(.task-actions, .task-expanded label) { display: none; }
@@ -816,15 +820,36 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
 #settings-pane-invite .invite-token-box code { user-select: all; }
 .room-actions { display: flex; gap: 6px 10px; flex-wrap: wrap; justify-content: center; }
 .room-actions button { min-width: 0; white-space: normal; }
-#open-room-share { color: var(--accent); }
-.stage[data-page="room"] #open-room-share { display: none; }
-#room-share-dialog { overflow-wrap: anywhere; }
-#room-share-dialog label { display: grid; gap: 5px; margin-block: 12px; }
-#room-share-dialog :is(input, select, textarea) {
+#open-room-share, #open-hidden-room { color: var(--accent); }
+.stage[data-page="room"] :is(#open-room-share, #open-hidden-room) { display: none; }
+:is(#room-share-dialog, #hidden-room-dialog) { overflow-wrap: anywhere; }
+:is(#room-share-dialog, #hidden-room-dialog) label { display: grid; gap: 5px; margin-block: 12px; }
+:is(#room-share-dialog, #hidden-room-dialog) :is(input, select, textarea) {
   width: 100%; min-width: 0; padding: 8px 10px; border: 1px solid var(--edge);
   border-radius: 7px; background: #1e2929; color: inherit; font: inherit;
 }
-#room-share-dialog .session-dialog-actions { flex-wrap: wrap; }
+:is(#room-share-dialog, #hidden-room-dialog) .session-dialog-actions { flex-wrap: wrap; }
+.hidden-room-add { display: flex; gap: 8px; margin-bottom: 8px; }
+.hidden-room-add input { flex: 1; }
+.hidden-room-add button { flex: none; }
+/* Out of the layout but never display: none, so a screen reader announces the first text. */
+:is(#hidden-room-connection, #hidden-room-status, #visible-to-status):empty { position: absolute; }
+#visible-to-hint:empty { display: none; }
+#hidden-room-dialog :is(button, input, select, textarea):disabled { cursor: default; opacity: .55; }
+#hidden-room-dialog summary { margin-top: 12px; cursor: pointer; }
+.visible-to-item { flex-wrap: wrap; }
+.visible-to-account { flex: 1 1 12rem; min-width: 0; overflow-wrap: anywhere; }
+.visible-to-account small { display: block; color: var(--muted); }
+.visible-to-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+#visible-to-parent { justify-self: start; color: var(--accent); }
+.room-hidden-label {
+  display: inline-block; margin-left: 6px; padding: 0 6px; border: 1px solid #4d6a62;
+  border-radius: 999px; background: #1e312d; color: #9ad1be; font-size: 10.5px; font-weight: 500;
+}
+.node .room-hidden-label, .focus-child .room-hidden-label { width: fit-content; margin: 2px 0 0; color: #9ad1be; }
+#hidden-room-dialog .session-picker select { max-width: 100%; font: inherit; }
+#hidden-room-accounts span { min-width: 0; }
+#hidden-room-accounts button { flex: none; }
 .retention-box h4 { margin: 0; font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; }
 
 #creation-retention, #focus-disclosure { overflow-wrap: anywhere; }

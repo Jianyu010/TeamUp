@@ -26,6 +26,12 @@ from teamup_server.request_slots import Group, RequestSlots, SlotGate, may_write
 WAIT = 30
 
 
+@pytest.fixture(autouse=True)
+def queues_do_not_time_out(monkeypatch):
+    """However slow the machine is, a queue empties only when a test makes it."""
+    monkeypatch.setattr(request_slots, "QUEUE_SECONDS", 10 * WAIT)
+
+
 def unavailable():
     return JSONResponse({"error": {"code": "unavailable"}}, 503)
 
@@ -33,7 +39,8 @@ def unavailable():
 async def until(condition):
     async with asyncio.timeout(WAIT):
         while not condition():
-            await asyncio.sleep(0)
+            # Not 0: a loop that spins keeps the interpreter from the worker threads.
+            await asyncio.sleep(0.001)
 
 
 class Bench:
@@ -81,12 +88,12 @@ class Bench:
         assert self.waiting() == 0
 
 
-def bench(test, remembered=True):
+def bench(test, remembered=True, limit=WAIT):
     async def run():
         world = Bench()
         if remembered:
             world.gate._signed_in.remember("member")
-        async with asyncio.timeout(WAIT), world.client:
+        async with asyncio.timeout(limit), world.client:
             await test(world)
             await world.finish()
 
@@ -176,7 +183,8 @@ def test_credentials_are_checked_together_and_a_good_one_is_remembered(monkeypat
         nonlocal slots
         slots = world.slots
         world.release.set()
-        clock = [1000.0]
+        # From the real time on, because the loop already has a deadline from it.
+        clock = [asyncio.get_running_loop().time()]
         monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: clock[0])
         world.gate._signed_in._known.clear()
         # Nothing waits yet, so nobody is asked.
@@ -184,11 +192,25 @@ def test_credentials_are_checked_together_and_a_good_one_is_remembered(monkeypat
         assert world.checks == []
         monkeypatch.setattr(world.slots.lanes[Group.OTHERS], "limits", request_slots.Limits(0, 0, 200))
         monkeypatch.setattr(world.slots, "take", take_any)
+        # The first check takes until everybody else has asked.
+        entered, everybody, known = [], threading.Event(), world.gate._signed_in
+
+        def check(credentials):
+            entered.append(len(credentials))
+            assert everybody.wait(WAIT)
+            return world.signed_in(credentials)
+
+        monkeypatch.setattr(known, "_check", check)
         strangers = [
             world.start("GET", headers={"Authorization": f"Bearer s{n}"})[0] for n in range(100)
         ]
-        await asyncio.gather(*strangers, *world.start("GET", 3))
-        assert sum(map(len, world.checks)) == 101 and len(world.checks) < 20
+        members = world.start("GET", 3)
+        while not entered or entered[0] + len(known._asked) < 101:
+            await asyncio.sleep(0)
+        everybody.set()
+        await asyncio.gather(*strangers, *members)
+        # Whoever asks during a check is in the next one, all together.
+        assert len(world.checks) <= 2 and sum(map(len, world.checks)) == 101
         world.checks.clear()
         clock[0] += 29.9
         await world.start("GET")[0]
@@ -198,7 +220,7 @@ def test_credentials_are_checked_together_and_a_good_one_is_remembered(monkeypat
         await world.start("GET", headers={"Authorization": "Bearer s1"})[0]
         assert world.checks == [["member"], ["s1"]]  # A refusal is never remembered.
 
-    bench(test)
+    bench(test, limit=10 * WAIT)  # The test moves the clock by more than WAIT.
 
 
 def test_a_check_that_fails_or_hangs_counts_as_not_signed_in(monkeypatch):

@@ -24,7 +24,7 @@ test("serves the bundled console without a running Client", async () => {
   assert.match(html, /id="board-toggle"[^>]*aria-controls="board-panel"[^>]*aria-expanded="false"/);
   assert.match(html, /id="room-id"[\s\S]*id="board-panel"[^>]*hidden/);
   assert.doesNotMatch(html, /id="room-session-actions"/);
-  for (const asset of ["/console-members.js", "/console-history.mjs", "/console-maintenance-notice.mjs", "/console-destination.mjs", "/console-sessions.mjs", "/console-board.js", "/console-sessions.js", "/console-focused-rooms.mjs", "/console-dms.mjs", "/console-room-share.mjs"]) {
+  for (const asset of ["/console-members.js", "/console-history.mjs", "/console-maintenance-notice.mjs", "/console-destination.mjs", "/console-sessions.mjs", "/console-board.js", "/console-sessions.js", "/console-focused-rooms.mjs", "/console-dms.mjs", "/console-room-share.mjs", "/console-hidden-rooms.mjs"]) {
     const script = await handle(new Request(origin + asset));
     assert.equal(script.status, 200);
     assert.equal(script.headers.get("Content-Type"), "text/javascript; charset=utf-8");
@@ -140,8 +140,9 @@ test("relays named reads and writes with the main process credential", async (t)
   assert.equal((await handle(consoleRequest(remove))).status, 404);
 
   const focusedScope = "?room=01234567-89ab-4cde-8123-456789abcdef&session=local";
-  const focusedReads = ["/api/child-rooms", "/api/room-leadership"].map(path => path + focusedScope);
-  const focusedActions = [...focusedReads, ...["/api/room-invitations", "/api/room-lease"].map(path => path + focusedScope)];
+  const focusedReads = ["/api/child-rooms", "/api/room-leadership", "/api/room-visible-to"].map(path => path + focusedScope);
+  const focusedActions = ["/api/child-rooms", "/api/room-leadership", "/api/room-invitations", "/api/room-lease"].map(path => path + focusedScope)
+    .concat("/api/hidden-rooms?session=local", ["grant", "revoke"].map(action => `/api/room-visible-to/${action}?room=01234567-89ab-4cde-8123-456789abcdef`));
   for (const route of focusedReads) {
     assert.equal((await handle(consoleRequest(route))).status, 200);
     assert.equal((await handle(consoleRequest(route, {}, "https://example.com"))).status, 403);

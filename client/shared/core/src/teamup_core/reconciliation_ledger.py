@@ -120,6 +120,22 @@ def _write_all(fd: int, data: bytes) -> None:
     os.fsync(fd)
 
 
+def _cut_back(fd: int, size: int, line: bytes) -> None:
+    """Take back what a failed append of ``line`` wrote after the first ``size`` bytes."""
+    end = os.fstat(fd).st_size
+    if end == size:
+        return
+    written = b""
+    if size < end <= size + len(line):
+        os.lseek(fd, size, os.SEEK_SET)
+        while chunk := os.read(fd, end - size - len(written)):
+            written += chunk
+    if not written or len(written) != end - size or not line.startswith(written):
+        raise OSError(errno.EIO, "the end of the file is not what this append wrote")
+    os.ftruncate(fd, size)
+    os.fsync(fd)
+
+
 class ReconciliationLedger:
     """Append-only, fsynced JSONL ledger of minimal security decisions outside SQLite."""
 
@@ -161,10 +177,12 @@ class ReconciliationLedger:
             if self._synced_file != identity or not length:
                 _sync_creation(self._path)
                 self._synced_file = identity
-            return self._append_locked(fd, length + 1, kind, snapshot, recorded_at)
+            return self._append_locked(
+                fd, info.st_size, length + 1, kind, snapshot, recorded_at
+            )
 
     def _append_locked(
-        self, fd: int, seq: int, kind: str, payload: dict[str, Any], recorded_at: str
+        self, fd: int, size: int, seq: int, kind: str, payload: dict[str, Any], recorded_at: str
     ) -> LedgerEntry:
         digest = _entry_digest(
             schema=LEDGER_SCHEMA_VERSION,
@@ -186,8 +204,27 @@ class ReconciliationLedger:
         line = json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n"
         # Validate the actual line with the restore reader before writing it.
         entry = _verify_entry(line, self._path, seq, self._deployment_id)
-        _write_all(fd, line.encode("ascii"))
-        return entry
+        data = line.encode("ascii")
+        try:
+            _write_all(fd, data)
+            return entry
+        except BaseException as error:
+            # The caller refuses this decision, so not even a complete line may stay (#904).
+            try:
+                _cut_back(fd, size, data)
+            except BaseException as failure:
+                problem = (
+                    f"Ledger append failed ({error!r}) and could not be undone ({failure!r}): "
+                    f"verify {self._path}"
+                )
+                for stop in (error, failure):
+                    if not isinstance(stop, Exception):  # An interrupt stays an interrupt.
+                        stop.add_note(problem)
+                        raise stop
+                raise OSError(
+                    getattr(error, "errno", None) or errno.EIO, problem
+                ) from failure
+            raise
 
 
 def load_and_verify_ledger(

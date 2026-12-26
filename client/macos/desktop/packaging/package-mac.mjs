@@ -54,7 +54,8 @@ try {
       copyFile(join(desktop, name), join(source, name))),
     cp(join(desktop, "updates"), join(source, "updates"), {recursive: true}),
     writeFile(join(source, "package.json"), JSON.stringify({...manifest, teamupVersion})),
-    copyFile(join(desktop, "../../shared/desktop/settings.cjs"), join(source, "settings.cjs")),
+    ...["settings.cjs", "startup.cjs"].map((name) =>
+      copyFile(join(desktop, "../../shared/desktop", name), join(source, name))),
     cp(join(desktop, "../../shared/src/teamup_client/console"), join(source, "console"), {
       recursive: true,
     }),
