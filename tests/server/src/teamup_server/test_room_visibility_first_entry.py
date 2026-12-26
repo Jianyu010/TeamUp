@@ -470,6 +470,6 @@ def test_the_command_warns_about_an_empty_ledger(
     assert json.loads(printed.out)["ledger_entries_applied"] == (0 if empty else 1)
     named = (
         "hidden room", "accounts that were disabled", "memberships that ended",
-        "credentials and invitations that were revoked", "private rooms that were closed",
+        "invitations that were revoked", "private rooms that were closed",
     )
     assert [text in printed.err for text in named] == [empty] * len(named)

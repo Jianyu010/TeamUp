@@ -21,11 +21,10 @@ DIRECTORIES = [
     "tests/client/shared/src/teamup_client/console",
     "tests/client/shared/harnesses",
     "tests/client/windows/native-desktop",
+    "tests/client/windows/desktop",
+    "tests/client/windows-wsl/desktop",
 ]
-FILES = [
-    "tests/client/windows-wsl/desktop/console-protocol.test.cjs",
-    "tests/client/windows-wsl/desktop/install-win.test.cjs",
-]
+ONE = f"{DIRECTORIES[0]}/below/one.test.cjs"
 PASSING = 'require("node:test")("fine", () => {});\n'
 # Preloaded into the helper: writes the files it would run, and runs nothing.
 SPY = """\
@@ -77,7 +76,7 @@ def _run(root: Path, preload: Path | None = None, **more: str) -> subprocess.Com
 @pytest.fixture
 def tree(tmp_path: Path) -> Path:
     """A repository with the helper and one passing test for each path of the step."""
-    for file in [*(f"{directory}/below/one.test.cjs" for directory in DIRECTORIES), *FILES]:
+    for file in [f"{directory}/below/one.test.cjs" for directory in DIRECTORIES]:
         (tmp_path / file).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / file).write_text(PASSING, encoding="utf-8")
     (tmp_path / HELPER).parent.mkdir(parents=True)
@@ -110,10 +109,10 @@ def test_the_step_runs_every_file_of_its_set_and_the_unrun_check_reads_it(tmp_pa
         if path.is_file() and path.name.endswith((".test.cjs", ".test.mjs", ".test.js"))
     ]
     assert len(expected) > len(DIRECTORIES)
-    assert sorted(json.loads(spy.read_text(encoding="utf-8"))) == sorted([*expected, *FILES])
+    assert sorted(json.loads(spy.read_text(encoding="utf-8"))) == sorted(expected)
 
     (run,) = unrun_tests.runs("jobs:\n  only:\n    steps:\n      - name: Tests\n" + _step())
-    assert (run.kind, run.paths) == (unrun_tests.NODE, [*DIRECTORIES, *FILES])
+    assert (run.kind, run.paths) == (unrun_tests.NODE, DIRECTORIES)
 
 
 def test_the_step_passes_and_keeps_its_results(tree):
@@ -125,13 +124,13 @@ def test_the_step_passes_and_keeps_its_results(tree):
 
 
 def test_a_failing_test_fails_the_step_and_names_the_code(tree):
-    (tree / FILES[0]).write_text("process.exit(3);\n", encoding="utf-8")
+    (tree / ONE).write_text("process.exit(3);\n", encoding="utf-8")
     result = _run(tree)
     assert result.returncode == 1
     assert "node --test ended with 1 (0x1)" in result.stderr
 
 
-@pytest.mark.parametrize("path", [*DIRECTORIES, *FILES])
+@pytest.mark.parametrize("path", DIRECTORIES)
 def test_a_missing_path_stops_the_step(tree, path):
     target = tree / path
     shutil.rmtree(target) if target.is_dir() else target.unlink()
@@ -191,7 +190,7 @@ def test_each_ending_of_a_test_file_is_found_and_accepted_by_name(tree, ending):
 
 
 def test_the_command_needs_the_test_option(tree):
-    result = _node_tests(tree, FILES[0])
+    result = _node_tests(tree, ONE)
     assert result.returncode == 1
     assert "--test is required" in result.stderr
     assert "Running" not in result.stdout
@@ -200,7 +199,7 @@ def test_the_command_needs_the_test_option(tree):
 @pytest.mark.parametrize("path", ["more", "more.cjs", "one.test.cjs.txt", "one.test.ts"])
 def test_a_file_that_is_no_test_file_stops_the_step(tree, path):
     (tree / path).write_text(PASSING, encoding="utf-8")
-    result = _node_tests(tree, "--test", FILES[0], path)
+    result = _node_tests(tree, "--test", ONE, path)
     assert result.returncode == 1
     assert f"not a test file: {path}" in result.stderr
     assert "Running" not in result.stdout
@@ -208,14 +207,14 @@ def test_a_file_that_is_no_test_file_stops_the_step(tree, path):
 
 def test_a_reporter_destination_is_split_at_the_first_equals_sign(tree):
     result = _node_tests(tree, "--test", "--test-reporter=tap",
-                         "--test-reporter-destination=out/a=b/c=d.log", FILES[0])
+                         "--test-reporter-destination=out/a=b/c=d.log", ONE)
     assert result.returncode == 0, result.stderr
     assert "pass 1" in (tree / "out/a=b/c=d.log").read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize("option", ["--test-reporter-destination", "--test-reporter-destination="])
 def test_a_reporter_destination_without_a_value_is_refused(tree, option):
-    result = _node_tests(tree, "--test", "--test-reporter=tap", option, FILES[0])
+    result = _node_tests(tree, "--test", "--test-reporter=tap", option, ONE)
     assert result.returncode == 1
     assert "--test-reporter-destination needs a value" in result.stderr
     assert "Running" not in result.stdout
