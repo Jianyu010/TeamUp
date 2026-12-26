@@ -1,5 +1,6 @@
 import errno
 import os
+import subprocess
 import sys
 
 import pytest
@@ -52,3 +53,36 @@ def failed_look(monkeypatch):
             monkeypatch.setattr(os, call, patched(getattr(os, call)))
 
     return fail
+
+
+@pytest.fixture
+def small_disk(tmp_path):
+    """A file system of 8 MB of its own, so that a test can really fill it.
+
+    macOS mounts an image without more rights. Linux needs root for a tmpfs: a hosted
+    runner has sudo without a password, and only there the test must not be left out.
+    """
+    folder = tmp_path / "disk"
+    folder.mkdir()
+    if sys.platform == "darwin":
+        image = tmp_path / "disk.dmg"
+        mount = [
+            ["hdiutil", "create", "-quiet", "-size", "8m", "-fs", "HFS+", str(image)],
+            ["hdiutil", "attach", "-quiet", "-nobrowse", "-mountpoint", str(folder), str(image)],
+        ]
+        unmount = ["hdiutil", "detach", "-quiet", "-force", str(folder)]
+    else:
+        options = f"size=8m,mode=0700,uid={os.getuid()},gid={os.getgid()}"
+        mount = [["sudo", "-n", "mount", "-t", "tmpfs", "-o", options, "tmpfs", str(folder)]]
+        unmount = ["sudo", "-n", "umount", str(folder)]
+    try:
+        for command in mount:
+            subprocess.run(command, check=True, capture_output=True, timeout=60)
+    except (OSError, subprocess.CalledProcessError) as error:
+        if "GITHUB_ACTIONS" in os.environ:
+            raise
+        pytest.skip(f"a file system of its own needs more rights here: {error}")
+    try:
+        yield folder
+    finally:
+        subprocess.run(unmount, check=True, capture_output=True, timeout=60)

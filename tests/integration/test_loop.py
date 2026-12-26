@@ -1,4 +1,5 @@
 import asyncio
+import importlib.util
 import json
 import os
 import secrets
@@ -7,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import asynccontextmanager, contextmanager, suppress
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 
 from mcp import ClientSession, StdioServerParameters
@@ -46,6 +47,19 @@ _STALL_DUMP_LOG = "TEAMUP_TEST_STALL_DUMP_LOG"
 _STALL_TRIGGERS: list[Path] = []
 
 
+def _append_stall_log(kept, text):
+    """Append under the lock the watched processes use for the shared log."""
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "teamup_test_stall_log_turn", _ON_DEMAND_WATCH / "log_turn.py"
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        module.append(kept, text)
+    except (OSError, ImportError, AttributeError, SyntaxError) as error:
+        print(f"stall-watch: shared log skipped ({type(error).__name__})", file=sys.stderr)
+
+
 def _ask_for_stacks(waiting_on):
     asked = (
         f"stall-watch: {waiting_on} still running after {STALL_DUMP_AFTER:g}s at "
@@ -53,8 +67,7 @@ def _ask_for_stacks(waiting_on):
     )
     print(asked, file=sys.stderr)
     if kept := os.environ.get(_STALL_DUMP_LOG):
-        with suppress(OSError), open(kept, "a", encoding="utf-8") as log:
-            log.write(f"=== {os.environ.get('PYTEST_CURRENT_TEST')}\n{asked}\n")
+        _append_stall_log(kept, f"=== {os.environ.get('PYTEST_CURRENT_TEST')}\n{asked}\n")
     for trigger in _STALL_TRIGGERS:
         try:
             trigger.touch()

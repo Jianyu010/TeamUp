@@ -9,6 +9,7 @@ the database, write to it, or "crash" at every batch boundary.
 from __future__ import annotations
 
 import json
+import logging
 import re
 import shutil
 import sqlite3
@@ -324,33 +325,60 @@ def _leave(world: SimpleNamespace, svc: Collaboration) -> None:
         raise CollaborationError("not_found")
 
 
+# What a former member's write to the expired room may answer. The contract names these by room
+# state (room-archive.md#member-interface, room-visibility.md#two-guarantees) and none for a
+# room that has expired.
+_BY_STATE = ("not_found", "forbidden", "conflict", "room_archived")
+
+
 def _assert_gone(world: SimpleNamespace, svc: Collaboration) -> None:
-    """The closed room answers like an unknown one, and nothing can reopen or change it."""
-    for call in (
-        lambda: svc.revive_private_room(world.account, world.room, world.lead_id),
-        lambda: svc.revive_private_room_guidance(world.lead, world.room),
-        lambda: svc.read_board(world.lead, world.room),
-        lambda: svc.history(world.lead, world.room, 0, 20),
-        lambda: svc.search(world.lead, world.room, "needle", 0, 10),
-        lambda: svc.list_tasks(world.lead, world.room, "open", 0, 20),
-        lambda: svc.list_child_rooms(world.lead, world.room, None, 10),
-        lambda: svc.sync_room(world.peer, world.room, world.peer_id, world.membership, None),
-        lambda: svc.send_message(world.lead, world.room, "late", "late"),
-        lambda: svc.create_task(world.lead, world.room, "late", "Late", "Late", []),
-        lambda: svc.join_room(world.peer, world.room),
-        lambda: svc.redeem_room_share(world.peer, world.room, world.share),
-        lambda: svc.create_room_share(world.lead, world.room, "00000000-0000-4000-8000-000000000002"),
-        lambda: svc.invite_to_room(world.lead, world.room, world.peer_id, "late"),
-        lambda: svc.remove_room_member(world.lead, world.room, world.peer_id, world.membership),
-        lambda: _leave(world, svc),
-        lambda: svc.archive_room(world.lead, world.room),
-        lambda: svc.grant_transcript_read("alice", world.room),
-        lambda: svc.console_room_detail(world.console, world.room),
-        lambda: svc.console_transcript(world.console, world.room, None, 20),
+    """The expired room answers like an unknown one, and nothing can reopen or change it.
+
+    A call takes the code its contract names for it (#835), where it names one.
+    """
+    for codes, calls in (
+        # 404 `not_found` for a caller outside the room
+        # (focused-rooms.md#invite-only-room-admission-290, room-archive.md#member-interface). For
+        # a member of an expired room the contract only says that these are denied
+        # (room-archive.md#private-room-closure-expiry-and-revival-291). The code answers
+        # `not_found` to them too.
+        (("not_found",), (
+            lambda: svc.revive_private_room_guidance(world.lead, world.room),
+            lambda: svc.read_board(world.lead, world.room),
+            lambda: svc.history(world.lead, world.room, 0, 20),
+            lambda: svc.search(world.lead, world.room, "needle", 0, 10),
+            lambda: svc.list_tasks(world.lead, world.room, "open", 0, 20),
+            lambda: svc.list_child_rooms(world.lead, world.room, None, 10),
+            lambda: svc.sync_room(world.peer, world.room, world.peer_id, world.membership, None),
+            # For an operator with `console_read` (control-console.md), and so does
+            # `grant-transcript` for an expired private room (its table of subcommands).
+            lambda: svc.console_room_detail(world.console, world.room),
+            lambda: svc.console_transcript(world.console, world.room, None, 20),
+            lambda: svc.grant_transcript_read("alice", world.room),
+        )),
+        # A redemption never tells whether the room or the share exists (room-visibility.md#admission).
+        (("forbidden",), (
+            lambda: svc.redeem_room_share(world.peer, world.room, world.share),
+        )),
+        (_BY_STATE, (
+            lambda: svc.revive_private_room(world.account, world.room, world.lead_id),
+            lambda: svc.send_message(world.lead, world.room, "late", "late"),
+            lambda: svc.create_task(world.lead, world.room, "late", "Late", "Late", []),
+            lambda: svc.join_room(world.peer, world.room),
+            lambda: svc.create_room_share(world.lead, world.room, "00000000-0000-4000-8000-000000000002"),
+            lambda: svc.invite_to_room(world.lead, world.room, world.peer_id, "late"),
+            lambda: svc.remove_room_member(world.lead, world.room, world.peer_id, world.membership),
+            # A member of a closed room gets `room_archived` and one who has not joined `not_found`
+            # (room-archive.md#member-interface, room-visibility.md#two-guarantees). The contract
+            # names none for a member of an expired room.
+            lambda: _leave(world, svc),
+            lambda: svc.archive_room(world.lead, world.room),
+        )),
     ):
-        with pytest.raises(CollaborationError) as refused:
-            call()
-        assert refused.value.code in ("not_found", "forbidden", "conflict", "room_archived")
+        for call in calls:
+            with pytest.raises(CollaborationError) as refused:
+                call()
+            assert refused.value.code in codes, (refused.value.code, codes)
     assert svc.list_archived_rooms(world.lead, None, 10)["rooms"] == []
     assert world.room not in {row["room_id"] for row in svc.list_console_rooms(world.console)["rooms"]}
 
@@ -470,6 +498,324 @@ def test_the_last_transaction_is_bounded_in_a_room_with_many_members(world, monk
     assert max(changes for changes, _ in svc.writes) <= 6 * (100 + 250)
 
 
+# What a purge leaves of a room on purpose (room-archive.md#private-room-closure-expiry-and-revival-291):
+# its tombstone, its closed-room notices, and for a linked room its row in child_rooms, which
+# names the room, its parent and member IDs and holds a fingerprint of the request that created
+# the room, but no room content.
+_LEFT_ON_PURPOSE = {"rooms", "room_control_notices", "child_rooms"}
+
+
+def _rows_of_rooms(path: Path, *room_ids: str) -> dict[str, int]:
+    """How many rows each table with a ``room_id`` column holds for these rooms."""
+    rows = {}
+    with closing(sqlite3.connect(path)) as connection:
+        for (table,) in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+        ).fetchall():
+            if "room_id" in [column[1] for column in connection.execute(f"PRAGMA table_info({table})")]:
+                marks = ", ".join("?" for _ in room_ids)
+                rows[table] = connection.execute(
+                    f"SELECT COUNT(*) FROM {table} WHERE room_id IN ({marks})", room_ids
+                ).fetchone()[0]
+    return rows
+
+
+def _assert_nothing_left(world: SimpleNamespace, *room_ids: str) -> None:
+    left = {table: count for table, count in _rows_of_rooms(world.path, *room_ids).items() if count}
+    assert left.keys() == _LEFT_ON_PURPOSE, left
+    for room in room_ids:
+        (tombstone,) = _query(
+            world.path,
+            "SELECT name, rules, protocol, archive_roster, frozen_trusted_pool, frozen_visible_to, "
+            "leadership_grace_deadline_us, purged_at, production_expires_us FROM rooms WHERE room_id = ?",
+            room,
+        )
+        assert tombstone[:7] == ("", "", "", None, None, None, None) and tombstone[7] is not None
+    assert _query(
+        world.path,
+        f"SELECT DISTINCT kind FROM room_control_notices WHERE room_id IN ({', '.join('?' for _ in room_ids)})",
+        *room_ids,
+    ) == [("private_room_closed",)]
+
+
+def test_a_purged_room_leaves_nothing_but_the_tombstone_and_the_closed_notices(world) -> None:
+    """The last members and the last update of the room make the sync triggers write once more (#834)."""
+    with closing(sqlite3.connect(world.path)) as connection, connection:
+        connection.executemany(
+            "INSERT INTO room_members (room_id, member_id, joined_after, membership_id) VALUES (?, ?, 0, ?)",
+            [(world.room, f"m{number}", f"s{number}") for number in range(600)],
+        )
+    svc = _Service(world.path, world.clock)
+    _drain(svc)
+    assert _purged(world.path, world.room) and _purged(world.path, world.child)
+    _assert_nothing_left(world, world.room, world.child)
+
+
+def test_the_last_transaction_takes_the_last_members_only(world) -> None:
+    """(#834) The rows the triggers write for the other members go in an earlier batch, within the budget."""
+    with closing(sqlite3.connect(world.path)) as connection, connection:
+        connection.executemany(
+            "INSERT INTO room_members (room_id, member_id, joined_after, membership_id) VALUES (?, ?, 0, ?)",
+            [(world.room, f"m{number}", f"s{number}") for number in range(348)],  # With two: 350.
+        )
+    svc = _Service(world.path, world.clock)
+    left = []
+    svc.after_write = lambda: left.append(_query(
+        world.path, "SELECT COUNT(*) FROM room_members WHERE room_id = ?", world.room
+    )[0][0])
+    _drain(svc)
+    assert [before - after for before, after in pairwise(left) if before != after] == [100, 250]
+
+
+def test_a_large_trusted_pool_goes_in_batches_too(world, monkeypatch) -> None:
+    """(#834) A large pool goes in batches like the members, and outlives everything a member could read."""
+    with closing(sqlite3.connect(world.path)) as connection, connection:
+        connection.executemany(
+            "INSERT INTO room_trusted_pool (room_id, owner_id, added_at) VALUES (?, ?, '')",
+            [(world.room, f"owner-{number}") for number in range(300)],
+        )
+    monkeypatch.setattr(core, "_PURGE_BATCH_ROWS", 100)
+    svc = _Service(world.path, world.clock)
+    left = []
+
+    def between() -> None:
+        readable = _query(
+            world.path,
+            "SELECT (SELECT COUNT(*) FROM messages WHERE room_id = ?) "
+            "+ (SELECT COUNT(*) FROM tasks WHERE room_id = ?)",
+            world.room, world.room,
+        )[0][0]
+        pool = _query(
+            world.path, "SELECT COUNT(*) FROM room_trusted_pool WHERE room_id = ?", world.room
+        )[0][0]
+        assert not readable or pool
+        left.append(pool)
+
+    svc.after_write = between
+    _drain(svc)
+    assert _purged(world.path, world.room)
+    gone = [before - after for before, after in pairwise(left) if before != after]
+    assert max(gone) <= 100 and len(gone) >= 3
+
+
+def _leave_what_an_earlier_server_left(world: SimpleNamespace, room: str, members: int) -> None:
+    """End the purge of ``room`` as an earlier Server did (#834): sync tables first, members last.
+
+    The triggers filled them again, so the room keeps a roster change and a revision for each
+    member, a change of the room and one of its Board, and the head. All in one change group,
+    as in a Server transaction.
+    """
+    with closing(sqlite3.connect(world.path)) as connection, connection:
+        connection.execute("INSERT INTO room_change_transaction VALUES (1, 'earlier')")
+        connection.executemany(
+            "INSERT INTO room_members (room_id, member_id, joined_after, membership_id) VALUES (?, ?, 0, ?)",
+            [(room, f"m{number}", f"s{number}") for number in range(members)],
+        )
+        for table in core._PURGE_SYNC_TABLES:
+            connection.execute(f"DELETE FROM {table} WHERE room_id = ?", (room,))
+        connection.execute("DELETE FROM room_members WHERE room_id = ?", (room,))
+        connection.execute("UPDATE rooms SET name = '', rules = '', protocol = '' WHERE room_id = ?", (room,))
+        connection.execute("DELETE FROM room_change_transaction")
+
+
+def _sync_rows(path: Path, *room_ids: str) -> int:
+    """What an earlier Server left in purged rooms: the rows of the three sync tables."""
+    return sum(
+        _query(path, f"SELECT COUNT(*) FROM {table} WHERE room_id = ?", room)[0][0]
+        for table in core._PURGE_SYNC_TABLES
+        for room in room_ids
+    )
+
+
+def test_rows_that_an_earlier_server_left_in_a_purged_room_go_in_batches(world, monkeypatch) -> None:
+    """(#834) A Server that starts on such a database removes them a batch at a time, and nothing else."""
+    _drain(_Service(world.path, world.clock))
+    before = _dump(world.path)
+    _leave_what_an_earlier_server_left(world, world.room, members=2_500)
+    assert _sync_rows(world.path, world.room) == 2 * 2_500 + 3
+    monkeypatch.setattr(core, "_PURGE_BATCH_ROWS", 100)
+    svc = _Service(world.path, world.clock)  # The Server that starts on this database.
+    svc.writes.clear()
+    assert svc.sweep_private_rooms()  # It reports more work: other purged rooms may have rows too.
+    assert not svc.sweep_private_rooms()
+    _assert_nothing_left(world, world.room, world.child)
+    assert _dump(world.path) == before
+    batches = [changes for changes, _ in svc.writes if changes]  # Without the lifecycle steps.
+    assert max(batches) == 100 and len(batches) == 51
+
+
+def test_the_search_for_those_rows_is_bounded_and_passes_over_the_tombstones_once(
+    world, monkeypatch
+) -> None:
+    """(#834) A deployment keeps a tombstone for every purged room, so one pass looks at a few only."""
+    _drain(_Service(world.path, world.clock))
+    # Nine more tombstones; the rows are in the fifth of all tombstones by ID. The trigger on
+    # rooms logs a change for each one that is inserted, as for any other room.
+    with closing(sqlite3.connect(world.path)) as connection, connection:
+        columns = [row[1] for row in connection.execute("PRAGMA table_info(rooms)")]
+        others = [column for column in columns if column != "room_id"]
+        for number in range(9):
+            connection.execute(
+                f"INSERT INTO rooms (room_id, {', '.join(others)}) "
+                f"SELECT ?, {', '.join(others)} FROM rooms WHERE room_id = ?",
+                (f"tombstone-{number}", world.room),
+            )
+        for table in core._PURGE_SYNC_TABLES:
+            connection.execute(f"DELETE FROM {table} WHERE room_id LIKE 'tombstone-%'")
+    filled = "tombstone-4"
+    _leave_what_an_earlier_server_left(world, filled, members=1)
+    monkeypatch.setattr(core, "_ROOM_ARCHIVE_BATCH", 4)
+    tombstones = sorted([f"tombstone-{number}" for number in range(9)] + [world.room, world.child])
+    found = tombstones.index(filled) // 4 + 1  # The pass whose four tombstones hold it.
+    statements = []
+
+    svc = _Service(world.path, world.clock)  # The Server that starts on this database.
+    configure = svc._configure
+
+    def trace(connection: sqlite3.Connection) -> None:
+        configure(connection)
+        connection.set_trace_callback(statements.append)
+
+    def searches() -> int:
+        return sum(
+            "purged_at IS NOT NULL AND room_id >" in statement for statement in statements
+        )
+
+    svc._configure = trace
+    svc.writes.clear()
+    for _ in range(found - 1):
+        assert not svc.sweep_private_rooms()
+    assert len(svc.writes) == found - 1  # Only the lifecycle step of each pass.
+    assert svc.sweep_private_rooms() and _sync_rows(world.path, filled) == 0
+    for _ in range(len(tombstones) // 4 + 2):  # Enough passes to reach the last tombstone.
+        assert not svc.sweep_private_rooms()
+    looked = searches()
+    for _ in range(3):
+        assert not svc.sweep_private_rooms()
+    assert searches() == looked  # Every tombstone was seen once: the search is over.
+
+
+def test_a_crash_during_the_clean_up_changes_nothing_and_it_resumes(world, monkeypatch) -> None:
+    """(#834) A restart begins the search again, and every batch that was committed is final."""
+    _drain(_Service(world.path, world.clock))
+    before = _dump(world.path)
+    _leave_what_an_earlier_server_left(world, world.room, members=250)
+    monkeypatch.setattr(core, "_PURGE_BATCH_ROWS", 100)
+
+    def without_sync(dump: dict[str, list]) -> dict[str, list]:
+        return {table: rows for table, rows in dump.items() if table not in core._PURGE_SYNC_TABLES}
+
+    kept = without_sync(before)
+    left = []
+    for _ in range(10):
+        if not _sync_rows(world.path, world.room):
+            break
+        assert without_sync(_dump(world.path)) == kept  # Nothing else changed in between.
+        svc = _Service(world.path, world.clock)  # The restart after the crash.
+        writes = []
+
+        def stop(writes=writes) -> None:
+            writes.append(True)
+            if len(writes) == 2:
+                raise _Crash
+
+        svc.after_write = stop
+        with pytest.raises(_Crash):
+            svc.sweep_private_rooms()
+        left.append(_sync_rows(world.path, world.room))
+    assert left == [403, 303, 203, 103, 3, 0]  # One batch of at most 100 rows between two crashes.
+    assert _dump(world.path) == before
+
+
+def test_a_purged_room_whose_rows_do_not_go_does_not_hold_up_the_others(world, caplog) -> None:
+    """(#834) Like a due room that fails: it is logged, it is tried after the healthy rooms, and it is found again."""
+    svc = _Service(world.path, world.clock)
+    _drain(svc)
+    _leave_what_an_earlier_server_left(world, world.room, members=1)
+    due = _create_private_room(svc, world.lead, "Due")
+    failing = _create_private_room(svc, world.lead, "Failing")
+    for room in (due, failing):
+        svc.archive_room(world.lead, room)
+    with svc._transaction(write=True) as connection:
+        connection.execute(
+            "UPDATE rooms SET production_expires_us = 1 WHERE room_id IN (?, ?)", (due, failing)
+        )
+        connection.execute(
+            "CREATE TRIGGER stuck BEFORE DELETE ON room_changes WHEN OLD.room_id IN "
+            f"('{world.room}', '{failing}') BEGIN SELECT RAISE(ABORT, 'stuck'); END"
+        )
+    svc = _Service(world.path, world.clock)  # A Server that starts on this database.
+    svc.sweep_private_rooms()
+    assert _purged(world.path, due) and _sync_rows(world.path, world.room) == 5
+    assert not _purged(world.path, failing)
+    caplog.clear()
+    # Only failed rooms are left: wait for the next tick instead of trying again at once.
+    assert not svc.sweep_private_rooms()
+
+    def failures() -> list[str]:
+        return [
+            record.args[0] for record in caplog.records
+            if record.getMessage().startswith("Failed to purge expired private room")
+        ]
+
+    assert failures() == [failing, world.room]  # A due room that failed is still tried first.
+    with svc._transaction(write=True) as connection:
+        connection.execute("DROP TRIGGER stuck")
+    svc.sweep_private_rooms()
+    _assert_nothing_left(world, world.room, world.child, due, failing)
+
+
+def _logged_failures(caplog) -> list[str]:
+    """The rooms whose purge batch failed, in the order the failures were logged."""
+    return [
+        record.args[0] for record in caplog.records
+        if record.getMessage().startswith("Failed to purge expired private room")
+    ]
+
+
+def test_a_purged_room_whose_rows_do_not_go_does_not_hold_up_another_purged_room(world, caplog) -> None:
+    """(#834) The purged rooms behind it are cleaned, near or far, and it is tried again every pass."""
+    _drain(_Service(world.path, world.clock))
+    # By ID: a room that fails, one behind it among the same hundred tombstones, a hundred
+    # clean tombstones, and one far behind. The trigger on rooms logs a change for each new one.
+    failing, behind, far = "purged-a-failing", "purged-b-behind", "purged-z-far"
+    with closing(sqlite3.connect(world.path)) as connection, connection:
+        columns = [row[1] for row in connection.execute("PRAGMA table_info(rooms)")]
+        others = [column for column in columns if column != "room_id"]
+        for room in (failing, behind, *(f"purged-y-{number:03d}" for number in range(100)), far):
+            connection.execute(
+                f"INSERT INTO rooms (room_id, {', '.join(others)}) "
+                f"SELECT ?, {', '.join(others)} FROM rooms WHERE room_id = ?",
+                (room, world.room),
+            )
+        for table in core._PURGE_SYNC_TABLES:
+            connection.execute(f"DELETE FROM {table} WHERE room_id LIKE 'purged-%'")
+    for room in (failing, behind, far):
+        _leave_what_an_earlier_server_left(world, room, members=1)
+    with closing(sqlite3.connect(world.path)) as connection, connection:
+        connection.execute(
+            f"CREATE TRIGGER stuck BEFORE DELETE ON room_changes WHEN OLD.room_id = '{failing}' "
+            "BEGIN SELECT RAISE(ABORT, 'stuck'); END"
+        )
+    svc = _Service(world.path, world.clock)  # A Server that starts on this database.
+    svc.sweep_private_rooms()
+    assert _sync_rows(world.path, behind) == 0  # The sweep went on with the next room.
+    assert _sync_rows(world.path, failing) == 5 and _sync_rows(world.path, far) == 5
+    assert _logged_failures(caplog) == [failing]
+    caplog.clear()
+    # The next hundred tombstones hold nothing: only the failed room is left, and it waits
+    # for the next tick, like a due room that failed.
+    assert not svc.sweep_private_rooms() and _logged_failures(caplog) == [failing]
+    caplog.clear()
+    svc.sweep_private_rooms()  # The search went past the failed room to the far one.
+    assert _sync_rows(world.path, far) == 0 and _logged_failures(caplog) == [failing]
+    with closing(sqlite3.connect(world.path)) as connection, connection:
+        connection.execute("DROP TRIGGER stuck")
+    svc.sweep_private_rooms()
+    left = {table: count for table, count in _rows_of_rooms(world.path, failing, behind, far).items() if count}
+    assert left == {"rooms": 3}  # Their tombstones only.
+
+
 def test_a_crash_at_every_batch_boundary_resumes_and_changes_nothing(world, tmp_path, monkeypatch) -> None:
     _add_room_rows(world, messages=25, deliveries=0)
     deadline = _query(world.path, "SELECT production_expires_us FROM rooms WHERE room_id = ?", world.room)
@@ -530,9 +876,42 @@ def test_a_batch_leaves_a_room_alone_that_is_not_due(world) -> None:
     before = _dump(world.path)
     world.clock.now += timedelta(minutes=5)
     with svc._transaction(write=True) as connection:
-        assert svc._purge_private_room_batch(connection, world.room)
-        assert svc._purge_private_room_batch(connection, world.live)
+        assert svc._purge_private_room_batch(connection, world.room, world.clock.now)
+        assert svc._purge_private_room_batch(connection, world.live, world.clock.now)
     assert _dump(world.path) == before
+
+
+def _step_back_after_listing(svc: Collaboration, clock: _Clock, monkeypatch, to: datetime) -> None:
+    """Move ``clock`` to ``to`` once the rooms due for purge are listed, before the first batch."""
+    listed = svc._expired_private_rooms
+
+    def stepping(connection: sqlite3.Connection, now_us: int) -> list[str]:
+        due = listed(connection, now_us)
+        clock.now = to
+        return due
+
+    monkeypatch.setattr(svc, "_expired_private_rooms", stepping)
+
+
+def test_a_clock_that_steps_back_after_the_rooms_due_were_listed_purges_them_anyway(
+    world, monkeypatch
+) -> None:
+    """The first batch read the clock again, so it found the room not due, reported it complete
+    without purging it, and the sweep took it up again on a later pass (#835)."""
+    svc = _Service(world.path, world.clock)
+    _step_back_after_listing(svc, world.clock, monkeypatch, world.closed + timedelta(hours=1))
+    assert not svc.sweep_private_rooms()
+    assert _purged(world.path, world.room) and _purged(world.path, world.child)
+
+
+@pytest.mark.parametrize("world", ["ordinary"], indirect=True)  # A hidden room needs a ledger.
+def test_a_restore_purges_the_rooms_it_counts_however_the_clock_moves(world, monkeypatch) -> None:
+    """The same left the room closed and expired, and the restore counted it as purged (#835)."""
+    svc = _Service(world.path, world.clock)
+    _step_back_after_listing(svc, world.clock, monkeypatch, world.closed + timedelta(hours=1))
+    summary = svc.reconcile_restored_database()
+    assert summary["purged_private_rooms"] == 2
+    assert _purged(world.path, world.room) and _purged(world.path, world.child)
 
 
 def test_a_deadline_that_an_older_server_left_negative_is_accepted(world) -> None:
@@ -703,6 +1082,117 @@ def test_an_index_with_the_right_name_but_the_wrong_rows_stops_the_purge(
     assert _purged(world.path, world.room)
 
 
+def test_a_failed_build_keeps_the_indexes_built_before_it_and_applies_no_decision(
+    world, monkeypatch, caplog
+) -> None:
+    """Two indexes are missing and only the second build fails. The first one stays, so the
+    refusal cannot say that nothing was changed (#835)."""
+    _without_indexes(world)
+    create = core._create_delete_index
+
+    def failing(connection: sqlite3.Connection, name: str, table: str, column: str) -> None:
+        if name == "room_activity_by_message":
+            raise sqlite3.OperationalError("database or disk is full")
+        create(connection, name, table, column)
+
+    monkeypatch.setattr(core, "_create_delete_index", failing)
+    svc = _Service(world.path, world.clock)
+    before = _dump(world.path)
+    with pytest.raises(ReconciliationLedgerError, match="No decision was applied"):
+        svc.reconcile_restored_database()
+    assert "database or disk is full" in caplog.text
+    assert set(_index_pages(world.path)) == {"inbox_events_by_message"}
+    assert _dump(world.path) == before  # The expired room is still there.
+
+
+@pytest.mark.parametrize(("other", "usable"), [
+    ("INBOX_EVENTS_BY_MESSAGE ON inbox_events (member_id)", False),
+    ("INBOX_EVENTS_BY_MESSAGE ON inbox_events (message_id) WHERE kind = 'message'", False),
+    ("Inbox_Events_By_Message ON inbox_events (message_id)", True),
+])
+def test_an_index_counts_by_its_name_whatever_its_case(world, caplog, timer, other, usable) -> None:
+    """SQLite ignores case in a name. Taken for missing, such an index stayed as it was after
+    the build, and the purge ran without a usable index and without a log line (#835)."""
+    with closing(sqlite3.connect(world.path)) as connection:
+        connection.execute("DROP INDEX inbox_events_by_message")
+        connection.execute(f"CREATE INDEX {other}")
+    svc = _Service(world.path, world.clock)
+    with caplog.at_level(logging.INFO):
+        assert not svc.sweep_private_rooms()
+    assert "Built index" not in caplog.text  # Neither the wrong one nor the right one is replaced.
+    assert _purged(world.path, world.room) is usable
+    assert ("is not a complete index" in caplog.text) is not usable
+    if usable:
+        return
+    before = _dump(world.path)
+    with pytest.raises(ReconciliationLedgerError, match="lacks an index"):
+        _Service(world.path, world.clock).reconcile_restored_database()
+    assert _dump(world.path) == before
+    with svc._transaction(write=True) as connection:
+        connection.execute("DROP INDEX INBOX_EVENTS_BY_MESSAGE")
+    timer.now += 601
+    _drain(svc)
+    assert _purged(world.path, world.room)
+
+
+def test_an_index_in_another_case_that_comes_before_the_build_is_seen_after_it(
+    world, monkeypatch, caplog, timer
+) -> None:
+    """The look found no index of that name; one in another case is there when the build runs."""
+    _without_indexes(world)
+    svc = _Service(world.path, world.clock)
+    create = core._create_delete_index
+
+    def racing(connection: sqlite3.Connection, name: str, table: str, column: str) -> None:
+        if name == "inbox_events_by_message":
+            connection.execute(f"CREATE INDEX {name.upper()} ON {table} (member_id)")
+        create(connection, name, table, column)
+
+    monkeypatch.setattr(core, "_create_delete_index", racing)
+    with caplog.at_level(logging.INFO):
+        assert not svc.sweep_private_rooms()
+    assert not _purged(world.path, world.room)
+    assert set(_index_pages(world.path)) == _INDEXES - {"inbox_events_by_message"}
+    # The build made nothing under that name, so no line says it did; the other two were built.
+    assert [record.args[0] for record in caplog.records
+            if record.getMessage().startswith("Built index")] == [
+        name for name, _, _ in core._DELETE_INDEXES if name != "inbox_events_by_message"
+    ]
+    # That pass purged nothing and said nothing about it. The next pass reads the states first
+    # and reports it like any wrong index.
+    assert "is not a complete index" not in caplog.text
+    assert not svc.sweep_private_rooms()
+    assert "Index inbox_events_by_message is not a complete index" in caplog.text
+    assert not _purged(world.path, world.room)
+    monkeypatch.setattr(core, "_create_delete_index", create)
+    with svc._transaction(write=True) as connection:
+        connection.execute("DROP INDEX INBOX_EVENTS_BY_MESSAGE")
+    timer.now += 601
+    _drain(svc)
+    assert _purged(world.path, world.room)
+
+
+def test_a_wrong_index_holds_back_the_build_of_the_others(world, caplog, timer) -> None:
+    """One index is wrong and two are missing: nothing is built until the wrong one is dropped,
+    as on main. Then one attempt builds both, and the purge runs."""
+    _without_indexes(world)
+    with closing(sqlite3.connect(world.path)) as connection:
+        connection.execute("CREATE INDEX INBOX_EVENTS_BY_MESSAGE ON inbox_events (member_id)")
+    svc = _Service(world.path, world.clock)
+    with caplog.at_level(logging.INFO):
+        assert not svc.sweep_private_rooms()
+    assert "Index inbox_events_by_message is not a complete index" in caplog.text
+    assert _index_pages(world.path) == {}  # Not even the two that are missing.
+    assert "Built index" not in caplog.text
+    assert not _purged(world.path, world.room)
+    with svc._transaction(write=True) as connection:
+        connection.execute("DROP INDEX INBOX_EVENTS_BY_MESSAGE")
+    timer.now += 601
+    _drain(svc)
+    assert set(_index_pages(world.path)) == _INDEXES
+    assert _purged(world.path, world.room)
+
+
 def test_a_busy_database_delays_the_build_for_one_minute_only(world, timer) -> None:
     _without_indexes(world)
     svc = _Service(world.path, world.clock)
@@ -750,7 +1240,9 @@ def test_a_full_disk_during_the_build_leaves_the_server_working(world, timer, ca
 
 
 def test_the_new_index_does_not_slow_down_other_statements(world) -> None:
-    """Closing a room and counting pending deliveries read the few open events, not a room's whole past."""
+    """Closing a room reads the few open events, not the room's whole past, and the pending
+    deliveries of one room are read through that room's messages, not through every pending
+    event of the database."""
     svc = _Service(world.path, world.clock)
     statements = []
     configure = svc._configure
@@ -772,7 +1264,13 @@ def test_the_new_index_does_not_slow_down_other_statements(world) -> None:
         connection.create_function("teamup_expiry_micros", 1, lambda value: 0)
         for statement in checked:
             plan = str(connection.execute(f"EXPLAIN QUERY PLAN {statement}").fetchall())
-            assert "INDEX pending_inbox" in plan or "INDEX outstanding_wake" in plan, plan
+            # ``pending_inbox`` holds every never-acknowledged delivery of the database, and a
+            # pin on it read them all for one room (#835).
+            wanted = (
+                ("room_history", "inbox_events_by_message")
+                if "pending_inbox_events" in statement else ("outstanding_wake",)
+            )
+            assert all(f"INDEX {name}" in plan for name in wanted), plan
 
 
 # Parents whose rows the core never deletes: SQLite then never looks for their children.
@@ -789,20 +1287,42 @@ _ACCOUNT_CHILDREN = {
 
 
 def _unindexed_foreign_keys(connection: sqlite3.Connection) -> set[tuple[str, str, str]]:
-    """Every ``(parent, child, column)`` that a delete of the parent would scan for."""
+    """Every ``(parent, child, column)`` whose key has no index this guard accepts.
+
+    The guard accepts a complete index whose leading columns are the key's columns, in the key's
+    order and with the default collation, or whose columns are exactly the key's in another order.
+    That is stricter than SQLite on purpose, because #835 asks for the collation and the order of
+    the columns to be checked: SQLite also searches through an index that starts with only the
+    first column of a key of two.
+    """
     missing = set()
     tables = [row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
     for table in tables:
-        leading = {
-            column[1] for column in connection.execute(f"PRAGMA table_info({table})")
-            if column[5] == 1
-        }
-        for _, name, _, _, partial in connection.execute(f"PRAGMA index_list({table})").fetchall():
-            if not partial:
-                leading.add(connection.execute(f"PRAGMA index_info({name})").fetchone()[2])
+        leading = [
+            [
+                (column[2], column[4])
+                for column in connection.execute(f"PRAGMA index_xinfo({name})")
+                if column[5]
+            ]
+            for _, name, _, _, partial in connection.execute(f"PRAGMA index_list({table})").fetchall()
+            if not partial
+        ]
+        primary = sorted(
+            (column[5], column[1]) for column in connection.execute(f"PRAGMA table_info({table})")
+            if column[5]
+        )
+        leading.append([(name, "BINARY") for _, name in primary])
+        keys: dict[int, list[tuple[int, str, str]]] = {}
         for key in connection.execute(f"PRAGMA foreign_key_list({table})"):
-            if key[3] not in leading:
-                missing.add((key[2], table, key[3]))
+            keys.setdefault(key[0], []).append((key[1], key[2], key[3]))
+        for columns in keys.values():
+            columns.sort()
+            key = [(name, "BINARY") for _, _, name in columns]
+            # SQLite also takes an index of exactly the key's columns in another order.
+            if not any(
+                index[:len(key)] == key or set(index) == set(key) for index in leading
+            ):
+                missing.add((columns[0][1], table, columns[0][2]))
     return missing
 
 
@@ -820,6 +1340,30 @@ def test_every_foreign_key_that_a_delete_checks_has_an_index(world) -> None:
         connection.execute("CREATE TABLE added (message_id INTEGER REFERENCES messages(message_id), live INTEGER)")
         connection.execute("CREATE INDEX added_live ON added (message_id) WHERE live = 1")
         assert ("messages", "added", "message_id") in _unindexed_foreign_keys(connection)
+        # Nor one in another collation.
+        connection.execute("CREATE INDEX added_nocase ON added (message_id COLLATE NOCASE)")
+        assert ("messages", "added", "message_id") in _unindexed_foreign_keys(connection)
+        # Nor, for a key of two columns, one that does not start with both, in the key's order.
+        connection.executescript(
+            """
+            CREATE TABLE pair (first TEXT, second TEXT, PRIMARY KEY (first, second));
+            CREATE TABLE added_pair (
+                one TEXT, two TEXT, other TEXT, FOREIGN KEY (one, two) REFERENCES pair(first, second)
+            )
+            """
+        )
+        assert ("pair", "added_pair", "one") in _unindexed_foreign_keys(connection)
+        connection.execute("CREATE INDEX added_pair_one_other ON added_pair (one, other)")
+        assert ("pair", "added_pair", "one") in _unindexed_foreign_keys(connection)
+        connection.execute("CREATE INDEX added_pair_one_two ON added_pair (one, two, other)")
+        assert ("pair", "added_pair", "one") not in _unindexed_foreign_keys(connection)
+        # An index of exactly the key's columns is taken in any order.
+        connection.execute(
+            "CREATE TABLE added_pair_swapped (one TEXT, two TEXT, "
+            "FOREIGN KEY (one, two) REFERENCES pair(first, second))"
+        )
+        connection.execute("CREATE INDEX added_pair_swapped_two_one ON added_pair_swapped (two, one)")
+        assert ("pair", "added_pair_swapped", "one") not in _unindexed_foreign_keys(connection)
 
 
 @pytest.mark.parametrize("indexed", [True, False])
@@ -911,7 +1455,7 @@ def test_a_child_purged_after_its_root_keeps_the_notices_of_the_list_at_closure(
     """The child's own purge failed, so its root went first and took the list along."""
     svc = _Service(world.path, world.clock)
     with svc._transaction(write=True) as connection:
-        svc._purge_expired_private_room(connection, world.room)
+        svc._purge_expired_private_room(connection, world.room, world.clock.now)
     before = _closed_notices(world.path, world.child)
     _drain(svc)
     assert _purged(world.path, world.child)

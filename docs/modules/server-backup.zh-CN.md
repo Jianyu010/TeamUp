@@ -232,27 +232,36 @@ TeamUp 不会修复或删除这个文件，它自己的改动也会被回滚：�
 
 选择配有持久存储的独立 Linux 主机作为接收端。接收端主动通过 SSH 连接运维人员指定的源主机，并把快照保存在接收端的本地备份目录。由运维人员安装并启动接收端定时器后，才会定期拉取。主机地址、数据库路径和 SSH 凭证写入部署本地配置，配置保存在 Git 仓库之外。
 
-为接收端配置专用 SSH 密钥，限制它只能在源服务器上运行分派程序。分派程序只接受配置中精确匹配的源名称，以相应数据库的所有者身份运行采集命令，禁止使用 shell、转发和任意路径。每次采集都在仅该用户可访问的内存目录中生成独立快照。SSH 响应通过标准输出传回快照，通过标准错误输出一行 `TEAMUP_BACKUP_SHA256 <hex>`。若退出状态为非零，整份响应无效。
+为接收端配置专用 SSH 密钥，限制它只能在源服务器上运行分派程序。分派程序只接受配置中精确匹配的源名称，以相应数据库的所有者身份运行采集命令，禁止使用 shell、转发和任意路径。每次采集都在仅该用户可访问的内存目录中生成独立快照。SSH 响应通过标准输出传回快照，通过标准错误输出一行 `TEAMUP_BACKUP_SHA256 <hex>`。如果 Server 使用对账账本，响应还包含[账本副本](#备份对账账本897)：在标准输出中位于快照之后，并在标准错误输出中多一行。若退出状态为非零，整份响应无效。
 
-接收端先核对每个来源的快照摘要，再发布一组带时间戳的备份和相应回执。单次运行失败时，仍可使用先前的备份。通过定时器每小时从已配置的来源拉取备份。最近 7 天内的每组备份都保留，之后到第 30 天为止，每个 UTC 日只保留当天最新的一组。超过 2 小时无新备份时应能检测到。接收端的目录仅限授权人员访问，恢复命令在隔离的恢复环境中运行。接收端以 SQLite 文件保存备份。
+接收端先核对每个来源的快照摘要，再发布一组带时间戳的备份和相应回执。单次运行失败时，仍可使用先前的备份。通过定时器每小时从已配置的来源拉取备份。最近 7 天内的每组备份都保留，之后到第 30 天为止，每个 UTC 日只保留当天最新的一组。超过 2 小时无新备份时应能检测到。接收端的目录仅限授权人员访问，恢复命令在隔离的恢复环境中运行。接收端以 SQLite 文件保存数据库副本，以 JSON Lines 文件保存账本副本。
 
 ### 安装备份源命令
 
 1. 将 `snapshot_sqlite.py`、`capture_backup.py` 和 `dispatch_backup.py` 一起安装到 root 所有的目录，例如 `/usr/local/libexec/teamup-backup`。创建专用 SSH 账号，锁定密码，并为其设置一个空的、归 root 所有的主目录。只为这个账号安装备份接收端的公钥。
-2. 将允许访问的备份源写入归 root 所有的 JSON 文件，例如 `/etc/teamup-backup/sources.json`。为每个源名称指定现有数据库所有者和配置中的数据库路径。将示例中的来源名、所有者和路径替换为本地部署的值。
+2. 将允许访问的备份源写入归 root 所有的 JSON 文件，例如 `/etc/teamup-backup/sources.json`。为每个源名称指定现有数据库所有者和配置中的数据库路径。将示例中的来源名、所有者和路径替换为本地部署的值。`ledger` 是 Server 通过 `--reconciliation-ledger` 使用的文件；如果 Server 不带该选项运行，则填写 `"none"`。`teamup_server` 是已安装版本的命令（[详情](#备份对账账本897)）。
 
    ```json
    {
-     "primary": {"owner": "teamup-primary", "database": "/srv/example-teamup/primary.sqlite3"},
-     "secondary": {"owner": "teamup-secondary", "database": "/srv/example-teamup/secondary.sqlite3"}
+     "primary": {
+       "owner": "teamup-primary",
+       "database": "/srv/example-teamup/primary.sqlite3",
+       "ledger": "/srv/example-teamup/primary-reconciliation.jsonl",
+       "teamup_server": "/srv/example-teamup/current/.venv/bin/teamup-server"
+     },
+     "secondary": {
+       "owner": "teamup-secondary",
+       "database": "/srv/example-teamup/secondary.sqlite3",
+       "ledger": "none"
+     }
    }
    ```
 
 3. 在 `authorized_keys` 中给接收端公钥加上 `restrict,command="/usr/bin/python3 /usr/local/libexec/teamup-backup/dispatch_backup.py /etc/teamup-backup/sources.json"` 前缀。为专用账号按备份源逐一设置精确匹配的 sudo 规则，安装前用 `visudo -cf` 检查该文件。此账号只需这些 sudo 规则。
 
    ```sudoers
-   teamup-backup ALL=(teamup-primary) NOPASSWD: NOSETENV: /usr/bin/python3 /usr/local/libexec/teamup-backup/capture_backup.py --source /srv/example-teamup/primary.sqlite3
-   teamup-backup ALL=(teamup-secondary) NOPASSWD: NOSETENV: /usr/bin/python3 /usr/local/libexec/teamup-backup/capture_backup.py --source /srv/example-teamup/secondary.sqlite3
+   teamup-backup ALL=(teamup-primary) NOPASSWD: NOSETENV: /usr/bin/python3 /usr/local/libexec/teamup-backup/capture_backup.py --source /srv/example-teamup/primary.sqlite3 --ledger /srv/example-teamup/primary-reconciliation.jsonl --teamup-server /srv/example-teamup/current/.venv/bin/teamup-server
+   teamup-backup ALL=(teamup-secondary) NOPASSWD: NOSETENV: /usr/bin/python3 /usr/local/libexec/teamup-backup/capture_backup.py --source /srv/example-teamup/secondary.sqlite3 --ledger none
    ```
 
 ### 安装备份接收端
@@ -315,9 +324,70 @@ python3 "$HOME/.local/lib/teamup-backup/restore_backup.py" \
   --destination /path/to/private-restore/teamup.db
 ```
 
+### 备份对账账本（#897）
+
+数据库副本里没有它之后做出的决策。因此，如果 Server 带 [`--reconciliation-ledger`](#在提升上线前对账回滚后仍须保留的安全决策316) 运行，定时备份会为每份数据库副本同时保存一份账本。对于不带账本运行的 Server，一切不变：文件、清单和 SSH 响应都与以前相同。
+
+**一次备份做什么。** 采集命令先生成数据库快照，之后才复制账本；复制时持有账本的共享锁，并且只取完整的行。两者之间做出的决策会在账本副本里，恢复时会应用它。然后，采集命令在其私有临时目录中，用这两份副本对快照运行 `teamup-server reconcile-restore`。这就是恢复测试：由 Server 自己的版本判断两者是否匹配。对正在使用的数据库和账本只读不写。
+
+接收端把账本副本保存为 `<source>.reconciliation.jsonl`，权限为 `0600`，放在 `<source>.sqlite3` 旁边，并核对其 SHA-256。`manifest.json` 中该来源的 `ledger` 条目记录文件名、摘要和大小，这样的清单 `version` 为 2。两个文件在同一个备份目录里，该目录通过一次重命名发布，也作为整体删除。中断的运行不会发布任何内容。
+
+**采集命令如何得知账本。**
+
+1. `sources.json` 中该来源的 `ledger` 设置：账本的绝对路径，或 `"none"`。
+2. 该数据库正在运行的 Server 的参数，从 `/proc` 读取。只考虑属于数据库所有者的进程。
+
+如果两者都有答案，它们必须一致。如果都没有答案，例如 Server 已停止，或者其启动方式无法被采集命令识别，备份源绝不会假定没有账本，而是发送 `unknown`：
+
+- 如果设置了 `teamup_server`，采集命令会用一个空账本对快照运行 `reconcile-restore`。该命令会拒绝已经应用过隐藏房间决策的数据库。此时问题为 `needed`，任务失败。
+- 如果这个测试无法运行，问题为 `untested`，任务同样失败。
+- 否则任务给出警告并成功，清单中保留 `unknown`。没有设置 `teamup_server` 时，含有这类决策的数据库也只会得到这个结果，因为只有 Server 自己的版本才能判断。其他决策（例如停用账号）不会在数据库中留下这样的标记。
+- 如果上一组备份有账本，接收端会改为报告 `not_sent`，任务失败，直到备份源发送账本或设为 `"none"`。
+
+因此，请为每个来源设置 `ledger`。设为 `"none"` 也会消除警告。[示例](#安装备份源命令)中两种写法都有。
+
+`teamup_server` 是已安装版本的命令，用于恢复测试。采集命令不会为此运行其他程序：从 `/proc` 读到的内容只用来得知正在运行的 Server 使用哪个账本。因此，有账本而没有设置 `teamup_server` 时，结果为 `untested`，任务失败。每项设置都会给采集命令增加一个参数，因此该来源的精确 sudo 规则必须以相同的参数、按此顺序结尾：`--timeout-seconds N`、`--ledger PATH`、`--teamup-server PATH`。
+
+**账本失败时。** 数据库副本仍会发布，因为有总比没有好。随后 `pull` 服务会失败，两个检查服务也会失败，直到之后有一组完整的备份。清单和错误信息会指出问题：
+
+| 问题 | 含义 | 处理方法 |
+| --- | --- | --- |
+| `missing` | 账本文件不存在。 | Server 在第一次决策时才创建它。如果是新账本，请以 Server 的用户身份创建一个权限为 `0600` 的空文件。如果账本里曾有决策，请找回那个文件。 |
+| `unreadable` | 数据库所有者无法读取它，它不是普通文件，或者一直被锁住。 | 更正路径或权限。 |
+| `incomplete` | 最后一条记录不完整。副本包含它之前的完整行。 | 此时 Server 会拒绝新的决策。按[下文](#在提升上线前对账回滚后仍须保留的安全决策316)恢复账本。 |
+| `not_copied` | 复制失败，例如备份源的临时目录或接收端的磁盘已满。只要空间足够存放数据库和很小的清单，接收端就会发布数据库。 | 释放空间。 |
+| `differs` | 设置与正在运行的 Server 指向不同的账本，或者两个正在运行的 Server 指向不同的账本。如果正在使用的账本只有一个，副本就是它。 | 更正 `sources.json` 或服务。 |
+| `refused` | `reconcile-restore` 已运行，并指出账本已损坏、属于另一个部署，或缺少数据库中的决策。 | 按下文把两者恢复到私有目录，命令会输出原因。 |
+| `needed` | 不知道 Server 使用哪个账本，而 `reconcile-restore` 不接受该数据库配空账本。 | 为该来源设置 `ledger`。 |
+| `untested` | 恢复测试无法运行或没有得出结论：没有设置 `teamup_server`，命令无法运行或因其他原因失败（例如临时目录已满），或者时间已用完。 | 为该来源设置 `teamup_server`，并确认数据库所有者能运行它。释放临时目录的空间，或同时调高 `timeout_seconds` 和接收端的 SSH 时限。 |
+| `not_sent` | 之前的备份有账本，而备份源现在没有发送。 | 为该来源设置 `ledger`：填写路径；如果已去掉该选项，则填写 `"none"`。 |
+
+备份源的时限同时涵盖快照、传输和恢复测试。如果同一天较新的一组备份账本不完整，而较旧的一组完整，保留策略会留下较旧的一组。
+
+**安装。** 先更新接收端，再更新备份源。旧版接收端会拒绝任何提到账本的响应，先前的备份仍会保留。旧版备份源不发送账本，也无法说明这一点。两端都更新后，执行一次拉取，并确认 `manifest.json` 中有 `ledger` 条目。
+
+**用两者恢复。** 使用同一组备份的两个文件和两个摘要：
+
+```sh
+python3 "$HOME/.local/lib/teamup-backup/restore_backup.py" \
+  --snapshot /path/to/generation/primary.sqlite3 \
+  --sha256 "$SNAPSHOT_SHA256" \
+  --destination /path/to/private-restore/teamup.db \
+  --ledger /path/to/generation/primary.reconciliation.jsonl \
+  --ledger-sha256 "$LEDGER_SHA256" \
+  --ledger-destination /path/to/private-restore/reconciliation.jsonl
+teamup-server reconcile-restore \
+  --db /path/to/private-restore/teamup.db \
+  --ledger /path/to/private-restore/reconciliation.jsonl
+```
+
+`restore_backup.py` 先核对两个摘要，最后才发布数据库，因此恢复出的数据库旁边一定有它的账本。中断的运行可能只留下账本，但绝不会只留下数据库。只有在 `reconcile-restore` 成功后才能启动 Server，并用 `--reconciliation-ledger` 指向恢复出的账本。在 Windows 上，账本与数据库遵守同样的[存储隐私规则](#windows-主机492)：保存的副本和目标目录都必须仅限你的账户访问。
+
+如果正在使用的账本仍然完好，请改用它，因为它更新。只恢复数据库，再用该账本对账。此时命令会提醒你备份中有一份账本。账本副本之后做出的决策会随磁盘丢失，快照之后的数据库写入也是如此。
+
 ### 在提升上线前对账回滚后仍须保留的安全决策（#316）
 
-运行 `teamup-server` 时配置 `--reconciliation-ledger /path/to/reconciliation.jsonl`（存放在 SQLite 数据库文件之外），以便在数据库被备份替换后，仍能保留最精简、不含消息正文的决策记录（私有房间关闭及原始 24 小时到期时间、账号停用、成员关系撤销、邀请核销或撤销以及凭证吊销）。每条记录绑定数据库的 `deployment_id`，带连续序号、SHA-256 校验和并执行 `fsync`。
+运行 `teamup-server` 时配置 `--reconciliation-ledger /path/to/reconciliation.jsonl`（存放在 SQLite 数据库文件之外），以便在数据库被备份替换后，仍能保留最精简、不含消息正文的决策记录（私有房间关闭及原始 24 小时到期时间、账号停用、成员关系撤销以及邀请核销或撤销）。每条记录绑定数据库的 `deployment_id`，带连续序号、SHA-256 校验和并执行 `fsync`。
 
 请把账本存放在支持可靠文件锁的可信本地文件系统中，并使用普通文件。共享账本的所有进程必须属于同一部署，并遵守相同的加锁协议。升级、恢复、提升上线或替换文件前，请停止所有写入进程。文件打开期间禁止轮换账本。不支持网络共享或绕过文件锁的写入方式。
 
@@ -327,7 +397,7 @@ python3 "$HOME/.local/lib/teamup-backup/restore_backup.py" \
 
 追加时须提供支持的决策类型、字符串时间戳和 JSON 对象。各层键名都必须是字符串，所有值经 JSON 编解码后必须保持不变，数字必须为有限值。输入无效时，写入记录前会报验证错误。写入端在追加前会验证实际写入的序列化记录，并返回解析后的快照。
 
-每条记录都必须以换行符结尾。若一次写入的字节数不足，写入进程会在持锁期间继续写完。写入或同步错误会导致操作失败。同步失败时，完整记录仍可能保留，因此重试前请停止写入并验证账本。若存在残缺或缺少末尾换行符的记录，系统将阻止继续追加和提升上线。请使用经验证的完整账本恢复，确保保留所有已有的安全决策。
+每条记录都必须以换行符结尾。若一次写入的字节数不足，写入进程会在持锁期间继续写完。写入或同步错误（例如磁盘已满）会导致操作失败，写入进程会在释放锁之前把账本截回原来的长度，因此可以重试该决策。如果截回也失败，或者文件末尾不是本次追加写入的内容，错误信息会同时说明两个问题：请停止写入并验证账本，然后再重试。进程在追加期间被强制终止时，仍可能留下残缺记录。若存在残缺或缺少末尾换行符的记录，系统将阻止继续追加和提升上线。请使用经验证的完整账本恢复，确保保留所有已有的安全决策。
 
 在 macOS arm64 和 Python 3.13.13 环境中，#401 回归测试已通过，覆盖并发写入、读取等待、部分写入、同步失败和残缺记录的恢复处理。尚未在原生 Windows 环境中验证。在已同步依赖的仓库中运行以下命令可复现测试。
 
@@ -343,11 +413,73 @@ teamup-server reconcile-restore \
   --ledger /path/to/reconciliation.jsonl
 ```
 
-如果账本缺失、不可读、损坏、在某个条目中间被截断，或与目标 `deployment_id` 不匹配，对账命令会返回非零退出码并阻止提升。如果账本恰好在某个条目的结尾处被截短，或者被清空，它仍然能通过校验，丢失的条目不会被重放。命令在两种情况下会发现问题：对它接受的每一份空账本，它都会发出警告；如果账本缺少数据库已经应用的某条[隐藏房间决定](#隐藏房间需要对账账本795)，或者账本为空而数据库里还有未清除的隐藏房间，它会拒绝。其他被截短的账本不会被发现。校验通过后，对账会幂等地重放快照之后的全部决策、保持私有房间原始到期时间、清理已到期私有房间、拒绝已停用账号/已撤销成员关系和邀请、轮换同步代数、失效旧命令回执，并写入持久化对账证明。
+如果账本缺失、不可读、损坏、在某个条目中间被截断，或与目标 `deployment_id` 不匹配，对账命令会返回非零退出码并阻止提升。如果[清理已到期私有房间所需](room-archive.md#purge-in-bounded-batches-824)的索引缺失且无法创建，或者不正确（例如是部分索引或建在别的列上），同样会阻止提升；此时命令不会应用任何决定。如果账本恰好在某个条目的结尾处被截短，或者被清空，它仍然能通过校验，丢失的条目不会被重放。命令在两种情况下会发现问题：对它接受的每一份空账本，它都会发出警告；如果账本缺少数据库已经应用的某条[隐藏房间决定](#隐藏房间需要对账账本795)，或者账本为空而数据库里还有未清除的隐藏房间，它会拒绝。其他被截短的账本不会被发现。校验通过后，对账会幂等地重放快照之后的全部决策、保持私有房间原始到期时间、清理已到期私有房间、拒绝已停用账号/已撤销成员关系和邀请、轮换同步代数、失效旧命令回执，并写入持久化对账证明。
 
 如果快照中的房间仍为公开状态，但已校验的账本记录了同一房间转为私有后关闭的事件，恢复时以账本为准。对账会恢复私有状态、原始关闭时间和生产副本到期时间，关闭通知也使用原始到期时间。重复对账不会重新开放房间或延长保留期。 每个私有房间独立记录关闭事件。对允许恢复的房间，账本还会记录关闭时的受信账号 ID。如果旧账本没有这些 ID，而快照中的房间仍处于活动状态，对账后房间将保持关闭，且无法重新激活。
 
+#### 恢复时会重放哪些移除
+
+一条 `membership_revoked` 只终止其 `membership_id` 所指的那一次成员关系。成员重新加入后会得到新的成员关系和新的 ID，旧条目与它无关（#825）。对每条记录，恢复会查看快照中该房间、该成员当前的成员关系：
+
+| 快照中的情况 | 恢复的处理 |
+|---|---|
+| 没有成员关系 | 不做任何事。备份之后的加入不会恢复。 |
+| 正是条目所指的成员关系 | 终止它。账本先于数据库写入，因此事务失败后留下的条目也会这样处理。 |
+| 另一次成员关系，且能证明条目更早 | 保留。该成员在备份之前已经重新加入。 |
+| 另一次成员关系，且它有自己的条目 | 由它自己的条目决定。 |
+| 另一次成员关系，但没有上述证明 | 终止它，并报告该成员。这次移除可能晚于备份。 |
+
+只有账本和快照为同一个行为写下的相同值，才能证明条目更早：
+
+- **移除本身。** 房间日志中的 `member_left` 具有相同的 `membership_id`，且其 `at` 与条目的 `revoked_at` 完全相等。一次移除只读取一次时钟，并把该值写入两处。
+- **之后的准入。** 该成员接受了进入此房间的邀请，账本以相同的邀请 ID 和时间记录了这次接受，它在账本中位于移除之后，并且邀请是在移除之后签发的。
+- **更早的一次对账。** 快照按摘要记录了它已经与此账本对账到该条目或其后的条目。
+
+除此之外都不算证明。尤其是，快照知道同一成员关系曾经结束，并不能证明什么：如果其间曾用更旧的备份提供服务，条目可能来自那一段历史，此时移除必须生效。移除与接受邀请的先后来自账本，从不来自时钟。只有“邀请是否在移除之后签发”取自时钟。如果在接受邀请与移除之间时钟被调回，之后又未经对账就用接受邀请之前的备份提供服务，该成员可以再次接受同一份邀请。此时邀请看起来晚于移除，成员会被保留且不会被报告。该成员确实是在移除之后重新加入的，但用的是移除之前签发的邀请。
+
+即使时钟精度较低，相等的时间也不会造成误判。一次成员关系在一个数据库中只结束一次。具有相同成员关系 ID 的第二个条目，要么是提交失败后重试的同一决定，要么来自该数据库的另一份备份，而那中间必然经过一次恢复和一次 Server 启动。只有把时钟调回到完全相同的微秒，两者才可能相等。
+
+以下情况缺少证明，该成员会被移除并报告：
+
+- 成员没有通过有记录的邀请重新加入（公开房间和隐藏房间通常如此），并且移除由此规则之前的版本写入：那些版本读取两次时钟，两处时间因此不同。账本格式没有变化，只是房间日志的 `at` 现在采用相同的值。
+- 同样的重新加入方式，而房间日志此后已被清理。
+- 移除在提交失败后重试过，之后成员不经邀请重新加入。失败的那次在数据库中没有留下痕迹。
+- Server 曾有一段时间没有带 `--reconciliation-ledger` 运行，或者曾未经对账就用备份提供服务。
+
+输出会在 `members_to_check` 中列出这些成员：
+
+```json
+"members_to_check": [{"room_id": "…", "member_id": "…"}]
+```
+
+这些成员已从恢复后的房间中移除。请逐个核对，并重新邀请应当留在房间里的成员；公开房间也可由成员自行加入。该列表只输出一次：再次运行时已没有可移除的成员；无论再次运行，还是从此数据库之后的备份恢复，都不会再次移除重新受邀加入的成员。
+
+停用的账号和已终结的邀请不需要这样的规则。已停用账号的名称和 ID 不会再次使用，新邀请也有新的 ID。
+
 备份和恢复命令在 TeamUp Server 和 Client 之外运行，独立于应用版本部署。
+
+### 恢复会撤销哪些操作（#821）
+
+账本并不记录所有终止访问权限的决定。从较早的备份恢复时，即使账本完整，下列操作也会失效。请在 Server 重新启动前，查明其中哪些发生在备份之后，并重新执行。
+
+| 恢复后失效的操作 | 如何重做 |
+|---|---|
+| 修改或重置密码。旧密码重新可用；因改密而终止的会话在到期前也重新可用。 | 在 Server 启动前运行 `teamup-server accounts --db PATH reset-password USERNAME`。 |
+| 撤销授权：控制台、账号管理、Server 更新、维护、日志或聊天记录。 | 在 Server 启动前运行对应的 `accounts` 命令，例如 `revoke-console USERNAME`。 |
+| 释放绑定或接管绑定。先前会话的令牌重新可用。 | 再次释放或接管绑定。 |
+| 停用成员身份（retire）。该成员及其令牌重新有效。 | 再次停用该成员身份。 |
+| 将房间改为私有。房间恢复为公开，任何人都可以加入。已关闭的私有房间不受影响，因为账本记录了关闭操作。 | 再次将房间改为私有。 |
+| 将账号移出房间的受信任账号。该账号重新受信任。将账号移出隐藏房间的列表则有记录。 | 再次移除该账号。 |
+
+后四项需要 Server 处于运行状态。请先完成这些操作，再让其他人恢复使用。
+
+**离线停用账号。** 通过管理控制台停用账号时，账本会留下记录。本地命令只有在指定 Server 所用的账本时才会记录：
+
+```sh
+teamup-server accounts --db /path/to/teamup.db --ledger /path/to/reconciliation.jsonl disable USERNAME
+```
+
+请以 Server 的运行用户执行。该命令与 Server 一样，先写账本，再写数据库。账本文件必须已经存在。未指定 `--ledger` 时，如果数据库表明该部署使用账本（其中有隐藏房间的决定，或曾在恢复后对账），命令会拒绝执行。其他情况下命令无法判断，因此会停用账号并输出警告。以这种方式停用的账号没有账本记录，从较早的备份恢复后会重新启用。请加上 `--ledger` 再次运行命令来补写记录。以前停用的账号也可以这样补写；已停用且已有记录的账号，命令不会重复写入。其他 `accounts` 命令都不会写入账本，因此会拒绝 `--ledger`。
 
 ### 隐藏房间需要对账账本（#795）
 
@@ -357,13 +489,13 @@ teamup-server reconcile-restore \
 
   1. 在账本关闭时（即不带 `--reconciliation-ledger`）安装提供隐藏房间的版本。如果 Server 已经在使用该选项，请保留它，并通知所有人在更新被接受之前不要创建隐藏房间：更新仍在验证时用户已经可以工作，此时创建隐藏房间会使回滚以 `rollback_failed` 结束。
   2. 确认 Server 正常运行，大家可以工作。在第一个隐藏房间出现之前仍然可以退回：把升级前的备份与旧版本一起恢复。
-  3. 如果还没有账本，请以 Server 的运行用户创建一个空文件：`( set -o noclobber; umask 077; : > /path/to/reconciliation.jsonl )`。该文件只有这个用户可以访问（权限 0600）。如果文件已经存在，命令会失败，这是正确的：它绝不会清空已有的账本。Server 本身不需要预先存在的文件，它会在做出第一个决定时创建；但在启用该选项后的第一次更新之前，[更新程序](server-update-worker.md)需要这个文件，因为它不会把缺失的账本当作空账本。然后用 `--reconciliation-ledger /path/to/reconciliation.jsonl` 启动 Server。
+  3. 如果还没有账本，请以 Server 的运行用户创建一个空文件，并把 `server_user` 换成该用户的名称：`sudo -u server_user sh -c 'set -o noclobber; umask 077; : > /path/to/reconciliation.jsonl'`。如果直接以 root 执行而不带 `sudo -u`，文件会属于 root。该文件只有这个用户可以访问（权限 0600）。如果文件已经存在，命令会失败，这是正确的：它绝不会清空已有的账本。Server 本身不需要预先存在的文件，它会在做出第一个决定时创建；但在启用该选项后的第一次更新之前，[更新程序](server-update-worker.md)需要这个文件，因为它不会把缺失的账本当作空账本。然后用 `--reconciliation-ledger /path/to/reconciliation.jsonl` 启动 Server。
   4. 创建第一个隐藏房间。
 
   **完成第 4 步之后，就无法再退回更早的版本，手工操作也不行。** 请改为升级到更新的版本。删除该房间不会改变这一点；换成空账本也不行，因为旧账本里的所有决定都会丢失。
 - **较早的版本拒绝账本时。** 不要编辑、截短或替换账本。目前支持的做法取决于当时的情况：
   - **您手动启动了较早的版本，** 没有未完成的更新，而且数据库仍是较新版本所使用的那个：用写入该账本的版本或更新的版本启动 Server，并使用这个数据库和同一份账本。
-  - **更新以 `rollback_failed` 结束，** 例如因为更新期间创建了隐藏房间。[手动恢复](server-update-worker.md#recover-by-hand-after-rollback_failed)只能退回之前的版本，而那个版本会拒绝这份账本。从这种状态向前进入较新的版本，目前还没有受支持的步骤：保护文件 `recovery.pending`、`current` 链接和更新程序的任务仍然属于那次失败的更新。请让 Server 和更新程序保持停止，并原样保留账本、线上文件和整个任务目录。正因如此，在更新被接受之前不能创建隐藏房间。
+  - **更新以 `rollback_failed` 结束，** 例如因为更新期间创建了隐藏房间。[手动恢复](server-update-worker.md#recover-by-hand-after-rollback_failed)只能退回之前的版本，而那个版本会拒绝这份账本。从这种状态向前进入较新的版本，目前还没有受支持的步骤：保护文件 `recovery.pending`（如果存在）、`current` 链接和更新程序的任务仍然属于那次失败的更新。请让 Server 和更新程序保持停止，并原样保留账本、线上文件和整个任务目录。正因如此，在更新被接受之前不能创建隐藏房间。
 - **带账本运行 Server。** 只有用 `--reconciliation-ledger /path/to/reconciliation.jsonl` 启动的 Server 才提供隐藏房间。不带该选项时，Server 不声明此功能，也拒绝创建隐藏房间；其他行为不变。
 - **有了隐藏房间后保留该选项。** 如果已有隐藏房间的 Server 启动时没有带上账本，这些房间仍然隐藏、仍可读取，但授予、撤销、把成员移出隐藏房间、在隐藏房间下创建房间、恢复已关闭的隐藏房间，以及向隐藏的根房间的信任池添加账号，都会被拒绝，错误为 `conflict`，原因为 `reconciliation_ledger_required`。重新用 `--reconciliation-ledger` 启动 Server 即可。
 - **恢复。** `teamup-server reconcile-restore` 始终需要 `--ledger`；对含有隐藏房间的数据库，没有任何办法绕过它。不带账本的对账会被拒绝，并且不会改动恢复出的数据库：

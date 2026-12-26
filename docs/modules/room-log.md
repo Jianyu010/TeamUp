@@ -12,7 +12,7 @@ Collaboration owns the `room_log` table and is its only writer. Each entry is wr
 | --- | --- |
 | `log_id` | Positive integer, strictly increasing across the Server. It is assigned inside the writing transaction, and Collaboration's SQLite write transactions are serialized, so `log_id` order equals commit order and a reader paging with `after` cannot skip an entry that commits later |
 | `room_id` | The room |
-| `at` | Server UTC time in RFC 3339 form |
+| `at` | Server UTC time in RFC 3339 form. For a `member_left` entry whose removal is also written to the reconciliation ledger, it is exactly the ledger's `revoked_at` ([why](server-backup.md#which-removals-a-restore-replays)) |
 | `kind` | One of the kinds below |
 | `actor_member_id` | Member that caused the change, or null for TeamUp |
 | `subject_member_id` | Member the entry is about, or null |

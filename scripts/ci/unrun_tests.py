@@ -7,7 +7,8 @@ some workflow step passes to ``pytest``, in a job that does not deselect every t
 marker. A Node test file (``*.test.cjs``, ``*.test.mjs``, ``*.test.js``) must be at or below
 a path given to a ``node --test`` command, directly or in a variable the step fills. A file no
 job runs must be under an entry of ``manual_tests`` in ``.github/ci/policy.json``, which maps
-a path to the reason and the command that runs it by hand. An entry whose reason lacks that
+a path to the reason and the command that runs it by hand. ``scripts.ci.deselected_tests``
+does the same for single tests, which are listed there by node ID. An entry whose reason lacks that
 command, one that matches no test file, and one with a file that a job does run are errors.
 So is a file named like a test that no job would collect: one outside ``tests/``, or one with
 another runner's naming. So is a command the check cannot read: it does not guess.
@@ -38,8 +39,7 @@ PATTERNS = {
 }
 # Names another runner would collect and the Node steps do not.
 STRAY = (
-    "*.spec.js", "*.spec.cjs", "*.spec.mjs", "*.spec.ts", "*.spec.tsx",
-    "*.test.ts", "*.test.tsx", "*.test.jsx",
+    "*.spec.*", "*.test.ts", "*.test.tsx", "*.test.jsx",
 )
 # tests/scenarios/conftest.py collects a suite only when TEAMUP_SCENARIOS names it.
 SCENARIOS = "tests/scenarios"
@@ -56,6 +56,12 @@ INERT = ("echo", "ls", "cat", "test", "[", ":")
 _ON = re.compile(r"""^['"]?on['"]?:.*?(?=^\S)""", re.MULTILINE | re.DOTALL)
 _JOB = re.compile(r"^  (?=[\w-]+:\s*$)", re.MULTILINE)
 _STEP = re.compile(r"^\s*- (?=[\w-]+:)", re.MULTILINE)
+# A key whose value is a block: the blanks and dashes before it, and the block's kind.
+_BLOCK = re.compile(r"((?:\s|- )*)[^\s-].*?:\s+([|>])([-+\d]*)\s*")
+# A block without any of these runs no test file and sets no option of a later pytest.
+_TESTS = re.compile(r"pytest|PYTEST_ADDOPTS|--test|tests/")
+# Stands around the reason a script cannot be read, inside that script; no workflow has it.
+_DOUBT = "\0"
 _NEVER = re.compile(r"^\s*if:\s*(?:\$\{\{\s*)?false(?:\s*\}\})?\s*$", re.MULTILINE)
 # A tests/ path with a directory below tests/, as a whole argument.
 _PATH = re.compile(r"tests(?:/[\w.*?\[\]-]+)+")
@@ -133,11 +139,17 @@ class Run:
         ignored: list[tuple[bool, str]] | None = None,
         deselected: set[str] | None = None,
         suites: set[str] | None = None,
+        selection: list[str] | None = None,
+        excluding: bool = False,
     ):
         self.kind, self.paths = kind, paths
         self.ignored = ignored or []
         self.deselected = deselected or set()
         self.suites = suites or set()
+        # The -k and --deselect arguments, which only scripts.ci.deselected_tests applies.
+        self.selection = selection or []
+        # Whether the command loads the plugin that deselects the listed Windows exclusions.
+        self.excluding = excluding
 
     def covers(self, file: str, marks: set[str] | frozenset[str] = frozenset()) -> bool:
         """Whether the step runs ``file``, whose every test carries ``marks``."""
@@ -171,7 +183,7 @@ def _shell(script: str, split: bool = True) -> list[str]:
             if char == quote:
                 quote = ""
         elif char == "\\" and after:
-            now.append(" " if after == "\n" else char + after)
+            now.append("" if after == "\n" else char + after)
             at += 2
             continue
         elif char in "'\"":
@@ -297,6 +309,8 @@ def _pytest(arguments: list[str], suites: set[str]) -> Run | None:
     """The run that pytest arguments describe, or None when they run nothing."""
     paths: list[str] = []
     ignored: list[tuple[bool, str]] = []
+    selection: list[str] = []
+    excluding = False
     expression, at = "", 0
 
     def value(always: bool) -> str:
@@ -321,6 +335,8 @@ def _pytest(arguments: list[str], suites: set[str]) -> Run | None:
                 continue
             if not given:
                 text = value(name in ("--ignore", "--ignore-glob"))
+            if name == "--deselect":
+                selection.append(f"--deselect={text}")
             if name in ("--ignore", "--ignore-glob"):
                 # pytest normalises the value; the check compares it as written, so a
                 # value that normalising would change is refused, not guessed at.
@@ -339,11 +355,15 @@ def _pytest(arguments: list[str], suites: set[str]) -> Run | None:
             text = word[2:] or value(word in ("-m", "-k", "-p", "-o", "-c", "-W", "-n", "-r"))
             if word[:2] == "-m":
                 expression = text
+            elif word[:2] == "-k":
+                selection += ["-k", text]
+            elif word[:2] == "-p" and text == "scripts.ci.windows_pytest":
+                excluding = True
         else:
             path = _path(word)
             if path:
                 paths.append(path)
-    return Run(PYTHON, paths, ignored, _deselected(expression), suites)
+    return Run(PYTHON, paths, ignored, _deselected(expression), suites, selection, excluding)
 
 
 def _node(arguments: list[str], text: str) -> Run:
@@ -424,7 +444,9 @@ def _step(step: str) -> tuple[str | None, list[str]]:
             ),
             len(body),
         )
-        script = (" " if inline.startswith(">") else "\n").join(body[:end])
+        # YAML takes the block's indentation away before the shell sees the script.
+        lines_of_it = [item[indent:] for item in body[:end]]
+        script = (" " if inline.startswith(">") else "\n").join(lines_of_it)
         return script, lines[:number] + body[end:]
     return None, lines
 
@@ -439,6 +461,8 @@ def _literal(words: list[str], command: str) -> None:
 
 def _commands(script: str, suites: set[str], addopts: list[str]) -> list[Run]:
     """The test runs in one step's script."""
+    if _DOUBT in script:
+        raise Unreadable(script.split(_DOUBT)[1])
     text = _shell(script, split=False)[0]
     if _HEREDOC.search(text) and _RUNNER.search(text):
         raise Unreadable(
@@ -497,10 +521,11 @@ def _escaped(text: str, at: int) -> bool:
     return (len(before) - len(before.rstrip("\\"))) % 2 == 1
 
 
-def _bare(line: str) -> str:
+def _bare(line: str, script: bool = True) -> str:
     """A line without the comment that follows ``#`` at its start or after a blank.
 
-    A blank with a backslash before it is part of a word, as in the shell, and so is the ``#``.
+    In a ``script``, a blank with a backslash before it is part of a word, and so is the
+    ``#``. In a YAML value outside quotes the backslash is a plain character.
     """
     quote, at = "", 0
     while at < len(line):
@@ -510,21 +535,95 @@ def _bare(line: str) -> str:
                 at += 1
             elif char == quote:
                 quote = ""
+        elif char == "\\":
+            at += 1  # What follows starts neither a quote nor a comment.
         elif char in "'\"":
             quote = char
-        elif char == "#" and (at == 0 or line[at - 1] in " \t") and not _escaped(line, at - 1):
+        elif (
+            char == "#"
+            and (at == 0 or line[at - 1] in " \t")
+            and not (script and _escaped(line, at - 1))
+        ):
             return line[:at].rstrip()
         at += 1
     return line
 
 
+def _doubt(script: list[tuple[int, str]], folded: bool, digits: str) -> str:
+    """Why the line breaks of a script block cannot be read, or an empty string.
+
+    ``script`` has the numbers and the lines of the block as they stand in the workflow.
+    """
+    lines = [(number, line) for number, line in script if line.strip()]
+    whole = "".join(line.strip() for _, line in lines)
+    if not (_TESTS.search(re.sub(r"[\\'\"]", "", whole))):
+        return ""
+    first = lines[0][1]
+    if digits:
+        return f"line {script[0][0] - 1}: a block with an indentation number; leave the number out"
+    indent = len(first) - len(first.lstrip())
+    before = ""
+    for number, line in script[script.index(lines[0]) : script.index(lines[-1]) + 1]:
+        text = line[indent:]
+        if folded and (not text.strip() or text[0].isspace()):
+            return (
+                f"line {number}: an empty or deeper line in a folded block ends a command; "
+                "write the script as `run: |`"
+            )
+        # The shell reads the "#" as part of the word that the backslash continues.
+        word = before[:-1]
+        if (
+            text.startswith("#") and _escaped(before, len(before))
+            and (folded or not word or not word[-1].isspace())
+        ):
+            return f"line {number}: a `#` that continues the word of the line above"
+        before = _bare(text)
+    return ""
+
+
 def _uncommented(workflow: str) -> str:
     """The workflow without its comments, outside quotes that open and close on one line.
 
-    One rule for YAML keys and shell lines: a line that was only a comment is dropped.
+    A line that was only a comment is dropped, but in a block (``|``, ``>``) it stays as an
+    empty line, because it ends a command that the line above continues. A folded block
+    (``>``) is one line to the shell, so a comment hides the rest of it. A script whose line
+    breaks this would misread gets the reason in its first line, where
+    ``_commands`` finds it; in a value that is no script nothing looks for one.
     """
-    lines = ((line, _bare(line)) for line in workflow.splitlines())
-    return "\n".join(bare for line, bare in lines if bare.strip() or not line.strip())
+    done: list[str] = []
+    column, folded, hidden = -1, False, False  # The open block's key, and its state.
+    script: list[tuple[int, str]] = []  # The open block's lines, as they stand.
+    start, digits = 0, ""
+
+    def close() -> None:
+        doubt = _doubt(script, folded, digits)
+        if doubt:
+            first = next(at for at in range(len(script)) if script[at][1].strip())
+            line = script[first][1]
+            blanks = line[: len(line) - len(line.lstrip())]
+            done[start + first] = blanks + _DOUBT + doubt + _DOUBT
+        script.clear()
+
+    for number, line in enumerate(workflow.splitlines(), 1):
+        if column >= 0 and line.strip() and len(line) - len(line.lstrip()) <= column:
+            close()
+            column = -1
+        if column >= 0:
+            bare = "" if hidden else _bare(line)
+            hidden = hidden or (folded and bare != line)
+            script.append((number, line))
+            done.append(bare)
+            continue
+        bare = _bare(line, script=False)
+        if bare.strip() or not line.strip():
+            done.append(bare)
+        opened = _BLOCK.fullmatch(bare)
+        if opened:
+            blanks, kind, options = opened.groups()
+            column, folded, hidden = len(blanks), kind == ">", False
+            start, digits = len(done), options.strip("+-")
+    close()
+    return "\n".join(done)
 
 
 def scan(workflow: str) -> tuple[list[Run], list[str]]:
@@ -735,21 +834,27 @@ def misnamed(root: Path) -> list[str]:
     return issues
 
 
+def workflow_runs(root: Path, policy: dict[str, Any]) -> tuple[list[Run], list[str]]:
+    """The test runs of every workflow that starts without a person, and what was unreadable."""
+    found: list[Run] = []
+    errors: list[str] = []
+    folder = root / ".github/workflows"
+    for workflow in sorted([*folder.glob("*.yml"), *folder.glob("*.yaml")]):
+        text = workflow.read_text(encoding="utf-8")
+        if scheduled(text, workflow.stem, policy.get("cadence")):
+            readable, unreadable = scan(text)
+            found += readable
+            errors += [workflow.name + error for error in unreadable]
+    return found, errors
+
+
 def problems(root: Path = ROOT, policy: Path | None = None) -> list[str]:
     """One line for each test file no job runs and each wrong ``manual_tests`` entry."""
     data = json.loads((policy or root / POLICY).read_text(encoding="utf-8"))
     manual: Any = data.get("manual_tests", {})
     if not isinstance(manual, dict):
         return ["manual_tests must map a path under tests/ to the reason no job runs it"]
-    found: list[Run] = []
-    errors: list[str] = []
-    folder = root / ".github/workflows"
-    for workflow in sorted([*folder.glob("*.yml"), *folder.glob("*.yaml")]):
-        text = workflow.read_text(encoding="utf-8")
-        if scheduled(text, workflow.stem, data.get("cadence")):
-            readable, unreadable = scan(text)
-            found += readable
-            errors += [workflow.name + error for error in unreadable]
+    found, errors = workflow_runs(root, data)
     files = test_files(root)
     marks: dict[str, set[str]] = {}
     for file, kind in files.items():
@@ -770,7 +875,9 @@ def problems(root: Path = ROOT, policy: Path | None = None) -> list[str]:
     }
     issues = []
     for entry, reason in sorted(manual.items()):
-        listed = {file for file in files if _under(file, entry)}
+        # Whether a job runs a single node is for scripts.ci.deselected_tests to say.
+        path, _, node = entry.partition("::")
+        listed = {file for file in files if (file == path if node else _under(file, path))}
         if not (isinstance(reason, str) and _HOW.search(reason)):
             issues.append(
                 f"manual_tests entry {entry} needs a reason that gives, in backticks, "
@@ -778,7 +885,7 @@ def problems(root: Path = ROOT, policy: Path | None = None) -> list[str]:
             )
         if not listed:
             issues.append(f"manual_tests entry {entry} matches no test file; remove it")
-        elif listed & run_files:
+        elif not node and listed & run_files:
             issues.append(
                 f"manual_tests entry {entry} lists files a job runs; narrow or remove it: "
                 + ", ".join(sorted(listed & run_files))

@@ -271,6 +271,9 @@ jobs:
           test -n "$found" || { echo "no JavaScript tests found" >&2; exit 1; }
           mapfile -t files <<< "$found"
           node --test "${files[@]}"
+      - name: No test that every job deselects goes unlisted
+        if: ${{ !cancelled() }}
+        run: uv run --no-sync python -m scripts.ci.deselected_tests
       - name: Keep outcomes
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
@@ -681,7 +684,7 @@ jobs:
           uv run --no-sync python -m pytest -v -rfEs --continue-on-collection-errors -o faulthandler_timeout=300 \
             --junitxml=results/windows-unit.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes -p scripts.ci.windows_pytest --outcomes-file=results/windows-unit.jsonl \
             tests/scripts/ci \
-            tests/scripts/ops/test_check_windows_migration.py tests/scripts/ops/test_restore_backup.py tests/scripts/ops/test_snapshot_sqlite.py 2>&1 | tee results/windows-unit.log
+            tests/scripts/ops/test_check_windows_migration.py tests/scripts/ops/test_dispatch_backup.py tests/scripts/ops/test_restore_backup.py tests/scripts/ops/test_restore_ledger.py tests/scripts/ops/test_snapshot_sqlite.py 2>&1 | tee results/windows-unit.log
       - name: Run the listed exclusions (their results never fail the job)
         if: ${{ !cancelled() }}
         timeout-minutes: 5
@@ -689,7 +692,7 @@ jobs:
           set -o pipefail
           uv run --no-sync python -m scripts.ci.windows_pytest run-excluded \
             --out results/windows-unit.excluded.jsonl tests/scripts/ci \
-            tests/scripts/ops/test_check_windows_migration.py tests/scripts/ops/test_restore_backup.py tests/scripts/ops/test_snapshot_sqlite.py 2>&1 | tee results/windows-unit.excluded.log
+            tests/scripts/ops/test_check_windows_migration.py tests/scripts/ops/test_dispatch_backup.py tests/scripts/ops/test_restore_backup.py tests/scripts/ops/test_restore_ledger.py tests/scripts/ops/test_snapshot_sqlite.py 2>&1 | tee results/windows-unit.excluded.log
       - name: Keep logs and JUnit
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
@@ -1051,8 +1054,8 @@ jobs:
           tests/client/shared/src/teamup_client/console
           tests/client/shared/harnesses
           tests/client/windows/native-desktop
-          tests/client/windows-wsl/desktop/console-protocol.test.cjs
-          tests/client/windows-wsl/desktop/install-win.test.cjs
+          tests/client/windows/desktop
+          tests/client/windows-wsl/desktop
       - name: Keep JavaScript results
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4

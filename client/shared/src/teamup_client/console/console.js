@@ -88,6 +88,7 @@ let connectionUnsupported = false;
 let changingConnection = false;
 let connectionRevision = 0;
 let authorityEpoch = 0;
+let deniedRoomReads = 0;  // The part of authorityEpoch that only says that a room read was refused.
 const roomDenials = new RoomDenials();
 let currentAuthority = null;
 let lastAuthorizedAt = null;
@@ -113,7 +114,9 @@ function node(tag, text, className) {
 
 async function read(path, params, action) {
   if (action && readOnly() && path !== "/api/login") return {state: "unavailable"};
-  const epoch = authorityEpoch;
+  // A refused room read says nothing about a write whose answer holds no room content.
+  const authority = () => action?.outlivesRoomDenial ? authorityEpoch - deniedRoomReads : authorityEpoch;
+  const epoch = authority();
   const scope = action ? null : roomReadScope(path, params);
   const generation = roomViewGeneration;
   const scopedRoom = !action && warmRooms() && roomPaneRoutes.has(path);
@@ -145,7 +148,7 @@ async function read(path, params, action) {
     // The Client ended this sign-in. Let Workspace clear every protected view now.
     scheduleWorkspacePoll(0);
   }
-  const changedAuthority = epoch !== authorityEpoch;
+  const changedAuthority = epoch !== authority();
   const denied = response.ok && (lostRoomStates.has(result.state) || result.state === "board_ack_required");
   const deniedRoom = denied && generation === roomViewGeneration && scope !== null
     && scope === roomReadScope(path, params);
@@ -1574,6 +1577,7 @@ function roomReadScope(path, params) {
 
 function clearDeniedRoom(path, stateCode, changedAuthority) {
   authorityEpoch++;
+  deniedRoomReads++;
   if (path === "/api/tasks") {
     if (changedAuthority) tasks.reset();
     return;

@@ -1,9 +1,12 @@
 """File-level concurrency, durability and recovery for the deployment ledger."""
 
 import errno
+import json
 import multiprocessing
 import os
 import stat
+import subprocess
+import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
@@ -13,6 +16,8 @@ from teamup_core.reconciliation_ledger import (
     ReconciliationLedgerError,
     load_and_verify_ledger,
 )
+
+from tests._env import PROCESS_START_TIMEOUT, minimal_env
 
 
 def append(writer, number):
@@ -119,14 +124,8 @@ def test_failed_write_never_advances_cached_state(tmp_path, monkeypatch, partial
         patch.setattr(os, "write", fail)
         with pytest.raises(OSError):
             append(writer, 1)
-    if partial:
-        with pytest.raises(ReconciliationLedgerError):
-            ReconciliationLedger(path, "pilot")
-        with pytest.raises(ReconciliationLedgerError):
-            append(writer, 2)
-        assert path.stat().st_size == 5
-    else:
-        assert append(writer, 2).seq == 1
+    assert path.read_bytes() == b""
+    assert append(writer, 2).seq == 1
 
 
 @pytest.mark.parametrize("directory", [False, True] if os.name == "posix" else [False])
@@ -254,3 +253,230 @@ def test_existing_ledger_requires_directory_sync_on_first_append(tmp_path, monke
     assert append(writer, 2).seq == 2
     monkeypatch.setattr(os, "fsync", fault)
     assert append(writer, 3).seq == 3
+
+
+def fail_append(patch, point, error, *, undo=None):
+    """Make the next append fail at ``point``, and with ``undo`` what takes it back too."""
+    write, sync = os.write, os.fsync
+    written = []
+
+    def faulty_write(fd, data):
+        if point == "nothing written" or (point == "partial" and written):
+            raise error
+        if point == "no progress" and written:
+            return 0
+        written.append(True)
+        return write(fd, data if point == "fsync" else data[:40])
+
+    def faulty_sync(fd):
+        if written and written.pop():
+            raise error
+        sync(fd)
+
+    patch.setattr(os, "write", faulty_write)
+    if point == "fsync":
+        patch.setattr(os, "fsync", faulty_sync)
+    if undo is not None:
+        def faulty_truncate(_fd, _size):
+            raise undo
+        patch.setattr(os, "ftruncate", faulty_truncate)
+
+
+@pytest.mark.parametrize("kept", [0, 2])
+@pytest.mark.parametrize("error", [OSError(errno.ENOSPC, "disk full"), KeyboardInterrupt("stop")])
+@pytest.mark.parametrize("point", ["nothing written", "partial", "no progress", "fsync"])
+def test_a_failed_append_leaves_the_ledger_as_it_was(tmp_path, monkeypatch, kept, error, point):
+    path = tmp_path / "ledger"
+    writer = ReconciliationLedger(path, "pilot")
+    for number in range(kept):
+        append(writer, number)
+    before = path.read_bytes() if kept else b""
+    with monkeypatch.context() as patch:
+        fail_append(patch, point, error)
+        with pytest.raises((OSError, KeyboardInterrupt)) as raised:
+            append(writer, 7)
+    if point == "no progress":
+        assert "made no progress" in str(raised.value)
+    else:
+        assert raised.value is error
+    assert path.read_bytes() == before
+    assert ReconciliationLedger(path, "pilot").path == path
+    entry = append(writer, 8)
+    assert entry.seq == kept + 1
+    assert read(path)[kept:] == [entry]
+
+
+@pytest.mark.parametrize(("error", "undo"), [
+    (OSError(errno.ENOSPC, "disk full"), OSError(errno.EIO, "cannot cut")),
+    (KeyboardInterrupt("disk full"), OSError(errno.EIO, "cannot cut")),
+    (OSError(errno.ENOSPC, "disk full"), KeyboardInterrupt("cannot cut")),
+], ids=["errors", "interrupt", "interrupt while undoing"])
+def test_a_line_that_cannot_be_taken_back_is_reported_and_blocks(
+    tmp_path, monkeypatch, error, undo
+):
+    path = tmp_path / "ledger"
+    writer = ReconciliationLedger(path, "pilot")
+    append(writer, 1)
+    before = path.read_bytes()
+    with monkeypatch.context() as patch:
+        fail_append(patch, "partial", error, undo=undo)
+        with pytest.raises((OSError, KeyboardInterrupt)) as raised:
+            append(writer, 2)
+    if isinstance(raised.value, OSError):
+        assert raised.value.errno == errno.ENOSPC
+        assert raised.value.__cause__ is undo and undo.__context__ is error
+        said = str(raised.value)
+    else:
+        assert raised.value in (error, undo)
+        [said] = raised.value.__notes__
+    stopped = KeyboardInterrupt in (type(error), type(undo))
+    assert isinstance(raised.value, KeyboardInterrupt) == stopped
+    assert "disk full" in said and "cannot cut" in said and path.name in said
+    assert len(path.read_bytes()) == len(before) + 40
+    with pytest.raises(ReconciliationLedgerError, match="unterminated entry"):
+        append(writer, 3)
+    with pytest.raises(ReconciliationLedgerError, match="unterminated entry"):
+        read(path)
+
+
+def test_a_cut_that_the_disk_does_not_confirm_is_reported(tmp_path, monkeypatch):
+    path = tmp_path / "ledger"
+    writer = ReconciliationLedger(path, "pilot")
+    append(writer, 1)
+    before = path.read_bytes()
+    sizes = []
+
+    def broken(fd):
+        sizes.append(os.fstat(fd).st_size)
+        raise OSError(errno.EIO, f"sync {len(sizes)} failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", broken)
+        with pytest.raises(OSError, match="sync 1 failed.*could not be undone.*sync 2 failed"):
+            append(writer, 2)
+    assert sizes[0] > sizes[1] == len(before)
+    assert path.read_bytes() == before
+    assert append(writer, 3).seq == 2
+
+
+@pytest.mark.parametrize("end", ["shorter", "longer", "other bytes"])
+def test_an_end_that_this_append_did_not_write_is_left_alone(tmp_path, monkeypatch, end):
+    path = tmp_path / "ledger"
+    writer = ReconciliationLedger(path, "pilot")
+    append(writer, 1)
+    before = path.read_bytes()
+    changed = {
+        "shorter": before[:-5], "longer": before + b"y" * 4096, "other bytes": before + b"y" * 40,
+    }[end]
+    write = os.write
+
+    def replaced(fd, _data):
+        os.ftruncate(fd, 0)
+        write(fd, changed)
+        raise OSError(errno.ENOSPC, "disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "write", replaced)
+        with pytest.raises(OSError, match="disk full.*not what this append wrote"):
+            append(writer, 2)
+    assert path.read_bytes() == changed
+
+
+# Appends to a copy of the ledger once for each line that an append executes, and is
+# interrupted at that line. Each write takes 100 bytes, so an append needs several.
+STOP_AT_EVERY_STEP = """
+import json, os, shutil, sys
+from pathlib import Path
+from teamup_core import reconciliation_ledger as module
+
+source = Path(sys.argv[1])
+write = os.write
+os.write = lambda fd, data: write(fd, data[:100])
+
+
+def run(stop_at):
+    path = source.with_name(f"stop-{stop_at}")
+    shutil.copyfile(source, path)
+    writer = module.ReconciliationLedger(path, "pilot")
+    steps, place = 0, None
+
+    def each_line(frame, event, _argument):
+        nonlocal steps, place
+        if event == "line":
+            steps += 1
+            if steps == stop_at:
+                place = frame.f_code.co_name
+                raise KeyboardInterrupt("stop")
+        return each_line
+
+    sys.settrace(lambda frame, *_: each_line if frame.f_code.co_filename == module.__file__ else None)
+    try:
+        writer.append("account_disabled", {"account": 2}, "2026-12-19T00:00:00Z")
+        raised = False
+    except KeyboardInterrupt:
+        raised = True
+    finally:
+        sys.settrace(None)
+    return steps, place, raised
+
+
+whole = run(0)
+print(json.dumps([whole, *(run(step) for step in range(1, whole[0] + 1))]))
+"""
+
+
+def test_an_interrupt_at_any_step_leaves_the_ledger_as_it_was(tmp_path):
+    path = tmp_path / "ledger"
+    append(ReconciliationLedger(path, "pilot"), 1)
+    before = path.read_bytes()
+    # In a process of its own: a stop just before the file is closed leaves the lock held.
+    result = subprocess.run(
+        [sys.executable, "-c", STOP_AT_EVERY_STEP, path], capture_output=True, text=True,
+        check=False, env=minimal_env(), timeout=PROCESS_START_TIMEOUT,
+    )
+    assert result.returncode == 0, result.stderr
+    whole, *stopped = json.loads(result.stdout)
+    assert whole[2] is False
+    assert [entry.payload["account"] for entry in read(tmp_path / "stop-0")] == [1, 2]
+    assert len(stopped) == whole[0]
+    assert all(raised for _, _, raised in stopped)
+    assert sum(place == "_write_all" for _, place, _ in stopped) > 10
+    kept = []
+    for step, (_, place, _) in enumerate(stopped, start=1):
+        copy = tmp_path / f"stop-{step}"
+        if copy.read_bytes() != before:
+            # Only while the finished append gives up its lock: a whole, synced entry.
+            assert place in ("append", "_locked"), (step, place)
+            assert [entry.payload["account"] for entry in read(copy)] == [1, 2]
+            kept.append(step)
+    assert kept == list(range(len(stopped) - len(kept) + 1, len(stopped) + 1))
+    assert len(kept) <= 3
+
+
+def append_with_faults(path, barrier, number):
+    """Append 20 entries; before each, one append fails after a part of its line."""
+    writer = ReconciliationLedger(path, "pilot")
+    barrier.wait(timeout=20)
+    for turn in range(20):
+        with pytest.MonkeyPatch.context() as patch:
+            fail_append(patch, "partial", OSError(errno.ENOSPC, "disk full"))
+            with pytest.raises(OSError, match="disk full"):
+                append(writer, -1)
+        append(writer, number + turn)
+
+
+def test_failed_appends_of_two_processes_take_nothing_from_each_other(tmp_path):
+    path = tmp_path / "ledger"
+    ctx = multiprocessing.get_context("spawn")
+    barrier = ctx.Barrier(2)
+    workers = [ctx.Process(target=append_with_faults, args=(path, barrier, n)) for n in (100, 200)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(timeout=PROCESS_START_TIMEOUT)
+        if worker.is_alive():
+            worker.kill()
+            worker.join()
+        assert worker.exitcode == 0
+    accounts = [entry.payload["account"] for entry in read(path)]
+    assert sorted(accounts) == [*range(100, 120), *range(200, 220)]

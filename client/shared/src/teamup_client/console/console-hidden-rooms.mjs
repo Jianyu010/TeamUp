@@ -244,7 +244,7 @@ export function hiddenRoomDialog({get, node, renderSessionChoices, request, refr
     render();
     status.textContent = "Creating the hidden room…";
     let result;
-    try { result = await request(createPath, {session: session.id}, {body}); } catch {}
+    try { result = await request(createPath, {session: session.id}, {body, outlivesRoomDenial: true}); } catch {}
     if (epoch !== scope || !dialog.open) return;
     busy = false;
     if (result?.state === "ready") {
@@ -452,7 +452,7 @@ export function roomVisibleTo({get, node, request, subject, nativeShell, availab
     status.textContent = action === "grant" ? "Letting " + name + " see this room…" : "Removing " + name + "…";
     let result;
     // No session is sent: the signed-in human makes this change, not the member whose list is shown.
-    try { result = await request(listPath + "/" + action, {room: current.room.id}, {body: {username: name}}); } catch {}
+    try { result = await request(listPath + "/" + action, {room: current.room.id}, {body: {username: name}, outlivesRoomDenial: true}); } catch {}
     if (ticket !== epoch || !live()) return;
     busy = false;
     confirming = null;
