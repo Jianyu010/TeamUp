@@ -2644,6 +2644,71 @@ def _open_refusal(error: BaseException) -> str | None:
     return None
 
 
+@contextmanager
+def ledger_state_offline(
+    db_path: str | Path, *, storage_guard: StorageGuard | None = None
+) -> Iterator[tuple[str, set[str]]]:
+    """The deployment ID and the digests of the applied ledger decisions of a stopped Server.
+
+    Until the block ends no other process can open the database. The database and its WAL
+    are not changed, unlike when ``Collaboration`` opens them (server-backup.md, #904).
+    """
+    path = Path(db_path)
+    storage = storage_guard.acquire(path, create=False) if storage_guard is not None else None
+    try:
+        path = (storage.path if storage is not None else path).resolve()
+        if problem := wal_header_problem(path):
+            raise CollaborationError(problem)
+        wal = path.with_name(f"{path.name}-wal")
+        try:
+            with closing(
+                sqlite3.connect(f"{path.as_uri()}?mode=rw", uri=True, isolation_level=None, timeout=1)
+            ) as connection:
+                # Closing would move a crashed Server's WAL into the database. Without a WAL
+                # there is nothing to move, and closing takes away the empty one made here.
+                # Only under the lock can no other process add one any more.
+                connection.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
+                try:
+                    connection.execute("PRAGMA locking_mode = EXCLUSIVE")
+                    connection.execute("BEGIN EXCLUSIVE")
+                finally:
+                    try:
+                        has_wal = wal.stat().st_size > 0
+                    except FileNotFoundError:  # The other process may just have removed it.
+                        has_wal = False
+                    except OSError:  # It may hold commits, so closing must not move them.
+                        has_wal = True
+                    connection.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, has_wal)
+                if storage is not None:
+                    storage.verify()
+                tables = {
+                    name for (name,) in connection.execute(
+                        "SELECT name FROM sqlite_master WHERE type = 'table'"
+                    )
+                }
+                if "deployment_identity" not in tables:
+                    raise CollaborationError("database_uninitialized")
+                [(deployment_id,)] = connection.execute(
+                    "SELECT deployment_id FROM deployment_identity WHERE singleton = 1"
+                )
+                # A database from before hidden rooms has no such table.
+                applied = {
+                    digest for (digest,) in connection.execute(
+                        "SELECT digest FROM room_visible_to_decisions"
+                    )
+                } if "room_visible_to_decisions" in tables else set()
+                yield deployment_id, applied
+                connection.execute("ROLLBACK")
+        except sqlite3.Error as error:
+            refusal = _open_refusal(error)
+            if refusal is None:
+                raise
+            raise CollaborationError(refusal) from error
+    finally:
+        if storage is not None:
+            storage.close()
+
+
 class Collaboration:
     """Public operations and post-commit inbox subscriptions.
 

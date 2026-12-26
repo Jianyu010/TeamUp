@@ -17,7 +17,7 @@ from typing import Any
 import uvicorn
 from fastapi import FastAPI
 
-from . import account_cli
+from . import account_cli, ledger_repair
 from .admin_updates import ServerUpdateSocket
 from .collaboration import Collaboration, CollaborationError
 from .gateway import Gateway
@@ -402,6 +402,18 @@ def main() -> None:
                 if not summary["ledger_entries_applied"]:
                     print(_EMPTY_LEDGER_WARNING, file=sys.stderr)
         except (ValueError, CollaborationError, PrivatePathError) as exc:
+            parser.error(str(exc))
+        return
+
+    if sys.argv[1:2] == ["repair-ledger"]:
+        parser = ledger_repair.parser()
+        args = parser.parse_args(sys.argv[2:])
+        if not args.db.is_file():
+            parser.error("--db must point to the existing database")
+        try:
+            setup = _require_windows_database(args.db)
+            ledger_repair.run(args, _storage_guard(setup))
+        except (OSError, ValueError, CollaborationError, PrivatePathError) as exc:
             parser.error(str(exc))
         return
 

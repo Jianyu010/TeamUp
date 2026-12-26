@@ -11,6 +11,7 @@ from teamup_core.collaboration import (
     PresenceBinding,
     RetentionPass,
     StorageGuard,
+    ledger_state_offline,
 )
 
 __all__ = [
@@ -24,4 +25,5 @@ __all__ = [
     "PresenceBinding",
     "RetentionPass",
     "StorageGuard",
+    "ledger_state_offline",
 ]
