@@ -177,12 +177,12 @@ def _before_the_snapshot(world: _Deployment, cast: _Cast) -> _Rooms:
             json={"member_id": member.member_id, "client_request_id": str(uuid4())},
         )
     api.call("POST", f"/v1/rooms/{rooms.side}/archive", lead.token)
-    # The rooms to purge hold a list, a fence each, and three decisions.
+    # The rooms to purge hold a list, a fence each, a first entry and three decisions.
     for room_id in (rooms.purged_side, rooms.purged):
         world.remove(lead, room_id, cast.dave)
         api.call("POST", f"/v1/rooms/{room_id}/leave", cast.carol.token)
     world.decide(rooms.purged, "visible-to/revoke", "carol")
-    assert [len(rows) for rows in world.visibility(rooms.purged, rooms.purged_side).values()] == [2, 2, 3]
+    assert [len(rows) for rows in world.visibility(rooms.purged, rooms.purged_side).values()] == [2, 2, 4]
     for room_id in (rooms.purged_side, rooms.purged):
         api.call("POST", f"/v1/rooms/{room_id}/archive", lead.token)
     pool = api.call("GET", f"/v1/rooms/{rooms.lost_side}/trusted-pool", lead.token)
@@ -304,6 +304,7 @@ def test_a_restore_keeps_what_was_decided_about_hidden_rooms_after_the_snapshot(
     world.api.read_and_ack_board(cast.lead, rooms.revived)
     assert rooms.side in _closed_notices(world, cast.carol)
     snapshot = world.snapshot("snapshot.db")
+    ledger_then = world.ledger.read_bytes()  # holds the first entry of every room in the snapshot
     ((frozen,),) = world.rows("SELECT frozen_trusted_pool FROM rooms WHERE room_id = ?", rooms.lost_side)
     assert world.owners["carol"] in frozen
 
@@ -326,14 +327,15 @@ def test_a_restore_keeps_what_was_decided_about_hidden_rooms_after_the_snapshot(
     _assert_decisions_hold(world, cast, rooms)
     world.stop()
 
-    # 2. The decisions alone suffice. On a live Server each also ends the pending
+    # 2. The later decisions alone suffice. On a live Server each also ends the pending
     #    invitations with entries of their own, which would hide a replay that does not.
     deployment_id = json.loads(world.ledger.read_text().splitlines()[0])["deployment_id"]
     entries = load_and_verify_ledger(world.ledger, expected_deployment_id=deployment_id)
+    ws.path("decisions.jsonl").write_bytes(ledger_then)
     alone = ReconciliationLedger(ws.path("decisions.jsonl"), deployment_id)
     pending = "SELECT invitee_member_id FROM room_invitations WHERE status = 'pending' AND room_id = ?"
     applied = {digest for (digest,) in world.rows("SELECT digest FROM room_visible_to_decisions")}
-    for entry in entries:
+    for entry in entries[len(ledger_then.splitlines()):]:
         if entry.kind in DECISIONS and entry.digest in applied:
             alone.append(entry.kind, entry.payload, entry.recorded_at)
     world.db = snapshot
