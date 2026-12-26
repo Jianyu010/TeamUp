@@ -3233,6 +3233,19 @@ class Collaboration:
         backup exist nowhere else (room-visibility.md#a-server-without-the-ledger)."""
         return self._reconciliation_ledger is not None
 
+    def has_used_ledger(self) -> bool:
+        """Whether this database shows that its deployment keeps a reconciliation ledger.
+
+        False proves nothing: only hidden-room decisions and a reconciled restore leave a trace.
+        """
+        with self._transaction() as connection:
+            return connection.execute(
+                """
+                SELECT EXISTS (SELECT 1 FROM room_visible_to_decisions)
+                    OR EXISTS (SELECT 1 FROM reconciliation_attestations)
+                """
+            ).fetchone()[0] == 1
+
     def _require_visibility_ledger(self) -> None:
         if not self._hidden_rooms_supported():
             raise CollaborationError("conflict", reason="reconciliation_ledger_required")
@@ -4541,8 +4554,13 @@ class Collaboration:
             self._revoke_account_sessions(connection, account["owner_id"])
 
     def disable_account(
-        self, username: str, *, operator_token: str | None = None
+        self, username: str, *, operator_token: str | None = None, record_missing: bool = False
     ) -> None:
+        """Disable an account. A repeated request changes nothing.
+
+        With ``record_missing`` it still writes the ledger entry of an account that was
+        disabled without one, so that a restore keeps it disabled (#821).
+        """
         _validate_username(username)
         notified: set[str] = set()
         with self._transaction(write=True) as connection:
@@ -4552,12 +4570,15 @@ class Collaboration:
                 "SELECT owner_id, disabled FROM accounts WHERE username = ?", (username,)
             ).fetchone()
             if account is None:
-                if connection.execute(
-                    "SELECT 1 FROM revoked_accounts WHERE username_digest = ?",
+                revoked = connection.execute(
+                    "SELECT owner_id, revoked_at FROM revoked_accounts WHERE username_digest = ?",
                     (_username_digest(username),),
-                ).fetchone():
-                    return
-                raise CollaborationError("not_found")
+                ).fetchone()
+                if revoked is None:
+                    raise CollaborationError("not_found")
+                if record_missing:
+                    self._record_missing_disable(revoked, username)
+                return
             owner_id = account["owner_id"]
             if operator_token is not None and self._is_operator(connection, owner_id):
                 raise CollaborationError("forbidden")
@@ -4565,6 +4586,32 @@ class Collaboration:
             now_text = _rfc3339(now_dt)
             self._purge_account_record(connection, owner_id, username, now_dt, now_text, notified)
         self._notify(notified)
+
+    def _record_missing_disable(self, revoked: sqlite3.Row, username: str) -> None:
+        """Write the entry of an already disabled account, unless the ledger holds one.
+
+        Its ID and name are never used again, so the late entry cannot hit another account.
+        """
+        path = self._reconciliation_ledger_path
+        if path is None:
+            return
+        entries = (
+            load_and_verify_ledger(path, expected_deployment_id=self._deployment_id)
+            if path.exists() else []
+        )
+        if any(
+            entry.kind == "account_disabled" and entry.payload.get("owner_id") == revoked["owner_id"]
+            for entry in entries
+        ):
+            return
+        self._record_ledger(
+            "account_disabled",
+            {
+                "owner_id": revoked["owner_id"], "username": username,
+                "disabled_at": revoked["revoked_at"],
+            },
+            self._now(),
+        )
 
     def _purge_account_record(
         self,
@@ -11998,7 +12045,6 @@ class Collaboration:
         applied_membership_revocations = 0
         members_to_check: list[dict[str, str]] = []
         applied_invitation_decisions = 0
-        applied_credential_revocations = 0
         if not self._ensure_delete_indexes():
             raise ReconciliationLedgerError(
                 "Reconciliation blocked: the database lacks an index that purging expired "
@@ -12228,18 +12274,6 @@ class Collaboration:
                         )
                         if cur.rowcount:
                             applied_invitation_decisions += 1
-                elif entry.kind == "credential_revoked":
-                    digest_hex = str(payload["token_digest"])
-                    digest_bytes = bytes.fromhex(digest_hex)
-                    cur = connection.execute(
-                        "DELETE FROM account_sessions WHERE token_digest = ?", (digest_bytes,)
-                    )
-                    connection.execute(
-                        "INSERT OR IGNORE INTO revoked_session_digests (token_digest, expires_at) VALUES (?, ?)",
-                        (digest_bytes, int(now_dt.timestamp()) + 86400 * 365),
-                    )
-                    if cur.rowcount:
-                        applied_credential_revocations += 1
 
             for expired_room in self._expired_private_rooms(connection, now_us):
                 self._purge_expired_private_room(connection, expired_room)
@@ -12286,7 +12320,6 @@ class Collaboration:
             "applied_membership_revocations": applied_membership_revocations,
             "members_to_check": members_to_check,
             "applied_invitation_decisions": applied_invitation_decisions,
-            "applied_credential_revocations": applied_credential_revocations,
             "applied_visibility_revocations": applied_visibility_revocations,
             "applied_visibility_fences": applied_visibility_fences,
             "purged_private_rooms": purged_rooms,
