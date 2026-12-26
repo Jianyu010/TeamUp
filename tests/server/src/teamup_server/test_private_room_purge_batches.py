@@ -471,8 +471,9 @@ def test_the_last_transaction_is_bounded_in_a_room_with_many_members(world, monk
 
 
 # What a purge leaves of a room on purpose (room-archive.md#private-room-closure-expiry-and-revival-291):
-# its tombstone and its closed-room notices. The link of a child to its parent names rooms and
-# members, but holds no room data; no purge has removed it, and this is not changed here.
+# its tombstone, its closed-room notices, and for a linked room its row in child_rooms, which
+# names the room, its parent and member IDs and holds a fingerprint of the request that created
+# the room, but no room content.
 _LEFT_ON_PURPOSE = {"rooms", "room_control_notices", "child_rooms"}
 
 
