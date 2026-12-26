@@ -1079,6 +1079,7 @@ def test_a_credential_that_had_a_member_takes_no_other(tmp_path, monkeypatch):
         own, member = world.session.binding.member_token, world.session.member_id
         await world.run(("configure", "key"))
         await world.run(("wrong", "held"))
+        world.place.release(world.place.held(IDENTITY), 1)  # So only the Client refuses.
         with pytest.raises(ClientError) as refused:
             await world.manager.connect_binding(
                 world.session, world.place.member(1), world.check,
