@@ -281,7 +281,6 @@ class World:
         self.now, self.owner, self.wrong = "a", FIRST, None
         self.given_up = frozenset()  # Credentials that a person released.
         self.accepted = frozenset()  # (Credential, Server) for each that a Server took.
-        self.asked = self.needless = 0  # Releases that asked, and those with nothing to lose.
         monkeypatch.setattr(_bindings.secrets, "token_urlsafe", self.mint)
         clock = itertools.count(step=1000)  # Each call comes long after the last one.
         monkeypatch.setattr(_bindings, "monotonic", lambda: next(clock))
@@ -364,6 +363,7 @@ class World:
         yield from itertools.product(("release",), ("answered", "lost"))
         yield from (("hook",), ("discard",))
         yield from itertools.product(("older",), ("register",), ("answered", "lost"))
+        yield "older", "connect", "lost"
         for name in ("held", "gone", None):
             if name != self.wrong:
                 yield "wrong", name
@@ -505,11 +505,11 @@ class World:
         return None
 
     async def older(self, call, answer):
-        """A registration as v0.4.15 makes it, which records nothing about its credential.
+        """A registration or a connection as v0.4.15 makes it.
 
-        By hand the walk was also run with the released code in place of this.
+        It records nothing about its credential, and connects with a second one. By hand the
+        walk was also run with the released code in place of this.
         """
-        assert call == "register"
         url = _bindings.server_address(self.config).key
         row = self.store.session_member_binding(url, IDENTITY)
         if IDENTITY in self.store.retired_sessions(url) or self.store.pending_bind(url, IDENTITY) or (
@@ -518,6 +518,17 @@ class World:
             return
         own = self.store.session(*IDENTITY)["member_token"]
         binding = Binding("", row["member_token"] if row else own, *IDENTITY)
+        if call == "connect":
+            if self.place.by(binding.member_token) is not None:
+                return  # It adopts that member first, and then refuses another.
+            target, token = self.place.member(1), self.mint()
+            try:
+                self.place.bind(target, IDENTITY, token, True, True, self.owner)
+            except ClientError:
+                return
+            self.accepted |= {(token, self.place.number)}
+            self.store.start_bind(url, IDENTITY, target, token)
+            return
         try:
             member = self.place.enroll(IDENTITY, binding.member_token, self.owner)
         except ClientError:
@@ -550,9 +561,7 @@ class World:
             if exc.code != "confirmation_required":
                 raise
         refused = {token for token in self.in_use() if self.refused(token)}
-        assert refused
-        self.asked += 1
-        self.needless += not refused & dict(self.accepted).keys()
+        assert refused & dict(self.accepted).keys()  # Not where nothing could be lost.
         await self.unchanged("confirmation_required")
         return await self.release(discard=True)
 
@@ -753,7 +762,8 @@ class World:
         else:
             receipt = await self.confirmed_release()
             assert (receipt["member_id"], receipt["released"]) == (held, held is not None)
-            assert theirs or session.unbound and not session.withheld
+            stays = self.refused(session.binding.member_token)  # It never had a member here.
+            assert theirs or stays or session.unbound and not session.withheld
             if theirs:
                 await self.works(theirs)
             elif reconnect and held is not None:
@@ -840,20 +850,20 @@ def test_every_state_has_the_same_way_back(tmp_path, monkeypatch, console):
     (("register", "lost"), ("configure", "else"), ("moved", "a"), ("register", "answered"),
      ("configure", "a")),
     # The unanswered connection was taken over, and the older credential works again.
-    (("connect", "lost"), ("displaced",), ("configure", "key"), ("register", "answered"),
+    (("older", "connect", "lost"), ("displaced",), ("configure", "key"), ("register", "answered"),
      ("configure", "a")),
     # The same, but the owner had released it, and the answer to that was lost.
-    (("connect", "lost"), ("release", "lost"), ("configure", "key"), ("register", "answered"),
+    (("older", "connect", "lost"), ("release", "lost"), ("configure", "key"), ("register", "answered"),
      ("configure", "a")),
     # Two credentials work, each for another account.
-    (("connect", "lost"), ("configure", "key"), ("sign", SECOND), ("register", "answered"),
+    (("older", "connect", "lost"), ("configure", "key"), ("sign", SECOND), ("register", "answered"),
      ("configure", "a")),
     # The unanswered connection was to a member that its account retired since.
-    (("connect", "lost"), ("configure", "key"), ("sign", SECOND), ("register", "answered"),
+    (("older", "connect", "lost"), ("configure", "key"), ("sign", SECOND), ("register", "answered"),
      ("sign", FIRST), ("retire",), ("configure", "a")),
-    (("connect", "lost"), ("configure", "key"), ("sign", KEY), ("register", "answered"),
+    (("older", "connect", "lost"), ("configure", "key"), ("sign", KEY), ("register", "answered"),
      ("sign", FIRST), ("retire",), ("configure", "a")),
-    (("connect", "lost"), ("configure", "key"), ("sign", SECOND), ("register", "answered"),
+    (("older", "connect", "lost"), ("configure", "key"), ("sign", SECOND), ("register", "answered"),
      ("sign", FIRST), ("retire",), ("configure", "a"), ("sign", SECOND), ("verify",)),
     # A registration without an answer, whose member its account retired since.
     (("register", "lost"), ("retire",), ("sign", SECOND)),
@@ -946,7 +956,9 @@ def test_a_key_member_survives_a_wrong_server(tmp_path, monkeypatch, before, wro
             await world.run((call,) if call == "hook" else (call, "answered"))
         world.start()
         await world.run((call,) if call == "hook" else (call, "answered"))
-        assert world.session.refused_since is not None
+        if (before, wrong, call) != ("answer_lost", "gone", "connect"):
+            # There the Server refused the member that was asked for, not the credential.
+            assert world.session.refused_since is not None
         await world.run(("wrong", None))
         if world.console:
             await world.run(("sign", KEY))
@@ -976,7 +988,10 @@ def test_a_registration_by_an_older_client_is_not_forgotten(tmp_path, monkeypatc
         await world.run(("wrong", "held"))
         for event in (("hook",), ("register", "answered"), ("connect", "answered")):
             await world.run(event)
-        await world.unchanged("confirmation_required")
+        if answer == "answered":
+            await world.unchanged("confirmation_required")
+        else:  # Nobody named its member. The release asks nothing, and the credential stays.
+            await world.run(("release", "answered"))
         await world.run(("wrong", None))
         await world.manager.verify_member(world.session, world.check)
         assert world.session.member_id == member
@@ -984,42 +999,68 @@ def test_a_registration_by_an_older_client_is_not_forgotten(tmp_path, monkeypatc
     in_world(tmp_path, monkeypatch, False, body)
 
 
-def test_an_approval_starts_with_a_credential_that_was_never_used(tmp_path, monkeypatch):
-    """Also after a restart: the session was pending until now, in every version."""
+@pytest.mark.parametrize("restarts", [(), (0,), (1,), (0, 1)])
+@pytest.mark.parametrize("lost", [False, True])
+@pytest.mark.parametrize("release", [False, True])
+def test_a_session_that_never_joined_needs_no_person(tmp_path, monkeypatch, restarts, lost, release):
+    """Neither to connect, also with a lost answer, nor to confirm a release."""
     async def body(world):
-        waiting = INSTALL.harness_instance_id, "waiting"
-        world.store.add_session(*waiting, credential(9_000_002), "pending", "codex")
-        world.start()
-        assert world.manager._may_be_held(credential(9_000_002))
-        world.manager.decide_session(waiting, "approved")
-        assert not world.manager._may_be_held(credential(9_000_002))
-        world.start()
-        world.manager.decide_session(waiting, "approved")  # Again, which says nothing about it.
-        assert world.manager._may_be_held(credential(9_000_002))
+        member = world.place.member(1)
+        world.place.release(member, 1)
+        own = world.session.binding.member_token
+        if 0 in restarts:
+            world.start()
+        if release:
+            assert (await world.release())["released"] is False
+        await world.run(("connect", "lost" if lost else "answered"))
+        if 1 in restarts:
+            world.start()
+        await world.manager.verify_member(world.session, world.check)
+        assert world.session.member_id == member and world.session.pending_bind is None
+        assert release or world.session.binding.member_token == own  # No second credential.
 
     in_world(tmp_path, monkeypatch, False, body)
 
 
-@pytest.mark.parametrize("restarted", [False, True])
-def test_an_unanswered_first_connection_is_completed(tmp_path, monkeypatch, restarted):
-    """By the running Client itself. After a restart a person confirms that nothing is lost."""
+def test_a_connection_that_an_older_client_left_open(tmp_path, monkeypatch):
+    """The one case that needs a person: two credentials, and either of them may be in use."""
     async def body(world):
         member = world.place.member(1)
-        world.place.release(member, 1)
-        await world.run(("connect", "lost"))
-        intent = world.session.pending_bind
-        assert intent[0] == member
-        if not restarted:
-            await world.manager.verify_member(world.session, world.check)
-            assert world.session.member_id == member
-            return
-        world.start()
-        with pytest.raises(ClientError):
-            await world.manager.verify_member(world.session, world.check)
-        assert world.session.pending_bind == intent
-        await world.unchanged("confirmation_required")
-        assert (await world.release(discard=True))["member_id"] == member
+        await world.run(("older", "connect", "lost"))
+        own, intent = world.session.binding.member_token, world.session.pending_bind
+        assert intent[0] == member and intent[1] != own
+        with pytest.raises(ClientError, match="ask the owner to release it"):
+            await world.manager.connect_binding(world.session, member, world.check)
+        assert (await world.release())["member_id"] == member  # Asks nothing.
         await world.manager.connect_binding(world.session, member, world.check)
+        assert (world.session.member_id, world.session.binding.member_token) == (member, own)
+
+    in_world(tmp_path, monkeypatch, False, body)
+
+
+def test_a_discarded_connection_is_gone(tmp_path, monkeypatch):
+    """One of another account that works, beside a credential that never had a member."""
+    async def body(world):
+        await world.run(("sign", SECOND))
+        await world.run(("register", "answered"))
+        member = world.session.member_id
+        await world.run(("leave",))
+        await world.run(("connect", "lost"))
+        await world.run(("sign", FIRST))
+        await world.unchanged("confirmation_required")
+        await world.run(("discard",))
+        assert world.session.pending_bind is None and member != world.session.member_id
+
+    in_world(tmp_path, monkeypatch, False, body)
+
+
+def test_a_refused_connection_does_not_block_another(tmp_path, monkeypatch):
+    async def body(world):
+        member = world.place.member(1)
+        for name in (world.place.member(7), member):  # The first one does not exist.
+            world.start()
+            with suppress(ClientError):
+                await world.manager.connect_binding(world.session, name, world.check, force=True)
         assert world.session.member_id == member
 
     in_world(tmp_path, monkeypatch, False, body)
@@ -1075,7 +1116,7 @@ def test_a_new_credential_that_no_server_took_needs_no_confirmation(tmp_path, mo
 
 def test_an_answered_connection_does_not_replace_a_working_key_member(tmp_path, monkeypatch):
     async def body(world):
-        await world.run(("connect", "lost"))
+        await world.run(("older", "connect", "lost"))
         intent = world.session.pending_bind
         await world.run(("configure", "key"))
         await world.run(("sign", KEY))
@@ -1125,7 +1166,7 @@ def test_a_server_from_an_older_backup_needs_no_confirmation_for_a_listed_member
 @pytest.mark.parametrize("retired", [True, False])
 def test_an_unanswered_connection_keeps_the_session_from_being_archived(tmp_path, monkeypatch, retired):
     async def body(world):
-        await world.run(("connect", "lost"))
+        await world.run(("older", "connect", "lost"))
         intent = world.session.pending_bind
         await world.run(("configure", "key"))
         await world.run(("sign", KEY))
@@ -1153,7 +1194,7 @@ def test_a_retired_place_does_not_hide_an_unanswered_connection(tmp_path, monkey
         place.retired.add(place.member(9))
         with pytest.raises(ClientError) as refused:
             await world.manager.connect_binding(world.session, intent[0], world.check)
-        assert refused.value.code == "conflict" and world.session.pending_bind == intent
+        assert refused.value.code == "member_retired" and world.session.pending_bind == intent
 
     in_world(tmp_path, monkeypatch, False, body)
 
