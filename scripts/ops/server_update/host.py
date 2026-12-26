@@ -532,7 +532,7 @@ class Host:
         restore = job_dir / "restore.sqlite3"
         ledger = reconciliation.to_replay(job)
         prepared = entry_mode(restore) is not None
-        self._refuse_taken(job)
+        self._refuse_taken(job)  # settle_taken does too, but only after a new copy was made
         before = self._look_at_sets(job, prepared=prepared)
         if not before.published and self._prepare(job, ledger, prepared=prepared):
             # The copy and the replay take time, and what was found may not be there any more.
@@ -1135,7 +1135,7 @@ def _move(source: Path, target: Path) -> None:
     Only the worker creates files there, under its lock, so the name stays free after
     the look. The name in the live place can be taken by anybody; see ``os.link`` above.
     """
-    if entry_mode(target) is not None:
+    if entry_mode(target) is not None:  # a person may have put it there; a rename would replace it
         raise FileExistsError("a recovered file already has this name")
     os.rename(source, target)
 
