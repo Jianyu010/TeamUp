@@ -379,11 +379,17 @@ def _capture_and_receive(source, scratch, receiver):
 
 
 async def _send_backup_messages(client, room, start, stop, capture=None, scratch=None):
-    """Send the messages, and more until ``capture`` is done; return when each was sent and answered."""
+    """Send the messages; return when each was sent and answered.
+
+    Past the last one, go on only until ``capture`` has seen its write or is done:
+    every write in the middle of an online copy starts that copy again.
+    """
     path = f"/v1/rooms/{room}/messages"
     samples = []
     for sequence in count(start):
-        if sequence >= stop and (capture is None or capture.done()):
+        if sequence >= stop and (
+            capture is None or capture.done() or (scratch / "written").exists()
+        ):
             return samples
         copying = capture is not None and (scratch / "copying").exists()
         sent = time.perf_counter()
@@ -408,7 +414,13 @@ async def _live_capture(client, room, source, scratch, receiver, seed_end, write
     )
     try:
         writes = await _send_backup_messages(
-            client, room, seed_end, seed_end + write_count, capture, scratch
+            client,
+            room,
+            seed_end,
+            seed_end + write_count,
+            # The Windows capture does not wait for a write.
+            None if sys.platform == "win32" else capture,
+            scratch,
         )
     except BaseException as write_error:
         # Wait for the capture before workspace teardown, even on cancellation.
