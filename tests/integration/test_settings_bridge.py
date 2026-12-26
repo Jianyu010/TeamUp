@@ -201,3 +201,75 @@ def test_the_ssh_offer_lists_what_the_helper_can_read_and_leaves_the_first_profi
         launch(back)
         Path(office["config"]).unlink()
         assert launch({"op": "alternatives"})["answer"] == {"alternatives": []}
+
+
+@pytest.mark.parametrize("provider", ["http", "ssh"])
+def test_a_connection_whose_profile_is_gone_can_be_saved_again_and_removed(provider):
+    # #763: Settings could not remove it, and a save wrote no file.
+    with teamup_answer() as url, desktop() as (profiles, launch):
+        fields = {"url": url} if provider == "http" else {"host": "office", "remote_port": "8765"}
+        draft = {"op": "save", "provider": provider, "name": "Work", "fields": fields}
+        assert launch({"op": "save", "provider": "http", "name": "Other", "fields": {"url": url}})["answer"] == {
+            "state": "switching"
+        }
+        assert launch(draft)["answer"] == {"state": "switching"}
+        saved = launch()
+        first, current = Path(saved["config"]), saved["list"]["active"]
+        assert launch({"op": "remove", "id": current})["answer"] == {"error": "profile_present"}
+        assert launch()["list"] == saved["list"]
+
+        left = first.parent / "client.sock.rooms.sqlite3"
+        left.write_bytes(b"old messages")
+        first.unlink()
+        before = contents(profiles)
+        assert launch({**draft, "id": current})["answer"] == {"state": "switching"}
+        saved = launch()
+        second, current = Path(saved["config"]), saved["list"]["active"]
+        assert second.is_file() and second.parent != first.parent
+        assert [row["name"] for row in saved["list"]["profiles"]] == ["Original TeamUp profile", "Other", "Work"]
+        assert before.items() <= contents(profiles).items()
+
+        # The folder is away, as with a disk that is not connected, with or
+        # without an empty folder in its place. Nothing is removed unasked.
+        folder, away = profiles / "profiles", profiles / "away"
+        folder.rename(away)
+        for place in (False, True):
+            if place:
+                folder.mkdir()
+                assert list(folder.iterdir()) == []
+            assert launch({"op": "remove", "id": current})["answer"] == {"error": "profile_undecided"}
+            assert launch({**draft, "id": current})["answer"] == {"error": "profile_undecided"}
+        assert launch()["list"] == saved["list"]
+        folder.rmdir()
+        away.rename(folder)
+        # It is back, so an earlier question no longer allows anything.
+        sure = {"op": "remove", "id": current, "confirm_undecided": True}
+        assert launch(sure)["answer"] == {"error": "profile_present"}
+
+        second.unlink()
+        second.mkdir()
+        assert launch(sure)["answer"] == {"error": "profile_blocked"}
+        assert launch({**draft, "id": current})["answer"] == {"error": "profile_blocked"}
+        second.rmdir()
+        before = contents(profiles)
+        assert launch({"op": "remove", "id": current})["answer"] == {"state": "switching"}
+        after = launch()
+        assert after["list"]["active"] == "default"
+        assert [row["name"] for row in after["list"]["profiles"]] == ["Original TeamUp profile", "Other"]
+        assert contents(profiles) == before and left.read_bytes() == b"old messages"
+        assert launch(draft)["answer"] == {"state": "switching"}
+
+
+def test_a_connection_whose_whole_folder_was_deleted_can_be_removed_after_a_yes():
+    # #763: nobody can tell this from a disk that is not connected.
+    with teamup_answer() as url, desktop() as (profiles, launch):
+        draft = {"op": "save", "provider": "http", "name": "Work", "fields": {"url": url}}
+        assert launch(draft)["answer"] == {"state": "switching"}
+        current = launch()["list"]["active"]
+        shutil.rmtree(profiles / "profiles")
+        assert launch({"op": "remove", "id": current})["answer"] == {"error": "profile_undecided"}
+        yes = {"op": "remove", "id": current, "confirm_undecided": True}
+        assert launch(yes)["answer"] == {"state": "switching"}
+        assert launch()["list"]["active"] == "default"
+        assert launch(draft)["answer"] == {"state": "switching"}
+        assert Path(launch()["config"]).is_file()

@@ -9,11 +9,11 @@ from pathlib import Path
 
 from scripts.ops.snapshot_sqlite import entry_mode
 
-from .host import has_content, is_recorded_set
+from .host import MAIN, has_content, is_recorded_set
 
 WRITES = ("-wal", "-journal")
-MAIN = "database.sqlite3"
 PARTIAL = "aside.partial"
+ORIGINAL = "original.sqlite3"  # beside MAIN: a live sidecar not compared with its copy yet
 _FROM_SNAPSHOT = ("quiesced.sqlite3", "restore.sqlite3", "restore.partial.sqlite3")
 _MAGIC = b"SQLite format 3\0"
 _WAL_MAGIC = (b"\x37\x7f\x06\x82", b"\x37\x7f\x06\x83")
@@ -114,6 +114,9 @@ def _fits(main: Path, sidecar: Path) -> bool:
 def _is_copy(path: Path, directory: Path, live: Path) -> bool:
     """Whether a stopped run was copying it, so that the same content has a place already."""
     moved = directory / PARTIAL / MAIN
+    if path.parent == moved.parent and path.name.startswith(ORIGINAL):
+        copy = Path(f"{moved}{path.name.removeprefix(ORIGINAL)}")
+        return is_beginning(path, copy) and is_beginning(copy, path)
     if path.parent == moved.parent:
         return is_beginning(path, Path(f"{live}{path.name.removeprefix(MAIN)}"))
     if path.parent != live.parent or entry_mode(moved) is None:

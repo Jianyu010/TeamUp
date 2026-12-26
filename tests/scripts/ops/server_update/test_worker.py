@@ -1002,9 +1002,12 @@ def _files(*databases):
     }
 
 
-def _assert_restored(live, displaced):
+def _assert_restored(live, displaced, *, read=False):
+    """A reader of the restored database leaves empty files, and may still use them."""
     assert _records(live) == ["before"]
-    assert not any(Path(f"{live}{suffix}").exists() for suffix in ("-wal", "-shm", "-journal"))
+    absent = ("-journal",) if read else ("-wal", "-shm", "-journal")
+    assert not any(Path(f"{live}{suffix}").exists() for suffix in absent)
+    assert not Path(f"{live}-wal").exists() or Path(f"{live}-wal").stat().st_size == 0
     assert _records(displaced) == ["before", "candidate"]
 
 
@@ -1070,14 +1073,17 @@ def _interrupt(monkeypatch, step, *, after):
 
         return change
 
-    monkeypatch.setattr(host_module.os, "replace", patched(os.replace))
+    monkeypatch.setattr(host_module.os, "rename", patched(os.rename))
     monkeypatch.setattr(host_module.os, "link", patched(os.link))
     monkeypatch.setattr(host_module.os, "unlink", patched(os.unlink))
     monkeypatch.setattr(host_module, "fsync_directory", patched(host_module.fsync_directory))
     return count
 
 
-RESTORE_STEPS = 8  # the main file, -wal, -shm, two syncs, publish, two syncs
+# The main file, -wal, -shm, two syncs; the live name moved, removed, a sync; publish, the
+# other name removed, two syncs.
+RESTORE_STEPS = 12
+NO_LIVE_NAME = (6, 7, 8)
 
 
 def test_a_restore_has_the_steps_that_are_interrupted_below(recovery, monkeypatch):
@@ -1100,7 +1106,7 @@ def test_a_restore_interrupted_anywhere_is_finished(every_case, monkeypatch):
         host.restore_recovery_snapshot(job)
         _assert_restored(live, displaced)
 
-    every_case(check, count=16, step=range(1, RESTORE_STEPS + 1), after=(False, True))
+    every_case(check, count=24, step=range(1, RESTORE_STEPS + 1), after=(False, True))
 
 
 def _crash(host, job, step, *, after=True):
@@ -1127,18 +1133,19 @@ def test_a_backup_after_an_interrupted_restore_does_not_stop_it(every_case):
         _crash(host, job, step)
         _assert_nothing_lost(live, displaced)
         command = Path(host_module.__file__).parents[1] / "snapshot_sqlite.py"
-        subprocess.run(
+        backup = subprocess.run(
             [sys.executable, command, live, displaced.with_name("backup.sqlite3")],
-            check=True, timeout=PROCESS_START_TIMEOUT, env=minimal_env(),
+            check=False, timeout=PROCESS_START_TIMEOUT, env=minimal_env(),
         )
+        assert (backup.returncode == 0) == live.exists() == (step not in NO_LIVE_NAME)
         if 2 <= step <= 5:
             assert Path(f"{live}-wal").read_bytes() == b""
             assert Path(f"{live}-shm").exists()
         _assert_nothing_lost(live, displaced)
         host.restore_recovery_snapshot(job)
-        _assert_restored(live, displaced)
+        _assert_restored(live, displaced, read=step > max(NO_LIVE_NAME))
 
-    every_case(check, count=8, step=range(1, RESTORE_STEPS + 1))
+    every_case(check, count=12, step=range(1, RESTORE_STEPS + 1))
 
 
 def test_a_backup_after_each_of_two_crashes_does_not_stop_a_restore(every_case):
@@ -1147,14 +1154,15 @@ def test_a_backup_after_each_of_two_crashes_does_not_stop_a_restore(every_case):
         for number, step in enumerate((first, second)):
             _crash(host, job, step)
             _assert_nothing_lost(live, displaced)
-            snapshot_database(live, displaced.with_name(f"backup-{number}.sqlite3"))
+            if live.exists():
+                snapshot_database(live, displaced.with_name(f"backup-{number}.sqlite3"))
             _assert_nothing_lost(live, displaced)
         host.restore_recovery_snapshot(job)
-        _assert_restored(live, displaced)
+        _assert_restored(live, displaced, read=True)
 
     every_case(
         check,
-        count=64,
+        count=144,
         first=range(1, RESTORE_STEPS + 1),
         second=range(1, RESTORE_STEPS + 1),
     )
@@ -1224,14 +1232,15 @@ def test_a_displaced_sidecar_is_never_overwritten(every_case):
     every_case(check, count=2, suffix=("-wal", "-journal"))
 
 
-def test_a_published_restore_is_cleaned_but_not_repeated(recovery, monkeypatch):
+def test_a_published_restore_is_not_repeated(recovery, monkeypatch):
     host, job, live, displaced = recovery
     host.restore_recovery_snapshot(job)
     monkeypatch.setattr(host, "_run", lambda *_, **__: pytest.fail("restored again"))
     for suffix in ("-wal", "-shm"):
         Path(f"{live}{suffix}").touch()
+    before = _files(live, displaced)
     host.restore_recovery_snapshot(job)
-    _assert_restored(live, displaced)
+    assert _files(live, displaced) == before
     for suffix in ("-wal", "-journal"):
         left = Path(f"{live}{suffix}")
         left.write_bytes(b"new content")

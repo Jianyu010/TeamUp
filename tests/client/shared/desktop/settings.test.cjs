@@ -35,6 +35,7 @@ async function fixture(t, overrides = {}) {
     invoke: async input => {
       calls.push(input);
       if (input.op === "describe") return {providers};
+      if (input.op === "missing") return {state:"present"};
       if (input.values.url === "offline") return {error:"unavailable"};
       return {state:"ready"};
     },
@@ -132,6 +133,168 @@ test("generated backup names fit and avoid case-insensitive collisions", async t
   assert.equal(new Set(names).size, names.length);
 });
 
+// A named connection whose profile file is gone (#763). The real helper's
+// answers are tested in test_settings.py and tests/integration/test_settings_bridge.py.
+const refusals = [
+  [{state:"present"}, "profile_present"], [{state:"blocked"}, "profile_blocked"],
+  [{state:"undecided"}, "profile_undecided"],
+  [{state:"missing", client:"running"}, "profile_in_use"],
+  [{state:"missing", client:"not_private"}, "profile_not_private"],
+  [{error:"profile_unconfirmed"}, "profile_unconfirmed"],
+  // A helper that predates the operation.
+  [{error:"invalid_configuration"}, "update_required"],
+  // Nothing but the exact answer proves that the file is gone.
+  [new Error("the helper ended at its time limit"), "profile_unconfirmed"],
+  [{error:"unavailable"}, "profile_unconfirmed"], [{state:"missing"}, "profile_unconfirmed"],
+  [{state:"ready"}, "profile_unconfirmed"], [null, "profile_unconfirmed"],
+  [{state:"toString"}, "profile_unconfirmed"], [{state:"missing none"}, "profile_unconfirmed"],
+  [{error:"undecided"}, "profile_unconfirmed"], [{state:"missing", client:"none", error:"other"}, "profile_unconfirmed"],
+  [{state:"missing", client:["none"]}, "profile_unconfirmed"], [{state:"missing", client:"toString"}, "profile_unconfirmed"],
+];
+
+async function twoConnections(t, overrides) {
+  const fx = await fixture(t, overrides);
+  const draft = {op:"save", provider:"native-test"};
+  await fx.send({...draft, name:"Work", fields:{url:"one"}});
+  await (await fx.open()).send({...draft, name:"Lab", fields:{url:"two"}});
+  const helper = fx.options.invoke;
+  // The file of the connection the test chooses, with this answer.
+  fx.answer = answer => {
+    fx.options.invoke = async input => {
+      if (input.op !== "missing") return helper(input);
+      fx.calls.push(input);
+      if (answer instanceof Error) throw answer;
+      return answer;
+    };
+  };
+  fx.stored = async () => JSON.parse(await readFile(catalogFile(fx.directory), "utf8"));
+  return {...fx, draft};
+}
+
+test("a named connection is removed only when its profile is reported gone", async t => {
+  const {open, calls, answer, stored} = await twoConnections(t);
+  const before = await stored();
+  const [work, lab] = before.profiles;
+  for (const [result, error] of refusals) {
+    answer(result);
+    for (const id of [work.id, lab.id])
+      assert.deepEqual(await (await open()).send({op:"remove", id}), {error}, JSON.stringify(result));
+  }
+  assert.deepEqual(await stored(), before);
+
+  answer({state:"missing", client:"none"});
+  calls.length = 0;
+  const session = await open();
+  assert.deepEqual(await session.send({op:"remove", id:"default"}), {error:"invalid_request"});
+  assert.deepEqual(await session.send({op:"remove", id:work.id, config:"/other"}), {state:"removed"});
+  // The paths are the bridge's own, and nothing else is asked of the helper.
+  assert.deepEqual(calls.filter(call => call.op !== "describe"), [{op:"missing", config:work.config}]);
+  assert.deepEqual(await stored(), {profiles:[lab], active:lab.id});
+  assert.equal(session.settings.config, lab.config);
+  // The name is free again.
+  assert.equal((await session.send({op:"save", provider:"native-test", name:"work", fields:{url:"three"}})).state, "switching");
+});
+
+test("the person's yes counts only while the helper cannot decide", async t => {
+  const {open, calls, answer, stored} = await twoConnections(t);
+  const before = await stored();
+  const [work, lab] = before.profiles;
+  const remove = async confirm_undecided => (await open()).send({op:"remove", id:work.id, confirm_undecided});
+  for (const [result, error] of refusals.filter(([, code]) => code !== "profile_undecided")) {
+    answer(result);
+    assert.deepEqual(await remove(true), {error});
+  }
+  answer({state:"undecided"});
+  for (const value of [undefined, false, 1, "true", {}]) assert.deepEqual(await remove(value), {error:"profile_undecided"});
+  assert.deepEqual(await stored(), before);
+  calls.length = 0;
+  assert.deepEqual(await remove(true), {state:"removed"});
+  // The yes does not replace the look.
+  assert.deepEqual(calls.filter(call => call.op !== "describe"), [{op:"missing", config:work.config}]);
+  assert.deepEqual(await stored(), {profiles:[lab], active:lab.id});
+  assert.deepEqual(await (await open()).send({op:"remove", id:"default", confirm_undecided:true}), {error:"invalid_request"});
+});
+
+test("removing the current connection opens the original profile", async t => {
+  const {open, calls, answer, stored} = await twoConnections(t);
+  const [work, lab] = (await stored()).profiles;
+  answer({state:"missing", client:"none"});
+  calls.length = 0;
+  const session = await open();
+  const results = await Promise.all([1, 2].map(() => session.send({op:"remove", id:lab.id})));
+  assert.deepEqual(results, [{state:"switching"}, {error:"switching"}]);
+  await new Promise(done => setImmediate(done));
+  assert.equal(calls.filter(call => call === "restart").length, 1);
+  assert.deepEqual(await stored(), {profiles:[work], active:"default"});
+  assert.equal((await open()).settings.config, base);
+});
+
+test("a host without connection types never asks about a named connection", async t => {
+  const {open, options, calls, stored} = await twoConnections(t);
+  const before = await stored();
+  options.noConnectionTypes = true;
+  calls.length = 0;
+  assert.deepEqual(await (await open()).send({op:"remove", id:before.profiles[0].id}), {error:"invalid_request"});
+  assert.deepEqual(calls.filter(call => call.op !== "describe"), []);
+  assert.deepEqual(await stored(), before);
+});
+
+test("saving a connection whose profile is gone creates it in a new folder", async t => {
+  for (const client of ["none", "running", "not_private"]) for (const url of ["two", "moved"]) {
+    const {open, calls, answer, stored, draft} = await twoConnections(t);
+    const [work, lab] = (await stored()).profiles;
+    answer({state:"missing", client});
+    calls.length = 0;
+    const session = await open();
+    // A failed check keeps the record.
+    assert.equal((await session.send({...draft, id:lab.id, name:"Lab", fields:{url:"offline"}})).error, "unavailable");
+    assert.equal((await stored()).profiles.length, 2);
+    assert.deepEqual(await session.send({...draft, id:lab.id, name:"Lab", fields:{url}}), {state:"switching"});
+    const after = await stored();
+    assert.deepEqual(after.profiles.map(p => p.name), ["Work", "Lab"]);
+    assert.deepEqual(after.profiles[0], work);
+    const saved = after.profiles[1];
+    assert.equal(after.active, saved.id);
+    assert.notEqual(saved.config, lab.config);
+    assert.deepEqual(calls.filter(call => call.values).at(-1),
+      {op:"create", provider:"native-test", values:{url}, config:saved.config});
+  }
+});
+
+test("a save without a change never reports success for a profile that is not there", async t => {
+  const {open, calls, answer, stored, draft} = await twoConnections(t);
+  const before = await stored();
+  const lab = before.profiles[1];
+  const same = {...draft, id:lab.id, name:"Office", fields:{url:"two"}};
+  calls.length = 0;
+  for (const [result, error] of [[{state:"blocked"}, "profile_blocked"], [{state:"undecided"}, "profile_undecided"],
+    [{error:"profile_unconfirmed"}, "profile_unconfirmed"],
+    // Answers this bridge does not know, for example from a newer helper.
+    ...[{state:"missing"}, {state:"missing", client:"asleep"}, {state:"ready"}, {state:"toString"}, {error:"new_reason"}, {error:"present"}, {state:"unavailable"}, {}, null]
+      .map(result => [result, "profile_unconfirmed"])]) {
+    answer(result);
+    assert.deepEqual(await (await open()).send(same), {error}, JSON.stringify(result));
+  }
+  assert.deepEqual(calls.filter(call => call.values), []);
+  assert.deepEqual(await stored(), before);
+  // A changed destination has a new profile in any case and keeps the earlier record.
+  answer({state:"undecided"});
+  assert.deepEqual(await (await open()).send({...same, fields:{url:"moved"}}), {state:"switching"});
+  assert.deepEqual((await stored()).profiles.map(p => p.name), ["Work", "Lab (previous)", "Office"]);
+});
+
+test("a look that fails or takes too long does not stop the save of a working connection", async t => {
+  for (const result of [new Error("the helper ended at its time limit"), {error:"unavailable"}, {error:"invalid_configuration"}]) {
+    const {open, calls, answer, stored, draft} = await twoConnections(t);
+    const lab = (await stored()).profiles[1];
+    answer(result);
+    assert.deepEqual(await (await open()).send({...draft, id:lab.id, name:"Office", fields:{url:"two"}}), {state:"switching"});
+    const saved = (await stored()).profiles[1];
+    assert.deepEqual([saved.name, saved.config], ["Office", lab.config]);
+    assert.equal(calls.filter(call => call.values).at(-1).op, "test");
+  }
+});
+
 const CHAT_RECORD = {id: "chat-record", name: "Old chat", provider: "chat-test", mode: "chat",
   fields: {room: "C1"}};
 
@@ -226,7 +389,7 @@ test("removing a chat record deletes it and its encrypted credential only", asyn
   const session = await open();
   assert.equal((await session.send({op:"remove", id:"native-keep"})).error, "invalid_request");
   const native = session.list.profiles.find(p => p.name === "Native");
-  assert.equal((await session.send({op:"remove", id: native.id})).error, "invalid_request");
+  assert.equal((await session.send({op:"remove", id: native.id})).error, "profile_present");
   assert.equal((await session.send({op:"remove"})).error, "invalid_request");
   assert.equal((await session.send({op:"remove", id:"chat-record"})).state, "removed");
   assert.equal((await session.send({op:"remove", id:"chat-record"})).error, "invalid_request");
@@ -879,7 +1042,7 @@ test("a helper that fails once keeps the offer on the page, which asks again 30 
 
 test("a summary helper that hangs is ended soon and holds up a select no longer", async t => {
   const {runHelper, helperTimeouts} = require("../../../../client/shared/desktop/settings.cjs");
-  assert.deepEqual(helperTimeouts, {summary: 10000, other: 115000});
+  assert.deepEqual(helperTimeouts, {summary: 10000, missing: 10000, other: 115000});
   const hang = [process.execPath, "-e", "process.stdin.resume(); setInterval(() => {}, 1000)"];
   const {send, open, calls} = await fixture(t, {
     invoke: input => input.op === "summary" ? runHelper(hang, input, process.env, {summary: 100, other: 60000})

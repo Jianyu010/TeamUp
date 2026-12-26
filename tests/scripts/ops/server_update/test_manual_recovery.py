@@ -10,7 +10,13 @@ import socket
 import sqlite3
 import subprocess
 import sys
-from contextlib import closing, redirect_stderr, redirect_stdout, suppress
+from contextlib import (
+    closing,
+    contextmanager,
+    redirect_stderr,
+    redirect_stdout,
+    suppress,
+)
 from dataclasses import asdict, replace
 from io import StringIO
 from itertools import count, product
@@ -21,8 +27,8 @@ from types import SimpleNamespace
 import pytest
 
 from scripts.ops.server_update import __main__ as command_line
+from scripts.ops.server_update import compare_copies, manual_recovery
 from scripts.ops.server_update import host as host_module
-from scripts.ops.server_update import manual_recovery
 from scripts.ops.server_update import worker as worker_module
 from scripts.ops.server_update.host import HostFailure, UpdateConfig
 from scripts.ops.server_update.manual_recovery import ManualRecovery
@@ -30,8 +36,8 @@ from tests._env import PROCESS_START_TIMEOUT, minimal_env
 
 SUFFIXES = ("", "-wal", "-shm", "-journal")
 JOB = "6f1c7a52-5f0e-4b7e-9d55-1c1f0b8f6a01"
-STOPS = {"wal": 181, "journal": 174}  # over all end states; each stop follows another change
-LATE_STOPS = (232, 34)  # with a file of its own at the live path, and with a shared one
+STOPS = {"wal": 210, "journal": 203}  # over all end states; each stop follows another change
+LATE_STOPS = (250, 46)  # with a file of its own at the live path, and with a shared one
 FOREIGN_JOURNAL = b"journal of another program"
 
 
@@ -41,6 +47,38 @@ def no_real_sync():
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(os, "fsync", lambda _: None)
         yield
+
+
+WATCHED = set()  # the live files, while only the code under test runs
+
+
+def _watch(event, arguments):
+    """Python reports every deletion, move and opening here, whichever function makes it."""
+    if not WATCHED:
+        return
+    if event == "os.remove":
+        changed = arguments[0]
+    elif event == "os.rename":
+        changed = arguments[1]
+    elif event == "os.truncate" or event == "open" and arguments[2] & (os.O_WRONLY | os.O_RDWR):
+        changed = arguments[0]
+    else:
+        return
+    if isinstance(changed, str | bytes | os.PathLike) and os.fsdecode(changed) in WATCHED:
+        raise AssertionError(f"{event} deletes or overwrites the live file {changed}")
+
+
+sys.addaudithook(_watch)
+
+
+@contextmanager
+def _watched(site):
+    """No live file that can hold data may be deleted or replaced: only moved away, or linked."""
+    WATCHED.update(f"{site.live}{suffix}" for suffix in ("", "-wal", "-journal"))
+    try:
+        yield
+    finally:
+        WATCHED.clear()
 
 
 class Interrupted(BaseException):
@@ -244,26 +282,27 @@ def _fail(error):
     return call
 
 
-def _publish_raises(monkeypatch, site, error, *, blocked=None):
-    real = os.replace
+def _move_raises(monkeypatch, blocked, error):
+    """Without another one, it is the move of the live main file, right before publishing."""
+    real = os.rename
 
     def change(source, target, **options):
-        if Path(target) == site.live or source == blocked:
+        if source == blocked:
             raise error
         return real(source, target, **options)
 
-    monkeypatch.setattr(os, "replace", change)
+    monkeypatch.setattr(os, "rename", change)
 
 
 def _publish_raises_after(monkeypatch, site):
-    real = os.replace
+    real = os.link
 
     def change(source, target, **options):
         real(source, target, **options)
         if Path(target) == site.live:
             raise Interrupted
 
-    monkeypatch.setattr(os, "replace", change)
+    monkeypatch.setattr(os, "link", change)
 
 
 END_STATES = (
@@ -282,7 +321,7 @@ def _fail_the_recovery(site, monkeypatch, failed_look, state):
     with monkeypatch.context() as patch:
         if state in (*WRITTEN_BY_ANOTHER, "replaced cleanly"):
             with patch.context() as crash, pytest.raises(Interrupted):
-                _publish_raises(crash, site, Interrupted())
+                _move_raises(crash, site.live, Interrupted())
                 worker.run_pending()
             if state.startswith("replaced"):
                 other = site.live.with_name("other.db")
@@ -303,9 +342,9 @@ def _fail_the_recovery(site, monkeypatch, failed_look, state):
             patch.setattr(os, "link", _fail(PermissionError("no hard links here")))
         elif state == "failed move":
             sidecar = Path(f"{site.live}-{site.mode}")
-            _publish_raises(patch, site, OSError("injected"), blocked=sidecar)
+            _move_raises(patch, sidecar, OSError("injected"))
         elif state == "failed replace":
-            _publish_raises(patch, site, OSError("injected"))
+            _move_raises(patch, site.live, OSError("injected"))
         elif state == "published":
             patch.setattr(worker.host, "switch", _fail(OSError("injected")))
         elif state == "failed start":
@@ -642,7 +681,7 @@ def test_a_program_that_writes_while_the_command_works(every_case, monkeypatch, 
                         write_once()
 
                 patch.setattr(os, "rename", rename)
-                message = "changed during recovery"
+                message = "is writing to the live database"
             else:
                 real_restore = command.host.restore_recovery_snapshot
 
@@ -692,10 +731,16 @@ def test_no_live_name_leads_to_the_displaced_set(every_case, monkeypatch, failed
         site = Site(folder)
         _fail_the_recovery(site, monkeypatch, failed_look, state)
         kept = site.displaced.read_bytes()
-        command = site.command()
-        command.host.restore_recovery_snapshot = _fail(Interrupted())
-        with pytest.raises(Interrupted):
-            command.run(apply=True)
+        linked = os.link
+
+        def link(source, target):
+            if Path(target) == site.live:
+                raise Interrupted
+            linked(source, target)
+
+        with monkeypatch.context() as patch, pytest.raises(Interrupted):
+            patch.setattr(os, "link", link)
+            site.recover()
         assert not site.live.exists()
         site.write_late(hot=False)
         assert site.displaced.read_bytes() == kept
@@ -737,9 +782,13 @@ def test_a_backup_of_the_restored_database_does_not_count_as_use(
 ):
     site = Site(tmp_path)
     _fail_the_recovery(site, monkeypatch, failed_look, "published")
-    for suffix in ("-wal", "-shm"):
-        Path(f"{site.live}{suffix}").touch()
+    left = [Path(f"{site.live}{suffix}") for suffix in ("-wal", "-shm")]
+    for path in left:
+        path.touch()
     site.recover()
+    for path in left:  # its reader may still have them open
+        assert path.read_bytes() == b""
+        path.unlink()
     _assert_recovered(site, "published")
 
 
@@ -983,6 +1032,22 @@ def test_the_check_says_when_a_copy_is_damaged(tmp_path):
         assert last == "The files may not belong together. Keep every original file."
 
 
+def test_the_check_says_when_a_copy_cannot_be_looked_at(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(
+        compare_copies.Path, "is_file", _fail(PermissionError(13, "Permission denied", "/a/path"))
+    )
+    assert compare_copies.main(tmp_path) == 1
+    assert capsys.readouterr().out.splitlines()[:2] == [
+        f"{name}: this copy is damaged or cannot be read (Permission denied)."
+        for name in ("alone", "together")
+    ]
+
+
+def test_a_skip_in_a_case_is_not_a_failure(every_case):
+    with pytest.raises(pytest.skip.Exception):
+        every_case(lambda folder, case: pytest.skip("not here"), count=1, case=(1,))
+
+
 def test_the_check_needs_both_copies_and_reads_a_journal(tmp_path):
     """A copy that failed is not "ok", and nothing is created."""
     script = Path(host_module.__file__).with_name("compare_copies.py")
@@ -1061,7 +1126,7 @@ def _a_new_database_beside_displaced_sidecars(folder, monkeypatch, failed_look):
     _fail_the_recovery(site, monkeypatch, failed_look, "failed link")
     site.live.unlink()
     left, wal = Path(f"{site.live}-wal"), Path(f"{site.displaced}-wal")
-    content, real = left.read_bytes(), os.replace
+    content, real = left.read_bytes(), os.rename
 
     def stop(source, target):
         real(source, target)
@@ -1070,7 +1135,7 @@ def _a_new_database_beside_displaced_sidecars(folder, monkeypatch, failed_look):
 
     host = site.worker().host
     with monkeypatch.context() as patch, pytest.raises(Interrupted):
-        patch.setattr(os, "replace", stop)
+        patch.setattr(os, "rename", stop)
         host.restore_recovery_snapshot(site.saved())
     assert wal.read_bytes() == content and not left.exists()
     rows = [f"new {number}" for number in range(40)]
@@ -1199,6 +1264,12 @@ def test_the_space_check_after_a_stop_counts_only_what_is_left_to_copy(
         else:
             fresh.write_bytes(b"x" * snapshot)
             named, credit = [fresh], snapshot
+            if left == "unverified":  # the new copy takes its place
+                fresh.unlink()
+                with Path(f"{site.live}-wal").open("ab") as file:
+                    file.write(bytes(3 * snapshot))
+                (site.directory / "restore.sqlite3").write_bytes(b"x" * snapshot)
+                named, need, credit = [], sidecars + 3 * snapshot, 0
             if left == "nothing prepared":
                 (site.directory / "restore.sqlite3").unlink()
                 need = max(2 * snapshot, snapshot + sidecars)
@@ -1234,7 +1305,8 @@ def test_the_space_check_after_a_stop_counts_only_what_is_left_to_copy(
         site.close()
 
     every_case(
-        check, count=5, left=("moved main", "no main", "copies", "unfinished", "nothing prepared")
+        check, count=6,
+        left=("moved main", "no main", "copies", "unfinished", "unverified", "nothing prepared"),
     )
 
 
@@ -1321,6 +1393,7 @@ def test_a_restore_that_had_nothing_to_displace_is_recognized(every_case, monkey
             with closing(sqlite3.connect(site.live)) as connection, connection:
                 connection.execute("INSERT INTO records VALUES ('newer')")
         before = site.files()
+        before.pop(site.directory / "restore.sqlite3")  # the other name of the live file
         site.worker().host.restore_recovery_snapshot(site.saved())  # the worker sees it too
         assert site.files() == before
         text = site.recover(apply=False)
@@ -1494,6 +1567,7 @@ class Files:
         directory = self.site.directory
         mains = [self.site.live, self.site.displaced, directory / "aside.partial" / "database.sqlite3"]
         mains += [path / "database.sqlite3" for path in directory.glob("set-aside-*")]
+        mains += [directory / "taken.partial" / "database.sqlite3"]
         found = {
             main: tuple(
                 path.read_bytes() if path.exists() else None
@@ -1513,7 +1587,7 @@ class Files:
         shared = live.exists() and self.site.displaced.exists() and live.samefile(self.site.displaced)
         return (
             live.exists() and live.stat().st_ino == number and not shared
-            and not (directory / "restore.sqlite3").exists()
+            and (not (prepared := directory / "restore.sqlite3").exists() or live.samefile(prepared))
         )
 
     def writes(self):
@@ -1558,7 +1632,8 @@ def _run_to(monkeypatch, files, run, step):
     with monkeypatch.context() as patch:
         for name in ("replace", "link", "unlink", "rename"):
             patch.setattr(os, name, patched(getattr(os, name)))
-        run()
+        with _watched(files.site):
+            run()
     return changes[0]
 
 
@@ -1675,7 +1750,10 @@ def _write_at(monkeypatch, host, moment, write, prepared):
                 with monkeypatch.context() as other:  # the program uses the real functions
                     for name, function in functions.items():
                         other.setattr(os, name, function)
+                    watched = set(WATCHED)
+                    WATCHED.clear()
                     write()
+                    WATCHED.update(watched)
             return result
 
         return change
@@ -1739,7 +1817,8 @@ def test_a_program_that_writes_and_crashes_between_two_steps(every_case, monkeyp
                 with monkeypatch.context() as patch:
                     steps = _write_at(patch, host, moment, write, prepared)
                     try:
-                        run()
+                        with _watched(site):
+                            run()
                     except ValueError:
                         ends["refused"] += 1
                     else:
@@ -1771,6 +1850,123 @@ def test_a_program_that_writes_and_crashes_between_two_steps(every_case, monkeyp
     assert min(ends.values()) > 20, ends
 
 
+def test_no_live_file_is_deleted_or_overwritten(every_case, monkeypatch, failed_look):
+    """For every end of the worker's recovery. The tests with a stop or a writer watch too."""
+
+    def check(folder, mode, state, by):
+        site = Site(folder, mode)
+        for change in (
+            site.live.unlink, lambda: os.replace(site.displaced, site.live),
+            lambda: shutil.copyfile(site.directory / "quiesced.sqlite3", site.live),
+            lambda: os.truncate(site.live, 0),
+        ):
+            with _watched(site), pytest.raises(AssertionError, match="the live file"):
+                change()
+        if by == "worker":
+            with _watched(site):
+                site.worker().host.restore_recovery_snapshot(site.job)
+                site.worker().host.restore_recovery_snapshot(site.job)
+            return
+        _fail_the_recovery(site, monkeypatch, failed_look, state)
+        with _watched(site):
+            site.recover()
+        _assert_recovered(site, state)
+        site.close()
+
+    every_case(check, count=20, mode=("wal", "journal"), state=END_STATES, by=("command",))
+    every_case(check, count=2, mode=("wal", "journal"), state=("",), by=("worker",))
+
+
+def test_what_is_written_right_before_a_change_is_kept(every_case, monkeypatch):
+    """After every look, and directly before the live file is moved or the restored one linked.
+
+    ``stop`` interrupts the run of the command that follows.
+    """
+
+    def check(folder, by, what, stop):
+        site = Site(folder)
+        site.job.update(state="rollback_failed", phase="recovering", restore_database=True)
+        site.worker().jobs.save(site.job)
+        # A stopped restore: only the main file still has its live name.
+        site.worker().host.prepare_restored_database(site.job, site.directory / "restore.sqlite3")
+        wal = Path(f"{site.live}-wal")
+        host_module.record_set(site.displaced, ["-wal"], site.live)
+        os.link(site.live, site.displaced)
+        os.rename(wal, f"{site.displaced}-wal")
+        reader = sqlite3.connect(site.live)
+        if what == "sidecar":
+            reader.execute("PRAGMA schema_version").fetchall()
+            reader.execute("SELECT value FROM records").fetchall()
+            assert wal.stat().st_size == 0
+        else:
+            reader.close()
+        other = folder / "other.db"
+        with closing(sqlite3.connect(other)) as connection, connection:
+            connection.execute("CREATE TABLE records (value)")
+            connection.executemany("INSERT INTO records VALUES (?)", [("late",)] * 40)
+        written = []
+
+        def patched(real):
+            def change(source, *target, **options):
+                at = Path(target[0]) if what == "publish" and target else Path(source)
+                right = what != "publish" or real is functions["link"]
+                if not written and right and at == (wal if what == "sidecar" else site.live):
+                    written.append(real)
+                    if what == "sidecar":
+                        reader.executemany("INSERT INTO records VALUES (?)", [("late",)] * 40)
+                        reader.commit()
+                    else:
+                        functions["replace"](other, site.live)
+                return real(source, *target, **options)
+
+            return change
+
+        functions = {name: getattr(os, name) for name in ("replace", "link", "unlink", "rename")}
+
+        def kept():
+            contents = [content for _, content in site.files().values()]
+            assert sum(content.count(b"late") for content in contents) >= 40, "lost"
+
+        with monkeypatch.context() as patch:
+            for name, function in functions.items():
+                patch.setattr(os, name, patched(function))
+            with pytest.raises(ValueError, match="changed during recovery"):
+                if by == "worker":
+                    site.worker().host.restore_recovery_snapshot(site.job)
+                else:
+                    site.recover()
+        assert written
+        kept()
+        taken = site.directory / "taken.partial"
+        if what != "publish":  # and it stays so until a person decides
+            before = site.files()
+            with pytest.raises(ValueError, match="changed during recovery; see taken.partial"):
+                site.worker().host.restore_recovery_snapshot(site.job)
+            assert site.files() == before
+            assert f"Kept by an earlier run: {taken}" in site.recover(apply=False)
+        if stop:
+            with monkeypatch.context() as patch, suppress(Interrupted):
+                _stop_at(patch, stop)
+                site.recover()
+            kept()
+        output = site.recover()
+        kept()
+        assert _records(site.live) == ["before"]
+        assert not taken.exists() and not site.guard.exists()
+        assert (site.directory / "set-aside-1").exists()
+        if what == "sidecar":
+            left = site.directory / "set-aside-1" / "database.sqlite3-wal"
+            assert f"beside them: {left}" in output and "Not finished: check" in output
+        else:
+            assert _records(site.displaced) == ["before", "candidate"]
+        reader.close()
+
+    every_case(
+        check, count=66, by=("worker", "command"), what=("sidecar", "main", "publish"),
+        stop=range(11),
+    )
+
+
 def test_what_a_main_file_says_about_its_sidecar(every_case):
     """At the live place no record is needed, so only the files themselves can object."""
 
@@ -1800,17 +1996,22 @@ def test_what_a_main_file_says_about_its_sidecar(every_case):
 
 
 def test_a_write_in_the_last_moment_is_noticed(tmp_path, monkeypatch):
-    """After the last look, before the restored database is moved to the live place."""
+    """After the last look, before the restored database gets the live name.
+
+    A sidecar without its main file is the one thing that can still come to lie beside it.
+    """
     site = Site(tmp_path)
-    host, replaced = site.worker().host, os.replace
+    host, linked = site.worker().host, os.link
 
-    def replace(source, target):
+    def link(source, target):
         if Path(target) == site.live:
-            monkeypatch.setattr(os, "replace", replaced)
+            monkeypatch.setattr(os, "link", linked)
             site.write_late(hot=True)
-        replaced(source, target)
+            site.live.unlink()
+            Path(f"{site.live}-shm").unlink()
+        linked(source, target)
 
-    monkeypatch.setattr(os, "replace", replace)
+    monkeypatch.setattr(os, "link", link)
     with pytest.raises(ValueError, match="changed during recovery"):
         host.restore_recovery_snapshot({**site.job, "restore_database": True})
     assert _records(site.displaced) == ["before", "candidate"]

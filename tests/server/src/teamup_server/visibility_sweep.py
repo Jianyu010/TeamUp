@@ -406,8 +406,9 @@ def _reached(status: int, content: bytes) -> bool:
 
 def sweep_other_names(world: World, caller: Member, hidden_room_id: str, open_room_id: str) -> int:
     """The hidden ID where a route calls it something else, and as a page cursor."""
-    # A cursor is a position in the ID order, so compare with the ID right next to it.
-    neighbor = hidden_room_id[:-1] + ("1" if hidden_room_id[-1] == "0" else "0")
+    # A cursor is a position in the ID order, so compare with the ID right before it: only
+    # the hidden room itself lies between the two.
+    neighbor = str(UUID(int=UUID(hidden_room_id).int - 1))
     values = (neighbor, hidden_room_id)
     probes = [
         ("GET", lambda v: f"/v1/dms/{v}/messages", None),
