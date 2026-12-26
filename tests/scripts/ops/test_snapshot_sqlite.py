@@ -77,6 +77,62 @@ def test_copies_commits_in_live_wal_to_private_standalone_file(tmp_path):
         assert not destination.with_name(destination.name + "-wal").exists()
 
 
+def write_between_steps(monkeypatch, source: Path, commits: int) -> list[int]:
+    """Commit from another connection each time the copy looks at the clock, `commits` times.
+
+    The copy looks once after every step, so the order is fixed. The time is up after the last.
+    """
+    done: list[int] = []
+
+    def clock() -> float:
+        if len(done) >= commits:
+            return float("inf")
+        with closing(sqlite3.connect(source, timeout=0)) as writer, writer:
+            writer.execute("INSERT INTO messages VALUES (x'00')")
+        done.append(1)
+        return 0
+
+    monkeypatch.setattr(snapshot_sqlite, "monotonic", clock)
+    return done
+
+
+def large_source(tmp_path: Path, journal_mode: str) -> Path:
+    source = tmp_path / "live.db"
+    with closing(sqlite3.connect(source)) as writer, writer:
+        writer.execute("PRAGMA page_size = 4096")  # The number of steps depends on it.
+        writer.execute(f"PRAGMA journal_mode = {journal_mode}")
+        writer.execute("CREATE TABLE messages (body BLOB)")
+        writer.executemany("INSERT INTO messages VALUES (zeroblob(?))", [(1024 * 1024,)] * 8)
+    return source
+
+
+def test_commits_during_the_copy_do_not_start_it_over(tmp_path, monkeypatch):
+    # SQLite starts an online copy over at each commit of another connection, so the copy of
+    # a busy Server never ended. Eight steps are enough here; forty commits would allow more.
+    source = large_source(tmp_path, "WAL")
+    copy = tmp_path / "copy.db"
+    commits = write_between_steps(monkeypatch, source, commits=40)
+
+    snapshot_sqlite.copy_database(source, copy, timeout_seconds=1)
+
+    assert 8 <= len(commits) < 40
+    with closing(sqlite3.connect(copy)) as result:
+        copied = result.execute("SELECT count(*) FROM messages").fetchone()[0]
+    # One moment of the database: the first look at the clock comes before the copy begins.
+    assert copied == 8 + 1
+
+
+def test_the_copy_does_not_block_writers_of_a_database_without_wal(tmp_path, monkeypatch):
+    # There a held read lock would make every commit wait for the end of the copy.
+    source = large_source(tmp_path, "DELETE")
+    commits = write_between_steps(monkeypatch, source, commits=5)
+
+    with pytest.raises(TimeoutError):
+        snapshot_sqlite.copy_database(source, tmp_path / "copy.db", timeout_seconds=1)
+
+    assert len(commits) == 5
+
+
 def test_existing_snapshot_stays_intact(tmp_path):
     source = tmp_path / "live.db"
     destination = tmp_path / "snapshot.sqlite3"
