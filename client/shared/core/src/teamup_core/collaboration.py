@@ -2652,16 +2652,18 @@ def ledger_state_offline(
         if problem := wal_header_problem(path):
             raise CollaborationError(problem)
         wal = path.with_name(f"{path.name}-wal")
-        has_wal = wal.exists() and wal.stat().st_size > 0
         try:
             with closing(
                 sqlite3.connect(f"{path.as_uri()}?mode=rw", uri=True, isolation_level=None, timeout=1)
             ) as connection:
                 # Closing would move a crashed Server's WAL into the database. Without a WAL
                 # there is nothing to move, and closing takes away the empty one made here.
-                connection.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, has_wal)
+                # Only under the lock can no other process add one any more.
+                connection.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
                 connection.execute("PRAGMA locking_mode = EXCLUSIVE")
                 connection.execute("BEGIN EXCLUSIVE")
+                has_wal = wal.exists() and wal.stat().st_size > 0
+                connection.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, has_wal)
                 if storage is not None:
                     storage.verify()
                 tables = {
