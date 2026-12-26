@@ -256,6 +256,7 @@ class BindingManager:
         self._account_verification = asyncio.Lock()
         self._account_verified = False
         self.account_owner: str | None = None
+        self._saved_token_owner: tuple[str | None, str | None] | None = None
         self.registration_token = config.account_token or config.enrollment_key
         self.owner_key = owner_key(config)
         address = server_address(config)
@@ -818,6 +819,15 @@ class BindingManager:
             self.account_token,
             include_session_status=include_session_status,
         )
+
+    async def console_account_owner(self) -> str | None:
+        """The account of this Console: the signed-in one, or that of a saved token."""
+        if self._signed_in_console:
+            return await self.verify_account()
+        if self._saved_token_owner is None or self._saved_token_owner[0] != self.account_token:
+            token = self.account_token
+            self._saved_token_owner = (token, await self.verify_console_account())
+        return self._saved_token_owner[1]
 
     async def verify_session_owner(
         self, session: Session, owner_id: str | None

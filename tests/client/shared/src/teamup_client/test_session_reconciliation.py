@@ -663,6 +663,8 @@ def test_task_page_requires_a_retryable_failure_from_every_unsuccessful_reader(
                 raise ClientError(code, "Server rejected the read")
             if path == f"/rooms/{room}/tasks":
                 return {"tasks": [task], "next_after": None}
+            if path == "/room-directory":
+                return {"rooms": [], "next_after": None}
             return await super().request(method, path, token, **kwargs)
 
     async def scenario():
@@ -732,6 +734,7 @@ def test_task_page_requires_a_retryable_failure_from_every_unsuccessful_reader(
                 )
                 assert await reader.tasks(room, "open", 0, prior_readers=prior_readers) == prior_payload
             assert coordinator.console_bindings_pending() is workspace_waits
+            assert ("bindings_pending" in await reader.live_workspace()) is workspace_waits
             for session, member_error in zip(sessions, member_errors, strict=True):
                 saved = {"sessions": [{"id": session.id, "state": "ready", "member_id": MEMBER}]}
                 assert reader.workspace_has_denied_binding(saved) is (member_error in {"not_found", "forbidden"})

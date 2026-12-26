@@ -14,7 +14,9 @@ ROOT = Path(__file__).resolve().parents[2]
 # tests/client/windows-wsl, test POSIX-only tools; some cannot even be imported on Windows.
 WINDOWS_OPS = (
     "tests/scripts/ops/test_check_windows_migration.py",
+    "tests/scripts/ops/test_dispatch_backup.py",
     "tests/scripts/ops/test_restore_backup.py",
+    "tests/scripts/ops/test_restore_ledger.py",
     "tests/scripts/ops/test_snapshot_sqlite.py",
 )
 

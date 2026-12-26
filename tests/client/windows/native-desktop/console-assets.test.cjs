@@ -213,18 +213,24 @@ test('member-scoped invitation, trusted-pool, and retention routes obey protocol
     ['GET','/api/room-invitations?session=actor&room=room'],
     ['GET','/api/room-trusted-pool?session=actor&room=room'],
     ['GET','/api/private-retention-policy?session=actor'],
+    ['GET','/api/room-visible-to?session=actor&room=room'],
     ['POST','/api/room-invitations/accept?session=actor&room=room&expected_member=member'],
     ['POST','/api/room-invitations/revoke?session=actor&room=room&expected_member=member'],
     ['POST','/api/room-trusted-pool/proposals?session=actor&room=room'],
+    ['POST','/api/hidden-rooms?session=actor'],
   ];
   for(const [method,path] of routes) {
     assert.equal((await handler(local(path,method))).status,200,path);
   }
   assert.deepEqual(seen,routes.map(([method,path])=>[method,new URL('teamup://console'+path).pathname,
     new URL('teamup://console'+path).search]));
-  assert.equal((await handler(local(routes[4][1],'POST','https://untrusted.example'))).status,403);
+  assert.equal((await handler(local(routes[5][1],'POST','https://untrusted.example'))).status,403);
   assert.equal((await handler(local(routes[0][1],'GET','https://untrusted.example'))).status,403);
   assert.equal((await handler(local('/api/my-invitations?session=actor','POST'))).status,404);
   assert.equal((await handler(local('/api/room-invitations/accept?session=actor&room=room','GET'))).status,404);
+  // This shell has no signed-in human route (client-console.md#hidden-rooms-795).
+  for (const action of ['grant','revoke']) {
+    assert.equal((await handler(local('/api/room-visible-to/'+action+'?room=room','POST'))).status,404);
+  }
   assert.equal(seen.length,routes.length);
 });

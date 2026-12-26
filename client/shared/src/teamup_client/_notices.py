@@ -105,6 +105,13 @@ def _decode_manifest(text: str | None) -> BatchManifest | None:
     return tuple(events), digest
 
 
+# The rooms that something is stored about for one member.
+_ROOMS_STORED = " UNION ".join(
+    f"SELECT lower(room_id) AS room_id FROM {table} WHERE binding_scope = :scope"
+    for table in ("notices", "room_control_notices", "room_arrival_notices", "room_names")
+)
+
+
 class DispatchSlot(NamedTuple):
     scope: str
     epoch: int
@@ -570,6 +577,12 @@ class NoticeStore:
         if source_scope == target_scope:
             return
         with self._db:
+            # A hidden room stays hidden, also when the target scope knew it as another kind.
+            self._db.execute(
+                "UPDATE room_kinds SET hidden = 1 WHERE binding_scope = ? AND room_id IN"
+                " (SELECT room_id FROM room_kinds WHERE binding_scope = ? AND hidden = 1)",
+                (target_scope, source_scope),
+            )
             for table in (
                 "notices",
                 "dm_notices",
@@ -2207,19 +2220,56 @@ class NoticeStore:
             "SELECT room_id FROM room_kinds WHERE binding_scope = ? AND hidden = 1", (scope,)
         )}
 
+    def remembers_hidden_room(self, room_id) -> bool:
+        return self._db.execute(
+            "SELECT 1 FROM room_kinds WHERE room_id = ? AND hidden = 1", (room_id.lower(),)
+        ).fetchone() is not None
+
+    def ended_hidden_rooms(self, live_scopes, owner_id) -> dict[str, list[tuple[str, str]]]:
+        """The hidden rooms whose session has ended, for one account.
+
+        Each room comes with the scopes that remember it and their members. Without an
+        account, the rooms of every member whose account was never confirmed.
+        """
+        rooms: dict[str, list[tuple[str, str]]] = {}
+        for room_id, scope, member_id, owner in self._db.execute(
+            "SELECT room_id, binding_scope, member_id, owner_id FROM room_kinds"
+            " LEFT JOIN binding_members USING (binding_scope) WHERE hidden = 1"
+        ):
+            if scope not in live_scopes and owner == owner_id:
+                rooms.setdefault(room_id, []).append((scope, member_id))
+        return rooms
+
+    def hidden_room_owners(self) -> set[str | None]:
+        """The accounts of the members that remember a hidden room."""
+        return {owner for (owner,) in self._db.execute(
+            "SELECT DISTINCT owner_id FROM room_kinds"
+            " LEFT JOIN binding_members USING (binding_scope) WHERE hidden = 1"
+        )}
+
     def unplaced_rooms(self, scope) -> set[str]:
         """Rooms something is stored about that were not looked up yet.
 
         An older Client did not keep which are hidden, and an event can arrive before any answer.
         """
-        tables = ("notices", "room_control_notices", "room_arrival_notices", "room_names")
-        stored = " UNION ".join(
-            f"SELECT lower(room_id) AS room_id FROM {table} WHERE binding_scope = :scope" for table in tables
-        )
         return {room_id for (room_id,) in self._db.execute(
-            f"SELECT room_id FROM ({stored}) WHERE room_id IS NOT NULL AND room_id NOT IN"
+            f"SELECT room_id FROM ({_ROOMS_STORED}) WHERE room_id IS NOT NULL AND room_id NOT IN"
             " (SELECT room_id FROM room_kinds WHERE binding_scope = :scope)", {"scope": scope}
         )}
+
+    def forget_idle_room_kind(self, scope, room_id):
+        """Drop the mark of an ended session's room, unless something stored still needs it.
+
+        What is stored about a hidden room can only be deleted later while it is marked.
+        """
+        with self._db:
+            self._db.execute(
+                "DELETE FROM room_kinds WHERE binding_scope = :scope AND room_id = :room"
+                f" AND room_id NOT IN (SELECT room_id FROM ({_ROOMS_STORED}) WHERE room_id IS NOT NULL)"
+                " AND NOT EXISTS (SELECT 1 FROM local_notices WHERE binding_scope = :scope"
+                " AND instr(lower(payload), :room) > 0)",
+                {"scope": scope, "room": room_id},
+            )
 
     def forget_room_kind(self, scope, room_id):
         with self._db:

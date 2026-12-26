@@ -260,3 +260,15 @@ def test_timeout_with_retained_staging_warns_without_paths(monkeypatch, capsys):
     assert "private staging retained" in captured.err
     assert "snapshot" not in captured.err
     assert "destination" not in captured.err
+
+
+def test_the_ledger_options_belong_together(monkeypatch, capsys):
+    monkeypatch.syspath_prepend(str(SCRIPT.parent))
+    import restore_backup
+
+    argv = _restore_argv()
+    monkeypatch.setattr(sys, "argv", [*argv, "--ledger", "ledger.jsonl"])
+    with pytest.raises(SystemExit) as stopped:
+        restore_backup.main()
+    assert stopped.value.code == 2
+    assert "belong together" in capsys.readouterr().err

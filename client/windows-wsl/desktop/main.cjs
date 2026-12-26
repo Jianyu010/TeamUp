@@ -16,6 +16,8 @@ protocol.registerSchemesAsPrivileged([{
 }]);
 
 const {createSettings, runHelper} = require(app.isPackaged ? "./settings.cjs" : "../../shared/desktop/settings.cjs");
+const {createStartupNotice, startupReason} = require(app.isPackaged ? "./startup.cjs" : "../../shared/desktop/startup.cjs");
+const startupNotice = createStartupNotice();
 const sshProvider = app.isPackaged ? join(process.resourcesPath, "ssh.py") : join(__dirname, "../../shared/desktop/ssh.py");
 const base = process.env.TEAMUP_DESKTOP_CONFIG || "~/.config/teamup/client.json";
 let settings;
@@ -44,7 +46,8 @@ async function prepareConsole() {
       : process.platform === "win32"
         ? "Check WSL2, Python 3 and the installed TeamUp Client profile. See the Windows setup instructions."
         : "Check the installed TeamUp Client runtime and try opening TeamUp again.";
-    throw new Error(detail || "TeamUp could not start the local Client console.");
+    throw Object.assign(new Error(detail || "TeamUp could not start the local Client console."),
+      {reason: startupReason(error, {localRuntime: process.platform !== "win32"})});
   }
   return parseLaunch(stdout);
 }
@@ -60,11 +63,14 @@ function getEndpoint() {
     endpointPromise = pending;
     answerExpires = Infinity;
     pending.then(endpoint => {
-      if (!endpoint.setupStatus || endpointPromise !== pending) return;
+      if (endpointPromise !== pending) return;
+      startupNotice.show();
+      if (!endpoint.setupStatus) return;
       const now = performance.now();
       answerExpires = now + (now - started < slowLaunch ? attemptReuse : lateAnswerReuse);
-    }, () => {
+    }, error => {
       if (endpointPromise !== pending) return;
+      startupNotice.show(error.reason);
       failedLaunch = pending;
       answerExpires = performance.now() + attemptReuse;
     });
@@ -90,6 +96,7 @@ async function openConsole() {
     },
   });
   mainWindow = consoleWindow;
+  startupNotice.attach(consoleWindow.webContents);
   consoleWindow.once("closed", () => {
     mainWindow = null;
     endpointPromise = null;
