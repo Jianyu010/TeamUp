@@ -8,7 +8,8 @@ import sys
 import time
 from contextlib import closing
 from datetime import UTC, datetime
-from types import SimpleNamespace
+from itertools import count
+from pathlib import Path
 from unittest.mock import patch
 
 import httpx
@@ -20,6 +21,8 @@ from tests.scenarios.perf import _http
 from tests.scenarios.perf.benchmarks import metric, ms
 
 OPS = _stack.ROOT / "scripts" / "ops"
+# How long the capture waits for a source write in the middle of its snapshot.
+WRITE_DURING_SNAPSHOT_WITHIN = 10
 
 
 def _auth(member):
@@ -269,7 +272,12 @@ def _run_cli(script, *args):
 
 
 def _capture_and_receive(source, scratch, receiver):
-    """Capture online, including off-host publication where supported."""
+    """Capture online, including off-host publication where supported.
+
+    Returns the snapshot, its digest and publication time, three clock readings, when
+    the snapshot itself began and ended, and the seconds that the capture spent on
+    waiting for a write and on its restore test.
+    """
     if sys.platform == "win32":
         snapshot = receiver / "snapshot.sqlite3"
         started = time.perf_counter()
@@ -288,15 +296,17 @@ def _capture_and_receive(source, scratch, receiver):
             published,
             time.perf_counter(),
             (started, published),
+            (0.0, 0.0),
         )
 
     from scripts.ops import pull_backup
     host, label = "teamup-recovery-drill", "synthetic"
     options = ["--root", str(receiver), "--source", label]
     ssh_config = scratch / "unused-ssh-config"
-    capture_window = []
+    run_capture = pull_backup.run_capture
 
-    def local_transport(command, **kwargs):
+    def capture_locally(command, *args, **kwargs):
+        """Run the receiver's own capture, with only its SSH command replaced."""
         assert command == [
             "/usr/bin/ssh",
             "-F",
@@ -311,67 +321,78 @@ def _capture_and_receive(source, scratch, receiver):
             host,
             label,
         ]
-        capture_window.append(time.perf_counter())
-        result = _stack.run_process(
-            [
-                sys.executable,
-                str(OPS / "capture_backup.py"),
-                "--source",
-                str(source),
-                "--scratch",
-                str(scratch),
-                "--timeout-seconds",
-                "20",
-            ],
-            stdin=kwargs["stdin"],
-            stdout=kwargs["stdout"],
-            stderr=kwargs["stderr"],
-            timeout=kwargs["timeout"],
-        )
-        capture_window.append(time.perf_counter())
-        return result
+        local = [
+            sys.executable,
+            str(Path(__file__).with_name("_timed_capture.py")),
+            str(OPS),
+            str(scratch),
+            str(WRITE_DURING_SNAPSHOT_WITHIN),
+            "--source",
+            str(source),
+            "--scratch",
+            str(scratch),
+            "--timeout-seconds",
+            "20",
+            # The capture finds the Server's ledger itself and tests the pair with this.
+            "--teamup-server",
+            str(Path(sys.executable).with_name("teamup-server")),
+        ]
+        return run_capture(local, *args, **kwargs)
 
-    adapter = SimpleNamespace(
-        run=local_transport,
-        DEVNULL=subprocess.DEVNULL,
-        TimeoutExpired=subprocess.TimeoutExpired,
-    )
     started = time.perf_counter()
-    with patch.object(pull_backup, "subprocess", adapter):
-        assert (
-            pull_backup.main(
-                [
-                    "pull",
-                    *options,
-                    "--host",
-                    host,
-                    "--ssh-config",
-                    str(ssh_config),
-                    "--ssh-timeout-seconds",
-                    "25",
-                ]
-            )
-            == 0
-        ), "receiver failed to publish a verified backup generation"
+    with patch.object(pull_backup, "run_capture", capture_locally):
+        status = pull_backup.main(
+            [
+                "pull",
+                *options,
+                "--host",
+                host,
+                "--ssh-config",
+                str(ssh_config),
+                "--ssh-timeout-seconds",
+                "25",
+            ]
+        )
     published = time.perf_counter()
+    assert not (scratch / "copying").exists() or (scratch / "written").exists(), (
+        "no source write was committed during the snapshot"
+    )
+    assert status == 0, "receiver failed to publish a verified backup generation"
+    times = json.loads((scratch / "times.json").read_text())
     _run_cli("pull_backup.py", "check", *options, "--max-age-hours", "1")
     [generation] = [path for path in receiver.iterdir() if path.is_dir()]
     manifest = json.loads((generation / "manifest.json").read_text())
+    record = manifest["sources"][label]
+    if sys.platform == "linux":
+        # Elsewhere the capture cannot see which ledger the running Server uses.
+        assert record["ledger"]["problem"] is None and record["ledger"]["file"], record
     return (
-        generation / manifest["sources"][label]["file"],
-        manifest["sources"][label]["sha256"],
+        generation / record["file"],
+        record["sha256"],
         manifest["created_at"],
         started,
         published,
         time.perf_counter(),
-        tuple(capture_window),
+        tuple(times["snapshot"]),
+        (times["held"], times["restore_test"]),
     )
 
 
-async def _send_backup_messages(client, room, start, stop):
+async def _send_backup_messages(client, room, start, stop, capture=None, scratch=None):
+    """Send the messages; return when each was sent and answered.
+
+    Past the last one, go on only until ``capture`` has seen its write or is done:
+    every write in the middle of an online copy starts that copy again.
+    """
     path = f"/v1/rooms/{room}/messages"
     samples = []
-    for sequence in range(start, stop):
+    for sequence in count(start):
+        if sequence >= stop and (
+            capture is None or capture.done() or (scratch / "written").exists()
+        ):
+            return samples
+        copying = capture is not None and (scratch / "copying").exists()
+        sent = time.perf_counter()
         response = await client.post(
             path,
             json={
@@ -380,8 +401,9 @@ async def _send_backup_messages(client, room, start, stop):
             },
         )
         response.raise_for_status()
-        samples.append((time.perf_counter(), response.json()))
-    return samples
+        samples.append((sent, time.perf_counter(), response.json()))
+        if copying:
+            (scratch / "written").touch()
 
 
 async def _live_capture(client, room, source, scratch, receiver, seed_end, write_count):
@@ -392,7 +414,13 @@ async def _live_capture(client, room, source, scratch, receiver, seed_end, write
     )
     try:
         writes = await _send_backup_messages(
-            client, room, seed_end, seed_end + write_count
+            client,
+            room,
+            seed_end,
+            seed_end + write_count,
+            # The Windows capture does not wait for a write.
+            None if sys.platform == "win32" else capture,
+            scratch,
         )
     except BaseException as write_error:
         # Wait for the capture before workspace teardown, even on cancellation.
@@ -431,6 +459,9 @@ async def backup_restore(ws, quick, profile):
             directory.mkdir(mode=0o700)
 
     ledger_path = ws.path("reconciliation.jsonl")
+    if sys.platform != "win32":
+        # A new ledger starts as an empty file (docs/modules/server-backup.md, `missing`).
+        ledger_path.touch(mode=0o600)
     keys = {"owner": _stack.new_secret(), "peer": _stack.new_secret()}
     source = _stack.Server(
         ws, keys, server_args=("--reconciliation-ledger", str(ledger_path))
@@ -544,12 +575,14 @@ async def backup_restore(ws, quick, profile):
         receive_start,
         receive_end,
         verification_end,
-        (capture_start, capture_end),
+        (snapshot_start, snapshot_end),
+        (held, restore_test),
     ) = capture
     live_commits = sum(
-        capture_start <= committed <= capture_end for committed, _ in written
+        snapshot_start <= sent and answered <= snapshot_end
+        for sent, answered, _ in written
     )
-    assert live_commits > 0, "no source writes committed during the capture process"
+    assert live_commits > 0, "no source writes committed during the snapshot"
 
     with closing(source.api()) as api:
         after_capture = api.send(creator, live_room, "Post-capture source sentinel")
@@ -639,7 +672,7 @@ async def backup_restore(ws, quick, profile):
             )
             == 409
         )
-        expected = [message for _, message in seeded + written]
+        expected = [message for *_, message in seeded + written]
         history = _read_history(api, creator, live_room, len(expected))
         assert len(history) >= seed_count, (
             "recovery lost writes committed before capture"
@@ -664,7 +697,7 @@ async def backup_restore(ws, quick, profile):
     recovery_ms = ms(time.perf_counter() - started)
     recovered.stop()
     with closing(source.api()) as api:
-        assert api.history(creator, live_room, after=written[-1][1]["message_id"]) == [
+        assert api.history(creator, live_room, after=written[-1][2]["message_id"]) == [
             after_capture
         ], "restored Server writes changed the source"
 
@@ -686,9 +719,11 @@ async def backup_restore(ws, quick, profile):
             rows_recovered=len(history),
             recovery_point_at=history[-1]["created_at"],
             generation_published_at=published_at,
+            # Not part of the latency and the lag, which keep their meaning from before #899.
+            capture_restore_test_ms=ms(restore_test),
         )
         for name, unit, value in (
-            ("backup_capture_receive_latency", "ms", ms(receive_end - receive_start)),
+            ("backup_capture_receive_latency", "ms", ms(receive_end - receive_start - held - restore_test)),
             ("backup_verify_latency", "ms", ms(verification_end - receive_end)),
             ("backup_snapshot_size", "bytes", snapshot.stat().st_size),
             ("backup_restore_latency", "ms", ms(restored_at - started)),
@@ -701,6 +736,7 @@ async def backup_restore(ws, quick, profile):
                         datetime.fromisoformat(published_at)
                         - datetime.fromisoformat(history[-1]["created_at"])
                     ).total_seconds()
+                    - restore_test
                 ),
             ),
         )
