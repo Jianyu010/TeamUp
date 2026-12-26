@@ -973,7 +973,7 @@ class Coordinator:
         delay = 0.25
         rejected_delay = MEMBER_REJECTION_RETRY_SECONDS
         while True:
-            rejected = False
+            rejected = accepted = False
             try:
                 if self.bindings.suspended(session):
                     await self.lifecycle.sync_retirement(session)
@@ -981,6 +981,7 @@ class Coordinator:
                     await self._verify_member(session, ask=True)
                     if binding is not session.binding:
                         return
+                    accepted = True
                     watcher: ChangeWatcher = self._watcher(binding.member_token)
                     async with watcher.watch_changes() as signals:
                         await self._watch_stream(binding, session, signals)
@@ -992,6 +993,10 @@ class Coordinator:
                     self.bindings.suspend_binding(
                         session, inconsistent=session.inconsistent, retryable=False
                     )
+                if accepted and not session.identity_ready.is_set():
+                    # It worked when this round began, so learn now how it ended (#918).
+                    with suppress(ClientError, OSError, OverflowError, sqlite3.Error):
+                        await self.bindings.learn_end(session, self.lifecycle.sync_retirement)
             except (OSError, OverflowError, sqlite3.Error):
                 pass
             if session.identity in self.bindings.retired or (

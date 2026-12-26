@@ -309,7 +309,7 @@ async def exercise(
 
 
 async def binding_swap(ws, quick, profile):
-    rooms, concurrency, rounds = (2, 4, 2) if quick else (8, 32, 6)
+    rooms, concurrency, rounds = (2, 4, 3) if quick else (8, 32, 6)
     clock = RoomClock()
     sender_key = _stack.new_secret()
     async with (
