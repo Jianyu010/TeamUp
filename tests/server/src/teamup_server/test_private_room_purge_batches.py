@@ -9,6 +9,7 @@ the database, write to it, or "crash" at every batch boundary.
 from __future__ import annotations
 
 import json
+import logging
 import re
 import shutil
 import sqlite3
@@ -698,6 +699,62 @@ def test_an_index_with_the_right_name_but_the_wrong_rows_stops_the_purge(
     assert _dump(world.path) == before
     with svc._transaction(write=True) as connection:
         connection.execute(f"DROP INDEX {name}")
+    timer.now += 601
+    _drain(svc)
+    assert _purged(world.path, world.room)
+
+
+@pytest.mark.parametrize(("other", "usable"), [
+    ("INBOX_EVENTS_BY_MESSAGE ON inbox_events (member_id)", False),
+    ("INBOX_EVENTS_BY_MESSAGE ON inbox_events (message_id) WHERE kind = 'message'", False),
+    ("Inbox_Events_By_Message ON inbox_events (message_id)", True),
+])
+def test_an_index_counts_by_its_name_whatever_its_case(world, caplog, timer, other, usable) -> None:
+    """SQLite ignores case in a name. Taken for missing, such an index stayed as it was after
+    the build, and the purge ran without a usable index and without a log line (#835)."""
+    with closing(sqlite3.connect(world.path)) as connection:
+        connection.execute("DROP INDEX inbox_events_by_message")
+        connection.execute(f"CREATE INDEX {other}")
+    svc = _Service(world.path, world.clock)
+    with caplog.at_level(logging.INFO):
+        assert not svc.sweep_private_rooms()
+    assert "Built index" not in caplog.text  # Neither the wrong one nor the right one is replaced.
+    assert _purged(world.path, world.room) is usable
+    assert ("is not a complete index" in caplog.text) is not usable
+    if usable:
+        return
+    before = _dump(world.path)
+    with pytest.raises(ReconciliationLedgerError, match="lacks an index"):
+        _Service(world.path, world.clock).reconcile_restored_database()
+    assert _dump(world.path) == before
+    with svc._transaction(write=True) as connection:
+        connection.execute("DROP INDEX INBOX_EVENTS_BY_MESSAGE")
+    timer.now += 601
+    _drain(svc)
+    assert _purged(world.path, world.room)
+
+
+def test_an_index_in_another_case_that_comes_before_the_build_is_seen_after_it(
+    world, monkeypatch, caplog, timer
+) -> None:
+    """The look found no index of that name; one in another case is there when the build runs."""
+    _without_indexes(world)
+    svc = _Service(world.path, world.clock)
+    create = core._create_delete_index
+
+    def racing(connection: sqlite3.Connection, name: str, table: str, column: str) -> None:
+        if name == "inbox_events_by_message":
+            connection.execute(f"CREATE INDEX {name.upper()} ON {table} (member_id)")
+        create(connection, name, table, column)
+
+    monkeypatch.setattr(core, "_create_delete_index", racing)
+    assert not svc.sweep_private_rooms()
+    assert "Index inbox_events_by_message is not a complete index" in caplog.text
+    assert not _purged(world.path, world.room)
+    assert set(_index_pages(world.path)) == _INDEXES - {"inbox_events_by_message"}
+    monkeypatch.setattr(core, "_create_delete_index", create)
+    with svc._transaction(write=True) as connection:
+        connection.execute("DROP INDEX INBOX_EVENTS_BY_MESSAGE")
     timer.now += 601
     _drain(svc)
     assert _purged(world.path, world.room)
