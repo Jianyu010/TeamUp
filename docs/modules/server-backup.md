@@ -401,9 +401,9 @@ Append requires a supported decision kind, a string timestamp and a JSON object 
 
 Each record must end in a newline. Short writes are completed under lock. A write or sync error, such as a full disk, fails the operation, and the writer cuts the ledger back to its earlier length before it releases the lock, so the decision can be tried again. If cutting back fails too, or the end of the file is not what this append wrote, the error names both problems: stop writers and verify the ledger before retrying. An interrupt that arrives after the sync, while the lock is released, keeps the complete entry although the operation fails. This is safe: the ledger is then ahead of the database, and a restore applies the decision. Trying the operation again adds a second entry for it. A process that is killed during an append can still leave a partial entry. A partial or unterminated entry blocks further appends, the start of the Server and promotion. The error names `teamup-server repair-ledger`, described next. For any other damage, recover from a verified complete ledger without discarding any surviving security decisions.
 
-#### Remove an unterminated last line (#904)
+#### Repair an unterminated last line (#904)
 
-A Server that is killed while it appends can leave the beginning of a line at the end of the ledger. The decision was then refused or never answered, and the database does not hold it. Stop the Server and look at the line:
+A Server that is killed while it appends can leave a last line without its newline. Stop the Server and look at the line:
 
 ```sh
 teamup-server repair-ledger --db /path/to/teamup.db --ledger /path/to/reconciliation.jsonl
@@ -411,15 +411,20 @@ teamup-server repair-ledger --db /path/to/teamup.db --ledger /path/to/reconcilia
 
 This changes nothing. It verifies every complete line, checks that the ledger holds each hidden-room decision that the database has applied, and shows the unterminated line with its position, size and SHA-256. Without such a line it says that there is nothing to do. It refuses any other damage, and it refuses while a Server or another program has the database open.
 
-**Before you remove the line, consider how it came about.** After a kill or a power failure during an append it is safe to remove. If the file was damaged later, for example by a failing disk or an incomplete copy, the line can be a decision that was committed; then use a complete copy of the ledger instead. If the output says that the line is a complete record, only its newline is missing, and the decision may have been committed.
+What to do depends on the line, and the output says which case it is:
 
-To remove the line, pass the SHA-256 that was shown:
+- **Only a part of a record: remove it.** After a kill or a power failure during an append, its decision was never committed. If the file was damaged later, for example by a failing disk or an incomplete copy, the line can be the rest of a committed decision; then use a complete copy of the ledger instead.
+- **A complete record that lacks only its newline: finish it.** Its decision may have been committed. An extra entry only repeats a decision that was already taken, but a lost one can undo it. So `--remove` always refuses such a line.
+- **A complete entry that this version does not know:** it was written by a newer version. This version neither removes nor finishes it. Install the newer version again and run its `repair-ledger`.
+
+Pass the SHA-256 that was shown, to finish the line or to remove it:
 
 ```sh
+teamup-server repair-ledger --db /path/to/teamup.db --ledger /path/to/reconciliation.jsonl --finish <sha256>
 teamup-server repair-ledger --db /path/to/teamup.db --ledger /path/to/reconciliation.jsonl --remove <sha256>
 ```
 
-The command first saves the line in a new file beside the ledger, `<ledger>.removed-<position>-<start of the SHA-256>`, readable by the owner only. It never overwrites a file. Then it cuts exactly those bytes, under the ledger's lock. If the line is no longer the one that was shown, nothing is changed. Complete lines are never removed.
+`--finish` appends exactly the missing newline and syncs the file. `--remove` first saves the line in a new file beside the ledger, `<ledger>.removed-<position>-<start of the SHA-256>`, readable by the owner only. It never overwrites a file. Then it cuts exactly those bytes. Both work under the ledger's lock. If the line is no longer the one that was shown, nothing is changed. Complete lines are never removed.
 
 The #401 regression suite passed on macOS arm64 with Python 3.13.13. It exercises competing writers, blocked readers, short writes, failed sync and recovery from incomplete records. Native Windows remains unverified. Reproduce from a synced checkout with
 
