@@ -1010,6 +1010,10 @@ def test_a_session_that_never_joined_needs_no_person(tmp_path, monkeypatch, rest
         own = world.session.binding.member_token
         if 0 in restarts:
             world.start()
+            with pytest.raises(ClientError) as refused:
+                await world.manager.verify_member(world.session, world.check)
+            assert refused.value.code == "not_registered"  # Not shown as a refused credential.
+            assert world.session.refused_since is None
         if release:
             assert (await world.release())["released"] is False
         await world.run(("connect", "lost" if lost else "answered"))
@@ -1102,6 +1106,21 @@ def test_an_ended_credential_of_another_address_is_not_used_again(tmp_path, monk
         world.start()
         await world.manager.connect_binding(world.session, member, world.check)
         assert world.session.member_id == member and world.session.binding.member_token != own
+
+    in_world(tmp_path, monkeypatch, False, body)
+
+
+def test_a_release_ends_the_wait_after_a_refusal(tmp_path, monkeypatch):
+    async def body(world):
+        monkeypatch.setattr(_bindings, "monotonic", lambda: 0.0)
+        await world.run(("register", "lost"))
+        member = world.places["one"].held(IDENTITY, FIRST)
+        await world.run(("wrong", "held"))
+        await world.run(("hook",))
+        await world.run(("release", "answered"))
+        await world.run(("wrong", None))
+        await world.manager.verify_member(world.session, world.check, ask=False)
+        assert world.session.member_id == member
 
     in_world(tmp_path, monkeypatch, False, body)
 
