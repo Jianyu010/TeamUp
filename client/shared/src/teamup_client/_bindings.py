@@ -926,6 +926,13 @@ class BindingManager:
             return self.retired_error()
         return await self.reconcile_displacement(session)
 
+    async def learn_end(self, session: Session, sync_retirement: RetirementCheck) -> None:
+        """Record what the Server says about a credential that it stopped accepting."""
+        async with session.verification:
+            # A check that ran in between has settled it, and a pending bind is recovered first.
+            if not session.identity_ready.is_set() and session.pending_bind is None:
+                await self._sync_displacement(session, sync_retirement)
+
     async def reconcile_displacement(self, session: Session) -> ClientError | None:
         """Check the stale credential's own receipt before changing local authority."""
         if (
