@@ -316,6 +316,8 @@ def test_a_listed_path_that_a_job_runs_is_stale(tmp_path):
         ("client/app/x.test.cjs", "is named like a test but is outside tests/"),
         ("scripts/x.spec.ts", "is named like a test but is outside tests/"),
         ("tests/server/x.spec.js", "is not named as the Node steps collect"),
+        ("client/app/x.spec.mts", "is named like a test but is outside tests/"),
+        ("tests/server/x.spec.jsx", "is not named as the Node steps collect"),
         ("tests/server/x.test.ts", "is not named as the Node steps collect"),
     ],
 )
@@ -541,18 +543,50 @@ def test_the_local_full_check_on_windows_runs_what_the_windows_unit_job_runs():
     linux = check.commands(True, "linux")
     windows = check.commands(True, "win32")
     assert linux == check.commands(True, "darwin")
-    assert [len(linux), linux[:3], linux[4:]] == [len(windows), windows[:3], windows[4:]]
+    assert linux[:3] == windows[:3]
     assert [arg for arg in windows[3] if arg.startswith("tests/")] == [
         "tests/server", "tests/client/shared", "tests/scripts/ci", *check.WINDOWS_OPS,
     ]
-    # The listed exclusions in those files are deselected, as the Windows job does.
+
+
+def test_the_local_full_check_leaves_out_the_listed_exclusions_on_windows_only():
+    """Each suite of check --full does, as each Windows job does (#876)."""
+    workflow = (ROOT / ".github/workflows/pr.yml").read_text(encoding="utf-8")
+    jobs = [run for run in unrun_tests.runs(workflow) if run.excluding]
     policy = json.loads((ROOT / ".github/ci/policy.json").read_text(encoding="utf-8"))
-    listed = [
-        f"--deselect={node}"
-        for node in policy["windows_exclusions"]["pytest"]
-        if node.split("::")[0] in check.WINDOWS_OPS
-    ]
-    assert listed and [arg for arg in windows[3] if arg.startswith("--deselect=")] == listed
+    files = {node.split("::", 1)[0] for node in policy["windows_exclusions"]["pytest"]}
+    # The list also names files that no Windows job runs, for the coverage check.
+    excluded = {file for file in files if any(run.covers(file) for run in jobs)}
+    assert excluded
+
+    def suites(platform: str) -> list[unrun_tests.Run]:
+        return [unrun_tests.Run(unrun_tests.PYTHON, [
+            arg for arg in args if arg.startswith("tests/")
+        ], excluding="scripts.ci.windows_pytest" in args)
+            for args in check.commands(True, platform)[3:]]
+
+    windows = suites("win32")
+    assert all(run.excluding for run in windows)
+    assert excluded == {file for file in files if any(run.covers(file) for run in windows)}
+    assert not any(run.excluding for run in (*suites("linux"), *suites("darwin")))
+
+
+def test_a_suite_of_the_local_check_does_not_collect_a_listed_exclusion_on_windows():
+    policy = json.loads((ROOT / ".github/ci/policy.json").read_text(encoding="utf-8"))
+    listed = {
+        node for node in policy["windows_exclusions"]["pytest"]
+        if node.startswith("tests/contract/")
+    }
+    (args,) = [args for args in check.commands(True, "win32") if "tests/contract" in args]
+    result = subprocess.run(
+        [sys.executable, "-m", *args, "--collect-only", "-p", "no:cacheprovider"],
+        cwd=ROOT, capture_output=True, text=True, encoding="utf-8", check=False,
+    )
+    assert result.returncode == 0, result.stdout[-2000:] + result.stderr[-2000:]
+    collected = {line for line in result.stdout.splitlines() if "::" in line}
+    assert listed and not listed & collected
+    # Other tests of the same files are still there.
+    assert {node.split("::")[0] for node in listed} <= {node.split("::")[0] for node in collected}
 
 
 def test_the_answer_does_not_depend_on_line_endings_or_the_platform(tmp_path, monkeypatch):
@@ -650,7 +684,7 @@ def test_only_a_run_key_of_the_step_itself_is_a_script(tmp_path):
 
 def test_a_command_is_read_across_continued_lines_and_without_its_redirections(tmp_path):
     assert unrun_tests._shell("pytest \\\n  tests/a # not tests/b\necho 'x # y'; ls") == [
-        "pytest    tests/a ", "echo 'x # y'", " ls",
+        "pytest   tests/a ", "echo 'x # y'", " ls",
     ]
     unrun = [
         "tests/cc/test_a.py",  # the value of an option on the line before
@@ -683,18 +717,6 @@ def test_a_variable_is_read_only_from_the_commands_that_list_files(tmp_path):
     )
     run = ["tests/web/a.test.cjs", "tests/dash/b.test.cjs", "tests/listed/c.test.cjs"]
     assert _problems(tmp_path, [*run, *unrun], workflow) == _unrun(unrun)
-
-
-def test_the_local_check_passes_each_deselected_node_as_one_argument(tmp_path, monkeypatch):
-    node = f"{check.WINDOWS_OPS[0]}::test_a[one two ; three]"
-    _file(tmp_path, ".github/ci/policy.json", json.dumps(
-        {"windows_exclusions": {"pytest": {node: "no-equivalent: x", "tests/other.py::t": "x"}}}
-    ))
-    monkeypatch.setattr(check, "ROOT", tmp_path)
-    assert check.commands(True, "win32")[3] == [
-        "pytest", "-q", "-m", "not macos", "tests/server", "tests/client/shared",
-        "tests/scripts/ci", *check.WINDOWS_OPS, f"--deselect={node}", "--cov",
-    ]
 
 
 def test_a_trailing_slash_names_the_same_directory(tmp_path):
@@ -1019,6 +1041,9 @@ def test_a_comment_after_any_yaml_key_is_not_part_of_it(tmp_path):
         ("name: 'a # b'  # c", "name: 'a # b'"),
         ('echo "a \\" # b" # c', 'echo "a \\" # b"'),
         ("echo 'a \\' # c", "echo 'a \\'"),
+        ('echo \\" # c', 'echo \\"'),
+        ("echo \\' # c", "echo \\'"),
+        ('echo \\\\" # b', 'echo \\\\" # b'),
         ("echo don't # kept, the quote stays open", "echo don't # kept, the quote stays open"),
     ],
 )
@@ -1069,6 +1094,123 @@ def test_an_escaped_blank_before_a_hash_does_not_join_the_next_line(tmp_path):
     assert _problems(tmp_path, files, joined) == _unrun(files[1:2])
     ended = _job("pytest tests/a \\\\ # tests/c\ntests/b\n")
     assert _problems(tmp_path, files, ended) == _unrun(files[1:])
+
+
+ABC = ["tests/a/test_a.py", "tests/b/test_b.py", "tests/ab/test_c.py"]
+
+
+@pytest.mark.parametrize("value", ["run: {}", "run:\n          {}"])
+def test_a_backslash_in_a_plain_yaml_value_does_not_keep_the_comment(tmp_path, value):
+    """YAML takes the comment away before the shell sees the line (#807)."""
+    step = value.format("pytest tests/a \\\\ # tests/b")
+    workflow = f"on: push\njobs:\n  only:\n    steps:\n      - {step}\n"
+    assert _problems(tmp_path, ABC, workflow) == _unrun(ABC[1:])
+    # With one backslash the shell gets one at the end of its script, which is refused.
+    workflow = workflow.replace("\\\\", "\\")
+    issues = _problems(tmp_path, ABC, workflow)
+    assert issues[0].startswith("pr.yml job only: cannot read the quoting")
+    assert issues[1:] == _unrun(ABC)
+
+
+def test_a_comment_line_ends_a_continued_command(tmp_path):
+    workflow = _job("pytest tests/a \\\n  # c\n  tests/b\npytest tests/ab\n")
+    assert _problems(tmp_path, ABC, workflow) == _unrun(ABC[1:2])
+
+
+def test_a_continued_line_is_joined_without_a_blank(tmp_path):
+    assert _problems(tmp_path, ABC, _job("pytest tests/a\\\nb\n")) == _unrun(ABC[:2])
+    # The blanks of the next line that are not the block's indentation do count.
+    assert _problems(tmp_path, ABC, _job("pytest tests/a\\\n  tests/b\n")) == _unrun(ABC[2:])
+
+
+def test_a_comment_in_a_folded_block_hides_the_rest_of_it(tmp_path):
+    folded = _job("pytest tests/a # c\ntests/b\n").replace("run: |", "run: >-")
+    more = folded + "      - run: |\n          pytest tests/ab\n"
+    assert _problems(tmp_path, ABC, more) == _unrun(ABC[1:2])
+    plain = folded.replace(" # c", "")
+    assert _problems(tmp_path, ABC, plain) == _unrun(ABC[2:])
+
+
+def test_an_escaped_quote_does_not_keep_a_comment_that_names_a_suite(tmp_path):
+    files = ["tests/scenarios/nightly/test_ns.py"]
+    for quote in ("\\\"", "\\'"):
+        workflow = _job(f"echo {quote} # TEAMUP_SCENARIOS=nightly\npytest tests/scenarios/nightly\n")
+        assert _problems(tmp_path, files, workflow) == _unrun(files)
+
+
+def test_a_block_ends_at_the_next_key(tmp_path):
+    """After it, a backslash is a plain character of a YAML value again."""
+    after = "      - run: pytest tests/b \\\\ # tests/ab\n"
+    for header in ("run: |", "run: >-", "run: |-", "- run: |"):
+        block = f"      {header if header[0] == '-' else '- ' + header}\n          pytest tests/a\n\n"
+        workflow = f"on: push\njobs:\n  only:\n    steps:\n{block}{after}"
+        assert _problems(tmp_path, ABC, workflow) == _unrun(ABC[2:]), header
+    # An empty line is part of the block: here the shell gets " #" and tests/ab as arguments.
+    inside = _job("pytest tests/a\n\npytest tests/b \\ # tests/ab\n")
+    assert _problems(tmp_path, ABC, inside.replace("          \n", "\n")) == []
+
+
+def test_a_key_in_the_column_of_the_block_s_key_ends_the_block(tmp_path):
+    # Read as a line of the name's block, the script would not be known as folded.
+    workflow = (
+        "on: push\njobs:\n  only:\n    steps:\n      - name: |\n          Tests\n"
+        "        run: >-\n          pytest tests/a # c\n          tests/b\n"
+    )
+    assert _problems(tmp_path, ABC, workflow) == _unrun(ABC[1:])
+
+
+# The script's first line is line 10 of the workflow that _job writes.
+MISREAD = [
+    (">-", "pytest tests/a\n\ntests/b", 11, "an empty or deeper line in a folded block"),
+    (">-", "pytest tests/a\n  tests/b", 11, "an empty or deeper line in a folded block"),
+    (">", "echo x\n# c\n\npytest tests/a", 12, "an empty or deeper line in a folded block"),
+    ("|", "pytest tests/a\\\n#b tests/b", 11, "a `#` that continues the word"),
+    ("|", "pytest tests/a\\\n\\\n#b", 12, "a `#` that continues the word"),
+    (">-", "pytest tests/a \\\n# b", 11, "a `#` that continues the word"),
+    ("|2", "  pytest tests/a\ntests/b", 9,
+     "a block with an indentation number"),
+    (">2-", "\npytest tests/a", 9, "a block with an indentation number"),
+    # The word itself may be split.
+    ("|", "pyt\\\nest te\\\nsts/a\\\n#b", 13, "a `#` that continues the word"),
+    ("|", "py''test tests/a\\\n#b", 11, "a `#` that continues the word"),
+    (">-", "echo x # c\n\necho PYTEST_ADDOPTS=-x >> $GITHUB_ENV", 11,
+     "an empty or deeper line in a folded block"),
+    ("|", "$RUNNER tests/a\\\n#b", 11, "a `#` that continues the word"),
+]
+
+
+@pytest.mark.parametrize(("block", "script", "line", "problem"), MISREAD)
+def test_a_line_break_the_check_would_misread_is_an_error(tmp_path, block, script, line, problem):
+    workflow = _job(script).replace("run: |", f"run: {block}")
+    for after in ("", "      - run: |\n          echo done\n"):
+        issues = _problems(tmp_path, ABC, workflow + after)
+        assert issues[0].startswith(f"pr.yml job only: line {line}: {problem}")
+        assert issues[1:] == _unrun(ABC)
+
+
+@pytest.mark.parametrize(("block", "script", "line", "problem"), MISREAD)
+def test_the_same_line_break_is_fine_where_no_test_can_run(tmp_path, block, script, line, problem):
+    plain = re.sub(r"tests/|te\\\nsts/", "docs/", script)
+    plain = plain.replace("PYTEST_ADDOPTS", "OTHER")
+    plain = re.sub("pytest|pyt\\\\\nest|py''test", "ls", plain)
+    other = _job(plain).replace("run: |", f"run: {block}") + "      - run: pytest tests/a\n"
+    assert _problems(tmp_path, ABC, other) == _unrun(ABC[1:])
+    # Nor does the form matter in a value that is no script.
+    value = _job(script).replace("run: |", f"if: {block}") + "      - run: pytest tests/a\n"
+    assert _problems(tmp_path, ABC, value) == _unrun(ABC[1:])
+
+
+def test_line_breaks_the_check_reads_as_the_shell_does_are_no_error(tmp_path):
+    for block, script in (
+        ("|", "\npytest tests/a\n\n  # c\n    pytest tests/b"),
+        ("|", "pytest tests/a \\\n# c\npytest tests/b"),
+        ("|", "pytest tests/a # c \\\n# d\npytest tests/b"),
+        ("|", "pytest tests/a # c\\\n# d\npytest tests/b"),
+        ("|", "pytest tests/a \\\\\n# d\npytest tests/b"),
+        (">-", "\npytest tests/a\ntests/b\n\n"),
+    ):
+        workflow = _job(script).replace("run: |", f"run: {block}")
+        assert _problems(tmp_path, ABC, workflow) == _unrun(ABC[2:]), script
 
 
 def test_pytestmark_written_with_a_compatibility_character_is_the_same_name(tmp_path):
