@@ -525,7 +525,7 @@ def test_competing_writer_preserves_newer_asset_and_independent_products(
     [
         "missing-commit",
         "off-main",
-        pytest.param("missing-executable", marks=pytest.mark.macos),
+        "missing-executable",
         "invalid-wheel",
     ],
 )

@@ -1247,7 +1247,6 @@ def test_macos_default_dm_notifier_is_separate_from_room_alerts():
     assert default_dm_command("darwin")[0] == "/usr/bin/osascript"
 
 
-@pytest.mark.macos
 def test_macos_does_not_select_osascript_by_default(monkeypatch, tmp_path):
     from teamup_client._desktop import default_command
 
@@ -1855,7 +1854,6 @@ def test_linux_codex_command_defaults_to_path_lookup(monkeypatch):
     assert codex.default_codex_command("linux") == ()
 
 
-@pytest.mark.macos
 def test_codex_command_defaults_to_the_bundled_cli_only_on_macos(monkeypatch):
     from teamup_harnesses import codex
 
