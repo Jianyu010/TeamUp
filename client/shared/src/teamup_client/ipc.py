@@ -20,9 +20,22 @@ HANDOFF_REFUSAL_REASONS = frozenset(
 )
 
 
+# room-visibility.md#callers
+HIDDEN_ROOM_REFUSAL_REASONS = frozenset(
+    {
+        "account_not_visible",
+        "reconciliation_ledger_required",
+        "creator",
+        "trusted",
+        "has_members",
+        "last_account",
+    }
+)
+
+
 def refusal_reason(value) -> str | None:
-    """Return a documented handoff reason, or None for anything else."""
-    if isinstance(value, str) and value in HANDOFF_REFUSAL_REASONS:
+    """Return a documented refusal reason, or None for anything else."""
+    if isinstance(value, str) and value in HANDOFF_REFUSAL_REASONS | HIDDEN_ROOM_REFUSAL_REASONS:
         return value
     return None
 

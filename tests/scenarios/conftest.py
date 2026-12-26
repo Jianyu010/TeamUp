@@ -7,9 +7,12 @@ directory is ignored and no scenario is collected. Nightly sets
 
 import os
 import sys
+import time
 from pathlib import Path
 
 import pytest
+
+from tests._stacks import log_stacks
 
 _HERE = Path(__file__).resolve().parent
 _SUITES = ("nightly", "nightly_macos", "nightly_linux_updates", "perf", "weekly")
@@ -28,10 +31,17 @@ _records = {}
 _finished_tests = set()
 _session_start = None
 
+#: How long a scenario runs before the stacks of all threads are written, and how often
+#: after that.
+STACKS_AFTER_SECONDS = 300
+_progress_log = None
+
 
 def pytest_configure(config):
     config.addinivalue_line(
-        "markers", "scenario(id, title): catalogue ID and title for the results file"
+        "markers",
+        "scenario(id, title, last=False): catalogue ID and title for the results file; "
+        "``last`` runs it after all others, so that a stall there hides no other scenario",
     )
 
 
@@ -39,6 +49,11 @@ def _id_list(name):
     return {
         value.strip() for value in os.environ.get(name, "").split(",") if value.strip()
     }
+
+
+def _runs_last(item):
+    mark = item.get_closest_marker("scenario")
+    return mark is not None and bool(mark.kwargs.get("last"))
 
 
 def pytest_collection_modifyitems(config, items):
@@ -50,6 +65,7 @@ def pytest_collection_modifyitems(config, items):
     error, as it is for the benchmarks. Drops are reported
     as deselections and printed.
     """
+    items.sort(key=_runs_last)  # stable: the others keep their order
     excluded = _id_list("TEAMUP_SCENARIO_EXCLUDE")
     only = _id_list("TEAMUP_SCENARIO_ONLY")
     if not excluded and not only:
@@ -137,6 +153,47 @@ def pytest_runtest_makereport(item, call):
         _finished_tests.add(item.nodeid)
         write_results()
     return report
+
+
+def _note(text):
+    """Add a line to ``progress.log`` in the results directory.
+
+    The operating system has the line at once, so it outlives a killed step, whose
+    output does not: the workflow pipes it through ``tail``.
+    """
+    global _progress_log
+    if _progress_log is None:
+        import _results
+
+        path = _results.results_dir() / "progress.log"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _progress_log = path.open("w", encoding="utf-8", buffering=1)
+    _progress_log.write(f"{time.strftime('%H:%M:%S', time.gmtime())} {text}\n")
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_protocol(item):
+    """Log each scenario, and where all threads of this process are when it runs for long.
+
+    It only writes: it ends, fails and retries nothing.
+    """
+    mark = item.get_closest_marker("scenario")
+    if mark is None:
+        return (yield)
+    _note(f"{mark.args[0]} started")
+    started = time.monotonic()
+    try:
+        with log_stacks(mark.args[0], STACKS_AFTER_SECONDS, _note):
+            return (yield)
+    finally:
+        _note(f"{mark.args[0]} ended after {time.monotonic() - started:.0f} s")
+
+
+@pytest.fixture
+def progress(request):
+    """Log how far a long scenario is: steady lines mean slow, none mean stalled."""
+    id_, started = request.node.get_closest_marker("scenario").args[0], time.monotonic()
+    return lambda text: _note(f"{id_} {text} after {time.monotonic() - started:.0f} s")
 
 
 def write_results():

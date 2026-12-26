@@ -638,7 +638,7 @@ def test_a_replaced_ledger_file_is_refused_at_start_and_at_restore(tmp_path: Pat
     world = _Deployment(tmp_path)
     room_id = world.hidden_room("bobby", "carol")
     untouched = world.backup("untouched.db")  # the same deployment, before any decision
-    world.svc.revoke_room_visibility(world.sessions["alice"], room_id, "bobby")  # ledger line 1
+    world.svc.revoke_room_visibility(world.sessions["alice"], room_id, "bobby")  # ledger line 2
     world.svc.grant_room_visibility_as_account(world.sessions["alice"], room_id, "bobby")
     original = world.ledger.read_bytes()
     backup = world.backup()
@@ -653,14 +653,15 @@ def test_a_replaced_ledger_file_is_refused_at_start_and_at_restore(tmp_path: Pat
             _reopen(world, world.live_db)
         world.ledger.write_bytes(original)
 
-    # Another ledger of the same deployment whose line 1 is a different decision: the
+    # Another ledger of the same deployment whose line 2 is a different decision: the
     # sequence number matches, the entry does not. The restore refuses instead of
     # taking carol's revoke for the one it already applied.
     fork_db, fork_ledger = tmp_path / "fork.db", tmp_path / "fork.jsonl"
     shutil.copy2(untouched, fork_db)
+    fork_ledger.write_bytes(original.splitlines(keepends=True)[0])  # the room's first entry
     fork = _reopen(world, fork_db, fork_ledger)
     fork.revoke_room_visibility(world.sessions["alice"], room_id, "carol")
-    assert json.loads(fork_ledger.read_text().splitlines()[0])["seq"] == 1
+    assert json.loads(fork_ledger.read_text().splitlines()[1])["seq"] == 2
     restored, restored_db = world.restore(backup)
     before = restored_db.read_bytes()
     for wrong in (fork_ledger, tmp_path / "empty.jsonl"):
@@ -678,11 +679,15 @@ def test_a_replaced_ledger_file_is_refused_at_start_and_at_restore(tmp_path: Pat
 
 
 def test_a_database_without_hidden_room_decisions_starts_with_any_ledger_state(tmp_path: Path) -> None:
-    """The start-up check concerns only databases that recorded a revoke or a fence."""
+    """The start-up check concerns only databases that hold a decision about a hidden room."""
     world = _Deployment(tmp_path)
-    world.hidden_room("bobby")  # a hidden room, but no revoke and no fence yet
-    assert not world.ledger.exists() or world.ledger_entries("visible_to_revoked") == []
-    world.ledger.unlink(missing_ok=True)
+    world.svc.create_room(
+        world.lead["token"], "Plain plan", "R", "P", visibility="private",
+        retention_choice="ordinary_backups",
+    )
+    assert not world.ledger.exists()  # and nothing was written for a room without a list
+    _reopen(world, world.live_db)
+    world.ledger.touch()
     _reopen(world, world.live_db)
 
 
@@ -808,7 +813,7 @@ def test_a_restore_records_no_decision_for_a_purged_room(tmp_path: Path) -> None
         )[0][0],
     )
     deployment.svc.revoke_room_visibility(deployment.sessions["alice"], room_id, "bobby")
-    assert len(_query(deployment.live_db, "SELECT 1 FROM room_visible_to_decisions")) == 2
+    assert len(_query(deployment.live_db, "SELECT 1 FROM room_visible_to_decisions")) == 3
     deployment.svc.archive_room(deployment.lead["token"], room_id)
     deployment.clock.advance(hours=25)
     deployment.svc.sweep_private_rooms()
@@ -824,8 +829,9 @@ def test_a_restore_records_no_decision_for_a_purged_room(tmp_path: Path) -> None
 
 
 def _ledger_with_one_entry(world: _Deployment, kind: str, room_id: str, username: str) -> Path:
-    """A verified ledger of this deployment that holds one hidden-room decision and nothing else."""
+    """A verified ledger of this deployment that holds the room's first entry and one decision about it."""
     path = world.root / f"{kind}-only.jsonl"
+    path.write_bytes(world.ledger.read_bytes().splitlines(keepends=True)[0])
     ((deployment_id,),) = _query(world.live_db, "SELECT deployment_id FROM deployment_identity")
     at = "2026-12-12T12:00:00Z"
     field = {"visible_to_revoked": "revoked_at", "visible_to_fenced": "fenced_at"}[kind]

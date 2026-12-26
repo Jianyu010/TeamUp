@@ -6,8 +6,11 @@ import time
 from contextlib import contextmanager
 from ctypes import wintypes as w
 
+from tests._env import allow
+
 _kernel = c.WinDLL("kernel32", use_last_error=True)
 _SUSPENDED = 0x00000004
+_END_WITHIN = allow(5)
 _KILL_ON_JOB_CLOSE = 0x2000
 _INVALID = w.HANDLE(-1).value
 
@@ -66,19 +69,23 @@ def _stop(job, child):
                  w.LPVOID, w.DWORD, w.LPVOID)
     wait = _api("WaitForSingleObject", w.DWORD, w.HANDLE, w.DWORD)
     info = _Accounting()
-    deadline = time.monotonic() + 5
+    deadline = time.monotonic() + _END_WITHIN
     # Accounting may reach zero while Windows is still releasing handles.
     while True:
         result = wait(job, max(0, int((deadline - time.monotonic()) * 1000)))
         if result == 258:
-            raise subprocess.TimeoutExpired(child.args, 5)
+            raise subprocess.TimeoutExpired(child.args, _END_WITHIN)
         _check(result == 0)
         _check(query(job, 1, c.byref(info), c.sizeof(info), None))
         if not info.active:
-            child.wait(timeout=max(0, deadline - time.monotonic()))
+            try:
+                child.wait(timeout=max(0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                # Name the whole limit, not the rest of it.
+                raise subprocess.TimeoutExpired(child.args, _END_WITHIN) from None
             return
         if time.monotonic() >= deadline:
-            raise subprocess.TimeoutExpired(child.args, 5)
+            raise subprocess.TimeoutExpired(child.args, _END_WITHIN)
 
 
 def _job_images(job):

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import signal
 import subprocess
 import sys
 import textwrap
@@ -256,17 +258,17 @@ def test_the_windows_steps_use_the_shared_options_and_fit_the_job_limit():
     workflow = (ROOT / ".github/workflows/pr.yml").read_text(encoding="utf-8")
     options = " ".join(windows_pytest.PYTEST_OPTIONS[:-2])
     windows = workflow.split("# Native Windows layer 3", 1)[1].split("windows-javascript:", 1)[0]
-    assert windows.count(f"python -m pytest {options}") == 8
-    assert windows.count("-p no:cacheprovider") == 8
+    assert windows.count(f"python -m pytest {options}") == 9
+    assert windows.count("-p no:cacheprovider") == 9
     # The plugin reads the listed exclusions; the step that runs them must not load it.
-    assert windows.count("-p scripts.ci.windows_pytest --outcomes-file=results/") == 8
-    assert windows.count("-p scripts.ci.windows_pytest") == 8
-    assert windows.count("windows_pytest run-excluded") == 8
+    assert windows.count("-p scripts.ci.windows_pytest --outcomes-file=results/") == 9
+    assert windows.count("-p scripts.ci.windows_pytest") == 9
+    assert windows.count("windows_pytest run-excluded") == 9
     assert "continue-on-error" not in windows  # it would hide a crash of the step (#848)
     # main step 20 + excluded step 5 + setup fit inside #599's 30-minute pull request limit.
-    assert windows.count("    timeout-minutes: 30\n") == 8
-    assert windows.count("        timeout-minutes: 20\n") == 8
-    assert windows.count("        timeout-minutes: 5\n") == 8
+    assert windows.count("    timeout-minutes: 30\n") == 9
+    assert windows.count("        timeout-minutes: 20\n") == 9
+    assert windows.count("        timeout-minutes: 5\n") == 9
 
 
 def _windows_process_substitutions(workflow: str) -> list[str]:
@@ -287,7 +289,7 @@ def _windows_process_substitutions(workflow: str) -> list[str]:
         if re.search(r"\bwindows\b", runner, re.IGNORECASE):
             found += [
                 line.strip() for line in job.splitlines()
-                if re.search(r"(?<![^\s<>|&;(])[<>]\(", line)
+                if re.search(r"(?<![^\s<>|&;(=])[<>]\(", line)
             ]
     return found
 
@@ -317,7 +319,7 @@ jobs:
 """
 
 
-@pytest.mark.parametrize("line", ["mapfile -t a < <(find x)", "diff <(a) b", "a | tee >(b)"])
+@pytest.mark.parametrize("line", ["mapfile -t a < <(find x)", "diff <(a) b", "a | tee >(b)", "x=<(ls)", "x=>(cmd)"])
 @pytest.mark.parametrize(
     "runner",
     ["windows-2025", "windows-latest  # why", "windows-11-arm", "[self-hosted, Windows]",
@@ -330,7 +332,7 @@ def test_a_process_substitution_is_refused_in_a_windows_job_only(runner, line):
     assert _windows_process_substitutions(WINDOWS_AND_LINUX.format("macos-15", line)) == []
 
 
-@pytest.mark.parametrize("line", ["grep -P '(?P<n>(a))' x", "ls  # not < <(ls)", "# < <(ls)"])
+@pytest.mark.parametrize("line", ["grep -P '(?P<n>(a))' x", 'x="<("', "ls  # not < <(ls)", "# < <(ls)"])
 def test_what_is_no_process_substitution_is_allowed(line):
     assert _windows_process_substitutions(WINDOWS_AND_LINUX.format("windows-2025", line)) == []
 
@@ -512,6 +514,51 @@ def test_a_stopped_run_takes_its_children_along_on_windows(monkeypatch):
     assert calls == [["pytest"], ["taskkill", "/T", "/F", "/PID", "4321"], "kill"]
 
 
+CHILD = """
+import subprocess, sys
+def child():
+    process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+    with open("pids", "a") as pids:
+        print(process.pid, file=pids)
+"""
+
+
+@pytest.fixture
+def children(tmp_path):
+    yield
+    for pid in (tmp_path / "pids").read_text().split():
+        os.kill(int(pid), signal.SIGTERM)
+
+
+@pytest.mark.usefixtures("children")
+@pytest.mark.parametrize(
+    ("body", "shown"),
+    [
+        ("def test_a():\n    child()\n    os._exit(7)\n", "\n::warning::pytest ended with 7 (0x7)"),
+        ("child()\ndef test_a(): pass\n", " PASSED "),
+    ],
+    ids=["test", "collection"],
+)
+def test_a_child_that_outlives_pytest_does_not_hold_the_step(tmp_path, body, shown):
+    """It inherits pytest's capture file, not the step's pipe, so ``tee`` ends with pytest.
+
+    That holds for the default capture only. A child started with ``-s``, ``--capture=sys`` or
+    ``capfd.disabled()``, or while pytest exits, keeps the pipe, and the step then fails at its
+    5-minute limit. No test does that today.
+    """
+    policy = _suite(tmp_path, CHILD + body, [f"{LISTED}::test_a"])
+    # Reading to the end of the output, as the step's tee does.
+    result = subprocess.run(
+        [sys.executable, "-m", "scripts.ci.windows_pytest", "--policy", str(policy),
+         "run-excluded", "--out", "x.jsonl", "suite"],
+        cwd=tmp_path, env=minimal_env({"PYTHONPATH": str(ROOT)}),
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False,
+        timeout=allow(2 * PROCESS_START_TIMEOUT),
+    )
+    assert result.returncode == 0, result.stdout
+    assert shown in result.stdout
+
+
 def test_the_limits_fit_the_step():
     # 60 s of the step stay for its start and for ending a hung test; the tests get past
     # their 120 s stack dump even after the longest collection.
@@ -573,7 +620,7 @@ def test_the_coverage_job_reads_every_outcome_file_a_job_writes():
         platform = "windows" if "runs-on: windows" in job else "linux"
         written[platform] += [f"outcomes/{artifact}/{file}" for file in files]
     assert sorted(needs) == sorted(writers)
-    assert len(written["linux"]) == 7
+    assert len(written["linux"]) == 8
     assert sorted(linux.replace("\\", " ").split()) == sorted(written["linux"])
     assert sorted(windows.replace("\\", " ").split()) == sorted(written["windows"])
 
@@ -767,7 +814,7 @@ def test_every_windows_pytest_job_keeps_its_files_on_the_faster_drive():
     workflow = (ROOT / ".github/workflows/pr.yml").read_text(encoding="utf-8")
     jobs = re.split(r"\n  (?=[\w-]+:\n)", workflow)[1:]
     tested = [job for job in jobs if job.startswith("windows-") and "python -m pytest" in job]
-    assert len(tested) == 8
+    assert len(tested) == 9
     for job in tested:
         drive = job.index("python -m scripts.ci.windows_pytest use-fast-drive")
         assert job.index("uv sync") < drive < job.index("python -m pytest"), job[:40]
@@ -852,7 +899,7 @@ def test_windows_checks_cannot_fail_the_ci_run_until_they_are_required():
         name = re.search(r"^    name: (.+)$", job, re.MULTILINE)
         if name and "Windows" in name.group(1):
             windows[name.group(1).strip()] = "\n    continue-on-error: true" in job
-    assert len(windows) == 10
+    assert len(windows) == 11
     for name, informational in windows.items():
         assert informational is (name not in required), name
 

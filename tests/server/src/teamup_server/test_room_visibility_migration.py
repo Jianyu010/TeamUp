@@ -27,6 +27,26 @@ _NEW_TABLES = ("room_visible_to", "room_visible_to_fences", "room_visible_to_dec
 _NEW_COLUMNS = ("visible_to_enabled", "frozen_visible_to")
 
 
+_opened: list[Collaboration] = []
+
+
+def _open(*args, **options) -> Collaboration:
+    """A Server on this database. The test closes it at the latest when it ends."""
+    _opened.append(Collaboration(*args, **options))
+    return _opened[-1]
+
+
+def _close() -> None:
+    while _opened:
+        _opened.pop().close()
+
+
+@pytest.fixture(autouse=True)
+def _closed_afterwards():
+    yield
+    _close()
+
+
 class _Clock:
     def __init__(self) -> None:
         self.now = datetime(2026, 12, 13, 12, 0, tzinfo=UTC)
@@ -112,7 +132,7 @@ def _old_database(tmp_path: Path) -> tuple[Path, _Clock, dict, dict, dict]:
     clock = _Clock()
     db_path = tmp_path / "teamup.sqlite3"
     legacy_key = token_urlsafe(32)
-    svc = Collaboration(db_path, {"legacy-owner": legacy_key}, clock=clock)
+    svc = _open(db_path, {"legacy-owner": legacy_key}, clock=clock)
     for user in ("alice", "bobby", "carol"):
         svc.create_account(user, _PASSWORD)
     sessions = {
@@ -181,7 +201,7 @@ def _old_database(tmp_path: Path) -> tuple[Path, _Clock, dict, dict, dict]:
     assert len(before["bobby"]["private:messages"]["messages"]) >= 1
     assert before["carol"]["private:detail"] == ("error", "not_found", None)
     assert before["alice"]["public:children"]["rooms"][0]["room_id"] == child
-    del svc
+    _close()
     _downgrade_to_19(db_path)
     return db_path, clock, members, rooms, before | {"_legacy_key": legacy_key}
 
@@ -200,7 +220,7 @@ def test_a_database_written_by_the_previous_release_answers_as_that_release_did(
 
     clock = _Clock()
     clock.now = datetime.fromisoformat(recorded["clock"])
-    svc = Collaboration(
+    svc = _open(
         db_path, {"legacy-owner": main_fixture.LEGACY_KEY}, clock=clock,
         reconciliation_ledger_path=tmp_path / "reconciliation.jsonl",
     )
@@ -236,7 +256,7 @@ def test_upgrade_from_current_main_changes_no_answer_and_hides_no_room(tmp_path:
     db_path, clock, members, rooms, before = _old_database(tmp_path)
     legacy_key = before.pop("_legacy_key")
 
-    svc = Collaboration(db_path, {"legacy-owner": legacy_key}, clock=clock)
+    svc = _open(db_path, {"legacy-owner": legacy_key}, clock=clock)
 
     with closing(sqlite3.connect(db_path)) as connection:
         assert connection.execute("PRAGMA user_version").fetchone()[0] == 20
@@ -272,17 +292,19 @@ def test_upgrade_is_idempotent_and_survives_reopening(tmp_path: Path) -> None:
                 "SELECT type, name, sql FROM sqlite_master ORDER BY type, name"
             ).fetchall()
 
-    Collaboration(db_path, {"legacy-owner": legacy_key}, clock=clock)
+    _open(db_path, {"legacy-owner": legacy_key}, clock=clock)
+    _close()
     first = schema()
-    svc = Collaboration(db_path, {"legacy-owner": legacy_key}, clock=clock)
+    svc = _open(db_path, {"legacy-owner": legacy_key}, clock=clock)
     assert schema() == first
     assert _answers(svc, members, rooms) == before
 
+    _close()
     # A half-applied upgrade (columns present, version still 19) completes cleanly.
     with closing(sqlite3.connect(db_path)) as connection:
         connection.execute("PRAGMA user_version = 19")
         connection.commit()
-    svc = Collaboration(db_path, {"legacy-owner": legacy_key}, clock=clock)
+    svc = _open(db_path, {"legacy-owner": legacy_key}, clock=clock)
     assert schema() == first
     with closing(sqlite3.connect(db_path)) as connection:
         assert connection.execute("PRAGMA user_version").fetchone()[0] == 20
@@ -291,7 +313,7 @@ def test_upgrade_is_idempotent_and_survives_reopening(tmp_path: Path) -> None:
 
 def test_hidden_room_works_on_an_upgraded_database(tmp_path: Path) -> None:
     db_path, clock, members, _rooms, before = _old_database(tmp_path)
-    svc = Collaboration(
+    svc = _open(
         db_path, {"legacy-owner": before.pop("_legacy_key")}, clock=clock,
         reconciliation_ledger_path=tmp_path / "reconciliation.jsonl",
     )
@@ -336,7 +358,8 @@ def test_a_binary_refuses_a_database_one_version_above_what_it_supports(tmp_path
     """
     db_path, clock, _members, _rooms, before = _old_database(tmp_path)
     keys = {"legacy-owner": before.pop("_legacy_key")}
-    Collaboration(db_path, keys, clock=clock)
+    _open(db_path, keys, clock=clock)
+    _close()
     with closing(sqlite3.connect(db_path)) as connection:
         supported = connection.execute("PRAGMA user_version").fetchone()[0]
         assert supported == 20

@@ -12,6 +12,7 @@ import subprocess
 import sys
 from dataclasses import dataclass, fields
 from http.client import HTTPException
+from itertools import count
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
@@ -25,6 +26,10 @@ from . import artifact
 
 LOGGER = logging.getLogger(__name__)
 _RESTORE_BACKUP = Path(__file__).resolve().parents[1] / "restore_backup.py"
+RESTORED_FILE = "restored-file"
+MAIN = "database.sqlite3"  # the name of a main file in a set-aside directory
+TAKEN = "taken.partial"
+_DISPLACED_NOTHING = "displaced-nothing"
 _STAGING_ENVIRONMENT = {"PATH": os.defpath}
 
 
@@ -138,7 +143,7 @@ def fsync_directory(path: Path) -> None:
         os.close(descriptor)
 
 
-def _digest(filename: Path) -> str:
+def file_digest(filename: Path) -> str:
     with filename.open("rb") as file:
         return hashlib.file_digest(file, "sha256").hexdigest()
 
@@ -173,6 +178,30 @@ def _wait_for_version(url: str, expected: str, timeout: int, process=None) -> No
             return
         sleep(0.15)
     raise HostFailure("health_failed")
+
+
+_SET = ("", "-wal", "-journal")
+LOOKS = 3  # until two of them after a preparation find the same
+LOOK_AGAIN_SECONDS = 0.5
+
+
+@dataclass(frozen=True)
+class _Sets:
+    """What a restore found, and the changes that follow from it."""
+
+    live: bool
+    linked: bool
+    published: bool
+    together: bool
+    changes: tuple[tuple, ...]
+    files: tuple[tuple[int, int, int] | None, ...]
+
+
+def _state(path: Path) -> tuple[int, int, int] | None:
+    if entry_mode(path) is None:
+        return None
+    entry = path.lstat()
+    return entry.st_ino, entry.st_size, entry.st_mtime_ns  # a new link changes none of them
 
 
 class Host:
@@ -242,7 +271,7 @@ class Host:
             LOGGER.warning("Host command for %s failed: %s", code, type(exc).__name__)
             raise HostFailure(code) from exc
 
-    def _down(self) -> bool:
+    def is_down(self) -> bool:
         try:
             with socket.create_connection(self.health_address, timeout=0.5):
                 return False
@@ -251,7 +280,7 @@ class Host:
 
     def stop(self) -> None:
         self._run(self.config.stop_command, code="service_stop_failed")
-        if not self._down():
+        if not self.is_down():
             raise HostFailure("service_stop_failed")
 
     def start(self) -> None:
@@ -419,10 +448,10 @@ class Host:
         )
 
     def arm_recovery_guard(self, job: dict) -> None:
-        self._check_guard_owner(job)
+        self.check_guard_owner(job)
         _write_text(self.recovery_guard, job["job_id"] + "\n")
 
-    def _check_guard_owner(self, job: dict) -> None:
+    def check_guard_owner(self, job: dict) -> None:
         if (
             entry_mode(self.recovery_guard) is not None
             and self.recovery_guard.read_text().strip() != job["job_id"]
@@ -436,7 +465,7 @@ class Host:
             raise ValueError("previous release or recovered database is unavailable")
 
     def release_recovery_guard(self, job: dict) -> None:
-        self._check_guard_owner(job)
+        self.check_guard_owner(job)
         self.check_prepared_recovery(job)
         self.recovery_guard.unlink(missing_ok=True)
         fsync_directory(self.recovery_guard.parent)
@@ -449,7 +478,7 @@ class Host:
             path,
             timeout_seconds=self.config.command_timeout_seconds,
         )
-        return _digest(path)
+        return file_digest(path)
 
     def restore_recovery_snapshot(self, job: dict) -> None:
         job_dir = self.config.state_dir / job["job_id"]
@@ -457,60 +486,257 @@ class Host:
         displaced = job_dir / "displaced.sqlite3"
         restore = job_dir / "restore.sqlite3"
         prepared = entry_mode(restore) is not None
+        self._refuse_taken(job)
+        before = self._look_at_sets(job, prepared=prepared)
+        if not prepared and not before.published:
+            self.prepare_restored_database(job, restore)
+            # The copy takes time, and what was found may not be there any more.
+            for _ in range(LOOKS):
+                last, before = before, self._look_at_sets(job, prepared=prepared)
+                if not self.has_changed(last.files, before.files):
+                    break
+                sleep(LOOK_AGAIN_SECONDS)
+            else:
+                self._refuse_live("")
+        written = {f"{database}{s}" for s, state in zip(_SET, before.files, strict=False) if state}
+        moved = [
+            source.name.removeprefix(database.name) for change, source, *_ in before.changes
+            if change is _move and str(source) in written
+        ]
+        if before.together and moved:
+            record_set(displaced, moved, database)
+        self.settle_taken(job)
+        for change, *arguments in before.changes:
+            try:
+                change(*arguments)
+            except FileNotFoundError:  # a reader takes its empty files away when it closes
+                if str(arguments[0]) in written:
+                    raise
+        if not before.published:
+            _record_file(
+                job_dir / RESTORED_FILE, restore,
+                displaced_nothing=not (before.live or before.linked),
+            )
+            fsync_directory(job_dir)
+            fsync_directory(database.parent)
+            if self.file_states(job)[0] != before.files[0]:  # it is about to be taken away
+                self._refuse_live("")
+            self._refuse_sidecars()
+            if before.live:
+                self._take(job, "")
+            self.settle_taken(job)
+            self._refuse_sidecars()
+            try:
+                os.link(restore, database)  # unlike a rename, it never replaces a file
+            except FileExistsError:
+                self._refuse_live("")
+        self.drop_prepared_name(job)
+        if not before.published:
+            self._refuse_sidecars()
+        fsync_directory(database.parent)
+        fsync_directory(job_dir)
+
+    def _take(self, job: dict, suffix: str) -> None:
+        """Move a live file out of every program's way; what it holds is looked at after that.
+
+        A look at the live path proves nothing about the moment of a later deletion.
+        """
+        taken = self.config.state_dir / job["job_id"] / TAKEN
+        taken.mkdir(mode=0o700, exist_ok=True)
+        _move(Path(f"{self.config.database}{suffix}"), taken / f"{MAIN}{suffix}")
+
+    def _taken(self, job: dict) -> tuple[bool, list[str]]:
+        """Whether the main file taken away is the displaced one, and which others hold content."""
+        job_dir = self.config.state_dir / job["job_id"]
+        main, displaced = job_dir / TAKEN / MAIN, job_dir / "displaced.sqlite3"
+        there = entry_mode(main) is not None
+        second = there and entry_mode(displaced) is not None and main.samefile(displaced)
+        found = [s for s in ("-wal", "-journal") if has_content(Path(f"{main}{s}"))]
+        return second, [""] * (there and not second) + found
+
+    def _refuse_taken(self, job: dict) -> None:
+        if found := self._taken(job)[1]:
+            names = ", ".join(f"{TAKEN}/{MAIN}{suffix}" for suffix in found)
+            LOGGER.error(
+                "Another program wrote to the live database during the recovery. Its files"
+                " are in the job directory: %s. To go on, use restore-by-hand",
+                names,
+            )
+            raise ValueError(f"live database changed during recovery; see {names}")
+
+    def settle_taken(self, job: dict, *, keep: bool = False) -> Path | None:
+        """Finish with the files that were taken away; refuse if they hold something unexpected.
+
+        ``keep`` gives such files a lasting name instead, and returns it. An empty
+        file is kept too: a program that has it open can still write to it.
+        """
+        job_dir = self.config.state_dir / job["job_id"]
+        taken = job_dir / TAKEN
+        if entry_mode(taken) is None:
+            return None
+        if not keep:
+            self._refuse_taken(job)
+        second, found = self._taken(job)
+        if second:  # its content stays under the displaced name
+            os.unlink(taken / MAIN)
+        kept = None
+        if any(taken.iterdir()):
+            kept = unused_name(job_dir)
+            os.rename(taken, kept)
+        else:
+            taken.rmdir()
+        fsync_directory(job_dir)
+        return kept if found else None
+
+    def _is_placed(self, job: dict) -> bool:
+        """Whether the prepared file already has its live name, as a second one."""
+        restore = self.config.state_dir / job["job_id"] / "restore.sqlite3"
+        return (
+            entry_mode(restore) is not None and entry_mode(self.config.database) is not None
+            and restore.samefile(self.config.database)
+        )
+
+    def drop_prepared_name(self, job: dict) -> None:
+        if self._is_placed(job):
+            os.unlink(self.config.state_dir / job["job_id"] / "restore.sqlite3")
+
+    def has_unplaced_copy(self, job: dict) -> bool:
+        """Whether a prepared database waits for its place."""
+        restore = self.config.state_dir / job["job_id"] / "restore.sqlite3"
+        return entry_mode(restore) is not None and not self._is_placed(job)
+
+    def _refuse_sidecars(self) -> None:
+        """The restored database must not get the writes of another one."""
+        for suffix in ("-wal", "-journal"):
+            if has_content(Path(f"{self.config.database}{suffix}")):
+                self._refuse_live(suffix)
+
+    def file_states(self, job: dict) -> tuple[tuple[int, int, int] | None, ...]:
+        """The live and the displaced files that hold content.
+
+        A mere reader, such as the backup, leaves an empty WAL and a ``-shm``.
+        """
+        displaced = self.config.state_dir / job["job_id"] / "displaced.sqlite3"
+        return tuple(
+            _state(path) if not suffix or has_content(path) else None
+            for main in (self.config.database, displaced) for suffix in _SET
+            for path in (Path(f"{main}{suffix}"),)
+        )
+
+    def has_changed(self, before: tuple, after: tuple) -> bool:
+        """Compare two looks; refuse if another program wrote a sidecar or replaced a main file.
+
+        Another difference can settle: the last reader that closes moves a WAL into its
+        main file.
+        """
+        for suffix, old, new in zip(_SET * 2, before, after, strict=True):
+            if old == new:
+                continue
+            if suffix and new is not None:
+                self._refuse_live(suffix)
+            if not suffix and (old is None or new is None or old[0] != new[0]):
+                self._refuse_live("")
+        return before != after
+
+    def _look_at_sets(self, job: dict, *, prepared: bool) -> "_Sets":
+        """Decide every change before the first one, so that a refusal changes nothing.
+
+        The main file is linked before a sidecar moves, so that either the live or the
+        displaced set is complete at any time (#844).
+        """
+        database = self.config.database
+        displaced = self.config.state_dir / job["job_id"] / "displaced.sqlite3"
+        files = self.file_states(job)
         live = entry_mode(database) is not None
         linked = entry_mode(displaced) is not None
         same = live and linked and os.path.samestat(database.lstat(), displaced.lstat())
         # A previous attempt may already have published the restored database.
-        published = live and linked and not same and not prepared
-        if not prepared and not published:
-            self._run(
-                [
-                    sys.executable,
-                    _RESTORE_BACKUP,
-                    "--snapshot",
-                    job_dir / "quiesced.sqlite3",
-                    "--sha256",
-                    job["snapshot_digest"],
-                    "--destination",
-                    restore,
-                    "--timeout-seconds",
-                    str(self.config.command_timeout_seconds),
-                ],
-                code="snapshot_failed",
-            )
-        # Every look comes before the first change, so that a refusal changes
-        # nothing. The main file is linked before a sidecar moves, so that either
-        # the live or the displaced set is complete at any time (#844).
+        published = live and not same and (
+            self._is_placed(job) if prepared
+            else linked or self.is_restored_file(job, displaced_nothing=True)
+        )
         changes = []
-        if live and not linked:
+        orphans = not linked and any(
+            has_content(Path(f"{displaced}{suffix}")) for suffix in ("-wal", "-journal")
+        )
+        if live and orphans and not published:
+            # Nothing shows that the live main file belongs to the displaced sidecars.
+            self._refuse_live("")
+        elif live and not linked and not published:
             changes.append((os.link, database, displaced))
         elif live and not same and not published:
             self._refuse_live("")
+        # Writes that are not the displaced set's own must not join it: it has its own
+        # already, or the live main file that they belong to is gone.
+        closed = linked and not live or any(
+            has_content(Path(f"{displaced}{suffix}")) for suffix in ("-wal", "-journal")
+        )
         for suffix in ("-wal", "-journal", "-shm"):
             source = Path(f"{database}{suffix}")
             target = Path(f"{displaced}{suffix}")
             if entry_mode(source) is None:
                 continue
-            if entry_mode(target) is None and not published:
-                changes.append((os.replace, source, target))
-            elif suffix == "-shm" or source.lstat().st_size == 0:
-                # A reader such as the backup leaves these; they hold no writes.
-                changes.append((os.unlink, source))
-            else:
+            occupied = entry_mode(target) is not None
+            if suffix != "-shm" and (closed or occupied or published) and has_content(source):
                 self._refuse_live(suffix)
-        for change, *paths in changes:
-            change(*paths)
-        if not published:
-            fsync_directory(job_dir)
-            fsync_directory(database.parent)
-            os.replace(restore, database)
-        fsync_directory(database.parent)
-        fsync_directory(job_dir)
+            elif published:
+                continue  # empty: its reader may still use it, with the restored database
+            elif suffix == "-shm" and occupied:
+                changes.append((os.unlink, source))  # it never holds data
+            elif closed and suffix != "-shm" or occupied:
+                # A reader such as the backup left it empty. It is not deleted on that look.
+                changes.append((self._take, job, suffix))
+            else:
+                changes.append((_move, source, target))
+        return _Sets(live, linked, published, live and not published, tuple(changes), files)
+
+    def prepare_restored_database(self, job: dict, destination: Path) -> None:
+        """Copy the verified snapshot to a new file."""
+        self._run(
+            [
+                sys.executable,
+                _RESTORE_BACKUP,
+                "--snapshot",
+                self.config.state_dir / job["job_id"] / "quiesced.sqlite3",
+                "--sha256",
+                job["snapshot_digest"],
+                "--destination",
+                destination,
+                "--timeout-seconds",
+                str(self.config.command_timeout_seconds),
+            ],
+            code="snapshot_failed",
+        )
+
+    def is_restored_file(self, job: dict, *, displaced_nothing: bool = False) -> bool:
+        """Whether the live database is the file that this job put in place.
+
+        With ``displaced_nothing``, only if no main database file was there before.
+        """
+        try:
+            recorded = (self.config.state_dir / job["job_id"] / RESTORED_FILE).read_text()
+            number = self.config.database.lstat().st_ino
+        except FileNotFoundError:
+            return False
+        alone = f"{number} {_DISPLACED_NOTHING}\n"
+        return recorded == alone or (not displaced_nothing and recorded == f"{number}\n")
+
+    def has_restored_database(self, job: dict) -> bool:
+        """Whether the live database is recorded as restored, and no other file contradicts it."""
+        job_dir = self.config.state_dir / job["job_id"]
+        displaced = job_dir / "displaced.sqlite3"
+        return (
+            self.is_restored_file(job)
+            and not self.has_unplaced_copy(job)
+            and not (entry_mode(displaced) is not None and self.config.database.samefile(displaced))
+        )
 
     @staticmethod
     def _refuse_live(suffix: str) -> None:
         LOGGER.error(
-            "Live database%s was written after an earlier attempt displaced it", suffix
+            "Live database%s is not known to belong to what an earlier attempt displaced."
+            " To go on, use restore-by-hand",
+            suffix,
         )
         raise ValueError("live database changed during recovery")
 
@@ -540,6 +766,66 @@ def _publish_symlink(path: Path, target: Path) -> None:
         pending.symlink_to(target)
         os.replace(pending, path)
     fsync_directory(path.parent)
+
+
+def _move(source: Path, target: Path) -> None:
+    """Move a file to a free name in a job directory.
+
+    Only the worker creates files there, under its lock, so the name stays free after
+    the look. The name in the live place can be taken by anybody; see ``os.link`` above.
+    """
+    if entry_mode(target) is not None:
+        raise FileExistsError("a recovered file already has this name")
+    os.rename(source, target)
+
+
+def unused_name(directory: Path) -> Path:
+    paths = (directory / f"set-aside-{number}" for number in count(1))
+    return next(path for path in paths if entry_mode(path) is None)
+
+
+def _set_record(main: Path) -> Path:
+    return main.with_suffix(".set")
+
+
+def _set_line(main: Path, suffix: str, beside: Path) -> str:
+    return f"{main.lstat().st_ino} {suffix} {Path(f'{beside}{suffix}').lstat().st_ino}"
+
+
+def record_set(main: Path, suffixes: list[str], beside: Path) -> None:
+    """Write down, by inode number, which sidecars stand ``beside`` before they become main's.
+
+    Lines are only added, and a torn one matches no file.
+    """
+    with _set_record(main).open("a") as file:
+        for suffix in suffixes:
+            file.write(f"\n{_set_line(beside, suffix, beside)}\n")
+        file.flush()
+        os.fsync(file.fileno())
+
+
+def is_recorded_set(main: Path, suffix: str) -> bool:
+    """Whether this sidecar stood beside this main file when a recovery moved them."""
+    record = _set_record(main)
+    if entry_mode(record) is None:
+        return False
+    return f"{_set_line(main, suffix, main)}\n" in record.read_text().splitlines(keepends=True)
+
+
+def has_content(path: Path) -> bool:
+    try:
+        return entry_mode(path) is not None and path.lstat().st_size > 0
+    except FileNotFoundError:  # a reader has just closed
+        return False
+
+
+def _record_file(record: Path, target: Path, *, displaced_nothing: bool) -> None:
+    """Identify a file before it is published; a torn record matches no file."""
+    note = f" {_DISPLACED_NOTHING}" if displaced_nothing else ""
+    with record.open("w") as file:
+        file.write(f"{target.lstat().st_ino}{note}\n")
+        file.flush()
+        os.fsync(file.fileno())
 
 
 def _write_text(path: Path, content: str) -> None:

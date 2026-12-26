@@ -178,6 +178,22 @@ def test_hidden_rooms_stay_hidden_and_closed_to_change_when_the_ledger_is_missin
 # --- The fence and the room family --------------------------------------------------------
 
 
+def test_a_repeated_creation_says_whether_it_took_effect_when_the_ledger_is_missing(world: World) -> None:
+    """A Client whose first answer was lost finds out with the same operation ID."""
+    lead, _, _, _ = _cast(world)
+    committed, never = str(uuid4()), str(uuid4())
+    request = {"name": "Plan", "visible_to": ["bobby"]}
+    first = world.command(lead, committed, "create_room", request)
+    assert first.status_code == 200, first.text
+    world.ledger = False
+    world.start()
+
+    again = world.command(lead, committed, "create_room", request)
+    assert (again.status_code, again.content) == (200, first.content)
+    assert _error(world.command(lead, never, "create_room", request)) == (422, "invalid_request", None)
+    assert world.rows("SELECT COUNT(*) FROM rooms") == [(1,)]
+
+
 def test_a_fence_on_the_root_room_covers_its_children(world: World) -> None:
     lead, bob, bob_two, carol = _cast(world)
     room_id = world.hidden_room(lead, visible_to=["bobby", "carol"])
