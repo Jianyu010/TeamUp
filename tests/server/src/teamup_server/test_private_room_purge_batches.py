@@ -325,33 +325,54 @@ def _leave(world: SimpleNamespace, svc: Collaboration) -> None:
         raise CollaborationError("not_found")
 
 
+# What a former member's write to the expired room may answer. The contract names these by room
+# state (room-archive.md#member-interface, room-visibility.md#two-guarantees) and none for a
+# room that has expired.
+_BY_STATE = ("not_found", "forbidden", "conflict", "room_archived")
+
+
 def _assert_gone(world: SimpleNamespace, svc: Collaboration) -> None:
-    """The closed room answers like an unknown one, and nothing can reopen or change it."""
-    for call in (
-        lambda: svc.revive_private_room(world.account, world.room, world.lead_id),
-        lambda: svc.revive_private_room_guidance(world.lead, world.room),
-        lambda: svc.read_board(world.lead, world.room),
-        lambda: svc.history(world.lead, world.room, 0, 20),
-        lambda: svc.search(world.lead, world.room, "needle", 0, 10),
-        lambda: svc.list_tasks(world.lead, world.room, "open", 0, 20),
-        lambda: svc.list_child_rooms(world.lead, world.room, None, 10),
-        lambda: svc.sync_room(world.peer, world.room, world.peer_id, world.membership, None),
-        lambda: svc.send_message(world.lead, world.room, "late", "late"),
-        lambda: svc.create_task(world.lead, world.room, "late", "Late", "Late", []),
-        lambda: svc.join_room(world.peer, world.room),
-        lambda: svc.redeem_room_share(world.peer, world.room, world.share),
-        lambda: svc.create_room_share(world.lead, world.room, "00000000-0000-4000-8000-000000000002"),
-        lambda: svc.invite_to_room(world.lead, world.room, world.peer_id, "late"),
-        lambda: svc.remove_room_member(world.lead, world.room, world.peer_id, world.membership),
-        lambda: _leave(world, svc),
-        lambda: svc.archive_room(world.lead, world.room),
-        lambda: svc.grant_transcript_read("alice", world.room),
-        lambda: svc.console_room_detail(world.console, world.room),
-        lambda: svc.console_transcript(world.console, world.room, None, 20),
+    """The expired room answers like an unknown one, and nothing can reopen or change it.
+
+    A call takes the code its contract names for it (#835), where it names one.
+    """
+    for codes, calls in (
+        # 404 `not_found` outside current membership, which closure ends
+        # (focused-rooms.md#invite-only-room-admission-290, room-archive.md#member-interface).
+        (("not_found",), (
+            lambda: svc.revive_private_room_guidance(world.lead, world.room),
+            lambda: svc.read_board(world.lead, world.room),
+            lambda: svc.history(world.lead, world.room, 0, 20),
+            lambda: svc.search(world.lead, world.room, "needle", 0, 10),
+            lambda: svc.list_tasks(world.lead, world.room, "open", 0, 20),
+            lambda: svc.list_child_rooms(world.lead, world.room, None, 10),
+            lambda: svc.sync_room(world.peer, world.room, world.peer_id, world.membership, None),
+            lambda: _leave(world, svc),
+            # For an operator with `console_read` (control-console.md), and so does
+            # `grant-transcript` for an expired private room (its table of subcommands).
+            lambda: svc.console_room_detail(world.console, world.room),
+            lambda: svc.console_transcript(world.console, world.room, None, 20),
+            lambda: svc.grant_transcript_read("alice", world.room),
+        )),
+        # A redemption never tells whether the room or the share exists (room-visibility.md#admission).
+        (("forbidden",), (
+            lambda: svc.redeem_room_share(world.peer, world.room, world.share),
+        )),
+        (_BY_STATE, (
+            lambda: svc.revive_private_room(world.account, world.room, world.lead_id),
+            lambda: svc.send_message(world.lead, world.room, "late", "late"),
+            lambda: svc.create_task(world.lead, world.room, "late", "Late", "Late", []),
+            lambda: svc.join_room(world.peer, world.room),
+            lambda: svc.create_room_share(world.lead, world.room, "00000000-0000-4000-8000-000000000002"),
+            lambda: svc.invite_to_room(world.lead, world.room, world.peer_id, "late"),
+            lambda: svc.remove_room_member(world.lead, world.room, world.peer_id, world.membership),
+            lambda: svc.archive_room(world.lead, world.room),
+        )),
     ):
-        with pytest.raises(CollaborationError) as refused:
-            call()
-        assert refused.value.code in ("not_found", "forbidden", "conflict", "room_archived")
+        for call in calls:
+            with pytest.raises(CollaborationError) as refused:
+                call()
+            assert refused.value.code in codes, (refused.value.code, codes)
     assert svc.list_archived_rooms(world.lead, None, 10)["rooms"] == []
     assert world.room not in {row["room_id"] for row in svc.list_console_rooms(world.console)["rooms"]}
 
