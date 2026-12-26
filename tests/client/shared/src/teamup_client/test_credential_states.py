@@ -1068,6 +1068,44 @@ def test_a_withheld_sessions_connection_is_not_released_at_a_wrong_server(tmp_pa
     in_world(tmp_path, monkeypatch, False, body)
 
 
+def test_a_credential_that_had_a_member_takes_no_other(tmp_path, monkeypatch):
+    """The key file changed, so the session does not name the member, but the Client has it."""
+    async def body(world):
+        await world.run(("register", "answered"))
+        own, member = world.session.binding.member_token, world.session.member_id
+        await world.run(("configure", "key"))
+        await world.run(("wrong", "held"))
+        with pytest.raises(ClientError) as refused:
+            await world.manager.connect_binding(
+                world.session, world.place.member(1), world.check,
+                owner=True, force=True, owner_override=True,
+            )
+        assert refused.value.code == "conflict" and world.place.by(own) is None
+        await world.run(("wrong", None))
+        await world.manager.verify_member(world.session, world.check)
+        assert world.session.member_id == member
+
+    in_world(tmp_path, monkeypatch, False, body)
+
+
+def test_an_ended_credential_of_another_address_is_not_used_again(tmp_path, monkeypatch):
+    """An older Client asked about it at the new address, and recorded there that it has ended."""
+    async def body(world):
+        await world.run(("register", "answered"))
+        own, member = world.session.binding.member_token, world.session.member_id
+        await world.run(("leave",))
+        world.now = "moved"
+        url = _bindings.server_address(world.config).key
+        world.store.save_session_member_binding(
+            url, IDENTITY, member_id=member, member_token=own, scope="ended", state="unbound",
+        )
+        world.start()
+        await world.manager.connect_binding(world.session, member, world.check)
+        assert world.session.member_id == member and world.session.binding.member_token != own
+
+    in_world(tmp_path, monkeypatch, False, body)
+
+
 def test_a_refused_connection_does_not_block_another(tmp_path, monkeypatch):
     async def body(world):
         member = world.place.member(1)

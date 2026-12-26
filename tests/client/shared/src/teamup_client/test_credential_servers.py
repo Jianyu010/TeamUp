@@ -1023,6 +1023,30 @@ def test_a_static_binding_gives_up_only_what_the_profile_keeps(scenario, current
     scenario(body)
 
 
+def test_a_static_binding_connects_with_a_new_credential(scenario, monkeypatch):
+    """The one in the owner's profile stays free, as in earlier Clients."""
+    class Nobody(Server):
+        async def request(self, method, path, token=None, **kwargs):
+            raise ClientError("not_registered", path)
+
+    async def body(path):
+        with open_store(path) as store:
+            manager = manager_for(store, Nobody(), bindings=(STATIC,))
+            session = manager.sessions[STATIC.harness_instance_id, STATIC.session_key]
+            tokens, start = [], store.start_bind
+
+            def start_bind(address, identity, member_id, token):
+                tokens.append(token)
+                return start(address, identity, member_id, token)
+
+            monkeypatch.setattr(store, "start_bind", start_bind)
+            with pytest.raises(ClientError):
+                await manager.connect_binding(session, MEMBER, not_retired, owner=True)
+            assert len(tokens) == 1 and tokens[0] != STATIC.member_token
+
+    scenario(body)
+
+
 @pytest.mark.parametrize("retired", [True, False, None, "yes"])
 def test_a_retirement_counts_only_if_the_server_states_it(scenario, retired):
     class Answering(Server):
