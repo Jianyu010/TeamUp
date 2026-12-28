@@ -1022,3 +1022,45 @@ def test_a_replayed_conversion_does_not_leave_a_removed_leader_named(live: Deplo
     assert roles(database, kept_child)[0] == carol["member_id"]
     for room_id in (root, removed_child, kept_child):
         assert roles(database, room_id) == live_state[room_id]
+
+
+def test_the_replayed_conversion_hands_the_leader_on_by_itself(
+    live: Deployment, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With the final sweep out of the way, the replay's own hand-over puts the room right."""
+    root = live.room("public")
+    removed_child = live.child(root, "private", "side-1")
+    bob = live.enroll("bobby", "Bob")
+    live.svc.record_leadership_heartbeat(live.lead["token"])
+    for room_id in (root, removed_child):
+        live.invite(room_id, bob)
+        live.join(bob, room_id)
+        live.trust(room_id, add=("bobby",))
+        live.svc.record_leadership_heartbeat(bob["token"])
+        epoch = live.svc.room_leadership_candidates(live.lead["token"], room_id)["leadership_epoch"]
+        live.svc.handoff_room_leadership(
+            live.lead["token"], room_id, epoch, "choose",
+            member_id=bob["member_id"], membership_id=live.membership(room_id, bob),
+        )
+        assert roles(live.db, room_id)[0] == bob["member_id"]
+    backup = live.backup()
+
+    # bobby is gone, and untrusted, by the time of the conversion; his departure has no
+    # entry of its own, because a Server without the ledger took him out.
+    silent = Collaboration(live.db, {}, clock=live.clock, allow_room_hiding=True)
+    for room_id in (root, removed_child):
+        silent.leave_room(bob["token"], room_id)
+        live.svc.update_trusted_pool_directly(
+            live.sessions["alice"], room_id, live.revision(room_id), [], [live.owners["bobby"]]
+        )
+    assert set(live.convert(root)) == {"alice"}
+    live_state = {room_id: roles(live.db, room_id) for room_id in (root, removed_child)}
+
+    monkeypatch.setattr(Collaboration, "_repair_room_leadership", lambda *arguments, **fields: None)
+    _, database, _summary = live.restore(backup)
+
+    for room_id in (root, removed_child):
+        assert bob["member_id"] not in inside(database, room_id)
+        leader = roles(database, room_id)[0]
+        assert leader is None or leader in inside(database, room_id)
+        assert roles(database, room_id) == live_state[room_id]

@@ -724,3 +724,81 @@ def test_a_vacant_room_is_filled_by_the_ranking_when_the_removed_leader_joins_ag
     world.join("bobby", "public")
 
     assert roles(world.live, room_id) == live
+
+
+def test_a_replayed_removal_leaves_an_archived_room_alone(tmp_path: Path) -> None:
+    """The live succession skips an archived room, and so does the replay of a removal.
+
+    The leader left, rejoined, archived the room and the room log was pruned, so the entry
+    for the membership he left proves nothing and is replayed over the one he holds; the
+    later entry from the open history is replayed too. Neither may write a leadership line
+    into the archived room.
+    """
+    world = Deployment(tmp_path)
+    world.join("bobby", "public")
+    world.trust("bobby", "public")
+    world.hand_over("bobby", "public")
+    room_id, removed = world.key("bobby", "public")
+    world.leave("bobby", "public")
+    world.join("bobby", "public")
+    assert named_leader(world.live, room_id) == removed
+    open_backup = world.backup()
+    world.svc.archive_room(world.members["bobby"][1], room_id)
+    world.prune()
+    backup = world.backup()
+
+    def state(database: Path) -> tuple:
+        with closing(sqlite3.connect(database)) as connection:
+            return (
+                connection.execute(
+                    "SELECT COUNT(*) FROM messages WHERE room_id = ?", (room_id,)
+                ).fetchone()[0],
+                connection.execute(
+                    "SELECT COUNT(*) FROM room_log WHERE room_id = ?", (room_id,)
+                ).fetchone()[0],
+                connection.execute("SELECT COUNT(*) FROM inbox_events").fetchone()[0],
+                tuple(connection.execute(
+                    "SELECT leader_member_id, leadership_epoch FROM room_leadership WHERE room_id = ?",
+                    (room_id,),
+                ).fetchone()),
+            )
+
+    # Another history, in which the room is still open, writes the later revoke entry.
+    world.serve(open_backup)
+    world.leave("bobby", "public")
+    before = state(backup.path)
+
+    world.restore(backup)
+
+    # The removal is applied; only the leadership line is not written into the archived room.
+    assert removed not in members_of(world.live, room_id)
+    assert state(world.live) == before
+
+
+def without_the_final_sweep(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The sweep at the end of a restore repairs the same room; take it out of the way."""
+    monkeypatch.setattr(Collaboration, "_repair_room_leadership", lambda *arguments, **fields: None)
+
+
+def test_the_replayed_removal_hands_the_leader_on_by_itself(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With the final sweep out of the way, the replay's own hand-over puts the room right."""
+    world = Deployment(tmp_path)
+    world.join("bobby", "public")
+    world.trust("bobby", "public")
+    world.hand_over("bobby", "public")
+    world.wake("alice")
+    room_id, removed = world.key("bobby", "public")
+    backup = world.backup()
+    world.leave("bobby", "public")
+    live = roles(world.live, room_id)
+
+    without_the_final_sweep(monkeypatch)
+    summary = world.restore(backup)
+
+    assert summary["applied_membership_revocations"] == 1
+    assert removed not in members_of(world.live, room_id)
+    leader = named_leader(world.live, room_id)
+    assert leader is None or leader in members_of(world.live, room_id)
+    assert roles(world.live, room_id) == live
