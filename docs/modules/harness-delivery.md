@@ -78,6 +78,20 @@ The Client authorizes and dispatches notices through the driver for the selected
 - The core selects, groups, renders, and budgets the eligible mention prefix. It decides when a confirmed prefix can grow, checks room and sender permission, reserves events with the Server, and reconciles persisted manifests. Every mention keeps its own event and reply key. A driver without batch support receives the existing single-notice prompt.
 - A dispatch slot belongs to one harness endpoint. The Client preserves the previous keys for Codex so it can reconcile submissions left by earlier versions. Other harnesses use namespaced binary keys, which distinguish them from every legacy text key. The adapter never reads or mutates the Client's journal or binding data.
 
+## Shared loopback wake core
+
+The ZCode and DeepSeek Harness plugins ship as standalone packages, so neither can import a shared module at run time. `client/shared/harnesses/wake-loopback/loopback.js` is the single source for the transport shell both plugins repeat, and each plugin carries a byte-identical copy named `loopback.js`. `tests/client/shared/harnesses/wake-loopback` checks the copies; a plugin that changes its copy copies the source file over it.
+
+The shared shell owns only:
+
+- the per-process 256-bit bearer token and constant-time request authentication;
+- bounded JSON body reads, which raise a typed error carrying the status and code that each plugin renders in its own response shape;
+- JSON responses with `cache-control: no-store`;
+- the loopback listener and the wake URL;
+- the version 1 wake descriptor: one durable atomic write, and removal only while the running process still owns it.
+
+Each plugin keeps its own routes, identifier and text validation, digests, request identity and deduplication, submission serialization, receipt or queue evidence, host capability calls, and response bodies. The descriptor fields the Client adapters validate are unchanged.
+
 ## Drivers
 
 | `kind` | Submission | Verified | Pending verification |

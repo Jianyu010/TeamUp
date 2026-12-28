@@ -14,9 +14,12 @@ is the TeamUp MCP adapter. Existing harness callers keep their current behavior.
 
 The extension entry point under `client/shared/harnesses/zcode-wake-plugin/` only
 wires the host capability, authorization command and bridge lifecycle.
-`client/shared/harnesses/zcode-wake-plugin/wake-bridge.js` owns HTTP validation,
-per-session submission serialization and its private receipt ledger. It calls the official
-ZCode capability; it never imports host internals or accesses ZCode's database.
+`client/shared/harnesses/zcode-wake-plugin/wake-bridge.js` owns request validation,
+per-session submission serialization and its private receipt ledger. Its vendored
+`loopback.js`, copied from `client/shared/harnesses/wake-loopback/loopback.js`, owns the
+bearer token, request authentication, bounded JSON body reads, the loopback listener
+and the wake descriptor. The bridge calls the official ZCode capability; neither module
+imports host internals or accesses ZCode's database.
 The Client harness adapter in `client/shared/harnesses/teamup_harnesses/zcode.py`
 reads the bridge descriptor and translates receipts without owning ZCode execution
 state. Tests mirror these module boundaries.
