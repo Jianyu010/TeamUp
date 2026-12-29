@@ -66,6 +66,7 @@ LAN 上用 `--host` 绑定内网地址，并提供 `--tls-cert` 和 `--tls-key`�
   "server_url": "http://127.0.0.1:8765",
   "socket_path": "/private/path/teamup.sock",
   "enrollment_key": "<管理员分发的登记密钥>",
+  "secret_address": "http://127.0.0.1:8765",
   "bindings": [],
   "installs": [
     {
@@ -75,6 +76,8 @@ LAN 上用 `--host` 绑定内网地址，并提供 `--tls-cert` 和 `--tls-key`�
   ]
 }
 ```
+
+`secret_address` 是该密钥所属的 Server 地址，这里与 `server_url` 是同一个源。Client 只把登记密钥和账号令牌发往这个地址。手工加入密钥时请同时写上它；Server 换地址时与 `server_url` 一起修改。配置里只有密钥或账号令牌而没有这一项时，Client 两个都不发送，并说明原因。[配置自有密钥的规则（英文）](mcp-client-v1.md#session-attachment)
 
 ## 装载本机 MCP
 
