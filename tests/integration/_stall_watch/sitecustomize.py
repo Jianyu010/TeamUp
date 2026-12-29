@@ -67,10 +67,9 @@ def endpoint_stamp(path):
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
 
 
-def wait_until_ready(endpoint, seconds):
+def wait_until_ready(endpoint, seconds, initial):
     """Return once the endpoint accepts a connection, or when the cap is reached."""
     deadline = time.monotonic() + max(seconds, READY_POLL_CAP_SECONDS)
-    initial = endpoint_stamp(endpoint)
     while time.monotonic() < deadline:
         if endpoint_stamp(endpoint) == initial:
             time.sleep(0.05)
@@ -87,9 +86,17 @@ def wait_until_ready(endpoint, seconds):
 
 
 def dump_until_ready(endpoint, seconds):
-    """Every thread's stacks, every ``seconds`` seconds, until the endpoint answers."""
+    """Every thread's stacks, every ``seconds`` seconds, until the endpoint answers.
+
+    It also ends at the cap of ``READY_POLL_CAP_SECONDS``, which is when the readiness
+    watch gives up: an endpoint that never answers is not watched for ever.
+
+    The endpoint's stamp is taken before the helper is loaded, so that an endpoint
+    replaced while this thread starts is still seen as a replacement.
+    """
+    initial = endpoint_stamp(endpoint)
     with _stacks().log_stacks(DUMP_LABEL, seconds, say):
-        wait_until_ready(endpoint, seconds)
+        wait_until_ready(endpoint, seconds, initial)
 
 
 def watch(argv):
