@@ -4,7 +4,7 @@ import os
 import socket
 import subprocess
 import sys
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 
 import pytest
 
@@ -194,23 +194,31 @@ def expire(timeout):
 def test_a_process_that_does_not_end_is_named_on_every_call(monkeypatch, end):
     with closing(Workspace()) as ws:
         proc = spawn_stubborn(ws)
-        ws.procs.clear()  # On Windows its end stays unproven, which close() would report.
-        named = rf"^stubborn \(process {proc.child.pid}\) has not ended {allow(5):g}s after"
-        with monkeypatch.context() as patch:
-            patch.setattr(proc.child, "wait", expire)
-            if os.name != "nt":
-                patch.setattr(proc.child, "kill", lambda: None)
-            for call in (end, "stop", "kill"):
+        try:
+            ws.procs.clear()  # On Windows its end stays unproven, which close() would report.
+            named = rf"^stubborn \(process {proc.child.pid}\) has not ended {allow(5):g}s after"
+            with monkeypatch.context() as patch:
+                patch.setattr(proc.child, "wait", expire)
+                if os.name != "nt":
+                    patch.setattr(proc.child, "kill", lambda: None)
+                for call in (end, "stop", "kill"):
+                    with pytest.raises(AssertionError, match=named):
+                        getattr(proc, call)()
+                    assert proc.alive() and proc.returncode() is None
+            if os.name == "nt":
                 with pytest.raises(AssertionError, match=named):
-                    getattr(proc, call)()
-                assert proc.alive() and proc.returncode() is None
-        if os.name == "nt":
-            with pytest.raises(AssertionError, match=named):
-                proc.stop()
-        else:
-            proc.kill()
-            assert not proc.alive()
-        proc.child.wait(timeout=allow(10))
+                    proc.stop()
+            else:
+                proc.kill()
+                assert not proc.alive()
+            proc.child.wait(timeout=allow(10))
+        finally:
+            # A failing test must leave no process behind (#900, finding F4): the
+            # workspace no longer knows this one, so nothing else would end it.
+            with suppress(AssertionError):  # already ended, or unproven on Windows
+                proc.kill()
+            with suppress(subprocess.TimeoutExpired):
+                proc.child.wait(timeout=allow(10))
 
 
 def test_a_server_does_not_start_while_its_earlier_process_runs(ws):

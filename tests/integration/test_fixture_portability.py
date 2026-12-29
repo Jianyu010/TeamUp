@@ -182,6 +182,10 @@ def _stall_watch_module():
     return module
 
 
+# One line per dump of tests/_stacks.py; faulthandler's "Timeout (" is gone (#902).
+DUMPED = "stall-watch: the Client's startup is still running"
+
+
 def test_stall_watch_config_argument():
     module = _stall_watch_module()
     assert module.config_argument(["serve", "--config", "client.json"]) == "client.json"
@@ -214,7 +218,7 @@ def test_stall_watch_dumps_when_the_client_is_not_ready(tmp_path):
         timeout=20, check=False,
     )
     assert "stall-watch armed: 0.5s" in stalled.stderr
-    assert "Timeout (" in stalled.stderr
+    assert DUMPED in stalled.stderr
 
 
 def test_stall_watch_leaves_an_unchanged_stale_endpoint_unopened(tmp_path):
@@ -238,7 +242,7 @@ def test_stall_watch_leaves_an_unchanged_stale_endpoint_unopened(tmp_path):
         listener.settimeout(0.05)
         with pytest.raises(TimeoutError):
             listener.accept()
-    assert "Timeout (" in stalled.stderr
+    assert DUMPED in stalled.stderr
 
 
 def test_stall_watch_cancels_after_the_endpoint_is_replaced(tmp_path):
@@ -275,7 +279,7 @@ def test_stall_watch_cancels_after_the_endpoint_is_replaced(tmp_path):
                 child.kill()
                 child.wait(timeout=5)
     assert "stall-watch armed: 0.5s" in stderr
-    assert "Timeout (" not in stderr
+    assert DUMPED not in stderr
 
 
 def test_stall_watch_dumps_once_then_cancels_a_late_ready_client(tmp_path):
@@ -303,7 +307,7 @@ def test_stall_watch_dumps_once_then_cancels_a_late_ready_client(tmp_path):
             # replacing the endpoint, so the dump provably precedes readiness.
             while line := child.stderr.readline():
                 lines.append(line)
-                if "Timeout (" in line:
+                if DUMPED in line:
                     break
             replacement = tmp_path / "replacement.sock"
             replacement.write_text(json.dumps({
@@ -321,7 +325,7 @@ def test_stall_watch_dumps_once_then_cancels_a_late_ready_client(tmp_path):
                 child.wait(timeout=5)
     stderr = "".join(lines)
     assert "stall-watch armed: 1.0s" in stderr
-    assert stderr.count("Timeout (") == 1
+    assert stderr.count(DUMPED) == 1
 
 
 @pytest.fixture
