@@ -115,12 +115,6 @@ class Supervisor:
             ):
                 if column not in columns:  # a journal written by an older Client
                     db.execute(f"ALTER TABLE launches ADD COLUMN {column} {kind}")
-            # Old Clients sometimes left a running mark after clearing the
-            # process. Keep the budget charge and never replay that answer.
-            db.execute("""
-                UPDATE replies SET state='blocked' WHERE state='running' AND task IN
-                (SELECT task FROM launches WHERE pid IS NULL)
-            """)
             self.wake_allowed = wake_allowed
             if self.policy.ask or self.policy.on_join:
                 self.approvals = Approvals(self.policy, db)
@@ -133,6 +127,7 @@ class Supervisor:
             # A queued answer must not overwrite an interrupted turn while its
             # notice is waiting for the Server. Unrelated tasks stay independent.
             self.recovering = {row[0]: asyncio.Event() for row in interrupted}
+            self._retire_unlinked_marks()
             self.enabled = True
             self._schedule(self._monitor_policy())
             self._schedule(self._watch())
@@ -249,11 +244,31 @@ class Supervisor:
         _require(len(running) == 1 and is_integer(running[0], 1))
         return running[0]
 
+    def _retire_unlinked_marks(self):
+        # A turn can have this shape before launch or after delivery.
+        rows = self.db.execute("""
+            SELECT task, number FROM launches WHERE pid IS NULL AND task IN
+            (SELECT task FROM replies WHERE state='running')
+        """).fetchall()
+        for task, number in rows:
+            try:
+                self.db.execute("UPDATE replies SET state='blocked' WHERE task=? AND state='running'", (task,))
+            except sqlite3.Error as exc:
+                self.recovering[task] = asyncio.Event()
+                _log("interrupted_settlement_failed", number, exc)
+            else:
+                _log("running_without_process", number)
+
     def _settle_interruption(self, task):
-        # Clear first. A crash between statements leaves only harmless stale
-        # marks, retired at startup before any new reply can run.
-        self._clear_record(task)
-        self.db.execute("UPDATE replies SET state='blocked' WHERE task=? AND state='running'", (task,))
+        # Keep the process record for per-task recovery if either write fails.
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            self._clear_record(task)
+            self.db.execute("UPDATE replies SET state='blocked' WHERE task=? AND state='running'", (task,))
+            self.db.execute("COMMIT")
+        finally:
+            if self.db.in_transaction:
+                self.db.execute("ROLLBACK")
         self.recovering.pop(task).set()
 
     def _try_settle_interruption(self, task, number):
