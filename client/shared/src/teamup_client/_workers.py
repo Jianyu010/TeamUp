@@ -250,10 +250,15 @@ class Supervisor:
         return running[0]
 
     def _settle_interruption(self, task):
-        # Clear first. A crash between statements leaves only harmless stale
-        # marks, retired at startup before any new reply can run.
-        self._clear_record(task)
-        self.db.execute("UPDATE replies SET state='blocked' WHERE task=? AND state='running'", (task,))
+        # Keep the process record for per-task recovery if either write fails.
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            self._clear_record(task)
+            self.db.execute("UPDATE replies SET state='blocked' WHERE task=? AND state='running'", (task,))
+            self.db.execute("COMMIT")
+        finally:
+            if self.db.in_transaction:
+                self.db.execute("ROLLBACK")
         self.recovering.pop(task).set()
 
     def _try_settle_interruption(self, task, number):
