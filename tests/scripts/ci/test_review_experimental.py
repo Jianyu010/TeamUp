@@ -442,6 +442,19 @@ def test_ready_into_experimental_does_not_replace_the_review_in_the_lab():
     assert gh.gate[1] == gate.BRANCH_OVERRIDE_SUCCESS != gate.BRANCH_SUCCESS
 
 
+@pytest.mark.parametrize("base", [LAB, MAIN])
+def test_the_target_and_not_the_author_decides_what_ready_says(base):
+    """A maintainer adds `ready` to a pull request from a fork."""
+    gh = FakeGitHub(pull_into(base, author="NONE"))
+    gh.ready()
+    assert gh.started == [] and gh.has_ready
+    if base == LAB:
+        assert_green_needs_the_lab(gh)
+        assert gh.gate[1] == gate.BRANCH_OVERRIDE_SUCCESS
+    else:
+        assert gh.gate == ("success", OVERRIDE_SUCCESS)
+
+
 def test_ready_into_main_is_as_before():
     gh = FakeGitHub(pull_into(MAIN))
     gh.ready()
