@@ -620,7 +620,7 @@ def test_the_coverage_job_reads_every_outcome_file_a_job_writes():
         platform = "windows" if "runs-on: windows" in job else "linux"
         written[platform] += [f"outcomes/{artifact}/{file}" for file in files]
     assert sorted(needs) == sorted(writers)
-    assert len(written["linux"]) == 8
+    assert len(written["linux"]) == 9  # the three unit jobs and six system jobs, workers included
     assert sorted(linux.replace("\\", " ").split()) == sorted(written["linux"])
     assert sorted(windows.replace("\\", " ").split()) == sorted(written["windows"])
 
