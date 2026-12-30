@@ -5121,8 +5121,11 @@ class Collaboration:
             if name is None:
                 return
             self._storage_error_seq += 1
-            if name not in self._storage_errors:
-                self._storage_errors[name] = (monotonic(), self._storage_error_seq)
+            # The same kind again keeps its first time, so that the 30 seconds do not
+            # start again, and takes the new sequence number, so that a commit which
+            # began before it does not end it.
+            first = self._storage_errors.get(name, (monotonic(), 0))[0]
+            self._storage_errors[name] = (first, self._storage_error_seq)
 
     def _note_commit(self, wrote: bool, seq: int, *, write_test: bool = False) -> None:
         """Record a commit and end the faults it settles; never waits, raises or writes."""
@@ -5162,40 +5165,47 @@ class Collaboration:
 
     def probe_storage(self) -> None:
         """Read, take a write turn and SQLite's write lock, and write nothing."""
-        connection = self._connect()
-        try:
-            connection.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
-        except sqlite3.Error as error:
-            self._note_storage_error(error)
-            if _sqlite_busy(error):
-                return  # Another process holds the lock: an answer, not a failure.
-            raise
-        finally:
-            connection.close()
-        self._health_turn()
-        started = monotonic()
-        self._write_turn = ("probe_storage", started)
-        try:
+        # While the check really uses the database it counts as a user of the
+        # storage, so a stop waits for it; each use is bounded by busy_timeout.
+        with self._storage_use():
             connection = self._connect()
             try:
                 connection.execute("PRAGMA busy_timeout = 100")
-                try:
-                    connection.execute("BEGIN IMMEDIATE")
-                except sqlite3.Error as error:
-                    self._note_storage_error(error)
-                    if _sqlite_busy(error):
-                        return  # Another process holds the lock: an answer, not a failure.
-                    raise
-                connection.rollback()
+                connection.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+            except sqlite3.Error as error:
+                self._note_storage_error(error)
+                if _sqlite_busy(error):
+                    return  # Another process holds the lock: an answer, not a failure.
+                raise
             finally:
                 connection.close()
+        self._health_turn()
+        try:
+            with self._storage_use():
+                started = monotonic()
+                self._write_turn = ("probe_storage", started)
+                try:
+                    connection = self._connect()
+                    try:
+                        connection.execute("PRAGMA busy_timeout = 100")
+                        try:
+                            connection.execute("BEGIN IMMEDIATE")
+                        except sqlite3.Error as error:
+                            self._note_storage_error(error)
+                            if _sqlite_busy(error):
+                                return  # Another process holds the lock: an answer, not a failure.
+                            raise
+                        connection.rollback()
+                    finally:
+                        connection.close()
+                finally:
+                    self._write_turn = None
+                    seconds = monotonic() - started
+                    if seconds >= _SLOW_WRITE_TURN_SECONDS:
+                        with suppress(Exception):
+                            _LOGGER.warning("Write turn %s took %d s", "probe_storage", seconds)
         finally:
-            self._write_turn = None
-            seconds = monotonic() - started
             self._write_lock.release()
-            if seconds >= _SLOW_WRITE_TURN_SECONDS:
-                with suppress(Exception):
-                    _LOGGER.warning("Write turn %s took %d s", "probe_storage", seconds)
 
     def retry_storage(self) -> bool:
         """Run the write test while a storage fault is recorded; always ``False``.
@@ -5208,41 +5218,45 @@ class Collaboration:
             if not self._storage_errors or self._storage_closed:
                 return False
             self._health_turn()
-            started = monotonic()
-            self._write_turn = ("retry_storage", started)
             try:
-                connection = self._connect()
-                try:
-                    connection.execute("PRAGMA busy_timeout = 100")
+                # The write test holds the storage only while it really uses it.
+                with self._storage_use():
+                    started = monotonic()
+                    self._write_turn = ("retry_storage", started)
                     try:
-                        connection.execute("BEGIN IMMEDIATE")
-                    except sqlite3.Error as error:
-                        self._note_storage_error(error)
-                        return False  # Not getting the lock is an answer too.
-                    connection.execute(
-                        "CREATE TABLE teamup_health_write_test (payload BLOB)"
-                    )
-                    connection.execute(
-                        "INSERT INTO teamup_health_write_test VALUES (zeroblob(65536))"
-                    )
-                    connection.execute("DROP TABLE teamup_health_write_test")
-                    seq = self._storage_error_seq
-                    connection.commit()
-                    self._note_commit(True, seq, write_test=True)
-                except BaseException as error:
-                    self._note_storage_error(error)
-                    raise
-                finally:
-                    connection.close()
+                        connection = self._connect()
+                        try:
+                            connection.execute("PRAGMA busy_timeout = 100")
+                            try:
+                                connection.execute("BEGIN IMMEDIATE")
+                            except sqlite3.Error as error:
+                                self._note_storage_error(error)
+                                return False  # Not getting the lock is an answer too.
+                            connection.execute(
+                                "CREATE TABLE teamup_health_write_test (payload BLOB)"
+                            )
+                            connection.execute(
+                                "INSERT INTO teamup_health_write_test VALUES (zeroblob(65536))"
+                            )
+                            connection.execute("DROP TABLE teamup_health_write_test")
+                            seq = self._storage_error_seq
+                            connection.commit()
+                            self._note_commit(True, seq, write_test=True)
+                        except BaseException as error:
+                            self._note_storage_error(error)
+                            raise
+                        finally:
+                            connection.close()
+                    finally:
+                        self._write_turn = None
+                        seconds = monotonic() - started
+                        if seconds >= _SLOW_WRITE_TURN_SECONDS:
+                            with suppress(Exception):
+                                _LOGGER.warning(
+                                    "Write turn %s took %d s", "retry_storage", seconds
+                                )
             finally:
-                self._write_turn = None
-                seconds = monotonic() - started
                 self._write_lock.release()
-                if seconds >= _SLOW_WRITE_TURN_SECONDS:
-                    with suppress(Exception):
-                        _LOGGER.warning(
-                            "Write turn %s took %d s", "retry_storage", seconds
-                        )
         return False
 
     @contextmanager

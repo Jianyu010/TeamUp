@@ -46,10 +46,11 @@ class Health:
         self._probe_seconds: float | None = None
         self._failure_first: float | None = None
         self._failure_last: float | None = None
-        self._since_commit: float | None = None
-        self._logged: tuple[str, str] | None = None
-        self._logged_at: float | None = None
-        self._suppressed = 0
+        self._commit_at: float | None = None
+        # The last line somebody asked about, and for each line the time of its last
+        # warning and how often it was reached since then.
+        self._last_line: tuple[str, str] | None = None
+        self._lines: dict[tuple[str, str], tuple[float, int]] = {}
 
     # The probe: at most one at a time, shared by every caller, reused for 5 s.
 
@@ -88,17 +89,21 @@ class Health:
         probe = self._probe
         if probe is not None and probe.done():
             probe = self._probe = None
-        if probe is None and (
+        # A stopping Server starts no probe and waits for none; the Gateway answers
+        # `unavailable` for it.
+        stopping = self._stopping()
+        if probe is None and not stopping and (
             self._finished_at is None or now - self._finished_at >= REUSE_SECONDS
         ):
             self._start_probe()
             probe = self._probe
-        if probe is not None:
+        if probe is not None and not stopping:
             # The probe goes on for the next caller when this one stops waiting.
             with suppress(TimeoutError, Exception):
                 await asyncio.wait_for(asyncio.shield(probe), CALLER_WAIT_SECONDS)
         status, reason = self._decide(monotonic())
-        self._note(status, reason, monotonic())
+        if not self._stopping():
+            self._note(status, reason, monotonic())
         response = JSONResponse(
             {"status": status}, status_code=503 if status == "stuck" else 200
         )
@@ -110,14 +115,16 @@ class Health:
     def _decide(self, now: float) -> tuple[str, str | None]:
         collaboration = self._collaboration
         since_commit = collaboration.seconds_since_commit()  # type: ignore[attr-defined]
-        committed = since_commit is not None and (
-            self._since_commit is None or since_commit < self._since_commit
-        )
-        self._since_commit = since_commit
-        if committed:
+        # A commit is recognized by its point in time, not by comparing two ages.
+        commit_at = None if since_commit is None else now - since_commit
+        self._commit_at = commit_at
+        if (
+            commit_at is not None
+            and self._failure_first is not None
+            and commit_at > self._failure_first
+        ):
             # A commit ends what was counted before, except the wait for a worker thread.
             self._failure_first = self._failure_last = None
-        commit_at = None if since_commit is None else now - since_commit
 
         turn = collaboration.write_turn()  # type: ignore[attr-defined]
         if turn is not None and turn[1] >= STUCK_SECONDS:
@@ -136,12 +143,13 @@ class Health:
         submitted = self._submitted_at
         if in_flight and self._running_at is None and submitted is not None:
             finished = self._last_finished()
-            if finished is None or finished <= submitted:
-                waited = now - submitted
-                if waited >= STUCK_SECONDS:
-                    return ("stuck", "no worker thread")
-                if waited >= SLOW_SECONDS:
-                    slow = slow or "no worker thread"
+            # 30 seconds in which no request has finished: counted from this wait's
+            # start, or from the last request that finished after it.
+            waited = now - (submitted if finished is None else max(submitted, finished))
+            if waited >= STUCK_SECONDS:
+                return ("stuck", "no worker thread")
+            if waited >= SLOW_SECONDS:
+                slow = slow or "no worker thread"
 
         if in_flight and self._running_at is not None:
             started = self._running_at
@@ -169,14 +177,16 @@ class Health:
 
     def _note(self, status: str, reason: str | None, now: float) -> None:
         line = (status, reason or "")
-        if line == self._logged:
+        if line == self._last_line:
             return
-        if self._logged_at is not None and now - self._logged_at < LOG_INTERVAL_SECONDS:
-            self._suppressed += 1
+        self._last_line = line
+        # Each line has its own minute and its own count.
+        logged_at, suppressed = self._lines.get(line, (None, 0))
+        if logged_at is not None and now - logged_at < LOG_INTERVAL_SECONDS:
+            self._lines[line] = (logged_at, suppressed + 1)
             return
-        count, self._suppressed = self._suppressed, 0
-        self._logged, self._logged_at = line, now
+        self._lines[line] = (now, 0)
         text = f"Health is {status}" + (f": {reason}" if reason else "")
-        if count:
-            text += f" ({count} times since the last such line)"
+        if suppressed:
+            text += f" ({suppressed} times since the last such line)"
         _LOGGER.warning(text)

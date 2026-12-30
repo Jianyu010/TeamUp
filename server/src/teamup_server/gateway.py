@@ -1012,13 +1012,22 @@ class Gateway:
             last_finished=lambda: self._last_finished,
         )
 
+        def stopping_answer() -> Response:
+            # Every status of this route carries `Cache-Control: no-store`.
+            answer = _error("unavailable")
+            _no_store(answer)
+            return answer
+
         @app.get("/v1/health")
         async def server_health() -> Response:
-            # The answer needs no worker thread; the stopping flag is read again
-            # afterwards, so a request that was under way answers `unavailable` too.
+            # A stopping Server answers at once, without a probe and without waiting;
+            # the flag is read again afterwards, so a request that was under way
+            # answers `unavailable` too.
+            if self._stopping:
+                return stopping_answer()
             response = await health.answer()
             if self._stopping:
-                return _error("unavailable")
+                return stopping_answer()
             return response
 
         @app.post("/v1/auth/login", dependencies=[Depends(_require_utf8)])
