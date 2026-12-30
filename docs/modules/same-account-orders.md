@@ -31,7 +31,7 @@ It lives on the event and on the history row, not on the stored message: one mes
 
 The kind belongs to the member; what counts is which chat is speaking right now. So a message counts only if the sender's Client marked it, at the moment of sending, as from a chat of its own. Without the mark the answer is no, and the reason is not shown: nothing says whether the kind or the mark was missing.
 
-- The Client sets the mark only for a session of an installation with a session ID for each chat, with a binding that is neither static nor pinned, on an installation that isn't and never was for workers, and in an app on a short list. **That list is empty today**, because no source in today's code tells the Client which app is calling and that the ID belongs to one chat; every message is information until there is one.
+- The Client sets the mark only for a session of an installation with a session ID for each chat, with a binding that is neither static nor pinned, on an installation that isn't and never was for workers, and when the adapter says the ID came from a source on the list: Codex with the ID from the call under `--identity-source codex`, Claude Code with the ID from the launch under `--identity-source claude-code`. Automatic detection, `standalone`, every other app and an older adapter that sends no value get no mark. A fixed `CLAUDE_CODE_SESSION_ID` in the configuration can't be recognized, and whoever holds the installation key can claim anything (#1008).
 - It can't be set by an agent, a tool argument or a setting. Only the request that creates the message may carry it.
 - The mark stays with the first request. The Client saves it with the first staged request; a queued request whose binding has changed goes out without it, a retry of a stored command goes out with the stored mark, and a repeated request never turns "no mark" into "mark". A repeat with another mark gets the normal answer with the stored message, and the first mark stands.
 - The Server can't check the mark: it believes the Client that holds the member's token. The mark protects against mix-ups in an honest Client, not against somebody who has the token and talks to the Server directly (#1008).
@@ -233,6 +233,10 @@ The text of a delivery is fixed when the delivery is rendered, from the setting 
 | Two sends of the same key at the same moment, one with the mark and one without | the one that creates the message decides; the other gets the stored message |
 | A queued request is sent after the binding changed | it goes out without the mark |
 | The mark is missing | the answer is no, and the reason is not shown |
+| Automatic detection, without `--identity-source` | no mark; the answer is no |
+| An older adapter that sends no value | no mark; the answer is no |
+| A Codex call without a thread ID | no mark; the answer is no |
+| A fork of a Claude Code session | it is tested with the real app before the code goes in; an app that fails comes off the list |
 | A pinned binding is connected to a member that is already `normal` | refused with an error of its own; the answer is no |
 | The reader reads its own message | `same_account` is false; today's text |
 | An event without a message and a sender, such as `room_left` or `member_joined` | `same_account` is false |
