@@ -530,7 +530,7 @@ The `launches.reply_event` column that pull request 997 adds belongs to the room
 side with this section, because it links an answer to a turn: the room side owns
 the answer keys, and the manager keeps the process record.
 
-Three rules hold the structure, and each one has a test:
+Three rules hold the worker manager, and each one has a test:
 
 1. Joining or leaving a room never creates, ends or restarts the worker manager.
 2. All rooms share the same worker manager.
