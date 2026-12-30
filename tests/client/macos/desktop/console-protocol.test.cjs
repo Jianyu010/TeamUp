@@ -149,6 +149,28 @@ test("relays named reads and writes with the main process credential", async (t)
     assert.equal((await handle(consoleRequest(action, { method: "POST" }, "https://example.org"))).status, 403);
   }
 
+  // Owner release of interrupted Codex mentions (#951): the setting is read and written, the two
+  // session routes are written only. Every one is relayed like the other named routes, with the
+  // expected member beside the session, and refused from another origin.
+  const expectedMember = "expected_member=01234567-89ab-4cde-8123-456789abcdef";
+  const releaseReview = `/api/sessions/release-review?session=local&${expectedMember}`;
+  const releaseChat = `/api/sessions/release-chat?session=local&${expectedMember}`;
+  const json = (payload) => ({ method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+  const releaseRoutes = [
+    ["/api/codex-owner-release", {}],
+    ["/api/codex-owner-release", json({ enabled: true })],
+    [releaseReview, json({})],
+    [releaseChat, json({ token: "0123456789abcdef".repeat(4), no_turn_running: true, responsibility: true })],
+  ];
+  for (const [path, options] of releaseRoutes) {
+    assert.equal((await handle(consoleRequest(path, options, "https://example.org"))).status, 403, path);
+    assert.equal((await handle(consoleRequest(path, options))).status, 200, path);
+    assert.ok(received.some((r) => r.url === path), path);
+  }
+  for (const path of [releaseReview, releaseChat]) {
+    assert.equal((await handle(consoleRequest(path))).status, 404, path);  // never a read
+  }
+
   const board = "/api/room-board?room=01234567-89ab-4cde-8123-456789abcdef&session=local";
   const boardBody = JSON.stringify({ version: 1, rules: "Rules", protocol: "Protocol" });
   assert.equal((await handle(consoleRequest(board))).status, 200);
