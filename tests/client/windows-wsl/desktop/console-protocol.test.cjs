@@ -219,6 +219,12 @@ test("forwards login, wake settings and archives through the authenticated loopb
     ["/api/login", "POST", login],
     ["/api/wake-settings", "GET", undefined],
     ["/api/wake-settings", "POST", { enabled: false }],
+    // Owner release of interrupted Codex mentions (#951): the setting and the two session routes.
+    ["/api/codex-owner-release", "GET", undefined],
+    ["/api/codex-owner-release", "POST", { enabled: true }],
+    ["/api/sessions/release-review?session=local&expected_member=01234567-89ab-4cde-8123-456789abcdef", "POST", {}],
+    ["/api/sessions/release-chat?session=local&expected_member=01234567-89ab-4cde-8123-456789abcdef", "POST",
+      { token: "t".repeat(43), no_turn_running: true, responsibility: true }],
     ["/api/room-archive?session=creator&after=room", "GET", undefined],
     ["/api/room-archive?session=creator&room=room", "POST", {}],
   ];

@@ -109,5 +109,10 @@ def test_inspect_queue_answers_unknown_for_a_malformed_page(monkeypatch, page):
 def test_inspect_queue_only_reads_the_queue(monkeypatch):
     """Never add, remove, resume, interrupt or submit: every request is a queue list."""
     calls = fake_app_server(monkeypatch, {None: {"data": [ITEM], "nextCursor": "page-2"}, "page-2": {"data": []}})
-    assert inspect(monkeypatch, {None: {"data": [ITEM], "nextCursor": "page-2"}, "page-2": {"data": []}}) == "pending"
+
+    async def run():
+        return await driver().inspect_queue(THREAD)
+
+    assert asyncio.run(run()) == "pending"  # one recorder for the whole assertion
     assert {method for method, _ in calls} == {"thread/queue/list"}
+    assert [cursor for _, cursor in calls] == [None, "page-2"]
