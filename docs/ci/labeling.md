@@ -191,6 +191,9 @@ The `gate/*` labels correspond to layer 2 and 3 checks. Each failure has one lab
 | `gate/windows-contract-failed` | `3 · Windows Contract` |
 | `gate/windows-install-failed` | `3 · Windows Install` |
 | `gate/windows-javascript-failed` | `3 · Windows JavaScript` |
+| `gate/linux-st-cross-move-failed` | `3 · Linux ST · 跨组件 · Move` |
+| `gate/linux-st-cross-personal-failed` | `3 · Linux ST · 跨组件 · Personal` |
+| `gate/system-test-results-failed` | `3 · System test results` |
 | `gate/windows-coverage-failed` | `3 · Windows Coverage` |
 
 ## Label inventory
@@ -275,4 +278,7 @@ Use the label names, colors, and descriptions in this table. Run `python3 -m scr
 | gate/windows-contract-failed | E99695 | Windows contract tests failed |
 | gate/windows-install-failed | E99695 | Windows install smoke tests failed |
 | gate/windows-javascript-failed | E99695 | Windows JavaScript tests failed |
+| gate/linux-st-cross-move-failed | E99695 | Linux connection move and credential system tests failed |
+| gate/linux-st-cross-personal-failed | E99695 | Linux personal client and rejected session system tests failed |
+| gate/system-test-results-failed | E99695 | A cross-component system test job did not pass in this run |
 | gate/windows-coverage-failed | E99695 | Windows doesn't cover a test Linux ran |

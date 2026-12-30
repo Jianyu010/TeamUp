@@ -357,7 +357,15 @@ class RoomCommands[ActiveBinding: Binding]:
         try:
             return await self._execute(binding, method, params)
         except ClientError as error:
-            if error.disposition is None and self._binding_current(binding):
+            if not self._binding_current(binding):
+                # A revoked caller gets only the historical in-flight result,
+                # never the current disposition or recovery instructions.
+                if error.code == "command_result_unavailable":
+                    raise ClientError(error.code, "The command committed but its result is unavailable") from None
+                if error.code == "command_outcome_unknown":
+                    raise ClientError(error.code, "The room command outcome is unknown") from None
+                error.disposition = None
+            elif error.disposition is None:
                 _describe(error)
             raise
 
@@ -972,6 +980,13 @@ class RoomCommands[ActiveBinding: Binding]:
             if exc.code not in (REVIEWABLE_REJECTIONS | TEMPORARY_AFTER_DISPATCH | INVALIDATING | REFUSED_FOR_GOOD):
                 # A transport failure or an unrecognized reply proves no refusal.
                 raise self._current_failure(command) from None
+            if not self._binding_current(binding):
+                current = self._store.command_by_id(command.operation_id)
+                if current and current.receipt is not None:
+                    raise _result_unavailable() from None
+                if command.attempts:
+                    raise self._current_failure(command) from None
+                raise ClientError("not_found", "Unknown or unapproved session") from None
             if unoffered and exc.code == "invalid_request":
                 if self._store.reject_command(
                     command.operation_id, "unsupported_capability", attempt=command.attempts + 1

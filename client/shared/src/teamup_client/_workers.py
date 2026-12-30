@@ -687,7 +687,10 @@ class Supervisor:
             await self._controller("invite_to_room", room_id=self.room, member_id=worker.member,
                              client_request_id=f"invite-{worker.task}")
             await self._check_worker(worker)
-            await self._child(worker, "join_room", **join)
+            # The first refusal consumed its key. After invitation this is a
+            # new intent, with a stable key if the same step must be resumed.
+            await self._child(worker, "join_room", room_id=self.room,
+                              client_request_id=f"join-{worker.task}-invited")
         await self._ack_board(worker)
         await self._new_task(worker)
         await self._check_worker(worker)
