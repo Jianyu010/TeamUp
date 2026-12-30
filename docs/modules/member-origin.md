@@ -23,15 +23,15 @@ Only the Server writes the record, and only on a call that carries the account's
 - `Collaboration.record_member_origin(account_token, member_id, kind, *, requester_member_id=None)` gives a member whose kind is `unknown` its kind. It is the one exception to "at creation", and it is narrow.
   - One write transaction checks together that the member belongs to the calling account, that the account is enabled, that the member is not retired and that the kind is still `unknown`. If one of them fails, nothing is written. Of two calls at the same time, one wins and the other is refused.
   - `requester_member_id` is required for `worker` and refused for `normal`. `launched` cannot be recorded in this step: the name is reserved, and an attempt is refused.
-  - The account credential proves the account, not which Client or person is calling. So the call is offered only in Workspace and on the owner's command line, after a question to the owner; never through MCP and never automatically at a reconnect.
+  - The account credential proves the account, not which Client or person is calling. So the call is offered only in Workspace and on the owner's command line, after a question to the owner; never through MCP and never automatically at a reconnect. That question is a safeguard of the Client, not proof for the Server.
   - The Client refuses it for members of an installation that is set up for background workers.
   - An owner with many sessions can confirm a list in one step. Each member is still checked by itself.
 
-**What is proven:** the call carried the account's credential, so the account's own Client made it, and the Server wrote the kind itself.
+**What is proven:** the call carried the account's credential, so the Server has authenticated the account, and the Server wrote the kind itself. Which Client or person made the call is not proven.
 
-**What the Server only believes:** that the session really is what the account's own Client said. The Server cannot look into a Client, and nothing else tells a worker from a person's session: a worker's member is enrolled with the account's own key, like a person's session.
+**What the Server only believes:** the caller's classification. The Server cannot look into a Client, and nothing else tells a worker from a person's session: a worker's member is enrolled with the account's own key, like a person's session. Workspace and the command line ask the owner before the call; that is a safeguard of the Client, not proof of who called.
 
-**Is that enough for same-account orders?** Yes, within one account. The only party that can state a wrong kind is the account's own Client, the party that would also be misled by it. No other account and no session's own token can state any kind at all. The dangerous direction is a worker recorded as `normal`; a session recorded as `worker` only loses trust.
+**Is that enough for same-account orders?** Yes, within one account, as long as the record says what it is: the Server authenticates the account and relies on the caller's classification. No other account and no session's own token can state any kind at all. Whoever holds the account credential can state a wrong kind. The dangerous direction is a worker recorded as `normal`; a session recorded as `worker` only loses trust.
 
 ## The kind counts from a point in the Server's message order
 
