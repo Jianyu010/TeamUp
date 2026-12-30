@@ -384,6 +384,12 @@ before "go". The keeper is a new module, `teamup_harnesses.keeper`, started by
 gate is the same module started with `--gate`. An older Client ignores the added
 columns, as the table above says.
 
+The nullable `launches.reply_event` records the exact mention with the
+process identity for a follow-up and is cleared with it. For older records
+without a link, the Client uses a single `running` reply only when a process
+is recorded, retires marks without a process silently, and retires multiple
+ambiguous marks with a redacted diagnostic and no message.
+
 ### Simple use cases
 
 Each line says what must be seen. The tests come from these.
