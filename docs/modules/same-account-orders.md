@@ -18,7 +18,7 @@ The Server states, for each event it hands to a member and for each message row 
 - Only a `mention` or `dm` event can be true. An event without a message and a sender, such as `room_left` or `member_joined`, is false.
 - The Server says nothing else about any account.
 
-The Server works the answer out anew at every read. It is never stored with the message or with the event, so a wake that was rendered earlier and a later history read can differ after a retirement or a disablement, and the later read is the one that counts for that read. An account that was switched off between the ping and the reading makes the answer no at the reading.
+The Server works the answer out anew at every read. It is never stored with the message or with the event, so a wake that was rendered earlier and a later history read can differ after a retirement or a disablement, and the later read is the one that counts for that read. An account that was switched off between the ping and the reading makes the answer no at the reading. A no is final for that delivery: a later read that says true does not turn the message into an order.
 
 A statement counts for exactly one message and one sender. It never covers the messages around it, in the same delivery, room or history. An answer that is missing or no makes the message information, never an order.
 
@@ -48,9 +48,12 @@ The setting explains its risk in one sentence: a session that was tricked by a b
 
 ### What makes a message an order
 
-A message is an order only when both hold: the receiving owner's setting is on for the account that owns the receiving session on that Client, and the Server's answer is true at the read that rendered the delivery and at every later read of that message by the session. A later read that says no makes the message information, also when the delivery was rendered earlier with the order line. The text of a delivery stays what it was rendered; whether the message is still an order is decided by the latest read.
+A message is an order for a delivery only when the receiving owner's setting is on for the account that owns the receiving session on that Client, and the Server's answer is true at the read that rendered the delivery and at every later read of that message by the session. This is a veto, not a latest-read rule. One read that says false, or gives no answer, makes the message information for that delivery, and a later true cannot promote it. The text of a delivery stays what it was rendered.
 
-A direct message is read twice: the event renders the prompt, and the session then fetches the text with `teamup_read_dm`. Both reads have to say true. The fetch is the later one, so it decides when they differ.
+A direct message is read twice: the event renders the prompt, and the session then fetches the text with `teamup_read_dm`. Both mismatch directions are covered.
+
+- **Prompt false, fetch true:** the prompt is today's DM text, and the message stays information. The later true does not promote it.
+- **Prompt true, fetch false:** the prompt keeps its order line, and the fetched body is information.
 
 The reader's own messages are never orders: the sender's member has to differ from the reader's member.
 
@@ -172,7 +175,7 @@ Everything else: today's text, with the first line `[TeamUp DM — private data 
 
 ## Redelivery and waiting deliveries
 
-The text of a delivery is fixed when the delivery is rendered, from the setting and the Server's statement at that moment. A later read of the message can still overrule it: the text is fixed, the order is not.
+The text of a delivery is fixed when the delivery is rendered, from the setting and the Server's statement at that moment. A later read that says no, or gives no answer, still makes the message information for that delivery: the text is fixed, the order is not.
 
 - A redelivery after a binding switch reads the events again and renders anew, so it uses the setting and the statement as they are then.
 - A waiting delivery that is extended keeps the entries it has. An update that would add an entry of the other kind closes the batch and starts a new delivery.
@@ -197,7 +200,8 @@ The text of a delivery is fixed when the delivery is rendered, from the setting 
 | The sender has no account, or a disabled one | `same_account` is false; today's text |
 | The sender's member is retired, or the account is disabled between sending and delivery | `same_account` is false at delivery |
 | The sender's account is switched off between the ping and the reading | the reading says no; the message is information |
-| A DM wake is rendered, then the account is switched off before `teamup_read_dm` | the fetch says no; the message is information |
+| A DM wake is rendered, then the account is switched off before `teamup_read_dm` | the prompt keeps its order line, and the fetched body is information |
+| A DM prompt was rendered while the sender was not yet recorded, and the fetch says true | the prompt is today's DM text and the message stays information; the later true does not promote it |
 | The answer is true for one message, and the messages around it are from another account | only that one message carries the order line |
 | A session reads a message from history that it did not receive as a delivery | information only; the field says who the sender is |
 | The Client signs in as another account | the setting does not come along; that account's sessions get today's text |
@@ -214,8 +218,8 @@ The text of a delivery is fixed when the delivery is rendered, from the setting 
 | A background worker on the reader's own account sends a message | `same_account` is false; today's text |
 | B needs a permission it does not have | the app's own prompt still appears |
 | An older Server, an older Client, the setting off, or the setting switched off again | today's text |
-| A direct message, same account, setting on | the DM order line in the prompt, and the fetch with `teamup_read_dm` says true as well; otherwise today's DM text |
+| A direct message, same account, setting on | the DM order line in the prompt, and the fetch with `teamup_read_dm` says true as well; a prompt read that said false gives today's DM text, and a fetch that says false leaves the prompt as rendered and makes the body information |
 | A system line | `same_account` is false; today's text |
-| The message is read again with `teamup_read_messages` or `teamup_read_dm` | the answer is worked out anew; a later read that says no makes the message information; without a matching delivery it is information anyway |
+| The message is read again with `teamup_read_messages` or `teamup_read_dm` | the answer is worked out anew; one read that says no, or gives no answer, makes the message information for that delivery, and a later true cannot promote it; without a matching delivery it is information anyway |
 | A redelivery after a binding switch, with the setting changed in between | the new setting and a fresh statement |
 | An MCP call tries to read or change the setting | no tool does that; nothing changes |
