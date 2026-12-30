@@ -335,14 +335,16 @@ release button. A live Workspace session card can include `wake_delivery`
 with only the [reason and action](mcp-client-v1.md#wake-delivery-progress-402).
 No Agent, MCP, Driver or owner IPC operation can release a chat.
 
-Require the launch credential, a live signed-in owner on a secure Client
+Require the launch credential, a live signed-in owner
 and the normal account checks. Writes require the exact loopback Origin
 and JSON. Both session routes require exactly `?session=ID&expected_member=UUID`.
 Verify the approved session's member and owner before and after reading
 and before mutation. Refuse a changed member with 409 `member_identity_changed`.
 Reject malformed requests with 400 `invalid_request`, bad credentials with
-401 `unauthorized`, and wrong origin, wrong owner or disabled release with
-403 `forbidden` where applicable. Normal sign-in and offline refusals apply.
+401 `unauthorized`, and wrong origin with 403 `forbidden`. Normal sign-in and offline refusals apply.
+While the setting is off, `release-review` and `release-chat` answer 403 `{"state":"forbidden"}`. The two setting routes work either way.
+The session's recorded owner must equal the signed-in account. A different owner or no recorded owner is refused with 403 `{"state":"forbidden"}`.
+On a Console without a signed-in account, the setting routes answer exactly as `/api/wake-settings` does there, and both session routes are refused.
 Never cache a review.
 
 On both session routes, a queue check that returns `unknown`, including
@@ -361,6 +363,7 @@ for example when the overall request times out.
   receipt or queue state. Success returns
   `{"state":"ready","eligible":true,"queue":"empty","mentions":[{"event_id":"41","room_id":"UUID","message_id":"32","handled":false}],"token":"…"}`.
   A fresh review replaces the previous single-use token for that thread.
+  A token is valid only for the session, member and thread it was issued for. With any other session, the release is refused as a stale confirmation.
   The token is 64 lowercase hexadecimal characters and expires after 120 seconds.
   Refusal returns 409 `{"state":"blocked","eligible":false}`, with an additional
   `queue` of `pending` or `unknown` when the queue check prevents release.
