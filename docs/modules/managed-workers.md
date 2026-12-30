@@ -348,10 +348,15 @@ is unknown, the Client keeps the notice pending, rechecks authority and
 retries the same message under the same key. Later answers for that task
 wait for settlement. Retrying the notice never restarts the worker.
 When the queue returns `command_blocked`, the Client cannot tell whether
-the block is temporary, so it repeats the checks and retries the same notice
-under the same key until the fifth blocked attempt. Only blocked sends count
-since the last Client restart, and on the fifth the Client gives up, writes
-a redacted line to stderr and lets later answers proceed.
+the block is temporary. The supervisor repeats the checks and retries the
+same notice under the same key. Only `command_blocked` counts toward the
+limit, and restarting the Client resets the count. On the fifth blocked
+attempt, the supervisor stops retrying and writes a redacted line to stderr.
+If the queue permanently refused the notice, later answers can go through.
+If the unsent notice is still queued, the queue refuses later answers with
+`command_pending` until the Client reconnects. On a successful reconnect
+the queue delivers the notice once, and new answers can go through.
+The Client does not replay the answers refused in the meantime.
 The message goes out only if the usual checks still allow it: the
 policy, the member and the open task. If they do not, the Client sends nothing
 and leaves a redacted line on stderr.
