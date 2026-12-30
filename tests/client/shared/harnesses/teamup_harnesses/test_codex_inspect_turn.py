@@ -126,3 +126,14 @@ def test_inspect_turn_only_reads_turns(monkeypatch, tmp_path):
     calls = fake_app_server(monkeypatch, {None: {"data": [OTHER_INPUT], "nextCursor": "c"}, "c": {"data": [turn("interrupted")]}})
     assert asyncio.run(inspect(driver(homes=(tmp_path,)))) == "interrupted"
     assert {method for method, _ in calls} == {"thread/read", "thread/turns/list"}  # reads only
+
+
+@pytest.mark.parametrize("view", [None, "summary"], ids=["omitted", "empty-summary"])
+def test_release_requires_explicit_full_turn_items(monkeypatch, tmp_path, view):
+    result = turn("completed", items=[])
+    if view is None:
+        del result["itemsView"]
+    else:
+        result["itemsView"] = view
+    fake_app_server(monkeypatch, {None: {"data": [result]}})
+    assert asyncio.run(inspect(driver(homes=(tmp_path,)))) == "unknown"

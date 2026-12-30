@@ -549,7 +549,7 @@ class CodexDriver:
                             if status not in ("completed", "failed", "interrupted"):
                                 return "unknown"
                             items = turn.get("items")
-                            if turn.get("itemsView", "full") != "full" or not isinstance(items, list):
+                            if turn.get("itemsView") != "full" or not isinstance(items, list):
                                 return "unknown"
                             for item in items:
                                 if not isinstance(item, dict) or not isinstance(item.get("type"), str):
