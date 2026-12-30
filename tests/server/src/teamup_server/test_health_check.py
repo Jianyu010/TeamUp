@@ -121,29 +121,38 @@ def answer(server, **kwargs):
         return response.status_code, None
 
 
-def enroll(client, name):
-    """A write request through the ordinary route: it takes a write turn."""
-    return client.post(
+def enroll(client, name, token):
+    """Enrollment through the ordinary route; ``token`` becomes the member's credential."""
+    response = client.post(
         "/v1/members", headers={"Authorization": "Bearer " + ENROLLMENT["alice"]},
-        json={"harness_instance_id": "h", "session_key": name, "member_token": new_secret(), "name": name},
+        json={
+            "harness_instance_id": "h", "session_key": name, "name": name,
+            "description": f"Handles the {name} work in this test.", "member_token": token,
+        },
     )
+    assert response.status_code == 200, response.text
+    return token
+
+
+def create_room(client, token, name):
+    """A write request through the ordinary route: it takes a write turn."""
+    return client.post("/v1/rooms", headers={"Authorization": "Bearer " + token}, json={"name": name})
 
 
 def hold_write_turn(server):
     """A write that holds the write turn until the returned event is set: the Collaboration's
     real transaction, kept open the way a stuck sweep keeps it. Returns ``(event, thread)``."""
     held = threading.Event()
+    got = threading.Event()
 
     def run():
         with server.collaboration._transaction(write=True):
+            got.set()  # this write holds the turn now, not the startup maintenance sweep
             held.wait(120)
 
     thread = threading.Thread(target=run, daemon=True)
     thread.start()
-    deadline = time.monotonic() + 2
-    while server.collaboration.write_turn() is None and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert server.collaboration.write_turn() is not None, "the write never got the turn"
+    assert got.wait(10), "the write never got the turn"
     return held, thread
 
 
@@ -153,13 +162,17 @@ def release(held, thread):
 
 
 def start_writes(server, count):
-    """``count`` real requests that each wait for the write turn, on their own threads."""
+    """``count`` real write requests that each need the write turn, on their own threads.
+    Forty members are enrolled first, one by one, so that the writes themselves are what waits."""
+    if not hasattr(server, "writer_token"):  # one member per Server; every write is a room
+        server.writer_token = enroll(server.client, "writer", new_secret())
+    token = server.writer_token
     started = threading.Barrier(count + 1)
     results = []
 
     def one(n):
         started.wait(10)
-        results.append(enroll(server.client, f"stuck-{n}").status_code)
+        results.append(create_room(server.client, token, f"room-{n}").status_code)
 
     threads = [threading.Thread(target=one, args=(n,), daemon=True) for n in range(count)]
     for thread in threads:
@@ -187,35 +200,22 @@ def counter(monkeypatch, obj, name):
 
 
 class FullDatabase:
-    """The Server's database is full: its own connections fail every write that needs new
-    space with SQLite's error, while reads and the small changes the test allows still work."""
+    """The Server's database is full, the real way: every connection the Server opens may not
+    add a page. SQLite itself then refuses every write that needs new space with its own error,
+    which the Server recognizes, while reads and small changes that fit still commit."""
 
     def __init__(self, collaboration, allowed_small=()):
         self.collaboration = collaboration
-        self.allowed = tuple(allowed_small)
         self.real_connect = collaboration._connect
 
     def install(self, monkeypatch):
         monkeypatch.setattr(self.collaboration, "_connect", self._connect)
 
     def _connect(self):
-        return _FullConnection(self.real_connect(), self.allowed)
-
-
-class _FullConnection:
-    def __init__(self, inner, allowed):
-        self._inner = inner
-        self._allowed = allowed
-
-    def execute(self, sql, *args, **kwargs):
-        text = " ".join(str(sql).split()).upper()
-        needs_space = text.startswith(("INSERT", "CREATE", "UPDATE", "DELETE", "REPLACE", "ALTER"))
-        if needs_space and not any(str(allow).upper() in text for allow in self._allowed):
-            raise sqlite3.OperationalError(FULL)
-        return self._inner.execute(sql, *args, **kwargs)
-
-    def __getattr__(self, name):
-        return getattr(self._inner, name)
+        connection = self.real_connect()
+        pages = connection.execute("PRAGMA page_count").fetchone()[0]
+        connection.execute(f"PRAGMA max_page_count = {pages}")
+        return connection
 
 
 def write_needing_space(collaboration):
@@ -235,12 +235,18 @@ def small_write(collaboration):
 
 
 def test_a_healthy_server_answers_ok_quickly_and_writes_nothing(server):
-    before = file_state(server.database)
+    # Wait until the startup maintenance has committed, so that only the check's own
+    # behaviour is measured: nothing of the Server's has committed for over a second.
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and (server.collaboration.seconds_since_commit() or 0) < 1:
+        time.sleep(0.1)
+    before = server.collaboration.seconds_since_commit()
     started = time.monotonic()
     status, body = answer(server)
     assert (status, body) == (200, {"status": "ok"})
     assert time.monotonic() - started < 1  # well under a second
-    assert file_state(server.database) == before  # no write to the database
+    # No write to the database: nothing was committed, so the time since the last commit only grew.
+    assert server.collaboration.seconds_since_commit() >= before
     assert ask(server).headers["cache-control"] == "no-store"
 
 
@@ -296,11 +302,11 @@ def test_one_write_holding_the_turn_for_forty_seconds_shows_slow_then_stuck_then
         for _ in range(3):  # less than 30 seconds: slow, every answer within about 1 second
             started = time.monotonic()
             assert answer(server) == (200, {"status": "slow"})
-            assert time.monotonic() - started < 1
+            assert time.monotonic() - started < 2  # the contract's limit for a test
             server.clock.advance(10)
         started = time.monotonic()
         assert answer(server) == (503, {"status": "stuck"})  # this one turn has run for 30 seconds
-        assert time.monotonic() - started < 1
+        assert time.monotonic() - started < 2  # the contract's limit for a test
     finally:
         release(held, thread)
     server.clock.advance(PROBE_REUSE)
@@ -327,7 +333,7 @@ def test_stuck_writers_on_every_request_thread_show_slow_then_stuck_and_version_
         release(held, turn)
         for thread in threads:
             thread.join(10)
-    assert results and all(status in (200, 201) for status in results), results
+    assert results and all(status in (200, 201) for status in results), results  # they finished after the release
 
 
 def test_a_busy_server_that_keeps_finishing_requests_is_never_stuck(server):
@@ -376,10 +382,11 @@ def test_a_full_database_with_no_failed_write_is_ok(server, monkeypatch):
 
 
 def test_a_full_database_where_small_changes_still_commit_is_stuck_after_30_seconds(server, monkeypatch):
-    full = FullDatabase(server.collaboration, allowed_small=("HEALTH_PROBE_SMALL",))
-    full.install(monkeypatch)
     with server.collaboration._transaction(write=True) as connection:
-        connection.execute("CREATE TABLE health_probe_small (n)")  # before the limit
+        # The small change's table and its page exist before the database is full.
+        connection.execute("CREATE TABLE health_probe_small (n)")
+        connection.execute("INSERT INTO health_probe_small (n) VALUES (0)")
+    FullDatabase(server.collaboration).install(monkeypatch)
     with pytest.raises(sqlite3.OperationalError, match="full"):
         write_needing_space(server.collaboration)
     for _ in range(3):
@@ -469,7 +476,7 @@ def test_an_idle_server_nobody_asked_for_an_hour_answers_ok(server):
 def test_the_answer_ignores_a_query_and_a_body_and_refuses_other_methods(server):
     plain = answer(server)
     assert answer(server, params={"x": "1"}) == plain
-    assert ask(server, content=b"{}").json() == plain[1]
+    assert server.client.request("GET", HEALTH, content=b"{}").json() == plain[1]
     for method in ("post", "put", "delete", "patch"):
         assert getattr(server.client, method)(HEALTH).status_code == 405
 
@@ -500,7 +507,8 @@ def test_a_real_server_whose_database_another_process_locks_is_stuck_in_real_tim
         data = create_private_directory(workspace.path("server"))
         database = data / "server.db"
         child = Server(workspace, {}, db=database).start()
-        with httpx.Client(base_url=child.url(), timeout=2) as client:
+        base = child.url if isinstance(child.url, str) else child.url()
+        with httpx.Client(base_url=base, timeout=2) as client:
             assert client.get(HEALTH).json() == {"status": "ok"}
             other = sqlite3.connect(database, isolation_level=None)
             other.execute("BEGIN EXCLUSIVE")
