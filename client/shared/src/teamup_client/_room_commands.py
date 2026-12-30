@@ -357,7 +357,10 @@ class RoomCommands[ActiveBinding: Binding]:
         try:
             return await self._execute(binding, method, params)
         except ClientError as error:
-            if not self._binding_current(binding):
+            if not self._binding_current(binding) and (
+                error.disposition is None or error.disposition["reason"] == "access_lost"
+            ):
+                # A reconnect alone does not end a pending operation.
                 # A revoked caller gets only the historical in-flight result,
                 # never the current disposition or recovery instructions.
                 if error.code == "command_result_unavailable":
@@ -935,6 +938,19 @@ class RoomCommands[ActiveBinding: Binding]:
                 return _describe(ClientError("unavailable", "Room check temporarily unavailable. Retry the same request later."), current)
         return self._current_failure(command)
 
+    def _stale_refusal(self, binding: ActiveBinding, command: StoredCommand) -> ClientError:
+        """The conditional refusal lost to another claim, receipt or access change."""
+        if not self._binding_current(binding):
+            current = self._store.command_by_id(command.operation_id)
+            if current and current.receipt is not None:
+                return _result_unavailable()
+            if current and current.blocked and not current.board_recovery:
+                return ClientError("not_found", "Unknown or unapproved session")
+        return ClientError(
+            "command_outcome_unknown",
+            "The room command outcome is unknown. Do not post again. Recover only the exact original request.",
+        )
+
     async def _dispatch(
         self,
         binding: ActiveBinding,
@@ -980,22 +996,12 @@ class RoomCommands[ActiveBinding: Binding]:
             if exc.code not in (REVIEWABLE_REJECTIONS | TEMPORARY_AFTER_DISPATCH | INVALIDATING | REFUSED_FOR_GOOD):
                 # A transport failure or an unrecognized reply proves no refusal.
                 raise self._current_failure(command) from None
-            if not self._binding_current(binding):
-                current = self._store.command_by_id(command.operation_id)
-                if current and current.receipt is not None:
-                    raise _result_unavailable() from None
-                if command.attempts:
-                    raise self._current_failure(command) from None
-                raise ClientError("not_found", "Unknown or unapproved session") from None
             if unoffered and exc.code == "invalid_request":
                 if self._store.reject_command(
                     command.operation_id, "unsupported_capability", attempt=command.attempts + 1
                 ):
                     raise _hidden_rooms.not_created() from None
-                # Sent again since, by another Client process: this refusal is out of date.
-                raise ClientError(
-                    "command_outcome_unknown", "The room command outcome is unknown. Do not post again. Recover only the exact original request."
-                ) from None
+                raise self._stale_refusal(binding, command) from None
             attempt = command.attempts + 1
             # The transport accepts this reason only on a 409. After any
             # uncertainty we also need the verified exact Board recovery.
@@ -1021,10 +1027,7 @@ class RoomCommands[ActiveBinding: Binding]:
                 reason="stale_board_version" if stale_board else _reason(exc.code),
                 keep_draft=stale_board or exc.code in REVIEWABLE_REJECTIONS | TEMPORARY_AFTER_DISPATCH,
             ):
-                # Sent again since, by another Client process: this refusal is out of date.
-                raise ClientError(
-                    "command_outcome_unknown", "The room command outcome is unknown. Do not post again. Recover only the exact original request."
-                ) from None
+                raise self._stale_refusal(binding, command) from None
             if stale_board:
                 raise ClientError(
                     "conflict", "The earlier operation did not commit. Resubmit the same request after Board review.",

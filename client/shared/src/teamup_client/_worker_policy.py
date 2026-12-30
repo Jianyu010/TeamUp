@@ -199,8 +199,8 @@ async def receive(args):
                            description="Receives targeted tasks under a local owner grant.")
     member_id = member["member_id"]
     # Keep the original key across upgrades, lost replies and successful runs.
-    # Only a definitive refusal advances the next explicit run. Store no
-    # authority or delivery evidence here. The room queue owns both.
+    # A terminal join may be replaced on the next explicit run even if
+    # delivery is unknown. A member cannot join twice. Never do this for sends.
     base = f"receiver-{args.room}-{member_id}"
     path = config.socket_path.with_name(config.socket_path.name + ".receiver.sqlite3")
     os.close(private_file(path, create=True))
@@ -213,7 +213,8 @@ async def receive(args):
             await request("join_room", room_id=args.room, client_request_id=key)
         except ClientError as exc:
             outcome = exc.disposition
-            if outcome and outcome["state"] == "refused" and not outcome["can_retry"]:
+            if (outcome and outcome["state"] in {"refused", "unknown"}
+                    and not outcome["can_retry"] and not outcome["holds_slot"]):
                 # A late refusal from another process must not skip a key
                 # that is now pending or already confirmed.
                 with db:
@@ -222,7 +223,9 @@ async def receive(args):
                         ON CONFLICT(base) DO UPDATE SET generation = excluded.generation
                         WHERE joins.generation = ?
                     """, (base, generation + 1, generation))
-            raise ConfigError(f"Receiver {member_id} could not join ({exc.code}). Check room admission.") from None
+            raise ConfigError(
+                f"Receiver {member_id} could not join ({exc.code}). Check room admission and run the command again."
+            ) from None
     board = await request("get_board", room_id=args.room)
     await request("ack_board", room_id=args.room, version=board["version"])
     return {"receiver_member_id": member_id, "room_id": args.room, "board_version": board["version"]}

@@ -551,3 +551,41 @@ def test_a_receiver_join_with_an_unknown_outcome_is_repeated_and_not_replaced(ar
         assert lab.members().count(member) == 1
         assert pause.kind == "join_room" and pause.operation_id not in refused
         assert set(lab.joins()) - set(refused) == {pause.operation_id}, "the request in doubt was replaced"
+
+
+def test_a_lost_receiver_join_that_is_then_refused_does_not_block_the_next_one():
+    """Never invited, the first join is lost and its repeat refused. That ends it for good as
+    unknown, and after the invitation the owner still has to get in with the same command (#1001)."""
+    with short_socket_dir() as root, private_room(root) as lab:
+        with (
+            ThreadPoolExecutor(1) as pool,
+            lab.relay.pause_exchange(COMMANDS, "POST", before=True, drop=True) as pause,
+        ):
+            run = pool.submit(lab.receive, refused=True)
+            assert pause.reached.wait(20), "the first join was never sent"
+            lab.relay.online.clear()
+            pause.release.set()
+            answer, _ = run.result(30)
+        found = re.search(r"Receiver (\S+) could not join", answer)
+        assert found and lab.joins() == [], answer
+        member = found[1]
+
+        lab.relay.online.set()
+        deadline = time.monotonic() + 30
+        while not lab.joins():  # by this command, or by the Client itself once it is connected
+            assert time.monotonic() < deadline, "the lost join was never repeated"
+            lab.receive(refused=True)
+            time.sleep(0.5)
+        assert lab.joins()[0] == pause.operation_id, "the join in doubt was replaced"
+        # Whoever repeated it, this run has seen how it ended.
+        ended, _ = lab.receive(refused=True)
+        before = lab.joins()
+
+        lab.invite(member)
+        ready, sent = lab.receive()
+        assert ready["receiver_member_id"] == member
+        assert len(sent) == 1 and sent[0] not in before
+        assert lab.members().count(member) == 1
+        assert lab.receive()[0] == ready
+        assert lab.members().count(member) == 1
+        assert "room admission" in ended and "again" in ended, "the owner wasn't told what to do"
