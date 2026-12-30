@@ -25,8 +25,8 @@ The plugin speaks MCP to the per-chat process with the official MCP client libra
 
 | Situation | Rule |
 | --- | --- |
-| Start | The chat's TeamUp tools appear only after its process has started and listed them, within the start limit. If the start fails or takes longer, the chat has no TeamUp tools, and the plugin writes the reason to its log. It never falls back to the shared entry. A process that lists its tools after the limit is stopped, and its list is never registered. |
-| Crash | The tools stay registered. The next call starts a new process with the same chat ID, so the member stays the same. After `maxFailedStarts` failed starts in a row, the plugin stops trying until the chat is reopened, and later calls fail with an error that says so and names the last reason. A chat has one process at a time: a second call that arrives while the new process is starting waits for it, so a second connection with the same chat ID is never opened. |
+| Start | The chat's TeamUp tools appear only after its process has started and listed them, within the start limit. If the start fails or takes longer, the chat has no TeamUp tools, and the plugin writes the reason to its log. It never falls back to the shared entry. A process that lists its tools after the limit is stopped together with everything it started, its list is never registered, and it counts as a failed start. |
+| Crash | The tools stay registered. The next call starts a new process with the same chat ID, so the member stays the same. After `maxFailedStarts` failed starts in a row, the plugin stops trying until the chat is reopened, and later calls fail with an error that says so and names the last reason. A chat has one process at a time: a second call that arrives while the new process is starting waits for it, so a second connection with the same chat ID is never opened. The time a call waits for that start counts toward its call limit. If the start fails, the call ends with an error that says it was not sent; that is not the result-unknown error. |
 | A call that was running when the process ended | It ends with an error that says the result is unknown and that the agent should check before repeating it. **The plugin never repeats a call by itself**, so a message cannot be sent twice. |
 | No answer | Every call has the call limit. After it, the same result-unknown error. A late answer is dropped and never given to another call. |
 | Cancelled call | The plugin passes the cancellation on to the process. What TeamUp has already done stands. |
@@ -81,7 +81,7 @@ Both settings live in the plugin's row in the profile's `cordis.patch.yml`, the 
 | `perChat` | `false` | Starts one TeamUp process per chat and refuses every TeamUp call that does not resolve to one. With it off, the plugin starts nothing and installs no refusal, so a shared entry keeps working. If the profile still has a TeamUp entry that pins a chat, remove that entry before you switch this off. Otherwise every chat acts as the pinned chat. |
 | `childAgentTools` | `false` | Gives child agents and forks their own process and tools. It has no effect while `perChat` is off. |
 
-The same row carries the launch (`command`, `args`, and `TEAMUP_PROFILE` or `TEAMUP_SOCKET` with `TEAMUP_BINDING_KEY`) and the limits: `startLimitMs` (default 10000), `callLimitMs` (default 300000) and `maxFailedStarts` (default 3).
+The same row carries the launch (`command`, `args`, and `TEAMUP_PROFILE` or `TEAMUP_SOCKET` with `TEAMUP_BINDING_KEY`) and the limits: `startLimitMs` (default 10000), `callLimitMs` (default 300000) and `maxFailedStarts` (default 3). Each of the three must be a whole number above 0. With any other value the per-chat route does not start, the plugin writes the reason to its log, and no call falls back to the shared entry.
 
 ## Existing setups, and older versions
 
@@ -126,6 +126,14 @@ The Client keeps every chat's member under its session ID.
 - That a cancelled or cut call did nothing: the plugin passes the cancellation on and stops waiting, and what TeamUp already did stands.
 - A fixed start-up time or memory figure: in the proofs a chat's tools appeared between a quarter and half a second after the chat opened, and one `teamup-mcp` process peaked at about 56 MiB. Both are observations, not limits.
 - Wake behaviour beyond what [MCP–Client v1](mcp-client-v1.md#wake-delivery) already defines.
+
+## Three use cases the text settles
+
+| Situation | What must be seen |
+| --- | --- |
+| A process lists its tools after the start limit | No tools for that chat; the process is stopped with everything it started; it counts as a failed start; no call falls back to the shared entry. |
+| Two calls at once after a crash | One process is started and the second call waits for it; both are answered by that one process, or, if the start fails, each ends with the error that says the call was not sent. A second connection with the same chat ID is never opened. |
+| A limit with a value that is not a whole number above 0 | The per-chat route does not start; the plugin writes the reason to its log; no call falls back to the shared entry. |
 
 ## Evidence
 
