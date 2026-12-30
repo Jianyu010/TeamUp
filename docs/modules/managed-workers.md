@@ -233,12 +233,98 @@ or permission. The supervisor never changes the owner's installation defaults.
   binding, a closed task, an expired grant or an unexpected native ID stops
   further handoff. The operator can inspect redacted transitions on stderr.
   Stopping the supervisor does not retire members or terminate shared hosts.
-- Each POSIX turn owns a process group. The adapter stops that group and
-  reaps its direct child on exit, cancellation, error or timeout. A child
-  that leaves the group, for example by starting a new session, can keep
-  running. It cannot keep the turn or Client shutdown waiting for stdout
+- Each POSIX turn owns a process group. A keeper process started with the
+  turn is the parent of the CLI. It stops that group and reaps the CLI on
+  exit, cancellation, error or timeout, and when the Client ends in any way.
+  A child that leaves the group, for example by starting a new session, can
+  keep running. It cannot keep the turn or Client shutdown waiting for stdout
   EOF. A successful CLI exit allows up to 500 ms to collect pending output.
   The adapter accepts only a complete, valid native result.
+
+### When the Client ends
+
+A Client that is killed must not leave a native process behind. In
+[#970](https://github.com/Jianyu010/TeamUp/issues/970) a killed Client left its
+worker CLI running with the owner's rights, and nothing could reach it.
+
+**The group ends with the Client.** When a Client process ends in any way,
+also when it is killed with `SIGKILL`, the process group of every turn it
+started ends within 2 seconds. Nothing has to be started again for that.
+
+- The keeper is the parent of the CLI and holds one end of a pipe whose other
+  end belongs to the Client. The system closes the Client's end when the Client
+  ends, whatever the reason. The keeper then stops the CLI's process group.
+- The keeper also stops the group when the CLI itself ends, as the adapter
+  does today. It never reaps the CLI before the group has ended.
+- The keeper holds neither the CLI's stdin nor its stdout, and it ends with
+  the CLI's own status, so no turn waits for it.
+
+**It stops only its own group.** A process number alone is not proof, because
+the system gives numbers out again.
+
+- The keeper is the parent of the CLI. While it has not reaped that child, the
+  system cannot give the child's number, and so not the number of its process
+  group, to another process. Stopping the group by that number is therefore
+  always the group of this turn.
+- A keeper that has no child of its own stops nothing.
+- On macOS a group whose only member is the ended, unreaped CLI answers "not
+  permitted" to a signal. That is not a failure: the group is already empty.
+
+**The second check, when a Client starts again.** Before it accepts a new
+launch, a Client looks for a turn that an earlier run of the same installation
+left behind and stops it. This is a second safety net; the first one is the
+keeper.
+
+- The journal records, with the reserved task, the process number of the CLI,
+  the number of its process group and the start time of the CLI.
+- The Client stops such a group only if it can still prove that the group is
+  its own: the recorded process number must still lead the recorded group, and
+  its start time must equal the recorded start time. Otherwise it stops
+  nothing and leaves a redacted line on stderr.
+- A turn that was interrupted is never run again, and it still counts against
+  the launch budget.
+
+**What the lead sees.** A turn that was interrupted by the end of its Client
+sends no reply. The next Client of the same installation that finds the
+interrupted turn in its journal tells the lead in the room, as the worker's
+member: `TeamUp · the worker for task #N was interrupted when its Client
+stopped. It will not reply.` The task stays open for the lead. The message
+names the task and nothing else: no path, no process number, no error text.
+If the worker's member can no longer be used, the Client sends nothing and
+leaves a redacted line on stderr.
+
+**What isn't covered.**
+
+- A child that leaves the process group on purpose, for example by starting a
+  new session, stays outside this rule, as above.
+- A Client that is killed after the journal entry and before the CLI starts
+  leaves no process. The next Client finds the entry and tells the lead.
+- Windows has no worker supervisor.
+
+**Older journals and Clients, and going back.**
+
+- A journal written by an older Client has no process number, group or start
+  time. The Client finds no leftover to stop and never stops a process by a
+  number it did not record.
+- An older Client never writes these fields and never stops a process.
+- An older Server is unaffected: the rule is local to the Client.
+- Going back is a Client downgrade. Nothing is stored outside the journal, no
+  setting switches the rule off, and no existing behavior changes.
+
+### Simple use cases
+
+Each line says what must be seen. The tests come from these.
+
+| Situation | What must be seen |
+| --- | --- |
+| A turn ends normally, with an error, by cancellation or by timeout | as today: the group is stopped, the CLI is reaped, and the turn does not wait for a writer that left the group |
+| The Client is killed with `SIGKILL` while a turn runs | the whole process group of the CLI ends within 2 seconds, without starting the Client again |
+| The same, and the CLI has already ended while a child stays in its group | that child ends within 2 seconds as well |
+| The Client starts again after such a kill | no process of the old turn is left; the interrupted turn is not run again; the lead finds the interruption message in the room; the launch still counts against the budget |
+| A new Client finds a journal entry whose process number now belongs to another process | nothing is stopped; a redacted line is on stderr |
+| Several turns run at once and the Client is killed | every group ends within 2 seconds |
+| A child that left the group on purpose | it keeps running, as today |
+| An older journal | nothing is stopped; everything else works as before |
 
 Use a trusted, dedicated workspace and OS account. Native tools run with the
 local user's rights and their own permission settings. A separate HOME is
