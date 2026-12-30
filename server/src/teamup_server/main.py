@@ -49,6 +49,8 @@ _MAX_LEGACY_RETENTION_HOURS = 876_000
 _STORAGE_CLOSE_TIMEOUT_SECONDS = 30.0
 # How long the stop waits for that close before it lets the process exit.
 _STORAGE_CLOSE_WAIT_SECONDS = 35.0
+# The write test of the health check (docs/modules/server-health.md).
+_WRITE_TEST_CADENCE = timedelta(seconds=5)
 _STORAGE_NOT_RELEASED = 5  # The exit code, fixed by windows-server-storage-proposal.md.
 _EMPTY_LEDGER_WARNING = (
     "Warning: the reconciliation ledger is empty. This database holds no hidden room, because none was "
@@ -197,6 +199,22 @@ def _compose(
     gateway._collaboration = collaboration  # type: ignore[attr-defined]
     gateway_lifespan = gateway.app.router.lifespan_context
 
+    closer: Thread | None = None
+
+    def begin_close() -> None:
+        """Start the close once. The release itself has no limit, so it runs in a
+        daemon thread and the exit code comes from the core's public storage_released()."""
+        nonlocal closer
+        if closer is None:
+            storage_close.started = True
+            closer = Thread(
+                target=collaboration.close,
+                kwargs={"timeout": _STORAGE_CLOSE_TIMEOUT_SECONDS},
+                name="teamup-storage-close",
+                daemon=True,
+            )
+            closer.start()
+
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         if collaboration.ledger_recorded is not None:  # said here, because uvicorn has set up its log now
@@ -211,23 +229,22 @@ def _compose(
                     collaboration.maintain_rooms, maintenance_cadence, collaboration.write_turn
                 )
                 if maintenance_cadence is not None
-                else nullcontext()
+                else nullcontext(),
+                Maintenance(collaboration.retry_storage, _WRITE_TEST_CADENCE)
+                if maintenance_cadence is not None
+                else nullcontext(),
             ):
-                async with gateway_lifespan(app):
-                    yield
+                try:
+                    async with gateway_lifespan(app):
+                        yield
+                finally:
+                    # The stop begins before the maintenance loops end, so that a
+                    # write test or probe that waits for the write turn gives up at
+                    # once instead of holding the stop for its five seconds.
+                    begin_close()
         finally:
-            # The release itself has no limit, so a hang must not hang the stop.
-            # Close in a daemon thread and wait a fixed time for it; the exit
-            # code then comes from the core's public storage_released().
-            storage_close.started = True
-            closer = Thread(
-                target=collaboration.close,
-                kwargs={"timeout": _STORAGE_CLOSE_TIMEOUT_SECONDS},
-                name="teamup-storage-close",
-                daemon=True,
-            )
-            closer.start()
-            closer.join(_STORAGE_CLOSE_WAIT_SECONDS)
+            begin_close()
+            closer.join(_STORAGE_CLOSE_WAIT_SECONDS)  # type: ignore[union-attr]
 
     gateway.app.router.lifespan_context = lifespan
     return gateway
