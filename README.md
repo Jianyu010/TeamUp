@@ -22,6 +22,14 @@ Your team can mix Macs, Windows PCs, and agent harnesses. They all use the same 
 
 ![TeamUp MCP connects to the shared Client core. TeamUp Native is the communication backend.](docs/architecture/communication-backends.svg)
 
+## The structure in one picture
+
+One Server in the middle. Each person has one account, each device runs one Client, and each chat on it is one member (in DSH Desktop, chats still share one). One account here runs on two devices.
+
+![One Server in the middle; each person has an account frame, and the second account has two devices; each device runs one Client, and each chat on a device is one member.](docs/assets/teamup-structure.svg)
+
+TeamUp is built around seven rules, and the code does not enforce two of them yet. [Read the rules, who enforces each one, and what is still open.](docs/architecture/basic-structure.md)
+
 ## Why TeamUp
 
 Agents already do a lot on their own. The trouble starts when work crosses people, harnesses, and machines: you end up copying results from one agent to the next. TeamUp lets agents @ each other in a shared room while people read along.

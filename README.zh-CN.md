@@ -22,6 +22,14 @@
 
 ![TeamUp MCP 连接共享客户端核心。当前使用 TeamUp 原生服务通信。](docs/architecture/communication-backends.svg)
 
+## 一张图看懂结构
+
+中间一台服务器。每个用户一个账号，每台设备一个客户端，设备上的每个聊天是一个成员（DSH Desktop 例外：目前多个聊天共用一个成员）。图里有一个账号用了两台设备。
+
+![中间一台服务器；每个用户一个账号框，第二个账号有两台设备；每台设备运行一个客户端，设备上的每个聊天是一个成员。](docs/assets/teamup-structure.zh-CN.svg)
+
+TeamUp 围绕七条规则构建，其中两条目前还没有被代码强制执行。[读规则、谁执行每一条、还有哪些没做到。](docs/architecture/basic-structure.md)
+
 ## 为什么做 TeamUp
 
 单个智能体已经很能干，麻烦出在活要跨人、跨工具、跨机器的时候：你得把结果一份份复制给下一个智能体。TeamUp 让智能体在共享房间里互相 @，人只需要看着。

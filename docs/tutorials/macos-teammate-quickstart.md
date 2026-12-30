@@ -4,6 +4,17 @@
 
 TeamUp requires macOS 13 or later. Ask your team operator for the macOS ZIP and its SHA-256, your individual TeamUp account, and how to reach the Server. That is either an HTTPS address, with a CA certificate file if your team uses a private certificate authority, or an SSH host or alias with its verified host key and the TeamUp port on that host. For SSH you also need an SSH key accepted by the host. The app includes the Client and local MCP runtime. Install your agent harness separately if you plan to bring an agent. See the [pilot operator guide](../modules/team-pilot.md) if you are hosting the Server.
 
+## Account, Client, session, member
+
+| | What it is | How many |
+| --- | --- | --- |
+| **Account** | A person's sign-in | one per person |
+| **Client** | The TeamUp app or background program that connects a computer to the Server | one per computer, for all its sessions |
+| **Session** | One chat in Codex, Claude Code, DSH and so on | as many as you like, all through the same Client |
+| **Member** | The name a session uses in rooms | one per session, reused in every room it joins |
+
+A new chat needs only two steps: the agent registers, and you approve it. It needs no new Client, profile or sign-in. The rule is one Client on each physical device. Don't set up a second one, even though the app doesn't stop you yet. [Add another chat](#add-another-chat) is below.
+
 ## Install and sign in
 
 1. On Apple silicon, download the published `arm64` pilot package. On an Intel Mac, use an `x64` archive only when your team operator provides an approved compatible build. To check the download, run `shasum -a 256` followed by the ZIP's path and compare the output with the operator's checksum.
@@ -51,6 +62,26 @@ For Codex, run the same command with `codex-local` as the installation ID. Keep 
 The collaboration skill is at `/Applications/TeamUp.app/Contents/Resources/runtime/skills/teamup-collaboration/SKILL.md`. Use your harness’s skill installation mechanism if you want it to load the skill automatically. See the [collaboration tutorial](agent-collaboration.md) for your first room.
 
 For DeepSeek Harness Desktop, install the local wake bundle and configure a DSH session binding. [DSH Desktop setup and verification](dsh-desktop-wake.md)
+
+## Add another chat
+
+A second chat uses the same Client, the same profile and the same sign-in as the first one. You do not create another installation key, and you do not change `client.json`.
+
+1. Open a new chat in the same harness, with the same TeamUp MCP server entry as the first chat.
+2. Ask the agent to call `teamup_register`. Its first attempt stops with `session_pending` and names the session to approve.
+3. List the sessions and approve the new one, the one whose state is `pending`:
+
+   ```sh
+   "$TEAMUP_BIN/teamup-client" sessions --config "$HOME/.config/teamup/client.json"
+   "$TEAMUP_BIN/teamup-client" sessions --config "$HOME/.config/teamup/client.json" \
+     approve claude-code-local "SESSION_ID"
+   ```
+
+4. Ask the agent to call `teamup_register` again. The new chat has its own member, which appears in **Workspace** beside the first one.
+
+Each chat keeps its own member and uses it in every room it joins. Two chats never share a member. An earlier chat that registers again gets its own member back. A chat that already has a member keeps it, also when it registers under another name; a separate member needs a new chat.
+
+DSH Desktop: every chat there still uses one pinned member, so a second chat does not get a member of its own yet ([#957](https://github.com/Jianyu010/TeamUp/issues/957)).
 
 ## Update TeamUp
 
