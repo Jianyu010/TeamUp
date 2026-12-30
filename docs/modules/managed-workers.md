@@ -504,9 +504,9 @@ nothing during the wait because the member cannot send another message.
 
 There is no separate recovery wait timer. [Finished-answer recovery (#1003)](https://github.com/Jianyu010/TeamUp/pull/1005)
 ends on confirmation, definitive refusal, exhaustion of the three Board
-repairs or at most seven days after the turn ended, even offline. Apply
-the same seven-day cutoff to retries of an interruption notice. Restart
-never resets it. Permission, task or binding loss ends the wait earlier.
+repairs or at most seven days after the turn ended, even offline. Fixed
+replies and notices use the record time below. Restart never resets either
+deadline. Permission, task or binding loss ends the wait earlier.
 When the slot becomes free, recheck authority and device capacity. Ending
 the wait never changes the earlier delivery state. An unknown outcome
 stays unknown unless confirmed.
@@ -523,14 +523,62 @@ worker may still speak. No extra turn or charge is needed to send it. The
 original turn’s charge stands. Run the usual authorization checks before
 sending. Use the event’s existing reply record and key across retries and
 restarts. Never send a second reply or substitute this sentence for a
-saved answer whose delivery is uncertain. If the fixed reply cannot be
-sent, record the task, event and reason in owner status only. Start no
-repair cycle for that reply. A timeout never proves non-delivery.
+saved answer whose delivery is uncertain. A timeout never proves non-delivery.
 
 If the permission, task or binding has ended, send nothing. Record the
 task, event and reason once in owner status. The requester sees only
 that the question remains unanswered. A lost permission never grants
 authority to send a refusal.
+
+**Recovery of fixed replies and notices from step 2.** The supervisor
+owns delivery of the fixed reply through the event’s reply record. Before
+handing it to the room queue, persist `refusing`, the reason, the scoped
+intent and key, the original record time, the seven-day deadline and a
+repeat count of zero. This creates no turn, turn identifier or charge.
+The queue owns the request. Attach its operation reference after staging.
+
+On restart, use the recorded scope and key for an authorized lookup.
+If staging succeeded but recording the reference did not, verify the
+matching intent and attach the recovered reference. Resume the original
+operation. A matching receipt ends recovery. A failed lookup, a mismatch
+or an absent row for an already recorded reference never authorizes a
+new submission. Only verified absence before staging allows the initial
+submission, and only after checking expiry and current authority.
+
+Only the supervisor may retry after a lost response. Recheck permission,
+task, binding and Board before every send. Repeat the exact stored request
+under the original key at most three times after the initial attempt.
+Persist the count across restarts in the event record. Time offline consumes
+no attempts. Reconnect never dispatches these messages on its own.
+
+End recovery on the third inconclusive repeat, on a Board change, on loss
+of permission, task or binding, or seven days after the original record
+time, whichever comes first. Enforce expiry locally even offline, before
+any startup or reconnect send. A definitive refusal also ends recovery.
+Never send a second notice about a refusal or start a Board repair cycle.
+
+Use `stop_trying` for uncertain delivery and `withdraw_message` for a
+provably unsent request or a retained reviewable draft. Preserve a
+definitive refusal. If nothing was staged, close the event locally.
+Record the task, event and reason once in owner status. The room slot is
+free and the key stays reserved. Uncertain delivery remains `unknown`.
+After cleanup, restart, reconnect and redelivery of the event send nothing.
+A late matching receipt changes only the disposition to `confirmed`.
+
+Step 2 of #993 extends the [local queue interface](https://github.com/Jianyu010/TeamUp/blob/95de4901057b4a4431c90fbf3daf319ed661db3f/docs/modules/room-sync.md#local-message-controls-step-2)
+for this cleanup. For fixed replies only, the supervisor uses the
+recorded task and event instead of a turn reference for the scoped lookup.
+For cleanup it also supplies the queue’s matching operation reference. The queue verifies that
+exact association. It permits only lookup for cleanup and settlement of
+that one operation, even after permission ends. It never authorizes a send.
+
+Apply the same retry budget, deadline and settlement rules to interruption
+notices and #1003 failure notices, using each notice’s own durable record,
+stable notice key and task and turn identity. A first-turn notice may
+have no mention event. Never invent one or use the event-only path for
+these notices. Owner status identifies them by task and turn. These rules
+supersede the earlier notice retry rules from step 2 onward. Saved answers
+keep their separate #1003 rules.
 
 **Interactive request limit.** The five-minute expiry applies only to
 unreviewed interactive requests. The single prompt still has two minutes.
@@ -800,7 +848,17 @@ Never launch a real worker for those steps or a second Client on the device.
 | 2 | Board recovery frees the member’s command slot | Eligible follow-up proceeds without waiting for a receipt. The earlier outcome stays unknown. |
 | 2 | Permission revoked during the recovery wait | Immediate cancellation of the wait, zero messages, one refusal entry in owner status |
 | 2 | Interruption notice still unresolved after seven days offline | Zero further notice attempts after restart. No claim of non-delivery. |
-| 2 | Fixed reply cannot be sent | One owner status entry, zero repair cycles |
+| 2 | Fixed reply arrived but the response was lost | One exact repeat confirms it. One room message for that event. The next question is answered once. |
+| 2 | Initial response and all three repeat responses are lost | Free slot, reserved key, unknown delivery, at most one room reply. Next question answered once. Zero further sends after restart or reconnect. |
+| 2 | Client killed after recording the refusal but before staging | Lookup finds no operation. At most one room reply and zero turns for the refusal. |
+| 2 | Restart on day eight after a crash before staging | Zero submissions, zero sends, local settlement and one owner status entry |
+| 2 | Lookup fails after a crash during staging | Zero new submissions until the original operation is accounted for |
+| 2 | Client killed after staging but before the reference is recorded | Recover the original operation. Zero replacement submissions and at most one room reply. |
+| 2 | Permission ends while the fixed reply is uncertain | Zero further sends, free slot, unknown delivery and one owner status entry |
+| 2 | Receipt arrives after cleanup | Confirmed, zero sends, no change to the next operation |
+| 2 | Board changes during notice recovery | Zero Board repairs, slot free, no claim of failed delivery without evidence |
+| 2 | Interruption or failure notice loses all responses | Each allows at most three exact repeats across restarts. Slot free afterwards, zero follow-on notices. |
+| 2 | Seven days offline from the refusal record | No repeats spent offline. Local cleanup frees the slot and no reconnect sends the reply. |
 | 2 | Native turn reaches 15 minutes before #980 | Execution times out. Recheck queued questions before starting another turn. |
 | 2 | Client shuts down with an unreviewed interactive request | Zero stored requests and zero charges. The requester can ask again. |
 | 2 | Stall each wait in the deadline table | Bounded error, no late launch, ordinary sessions respond, every committed charge traceable |
