@@ -349,9 +349,15 @@ and settles the interruption locally. The lead may receive neither the answer
 nor the notice. An unresolved request can block later messages from that
 worker in the same room even across reconnects. A new task with a different
 worker member has its own queue.
-A running mark without a process can precede launch or follow delivery, so
-at startup the Client retires these marks one task at a time, writes one
-neutral `running_without_process` line to stderr per task and sends no notice.
+
+**Running mark without a process.** At startup handle each task separately.
+With #1003, use the matching turn record, regardless of Client version.
+
+| Evidence for this turn | Action |
+| --- | --- |
+| No answer saved | Apply the usual interruption checks. With a worker member, send one notice under `worker-<task>` for the first turn or `wake-<event>` for a later mention. Never rerun the turn or refund the charge. |
+| Answer saved | Recover the saved answer. Never send an interruption notice. |
+| Missing, unreadable or mismatched record, including a mark written after downgrade | Retire the mark without a notice. Write one neutral `running_without_process` line to stderr for that task. |
 
 An unexpected error while processing a notice leaves a redacted line on
 stderr. The supervisor settles that task and continues with the others.
@@ -474,7 +480,9 @@ slot so the worker can acknowledge the Board while delivery remains unknown.
 ### When to send an answer
 
 A turn is never run again. The charge, process checks, keeper and gate in
-[When the Client ends](#when-the-client-ends) still apply. Before the first
+[When the Client ends](#when-the-client-ends) still apply. Before starting
+anything, write the turn mark and its matching “no answer yet” record in
+one transaction for both first turns and follow-ups. Before the first
 send, the supervisor must be able to match the journal's turn and task to the
 queue's saved operation, including after a crash. Use `worker-<task>` for
 the first answer and `wake-<event>` for a mention. Once a finished answer
@@ -489,7 +497,7 @@ offline. No worker CLI is needed for recovery.
 
 | Turn found on disk | Live retry | Reconnect | Restart | Owner and queue |
 | --- | --- | --- | --- | --- |
-| Preparing, charged but no process or answer | No answer to retry | No dispatch | Retire the turn without stopping a process | Interrupted, no answer reservation |
+| Preparing, charged but no process or answer | No answer to retry | No dispatch | Apply the running-mark table without stopping a process | Interrupted, no answer reservation |
 | Running, recorded process identity but no answer | No answer to retry | No dispatch | Stop remnants only with proof, then apply the interruption rules | Interrupted, no answer reservation |
 | Saved, proven unsent | Submit after both checks | Allow eligible dispatch only after both checks | Resume the saved request after both checks | Used place in `starting`, slot held |
 | Attempted, delivery unknown | Supervisor requests exact recovery | Only the supervisor can request recovery after reconnect | Same as live recovery | Used place in `starting`, slot held except during Board recovery |
@@ -604,12 +612,13 @@ no failure and sends no notice. A previously confirmed answer stays confirmed.
 
 ### Recovery endings in owner status
 
-`teamup-client workers status` returns one `endings` entry per worker
-message whose recovery ends without a normal confirmation. A normal
-confirmation creates no entry. Pending cleanup creates none until it
-finishes. The worker journal preserves entries across restarts. Show the
-newest 100 first, in descending order of `ended_at`. `endings_total`
-counts all entries, including those outside the displayed list.
+`teamup-client workers status` returns one `endings` entry per turn whose
+answer or interruption notice ends recovery without normal confirmation.
+Pending cleanup creates no entry until it finishes. Record the answer's
+ending as soon as its recovery ends, even if its failure notice is still
+due. The worker journal preserves entries across restarts. Show the newest
+100 in descending order of `ended_at`. `endings_total` counts all entries,
+including those outside the displayed list.
 
 ```json
 {
@@ -626,24 +635,32 @@ counts all entries, including those outside the displayed list.
 - Use `room_id` and `task_id` because task numbers repeat across rooms.
   `turn` is the journal’s turn identifier or `null` when no turn exists.
   `event` is the mention number or `null` for the first turn.
-- `kind` is `answer`, `interruption_notice` or `failure_notice`.
+- `kind` is either `answer` or `interruption_notice`. A saved answer rules
+  out an interruption notice for that turn. A failure notice belongs to
+  the answer and never creates another entry, count or stderr line.
 - `delivery` is `never_sent`, `refused`, `unknown` or `confirmed`.
-  A late matching receipt changes only `delivery` to `confirmed` in
-  the same entry. Keep the original ending time, reason and count.
+  A late receipt for the answer or interruption notice changes only
+  its `delivery` to `confirmed`. Keep `notice` unchanged.
 - Keep the first `reason`. Use the queue’s reason or the Server code for
   another refusal. Worker reasons are `permission_missing` (started without
   the option), `permission_ended`, `superseded`, `task_closed`,
   `requester_left`, `expired` and `board_refused`.
-- For an answer that required a failure notice, `notice` reports
-  `sent`, `not_sent` or `unknown`. Otherwise it is `null`.
+- `notice` is `null` unless a failure notice is due. In that case it
+  starts at `not_sent` and stays there for a provably unsent, refused
+  or unauthorized notice. Use `unknown` while delivery is uncertain,
+  including after retries end. A matching receipt, even a late one,
+  changes only `notice` to `sent`. The answer’s `delivery`, `reason`,
+  `ended_at` and the total stay unchanged.
 
 Only the owner interface exposes this list, even without `--worker-policy`.
 Never expose it in a room, to a session tool or to the Server. Exclude
 answer, question and notice text, harness session identifiers, caller
 keys and queue operation references.
 
-When creating an entry, write exactly one JSON line to stderr in this
-form. Neither restart nor a late receipt writes another line.
+The journal entry is authoritative. After saving it, write one JSON line
+to stderr in the form below. If the Client crashes between those writes,
+the line is missing. Never backfill it on restart or write a second line
+for a late receipt.
 
 ```json
 {"worker_supervisor":"recovery_ended","kind":"answer","task_number":12,"reason":"server_restored"}
@@ -673,7 +690,7 @@ the original worker turn.
 
 | ID | Situation | What to count or inspect | Dependency |
 | --- | --- | --- | --- |
-| 01 | Kill before process launch with a member | Zero launches, one interruption notice | Existing |
+| 01 | Kill before process launch with a member and a matching no-answer record, first or later turn | Zero launches, one interruption notice under the turn’s key, no refund | 1 |
 | 02 | Kill before a member exists | Zero notices, one `interrupted_without_member` | Existing |
 | 03 | Kill a running turn before saving | One interruption notice, zero answers, no surviving proven group | Existing |
 | 04 | Later interruption with occupied notice key | Zero new messages, one `interrupted_conflict` | Existing |
@@ -709,7 +726,7 @@ the original worker turn.
 | 34 | Server conflict on first send | Zero retained text, one authorized failure notice under a separate key | 1 |
 | 35 | Other definitive Server refusal | One authorized notice across retries, no answer, no retained text | 1 |
 | 36 | Permanent refusal after uncertain send | Zero failure notices, no text, owner sees unknown, next turn proceeds | 1 |
-| 37 | Failure notice lacks authorization | Zero notice POSTs, one owner status entry | 1 |
+| 37 | Failure notice lacks authorization | Zero notice POSTs, one `answer` entry with delivery `refused`, notice `not_sent` and one stderr line | 1 |
 | 38 | Offline restart on day eight with unknown delivery | Zero sends, no text, unknown status, next turn proceeds when online | 2 |
 | 39 | Expiry while running with unsent answer | Zero later dispatches, no text, no failure notice | 2 |
 | 40 | Older Client opens unresolved attempted answer | Zero recovery signals, text still present | 1 |
@@ -718,13 +735,16 @@ the original worker turn.
 | 43 | Late receipt after stopping recovery | One confirmation, zero new sends or failure notices | 2 |
 | 44 | Reconnect prerequisite fails for a proven unsent answer | Zero sends, text and place kept, one delivery when the check succeeds | 1 |
 | 45 | Board changes after an uncertain send that never arrived | Acknowledge, exact stale request first, then one authorized same-key submission only after verified `stale_board_version` proof. One answer, zero notices | 1 |
-| 46 | Board refuses the failure notice after three definitive repair failures | Zero room notices, one owner status entry, zero further repairs | 2 |
+| 46 | Board refuses the failure notice after three definitive repair failures | Zero room notices or further repairs, one `answer` entry with delivery `refused`, reason `board_refused`, notice `not_sent` and one stderr line | 2 |
 | 47 | Repair budget exhausted while delivery remains unknown | Zero failure notices, recovery stopped, status still unknown | 2 |
 | 48 | Same task number in two rooms | Two distinct entries with the correct room and task IDs | 1 |
 | 49 | Late matching receipt for an unknown ending | Same entry now confirmed, unchanged reason, time and total, zero extra stderr lines | 2 |
-| 50 | Restart after recording an ending | Entry survives. Exactly one `recovery_ended` line across both starts | 1 |
+| 50 | Restart after recording an ending | Entry survives. One `recovery_ended` line across both starts, or zero if killed between writes. Never two. | 1 |
 | 51 | Record the 101st ending | Total 101, exactly 100 shown newest first, oldest omitted | 1 |
 | 52 | Owner requests status without `--worker-policy` | Both fields are returned and prior endings remain visible | 1 |
+| 53 | Failure notice response lost, receipt arrives late | One answer entry. Only `notice` changes from `unknown` to `sent`. Delivery remains `refused`, no second line. | 2 |
+| 54 | Kill after a later mention is marked with no answer but before its process starts | One notice under `wake-<event>`, no repeated turn, next mention answered once | 1 |
+| 55 | A real older Client writes a processless mark between two starts of the newer Client, with no matching turn record | Zero notices, one `running_without_process` line | 1 |
 
 For rows 15–24 also check one redacted line and one owner status entry for
 the task and reason, zero retained answer text and zero new room notices.
