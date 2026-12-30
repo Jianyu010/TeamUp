@@ -472,12 +472,11 @@ def test_the_stored_result_is_the_same_in_events_history_and_direct_messages(wor
             key: row["same_account"]
             for rows in (history, direct)
             for key, row in rows.items()
-            if key != "unaddressed"
         }
 
-    expected = {
-        key: counts for key, (_, counts) in found.items() if key != "unaddressed"
-    }
+    # A history row follows the ordinary rules, whoever the message is addressed to. Only
+    # its event is kept at False.
+    expected = {key: counts for key, (_, counts) in found.items()} | {"unaddressed": True}
     assert read() == expected
     assert read() == expected  # a later read works it out anew and says the same
 
@@ -679,7 +678,8 @@ def test_a_message_sent_while_an_older_server_s_pin_is_on_never_counts(world, ch
     """An older Server does not know the kinds, so it can pin the binding of a ``normal``
     member. The newer Server keeps both, accepts the member's messages without a mark, and
     neither a repeat nor the release adds one. Marks from before the pin stand, and the
-    member's new messages count again from a session of its own."""
+    member's new messages count again from a session of its own. The stored marks are
+    counted too: a mark that is stored and only hidden when reading is wrong."""
     reader, reader_token, sender, token, _other, _other_token, room = marked_world(world)
     owner = bearer(world.account["alice"])
 
@@ -702,6 +702,7 @@ def test_a_message_sent_while_an_older_server_s_pin_is_on_never_counts(world, ch
 
     send("before")
     assert counts() == {"before": True}
+    assert marks_in(world.db) == 1
     with sqlite3.connect(world.db) as older:  # as v0.5.3 enrolls a member again with a pin
         older.execute(
             "UPDATE member_bindings SET binding_pinned = 1 WHERE member_id = ?", (sender,)
@@ -712,8 +713,10 @@ def test_a_message_sent_while_an_older_server_s_pin_is_on_never_counts(world, ch
     assert (seen["origin"], seen["binding_pinned"]) == ("normal", True)
 
     during = send("during")
+    assert marks_in(world.db) == 1, "the message was stored with its mark"
     assert send("during") == during
     assert counts() == {"before": True, "during": False}
+    assert marks_in(world.db) == 1, "a repeat during the pin stored a mark"
 
     released = world.client.post(
         f"{MEMBERS}/{sender}/release",
@@ -735,8 +738,10 @@ def test_a_message_sent_while_an_older_server_s_pin_is_on_never_counts(world, ch
     assert bound.status_code == 200, bound.text
     assert send("during") == during
     assert counts() == {"before": True, "during": False}
+    assert marks_in(world.db) == 1, "a repeat after the release stored a mark"
     send("after")
     assert counts() == {"before": True, "during": False, "after": True}
+    assert marks_in(world.db) == 2
 
 
 # The commit of the release v0.5.3, the newest one that knows neither new table.
@@ -796,14 +801,23 @@ OLDER_STATEMENTS = {
 @pytest.fixture(scope="module")
 def older_source(tmp_path_factory):
     """The Server's code as v0.5.3 released it, from this repository's own history."""
-    root = Path(__file__).resolve().parents[4]
+    git = ["git", "-C", str(Path(__file__).resolve().parents[4])]
     packages = ("client/shared/core/src", "server/src")
+
+    def ask(*command, given=None):
+        return subprocess.run(
+            [*git, *command], input=given, capture_output=True, text=True, check=True
+        ).stdout.strip()
+
+    if ask("rev-parse", "--is-shallow-repository") == "true":
+        # Answers "<commit> missing" for an absent commit and fails on any other trouble.
+        known = ask("cat-file", "--batch-check", given=OLDER_COMMIT)
+        if known == f"{OLDER_COMMIT} missing":
+            pytest.skip(f"the checkout is shallow and has no {OLDER_COMMIT} (v0.5.3)")
     packed = subprocess.run(
-        ["git", "-C", str(root), "archive", OLDER_COMMIT, *packages],
-        capture_output=True, check=False,
+        [*git, "archive", OLDER_COMMIT, *packages], capture_output=True, check=False
     )
-    if packed.returncode:
-        pytest.skip(f"the checkout is shallow and has no {OLDER_COMMIT} (v0.5.3)")
+    assert packed.returncode == 0, packed.stderr.decode(errors="replace")
     source = tmp_path_factory.mktemp("v0.5.3").resolve()
     with tarfile.open(fileobj=io.BytesIO(packed.stdout)) as archive:
         archive.extractall(source, filter="data")
