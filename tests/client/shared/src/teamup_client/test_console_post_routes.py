@@ -220,6 +220,28 @@ ROUTES = (
     task("progress", {"client_progress_id": "progress-1", "note": "Half done"}),
     task("finish", {"outcome": "stale", "outcome_reason": "Owner left", "expected_version": 4}),
     Route("/api/admin/session", (call("reader.admin_session"),), private_only=True),
+    # Owner release of interrupted Codex mentions (#951, contract in pull request 964). The
+    # confirmation token has the contract's format, 64 lowercase hexadecimal characters.
+    # handler checks the launch credential, the Origin and the signed-in account; the ConsoleReader
+    # method is ``codex_release(session, expected_member, confirmation)``, with the confirmation
+    # dict for the chat only; see client-console.md.
+    Route(
+        "/api/codex-owner-release",
+        (call("reader.codex_owner_release", True),),
+        body={"enabled": True},
+    ),
+    Route(
+        "/api/sessions/release-review",
+        (call("reader.codex_release", SESSION, MEMBER),),
+        {"session": SESSION, "expected_member": MEMBER}, {},
+    ),
+    Route(
+        "/api/sessions/release-chat",
+        (call("reader.codex_release", SESSION, MEMBER,
+              {"token": "e" * 64, "no_turn_running": True, "responsibility": True}),),
+        {"session": SESSION, "expected_member": MEMBER},
+        {"token": "e" * 64, "no_turn_running": True, "responsibility": True},
+    ),
     Route(
         "/api/connection", (call("connection.set_intent", "disconnected"),),
         body={"intent": "disconnected"}, private_only=True, unchecked=CONNECTION_CONTROL,

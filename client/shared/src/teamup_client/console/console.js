@@ -1117,7 +1117,21 @@ function renderWorkspace() {
       if (session.state === "ready") detail.textContent = owner + " · " + label;
       else button.firstElementChild.insertBefore(node("small", owner, "member-owner"), detail);
     }
-    if (session.wake_unconfirmed === true) {
+    if (session.earlier_chat_blocked) {
+      button.firstElementChild.append(node("small",
+        "The previous chat may remain blocked. Use this chat and contact support.",
+        "wake-unconfirmed wake-guidance"));
+    }
+    if (session.wake_delivery?.reason) {
+      const warning = node("small", session.wake_delivery.action, "wake-unconfirmed wake-guidance");
+      if (session.wake_delivery.reason !== "earlier_binding") {
+        if (session.wake_delivery.reason === "queue_pending") {
+          warning.append(" Remove only a queued item you recognize and want to cancel. If unsure, contact support.");
+        }
+        warning.append(" Moving this member may leave this chat blocked.");
+      }
+      button.firstElementChild.append(warning);
+    } else if (session.wake_unconfirmed === true) {
       const warning = node("small", "Wake unconfirmed", "wake-unconfirmed");
       warning.title = "TeamUp is waiting for confirmation of a previous Codex wake.";
       button.firstElementChild.append(warning);
@@ -1143,7 +1157,22 @@ function renderWorkspace() {
   const empty = personalServerDown ? personalServerText("sessions")
     : state.sessionView.query.trim() ? "No matching sessions"
     : state.sessionView.all ? "No approved sessions" : "No registered sessions";
-  get("sessions").replaceChildren(...(sessionButtons.length ? sessionButtons : [node("p", empty, "empty")]));
+  if (releaseView && (readOnly() ||
+      sessionFor(releaseView.session.id)?.member_id !== releaseView.session.member_id)) {
+    releaseDialog.close();
+  }
+  const rows = sessionButtons.flatMap((button, index) => {
+    const session = view.sessions[index];
+    const reason = session.wake_delivery?.reason;
+    if (!releaseOption.checked || readOnly() || !["turn_uncertain", "handling_pending"].includes(reason)) {
+      return [button];
+    }
+    const review = node("button", "Review blocked mentions", "review-wake");
+    review.setAttribute("aria-haspopup", "dialog");
+    review.addEventListener("click", () => reviewWake(session));
+    return [button, review];
+  });
+  get("sessions").replaceChildren(...(rows.length ? rows : [node("p", empty, "empty")]));
   sessionScroller.scrollTop = sessionScrollTop;
   if (focusedVisible) {
     sessionButtons.find((button) => button.dataset.session === state.focused)
@@ -1741,6 +1770,7 @@ const connectionLost = (snapshot) => !snapshot || (snapshot.authority === undefi
   snapshotAuthority(snapshot) !== "authorized");
 
 function changeAuthority({keepEntries = false} = {}) {
+  releaseDialog.close();
   roomShare.reset();
   if (!keepEntries) hiddenRooms.reset();
   creationRetention.close();
@@ -2070,6 +2100,149 @@ function showPreferenceStatus(text) {
   preferenceStatus.hidden = !text;
 }
 
+const releaseOption = get("codex-owner-release");
+const releaseDialog = get("release-review");
+const releaseConfirm = get("release-confirm");
+const releaseStatus = get("release-status");
+let releaseView = null;
+
+async function loadReleaseOption() {
+  get("release-option").hidden = true;
+  releaseOption.checked = false;
+  try {
+    const result = await read("/api/codex-owner-release");
+    if (result.state === "ready" && !stage.hidden) {
+      releaseOption.checked = result.enabled === true;
+      get("release-option").hidden = false;
+      renderWorkspace();
+    }
+  } catch {
+    // Older Clients do not offer owner release.
+  }
+}
+
+releaseOption.addEventListener("change", async () => {
+  const enabled = releaseOption.checked;
+  releaseOption.disabled = true;
+  showPreferenceStatus("");
+  try {
+    const result = await read("/api/codex-owner-release", null, {body: {enabled}});
+    if (result.state !== "ready") throw new Error("setting");
+    releaseOption.checked = result.enabled;
+  } catch {
+    releaseOption.checked = false;
+    showPreferenceStatus("Could not verify the release setting. Refresh Workspace to check it.");
+  } finally {
+    releaseOption.disabled = false;
+    scheduleWorkspacePoll(0);
+  }
+});
+
+function releaseRow(session, mention) {
+  const row = node("li");
+  const room = state.workspace.rooms.find(item => item.id === mention.room_id);
+  const link = node("button", (room?.name ?? "Room") + " · msg-" + mention.message_id);
+  const preview = node("p");
+  preview.hidden = true;
+  link.setAttribute("aria-expanded", "false");
+  link.addEventListener("click", async () => {
+    preview.hidden = !preview.hidden;
+    link.setAttribute("aria-expanded", String(!preview.hidden));
+    if (preview.hidden) return;
+    preview.textContent = "Reading message…";
+    try {
+      const page = await read("/api/room", {session: session.id, room: mention.room_id,
+        before: String(BigInt(mention.message_id) + 1n)});
+      const message = page.state === "ready" && !page.cached &&
+        page.messages.find(item => item.id === String(mention.message_id));
+      preview.textContent = message ? message.text : "Message unavailable.";
+    } catch {
+      preview.textContent = "Message unavailable.";
+    }
+  });
+  row.append(link, node("span", mention.handled ? "Handled" : "Needs attention",
+    mention.handled ? "muted" : "outstanding"), preview);
+  return row;
+}
+
+function updateReleaseConfirm() {
+  releaseConfirm.disabled = !releaseView?.token || !get("release-idle").checked ||
+    (!get("release-take").hidden && !get("release-responsibility").checked);
+}
+
+function releaseBlocked(queue, review = false) {
+  get("release-checks").hidden = true;
+  releaseConfirm.hidden = true;
+  get("release-refresh").hidden = false;
+  releaseStatus.textContent = queue === "pending"
+    ? "Inspect the queue in Codex. Wait for intended work to finish or remove only an item you recognize and want to cancel. If unsure, contact support."
+    : queue === "unknown" ? "Check the Codex connection and wait for all work to stop before reviewing again."
+    : review ? "This chat can't be released right now. Check that Codex can be reached and that no turn is running, then refresh."
+    : "Release could not be confirmed. Check access and connection, then review again. Completed mentions stay handled.";
+}
+
+async function reviewWake(session) {
+  if (readOnly() || sessionFor(session.id)?.member_id !== session.member_id) return;
+  const view = {session};
+  releaseView = view;
+  get("release-chat-name").textContent = session.label;
+  get("release-mentions").replaceChildren();
+  get("release-checks").hidden = releaseConfirm.hidden = get("release-refresh").hidden = true;
+  get("release-idle").checked = get("release-responsibility").checked = false;
+  get("release-cancel").textContent = "Cancel";
+  releaseStatus.textContent = "Checking the queue and mention receipts…";
+  if (!releaseDialog.open) releaseDialog.showModal();
+  try {
+    const result = await read("/api/sessions/release-review",
+      {session: session.id, expected_member: session.member_id}, {body: {}, timeout: 30000});
+    if (releaseView !== view) return;
+    if (result.state !== "ready" || !result.eligible) return releaseBlocked(result.queue, result.state === "blocked");
+    view.token = result.token;
+    get("release-mentions").replaceChildren(...result.mentions.map(item => releaseRow(session, item)));
+    get("release-take").hidden = result.mentions.every(item => item.handled);
+    get("release-checks").hidden = releaseConfirm.hidden = false;
+    releaseStatus.textContent = "Check every copy of this chat. Stop or wait for running work before continuing.";
+    updateReleaseConfirm();
+  } catch {
+    if (releaseView === view) releaseBlocked();
+  }
+}
+
+releaseConfirm.addEventListener("click", async () => {
+  const view = releaseView;
+  if (!view?.token || releaseConfirm.disabled) return;
+  const token = view.token;
+  delete view.token;
+  get("release-checks").hidden = releaseConfirm.hidden = true;
+  get("release-cancel").textContent = "Close";
+  releaseStatus.textContent = "Verifying completions and checking the queue…";
+  try {
+    const result = await read("/api/sessions/release-chat",
+      {session: view.session.id, expected_member: view.session.member_id},
+      {timeout: 60000, body: {token,
+        no_turn_running: get("release-idle").checked, responsibility: get("release-responsibility").checked}});
+    if (releaseView !== view) return;
+    if (!result.released) return releaseBlocked(result.queue);
+    releaseStatus.textContent = "Chat released. No input was resent. Later mentions follow your wake permissions.";
+    for (const label of get("release-mentions").querySelectorAll(".outstanding")) {
+      label.className = "muted";
+      label.textContent = "Taken by you";
+    }
+  } catch {
+    if (releaseView === view) releaseBlocked();
+  } finally {
+    scheduleWorkspacePoll(0);
+  }
+});
+get("release-checks").addEventListener("change", updateReleaseConfirm);
+get("release-refresh").addEventListener("click", () => reviewWake(releaseView.session));
+get("release-cancel").addEventListener("click", () => releaseDialog.close());
+releaseDialog.addEventListener("close", () => {
+  releaseView = null;
+  get("release-mentions").replaceChildren();
+  get("release-chat-name").textContent = "";
+});
+
 async function loadWakeSettings() {
   wakeSettings.hidden = true;
   try {
@@ -2174,6 +2347,7 @@ function displayWorkspace() {
   get("client-nav").hidden = false;
   get("versions").hidden = false;
   loadWakeSettings();
+  loadReleaseOption();
   refreshVersions();
   maintenanceNotice.start();
 }

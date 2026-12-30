@@ -421,9 +421,41 @@ A mention is handled once the Server records an explicit completion (`teamup_not
 
 Only `binding_status` adds `wake_delivery`. The shared Client projects the [Codex dispatch slot](harness-delivery.md#codex-submission-and-turn-correlation) for MCP after verifying the caller. A missing field (older Client or unsupported provider) or null (no bound member or current Codex lease) means unknown. Connection operations still report readiness alone. A ready session can have unconfirmed delivery.
 
-The only fields are `state`, `unconfirmed` and `poll`. States are `idle` (no outstanding current dispatch), `queued` or `in_flight` (last tracked phase), and `ambiguous` (submission or progress uncertain). The gate belongs to the physical thread, so a dispatch left by an earlier binding of that thread is reported the same way until it settles. `idle` therefore means nothing blocks the next dispatch. The earlier member and binding are not identified. The fallback window still runs from the first unresolved observation, so a later binding can see `unconfirmed` with a null `poll`. None proves that a turn completed. No submission identifiers, recipients or content are included. A binding change during verification invalidates the read.
+The required fields are `state`, `unconfirmed` and `poll`. States are `idle` (no outstanding current dispatch), `queued` or `in_flight` (last tracked phase), and `ambiguous` (submission or progress uncertain). The gate belongs to the physical thread, so a dispatch left by an earlier binding of that thread is reported the same way until it settles. `idle` therefore means nothing blocks the next dispatch. The earlier member and binding are not identified. The fallback window still runs from the first unresolved observation, so a later binding can see `unconfirmed` with a null `poll`. None proves that a turn completed. No submission identifiers, recipients or content are included. A binding change during verification invalidates the read.
 
 After 60 seconds of unresolved progress the Client sets `unconfirmed`. It may offer a fallback until 600 seconds after the first unresolved observation. Only unrestricted room wake (`wake_readiness.state=ready`, `rooms=null`, no readiness poll) qualifies. Otherwise `poll` is null. The object contains `interval_seconds` (60), `until` (fixed UTC RFC 3339 deadline), and `instruction`. Use one polling loop. Recheck status before each poll and stop at the original deadline, on a changed binding, state or permission, a failed check, or missing guidance. A readiness poll takes precedence. Check notifications with normal cursors and deduplication. Respect DM sender consent and inbox-only arrivals. Do not reconnect, retry or reset a dispatch on this evidence. Polling never confirms delivery.
+
+**Proposed Codex interruption diagnostics (#951).** For a blocked interrupted
+batch, including a single tracked mention, `binding_status` adds optional
+`reason` and `action` strings to `wake_delivery`. Preserve the recorded phase
+for confirmed queued work. Unresolved progress remains `ambiguous`.
+The Agent and Workspace can read the diagnosis even after polling expires
+or while owner release is off. Use the first applicable row.
+
+| Reason | When it applies | Guidance |
+| --- | --- | --- |
+| `earlier_binding` | The slot belongs to a previous binding. | This chat is blocked by an earlier binding. Use the current chat and contact support. |
+| `queue_pending` | A complete queue read found items. | Codex still has queued work. Ask the owner to inspect the queue in the original chat and wait for intended work to finish. |
+| `queue_unknown` | The queue read failed or was incomplete. | The queue could not be verified. Ask the owner to check the Codex connection and refresh status. |
+| `revision_uncertain` | The set of possible mentions cannot be bounded. | TeamUp cannot bound the affected mentions. Keep the chat blocked and contact support. |
+| `handling_pending` | Completion failed, its result is unknown, or access to complete is missing. | Mention completion is unconfirmed. Ask the owner to check room access and review outstanding work. |
+| `turn_uncertain` | All other cases, including outstanding mentions with no failed completion. | TeamUp cannot tell whether the turn ended. Ask the owner to check all copies of the chat. |
+
+For an earlier binding show only the generic first row, even if the same
+member returned. For every other row, when release is off, keep the row's
+guidance and append exactly one sentence to `action` and the Workspace text.
+
+> Owner release is disabled, so contact support if the chat remains blocked.
+
+Only when enabled and eligible may guidance offer **Release chat without
+resending** in Workspace. Wake permission is independent of this option.
+
+Only the [owner release procedure](harness-delivery.md#codex-submission-and-turn-correlation)
+can authorize this exception. Status reads cannot complete mentions or release
+a slot. Omit both fields when no diagnosis applies. Expose no counts, event
+keys, content or identities. Older callers can ignore the additions. Absence
+gives no diagnosis. Notification responses, polling, readiness and existing
+state meanings are unchanged.
 
 ### Wake readiness
 
