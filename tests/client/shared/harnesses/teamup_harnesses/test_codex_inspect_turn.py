@@ -22,8 +22,8 @@ CLIENT_ID = f"teamup-wake-{MARKER}"
 
 
 def turn(status, *, client_id=CLIENT_ID, items_view="full", items=None, started_at=None):
-    """One turn as the app-server lists it. ``startedAt`` is in whole seconds and may be null,
-    as in Codex's published schema; the turns of a page are listed newest first."""
+    """One turn as the app-server lists it. ``startedAt`` is a whole number of Unix seconds
+    (nullable int64 in the bundled schema) and may be null; a page lists turns newest first."""
     listed = {
         "status": status,
         "itemsView": items_view,
@@ -34,7 +34,8 @@ def turn(status, *, client_id=CLIENT_ID, items_view="full", items=None, started_
 
 
 def stamp(second):
-    return f"2026-12-30T10:{second // 60:02d}:{second % 60:02d}Z"
+    """``startedAt`` as the app-server sends it: a whole number of Unix seconds."""
+    return 1_700_000_000 + second
 
 
 OTHER_INPUT = turn("completed", client_id="someone-else", started_at=stamp(0))
@@ -136,7 +137,7 @@ def test_inspect_turn_answers_unknown_for_a_driver_without_queue_tracking_or_a_r
 
 
 def test_inspect_turn_only_reads_turns(monkeypatch, tmp_path):
-    calls = fake_app_server(monkeypatch, {None: {"data": [OTHER_INPUT], "nextCursor": "c"}, "c": {"data": [turn("interrupted")]}})
+    calls = fake_app_server(monkeypatch, {None: {"data": history(2), "nextCursor": "c"}, "c": {"data": [turn("interrupted")]}})
     assert asyncio.run(inspect(driver(homes=(tmp_path,)))) == "interrupted"
     assert {method for method, _ in calls} == {"thread/read", "thread/turns/list"}  # reads only
 
@@ -150,12 +151,34 @@ def test_inspect_turn_only_reads_turns(monkeypatch, tmp_path):
 # page that is the whole history needs no order. A turn in progress still answers active.
 
 
-def test_turns_oldest_first_with_a_next_page_are_accepted(monkeypatch, tmp_path):
+def test_turns_newest_first_with_a_next_page_are_accepted(monkeypatch, tmp_path):
     pages = {
         None: {"data": [*history(3), turn("completed", client_id="older", started_at=stamp(30))], "nextCursor": "c"},
         "c": {"data": [turn("interrupted", started_at=stamp(29))]},
     }
     fake_app_server(monkeypatch, pages)
+    assert asyncio.run(inspect(driver(homes=(tmp_path,)))) == "interrupted"
+
+
+def test_a_page_listed_oldest_first_with_a_next_page_is_unknown(monkeypatch, tmp_path):
+    """The real oldest-first case: on a page the turns grow newer as you read on, which
+    contradicts the newest-first listing, and another page follows."""
+    pages = {
+        None: {"data": [turn("completed", client_id="a", started_at=stamp(10)), turn("completed", client_id="b", started_at=stamp(20)), turn("completed", client_id="c", started_at=stamp(30))], "nextCursor": "c"},
+        "c": {"data": [turn("interrupted", started_at=stamp(9))]},
+    }
+    fake_app_server(monkeypatch, pages)
+    assert asyncio.run(inspect(driver(homes=(tmp_path,)))) == "unknown"
+
+
+def test_a_started_at_that_is_not_a_whole_number_counts_as_missing(monkeypatch, tmp_path):
+    """A timestamp that is not a whole number of seconds is no time: with a next page the
+    order cannot be shown (unknown); as the whole history nothing depends on it."""
+    texts = [turn("completed", client_id="b", started_at="30"), turn("completed", client_id="a", started_at=20.5)]
+    fake_app_server(monkeypatch, {None: {"data": texts, "nextCursor": "c"}, "c": {"data": [turn("interrupted", started_at=stamp(30))]}})
+    assert asyncio.run(inspect(driver(homes=(tmp_path,)))) == "unknown"
+    whole = [turn("completed", client_id="b", started_at="30"), turn("interrupted", started_at=20.5)]
+    fake_app_server(monkeypatch, {None: {"data": whole}})
     assert asyncio.run(inspect(driver(homes=(tmp_path,)))) == "interrupted"
 
 
@@ -189,3 +212,14 @@ def test_a_newest_page_without_times_but_with_a_next_page_is_unknown(monkeypatch
 def test_a_newest_page_without_times_that_is_the_whole_history_needs_no_order(monkeypatch, tmp_path):
     fake_app_server(monkeypatch, {None: {"data": [turn("completed", client_id="b", started_at=None), turn("interrupted", started_at=None)]}})
     assert asyncio.run(inspect(driver(homes=(tmp_path,)))) == "interrupted"
+
+
+@pytest.mark.parametrize("view", [None, "summary"], ids=["omitted", "empty-summary"])
+def test_release_requires_explicit_full_turn_items(monkeypatch, tmp_path, view):
+    result = turn("completed", items=[])
+    if view is None:
+        del result["itemsView"]
+    else:
+        result["itemsView"] = view
+    fake_app_server(monkeypatch, {None: {"data": [result]}})
+    assert asyncio.run(inspect(driver(homes=(tmp_path,)))) == "unknown"
