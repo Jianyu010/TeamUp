@@ -600,7 +600,16 @@ class RoomCommands[ActiveBinding: Binding]:
             if draft and kind in BOARD_KINDS:
                 current_version = metadata.get("current_board_version")
                 ack = metadata.get("acked_board_version")
-                if not is_integer(ack, 1) or ack != current_version:
+                stale_version = (
+                    draft.request["parameters"].get("expected_board_version")
+                    if draft.reason == "stale_board_version" and draft.request else None
+                )
+                if (
+                    ack is None or not is_integer(ack, 1) or ack != current_version
+                    or (draft.reason == "stale_board_version" and (
+                        stale_version is None or not is_integer(stale_version, 1) or ack <= stale_version
+                    ))
+                ):
                     raise _describe(ClientError(
                         "board_ack_required", "Read and acknowledge the current Board before resubmitting."
                     ), draft)
@@ -958,9 +967,20 @@ class RoomCommands[ActiveBinding: Binding]:
                     "command_outcome_unknown", "The room command outcome is unknown. Do not post again. Recover only the exact original request."
                 ) from None
             attempt = command.attempts + 1
-            proof = board_verified and exc.code == "conflict" and exc.reason == "stale_board_version"
+            # The transport accepts this reason only on a 409. After any
+            # uncertainty we also need the verified exact Board recovery.
+            stale_board = (
+                body["kind"] in BOARD_KINDS
+                and exc.code == "conflict"
+                and exc.reason == "stale_board_version"
+            )
+            proof = board_verified and stale_board
             if command.attempts and not proof:
-                if (exc.code in REVIEWABLE_REJECTIONS and body["kind"] in BOARD_KINDS) or (command.board_recovery and exc.code == "conflict"):
+                if (
+                    stale_board
+                    or (exc.code in REVIEWABLE_REJECTIONS and body["kind"] in BOARD_KINDS)
+                    or (command.board_recovery and exc.code == "conflict")
+                ):
                     self._store.board_changed(command.operation_id, attempt=attempt)
                 elif unoffered or exc.code not in TEMPORARY_AFTER_DISPATCH:
                     self._store.block_command(command.operation_id, reason=_reason(exc.code), redact=True, attempt=attempt)
@@ -968,14 +988,14 @@ class RoomCommands[ActiveBinding: Binding]:
             if not self._store.reject_command(
                 command.operation_id,
                 exc.code, attempt=attempt, board_proof=proof,
-                reason="stale_board_version" if proof else _reason(exc.code),
-                keep_draft=proof or exc.code in REVIEWABLE_REJECTIONS | TEMPORARY_AFTER_DISPATCH,
+                reason="stale_board_version" if stale_board else _reason(exc.code),
+                keep_draft=stale_board or exc.code in REVIEWABLE_REJECTIONS | TEMPORARY_AFTER_DISPATCH,
             ):
                 # Sent again since, by another Client process: this refusal is out of date.
                 raise ClientError(
                     "command_outcome_unknown", "The room command outcome is unknown. Do not post again. Recover only the exact original request."
                 ) from None
-            if proof:
+            if stale_board:
                 raise ClientError(
                     "conflict", "The earlier operation did not commit. Resubmit the same request after Board review.",
                     reason="stale_board_version",
