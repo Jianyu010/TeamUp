@@ -535,7 +535,7 @@ def test_an_interrupted_upgrade_reopens_with_complete_records(tmp_path):
         with open_room_store(socket_path) as store:
             saved = store.find_command(SCOPE, "send_message", *send_identity())
             assert saved is not None and saved.receipt is not None, "a receipt was lost in the upgrade"
-            assert saved.receipt == server.receipts[operation], "the receipt is not the one the Server gave"
+            assert saved.receipt == server.receipts[operation]["receipt"], "not the Server's receipt of that operation"
         copy_store = tmp_path / "copied.sock"
         copied = Path(str(copy_store) + ".rooms.sqlite3")
         copied.write_bytes(copy.read_bytes())
@@ -543,7 +543,7 @@ def test_an_interrupted_upgrade_reopens_with_complete_records(tmp_path):
         with open_room_store(copy_store) as store:
             again = store.find_command(SCOPE, "send_message", *send_identity())
             assert (again.receipt if again else None) == (saved.receipt if saved else None)
-            assert again is not None and again.receipt["operation_id"] == operation
+            assert again is not None and again.receipt == server.receipts[operation]["receipt"]
     asyncio.run(scenario())
 
 
@@ -645,10 +645,14 @@ def test_without_the_reason_a_conflict_on_the_repeat_stays_unknown(tmp_path):
             assert reason_of(command) == "board_changed"
             assert command.blocked and command.request is not None
             assert text_of(command) == PARAMS["text"], "the text was not kept"
+            assert command.rejection is None, "a rejection was written without proof"
+            server.deny = False
             acked = await client.execute(Binding(), "ack_board", {"room_id": ROOM, "version": server.version})
-            assert acked, "the freed slot did not admit the acknowledgement"
+            assert acked == {"version": server.version}, "the freed slot did not admit the acknowledgement"
             await client.retry_pending(Binding())
-            assert posts(server) == 2, "something was submitted without proof"
+            sends = [a for a in server.attempts if a["kind"] == "send_message"]
+            assert len(sends) == 2 and [a["kind"] for a in server.attempts].count("acknowledge_board") == 1
+            assert len(sends) == 2, "something was submitted without proof"
 
 
 
@@ -669,6 +673,56 @@ def test_another_conflict_authorizes_no_replacement(tmp_path):
 
 
     asyncio.run(scenario())
+def test_a_stale_board_answer_on_the_first_request_keeps_the_text_and_the_key(tmp_path):
+    """The Board changes and is acknowledged before the message's first request arrives, and the
+    Server answers conflict with exactly stale_board_version: a reviewable refusal, like
+    board_ack_required on a first request. The text stays, the slot is free, nothing is sent
+    again by itself, and after the Board review the same message goes out with the same key,
+    a new operation ID and the current Board version."""
+    async def scenario():
+        socket_path = tmp_path / "client.sock"
+        server = Server()
+        server.version += 1  # the member has already acknowledged this version
+        with open_room_store(socket_path) as store:
+            client = server.client(store)
+            server.deny, server.denial_code, server.denial_reason = True, "conflict", "stale_board_version"
+            with pytest.raises(ClientError) as heard:
+                await send(client, expected_board_version=1)  # the version captured before the change
+            assert heard.value.code == "conflict"
+            command = row(store)
+            assert state_of(command) == "refused"
+            assert text_of(command) == PARAMS["text"] and command.request is not None, "the text was deleted"
+            assert not command.blocked and command.rejection is not None
+            await client.retry_pending(Binding())
+            assert posts(server) == 1, "something was sent again by itself"
+            first_operation = server.attempts[0]["operation_id"]
+            server.deny = False
+            server.version += 1
+            delivered = await send(client, expected_board_version=server.version)
+            assert delivered == server.messages[0] and len(server.messages) == 1
+            assert posts(server) == 2 and server.attempts[1]["operation_id"] != first_operation
+            assert server.attempts[1]["parameters"]["client_message_id"] == PARAMS["client_message_id"]
+
+    asyncio.run(scenario())
+
+
+def test_a_plain_conflict_on_the_first_request_stays_refused_for_good(tmp_path):
+    """A conflict without exactly the reason, from any Server, stays refused for good."""
+    async def scenario():
+        socket_path = tmp_path / "client.sock"
+        server = Server()
+        with open_room_store(socket_path) as store:
+            client = server.client(store)
+            server.deny, server.denial_code, server.denial_reason = True, "conflict", None
+            with pytest.raises(ClientError) as heard:
+                await send(client)
+            assert heard.value.code == "conflict"
+            command = row(store)
+            assert state_of(command) == "refused" and command.request is None and command.blocked
+
+    asyncio.run(scenario())
+
+
 def test_a_message_in_flight_through_an_acknowledgement_conflicts_stale_once(tmp_path):
     """Original message still in flight through acknowledgement: the delayed old request
     conflicts as stale, and one message arrives after the resubmission."""
@@ -746,8 +800,11 @@ def test_after_an_uncertain_send_a_board_answer_keeps_the_text_and_frees_the_slo
             assert reason_of(command) == "board_changed"
             assert command.blocked and command.request is not None
             assert text_of(command) == PARAMS["text"], "a Board answer erased the text"
+            assert command.rejection is None, "a rejection was written without proof"
+            server.deny = False
             acked = await client.execute(Binding(), "ack_board", {"room_id": ROOM, "version": server.version})
-            assert acked, "the Board answer did not free the slot for the acknowledgement"
+            assert acked == {"version": server.version}, "the Board answer did not free the slot for the acknowledgement"
+            assert [a["kind"] for a in server.attempts] == ["send_message", "send_message", "acknowledge_board"]
 
 
 
@@ -771,7 +828,8 @@ def test_an_older_client_opens_a_recoverable_board_row_without_claiming_it(tmp_p
             assert not older.reconnect_queue(SCOPE, 10), "the older Client queued the refused draft"
     with open_room_store(socket_path) as store:
         command = row(store)
-        assert text_of(command) == PARAMS["text"] and state_of(command) == "refused"
+        assert text_of(command) == PARAMS["text"], "the draft did not survive"
+        assert state_of(command) == "unknown" and reason_of(command) == "board_changed", "a Board answer is recoverable, not refused"
         server.deny = False
         server.version += 1
         acked = asyncio.run(server.client(store).execute(Binding(), "ack_board", {"room_id": ROOM, "version": server.version}))

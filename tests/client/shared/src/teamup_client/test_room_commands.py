@@ -1229,7 +1229,7 @@ def test_explicit_request_id_can_start_a_new_membership_intent(tmp_path, method)
             assert db.execute(
                 "SELECT blocked, attempts, receipt FROM room_commands WHERE operation_id = ?",
                 (old["operation_id"],),
-            ).fetchone() == (1, 1, None)
+            ).fetchone() == (1, 2, None)  # the block counted as a try, as the contract says
 
     asyncio.run(scenario())
 

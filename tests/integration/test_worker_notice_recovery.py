@@ -740,7 +740,8 @@ def test_other_errors_do_not_use_up_a_try(lab, relay, then):  # noqa: F811
             relay.drop = None
             wait_until(lambda: notices(lab, task) == [key] or given_up(lab, task), 30)
             assert notices(lab, task) == [key] and given_up(lab, task) == []
-            relay.up()
+            if relay.listener is None:
+                relay.up()
             assert_next_answer(lab, task)
             assert relay.notices == 1
 
