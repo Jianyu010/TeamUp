@@ -487,7 +487,9 @@ database. A missing prior deployment is never silently initialized. A
 one-use first-setup marker is written only by `provision` on a fresh root,
 and is created readable and writable by its owner alone (mode 0600 on POSIX),
 whatever the system's default permissions are; provision never re-arms an
-existing root. `provision --for-migration` creates
+existing root. On Linux and macOS a folder from an earlier version can have a
+marker that others can read; `verify` refuses it until the owner runs
+`chmod 600 <root>/.teamup-first-setup`. `provision --for-migration` creates
 a fresh root without a marker for an explicit migration. Before creating a
 missing database, `serve` and `accounts create` consume the marker exclusively
 and durably; a missing database with no marker is refused. Only new empty
