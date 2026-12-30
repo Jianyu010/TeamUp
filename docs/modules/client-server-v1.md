@@ -82,6 +82,71 @@ The Server and the Client each close a connection that has carried no request fo
 
 Compatibility: nothing changes on the wire. A Client with this rule is safe against an older Server, which closes idle connections after 5 seconds. `tests/contract/test_idle_connection_limits.py` reads both values from the running code and fails when a margin is lost.
 
+### Cancelled calls and pool capacity ([#871](https://github.com/Jianyu010/TeamUp/issues/871))
+
+Cancelling a caller of the Client's upstream request pools never leaves an orphaned connection slot stuck in a pool. This holds across every request pool (`POOL_CONNECTIONS` = 32 per pool), over TCP, TLS, and forwarded Unix sockets, and on every operating system.
+
+- **Guarantee across both cancellation windows.** A pool slot returns to the pool's usable capacity immediately when a cancelled call unwinds, including when the caller is cancelled:
+  1. **While closing expired or Server-dropped idle connections** that the pool scheduled for removal at the start of the call (after a new connection was allocated for the call, before the call began using it).
+  2. **While waking from the connection queue** after another request closed or failed and the pool allocated and assigned a new connection to the queued caller, before the queued caller began using it.
+  3. **After opening a socket** before the request enters HTTP/1.1 transmission (any opened socket is also closed under cancellation shielding so no file descriptor leaks).
+- **No capacity decay or pool exhaustion.** Repeated cancellations of any combination of active, queued, and cleanup-triggering callers leave all `POOL_CONNECTIONS` slots usable without restarting the Client or waiting for an idle timeout.
+- **Send and cancellation semantics unchanged.** Reclaiming an orphaned connection never retries or duplicates any request. `not_sent` is still returned only when no request bytes could have been written (see [Native send failure classification](communication.md#native-send-failure-classification-417)), and a cancelled caller still observes cancellation.
+- **Compatibility.** Purely Client-side; nothing changes on the wire. Works identically with older and newer Servers.
+
+#### Simple use cases (part 1: cancelled calls)
+
+| # | Setup | Action | Expected outcome |
+| --- | --- | --- | --- |
+| 1.1 | Fresh request pool (`POOL_CONNECTIONS` = 32) against a local Server; one idle connection is closed by the Server (or passes `IDLE_REUSE_SECONDS`). | Start a request that triggers cleanup of the expired/closed idle connection, and cancel it while cleanup is running; repeat 32 times. | Zero stuck `CONNECTING` connections remain; all 32 concurrent requests reach the Server afterward, and follow-up `GET` and `POST` sends succeed instead of failing with `NoTurn` / `not_sent`. |
+| 1.2 | Pool holds 32 active requests at the Server and 32 queued callers waiting for a connection. | Cancel the 32 active callers; as the pool assigns new connections to the queued callers, cancel all 32 queued callers before they start sending. | Zero stuck connections remain; all 32 concurrent requests reach the Server afterward without waiting or restarting the Client. |
+| 1.3 | Pool has 32 active requests and 1 queued send (`POST /v1/rooms/{room_id}/messages`); the Server holds active responses. | Cancel 1 active request and 1 queued request, then submit a fresh send with a distinct request ID. | The cancelled requests are not sent twice, the freed slot serves the fresh send cleanly, and no leaked socket remains when the pool closes. |
+| 1.4 | Normal in-flight cancellation: 32 requests are waiting for Server responses with no queue and no expired cleanup. | Cancel all 32 requests. | All 32 connections close and are removed; 32 simultaneous requests succeed immediately afterward. |
+
+### Response correlation on kept connections ([#871](https://github.com/Jianyu010/TeamUp/issues/871), proposed)
+
+> **Status:** Proposed contract for part 2 of #871, kept independent from part 1 above so part 1 can proceed without waiting on the final choice here. The Lab lead chooses among the compared options below before implementation begins.
+
+If a Server or reverse proxy emits an unsolicited second HTTP/1.1 response on a kept connection (or desynchronizes responses across requests), the Client must never hand an answer that belongs to another request to the caller.
+
+#### Comparison of options
+
+| Criterion | Option 1: Echoed correlation header (`X-TeamUp-Exchange-Id`) — **Recommended** | Option 2: Client-side leftover-byte checks (`h11` + `is_readable` + Windows Proactor) | Option 3: Disable keep-alive (`max_keepalive_connections=0`) |
+| --- | --- | --- | --- |
+| **What it catches** | Coalesced second answers (`h11` buffer), delayed second answers while idle or before write, bytes arriving in flight *after* the request is written, and proxy-side upstream desyncs / swapped responses. | Coalesced (`h11` buffer) and delayed bytes already on the Client machine before `_WRITING`. **Misses** bytes arriving after `_WRITING` and **misses** proxy-side desyncs. | All Client-side kept-connection desyncs. **Misses** proxy-side desyncs on fresh Client connections. |
+| **Systems covered** | All OSes (macOS, Linux, Windows `ProactorEventLoop` and `SelectorEventLoop`), HTTP, HTTPS, Unix sockets, SSH forwarders, and proxies that forward custom `X-*` headers (including `deploy/Caddyfile`). | macOS/Linux (`SelectorEventLoop`) via `h11` + `is_readable`; Windows (`ProactorEventLoop`) also requires inspecting CPython `_ProactorSocketTransport._pending_data_length` and `anyio`/TLS buffers. | All OSes, HTTP and HTTPS. |
+| **Coupling to library internals** | **None.** Pure public HTTP headers in Server Gateway middleware and Client `_upstream.py`. | **High.** Reaches into private internals of three libraries (`httpcore` `_connection._h11_state`, `anyio` stream/transport, CPython Windows `_ProactorSocketTransport`). | None. |
+| **Normal-request cost** | ~50 bytes per request and response header; ~1–2 µs CPU; full connection reuse preserved. Throwaway loopback trial (200 sequential requests on Windows 11): HTTP 125.7 ms vs 140.4 ms baseline (1 conn), HTTPS 176.8 ms vs 170.8 ms baseline (1 conn). | Zero wire bytes; sub-microsecond in-memory checks; full connection reuse preserved. | **Prohibitive.** New TCP + TLS handshake per request and `TIME_WAIT` port exhaustion on Windows bursts. Same trial (200 requests): HTTP 313.1 ms (200 conns, 2.2x slower), HTTPS 993.2 ms (200 conns, 5.8x slower). |
+| **Older Server** | **Works unchanged.** Older Server ignores the header and omits it in responses; per-connection tracking accepts missing headers when that connection never echoed the header (no breakage; protection inactive until Server upgrades). | Works and protects against older Servers too (Client-only). | Works against older Servers. |
+| **Older Client** | **Works unchanged.** Older Client omits the request header; new Server emits no response header (wire-identical). | No Server change. | No Server change. |
+
+**Recommendation:** **Option 1 (`X-TeamUp-Exchange-Id`)**. It is the only option that enforces the goal ("an answer that does not belong to the request is never handed to the caller") across every OS (including native Windows `ProactorEventLoop`), every timing window (including post-write races and proxy-side desyncs), and without fragile coupling to three libraries' private internals or the Windows port-exhaustion penalty of disabling keep-alive.
+
+#### Proposed contract (Option 1)
+
+- **Request header (Client).** On every upstream HTTP attempt to `/v1/...` (including retries and `/v1/events`), the Client sends `X-TeamUp-Exchange-Id` containing a fresh, opaque per-attempt token generated from 16 random bytes encoded as 22-character unpadded base64url (matching `^[A-Za-z0-9_-]{1,64}$`). The token carries no credential, session ID, or user data and is never reused across requests or attempts.
+- **Response echo (Server Gateway).** In its request middleware covering all `/v1/...` routes (200, 4xx, 5xx, error handlers, personal Server, and SSE), the Server validates that the request has a single `X-TeamUp-Exchange-Id` header matching `^[A-Za-z0-9_-]{1,64}$`. When valid, the Server sets the exact same `X-TeamUp-Exchange-Id` header on the HTTP response. When absent, duplicated, or malformed, the Server omits `X-TeamUp-Exchange-Id` from the response and processes the request normally without rejecting it.
+- **Verification and failure handling (Client).** The Client tracks per connection whether the Server has previously echoed a valid `X-TeamUp-Exchange-Id` on that connection:
+  - **Match:** response has exactly one `X-TeamUp-Exchange-Id` header equal to the attempt's token. The Client records that this connection echoes `X-TeamUp-Exchange-Id` and accepts the response normally.
+  - **Older Server / stripped header:** response has no `X-TeamUp-Exchange-Id` header and this connection has never echoed one. The Client accepts the response normally.
+  - **Mismatch:** response carries a different `X-TeamUp-Exchange-Id`, carries more than one `X-TeamUp-Exchange-Id` header, or omits `X-TeamUp-Exchange-Id` on a connection that previously echoed it. The Client discards the response without handing its status or body to the caller, closes the connection immediately (never returning it to `IDLE`), and reports:
+    - `outcome_unknown` for message sends and room commands (`POST /v1/rooms/{room_id}/messages`, `POST /v1/dms/{dm_id}/messages`, `POST /v1/room-commands`) — never `not_sent`, and never resent automatically;
+    - `unavailable` for other state-changing requests (`POST`, `PUT`, `PATCH`, `DELETE` outside send paths) — never resent automatically;
+    - for `GET` reads, the existing single retry runs on a fresh connection and reports `unavailable` if it fails again;
+    - `unavailable` for `/v1/events`.
+- **Compatibility and rollbacks.** Older Clients omit the request header and receive no response header. Older Servers omit the response header and keep working with newer Clients. Because support is tracked per connection, rolling a Server back to an older version (which closes old connections on restart) continues working without restarting the Client.
+
+#### Simple use cases (part 2: response correlation, proposed Option 1)
+
+| # | Setup | Action | Expected outcome |
+| --- | --- | --- | --- |
+| 2.1 | New Server echoes `X-TeamUp-Exchange-Id` on `/v1/...` (200 and 4xx/5xx error responses). | Client sends a normal `GET` and `POST` sequence on a kept connection over HTTP and HTTPS. | Every request sends a distinct `X-TeamUp-Exchange-Id`, receives the matching header, reuses the connection, and returns the normal response. |
+| 2.2 | Local test Server sends two HTTP/1.1 responses for Request 1 (coalesced in one write, echoing Request 1's ID on both) on a kept connection (HTTP and HTTPS). | Client sends Request 1 (`GET /first`), then Request 2 as a send (`POST /v1/rooms/{room_id}/messages`), then Request 3 (`GET /third`). | Request 1 succeeds; Request 2 never receives the unasked answer, closes the poisoned connection, is not resent, and fails with `outcome_unknown` (never `not_sent`); Request 3 opens a fresh connection and gets its own answer. |
+| 2.3 | Same kept connection on native Windows `ProactorEventLoop` (and `SelectorEventLoop`): Server sends the unsolicited second answer *after* Request 1 finishes while the connection is `IDLE` (HTTP and HTTPS). | Client sends Request 2 (`POST` send, and in a second case `GET`). | `POST` send discards the wrong answer, closes the connection, and fails with `outcome_unknown` (not resent); `GET` discards the wrong answer, closes the connection, retries once on a fresh connection, and gets its own answer. |
+| 2.4 | Connection already received a valid `X-TeamUp-Exchange-Id` echo on Request 1; proxy injects an unsolicited response with *no* `X-TeamUp-Exchange-Id` header (or duplicate headers) for Request 2. | Client sends Request 2 (`POST` send). | Treated as a mismatch: response is discarded, connection is closed, and send fails with `outcome_unknown`. |
+| 2.5 | Older Server (never sends `X-TeamUp-Exchange-Id` on any response). | Client sends multiple `GET` and `POST` requests on a kept connection. | All requests succeed normally on the reused connection with no error. |
+| 2.6 | Older Client (omits `X-TeamUp-Exchange-Id`) or malformed header (whitespace, non-ASCII, > 64 chars, or duplicate request headers) against new Server. | Request is sent to the Server Gateway. | Server processes the request normally and omits `X-TeamUp-Exchange-Id` from the response (never reflects malformed input). |
+
 ### Build version ([#54](https://github.com/Jianyu010/TeamUp/issues/54))
 
 The Server Gateway provides `GET /v1/version`. It returns HTTP 200, `Cache-Control: no-store`, and `{"version":"X.Y.Z"}`. Development versions follow the [build version rules](../ci/contract.md#versioning). The version comes from the installed package of the running Server. If the build version is unavailable, `version` is null.
