@@ -90,6 +90,11 @@ The Client authorizes and dispatches notices through the driver for the selected
 
 - Every driver submits through `driver(address, token, text)`. It returns `True` for a handoff, `False` for a definitive failure, or `None` when the effect is unknown. A handoff and even an observed turn leave mention handling open until the member completes the event or sends the corresponding reply.
 - A tracked queue driver also submits with a stable marker and observes or retracts the exact external input. The core preserves the single-item gate while a tracked outcome is unresolved.
+- Optional `inspect_queue(address)` reads the entire queue without changing, removing, resuming or submitting anything. Only a complete read returns `empty` (no items) or `pending` (one or more). Return `unknown` for a missing or unsupported method, an unroutable chat, malformed data, a failed or partial read (even after seeing items), or reaching either limit of 5 seconds total or 1,024 items. The Client maps `unknown` to `queue_unknown` and refuses release. Only a fresh `empty` result under the dispatch lock permits release. Existing `untracked_queue_empty` callers and behavior stay unchanged.
+- Optional `inspect_turn(address, marker, submission_id)` is a read-only check for owner release. Never resume, change, remove or submit work. Read full turns newest first, matching the user input by its exact TeamUp client ID. A queue receipt alone cannot identify a turn. Leave ordinary observation and settlement unchanged.
+  - Return `active` if any observed turn is in progress, including unrelated work. Otherwise return `ended` for a matching completed or failed turn, or `interrupted` for a matching interrupted turn. The owner must still check all copies of the chat.
+  - Return `not_found` after a successful read without a match. Limit the read to 5 seconds total and 1,024 turns. Once the newest page is complete, reaching either limit further back without a match also gives `not_found`. This relies on newest-first ordering and one active turn per session. If either assumption fails, return `unknown`.
+  - Return `unknown` for an unsupported or missing method, an unreadable or incomplete newest page, a read error, malformed data or an unknown turn state. Only `ended`, `interrupted` and `not_found` permit release, subject to every other check. Check under the dispatch lock at review and again on confirmation before completing any mentions.
 - The Client always emits a local displacement status. A queue driver can also deliver the status to the displaced session by implementing `submit_notice` with a non-resuming transport.
 - A driver with batch support can add and inspect a tracked batch. An adapter can advertise batch-add capability and provide optional in-place update. At the last preflight before an add or update, it calls the core's synchronous permission and journal callback. If the callback declines, the adapter makes no external write. Batch observation returns the captured text digest and submission ID when available. A completed turn can also report a digest with a harness-added final line feed removed. Missing or uncertain evidence leaves the record in place.
 - The core selects, groups, renders, and budgets the eligible mention prefix. It decides when a confirmed prefix can grow, checks room and sender permission, reserves events with the Server, and reconciles persisted manifests. Every mention keeps its own event and reply key. A driver without batch support receives the existing single-notice prompt.
@@ -267,7 +272,7 @@ submission receipt once the event is handled and an independent routed queue rea
 item. This also applies if the receipt was lost. A nonempty queue or an unhandled event keeps
 the gate occupied. The Client only retracts a queue item with an exact TeamUp receipt or marker.
 
-Before Codex submission, reserve the event or batch under the current Server binding epoch and persist local intent. All ordinary automatic Codex wakes share a one-item gate. Use the configured binary's experimental app-server queue when supported. Retain `queuedSubmission.id` and a client-supplied message ID unique to the Server profile, member, epoch and submission. The room reply key remains `wake-<event_id>` across every attempt. Page the queue or turn items as needed, match the user input's exact `clientId`, and use `itemsView: "full"` for turn evidence. With the bundled Codex 0.171.0-alpha.13.2 and a disposable local model, a separate app-server reported an active turn as interrupted while its owner reported it in progress. Both observed completion after the model finished. Missing, ambiguous, interrupted, and unrelated observations leave the gate occupied until reconciliation, subject to the narrow read-control rule below. A matching persisted successful turn frees the slot. Submission, turn settlement and reading notices each leave handling open until an explicit acknowledgment or a matching room reply.
+Before Codex submission, reserve the event or batch under the current Server binding epoch and persist local intent. All ordinary automatic Codex wakes share a one-item gate. Use the configured binary's experimental app-server queue when supported. Retain `queuedSubmission.id` and a client-supplied message ID unique to the Server profile, member, epoch and submission. The room reply key remains `wake-<event_id>` across every attempt. Page the queue or turn items as needed, match the user input's exact `clientId`, and use `itemsView: "full"` for turn evidence. With the bundled Codex 0.171.0-alpha.13.2 and a disposable local model, a separate app-server reported an active turn as interrupted while its owner reported it in progress. Both observed completion after the model finished. Missing, ambiguous, interrupted, and unrelated observations leave the gate occupied until reconciliation, subject to the control rule and proposed batch exception below. A matching persisted successful turn frees the slot. Submission, turn settlement and reading notices each leave handling open until an explicit acknowledgment or a matching room reply.
 
 For a tracked room control only, the Codex driver can report
 `interrupted_control` when the exact client ID and single plain-text digest match
@@ -283,6 +288,122 @@ applies during retraction or to CLI fallback, batches, DMs or mentions. A timeou
 a restart alone cannot settle a slot. The ordinary dispatch lock and conditional
 slot transition protect against concurrent reconciliation. Other notices and
 message handling are unchanged.
+
+**Proposed owner release for interrupted Codex mention batches (#951)**
+
+In a disposable chat on macOS with Codex CLI `0.180.0-alpha.5.1`, a separate
+app-server reported `notLoaded` and `interrupted` both while the owner ran a
+turn and after its process exited. Neither that observation, a later completed
+turn, an empty queue, a timer nor a restart proves the turn ended. Automatic
+release would require a reliable signal and a separate contract.
+
+**Review the batch.** The Client setting **Allow owner release of interrupted
+Codex mentions** defaults to off. When enabled, only the authenticated human
+owner can use **Release chat without resending** in local Workspace.
+Limit this action to a blocked tracked Codex room mention batch under
+the current binding. A single tracked room mention counts as a batch of one for
+this procedure. Never expose release to an Agent, MCP or a Driver. Never resume,
+interrupt or submit work to probe the thread.
+
+**Before moving a member**, warn the owner if the chat has a blocked slot.
+Explain that moving may leave the old chat blocked and offer release first when
+eligible. After a move, Workspace explains that the old chat may stay blocked
+and advises using the current chat and contacting support. This version cannot
+release a previous binding's slot. Even the same member's receipts confer no
+authority to finish an earlier epoch's reservation.
+
+Verify these three cases in isolation.
+
+- Move from A to B and back to A. The new epoch cannot release A's old slot.
+- Bind a different member to A. Show only a generic block. Never reveal
+  the former member's details or read or complete their mentions.
+- Move after partial completion. Preserve confirmed receipts, invalidate
+  the open confirmation and leave the old slot fenced. Only unhandled
+  mentions remain eligible for normal successor recovery.
+
+**Check the queue.** If any item remains, Workspace shows that Codex still has
+queued work and disables release. Ask the owner to inspect the original chat in
+Codex. Wait for intended work to finish or manually remove only a queued item
+the owner recognizes and wants to cancel. If unsure, leave it alone and contact
+support. The Client never retracts an item through this action. An unreadable or
+incomplete queue also blocks release. After the queue clears, refresh the
+review. Removal alone proves no handling.
+
+Show the chat and all mentions that might have been in the old input. Take the
+union of the batch's confirmed, earlier and possibly written candidate manifests
+if the exact revision is uncertain. Refuse release if the set cannot be bounded.
+Verify readability and query each event's existing `GET
+/inbox/{event_id}/completion` as the bound member. Show room message links,
+distinguish handled events and list every outstanding mention individually.
+Missing access or an unknown receipt blocks release. Keep later mentions outside
+this set pending in their original order.
+
+**Confirm responsibility.** Ask the owner to check all copies of the chat and
+confirm no turn is running. If any listed mention is outstanding, also require
+explicit confirmation of “I'll deal with these myself”. Explain that this marks
+those mentions handled for the member on every device, without replying or
+resending them. Their text remains in the room under normal retention and access
+rules. Keep the links available to the owner. Cancellation before confirmation
+changes nothing. The Client relies on the owner's judgment about running work.
+
+**Complete before releasing.** Bind a fresh, single-use confirmation to the
+owner, member scope, binding epoch, lease, thread, displayed handling state and
+exact slot (batch number, revision and manifests, or event ID and attempt for a
+single dispatch). Expiry, restart or a change to the slot, listed mentions,
+their handling state, binding or completion authority invalidates confirmation
+unless the only changes are expected receipts from this release.
+A later mention outside the slot does not invalidate it. That mention stays
+pending for delivery after release under the usual eligibility checks.
+
+Under the dispatch lock, check the snapshot, current binding, room access, independent
+authority to complete each mention and a fresh fully paged empty queue. Release
+delivers nothing and remains available when wake permission is withdrawn. It
+neither restores nor bypasses wake permission. Loss of completion authority
+still blocks release. Refuse release if a turn is active, a local write to the
+slot is open or its result unknown, the queue is nonempty or cannot be read
+fully, the mention set cannot be bounded, or completion authority cannot be
+verified. An interrupted slot with a bounded set is eligible when these
+checks pass even if the exact input revision is unknown. The same applies to a
+turn that has ended with an input that matches no saved manifest.
+
+Recheck authority before each write and repeat the checks before
+releasing, allowing only the expected receipt changes. Journal the decision
+locally before the first write. Record time, owner, binding, revision or
+attempt, event references and outcomes without prompt text or secrets.
+
+For each outstanding event use the same bound-member completion path as
+`complete_event_ids` (`POST /inbox/{event_id}/complete`). Validate each returned
+event ID and persist its local handling receipt. Reconcile already handled
+events into the same projection. A failure, lost response or changed authority
+keeps the slot occupied. Earlier completions stand. Only the owner can retry.
+Refresh the list and require fresh confirmation for the remaining work. Never
+infer handling from a read, a turn status or a batch finish.
+
+After verifying every Server receipt and local projection, conditionally record
+the release against the unchanged slot using existing retryable cleanup.
+The original submission path determines settlement. Even for one mention,
+finish a batch at its reserved revision if submitted as a batch, or settle
+the original attempt if submitted individually. The owner follows the same
+procedure in both cases. Settlement only releases the reservation.
+Never claim that Codex saw the input. A competing reconciler
+must reread the slot. Before the local commit a restart requires a fresh review.
+After commit resume cleanup only, without resending. Never finish a former
+binding's batch as its successor. Recheck current wake permission, room and
+sender restrictions and handling before every new wake. A second interruption
+requires the full procedure again, including fresh owner confirmation.
+
+For example, if A was answered and B is outstanding, C waits until the owner
+takes responsibility for B and its completion is confirmed.
+
+**Compatibility.** No new Server operation, dispatch phase or downgrade lock is
+required. Completed events are absent from unprocessed recovery and both single
+and batch reservations reject them. Older Clients must be able to open the
+store and ignore the new local release record without error. Those using
+the existing routes can finish cleanup without replaying completed events.
+Disabling the option removes the release action but keeps diagnostics, receipts
+and audit history.
+Unresolved slots remain fenced. See [wake delivery
+progress](mcp-client-v1.md#wake-delivery-progress-402).
 
 When the experimental interface is unsupported, use the same binary's `codex queue` once. Use `--resume` only when that CLI supports it. Reserve the slot across uncertain results and restarts. A rebind retracts only the specific TeamUp item if it is still queued. A successor verifies the Server epoch, wake toggle, device permissions, and target lease and recovers unprocessed mentions before dispatch. An ambiguous event from the former session carries a banner with its original `wake-<event_id>` key. No probe or resume step may enqueue a second copy.
 
@@ -306,7 +427,7 @@ Client restarts. After 60 seconds without confirmed progress, the Client Workspa
 submission clears the timer. The status provides local visibility and has no effect on
 wake permissions, Server presence, or dispatch.
 
-For [binding status](mcp-client-v1.md#wake-delivery-progress-402) and Workspace the delivery manager reads only the current Codex lease’s dispatch key. A different scope or binding epoch is idle for this binding. Terminal cleanup phases (`submitted`, `waiting`, `failed`) also report idle. All reads leave the recovery fence intact. Pending `reserving`, `submitting`, `unknown` and unresolved slots are ambiguous. Otherwise a queued or in-flight slot reports its recorded phase. These rules also cover batches. Only a persisted unresolved timestamp starts the warning and fallback windows. Reopening the Client does not renew them. Matching observed progress clears the warning through normal reconciliation. Projection neither initiates recovery nor changes wake policy, reachability, event handling or storage.
+For [binding status](mcp-client-v1.md#wake-delivery-progress-402) and Workspace the delivery manager reads only the current Codex lease’s dispatch key. An occupied slot on that physical thread remains visible across binding changes without identifying the former binding. Terminal cleanup phases (`submitted`, `waiting`, `failed`) also report idle. All reads leave the recovery fence intact. Pending `reserving`, `submitting`, `unknown` and unresolved slots are ambiguous. Otherwise a queued or in-flight slot reports its recorded phase. These rules also cover batches. Only a persisted unresolved timestamp starts the warning and fallback windows. Reopening the Client does not renew them. Matching observed progress clears the warning through normal reconciliation. Projection neither initiates recovery nor changes wake policy, reachability, event handling or storage.
 
 ### Wake recovery verification
 

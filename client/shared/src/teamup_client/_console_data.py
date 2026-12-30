@@ -28,7 +28,9 @@ from ._room_sync import (
 from ._upstream import Request, unavailable
 from .ipc import ClientError
 
-expected_actor = ContextVar("console_expected_actor", default=None)
+expected_actor: ContextVar[tuple[str, str, int | None, str | None] | None] = ContextVar(
+    "console_expected_actor", default=None
+)
 
 
 def require_expected_actor(session_id, session):
@@ -359,6 +361,14 @@ class SessionLifecycle(Protocol):
 
     async def console_access(self, *, private: bool = False) -> dict: ...
 
+    async def console_codex_owner_release(self, enabled: bool | None = None) -> dict: ...
+
+    async def console_release_review(self, session_id: str) -> dict: ...
+
+    async def console_release_chat(
+        self, session_id: str, token: str, no_turn_running: bool, responsibility: bool
+    ) -> dict: ...
+
     async def console_wake_settings(self, enabled: bool | None = None) -> dict: ...
 
     def console_retired_sessions(self) -> list[dict]: ...
@@ -534,6 +544,34 @@ class ConsoleReader:
         if self._lifecycle is None:
             return {"state": "unavailable"}
         return await self._lifecycle.console_admin_session()
+
+    async def codex_owner_release(self, enabled: bool | None = None) -> dict:
+        if self._lifecycle is None:
+            return {"state": "unavailable"}
+        return await self._lifecycle.console_codex_owner_release(enabled)
+
+    async def codex_release(
+        self, identity: str, expected_member: str, confirmation: dict | None = None
+    ) -> dict:
+        if self._lifecycle is None:
+            return {"state": "unavailable"}
+        session = self._current(identity)
+        if session is None or session.member_id != expected_member:
+            return {"state": "member_identity_changed"}
+        guard = expected_actor.set((identity, expected_member, session.revision, session.token))
+        try:
+            if confirmation is None:
+                result = await self._lifecycle.console_release_review(identity)
+            else:
+                result = await self._lifecycle.console_release_chat(identity, **confirmation)
+            self._current(identity)
+            return result
+        except ClientError as exc:
+            if exc.code in ("forbidden", "member_identity_changed", "unauthorized"):
+                return {"state": exc.code}
+            raise
+        finally:
+            expected_actor.reset(guard)
 
     async def wake_settings(self, enabled: bool | None = None) -> dict:
         if self._lifecycle is None:
@@ -1234,13 +1272,19 @@ class ConsoleReader:
             workspace["capability_notice"] = warning
         if self._wake_unconfirmed is None:
             return workspace
-        sessions = [
-            {**session, "wake_unconfirmed": True}
-            if session["state"] == "ready" and session["harness"] == "codex"
-            and self._wake_unconfirmed(session["id"])
-            else session
-            for session in workspace["sessions"]
-        ]
+        diagnose = getattr(self._lifecycle, "console_wake_diagnosis", None)
+        earlier = getattr(self._lifecycle, "console_earlier_chat_blocked", None)
+        sessions = []
+        for session in workspace["sessions"]:
+            if session["state"] == "ready" and earlier and earlier(session["id"]):
+                session = {**session, "earlier_chat_blocked": True}
+            if session["state"] == "ready" and session["harness"] == "codex":
+                session = dict(session)
+                if self._wake_unconfirmed(session["id"]):
+                    session["wake_unconfirmed"] = True
+                if diagnose and (diagnosis := diagnose(session["id"])):
+                    session["wake_delivery"] = diagnosis
+            sessions.append(session)
         return {**workspace, "sessions": sessions}
 
     async def live_workspace(self, *, directory_deadline: float | None = None) -> dict:

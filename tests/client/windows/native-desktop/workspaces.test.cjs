@@ -108,6 +108,23 @@ test('untrusted origins and unknown API paths cannot invoke the owner-side route
   assert.equal(calls.length,0);
 });
 
+test('the owner release routes are refused in the native Windows app in this version',async()=>{
+  // #951: no allowlist entry, so neither reading nor writing the setting nor the two session
+  // routes reaches a profile's Client; the Workspace shows no setting and no button there.
+  const {handler,calls}=setup();
+  const expected='expected_member=01234567-89ab-4cde-8123-456789abcdef';
+  const routes=[
+    ['/api/codex-owner-release','GET',undefined],
+    ['/api/codex-owner-release','POST',JSON.stringify({enabled:true})],
+    [`/api/sessions/release-review?session=local&${expected}`,'POST','{}'],
+    [`/api/sessions/release-chat?session=local&${expected}`,'POST',JSON.stringify({token:'e'.repeat(64),no_turn_running:true,responsibility:true})],
+  ];
+  for(const [path,method,body] of routes){
+    assert.equal((await handler(request(path,method,body))).status,404,path);
+  }
+  assert.equal(calls.length,0);
+});
+
 test('an all-source outage retains the unpublished route but cannot dispatch it',async()=>{
   const {workspaces,handler,failures,snapshots,calls}=setup();
   const first=await workspaces.workspace();

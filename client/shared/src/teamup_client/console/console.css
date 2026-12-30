@@ -627,7 +627,7 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
 }
 :root:is([data-connection="connecting"], [data-connection="updating"]) :is(
   #team-nav, #open-room-archive, #open-room-share, #open-hidden-room, #retired-sessions, #focus-tab, #archive-room,
-  #wake-settings, #board-publish, #board-edit, .task-actions, .task-expanded label
+  #wake-settings, #release-option, .review-wake, #board-publish, #board-edit, .task-actions, .task-expanded label
 ) { display: none; }
 #task-lanes[data-stale] :is(.task-actions, .task-expanded label) { display: none; }
 
@@ -906,3 +906,28 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
   .settings-layout aside { border-right: 0; border-bottom: 1px solid var(--edge); }
   .adapter-fields { grid-template-columns: 1fr; }
 }
+
+#sessions .node .wake-guidance {
+  display: block; white-space: normal; overflow-wrap: anywhere; line-height: 1.45;
+  margin-top: 5px; font-size: 12px;
+}
+
+#release-option { font-size: 13px; }
+.review-wake, #release-refresh { color: var(--accent); border-color: var(--edge); }
+.review-wake { align-self: start; margin-bottom: 8px; }
+#release-review { width: min(510px, calc(100vw - 24px)); padding: 22px; }
+#release-title { font-size: 19px; }
+#release-chat-name { color: var(--accent); overflow-wrap: anywhere; }
+#release-status { margin-block: 14px; }
+#release-mentions { margin: 0; padding: 0; max-height: 30vh; overflow: auto; }
+#release-mentions li {
+  display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 8px;
+  padding: 8px 0; border-top: 1px solid var(--edge); font-size: 13px;
+}
+#release-mentions button { text-decoration: underline; color: var(--accent); text-align: left; overflow-wrap: anywhere; }
+#release-mentions p { grid-column: 1 / -1; white-space: pre-wrap; overflow-wrap: anywhere; padding: 8px; background: var(--shell); }
+#release-mentions .outstanding { color: #ebc487; }
+#release-checks { border-top: 1px solid var(--edge); padding-block: 6px; }
+#release-checks label { margin-top: 10px; align-items: start; }
+#release-checks p { margin-left: 27px; }
+#release-confirm:disabled { opacity: .5; cursor: default; }

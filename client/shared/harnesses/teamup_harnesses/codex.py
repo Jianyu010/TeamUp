@@ -492,6 +492,104 @@ class CodexDriver:
             address, marker, submission_id, retract=retract, batch=True
         )
 
+    async def inspect_queue(self, address):
+        """Read every page, including pages after the first item, without resuming."""
+        if not self.queue_tracking or not self._command or not is_uuid(address):
+            return "unknown"
+        deadline = asyncio.get_running_loop().time() + CODEX_RPC_TIMEOUT
+        count = 0
+        try:
+            async with asyncio.timeout_at(deadline):
+                home = await self._home_for(address)
+                async with _codex_rpc(self._command, home=home) as request:
+                    async for item in _codex_items(request, "thread/queue/list", address, limit=32):
+                        count += 1
+                        if count >= 1024 or not isinstance(item.get("id"), str) or not item["id"]:
+                            return "unknown"
+        except (_UnsupportedCodexRpc, _CodexRpcError, OSError, ValueError, TypeError, RuntimeError, AttributeError):
+            return "unknown"
+        if asyncio.get_running_loop().time() >= deadline:
+            return "unknown"
+        return "pending" if count else "empty"
+
+    async def inspect_turn(self, address, marker, submission_id):
+        """Inspect full turns for release. Only the client ID survives queue consumption."""
+        if not self.queue_tracking or not self._command or not is_uuid(address) or not marker:
+            return "unknown"
+        loop = asyncio.get_running_loop()
+        # Leave room for observer shutdown before the Client's five-second limit.
+        deadline = loop.time() + CODEX_RPC_TIMEOUT * 0.99
+        budget = asyncio.timeout_at(deadline)
+        client_id = f"teamup-wake-{marker}"
+        seen: set[str] = set()
+        remaining = 1024
+        previous_start = None
+        reading_history = False
+        try:
+            async with budget:
+                home = await self._home_for(address)
+                async with _codex_rpc(self._command, home=home) as request:
+                    query = {"threadId": address, "sortDirection": "desc", "itemsView": "full"}
+                    while remaining:
+                        reading_history = bool(seen)
+                        page = await request("thread/turns/list", {**query, "limit": min(8, remaining)})
+                        reading_history = False
+                        if loop.time() >= deadline:
+                            return "not_found" if seen else "unknown"
+                        turns = _page_items(page)
+                        cursor = page.get("nextCursor")
+                        if cursor is not None and (
+                            not turns or not isinstance(cursor, str) or not cursor or cursor in seen
+                        ):
+                            return "unknown"
+                        if len(turns) > remaining:
+                            return "unknown"
+                        if any(turn.get("status") == "inProgress" for turn in turns):
+                            return "active"
+                        match = None
+                        dated = 0
+                        for turn in turns:
+                            # Codex timestamps have second precision. Compare known
+                            # starts across nulls and page boundaries, allowing ties.
+                            start = turn.get("startedAt")
+                            if type(start) is int:
+                                if previous_start is not None and start > previous_start:
+                                    return "unknown"
+                                previous_start = start
+                                dated += 1
+                            status = turn.get("status")
+                            if status not in ("completed", "failed", "interrupted"):
+                                return "unknown"
+                            items = turn.get("items")
+                            if turn.get("itemsView") != "full" or not isinstance(items, list):
+                                return "unknown"
+                            for item in items:
+                                if not isinstance(item, dict) or not isinstance(item.get("type"), str):
+                                    return "unknown"
+                                if item["type"] == "userMessage":
+                                    identifier = item.get("clientId")
+                                    if identifier is not None and not isinstance(identifier, str):
+                                        return "unknown"
+                                    if identifier == client_id and match is None:
+                                        match = "interrupted" if status == "interrupted" else "ended"
+                        if not seen and cursor is not None and dated < 2:
+                            return "unknown"
+                        remaining -= len(turns)
+                        if loop.time() >= deadline:
+                            return "not_found" if seen else "unknown"
+                        if match or cursor is None or not remaining:
+                            return match or "not_found"
+                        # A complete newest page rules out visible activity in this
+                        # session. Only the history search may time out from here.
+                        seen.add(cursor)
+                        query["cursor"] = cursor
+        except TimeoutError:
+            return "not_found" if reading_history and budget.expired() else "unknown"
+        except (_UnsupportedCodexRpc, _CodexRpcError, OSError, ValueError, TypeError,
+                RuntimeError, AttributeError):
+            return "unknown"
+        return "unknown"
+
     async def untracked_queue_empty(self, address):
         """Check a handled slot without a receipt independently of turn history."""
         if not self._homes or not self.queue_tracking or not is_uuid(address):
