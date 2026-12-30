@@ -24,7 +24,7 @@ A member has one kind. The Server fixes it once: at creation, or later by the ow
 
 **A session that already has a member.** The answer depends on whether the call names a kind.
 
-- **With an explicit `origin`** (`normal` or `worker`): the same kind with the same member token gives the same profile back; nothing is written, and the stored point stays where it was. Any other kind, including `unknown`, is `409 conflict`. A reconnect never promotes a member whose record is `unknown`.
+- **With an explicit `origin`** (`normal` or `worker`): the same kind with the same member token gives the same profile back; nothing is written, and the stored point stays where it was. The same kind with a different member token is `409 conflict` as well; nothing is mutated and no token is replaced. Any other kind, including `unknown`, is `409 conflict`. A reconnect never promotes a member whose record is `unknown`.
 - **Without `origin`** (today's enrollment): the profile comes back as it does today, and the kind is not touched. A member whose record is `unknown` stays `unknown`.
 
 **The owner's one-time call.** `record_member_origin` gives a member whose kind is `unknown` its kind. It is the one exception to "at creation", and it is narrow.
@@ -50,7 +50,7 @@ A member has one kind. The Server fixes it once: at creation, or later by the ow
 - **A new Client with an older Server:** the member profile comes back without `origin`. The member is `unknown`, the answer stays no, and the one-time routes are not used. After the Server's upgrade these members are still `unknown`, until the owner's one-time call.
 - **An older Client with a newer Server:** only members that this Client creates are `unknown`. Existing `normal` members keep their kind, also when an older Client reconnects them.
 
-**Nobody reads the record through an interface.** It is not part of a message, an event, a history row, a member list, a binding status or a room roster, so another account learns nothing it could not learn today. The Server uses it only for its own answers.
+**Nobody reads the record through an interface, with one exception.** It is not part of a message, an event, a history row, a member list, a binding status or a room roster, so another account learns nothing it could not learn today; the profiles that members and rooms share stay as they are. The one exception is the answer to the owner's own calls with an account session made for enrolling: the member profile of a provisioning call and the one-time call's answer carry `origin`.
 
 **No hints for other accounts.** On the one-time call the Server authenticates the account first: `401 unauthorized` without a valid enrollment session. Then it looks the member up among the account's own members: a member of another account and one that does not exist get the same `404 not_found`, before anything else is checked. Only then does it check whether the member is retired (`409 member_retired`), whether the kind is still `unknown` (`409 conflict`) and the form of the body (`422 invalid_request`).
 
@@ -78,6 +78,7 @@ A member has one kind. The Server fixes it once: at creation, or later by the ow
 | A member's token, a console session or a static key tries to create a member with a kind, or to record one | `401 unauthorized` |
 | A member enrolled with a static key | the record stays `unknown` |
 | The same session is enrolled again with the same kind and token | the same profile comes back; nothing is written, and the stored point stays |
+| The same session is enrolled again with the same kind and a different token | `409 conflict`; nothing is mutated and no token is replaced |
 | The same session is enrolled again with an explicit kind that differs, or with an explicit kind while its record is `unknown` | `409 conflict` |
 | The same session is enrolled again without an origin | the profile comes back as today; the kind is not touched |
 | The same session takes over its binding, or is displaced and replaced | the kind is unchanged |
