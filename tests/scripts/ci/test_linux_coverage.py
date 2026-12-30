@@ -65,7 +65,8 @@ def test_the_coverage_job_waits_for_every_job_that_measures_coverage():
         assert f"COVERAGE_FILE: results/{name}.coverage\n" in job
         assert f"name: coverage-{name}\n          path: results/{name}.coverage\n" in job
         assert "--cov --cov-report= --cov-fail-under=0\n" in job
-        assert "\n    timeout-minutes: 15\n" in job
+        # Server: 20 minutes since a run was cancelled at 15 with every test passed (#827).
+        assert f"\n    timeout-minutes: {20 if name == 'linux-ut-server' else 15}\n" in job
     (needs,) = re.findall(r"\n    needs: \[(.+)\]\n", jobs["linux-coverage"])
     assert set(needs.split(", ")) == measuring
 
