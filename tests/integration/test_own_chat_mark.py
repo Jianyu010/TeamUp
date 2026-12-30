@@ -12,13 +12,13 @@ import asyncio
 import contextlib
 import json
 import os
+import socket
 import socketserver
 import sqlite3
 import subprocess
 import sys
 import time
 from contextlib import asynccontextmanager, closing, contextmanager
-from socket import AF_UNIX, SOCK_STREAM, socket
 from threading import Event, Thread
 from uuid import uuid4
 
@@ -663,7 +663,7 @@ class _Tap(socketserver.StreamRequestHandler):
             if answer is not None:
                 self.wfile.write(json.dumps(answer).encode() + b"\n")
                 return
-            with closing(socket(AF_UNIX, SOCK_STREAM)) as behind:
+            with closing(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)) as behind:
                 behind.settimeout(60)
                 behind.connect(self.server.behind)
                 behind.sendall(line)
