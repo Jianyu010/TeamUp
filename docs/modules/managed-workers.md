@@ -494,7 +494,8 @@ and the tests come from it.
 | Sent, outcome unknown | the same, with `attempts ≥ 1`, no receipt and no rejection | repeats the same request under the same key, after both checks; a local `conflict` sends nothing | the same | the same | the answer once, whenever an attempt lands; nothing more after the receipt | a used place in state `starting`; after seven days, "delivery could not be confirmed" | no, until a receipt, a rejection or the expiry cleanup |
 | Confirmed, journal not settled | the turn record with the confirmation; the command's text may be gone and its receipt cleaned up | nothing: after a receipt nothing is ever repeated | nothing | settles the turn locally: zero sends, no notice | nothing more; the lead already has the answer | a used place in state `active`, then `settled` | yes, from the receipt on; the settlement is local |
 | Settled | the turn record as settled; no text | nothing | nothing | nothing | nothing more | the used place as settled | yes |
-| Given up for certain | the turn record with the reason; the text deleted | nothing | nothing | nothing | one message that the answer existed and couldn't be delivered, under its own key, deduplicated, and only with current authorization; nothing if it cannot be sent | the reason in the status | yes, after the release |
+| Given up for certain | the turn record with the reason; the text deleted | nothing | nothing | nothing | one message that the answer existed and couldn't be delivered, but only when the Server refused the answer for good; under its own key, deduplicated, and only with current authorization | the reason in the status | yes, after the release |
+| Withdrawn | the turn record with the reason; the text deleted | nothing | nothing | nothing | nothing: the right to speak in that room is gone, or the answer is outdated | the withdrawn answer with its reason, without the text | yes, after the release |
 | Expired after seven days | the turn record as expired, the text deleted, and what is known about the delivery | nothing is sent any more | nothing is sent any more | nothing is sent; the first start past the expiry cleans up before any reconnect dispatch | nothing; an unknown outcome never claims a failure | "delivery could not be confirmed", or the confirmed failure if there was one | yes, after the cleanup |
 
 **Both checks before every send.** A live retry, a reconnect dispatch and a
@@ -558,21 +559,25 @@ stderr, in the status or in any other recovery surface.
 ### An answer that may no longer be sent
 
 An answer whose permission has ended in the meantime, whose task or room is
-closed, or whose requester has left, is not sent. No room message goes out. The
-Client writes one redacted line on stderr that names the task number and which of
-the four reasons it was, and the text is deleted.
+closed, whose requester has left, or whose task has a newer attempt, is withdrawn:
+it is not sent, and nothing goes into the room, because the right to speak there is
+gone or the answer is outdated. The Client writes one redacted line on stderr that
+names the task number and which of the four reasons it was, the text is deleted,
+and the owner's status shows the withdrawn answer with its reason, without the
+text. This is the row "Withdrawn" of the table.
 
 ### An answer that is given up
 
-**A finished answer is never dropped silently.** If the Client gives it up for
-certain, the lead gets one message saying that the answer existed and couldn't be
-delivered, as soon as a message can get through. That message has a key of its
+**A finished answer is never dropped silently.** If the Server refused it for
+good, the lead gets one message saying that the answer existed and couldn't be
+delivered, as soon as a message can get through. A withdrawal sends nothing into
+the room, and the owner's status shows it with its reason. That message has a key of its
 own, is deduplicated like every other message, and needs the current
 authorization, like the notice of "When the Client ends". If it cannot be sent,
 the owner sees it in the status.
 
-**"Couldn't be delivered" is reserved for a confirmed failure**: a rejection, or
-an answer that was never sent and can no longer be sent. For a dispatch whose
+**"Couldn't be delivered" is reserved for a refusal for good**: the Server
+rejected the answer. For a dispatch whose
 outcome is unknown, the status says "delivery could not be confirmed", and no
 failure notice goes out. Expiry alone never proves non-delivery. The lead never
 gets both the answer and a failure notice.
@@ -628,7 +633,7 @@ Each line says what must be seen. The tests come from these and from the table.
 | The same, but the Server had received it | the lead still has it exactly once, and nothing more is sent |
 | The connection breaks while the answer is sent, and the Client keeps running | the lead gets the answer once, without a restart |
 | After the three cases above, the next answer on that task | it goes out at once |
-| The permission was taken back, the task was closed, the room was closed or the requester left in the meantime | nothing is sent, one redacted line on stderr names the task number and the reason, and the text is deleted |
+| The permission was taken back, the task was closed, the room was closed, the requester left or a newer attempt started | nothing is sent and nothing goes into the room; one redacted line on stderr names the task number and the reason; the text is deleted; the status shows the withdrawn answer with its reason, without the text |
 | The Client is killed before the process starts | no process ran; the turn is never run again; the notice goes out if the worker has a member, and `interrupted_without_member` if it has none |
 | The Client is killed before the answer is finished, while the process runs | the group ends with the Client; the next Client stops what is left, with proof; the notice goes out as today |
 | An older Client opens the store and a newer one takes over again | no old answer is sent for a newer turn; the newer Client repeats only what belongs to the newest attempt |
@@ -639,5 +644,5 @@ Each line says what must be seen. The tests come from these and from the table.
 | A retry is due, and the turn is no longer the current one | nothing is sent |
 | Two restarts during an outage, then recovery | the answer is still there, it is repeated once, and a later turn works |
 | An offline restart on day eight | no replay; a later turn proceeds; the status says "delivery could not be confirmed", and no failure notice goes out |
-| A confirmed failure | the lead gets one message that the answer existed and couldn't be delivered, under its own key, deduplicated, and only with current authorization |
+| The Server refuses the answer for good | the lead gets one message that the answer existed and couldn't be delivered, under its own key, deduplicated, and only with current authorization |
 | The text is looked for in a log, on stderr or in the status | it is not there; it is only in the room message itself |
