@@ -7,8 +7,10 @@ import io
 import json
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zlib
+from contextlib import suppress
 from email.message import Message
 from typing import Any, Self
 
@@ -2084,3 +2086,122 @@ def test_the_owners_ready_passes_a_pr_without_an_issue() -> None:
     gh.pr["labels"] = [{"name": LABEL}]
     assert _state(gh) == "success"
     assert gh.layer1[ISSUE] == ("success", "no linked issue; passed by `ready`")
+
+
+# --- check results beyond the first page (#968) ----------------------------------------------
+#
+# GitHub lists 100 check runs per page. A commit that is also the head of `main` carries
+# more (every `Merge Queue` and `Issue claims` run adds results), so the required checks can
+# sit on page two. These tests serve the check-runs endpoint page by page and let the real
+# ``GitHub.check_runs`` read it; no request leaves the process.
+
+
+def _filler(count: int, first: int = 0) -> list[dict[str, Any]]:
+    """``count`` successful runs no gate requires."""
+    return [
+        {
+            "name": f"filler-{i}",
+            "id": 1000 + i,
+            "status": "completed",
+            "conclusion": "success",
+            "started_at": "2026-12-30T00:00:00Z",
+        }
+        for i in range(first, first + count)
+    ]
+
+
+class PagedGitHub(FakeGitHub):
+    """Serves ``/commits/{sha}/check-runs`` page by page; ``unreadable_from`` fails that page
+    and every page after it. ``check_reads`` records each page the gate asked for."""
+
+    def __init__(
+        self,
+        pages: list[list[dict[str, Any]]],
+        unreadable_from: int | None = None,
+        pull: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(pull)
+        self.pages = pages
+        self.unreadable_from = unreadable_from
+        self.check_reads: list[int] = []
+        self.runs = [run for page in pages for run in page]
+
+    def check_runs(self, sha: str) -> list[dict[str, Any]]:
+        return GitHub.check_runs(self, sha)  # the fetch under test, not the canned list
+
+    def call(self, method: str, path: str, body: Any = None) -> Any:
+        if not path.startswith(f"/commits/{SHA}/check-runs"):
+            return super().call(method, path, body)
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
+        page = int(query.get("page", ["1"])[0])
+        self.check_reads.append(page)
+        if self.unreadable_from is not None and page >= self.unreadable_from:
+            raise urllib.error.HTTPError(path, 500, "boom", Message(), None)
+        return {"check_runs": self.pages[page - 1] if page <= len(self.pages) else []}
+
+
+def test_check_runs_read_every_page() -> None:
+    gh = PagedGitHub([_filler(100), list(GREEN)])
+    runs = gh.check_runs(SHA)
+    assert sorted(r["name"] for r in runs if not r["name"].startswith("filler-")) == sorted(REQUIRED)
+    assert len(runs) == 102
+    assert gh.check_reads[0] == 1 and any(page > 1 for page in gh.check_reads)
+
+
+def test_required_checks_that_passed_on_the_second_page_keep_ready() -> None:
+    """The 24 checks of #968: all passed, all on page two. `ready` must stay."""
+    required = [f"job-{i}" for i in range(24)]
+    passed = [
+        {"name": name, "status": "completed", "conclusion": "success", "started_at": "1"}
+        for name in required
+    ]
+    gh = PagedGitHub([_filler(100), passed], pull={"labels": [{"name": LABEL}]})
+    gh.review_list, gh.review_run_list = [], []
+    assert guard(gh, _ready_event(), required, "run") is False
+    assert gh.removed == 0
+    assert gh.posted == [(SHA, "success", OVERRIDE_SUCCESS)]
+
+
+def test_a_required_check_that_failed_on_the_second_page_removes_ready() -> None:
+    """One failed check on page two: `ready` goes, and for the failure, not as 'not run'."""
+    gh = PagedGitHub(
+        [_filler(100), [GREEN[0], {**GREEN[1], "conclusion": "failure"}]],
+        pull={"labels": [{"name": LABEL}]},
+    )
+    gh.review_list, gh.review_run_list = [], []
+    assert guard(gh, _ready_event(), REQUIRED, "run") is False
+    assert gh.removed == 1
+    assert "`hygiene` concluded failure" in gh.comments[0]
+    assert "has not run" not in gh.comments[0]
+    assert all(state != "success" for _, state, _ in gh.posted)
+
+
+def test_an_unreadable_second_page_keeps_the_gate_pending() -> None:
+    """Page one is green and page two cannot be read: the list is not complete, so no success."""
+    gh = PagedGitHub([_filler(98) + list(GREEN), []], unreadable_from=2)
+    with suppress(urllib.error.URLError):  # the gate may raise instead of posting
+        auto(gh, 7, REQUIRED, "run")
+    assert all(state == "pending" for _, state, _ in gh.posted)
+    assert not any(
+        description == AUTO_SUCCESS for _, _, description in gh.posted
+    )
+
+
+def test_a_newer_failure_on_a_later_page_is_not_hidden_by_an_older_success() -> None:
+    """The question in #968: an older success on page one must not cover a newer failure of
+    the same name and workflow on page two."""
+    older = {
+        "name": "check",
+        "id": 1,
+        "status": "completed",
+        "conclusion": "success",
+        "started_at": "2026-12-30T01:00:00Z",
+        "check_suite": {"id": 5},
+    }
+    newer = {**older, "id": 2, "conclusion": "failure", "started_at": "2026-12-30T02:00:00Z"}
+    gh = PagedGitHub([_filler(98) + [older, GREEN[1]], [newer]])
+    gh.workflow_run_list = [
+        {"id": 9, "check_suite_id": 5, "path": ".github/workflows/pr.yml", "event": "pull_request"}
+    ]
+    assert _state(gh) != "success"
+    assert "`check` concluded failure" in _reason(gh)
