@@ -467,9 +467,9 @@ after a worker has produced its answer. Both the contract and implementation of
 [durable room commands](room-sync.md#durable-room-command-outcomes-1001)
 must land first. Step 1 supplies outcomes, reasons and lookup of finished work.
 Step 2 supplies [local message controls](room-sync.md#local-message-controls-step-2).
-A reconnect alone cannot release an unknown answer. Until it is resolved or
-recovery stops, later commands from that member in the room can still receive
-`command_pending` across reconnects.
+A reconnect alone cannot resolve an unknown answer. Later commands can
+still receive `command_pending` across reconnects. Board recovery frees the
+slot so the worker can acknowledge the Board while delivery remains unknown.
 
 ### When to send an answer
 
@@ -492,7 +492,7 @@ offline. No worker CLI is needed for recovery.
 | Preparing, charged but no process or answer | No answer to retry | No dispatch | Retire the turn without stopping a process | Interrupted, no answer reservation |
 | Running, recorded process identity but no answer | No answer to retry | No dispatch | Stop remnants only with proof, then apply the interruption rules | Interrupted, no answer reservation |
 | Saved, proven unsent | Submit after both checks | Allow eligible dispatch only after both checks | Resume the saved request after both checks | Used place in `starting`, slot held |
-| Attempted, delivery unknown | Supervisor requests exact recovery | Only the supervisor can request recovery after reconnect | Same as live recovery | Used place in `starting`, slot held while recoverable |
+| Attempted, delivery unknown | Supervisor requests exact recovery | Only the supervisor can request recovery after reconnect | Same as live recovery | Used place in `starting`, slot held except during Board recovery |
 | Reviewable refusal | Repair as below | No blind replay | Resume with the persisted retry count | Draft retained, slot free |
 | Confirmed, settlement incomplete | No send | No send | Settle locally even after receipt cleanup | Used place in `active`, then `settled`, slot already free |
 | Settled, withdrawn, stopped or definitively refused | No answer retry | No answer retry | Finish any local cleanup | Reason or confirmation retained, answer slot free |
@@ -526,16 +526,28 @@ Profile copies, harness transcripts and worker files are outside this cleanup.
 
 ### Board review and refusal
 
-For a reviewable Board refusal, including a stale Board on an unsent answer,
-read and acknowledge the current Board as at registration. After both checks,
-resubmit the same answer under the same key. Allow at most three such repair
-retries per answer across restarts. After the last refusal, discard the
-reviewable draft with `withdraw_message` and record a definitive refusal.
-A Board error after a possible send proves no failure. Keep the unknown
-outcome and do not bypass the reservation to acknowledge a Board.
+The supervisor may make at most three Board repair attempts per answer,
+persisted across restarts. Recheck permission and the current turn before
+each write. Read and acknowledge the current Board as at registration.
+For a reviewable refusal, including a stale Board before a first send,
+resubmit the same answer under its original key.
+
+If a send may have succeeded, follow [Board recovery](room-sync.md#recovering-after-a-board-change).
+The slot is free for acknowledgement. The supervisor must request exact
+recovery first, within the same repair budget. A receipt ends recovery.
+Only the queue's proof that the stale operation never committed allows a
+fresh submission of the same answer under the same key. A further Board
+change requires another review. Never start an independent retry loop.
+
+After three unsuccessful repairs with a definitive Board refusal, discard
+the reviewable draft with `withdraw_message` and send one authorized
+failure notice as below. If the Board refuses the notice too, record that
+only in owner status. Do not start another repair cycle for the notice.
+If delivery is still uncertain when the budget runs out, stop trying
+without claiming failure or sending a notice.
 
 Use [Refused for good](room-sync.md#refused-for-good) on both the first send
-and repeats. This includes a Server conflict. The queue erases the text in
+and repeats. This includes a Server conflict outside the Board proof. The queue erases the text in
 the refusal transaction. Only a definitive refusal warrants a failure notice.
 Tell the lead once that an answer existed and could not be delivered, under
 a separate stable key, with current authorization. If the notice cannot be
@@ -638,8 +650,8 @@ the original worker turn.
 | 29 | First Board read refusal | Read and acknowledge, one same-key resubmission after both checks | 1 |
 | 30 | First Board acknowledgement refusal | One acknowledgement and one same-key resubmission | 1 |
 | 31 | Stale Board before a first send | Zero stale POSTs, preserved draft, one reviewed submission | 1 |
-| 32 | Board refusals across restarts | Three repair retries at most, zero remaining draft copies after exhaustion | 2 |
-| 33 | Board refusal after uncertain dispatch | Zero failure notices, unknown status, draft retained | 1 |
+| 32 | Board refusals across restarts | After three unsuccessful repairs with definitive refusal, zero draft copies and exactly one authorized failure notice | 2 |
+| 33 | Board changes after a committed send with lost reply | Slot free, draft kept until exact recovery returns the receipt, one answer and zero replacement sends or notices | 1 |
 | 34 | Server conflict on first send | Zero retained text, one authorized failure notice under a separate key | 1 |
 | 35 | Other definitive Server refusal | One authorized notice across retries, no answer, no retained text | 1 |
 | 36 | Permanent refusal after uncertain send | Zero failure notices, no text, owner sees unknown, next turn proceeds | 1 |
@@ -650,6 +662,10 @@ the original worker turn.
 | 41 | New Client returns to an obsolete saved answer | Zero old sends, one cleanup, newest turn eligible | 2 |
 | 42 | Inspect recovery surfaces | Zero answer or session identifier matches in logs, stderr and status | 1 |
 | 43 | Late receipt after stopping recovery | One confirmation, zero new sends or failure notices | 2 |
+| 44 | Reconnect prerequisite fails for a proven unsent answer | Zero sends, text and place kept, one delivery when the check succeeds | 1 |
+| 45 | Board changes after an uncertain send that never arrived | Acknowledge, exact stale request first, then one authorized same-key submission after proof. One answer, zero notices | 1 |
+| 46 | Board refuses the failure notice after three definitive repair failures | Zero room notices, one owner status entry, zero further repairs | 2 |
+| 47 | Repair budget exhausted while delivery remains unknown | Zero failure notices, recovery stopped, status still unknown | 2 |
 
 For rows 15–24 also check one redacted line and one owner status entry for
 the task and reason, zero retained answer text and zero new room notices.
