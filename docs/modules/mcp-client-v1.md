@@ -355,9 +355,27 @@ A mention is handled once the Server records an explicit completion (`teamup_not
 
 Only `binding_status` adds `wake_delivery`. The shared Client projects the [Codex dispatch slot](harness-delivery.md#codex-submission-and-turn-correlation) for MCP after verifying the caller. A missing field (older Client or unsupported provider) or null (no bound member or current Codex lease) means unknown. Connection operations still report readiness alone. A ready session can have unconfirmed delivery.
 
-The only fields are `state`, `unconfirmed` and `poll`. States are `idle` (no outstanding current dispatch), `queued` or `in_flight` (last tracked phase), and `ambiguous` (submission or progress uncertain). The gate belongs to the physical thread, so a dispatch left by an earlier binding of that thread is reported the same way until it settles. `idle` therefore means nothing blocks the next dispatch. The earlier member and binding are not identified. The fallback window still runs from the first unresolved observation, so a later binding can see `unconfirmed` with a null `poll`. None proves that a turn completed. No submission identifiers, recipients or content are included. A binding change during verification invalidates the read.
+The required fields are `state`, `unconfirmed` and `poll`. States are `idle` (no outstanding current dispatch), `queued` or `in_flight` (last tracked phase), and `ambiguous` (submission or progress uncertain). The gate belongs to the physical thread, so a dispatch left by an earlier binding of that thread is reported the same way until it settles. `idle` therefore means nothing blocks the next dispatch. The earlier member and binding are not identified. The fallback window still runs from the first unresolved observation, so a later binding can see `unconfirmed` with a null `poll`. None proves that a turn completed. No submission identifiers, recipients or content are included. A binding change during verification invalidates the read.
 
 After 60 seconds of unresolved progress the Client sets `unconfirmed`. It may offer a fallback until 600 seconds after the first unresolved observation. Only unrestricted room wake (`wake_readiness.state=ready`, `rooms=null`, no readiness poll) qualifies. Otherwise `poll` is null. The object contains `interval_seconds` (60), `until` (fixed UTC RFC 3339 deadline), and `instruction`. Use one polling loop. Recheck status before each poll and stop at the original deadline, on a changed binding, state or permission, a failed check, or missing guidance. A readiness poll takes precedence. Check notifications with normal cursors and deduplication. Respect DM sender consent and inbox-only arrivals. Do not reconnect, retry or reset a dispatch on this evidence. Polling never confirms delivery.
+
+**Proposed Codex batch diagnostics (#951).** With interrupted batch recovery
+enabled, a blocked batch remains `ambiguous`. The Client adds optional `reason`
+and `action` strings to `wake_delivery` for the verified current binding. Show
+the same guidance in Workspace. Choose the first applicable row.
+
+| Reason | Action shown to the owner |
+| --- | --- |
+| `turn_uncertain` | Check the original Codex chat for a running turn. Wait for it to end before checking status again. |
+| `revision_uncertain` | TeamUp cannot match the interrupted input. Keep the chat intact and report the blocked wake to support. |
+| `handling_pending` | Some mentions still need confirmation. Review outstanding notifications in this chat and complete only work already handled. Later wakes are waiting. |
+
+If the queue is occupied or fresh proof is incomplete, use `turn_uncertain`.
+For a previous binding expose only the existing generic state. Omit both
+fields when the diagnosis no longer applies. Never include counts, keys,
+content or identities. Older callers can ignore the additions. Missing fields
+mean no diagnosis is available. Reads and suggested actions cannot reset the
+slot or extend polling. Readiness and all existing state meanings stay unchanged.
 
 ### Wake readiness
 
