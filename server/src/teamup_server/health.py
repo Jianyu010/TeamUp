@@ -9,7 +9,6 @@ Collaboration, and none of them waits.
 import asyncio
 import logging
 from collections.abc import Callable
-from contextlib import suppress
 from time import monotonic
 
 from fastapi.responses import JSONResponse
@@ -97,11 +96,16 @@ class Health:
         ):
             self._start_probe()
             probe = self._probe
+        waited_out = False
         if probe is not None and not stopping:
             # The probe goes on for the next caller when this one stops waiting.
-            with suppress(TimeoutError, Exception):
+            try:
                 await asyncio.wait_for(asyncio.shield(probe), CALLER_WAIT_SECONDS)
-        status, reason = self._decide(monotonic())
+            except TimeoutError:
+                waited_out = True
+            except Exception:  # noqa: BLE001, S110 - a failed probe is a sign, not an error of the route
+                pass
+        status, reason = self._decide(monotonic(), waited_out=waited_out)
         if not self._stopping():
             self._note(status, reason, monotonic())
         response = JSONResponse(
@@ -112,7 +116,7 @@ class Health:
 
     # The signs, each with its own clock.
 
-    def _decide(self, now: float) -> tuple[str, str | None]:
+    def _decide(self, now: float, *, waited_out: bool = False) -> tuple[str, str | None]:
         collaboration = self._collaboration
         since_commit = collaboration.seconds_since_commit()  # type: ignore[attr-defined]
         # A commit is recognized by its point in time, not by comparing two ages.
@@ -157,6 +161,13 @@ class Health:
                 return ("stuck", "probe without result")
             if now - started >= SLOW_SECONDS:
                 slow = slow or "probe without result"
+
+        if in_flight and waited_out:
+            # A caller whose full wait ended without a result is never told `ok`, however
+            # late the probe's thread started. The 30 seconds until `stuck` stay.
+            slow = slow or (
+                "probe without result" if self._running_at is not None else "no worker thread"
+            )
 
         first, last = self._failure_first, self._failure_last
         if first is not None and last is not None:
