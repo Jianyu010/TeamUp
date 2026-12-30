@@ -33,8 +33,8 @@ The kind belongs to the member; what counts is which chat is speaking right now.
 
 - The Client sets the mark only for a session of an installation with a session ID for each chat, with a binding that is neither static nor pinned, on an installation that isn't and never was for workers, and when the adapter says the ID came from a source on the list: Codex with the ID from the call under `--identity-source codex`. Claude Code is off the list, and automatic detection, `standalone`, every other app and an older adapter that sends no value get no mark. The value proves which code path in the adapter produced the ID, not which program started the adapter, and not that the ID differs for each chat. A fixed `CLAUDE_CODE_SESSION_ID` in the configuration can't be recognized; for Codex, any program that drives the adapter can put one thread ID for several chats into `_meta`, and the Client can't tell. Whoever holds the installation key can claim anything (#1008).
 - It can't be set by an agent, a tool argument or a setting. Only the request that creates the message may carry it.
-- The mark stays with the first request. The Client saves it with the first staged request; a queued request whose binding has changed goes out without it, a retry of a stored command goes out with the stored mark, and a repeated request never turns "no mark" into "mark". A repeat with another mark gets the normal answer with the stored message, and the first mark stands.
-- On the wire the mark is the boolean `from_own_chat`, sent only as `true`; `false` counts as missing, anything else is `422 invalid_request` and no message is created. The Client sends it only to a Server that has said `message_chat_marks: true` on this connection, never waits for that and never fails because of it, and a staged request that meets an older Server goes out without the mark. The field is in no answer and no tool argument.
+- The mark can only be lost, never gained. Before every send, the first one and every retry, the Client checks again whether the mark may go out; if not, it deletes the mark from the stored command, durably, and only then sends. A mark that was left out once can't come back after a restart or an update of the Server. A repeat with another mark gets the normal answer with the stored message, and the first mark stands.
+- The field on the wire, the way the Server announces it and its rows are in [How a member came in](member-origin.md).
 - The Server can't check the mark: it believes the Client that holds the member's token. The mark protects against mix-ups in an honest Client, not against somebody who has the token and talks to the Server directly (#1008).
 - What the mark doesn't prove: the Client can't see how an app is configured. If somebody gives a listed app one fixed ID for all chats, the Client can't tell.
 
@@ -205,8 +205,9 @@ The text of a delivery is fixed when the delivery is rendered, from the setting 
 
 | Situation | What must be seen |
 | --- | --- |
-| A tells B, same account, setting on | B's wake starts with the order line; the board follows under the information marker |
-| The same, with A and B in different apps and on different machines | the same text; the statement depends on the accounts only |
+| A tells B: A is `normal`, A's message carries the mark and is newer than the stored point, B is another member of the same account that may read it, and the setting is on | B's wake starts with the order line; the board follows under the information marker |
+| The same, with B in a different app or on a different machine | the same text; B's side changes nothing |
+| The same, with A in Claude Code | no mark today, so the answer is no; today's text |
 | A message from another account, setting on or off | today's text, byte for byte; `same_account` is false |
 | Another account uses the same display name, or writes that it is the owner's session | `same_account` is false; today's text |
 | The sender has no account, or a disabled one | `same_account` is false; today's text |
@@ -228,7 +229,10 @@ The text of a delivery is fixed when the delivery is rendered, from the setting 
 | The same member token in a second Client profile | that profile's binding is static; no mark; the answer is no |
 | An app that is not on the list | no mark; the answer is no |
 | An older Client sends a message | no mark; the answer is no |
-| A send is repeated | the repeated send keeps the mark of the first one |
+| A send is repeated | the mark can only be lost, never gained: the first result stands |
+| A room message staged with the mark is sent when the Server has not said on this connection that it knows the mark | the mark is deleted from the stored command first, durably; the message is created without the mark |
+| The same for a direct message | the same |
+| The request without the mark never arrived, a restart follows, and the Server now knows the mark | the stored command has no mark any more; the message is created without the mark |
 | The first send is stored with the mark, the answer is lost, the repeat comes without it | one message, the normal answer, the first mark stands |
 | The first send is stored without the mark, a later repeat by a qualifying session carries it | one message, the normal answer, still no mark |
 | Two sends of the same key at the same moment, one with the mark and one without | the one that creates the message decides; the other gets the stored message |
@@ -238,12 +242,6 @@ The text of a delivery is fixed when the delivery is rendered, from the setting 
 | An older adapter that sends no value | no mark; the answer is no |
 | A Codex call without a thread ID | today's adapter refuses the call, so nothing is sent; no mark |
 | Any Claude Code session | no mark; Claude Code is off the list |
-| `from_own_chat` is `false` | the Server treats it like a missing field; no mark |
-| `from_own_chat` is null, text or a number | `422 invalid_request`; no message is created |
-| The Server has not said `message_chat_marks: true` on this connection, or can't be asked | the message goes out without the mark; the Client neither waits nor fails |
-| A staged request with a mark meets an older Server | it goes out without the mark |
-| A retry of a room command that lost the mark | the Server compares without the field; the normal answer, no `conflict` |
-| A new adapter sends `id_source` to an older Client | the Client refuses the call; the adapter repeats it once without the value; no mark |
 | A program that drives the Codex adapter with one thread ID for several chats | the mark is set, and the Client cannot tell; it stands with #1008 |
 | A pinned binding is connected to a member that is already `normal` | refused with an error of its own; the answer is no |
 | The reader reads its own message | `same_account` is false; today's text |

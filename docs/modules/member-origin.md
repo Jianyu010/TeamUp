@@ -24,10 +24,14 @@ A member has one kind. The Server fixes it once: at creation, or later by the ow
 
 The kind belongs to the member, not to the session that uses it. Whoever holds the account sign-in can take a `normal` member over, and the kind stays `normal`. The Client refuses a takeover for a member it knows as a worker; the Server cannot tell.
 
-**A `normal` member and a pinned binding never go together, in whichever order.**
+**A `normal` member and a pinned binding never go together, in whichever order.** Whatever sets the pin on a `normal` member is refused with `409 normal_member_pinned`, and nothing is changed: not the pin, not the kind, not the profile. The known ways are these.
 
-- A pinned binding is connected to a member that is already `normal`: the Server refuses in the same transaction as the binding, with an error of its own, `409 normal_member_pinned`, that says what to do: give the binding a member of its own, or use a session of its own. The Client refuses the owner's `bind` and a connect with `force` before that, with the same reason.
-- A member whose binding is pinned is recorded as `normal`: the one-time call and a provisioning call that sets `binding_pinned` refuse it with `409 binding_pinned`; the Client's `sessions origin` refuses before that.
+- A pinned binding is connected to a member that is already `normal`, by `bind` or by a connect with `force`. The refusal comes in the same transaction as the binding and says what to do: give the binding a member of its own, or use a session of its own. The Client refuses before that, with the same reason.
+- A member whose binding is pinned is recorded as `normal`, by the one-time call or by a provisioning call that sets `binding_pinned`; the answer is `409 binding_pinned`, and the Client's `sessions origin` refuses before that.
+- A member that is already `normal` is enrolled again with `binding_pinned: true`, through `POST /v1/account/members` or through the ordinary `POST /v1/members`.
+
+Enrolling again without `binding_pinned`, or with `false`, stays as it is today. An older Client that hits this gets the refusal too; that is intended, because it wants to share the member between chats. A search of the code found three places that can set the pin on an existing member, all in `client/shared/core/src/teamup_core/collaboration.py`: `enroll`, when a member is enrolled again with `binding_pinned`; `bind_member`, when the same session changes only its pin; and `bind_member`, when a new connection is bound. The statement that clears the pin is not one of them.
+
 - A binding from an older Client sends no flag, so the Server cannot tell that it is shared. The Client sends no mark for a static binding, so the answer stays no.
 
 **A session that already has a member.** The answer depends on whether the call names a kind.
@@ -45,7 +49,7 @@ The kind belongs to the member, not to the session that uses it. Whoever holds t
 - A session of an installation that is set up for background workers can't use `connect_binding` at all, with or without `force`. The owner's own `teamup-client sessions … bind` is refused for such an installation in the same way. Its members come only from the supervisor.
 - These last two are checks of the Client. A program with the owner's account sign-in could get around them.
 - An owner with many sessions can confirm a list in one step. Each member is its own write; valid ones succeed, and the answer says for each one what happened. The frame is checked first: no list, an empty one, more than 100 entries or the same member twice is `422 invalid_request` for the whole call, and nothing is written.
-- **The owner sees the kind.** `teamup-client sessions` shows the kind of each session: `normal`, `worker`, `unknown`, or "can't be read" with an older or unreachable Server. It reads the account's own member list on the Server with the enrollment session every time, and keeps no copy in the Client that could be outdated. `teamup-client sessions origin` without further arguments lists the sessions that are `unknown` and could become `normal`, without static ones and workers, and asks one question for all of them.
+- **The owner sees the kind.** `teamup-client sessions` shows the kind of each session: `normal`, `worker`, `unknown`, or "can't be read" with an older or unreachable Server. It reads the account's own member list on the Server with `include_origin=true` and the enrollment session every time, and keeps no copy in the Client that could be outdated. `teamup-client sessions origin` without further arguments lists the sessions that are `unknown` and could become `normal`, without static ones and workers, and asks one question for all of them.
 
 **When the Client sends a kind.** The value of `normal` depends on this, so the rule is exact.
 
@@ -71,10 +75,10 @@ The kind belongs to the member, not to the session that uses it. Whoever holds t
   - If anything is unclear at the moment of sending, there is no mark.
 - **It can't be set by an agent, a tool argument or a setting.** Only the request that creates the message, by the member that sends it, may carry the mark.
 - **The Server can't check the mark.** It believes the Client that holds the member's token. The mark protects against mix-ups in an honest Client, not against somebody who has the token and talks to the Server directly; whoever holds an installation key can send as any session of that installation. That belongs with [#1008](https://github.com/Jianyu010/TeamUp/issues/1008).
-- **The mark stays with the first request.** Same account and `message_id` greater than the stored point stay as they are; the mark comes on top. The Client saves it with the first staged request, together with the sender and the binding generation; if the binding has changed when a queued request is sent, it goes out without the mark. A repeated send after a restart keeps the mark of the first attempt, because it was staged with the command. A repeated request never turns "no mark" into "mark", also not after an enrollment or an update of the app: the Server keeps what it stored first. The mark is not part of what must match. The Server compares room, text and recipients, as today, and the Client's room queue sends a retry of a stored command with the stored mark; the same holds for a direct message. A repeat with another mark is answered as any repeat is, with the stored message, and the first mark stands; different text under the same key stays a `conflict`.
+- **The mark can only be lost, never gained.** Same account and `message_id` greater than the stored point stay as they are; the mark comes on top. Before every send, the first one and every retry, the Client checks again whether the mark may go out: the Server has said on this connection that it knows it, and sender and binding are unchanged. If not, the Client first deletes the mark from the stored command, durably, and only then sends. So a mark that was left out once can't come back after a restart or an update of the Server. If the deletion can't be saved, the message isn't sent in that attempt. If the Server has already stored the message, its first result stands. The mark is not part of what must match. The Server compares room, text and recipients, as today; a repeat with another mark is answered as any repeat is, with the stored message, and the first mark stands; different text under the same key stays a `conflict`.
 - **The stored result counts the same way** in events, repeated deliveries, room history and direct messages.
-- **The field on the wire.** The mark is the boolean `from_own_chat` in the body of the request that sends a room message and of the one that sends a direct message; in `POST /v1/room-commands` with `kind: send_message` it belongs in `parameters`. The Client sends it only as `true`; no mark means the field isn't there. The Server takes `true` and treats `false` like a missing field; anything else, null, text or a number, is `422 invalid_request`, and no message is created. A repeated command is compared without the field, so a retry that lost the mark is not a `conflict`. The Server says that it knows the field with `message_chat_marks: true` in `GET /sync/capabilities`; the Client sends the field only if it has seen that from this Server on this connection, and otherwise, or when it can't ask, the message goes out without the mark. It never waits for it and never fails because of it. A staged request with a mark that later meets an older Server goes out without it. The field appears in no answer, event, history, log line or error text. It isn't a tool argument, and `teamup_send_message` and `teamup_send_dm` refuse it like any unknown argument.
-- **The value between adapter and Client.** The adapter sends the source of the ID next to the session reference as `id_source`, with the values `call` and `launch`. An older Client accepts only `id` and `kind` there and refuses any extra field before it runs anything; the adapter then repeats the call once without the value, and that session gets no mark.
+- **The field on the wire.** The mark is the boolean `from_own_chat` in the body of the request that sends a room message and of the one that sends a direct message; in `POST /v1/room-commands` with `kind: send_message` it belongs in `parameters`. The Client sends it only as `true`; no mark means the field isn't there. The Server takes `true` and treats `false` like a missing field; anything else, null, text or a number, is `422 invalid_request`, and no message is created. A repeated command is compared without the field on every way a message can take: a repeat never fails because of the mark, and the first mark stands. The Server says that it knows the field with `message_chat_marks: true` in `GET /sync/capabilities`; the Client sends the field only if it has seen that from this Server on this connection, and otherwise, or when it can't ask, the message goes out without the mark. It never waits for it and never fails because of it. A staged request with a mark that later meets an older Server goes out without it. The field appears in no answer, event, history, log line or error text. It isn't a tool argument, and `teamup_send_message` and `teamup_send_dm` refuse it like any unknown argument.
+- **The value between adapter and Client.** No call is ever repeated for this. Before its first call the adapter asks the Client whether it knows the value, with a small request of its own, `adapter_features`. The Client answers it alone, `{"id_source": true}`, without the Server, without an approved session and with nothing about the session in it. An older Client refuses the unknown request, and that counts as no. After a clear yes the adapter sends the source of the ID in `session`, under the name `id_source`, with the values `call` and `launch`; after a no, or without a clear answer, `session` stays exactly as today and there is no mark. The answer is valid until a call is refused as `invalid_request` or the Client was away; then the adapter asks again before the next call. If somebody goes back to an older Client in the middle, each call already on its way can be refused once, and for calls one after the other it is at most one. None has run, none is repeated, and the next one works. `id_source` comes from the code path, never from a tool argument.
 - **The Server stores the mark** with the message, in a table of its own, `message_chat_marks`, and uses it only for `same_account`. It isn't shown to anybody. An older Client sends none, so the answer is no. The marks are deleted with their messages, by retention, by room deletion and by the cleanup of a revoked account, and come back with a restore. A mark without a message is never used.
 - **What it doesn't prove.** The Client can't see how an app is configured. If somebody gives a listed app one fixed ID for all chats, the Client can't tell.
 
@@ -99,10 +103,10 @@ The kind belongs to the member, not to the session that uses it. Whoever holds t
 
 | Route | Body | Answer | Errors |
 | --- | --- | --- | --- |
-| `POST /v1/account/members` | today's enrollment body, plus `origin` (`normal` or `worker`) and `requester_member_id` | the member profile, with `origin` and `cutoff_message_id` | `401`, `405` (an older Server), `409 conflict`, `409 member_retired`, `409 binding_pinned`, `422 invalid_request` |
+| `POST /v1/account/members` | today's enrollment body, plus `origin` (`normal` or `worker`) and `requester_member_id` | the member profile, with `origin` and `cutoff_message_id` | `401`, `405` (an older Server), `409 conflict`, `409 member_retired`, `409 binding_pinned`, `409 normal_member_pinned`, `422 invalid_request` |
 | `POST /v1/account/members/{member_id}/origin` | `{"origin": "normal" \| "worker", "requester_member_id"?: str}` | `{"member_id", "origin", "recorded_at", "cutoff_message_id"}` | `401`, `404 not_found`, `409 conflict`, `409 member_retired`, `409 binding_pinned`, `422 invalid_request` |
 | `POST /v1/account/members/origin` | `{"members": [{"member_id", "origin", "requester_member_id"?}, ...]}` | `{"results": [{"member_id", "status": "recorded" \| "refused", "code"?: str}, ...]}` | `401`, `422 invalid_request` |
-| `GET /v1/account/members` | – | the account's own members, each with `origin` and `binding_pinned` | `401` |
+| `GET /v1/account/members?include_origin=true` | – | the account's own members; with the parameter each carries `origin` beside `binding_pinned`, without it exactly today's answer | `401` |
 
 - Without `origin`, `POST /v1/account/members` is today's enrollment and the record is `unknown`. A `requester_member_id` without `origin` is `422 invalid_request`.
 - The calls take every argument that `enroll` takes today: `harness_instance_id`, `session_key`, `member_token`, `binding_pinned`, `role_description`, `name` and `description`.
@@ -111,7 +115,7 @@ The kind belongs to the member, not to the session that uses it. Whoever holds t
 - `POST /v1/members` never carries `origin`, and the profiles that members and rooms share stay exactly as they are.
 - In the list call, `422 invalid_request` is for the frame only: no list, an empty one, more than 100 entries, or the same member twice. Then nothing is written. Everything about a single entry is answered in that entry, also a `worker` without a requester. Its `code` is one of `not_found`, `member_retired`, `conflict`, `binding_pinned` and `invalid_request`, with the same meaning as in the single call.
 - A `404` from the one-time routes means that the member is foreign or absent. The Client never enrolls after it.
-- `GET /v1/account/members` is today's route. Its answer gains `origin` and `binding_pinned` beside each member, and nothing else changes.
+- `GET /v1/account/members` is today's route, and without the parameter its answer is exactly today's. So nothing appears in `account_members` of `teamup_binding_status`, in older Clients either. Only `teamup-client sessions` asks for `include_origin=true`; an older Server ignores the parameter, the field is missing, and the owner sees that the kind can't be read.
 - The mark travels with the message the Client sends, as a field of its own that no tool argument and no setting can set. Today's send routes carry it unchanged otherwise.
 
 ## Simple use cases
@@ -133,6 +137,8 @@ The kind belongs to the member, not to the session that uses it. Whoever holds t
 | A session takes a `worker` member over | the Client refuses; the Server cannot tell |
 | A pinned binding is connected to a member that is already `normal` | `409 normal_member_pinned` in the same transaction as the binding; the Client refuses before that |
 | A member whose binding is pinned is recorded as `normal` | `409 binding_pinned`; the Client's `sessions origin` refuses before that |
+| A member that is already `normal` is enrolled again with `binding_pinned: true`, on either enrollment route | `409 normal_member_pinned`; the pin, the kind and the profile are unchanged |
+| The same session binds again and sets the pin on its `normal` member | `409 normal_member_pinned`; nothing is changed |
 | A binding from an older Client, without the flag | the Server cannot tell; the Client sends no mark; the answer is no |
 | An unpinned static binding, whose member is `normal` | no mark; the answer is no |
 | A static binding on the session key and token of a `normal` member that already exists | no mark; the answer is no |
@@ -141,12 +147,16 @@ The kind belongs to the member, not to the session that uses it. Whoever holds t
 | The same member token in a second Client profile | that profile's binding is static; no mark; the answer is no |
 | An app that is not on the list | no mark; the answer is no |
 | An older Client sends a message | no mark; the answer is no |
-| A send is repeated | the repeated send keeps the mark of the first one |
+| A send is repeated | the mark can only be lost, never gained: the first result stands |
+| A room message staged with the mark is sent when the Server has not said on this connection that it knows the mark | the mark is deleted from the stored command first, durably; the message is created without the mark |
+| The same for a direct message | the same |
+| The request without the mark never arrived, a restart follows, and the Server now knows the mark | the stored command has no mark any more; the message is created without the mark |
+| The deletion of the mark can't be saved | the message isn't sent in that attempt |
 | The first send is stored with the mark, the answer is lost, the repeat comes without it | one message, the normal answer, the first mark stands |
 | The first send is stored without the mark, a later repeat by a qualifying session carries it | one message, the normal answer, still no mark |
 | Two sends of the same key at the same moment, one with the mark and one without | the one that creates the message decides; the other gets the stored message |
 | A queued request is sent after the binding changed | it goes out without the mark |
-| A repeated send after a restart | it keeps the mark of the first attempt |
+| A repeated send after a restart | the Client checks again before sending; the mark goes out only if it is still in the stored command and still allowed, otherwise it is deleted first |
 | The mark is missing | the answer is no, and the reason is not shown |
 | The app is not on the list, or the source is unclear at the moment of sending | no mark |
 | Automatic detection, without `--identity-source` | no mark; the answer is no |
@@ -157,8 +167,11 @@ The kind belongs to the member, not to the session that uses it. Whoever holds t
 | `from_own_chat` is null, text or a number | `422 invalid_request`; no message is created |
 | The Server has not said `message_chat_marks: true` on this connection, or can't be asked | the message goes out without the mark; the Client neither waits nor fails |
 | A staged request with a mark meets an older Server | it goes out without the mark |
-| A retry of a room command that lost the mark | the Server compares without the field; the normal answer, no `conflict` |
-| A new adapter sends `id_source` to an older Client | the Client refuses the call; the adapter repeats it once without the value; no mark |
+| A repeat on the room-commands way | the field stays out of the comparison with the first command; the normal answer, no `conflict`, and the first mark stands |
+| `GET /v1/account/members` without the parameter | exactly today's answer; no kind in `account_members` of `teamup_binding_status`, in older Clients either |
+| `teamup-client sessions` against an older Server | the parameter is ignored, the field is missing, and the owner sees that the kind can't be read |
+| A newer adapter with an older Client | the adapter asks first; the older Client's answer counts as no; `session` stays as today and there is no mark |
+| An older Client comes back in the middle | each call already on its way can be refused once, one after the other at most one; none has run, none is repeated, and the next one works without the value |
 | A program that drives the Codex adapter with one thread ID for several chats | the mark is set, and the Client cannot tell; it stands with #1008 |
 | A session of a worker installation calls `connect_binding`, with or without `force` | the Client refuses |
 | The owner's `teamup-client sessions … bind` for a worker installation | the Client refuses |
