@@ -8,9 +8,12 @@ only, keeps the first mark under a key, deletes it with its message and brings i
 a restore. Every case goes through the HTTP routes with two accounts; the database is opened
 directly only to copy it for a restore and to look at it as an older Server does.
 
-The field that carries the mark on a send request is not named by the contract yet (see the
-comment on pull request 984); ``MARK_FIELD`` holds the name these tests are written against,
-and it is the one line to change if the contract names another.
+The field that carries the mark is ``from_own_chat`` (the Lab lead's decision of 31 December
+on pull request 984): a boolean, sent only as ``true``; ``false`` counts as missing; anything
+else is ``422 invalid_request`` and no message is created. The Server announces that it knows
+the field with ``message_chat_marks: true`` in ``GET /v1/sync/capabilities``. On the
+room-commands way the field sits in ``parameters`` of a ``send_message`` command and stays out
+of the comparison of a repeat.
 """
 
 from __future__ import annotations
@@ -31,7 +34,7 @@ from teamup_server.presence import Presence
 
 pytestmark = pytest.mark.usefixtures("quick_password_hash")
 PASSWORD = "a sufficiently long password"
-MARK_FIELD = "chat_mark"  # proposed name; see the module docstring
+MARK_FIELD = "from_own_chat"
 MEMBERS = "/v1/account/members"
 
 
@@ -93,7 +96,9 @@ class World:
         assert response.status_code in (200, 201), response.text
         room = response.json()["room_id"]
         for member, token in members[1:]:
-            joined = self.client.post(f"/v1/rooms/{room}/join", headers=bearer(token), json={})
+            joined = self.client.post(
+                f"/v1/rooms/{room}/join", headers=bearer(token), json={}
+            )
             assert joined.status_code in (200, 201, 409), joined.text
         for member, token in members:
             self.ack(token, room)
@@ -102,7 +107,11 @@ class World:
     def ack(self, token, room):
         """Confirm the room's board for a member, as a send requires."""
         board = self.client.get(f"/v1/rooms/{room}/board", headers=bearer(token)).json()
-        confirmed = self.client.post(f"/v1/rooms/{room}/board/ack", headers=bearer(token), json={"version": board["version"]})
+        confirmed = self.client.post(
+            f"/v1/rooms/{room}/board/ack",
+            headers=bearer(token),
+            json={"version": board["version"]},
+        )
         assert confirmed.status_code in (200, 201, 409), confirmed.text
 
     def send(self, token, room, text, key, *, mark=None, mention=None):
@@ -123,7 +132,9 @@ class World:
         body = {"client_message_id": key, "text": text}
         if mark is not None:
             body[MARK_FIELD] = mark
-        return self.client.post(f"/v1/dms/{dm_id}/messages", headers=bearer(token), json=body)
+        return self.client.post(
+            f"/v1/dms/{dm_id}/messages", headers=bearer(token), json=body
+        )
 
     def history(self, token, room):
         response = self.client.get(f"/v1/rooms/{room}/messages", headers=bearer(token))
@@ -133,7 +144,9 @@ class World:
     def dm_history(self, token, to):
         dm_id = self.dms.get((token, to))
         if dm_id is None:
-            opened = self.client.post("/v1/dms", headers=bearer(token), json={"member_id": to})
+            opened = self.client.post(
+                "/v1/dms", headers=bearer(token), json={"member_id": to}
+            )
             assert opened.status_code in (200, 201), opened.text
             dm_id = self.dms[(token, to)] = opened.json()["dm_id"]
         response = self.client.get(f"/v1/dms/{dm_id}/messages", headers=bearer(token))
@@ -199,7 +212,9 @@ def test_the_mark_alone_does_not_count_for_an_unknown_member_or_another_account(
         marked_world(world)
     )
     _unknown, unknown_token = world.member("alice", "unknown")
-    joined = world.client.post(f"/v1/rooms/{room}/join", headers=bearer(unknown_token), json={})
+    joined = world.client.post(
+        f"/v1/rooms/{room}/join", headers=bearer(unknown_token), json={}
+    )
     assert joined.status_code in (200, 201, 409)
     world.ack(unknown_token, room)
     world.send(unknown_token, room, "unknown with mark", "u", mark=True, mention=reader)
@@ -229,6 +244,38 @@ def test_the_stored_point_stays_as_it_is(world):
     assert (
         rows["early"]["same_account"] is False and rows["late"]["same_account"] is False
     )
+
+
+def test_false_counts_as_missing_and_anything_else_is_refused_with_no_message(world):
+    reader, reader_token, _sender, sender_token, _other, _other_token, room = (
+        marked_world(world)
+    )
+    sent = world.send(sender_token, room, "false", "false", mark=False, mention=reader)
+    assert sent.status_code in (200, 201), sent.text
+    before = world.history(reader_token, room)
+    for wrong in (None, "yes", 1):
+        body = {
+            "client_message_id": f"bad-{abs(hash(repr(wrong)))}",
+            "text": "bad",
+            "mention_member_id": reader,
+            MARK_FIELD: wrong,
+        }
+        response = world.client.post(
+            f"/v1/rooms/{room}/messages", headers=bearer(sender_token), json=body
+        )
+        assert response.status_code == 422, response.text
+        assert "from_own_chat" not in response.text
+    assert list(world.history(reader_token, room)) == list(before), (
+        "a refused message was created"
+    )
+    assert world.history(reader_token, room)["false"]["same_account"] is False
+
+
+def test_the_server_says_it_knows_the_field(world):
+    _reader, reader_token = world.member("alice", "reader")
+    response = world.client.get("/v1/sync/capabilities", headers=bearer(reader_token))
+    assert response.status_code == 200, response.text
+    assert response.json()["message_chat_marks"] is True
 
 
 # --- 2. Repeats under one key ------------------------------------------------------------------
@@ -286,6 +333,47 @@ def test_a_repeat_under_the_same_key_keeps_the_first_mark_and_one_message(
     assert different.status_code == 409, different.text
 
 
+def test_a_repeat_on_the_room_commands_way_never_conflicts_and_the_first_mark_stands(
+    world,
+):
+    """The normal way a Client sends: a room command. The field sits in ``parameters`` and
+    stays out of the comparison with the first command, so a repeat with another mark, or
+    without one, gets the stored message and never a conflict."""
+    reader, reader_token, _sender, sender_token, _other, _other_token, room = (
+        marked_world(world)
+    )
+
+    def command(operation, mark):
+        parameters = {
+            "text": "by command",
+            "client_message_id": "by-command",
+            "mention_member_id": reader,
+        }
+        if mark is not None:
+            parameters[MARK_FIELD] = mark
+        return world.client.post(
+            "/v1/room-commands",
+            headers=bearer(sender_token),
+            json={
+                "operation_id": operation,
+                "kind": "send_message",
+                "room_id": room,
+                "parameters": parameters,
+            },
+        )
+
+    first = command("op-1", True)
+    assert first.status_code == 200, first.text
+    again = command("op-2", None)
+    assert again.status_code == 200 and "error" not in again.json(), again.text
+    rows = world.history(reader_token, room)
+    assert list(rows) == ["by-command"], "the repeat made a second message"
+    assert rows["by-command"]["same_account"] is True, "the first mark did not stand"
+    without = command("op-3", False)
+    assert without.status_code == 200, without.text
+    assert list(world.history(reader_token, room)) == ["by-command"]
+
+
 def test_two_sends_at_the_same_moment_under_one_key_leave_one_message_and_one_mark(
     world,
 ):
@@ -320,7 +408,9 @@ def test_the_stored_result_is_the_same_in_events_history_and_direct_messages(wor
     world.send_dm(sender_token, reader, "direct", "direct", mark=True)
     world.send_dm(sender_token, reader, "direct plain", "direct-plain")
     events = [
-        e for e in world.inbox(reader_token) if e.get("kind") in ("mention", "dm") and e.get("message_id")
+        e
+        for e in world.inbox(reader_token)
+        if e.get("kind") in ("mention", "dm") and e.get("message_id")
     ]
     {e["message_id"]: e for e in events}
     history = world.history(reader_token, room)
@@ -381,10 +471,14 @@ def test_marks_disappear_with_their_messages_on_retention_and_come_back_with_a_r
 
 
 def test_an_archived_room_loses_its_marks_with_its_messages(world):
-    reader, reader_token, _sender, sender_token, _other, _other_token, room = marked_world(world)
+    reader, reader_token, _sender, sender_token, _other, _other_token, room = (
+        marked_world(world)
+    )
     world.send(sender_token, room, "gone", "gone", mark=True, mention=reader)
     assert marks_in(world.db) == 1
-    response = world.client.post(f"/v1/rooms/{room}/archive", headers=bearer(reader_token))
+    response = world.client.post(
+        f"/v1/rooms/{room}/archive", headers=bearer(reader_token)
+    )
     assert response.status_code in (200, 201, 409), response.text
     world.now[0] += timedelta(days=400)  # past any retention of an archived room
     world.store.sweep_private_rooms()
@@ -451,7 +545,8 @@ def test_a_pinned_binding_connected_to_a_normal_member_is_refused_with_its_own_e
         },
     )
     assert (
-        response.status_code == 409 and response.json()["error"]["code"] == "binding_pinned"
+        response.status_code == 409
+        and response.json()["error"]["code"] == "binding_pinned"
     ), response.text
 
 
@@ -470,7 +565,8 @@ def test_a_member_with_a_pinned_binding_cannot_be_recorded_normal(world):
         },
     )
     assert (
-        response.status_code == 409 and response.json()["error"]["code"] == "binding_pinned"
+        response.status_code == 409
+        and response.json()["error"]["code"] == "binding_pinned"
     ), response.text
 
 
