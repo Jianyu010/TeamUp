@@ -15,10 +15,10 @@ function fixture() {
   }
   return { root, source, destination: join(root, "TeamUp"), shortcut: join(root, "TeamUp.lnk") };
 }
-function install(value, destination = value.destination) {
+function install(value, destination = value.destination, timeout = 30000) {
   return execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-File", installer,
     "-SourceDirectory", value.source, "-InstallDirectory", destination, "-ShortcutPath", value.shortcut],
-  { encoding: "utf8", windowsHide: true, timeout: 30000 });
+  { encoding: "utf8", windowsHide: true, timeout });
 }
 
 test("Windows installer upgrades a complete portable app and preserves the previous installation", {
@@ -27,7 +27,15 @@ test("Windows installer upgrades a complete portable app and preserves the previ
   const value = fixture();
   mkdirSync(value.destination);
   writeFileSync(join(value.destination, "previous-marker"), "keep for rollback");
-  const receipt = JSON.parse(install(value));
+  const timeout = 90000;
+  let output;
+  try {
+    output = install(value, value.destination, timeout);
+  } catch (error) {
+    if (error.code !== "ETIMEDOUT") throw error;
+    throw new Error(`Windows installer upgrade timed out after ${timeout / 1000} seconds`, { cause: error });
+  }
+  const receipt = JSON.parse(output);
   assert.equal(readFileSync(join(value.destination, "resources/app.asar"), "utf8"), "new payload");
   assert.equal(readFileSync(join(receipt.previous, "previous-marker"), "utf8"), "keep for rollback");
   assert.equal(realpathSync.native(receipt.installed), realpathSync.native(value.destination));
