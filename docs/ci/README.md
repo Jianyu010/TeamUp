@@ -10,7 +10,7 @@ TeamUp follows DigitalMate's naming convention. The job display name is `<layer>
 | --- | --- | --- | --- |
 | 1 · Routing | The merge gate checks for a missing linked issue, changes to protected paths, deleted tests, new skip or xfail markers, and changes spanning more than 300 files | Every gate evaluation | Link an issue or wait for the owner to review and apply `ready` |
 | 2 · Static checks | `2 · Lint` (ruff) and `2 · Architecture` (dependency direction) | Every push, including draft PRs | The gate blocks the merge |
-| 3 · Tests and review | the three `3 · Linux UT` jobs (component, CI, operations, WSL desktop and Node unit tests), `3 · Linux Coverage`, `3 · Linux ST` (cross-process and MCP integration), and `3 · AI Review` | After the PR is marked ready for review. The gate dispatches AI Review once CI passes | The gate blocks the merge. `3 · Review Findings` fails when a P0 or P1 finding remains unresolved or a P2 finding goes unanswered |
+| 3 · Tests and review | the three `3 · Linux UT` jobs (component, CI, operations, WSL desktop and Node unit tests), `3 · Linux Coverage`, `3 · Linux ST` (cross-process and MCP integration), and `3 · AI Review` | After the PR is marked ready for review. The gate dispatches AI Review once CI passes, on a pull request into `main` only | The gate blocks the merge. `3 · Review Findings` fails when a P0 or P1 finding remains unresolved or a P2 finding goes unanswered |
 | 4 · End-to-end | `4 · Nightly` (model-free scenarios and performance tests), `4 · Weekly Real Agents`, `4 · Weekly Performance`, `4 · Weekly Windows Performance` and `4 · Weekly Report` | On a schedule for `main` | A nightly failure freezes `main`. A weekly failure opens a `weekly-failure` issue and blocks the minor release |
 | 5 · Merge | `5 · Merge Gate` (the `merge-gate` status) and `5 · Merge` | When checks finish, labels change, or the 15-minute scan runs | The PR stays in the queue |
 
@@ -24,9 +24,9 @@ All checks below are enabled and follow this contract. Checks marked required ap
 | --- | --- | --- | --- | --- | --- | --- |
 | `1 · PR Routing` | 1 | Commit status written by the hosted merge gate | Reports whether the PR can proceed automatically or needs owner review | No, reports only | – | Enabled |
 | `1 · Protected Changes` | 1 | Same as above | Fails for changes to protected paths, deleted tests, or new skip or xfail markers. The owner can clear it with `ready` | No, reports only | – | Enabled |
-| `1 · Automation Limits` | 1 | Same as above | Fails if the PR changes 300 files or more or has exhausted its review reruns | No, reports only | – | Enabled |
+| `1 · Automation Limits` | 1 | Same as above | Fails if the PR changes 300 files or more or, on a pull request into `main`, has exhausted its review reruns | No, reports only | – | Enabled |
 | `1 · Linked Issue` | 1 | Same as above | Fails if the title or body lacks a reference to an issue in this repository (`#N` or `Jianyu010/TeamUp#N`). References to PRs do not count. The gate blocks the merge unless the owner applies `ready` | No, enforced by the gate | – | Enabled |
-| `3 · Review Findings` | 3 | Same as above | Fails if any P0 or P1 finding remains unresolved or any P2 finding goes unanswered, as described under AI review findings below. Stays pending until the current head has been reviewed | No, enforced by the gate | – | Enabled |
+| `3 · Review Findings` | 3 | Same as above | Fails if any P0 or P1 finding remains unresolved or any P2 finding goes unanswered, as described under AI review findings below. Stays pending until the current head has been reviewed. On a pull request into another branch it neither starts nor waits for the review, and says that the review takes place on the pull request into `main` | No, enforced by the gate | – | Enabled |
 | `2 · Type Check` | 2 | `ubuntu-24.04` | `uv run --no-sync mypy` uses `[tool.mypy]` in the root `pyproject.toml` and covers `server/src`, `client/shared/src`, and `plugin/mcp/src` | Yes | `gate/type-check-failed` | Enabled |
 | `2 · Secrets` | 2 | `ubuntu-24.04` | `gitleaks dir . --config .gitleaks.toml --redact --exit-code 1` | Yes | `gate/secrets-failed` | Enabled |
 | `2 · Workflow Lint` | 2 | `ubuntu-24.04` | `actionlint -config-file .github/actionlint.yaml` (lists self-hosted runner labels) and `zizmor --offline .github/workflows` (uses `.github/zizmor.yml`) | Yes | `gate/workflow-lint-failed` | Enabled |
@@ -66,7 +66,7 @@ Every test file either runs in a job or is listed in `manual_tests` in `policy.j
   - The PR is ready for review.
   - The PR has no `pr/hold` label.
   - All required checks pass.
-  - The current head passes its applicable review route (collaborator review or the fork policy below), or a maintainer has applied `ready`.
+  - The current head passes its applicable review route (collaborator review or the fork policy below), or a maintainer has applied `ready`. The automatic review applies only to pull requests into `main`.
   - The PR links at least one issue. Editing the title or body triggers another evaluation. Removing the reference puts the gate back in pending.
   - No layer 1 routing check blocks the PR.
 - The hosted merge worker uses the `TEAMUP_MERGE_TOKEN` repository secret when configured and merges one PR at a time.
@@ -82,6 +82,18 @@ The reviewer assigns a severity to each finding. `critical` maps to P0, `high` t
 - While any required fixes or responses are outstanding, `3 · Review Findings` fails and `merge-gate` stays pending. The gate reports the outstanding findings.
 - The reviewer skips P0 and P1 findings whose threads were marked resolved before they were fixed. Only the owner can clear those findings by reviewing the PR and applying `ready`.
 - **A green `3 · Review Findings` on an outside (fork) PR is not evidence of a review.** The gate requests no OpenCode review there and does not read one that a maintainer started by hand; the PR conversation shows whether there is one. Commit statuses have no neutral state, so the status is `success` and its description starts with "No OpenCode review ran". What may merge does not depend on it: an outside PR needs `ready` or the [automatic guide route](contract.md#automatic-fork-merges).
+
+#### Where the automatic review runs
+
+The automatic review runs once, on the pull request into `main`. For a pull request into any other branch the gate neither starts it nor waits for it.
+
+- `3 · Review Findings` says that the review takes place on the pull request into `main`.
+- `1 · Automation Limits` does not turn red there because of a missing review. The limit of 300 files stays.
+- A green `merge-gate` there is not a review. Its text says that an independent review in the Lab is still required, and nothing merges by itself: `merge.py` handles pull requests into `main` only.
+- Protected paths, deleted tests, the linked issue and all required tests count as before.
+- When the target changes to `main`, the automatic review is required again for the same commit.
+- Nothing changes for pull requests into `main`, for forks, or on the private machine.
+- A green result for another target never counts for `main`, on either route. For a pull request into `main` only the gate's three verdicts for `main` count as green; every other text, also an unknown one, counts as not green, when the merger plans and again right before it merges. After the target changes to `main`, `ready` has to be added again; one that is not strictly newer than the change does not count, also before the gate has seen the new target.
 
 ### Merge freezes
 
