@@ -469,10 +469,10 @@ reviewer from another account agree, and it comes after the third candidate. It
 needs the contract of [#1001](https://github.com/Jianyu010/TeamUp/issues/1001)
 first; see "An answer that can never be delivered".
 
-**What changes.** A finished answer is kept until the Server has confirmed it, and
-it is then repeated, exactly as it was, under the same key. The lead gets a
-finished answer once. An unfinished one is still reported as interrupted, as
-"When the Client ends" says. Never both.
+**What changes.** A finished answer is kept until a matching receipt proves that
+the Server has it, and it is then repeated, exactly as it was, under the same key.
+The lead gets a finished answer once. An unfinished one is still reported as
+interrupted, as "When the Client ends" says. Never both.
 
 **What stays.** A turn that was interrupted is never run again. The keys are the
 ones of today, `worker-<task>` and `wake-<event>`. The second check, the keeper
@@ -481,7 +481,7 @@ and the gate are untouched.
 ### Who owns the saved answer
 
 **The queue is the one owner, and the worker journal keeps no text.** The queue of
-`_room_commands.py` already writes a command, with its request, before it sends
+`_room_commands.py` already stages a command, with its request, before it sends
 it. It lies in `<socket>.rooms.sqlite3`, a private file next to the Client's
 socket that only the local user can open, and that store deletes rows with
 `PRAGMA secure_delete = ON`. It survives a restart, and it never repeats a command
@@ -500,35 +500,75 @@ before the first attempt to send it, as today.
 
 **When it is deleted.** As soon as one of these is true:
 
-- the Server confirms the answer;
+- a matching receipt proves that the Server has the answer;
 - the answer is refused for good;
 - the answer is withdrawn, because the permission ended, the task or the room was
   closed, the requester left, or a newer attempt for the same task has started;
-- the second start of the Client after the turn ended has come and the answer is
-  still unresolved.
+- the answer is given up at the bound below.
 
-**How long at most.** While the command is unresolved, and at most until that
-second start. An unresolved answer shows in the owner's local status, so nothing
-disappears unseen. No MCP tool, no Server route, no log line and no stderr line
-ever carries the text.
+The store already clears a request: `reject_command` sets it to null unless the
+draft is kept, and `block_command(..., redact=True)` sets it to null as well. A
+withdrawal uses one of these two.
 
-**How the text goes.** The store already clears a request: `reject_command` sets
-it to null unless the draft is kept, and `block_command(..., redact=True)` sets it
-to null as well. A withdrawal uses one of these two. The queue stages a command
-with `stage_command` before it marks a dispatch with `mark_command_dispatch`, so
-the text is on disk before the first attempt.
+**The privacy promise is scoped to recovery surfaces.** The text is sent to the
+room as the answer, and that is its purpose. It never appears in a log line, on
+stderr, in the status or in any other recovery surface.
+
+### Never sent, dispatched, confirmed, refused
+
+The queue counts an attempt when it stages a command that is about to be sent
+(`dispatching=True`), and `rollback_command_dispatch` takes that count back when
+the attempt never left.
+
+| The stored command | What it means |
+| --- | --- |
+| `attempts = 0`, no receipt, no rejection | never sent |
+| `attempts ≥ 1`, no receipt, no rejection | dispatched, outcome unknown |
+| a matching receipt | confirmed |
+| a rejection | refused for good |
+
+**Only a matching receipt proves success.** A `conflict` proves nothing: the queue
+can raise it locally for a different intent before the Server is contacted. While
+the outcome is unknown the same request is repeated under the same key. After a
+matching receipt nothing is repeated again.
+
+### The live retry
+
+While the Client runs, a repeat goes out when the queue reports the command as
+retryable again, and through the automatic reconnect dispatch (`retry_pending`)
+for a command that is eligible for it.
+
+- Both paths ask the permissions first, with the stored revision. A permission
+  that was taken back, ran out or no longer covers the answer stops the repeat.
+- An automatic reconnect dispatch is eligible only for a command that was never
+  sent or whose outcome is unknown, never for one with a receipt or a rejection.
+
+### The four states at a restart
+
+The turn identifier is written with the turn, so it is durable and not only in
+memory. A restart tells four states apart:
+
+| State | What the record says | What the Client does |
+| --- | --- | --- |
+| preparing | the turn ran, no answer was saved | the notice of "When the Client ends" goes out, as today |
+| interrupted | the turn was interrupted, no answer was saved | the notice, as today |
+| saved | an answer is saved and unconfirmed | the same request is repeated under the same key; no notice |
+| confirmed | the receipt matched and the text is deleted | nothing is sent, and the record stays `confirmed` |
+
+The absence of the text never means "never sent": the record keeps `confirmed`
+after the text is deleted. A crash after the queue has cleaned up the receipt and
+before the journal is settled leaves the record unconfirmed. The repeat under the
+same key then finds the answer already there, the Server answers with the receipt,
+and the record becomes `confirmed`. No notice goes out.
 
 ### Every point at which the Client can be killed
 
 | The Client is killed | What the lead gets | How often |
 | --- | --- | --- |
-| before the answer is saved | the notice of "When the Client ends", as today | once |
+| while the answer is prepared, before it is saved | the notice of "When the Client ends", as today | once |
 | between saving and sending | the answer, repeated after the restart under the same key | once |
 | while the answer is being sent | the answer, if the first attempt had not arrived; nothing more, if it had | once |
-| between the Server's yes and the deletion | nothing more; the repeat finds the key taken and the text is deleted | once |
-
-A repeat that meets `conflict` means that the Server already has the answer under
-that key. The lead has it exactly once, and the text is deleted.
+| between the Server's yes and the deletion | nothing more; the repeat finds the receipt and the text is deleted | once |
 
 ### An answer that may no longer be sent
 
@@ -537,18 +577,42 @@ closed, or whose requester has left, is not sent. No room message goes out. The
 Client writes one redacted line on stderr that names the task number and which of
 the four reasons it was, and the text is deleted.
 
+### An answer that is given up
+
+**A finished answer is never dropped silently.** If the Client gives it up for any
+reason, the lead gets one message saying that the answer existed and couldn't be
+delivered, as soon as a message can get through. That message needs the current
+authorization, like the notice of "When the Client ends". If it cannot be sent,
+the owner sees it in the local status.
+
+**"Couldn't be delivered" is reserved for a confirmed failure**: a rejection, or
+an answer that was never sent and can no longer be sent. For a dispatch whose
+outcome is unknown, the status says "delivery could not be confirmed", and no
+failure notice goes out before the outcome is known. Expiry alone never proves
+non-delivery. The lead never gets both the answer and a failure notice: a repeat
+that ends with a matching receipt means the lead has the answer, and no notice
+follows.
+
+**How long an unconfirmed answer is kept at most: seven days after the turn
+ended.** A restart never gives an answer up by itself, so two restarts during an
+outage cannot lose the only undelivered answer. The bound exists because the text
+is a private conversation and should not stay on disk for months; seven days
+covers an outage over a weekend. When the bound passes, the Client repeats once
+more. A confirmed failure then brings the one message to the lead; an unknown
+outcome brings "delivery could not be confirmed" in the status and no message.
+
 ### An answer that can never be delivered
 
 An unresolved command holds up every later command of the same member in the same
 room, so an answer that can never be delivered would hold up the same worker's
 later ones. Two things from #1001 are needed: an answer that tells a short outage
-from a refusal for good, and a way to withdraw a message that was never sent.
+from a refusal for good, and a safe way to release a message from the queue.
 
 **#1001 comes first.** Its contract belongs to `docs/modules/room-sync.md` and all
-callers of the queue have to agree with it. Without it, withdrawing an answer
-during an outage would lose an answer that could still have been sent. Until it
-is in, the known limit of #970 stays: later answers of that worker can be refused
-with `command_pending` until the Client connects again.
+callers of the queue have to agree with it. Without it, releasing an answer during
+an outage would lose an answer that could still have been sent. Until it is in,
+the known limit of #970 stays: later answers of that worker can be refused with
+`command_pending` until the Client connects again.
 
 ### Older journals and older Clients
 
@@ -582,6 +646,11 @@ Each line says what must be seen. The tests come from these.
 | The Client is killed before the answer is finished | the notice of "When the Client ends" goes out, as today |
 | An older Client opens the store and a newer one takes over again | no old answer is sent for a newer turn; the newer Client repeats only what belongs to the newest attempt |
 | A newer attempt for the same task starts | the earlier attempt's saved answer is withdrawn and deleted, and one line on stderr says so |
-| A repeat meets `conflict` | the Server already has the answer under that key; the lead has it exactly once; the text is deleted |
-| An answer is still unresolved at the second start after the turn ended | it is withdrawn and deleted; until then it shows in the owner's local status |
-| The saved text is looked for outside the Client | no MCP tool, no Server route, no log line and no stderr line carries it |
+| A `conflict` that the queue raises locally, with zero deliveries | the answer is not treated as delivered; the repeat goes out under the same key |
+| A matching receipt | nothing is repeated again |
+| The connection comes back while the Client runs | the repeat goes out after the permission is checked again; an automatic reconnect dispatch does the same |
+| A crash after the receipt cleanup and before the journal settlement | the repeat finds the answer already there, the record becomes `confirmed`, and no notice goes out |
+| Two restarts during an outage, then recovery | the answer is still there, it is repeated once, and a later turn works |
+| The seven days pass with an unknown outcome | the status says "delivery could not be confirmed", and no failure notice goes out |
+| A confirmed failure at the seven days | the lead gets one message that the answer existed and couldn't be delivered |
+| The text is looked for in a log, on stderr or in the status | it is not there; it is only in the room message itself |
