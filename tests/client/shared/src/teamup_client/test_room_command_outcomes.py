@@ -15,6 +15,7 @@ adds. Two store connections stand in for two processes wherever a row is a race.
 from __future__ import annotations
 
 import asyncio
+import json
 import sqlite3
 import sys
 from contextlib import closing
@@ -38,8 +39,28 @@ SCOPE = CommandScope("profile", "account", MEMBER, ROOM)
 
 
 def row(store):
-    retry_key, intent = send_identity()
-    return store.find_command(SCOPE, "send_message", retry_key, intent)
+    """The stored send, read directly: refused and blocked rows are hidden from the queue's
+    own lookups, and the contract's record of them is what these tests read."""
+    from types import SimpleNamespace
+
+    retry_key, _intent = send_identity()
+    store._db.execute("PRAGMA table_info(room_commands)")
+    found = store._db.execute(
+        "SELECT operation_id, request, attempts, blocked, receipt, state, reason FROM room_commands WHERE retry_key = ?",
+        (retry_key,),
+    ).fetchone()
+    if found is None:
+        return None
+    operation_id, request, attempts, blocked, receipt, state, reason = found
+    return SimpleNamespace(
+        operation_id=operation_id,
+        request=json.loads(request) if request is not None else None,
+        attempts=attempts,
+        blocked=bool(blocked),
+        receipt=json.loads(receipt) if receipt is not None else None,
+        state=state,
+        reason=reason,
+    )
 
 
 def reason_of(command):
@@ -377,7 +398,7 @@ def test_opening_the_store_adds_the_outcome_columns_and_keeps_every_old_record(t
         command = row(store)
         assert command is not None and command.operation_id in {pending.operation_id, blocked.operation_id}
         with closing(sqlite3.connect(str(socket_path) + '.rooms.sqlite3')) as connection:
-            columns = {r[1] for r in connection.execute("PRAGMA table_info(commands)")}
+            columns = {r[1] for r in connection.execute("PRAGMA table_info(room_commands)")}
         assert {"state", "reason"} <= columns, sorted(columns)
 
 
