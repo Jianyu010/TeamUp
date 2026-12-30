@@ -869,7 +869,7 @@ class DeliveryManager:
         ):
             raise unavailable()
 
-    async def _release_queue(self, review: _ReleaseReview) -> str:
+    async def _release_queue(self, review: _ReleaseReview) -> str | None:
         """The owner attests to idleness. Positive evidence of activity still vetoes release."""
         self._check_release(review)
         lease, slot = review.target.lease, review.slot
@@ -878,21 +878,23 @@ class DeliveryManager:
         if slot.kind == "mention-batch":
             inspect = getattr(driver, "inspect_batch", None)
             if inspect is None:
-                self._queue_evidence[lease.dispatch_key] = slot, "unknown"
-                return "unknown"
+                return None
             observation = await inspect(lease.address, slot.marker, slot.submission_id, retract=False)
             status = getattr(observation, "status", "unsupported")
             # A completed turn with an edited input cannot settle automatically.
             # Owner review already requires a bounded set and no open write.
-            if status == "completed" and _observed_revision(slot, observation) is None:
-                status = "ambiguous"
+            if status == "completed" and observation.digest:
+                digests = (observation.digest, observation.digest_without_final_lf)
+                manifests = (*slot.earlier, slot.confirmed, slot.candidate)
+                if not any(item and item[1] in digests for item in manifests):
+                    status = "ambiguous"
         else:
             status = await self._inspect_single_slot(driver, lease.address, slot, retract=False)
         queue = await self._inspect_queue(lease, slot)
         self._check_release(review)
         if queue == "empty" and status not in ("ambiguous", "failed_turn", "untracked_empty"):
-            self._queue_evidence[lease.dispatch_key] = slot, "unknown"
-            return "unknown"
+            # The turn vetoes release. Preserve the successful queue read.
+            return None
         return queue
 
     async def _release_receipts(self, review: _ReleaseReview) -> tuple[bool, ...]:
@@ -935,6 +937,8 @@ class DeliveryManager:
                 return blocked
             review = _ReleaseReview(owner, target, slot, self._monotonic() + 120, self._release_generation)
             queue = await self._release_queue(review)
+            if queue is None:
+                return blocked
             if queue != "empty":
                 return {**blocked, "queue": queue}
             events = slot.possible_mentions()
