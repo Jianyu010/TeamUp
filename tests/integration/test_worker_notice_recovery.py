@@ -737,6 +737,45 @@ def test_an_unexpected_error_with_one_task_does_not_stop_the_others(lab, two, re
         assert_nothing_ran_again(lab, "after", {dsh: 4, codex: 4})
 
 
+@pytest.mark.parametrize("table", ["launches", "replies"])
+def test_a_task_that_cannot_be_settled_waits_for_the_next_start(lab, two, table):  # noqa: F811
+    """The journal refuses one of the two writes that settle an interruption, for one task only."""
+    dsh, codex = lab.root / "dsh", lab.root / "codex"
+    with client(lab, "before") as proc:
+        stuck, other = answered(lab, dsh, "dsh"), answered(lab, codex, "codex")
+        interrupted = interrupted_answer(lab, dsh, stuck, "one")
+        others = interrupted_answer(lab, codex, other, "other")
+        kill_client(proc, [dsh, codex])
+    with journal(lab) as db:
+        settles = {"launches": "NEW.pid IS NULL", "replies": "NEW.state='blocked'"}[table]
+        db.execute(f"CREATE TRIGGER refuse BEFORE UPDATE ON {table} WHEN OLD.task='{stuck['task_id']}' "
+                   f"AND {settles} BEGIN SELECT RAISE(ABORT, 'private-journal-value'); END")
+    with client(lab, "after", impatient=True):
+        wait_until(lambda: notices(lab, other) == [f"wake-{others}"])
+        told = {task["task_id"]: sent(lab, task)[key]["message_id"]
+                for task, key in ((stuck, f"wake-{interrupted}"), (other, f"wake-{others}"))}
+        assert told[stuck["task_id"]] < told[other["task_id"]], "the task that is stuck has to come first"
+        assert_next_answer(lab, other)
+        queued = ask(lab, stuck, "queued")
+        time.sleep(2.5)
+        assert marks(lab, stuck)[queued] == "queued" and turns(dsh) == 3
+        assert said(lab, "after").count(
+            ("interrupted_settlement_failed", stuck["task_number"], "IntegrityError")) == 1
+        assert notices(lab, stuck) == [f"wake-{interrupted}"]
+        assert_redacted(lab, "after", "private-journal-value")
+    with journal(lab) as db:
+        db.execute("DROP TRIGGER refuse")
+    with client(lab, "again", impatient=True):
+        # The answer that had to wait comes now, and the lead isn't told a second time.
+        wait_until(lambda: f"wake-{queued}" in sent(lab, stuck))
+        assert "SECOND" in sent(lab, stuck)[f"wake-{queued}"]["text"]
+        wait_until(lambda: launched(lab, stuck)["pid"] is None)
+        assert "running" not in marks(lab, stuck).values()
+        assert notices(lab, stuck) == [f"wake-{interrupted}"]
+        assert notices(lab, other) == [f"wake-{others}"]
+        assert_nothing_ran_again(lab, "again", {dsh: 4, codex: 4})
+
+
 def room(lab):  # noqa: F811
     """Whether the lead can read the room; the Client may still be connecting again."""
     from teamup_client.ipc import ClientError
