@@ -1126,7 +1126,7 @@ def create_mcp(
                         type="text",
                         text=f"TeamUp: {pending} pending invitation(s). Call teamup_list_my_invitations.",
                     ))
-            if shared_dsh and name in PIN_TOOLS:
+            if session and shared_dsh and name in PIN_TOOLS:
                 content.append(TextContent(type="text", text=dsh_pin_notice(session["id"])))
             if pin and name in PIN_TOOLS:
                 content.append(TextContent(type="text", text=pin_notice(pin)))
