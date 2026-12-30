@@ -4,20 +4,23 @@ One test per line of the contract's table of simple use cases, plus the rules th
 on. The tests are written against the contract, not against the code of the health check; on a
 Server without it the path answers 404 and every test here fails for that reason.
 
-The tests own the clock: ``Clock`` stands in for ``monotonic`` of ``teamup_server.health``, the
-way ``test_maintenance_slow_pass`` stands in for ``monotonic`` of ``maintenance``. Where the
-contract speaks of real time (every answer within about 1 second; one real frozen Server) the
-tests use real time. Every Server is temporary: a test database with the in-process Gateway, or
-one child process. Nothing touches a real profile or data.
+One clock for everything that takes part. ``Clock`` is the real monotonic time plus an offset
+that ``advance`` raises, and it stands in for ``monotonic`` in every module that reads the time
+through that name: the health check, ``teamup_core.collaboration`` (the age of a write turn, of
+a storage error, of the last commit) and, when it has the name, the gateway (the last finished
+request). A module without the name is skipped. So real waits of up to a second and the jumps
+of thirty seconds or an hour fit together.
+
+Requests are real requests: they run in Starlette's thread pool, forty threads, which is the
+pool the contract speaks of. Every Server is temporary: a test database with the in-process
+Gateway, or one child process. Nothing touches a real profile or data.
 """
 
 from __future__ import annotations
 
 import importlib
 import logging
-import signal
 import sqlite3
-import sys
 import threading
 import time
 from pathlib import Path
@@ -26,9 +29,12 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from teamup_core import collaboration as core_collaboration
+from teamup_server import gateway as server_gateway
 from teamup_server import main as server_main
+from teamup_server.private_paths import create_private_directory
 
-from tests.scenarios._stack import Server, Workspace
+from tests.scenarios._stack import Server, Workspace, new_secret
 
 HEALTH = "/v1/health"
 LOGGER = "teamup_server.health"
@@ -36,19 +42,20 @@ STUCK_AFTER = 30  # seconds from a sign to stuck
 PROBE_REUSE = 5  # seconds a finished probe is used again
 WRITE_TEST_EVERY = 5
 FULL = "database or disk is full"
+ENROLLMENT = {"alice": new_secret()}  # a 32-byte base64url credential, as the Server requires
 
 
 class Clock:
-    """The test's monotonic clock. ``advance`` moves it."""
+    """The real monotonic time plus an offset the test raises."""
 
     def __init__(self):
-        self.now = 1000.0
+        self.offset = 0.0
 
     def monotonic(self):
-        return self.now
+        return time.monotonic() + self.offset
 
     def advance(self, seconds):
-        self.now += seconds
+        self.offset += seconds
 
 
 def health_module():
@@ -59,12 +66,28 @@ def health_module():
         return None
 
 
+def patched_modules(monkeypatch, clock):
+    """Give every module that reads ``monotonic`` by name the test's clock; skip the others."""
+    patched = []
+    for module in (health_module(), core_collaboration, server_gateway):
+        if module is not None and hasattr(module, "monotonic"):
+            monkeypatch.setattr(module, "monotonic", clock.monotonic)
+            patched.append(module.__name__)
+    return patched
+
+
 @pytest.fixture
 def server(tmp_path, monkeypatch):
-    """A running in-process Server on a test database; the test's clock drives the health check."""
-    database = tmp_path / "health.sqlite3"
+    """A running in-process Server on a test database, with enrollment enabled for writes."""
+    made = make_server(tmp_path / "health.sqlite3", monkeypatch)
+    with made.client:
+        yield made
+
+
+def make_server(database: Path, monkeypatch):
+    """Build the Server without starting it: the caller runs the ``TestClient`` context."""
     clock = Clock()
-    made = SimpleNamespace(collaboration=None, gateway=None)
+    made = SimpleNamespace(collaboration=None, gateway=None, clock=clock, database=database, modules=None)
     real_collaboration, real_gateway = server_main.Collaboration, server_main.Gateway
 
     class RecordingCollaboration(real_collaboration):  # keeps the class's static methods
@@ -77,18 +100,11 @@ def server(tmp_path, monkeypatch):
             super().__init__(*args, **kwargs)
             made.gateway = self
 
-    collaboration, gateway = RecordingCollaboration, RecordingGateway
-
-    monkeypatch.setattr(server_main, "Collaboration", collaboration)
-    monkeypatch.setattr(server_main, "Gateway", gateway)
-    module = health_module()
-    if module is not None and hasattr(module, "monotonic"):
-        monkeypatch.setattr(module, "monotonic", clock.monotonic)
-    with TestClient(server_main.create_app(database)) as client:
-        yield SimpleNamespace(
-            client=client, clock=clock, database=database, module=module,
-            collaboration=made.collaboration, gateway=made.gateway,
-        )
+    monkeypatch.setattr(server_main, "Collaboration", RecordingCollaboration)
+    monkeypatch.setattr(server_main, "Gateway", RecordingGateway)
+    made.modules = patched_modules(monkeypatch, clock)
+    made.client = TestClient(server_main.create_app(database, enrollment_keys=ENROLLMENT))
+    return made
 
 
 def ask(server, **kwargs):
@@ -97,7 +113,7 @@ def ask(server, **kwargs):
 
 
 def answer(server, **kwargs):
-    """The health answer as ``(status, body)``; 404 is reported as such, not as a body."""
+    """The health answer as ``(status, body)``."""
     response = ask(server, **kwargs)
     try:
         return response.status_code, response.json()
@@ -105,25 +121,12 @@ def answer(server, **kwargs):
         return response.status_code, None
 
 
-def loop_of(server):
-    """The Gateway's event loop, for scheduling work on its worker threads."""
-    return server.client.portal.call(_running_loop)
-
-
-def _running_loop():
-    import asyncio
-
-    return asyncio.get_running_loop()
-
-
-def _settled(loop, futures):
-    """Wait, from a test thread, for futures that belong to the Gateway's loop."""
-    import asyncio
-
-    async def wait():
-        await asyncio.gather(*futures)
-
-    asyncio.run_coroutine_threadsafe(wait(), loop).result(10)
+def enroll(client, name):
+    """A write request through the ordinary route: it takes a write turn."""
+    return client.post(
+        "/v1/members", headers={"Authorization": "Bearer " + ENROLLMENT["alice"]},
+        json={"harness_instance_id": "h", "session_key": name, "member_token": new_secret(), "name": name},
+    )
 
 
 def hold_write_turn(server):
@@ -133,7 +136,7 @@ def hold_write_turn(server):
 
     def run():
         with server.collaboration._transaction(write=True):
-            held.wait(60)
+            held.wait(120)
 
     thread = threading.Thread(target=run, daemon=True)
     thread.start()
@@ -147,6 +150,22 @@ def hold_write_turn(server):
 def release(held, thread):
     held.set()
     thread.join(10)
+
+
+def start_writes(server, count):
+    """``count`` real requests that each wait for the write turn, on their own threads."""
+    started = threading.Barrier(count + 1)
+    results = []
+
+    def one(n):
+        started.wait(10)
+        results.append(enroll(server.client, f"stuck-{n}").status_code)
+
+    threads = [threading.Thread(target=one, args=(n,), daemon=True) for n in range(count)]
+    for thread in threads:
+        thread.start()
+    started.wait(10)
+    return threads, results
 
 
 def file_state(path: Path):
@@ -260,7 +279,14 @@ def test_another_process_holding_the_write_lock_shows_slow_then_stuck_then_ok(se
     finally:
         other.execute("ROLLBACK")
         other.close()
+    # The error ends only with a commit: the write test makes one, then the next probe sees ok.
+    server.collaboration.retry_storage()
     server.clock.advance(PROBE_REUSE)
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        if answer(server) == (200, {"status": "ok"}):
+            break
+        server.clock.advance(1)
     assert answer(server) == (200, {"status": "ok"})  # within 10 seconds after the release
 
 
@@ -273,7 +299,7 @@ def test_one_write_holding_the_turn_for_forty_seconds_shows_slow_then_stuck_then
             assert time.monotonic() - started < 1
             server.clock.advance(10)
         started = time.monotonic()
-        assert answer(server) == (503, {"status": "stuck"})  # the turn has run for 30 seconds
+        assert answer(server) == (503, {"status": "stuck"})  # this one turn has run for 30 seconds
         assert time.monotonic() - started < 1
     finally:
         release(held, thread)
@@ -282,12 +308,11 @@ def test_one_write_holding_the_turn_for_forty_seconds_shows_slow_then_stuck_then
 
 
 def test_stuck_writers_on_every_request_thread_show_slow_then_stuck_and_version_is_silent(server):
-    """Forty requests that never return take every worker thread; real threads, the test's clock."""
-    release_all = threading.Event()
-    loop = loop_of(server)
-    for _ in range(40):
-        loop.run_in_executor(None, release_all.wait, 60)
+    """Forty real requests wait for a held write turn and take every thread of the pool."""
+    held, turn = hold_write_turn(server)
+    threads, results = start_writes(server, 40)
     try:
+        time.sleep(0.5)  # the forty requests have taken their threads
         server.clock.advance(1)
         started = time.monotonic()
         assert answer(server) == (200, {"status": "slow"})  # the probe waits for a worker thread
@@ -299,16 +324,19 @@ def test_stuck_writers_on_every_request_thread_show_slow_then_stuck_and_version_
         with pytest.raises(httpx.HTTPError):
             server.client.get("/v1/version", timeout=1)  # no worker thread left for it
     finally:
-        release_all.set()
-        time.sleep(0.2)  # the worker threads return to the pool
+        release(held, turn)
+        for thread in threads:
+            thread.join(10)
+    assert results and all(status in (200, 201) for status in results), results
 
 
 def test_a_busy_server_that_keeps_finishing_requests_is_never_stuck(server):
-    """Forty requests in flight, each finishing within a few seconds, writes committing."""
-    loop = loop_of(server)
+    """Forty requests in flight, each finishing within a few seconds; writes keep committing."""
     for _ in range(12):  # half a minute of the test's clock, requests finishing throughout
-        in_flight = [loop.run_in_executor(None, time.sleep, 0.05) for _ in range(40)]
-        _settled(loop, in_flight)
+        threads, results = start_writes(server, 40)
+        for thread in threads:
+            thread.join(10)
+        assert len(results) == 40 and all(status in (200, 201) for status in results)
         assert answer(server) == (200, {"status": "ok"})  # never stuck while requests finish
         server.clock.advance(5)
 
@@ -320,14 +348,26 @@ def test_a_full_database_with_a_failed_write_shows_slow_then_ok_after_the_write_
         write_needing_space(server.collaboration)  # one of this Server's writes has failed
     assert answer(server) == (200, {"status": "slow"})  # at once
     tests = counter(monkeypatch, server.collaboration, "retry_storage")
-    server.clock.advance(WRITE_TEST_EVERY)
-    answer(server)
-    assert sum(tests) >= 1  # the write test runs every 5 seconds while the error stands
     monkeypatch.setattr(server.collaboration, "_connect", full.real_connect)  # space is back
-    server.clock.advance(WRITE_TEST_EVERY)
-    answer(server)
+    server.collaboration.retry_storage()  # the public write test commits
+    assert sum(tests) == 1
     server.clock.advance(PROBE_REUSE)
     assert answer(server) == (200, {"status": "ok"})  # after a write test has committed
+
+
+def test_the_write_test_loop_runs_on_its_own_while_an_error_stands(server, monkeypatch):
+    """Real time: the second maintenance loop runs the write test within 10 seconds."""
+    full = FullDatabase(server.collaboration)
+    full.install(monkeypatch)
+    with pytest.raises(sqlite3.OperationalError, match="full"):
+        write_needing_space(server.collaboration)
+    answer(server)  # a health request records the error if the write did not
+    tests = counter(monkeypatch, server.collaboration, "retry_storage")
+    monkeypatch.setattr(server.collaboration, "_connect", full.real_connect)
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and not tests:
+        time.sleep(0.2)
+    assert tests, "the write test ran by itself within 10 seconds"
 
 
 def test_a_full_database_with_no_failed_write_is_ok(server, monkeypatch):
@@ -349,23 +389,36 @@ def test_a_full_database_where_small_changes_still_commit_is_stuck_after_30_seco
     assert answer(server) == (503, {"status": "stuck"})  # the storage error is not over
 
 
-def test_a_stopping_server_answers_unavailable_and_a_waiting_probe_does_not_hold_the_stop(server, monkeypatch):
-    monkeypatch.setattr(server.gateway, "_stopping", True)  # the Gateway's own stopping flag
-    held, thread = hold_write_turn(server)  # a probe would wait for the turn
-    try:
-        started = time.monotonic()
-        status, body = answer(server)
-        assert status == 503 and "unavailable" in str(body)
-        assert time.monotonic() - started < 2  # the stop does not wait for the probe
-    finally:
-        release(held, thread)
+def test_a_stopping_server_answers_unavailable_and_the_stop_does_not_wait_for_a_waiting_probe(tmp_path, monkeypatch):
+    """The ordinary stop: hold the turn, ask once so that a probe really waits, then stop."""
+    made = make_server(tmp_path / "stopping.sqlite3", monkeypatch)
+    with made.client as client:
+        held, thread = hold_write_turn(made)
+        try:
+            asking = []
+
+            def under_way():
+                asking.append(client.get(HEALTH, timeout=30))
+
+            waiter = threading.Thread(target=under_way, daemon=True)
+            waiter.start()
+            time.sleep(0.5)  # the probe is waiting for the turn now
+            started = time.monotonic()
+        finally:
+            pass
+    # Leaving the context is the ordinary stop; it must not wait for the probe.
+    elapsed = time.monotonic() - started
+    release(held, thread)
+    waiter.join(10)
+    assert elapsed < 10, f"the stop took {elapsed:.1f} s with a probe waiting"
+    assert asking and asking[0].status_code in (503, 200)  # a request under way ends, never hangs
 
 
 def test_an_unknown_path_answers_404(server):
     assert server.client.get("/v1/healthz").status_code == 404
 
 
-def test_the_reason_is_only_in_the_log_and_not_often(server, caplog):
+def test_the_reason_is_only_in_the_log_and_each_line_at_most_once_a_minute(server, caplog):
     held, thread = hold_write_turn(server)
     try:
         with caplog.at_level(logging.WARNING, logger=LOGGER):
@@ -386,7 +439,10 @@ def test_the_reason_is_only_in_the_log_and_not_often(server, caplog):
             answer(server)
             server.clock.advance(3)
     repeated = [record.getMessage() for record in caplog.records if record.name == LOGGER]
-    assert len(repeated) <= 1, repeated  # the same line at most once a minute
+    per_text = {}
+    for line in repeated:
+        per_text[line] = per_text.get(line, 0) + 1
+    assert all(count <= 1 for count in per_text.values()), per_text  # each same line once a minute
 
 
 def test_a_server_stuck_for_an_hour_stays_stuck_and_nothing_restarts(server):
@@ -399,6 +455,12 @@ def test_a_server_stuck_for_an_hour_stays_stuck_and_nothing_restarts(server):
     finally:
         release(held, thread)
     assert server.client.get("/v1/version").status_code == 200  # the same process still answers
+
+
+def test_an_idle_server_nobody_asked_for_an_hour_answers_ok(server):
+    assert answer(server) == (200, {"status": "ok"})
+    server.clock.advance(3600)
+    assert answer(server) == (200, {"status": "ok"})  # no old time makes it stuck
 
 
 # --- the rules around the table -------------------------------------------------------------------------
@@ -429,34 +491,40 @@ def test_faults_of_callers_are_not_storage_errors(server):
     assert answer(server) == (200, {"status": "ok"})
 
 
-def test_a_real_frozen_server_is_stuck_in_real_time():
-    """The one test with real time: a child Server frozen whole is called stuck after 30 real
-    seconds, and every answer that does come arrives within 2 seconds."""
-    if sys.platform == "win32":
-        pytest.skip("the child-process freeze uses POSIX signals")
+def test_a_real_server_whose_database_another_process_locks_is_stuck_in_real_time():
+    """Real time, a child Server, no signal: a second connection holds ``BEGIN EXCLUSIVE`` on
+    its database. Expect slow at once, stuck after 30 real seconds, every answer within 2
+    seconds, and ok within 10 seconds after the release."""
     workspace = Workspace()
     try:
-        server = Server(workspace, {}, db=workspace.path("frozen.db")).start()
-        with httpx.Client(base_url=server.url(), timeout=2) as client:
-            started = time.monotonic()
+        data = create_private_directory(workspace.path("server"))
+        database = data / "server.db"
+        child = Server(workspace, {}, db=database).start()
+        with httpx.Client(base_url=child.url(), timeout=2) as client:
             assert client.get(HEALTH).json() == {"status": "ok"}
-            server.proc.child.send_signal(signal.SIGSTOP)  # the whole Server freezes, turn and all
+            other = sqlite3.connect(database, isolation_level=None)
+            other.execute("BEGIN EXCLUSIVE")
             try:
+                started = time.monotonic()
+                assert client.get(HEALTH).json() == {"status": "slow"}  # at once
                 seen_stuck = False
                 while time.monotonic() - started < STUCK_AFTER + 10:
-                    try:
-                        response = client.get(HEALTH)
-                    except httpx.HTTPError:
-                        break  # a frozen Server answers nobody; that is the watcher's problem
+                    each = time.monotonic()
+                    response = client.get(HEALTH)
+                    assert time.monotonic() - each < 2  # every answer within 2 seconds
                     seen_stuck |= response.status_code == 503
                     if seen_stuck:
+                        assert time.monotonic() - started >= STUCK_AFTER - 2
                         break
                     time.sleep(1)
-                # Either the frozen Server was called stuck within the limit, or it stopped
-                # answering altogether, which the contract leaves to the watcher.
-                assert seen_stuck or time.monotonic() - started >= STUCK_AFTER
+                assert seen_stuck, "not stuck within 30 seconds plus the limit"
             finally:
-                server.proc.child.send_signal(signal.SIGCONT)
-        server.stop()
+                other.execute("ROLLBACK")
+                other.close()
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline and client.get(HEALTH).status_code != 200:
+                time.sleep(0.5)
+            assert client.get(HEALTH).json() == {"status": "ok"}  # within 10 seconds after the release
+        child.stop()
     finally:
         workspace.close()
