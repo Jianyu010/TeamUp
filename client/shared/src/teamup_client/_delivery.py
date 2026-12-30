@@ -882,6 +882,10 @@ class DeliveryManager:
                 return "unknown"
             observation = await inspect(lease.address, slot.marker, slot.submission_id, retract=False)
             status = getattr(observation, "status", "unsupported")
+            # A completed turn with an edited input cannot settle automatically.
+            # Owner review already requires a bounded set and no open write.
+            if status == "completed" and _observed_revision(slot, observation) is None:
+                status = "ambiguous"
         else:
             status = await self._inspect_single_slot(driver, lease.address, slot, retract=False)
         queue = await self._inspect_queue(lease, slot)
