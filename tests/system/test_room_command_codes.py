@@ -28,8 +28,7 @@ REACHABLE = {
     "board_read_required", "board_ack_required",  # reviewable
     "conflict", "forbidden", "not_found", "unauthorized", "invalid_mention", "invalid_request",
     "invitation_token_retired",  # refused for good
-    "server_generation_changed", "membership_changed", "member_identity_changed", "room_archived",
-    "unsupported_capability",  # invalidation
+    "server_generation_changed", "membership_changed", "member_identity_changed", "room_archived",  # invalidation
     "rate_limited", "binding_cooldown", "wake_in_flight", "sync_reset_required",  # a delay after dispatch
 }
 GROUPS = ("REVIEWABLE_REJECTIONS", "TEMPORARY_AFTER_DISPATCH", "REFUSED_FOR_GOOD", "INVALIDATING", "NATIVE_OTHER")
@@ -72,6 +71,26 @@ def raised_on_room_command_paths() -> set[str]:
                         if isinstance(argument, ast.Constant) and isinstance(argument.value, str):
                             codes.add(argument.value)
     return codes
+
+
+def test_every_reachable_definitive_refusal_is_in_exactly_one_group():
+    """The comparison itself: every code on the list is in one group of the Client, never two."""
+    seen = {}
+    for group, codes in groups().items():
+        for code in codes:
+            assert code not in seen, f"{code} is in both {seen[code]} and {group}"
+            seen[code] = group
+    for code in sorted(REACHABLE):
+        assert code in seen, f"{code} is in no group of the Client"
+
+
+def test_unsupported_capability_is_the_clients_own_refusal_for_good():
+    """The Server never answers unsupported_capability on this route; it is the Client's own
+    decision when a required capability is gone, a refusal for good (room-sync.md, line of
+    "Permanent capability loss ends the request as a refusal for good")."""
+    assert "unsupported_capability" not in REACHABLE
+    assert "unsupported_capability" not in raised_on_room_command_paths()
+    assert "unsupported_capability" in groups()["REFUSED_FOR_GOOD"]
 
 
 def test_a_room_command_path_raises_no_code_that_is_not_on_the_list():
