@@ -14,7 +14,7 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
-from scripts.ci.gate import GitHub, load_policy
+from scripts.ci.gate import GitHub, load_policy, no_review_reason
 
 WORKER = "Jianyu010/teamup-model-worker"
 API = "https://api.github.com"
@@ -149,26 +149,6 @@ def review_payload(value: dict[str, Any], sha: str) -> dict[str, Any]:
     }
 
 
-REVIEWED_BASES = ("main", "experimental")
-TRUSTED_AUTHORS = ("OWNER", "MEMBER", "COLLABORATOR")
-
-
-def no_review_reason(pull: dict[str, Any]) -> tuple[str, bool]:
-    """Why the private run ended without a review, and whether any run could give one."""
-    base = str((pull.get("base") or {}).get("ref") or "")
-    if base not in REVIEWED_BASES:
-        return (
-            f"the base branch is `{base}`; the robot reviews `main` and `experimental`",
-            True,
-        )
-    if pull.get("draft"):
-        # Not permanent: the same head is reviewed once the pull request is ready.
-        return "the pull request is a draft", False
-    if pull.get("author_association") not in TRUSTED_AUTHORS:
-        return "the author is not a collaborator", True
-    return "the private review run ended without a review", False
-
-
 def no_review_body(sha: str, reason: str, never: bool) -> str:
     """The statement the gate reads: a marker for it, then one line for people."""
     return (
@@ -177,27 +157,36 @@ def no_review_body(sha: str, reason: str, never: bool) -> str:
     )
 
 
+def say_no_review(gh: GitHub, path: str, sha: str, pull: dict[str, Any]) -> str:
+    """Post the statement that no review ran for ``sha``; return its reason."""
+    reason, never = no_review_reason(pull)
+    gh.call(
+        "POST",
+        f"{path}/reviews",
+        {"commit_id": sha, "event": "COMMENT", "body": no_review_body(sha, reason, never)},
+    )
+    return reason
+
+
 def publish_review(gh: GitHub, pr: int, sha: str, force: str) -> str | None:
-    """Post the worker's review; return the reason when the run ended without one."""
+    """Post the worker's review; return the reason when no review ran.
+
+    Nothing is posted for a commit that is no longer the pull request's open head.
+    """
     path = f"/pulls/{pr}"
     pull = gh.call("GET", path)
-    if pull["head"]["sha"] != sha or pull["state"] != "open" or pull["draft"]:
+    if pull["head"]["sha"] != sha or pull["state"] != "open":
         return None
+    if pull["draft"]:
+        # No run is dispatched for a draft, and the head is still told why.
+        return say_no_review(gh, path, sha, pull)
     value = result("review", pr=str(pr), sha=sha, force=force)
     if value.get("status") == "no-review":
         # The reason is read from the pull request as it is when the run has ended.
         pull = gh.call("GET", path)
-        reason, never = no_review_reason(pull)
-        gh.call(
-            "POST",
-            f"{path}/reviews",
-            {
-                "commit_id": sha,
-                "event": "COMMENT",
-                "body": no_review_body(sha, reason, never),
-            },
-        )
-        return reason
+        if pull["head"]["sha"] != sha or pull["state"] != "open":
+            return None
+        return say_no_review(gh, path, sha, pull)
     payload = review_payload(value, sha)
     pull = gh.call("GET", path)
     if pull["head"]["sha"] != sha or pull["state"] != "open" or pull["draft"]:

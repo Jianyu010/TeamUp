@@ -113,6 +113,9 @@ NO_REVIEW_MARKER = re.compile(
     r"<!--\s*opencode-review:none sha=([0-9a-f]{40}) never=([01])\s*-->"
 )
 NO_REVIEW_LINE = "No OpenCode review ran for this commit: "
+# The bases the private program reviews, and the reason a run gives when nothing else does.
+REVIEWED_BASES = ("main", "experimental")
+NO_REVIEW_PRIVATE = "the private review run ended without a review"
 REVIEW_STATE = re.compile(r"<!--\s*opencode-review:state=([A-Za-z0-9+/=_-]+)\s*-->")
 REVIEW_FINDING = re.compile(r"<!--\s*opencode-review:finding=(F[1-9][0-9]*)\s*-->")
 FINDING_REPLY = re.compile(
@@ -826,7 +829,7 @@ def layer1_verdicts(
         not (exempt or outside)
         and not pull.get("draft")
         and not _own_reviews(sha, _reviews(gh, number))
-        and not _never_reviews(sha, _reviews(gh, number))
+        and not _never_reviews(sha, _reviews(gh, number), pull)
     ):
         runs = _review_runs(gh, sha)
         latest = max(
@@ -897,7 +900,7 @@ def findings_verdict(
         return "success", "no review needed: only review-exempt paths changed"
     sha, number = pull["head"]["sha"], int(pull["number"])
     if not _own_reviews(sha, _reviews(gh, number)):
-        statement = no_review_statement(sha, _reviews(gh, number))
+        statement = no_review_statement(sha, _reviews(gh, number), pull)
         if statement is not None:
             return "pending", f"no OpenCode review ran for this commit: {statement[0]}"
         return "pending", "waiting for the OpenCode review of this commit"
@@ -951,11 +954,12 @@ def request_review(
     without a review, has had fewer than ``REVIEW_RERUNS`` attempts and ended
     ``REVIEW_RERUN_AFTER_S`` ago. A run still going or cancelled (a newer head replaced it) is
     left alone. ``force`` dispatches a review of a head the reviewer would skip as reviewed.
-    A run that stated it could never give a review is neither dispatched nor re-run.
+    A run that stated it could never give a review is neither dispatched nor re-run, as
+    long as its reason still holds for the pull request.
     ``reviews`` are the PR's reviews as the judgement already read them, when it has.
     """
     number, sha = int(pull["number"]), pull["head"]["sha"]
-    if _never_reviews(sha, _reviews(gh, number) if reviews is None else reviews):
+    if _never_reviews(sha, _reviews(gh, number) if reviews is None else reviews, pull):
         return ""
     runs = gh.review_runs(sha)
     if not runs:
@@ -1029,14 +1033,36 @@ def _only_review_missing(problems: list[str]) -> bool:
     )
 
 
+def no_review_reason(pull: dict[str, Any]) -> tuple[str, bool]:
+    """Why a run of this pull request ends without a review, and whether any run could give one.
+
+    ``never`` is True only while the pull request stays in a state the robot does not
+    review at all: another base branch, or an author who is not a collaborator. A draft
+    is not permanent, because the same head is reviewed once the pull request is ready.
+    """
+    base = str((pull.get("base") or {}).get("ref") or "")
+    if base not in REVIEWED_BASES:
+        return (
+            f"the base branch is `{base}`; the robot reviews `main` and `experimental`",
+            True,
+        )
+    if pull.get("draft"):
+        return "the pull request is a draft", False
+    if pull.get("author_association") not in TRUSTED_AUTHORS:
+        return "the author is not a collaborator", True
+    return NO_REVIEW_PRIVATE, False
+
+
 def no_review_statement(
-    sha: str, reviews: list[dict[str, Any]]
+    sha: str, reviews: list[dict[str, Any]], pull: dict[str, Any] | None = None
 ) -> tuple[str, bool] | None:
     """The reviewer's newest statement that a run of ``sha`` ended without a review.
 
     Returns ``(reason, never)``; ``never`` is True when no run could have given a
     review. Only the reviewer's own reviews count, so a marker written by anyone
-    else is ignored. A statement for another commit is not read.
+    else is ignored. A statement for another commit is not read. With ``pull``, a
+    statement whose reason no longer holds for the pull request is left out: a
+    reason read from the pull request lasts only as long as that state does.
     """
     found: list[tuple[str, str, bool]] = []
     for review in reviews:
@@ -1049,22 +1075,25 @@ def no_review_statement(
         lines = body[marker.end() :].strip().splitlines()
         if not lines or not lines[0].startswith(NO_REVIEW_LINE):
             continue
-        found.append(
-            (
-                str(review.get("submitted_at") or ""),
-                lines[0][len(NO_REVIEW_LINE) :],
-                marker.group(2) == "1",
-            )
-        )
+        reason, never = lines[0][len(NO_REVIEW_LINE) :], marker.group(2) == "1"
+        if (
+            pull is not None
+            and reason != NO_REVIEW_PRIVATE
+            and no_review_reason(pull) != (reason, never)
+        ):
+            continue
+        found.append((str(review.get("submitted_at") or ""), reason, never))
     if not found:
         return None
     _, reason, never = max(found)
     return reason, never
 
 
-def _never_reviews(sha: str, reviews: list[dict[str, Any]]) -> bool:
-    """Whether a run of ``sha`` stated that no run could give it a review."""
-    statement = no_review_statement(sha, reviews)
+def _never_reviews(
+    sha: str, reviews: list[dict[str, Any]], pull: dict[str, Any] | None = None
+) -> bool:
+    """Whether a run of ``sha`` stated that no run could give it a review, and still cannot."""
+    statement = no_review_statement(sha, reviews, pull)
     return statement is not None and statement[1]
 
 
@@ -1074,6 +1103,7 @@ def review_problems(
     runs: list[dict[str, Any]],
     review_jobs: Callable[[int], list[dict[str, Any]]],
     since: str = "",
+    pull: dict[str, Any] | None = None,
 ) -> list[str]:
     """Why the OpenCode review does not clear ``sha`` (empty when it does).
 
@@ -1085,7 +1115,7 @@ def review_problems(
     """
     own = _own_reviews(sha, reviews)
     if not own:
-        statement = no_review_statement(sha, reviews)
+        statement = no_review_statement(sha, reviews, pull)
         if statement is not None:
             return [f"{NO_REVIEW_REASON}{statement[0]}"]
         return [NO_REVIEW]
@@ -1287,7 +1317,7 @@ def auto_problems(gh: GitHub, pull: dict[str, Any], required: list[str]) -> list
         return problems
     reviews = _reviews(gh, number)
     review_runs = _review_runs(gh, sha) if _own_reviews(sha, reviews) else []
-    review_issues = review_problems(sha, reviews, review_runs, gh.review_jobs, since)
+    review_issues = review_problems(sha, reviews, review_runs, gh.review_jobs, since, pull)
     if not review_issues:
         review_issues = review_finding_problems(gh, pull, reviews)
     return problems + review_issues
