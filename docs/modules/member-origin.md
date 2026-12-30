@@ -22,6 +22,8 @@ A member has one kind. The Server fixes it once: at creation, or later by the ow
 
 **It never changes.** Enrolling the same session again, a new binding, a binding taken over with `force`, a displaced token and its replacement: none of them writes or changes a kind. A member whose kind is not `unknown` cannot be given another one, by any call. A new session key makes a new member, with its own record. A retired member stays retired.
 
+The kind belongs to the member, not to the session that uses it. Whoever holds the account sign-in can take a `normal` member over, and the kind stays `normal`. The Client refuses a takeover for a member it knows as a worker; the Server cannot tell.
+
 **A session that already has a member.** The answer depends on whether the call names a kind.
 
 - **With an explicit `origin`** (`normal` or `worker`): the same kind with the same member token gives the same profile back; nothing is written, and the stored point stays where it was. The same kind with a different member token is `409 conflict` as well; nothing is mutated and no token is replaced. Any other kind, including `unknown`, is `409 conflict`. A reconnect never promotes a member whose record is `unknown`.
@@ -29,14 +31,16 @@ A member has one kind. The Server fixes it once: at creation, or later by the ow
 
 **The owner's one-time call.** `record_member_origin` gives a member whose kind is `unknown` its kind. It is the one exception to "at creation", and it is narrow.
 
-- One write transaction checks together that the member belongs to the calling account, that the account is enabled, that the member is not retired and that the kind is still `unknown`. If one of them fails, nothing is written. Of two calls at the same time, one wins and the other is refused.
+- One write transaction checks together that the member belongs to the calling account, that the account is enabled, that the member is not retired, that the kind is still `unknown` and, for `normal`, that the Server's own data does not say the member's binding is pinned. If one of them fails, nothing is written. Of two calls at the same time, one wins and the other is refused.
+- **A static or pinned binding never becomes `normal`.** The Client refuses `sessions origin … normal` and the list for a static or pinned binding, and says why: several chats can share it, so nobody can tell which one is speaking. It says what to do: use a session of its own. The Server refuses `normal` as well when its own data says the member's binding is pinned (`member_bindings.binding_pinned` is 1), on the one-time call and on a provisioning call that sets `binding_pinned`; the answer is `409 binding_pinned`. Where that flag is NULL, an older row, the Server cannot tell, and the Client's refusal stands.
 - The requester's member ID is required for `worker` and refused for `normal`. The Server checks it for its form only: it does not look it up and says nothing about it.
 - The call is offered only on the owner's command line, under `teamup-client sessions`, after a question to the owner; never through MCP and never automatically at a reconnect. That question is a safeguard of the Client, not proof for the Server. A button in Workspace comes later and is not part of this page.
-- **The subcommand.** `teamup-client sessions origin <harness_instance_id> <session_key> normal`, and `teamup-client sessions origin <harness_instance_id> <session_key> worker --requester <member_id>`. It asks the owner a question that names the member and the kind: "Record <name> as a normal session of this device?" or "Record <name> as a background worker, given work by <requester>?" The owner answers yes or no, and no answer writes nothing. The command refuses in two cases: the member belongs to another or unknown installation, and the installation is or was set up for background workers.
+- **The subcommand.** `teamup-client sessions origin <harness_instance_id> <session_key> normal`, and `teamup-client sessions origin <harness_instance_id> <session_key> worker --requester <member_id>`. It asks the owner a question that names the member and the kind: "Record <name> as a normal session of this device?" or "Record <name> as a background worker, given work by <requester>?" The owner answers yes or no, and no answer writes nothing. The command refuses in three cases: the member belongs to another or unknown installation, the installation is or was set up for background workers, and the binding is static or pinned.
 - The Client offers it only for members of sessions that this Client knows itself and that were never background workers. A member of another or unknown installation is refused, also in a list. The Client remembers that an installation has had workers, even after the policy is gone.
 - A session of an installation that is set up for background workers can't use `connect_binding` at all, with or without `force`. The owner's own `teamup-client sessions … bind` is refused for such an installation in the same way. Its members come only from the supervisor.
 - These last two are checks of the Client. A program with the owner's account sign-in could get around them.
 - An owner with many sessions can confirm a list in one step. Each member is its own write; valid ones succeed, and the answer says for each one what happened. The frame is checked first: no list, an empty one, more than 100 entries or the same member twice is `422 invalid_request` for the whole call, and nothing is written.
+- **The owner sees the kind.** `teamup-client sessions` shows the kind of each session: `normal`, `worker`, `unknown`, or "can't be read" with an older or unreachable Server. It reads the account's own member list on the Server with the enrollment session every time, and keeps no copy in the Client that could be outdated. No other account and no agent sees it. `teamup-client sessions origin` without further arguments lists the sessions that are `unknown` and could become `normal`, without static ones and workers, and asks one question for all of them.
 
 **When the Client sends a kind.** The value of `normal` depends on this, so the rule is exact.
 
@@ -60,7 +64,7 @@ A member has one kind. The Server fixes it once: at creation, or later by the ow
 **An upgraded, older or restored database.**
 
 - **Upgraded:** every member that existed before has `unknown`. New members get their kind.
-- **An older Server opens the same database:** it does not know the record, ignores it and keeps working, because the change only adds a table and columns and leaves `PRAGMA user_version` where it is. The record is still there when a newer Server opens the database again.
+- **An older Server opens the same database:** it does not know the record, ignores it and keeps working, because the change adds new tables only, puts no column on an existing table and leaves `PRAGMA user_version` where it is, so an older Server's queries keep their shape. The new tables are the Server's `member_origins`, one row per member with its kind and its stored point, and the Client's `session_proofs`. The record is still there when a newer Server opens the database again.
 - **Restored from a backup:** the record and its stored point come back together with the counter, because they live in the same database. A member that was `unknown` in the backup is `unknown` again. A `normal` member keeps its stored point, so messages from before it stay information. A restore never makes a record better.
 
 **Older Clients and Servers.**
@@ -68,7 +72,7 @@ A member has one kind. The Server fixes it once: at creation, or later by the ow
 - **A new Client with an older Server:** `POST /v1/account/members` answers `405`. Nothing was written, so the Client enrolls once through `POST /v1/members`, without `origin`; the member is `unknown` and the answer stays no. Every other error stays an error and never leads to this second way. The one-time routes are not used. After the Server's upgrade these members are still `unknown`, until the owner's one-time call.
 - **An older Client with a newer Server:** only members that this Client creates are `unknown`. Existing `normal` members keep their kind, also when an older Client reconnects them.
 
-**Nobody reads the record through an interface, with one exception.** It is not part of a message, an event, a history row, a member list, a binding status or a room roster, so another account learns nothing it could not learn today; the profiles that members and rooms share stay as they are. The one exception is the answer to the owner's own calls with an account session made for enrolling: the member profile of a provisioning call and the one-time call's answer carry `origin`, and the provisioning call's profile also carries `cutoff_message_id`.
+**Nobody reads the record through an interface, with one exception.** It is not part of a message, an event, a history row, a member list, a binding status or a room roster, so another account learns nothing it could not learn today; the profiles that members and rooms share stay as they are. The one exception is the answer to the owner's own calls with an account session made for enrolling: the member profile of a provisioning call and the one-time call's answer carry `origin`, the provisioning call's profile also carries `cutoff_message_id`, and the account's own member list carries `origin` beside each member.
 
 **No hints for other accounts.** On the one-time call the Server authenticates the account first: `401 unauthorized` without a valid enrollment session. Then it looks the member up among the account's own members: a member of another account and one that does not exist get the same `404 not_found`, before anything else is checked. Only then does it check whether the member is retired (`409 member_retired`), whether the kind is still `unknown` (`409 conflict`) and the form of the body (`422 invalid_request`).
 
@@ -79,6 +83,7 @@ A member has one kind. The Server fixes it once: at creation, or later by the ow
 | `POST /v1/account/members` | today's enrollment body, plus `origin` (`normal` or `worker`) and `requester_member_id` | the member profile, with `origin` and `cutoff_message_id` | `401`, `405` (an older Server), `409 conflict`, `409 member_retired`, `422 invalid_request` |
 | `POST /v1/account/members/{member_id}/origin` | `{"origin": "normal" \| "worker", "requester_member_id"?: str}` | `{"member_id", "origin", "recorded_at", "cutoff_message_id"}` | `401`, `404 not_found`, `409 conflict`, `409 member_retired`, `422 invalid_request` |
 | `POST /v1/account/members/origin` | `{"members": [{"member_id", "origin", "requester_member_id"?}, ...]}` | `{"results": [{"member_id", "status": "recorded" \| "refused", "code"?: str}, ...]}` | `401`, `422 invalid_request` |
+| `GET /v1/account/members` | – | the account's own members, each with `origin` and `binding_pinned` | `401` |
 
 - Without `origin`, `POST /v1/account/members` is today's enrollment and the record is `unknown`. A `requester_member_id` without `origin` is `422 invalid_request`.
 - The calls take every argument that `enroll` takes today: `harness_instance_id`, `session_key`, `member_token`, `binding_pinned`, `role_description`, `name` and `description`.
@@ -87,6 +92,7 @@ A member has one kind. The Server fixes it once: at creation, or later by the ow
 - `POST /v1/members` never carries `origin`, and the profiles that members and rooms share stay exactly as they are.
 - In the list call, `422 invalid_request` is for the frame only: no list, an empty one, more than 100 entries, or the same member twice. Then nothing is written. Everything about a single entry is answered in that entry, also a `worker` without a requester. Its `code` is one of `not_found`, `member_retired`, `conflict` and `invalid_request`, with the same meaning as in the single call.
 - A `404` from the one-time routes means that the member is foreign or absent. The Client never enrolls after it.
+- `GET /v1/account/members` is today's route. Its answer gains `origin` and `binding_pinned` beside each member, and nothing else changes.
 
 ## Simple use cases
 
@@ -139,3 +145,12 @@ A member has one kind. The Server fixes it once: at creation, or later by the ow
 | An older Client reconnects an existing `normal` member | the kind stays `normal` |
 | Another account reads a message, a history row, a member list or a binding status | nothing new |
 | The requester's member ID belongs to another account or does not exist | accepted for its form; the Server says nothing about it |
+| A `404` from a one-time route | the Client never enrolls after it |
+| A retired member's session is enrolled again | `409 member_retired`; the member stays retired |
+| An older Client approves an already approved session again | the proof is gone; a member not enrolled yet sends no kind and is `unknown`, an enrolled `normal` member keeps the Server's record |
+| The account credential states a wrong kind | the Server records it; the account sign-in can state any kind, and a worker recorded as `normal` is the dangerous direction |
+| `sessions origin … normal`, or the list, for a static or pinned binding | the Client refuses, says that several chats can share it and that a session of its own is needed; the Server refuses `normal` for a binding its own data says is pinned |
+| `teamup-client sessions` | each session shows its kind from the account's own member list on the Server: `normal`, `worker`, `unknown`, or "can't be read" with an older or unreachable Server |
+| `teamup-client sessions origin` without further arguments | it lists the sessions that are `unknown` and could become `normal`, without static ones and workers, and asks one question for all of them |
+| A session takes a `normal` member over | the kind stays `normal`; it belongs to the member, not to the session |
+| A session takes a `worker` member over | the Client refuses; the Server cannot tell |
