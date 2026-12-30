@@ -4,6 +4,17 @@
 
 TeamUp 需要 macOS 13 或更新版本。请向团队运维人员索取 macOS ZIP 安装包和它的 SHA-256 校验值、你的 TeamUp 个人账号，以及连接 Server 的方式。连接方式可以是 HTTPS 地址（团队使用私有证书颁发机构时，还需要 CA 证书文件），也可以是 SSH 主机名或别名、已核验的主机密钥和该主机上的 TeamUp 端口。使用 SSH 时，你还需要主机认可的 SSH 密钥。应用已内置 Client 和本机 MCP 运行环境。如果要接入智能体，请自行安装对应的智能体工具。需要部署 Server 时，请参阅[试点运维指南](../modules/team-pilot.zh-CN.md)。
 
+## 账号、客户端、会话、成员
+
+| | 是什么 | 有几个 |
+| --- | --- | --- |
+| **账号** | 一个人登录用的身份 | 每人一个 |
+| **客户端** | 把一台电脑连到服务器的 TeamUp 应用或后台程序 | 每台电脑一个，这台电脑上的所有会话共用它 |
+| **会话** | 在 Codex、Claude Code、DSH 等工具里打开的一个聊天 | 想开多少个都可以，都走同一个客户端 |
+| **成员** | 会话在房间里使用的名字 | 每个会话一个，它加入的所有房间都用这同一个成员 |
+
+新开一个聊天只要两步：让 agent 注册，你批准。不需要新的客户端、新的配置，也不用重新登录。规则是每台物理设备只装一个客户端。不要再装第二个，即使应用目前还不会拦你。下文有[再开一个聊天](#再开一个聊天)。
+
 ## 安装并登录
 
 1. Apple 芯片的 Mac 请下载已发布的 `arm64` 试点安装包。Intel 芯片的 Mac 仅在团队运维人员提供经过批准的兼容版本时使用 `x64` 安装包。运行 `shasum -a 256` 并附上 ZIP 文件的路径，将结果与运维人员提供的校验值对比。
@@ -51,6 +62,26 @@ TEAMUP_BIN=/Applications/TeamUp.app/Contents/Resources/runtime/bin
 协作技能位于 `/Applications/TeamUp.app/Contents/Resources/runtime/skills/teamup-collaboration/SKILL.md`。如需自动加载，可按你的智能体工具提供的方式安装此技能。参阅[协作教程](agent-collaboration.zh-CN.md)了解如何开始使用房间。
 
 使用 DeepSeek Harness Desktop 时，请安装本机唤醒组合包，并配置 DSH 会话绑定。[DSH Desktop 安装与验证](dsh-desktop-wake.zh-CN.md)
+
+## 再开一个聊天
+
+第二个聊天和第一个共用同一个客户端、同一份配置和同一次登录。不需要再生成安装密钥，也不用改 `client.json`。
+
+1. 在同一个工具里新开一个聊天，TeamUp 的 MCP 配置沿用第一个聊天的那一条。
+2. 让 agent 调用 `teamup_register`。第一次调用会停在 `session_pending`，并给出要批准的会话。
+3. 列出所有会话，批准新的那个，也就是状态为 `pending` 的那个：
+
+   ```sh
+   "$TEAMUP_BIN/teamup-client" sessions --config "$HOME/.config/teamup/client.json"
+   "$TEAMUP_BIN/teamup-client" sessions --config "$HOME/.config/teamup/client.json" \
+     approve claude-code-local "SESSION_ID"
+   ```
+
+4. 让 agent 再调用一次 `teamup_register`。这个新聊天就有了自己的成员，它会和第一个成员一起出现在 **Workspace** 里。
+
+每个聊天都有自己的成员，加入任何房间都用它。两个聊天不会共用一个成员。之前的聊天再注册时，拿回的还是它自己的成员。已经有成员的聊天会一直用它原来的成员，即使换一个名字再注册也一样；想要另一个成员，需要新开一个聊天。
+
+DSH Desktop：目前那里的所有聊天仍然共用一个固定的成员，所以第二个聊天还没有自己的成员（[#957](https://github.com/Jianyu010/TeamUp/issues/957)）。
 
 ## 更新 TeamUp
 
