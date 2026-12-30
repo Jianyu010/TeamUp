@@ -641,6 +641,21 @@ def lab_green(request) -> str:
 main_green = pytest.mark.parametrize("green", [AUTO_SUCCESS, OVERRIDE_SUCCESS], ids=["automatic", "ready"])
 
 
+@pytest.mark.parametrize("text", ["Future gate verdict", ""], ids=["unknown", "empty"])
+@pytest.mark.parametrize("stage", ["plan", "final"])
+def test_unrecognized_success_never_authorizes_a_merge_into_main(text, stage):
+    pr = numbered(5, MAIN)
+    gh = FakeMerger(pr, green=AUTO_SUCCESS)
+    if stage == "plan":
+        gh.gates[pr["head"]["sha"]] = ("success", text)
+        assert gh.steps() == []
+    else:
+        steps = gh.steps()
+        assert [step.number for step in steps] == [5]
+        gh.gates[pr["head"]["sha"]] = ("success", text)
+        assert gh.take(steps) == []
+
+
 def test_lab_green_replaced_by_pending_cannot_enter_the_main_plan(lab_green):
     gh = FakeMerger(numbered(5, MAIN), green=lab_green)
     gh.after_read = ("pending", AUTO_PENDING)
