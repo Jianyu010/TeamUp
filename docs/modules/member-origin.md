@@ -24,13 +24,13 @@ A member has one kind. The Server fixes it once: at creation, or later by the ow
 
 The kind belongs to the member, not to the session that uses it. Whoever holds the account sign-in can take a `normal` member over, and the kind stays `normal`. The Client refuses a takeover for a member it knows as a worker; the Server cannot tell.
 
-**A `normal` member and a pinned binding never go together, in whichever order.** Whatever sets the pin on a `normal` member is refused with `409 normal_member_pinned`, and nothing is changed: not the pin, not the kind, not the profile. The known ways are these.
+**A `normal` member and a pinned binding never go together, in whichever order.** Whatever joins a `normal` member and a pinned binding is refused, and nothing is changed: not the pin, not the kind, not the profile. The known ways are these.
 
-- A pinned binding is connected to a member that is already `normal`, by `bind` or by a connect with `force`. The refusal comes in the same transaction as the binding and says what to do: give the binding a member of its own, or use a session of its own. The Client refuses before that, with the same reason.
+- A pinned binding is connected to a member that is already `normal`, by `bind` or by a connect with `force`. The refusal comes in the same transaction as the binding and says what to do: give the binding a member of its own, or use a session of its own. The Client refuses before that, with the same reason. An older Client never takes this way on its own; the owner's own `teamup-client sessions bind`, with or without `--force`, gets `409 normal_member_pinned`, and the binding goes on working.
 - A member whose binding is pinned is recorded as `normal`, by the one-time call or by a provisioning call that sets `binding_pinned`; the answer is `409 binding_pinned`, and the Client's `sessions origin` refuses before that.
-- A member that is already `normal` is enrolled again with `binding_pinned: true`, through `POST /v1/account/members` or through the ordinary `POST /v1/members`.
+- A member that is already `normal` is enrolled again with `binding_pinned: true`. The answer depends on the route. `POST /v1/account/members` answers `409 normal_member_pinned`. `POST /members`, today's route, answers `409 conflict` when it is the member's own re-enrollment with the same token and only the pin differs, so that a setup which works today keeps working. In both cases nothing is pinned and nothing is changed. A new Client takes both as "no pin", goes on and sends no mark.
 
-Enrolling again without `binding_pinned`, or with `false`, stays as it is today. An older Client that hits this gets the refusal too; that is intended, because it wants to share the member between chats. A search of the code found three places that can set the pin on an existing member, all in `client/shared/core/src/teamup_core/collaboration.py`: `enroll`, when a member is enrolled again with `binding_pinned`; `bind_member`, when the same session changes only its pin; and `bind_member`, when a new connection is bound. The statement that clears the pin is not one of them.
+Enrolling again without `binding_pinned`, or with `false`, stays as it is today. An older Client asks for the pin once per start, always through `POST /members`; it takes the `409 conflict` as "no pin", logs one warning per start whose text names the wrong reason, "a member of another account", and goes on. Its calls all work, also after an unreachable Server and after a restart; the member stays `normal` and unpinned, and no message has a mark. If the owner releases such a binding, that Client can't connect it to the same member again. A search of the code found three places that can set the pin on an existing member, all in `client/shared/core/src/teamup_core/collaboration.py`: `enroll`, when a member is enrolled again with `binding_pinned`; `bind_member`, when the same session changes only its pin; and `bind_member`, when a new connection is bound. The statement that clears the pin is not one of them.
 
 - A binding from an older Client sends no flag, so the Server cannot tell that it is shared. The Client sends no mark for a static binding, so the answer stays no.
 
@@ -113,6 +113,7 @@ Enrolling again without `binding_pinned`, or with `false`, stays as it is today.
 - They need an account session made for enrolling. Console sessions and the old static keys are refused with `401 unauthorized`.
 - A `405` on `POST /v1/account/members` means an older Server: nothing was written, the Client enrolls once through `POST /v1/members` without `origin`, and the member is `unknown`. Every other error stays an error and never leads to this second way.
 - `POST /v1/members` never carries `origin`, and the profiles that members and rooms share stay exactly as they are.
+- `POST /members`, today's route, never answers `normal_member_pinned`: a `normal` member's own re-enrollment that only wants to set the pin gets `409 conflict`.
 - In the list call, `422 invalid_request` is for the frame only: no list, an empty one, more than 100 entries, or the same member twice. Then nothing is written. Everything about a single entry is answered in that entry, also a `worker` without a requester. Its `code` is one of `not_found`, `member_retired`, `conflict`, `binding_pinned` and `invalid_request`, with the same meaning as in the single call.
 - A `404` from the one-time routes means that the member is foreign or absent. The Client never enrolls after it.
 - `GET /v1/account/members` is today's route, and without the parameter its answer is exactly today's. So nothing appears in `account_members` of `teamup_binding_status`, in older Clients either. Only `teamup-client sessions` asks for `include_origin=true`; an older Server ignores the parameter, the field is missing, and the owner sees that the kind can't be read.
@@ -137,7 +138,10 @@ Enrolling again without `binding_pinned`, or with `false`, stays as it is today.
 | A session takes a `worker` member over | the Client refuses; the Server cannot tell |
 | A pinned binding is connected to a member that is already `normal` | `409 normal_member_pinned` in the same transaction as the binding; the Client refuses before that |
 | A member whose binding is pinned is recorded as `normal` | `409 binding_pinned`; the Client's `sessions origin` refuses before that |
-| A member that is already `normal` is enrolled again with `binding_pinned: true`, on either enrollment route | `409 normal_member_pinned`; the pin, the kind and the profile are unchanged |
+| A member that is already `normal` is enrolled again with `binding_pinned: true` through `POST /v1/account/members` | `409 normal_member_pinned`; the pin, the kind and the profile are unchanged |
+| The same through `POST /members`, today's route, with the same token | `409 conflict`; nothing is pinned; an older Client goes on, with one warning per start that names the wrong reason; no mark |
+| The owner's own `teamup-client sessions bind`, with or without `--force`, for a `normal` member | `409 normal_member_pinned`; the binding goes on working |
+| The owner releases such a binding | that Client can't connect it to the same member again |
 | The same session binds again and sets the pin on its `normal` member | `409 normal_member_pinned`; nothing is changed |
 | A binding from an older Client, without the flag | the Server cannot tell; the Client sends no mark; the answer is no |
 | An unpinned static binding, whose member is `normal` | no mark; the answer is no |
