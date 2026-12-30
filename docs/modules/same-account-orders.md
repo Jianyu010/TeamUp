@@ -1,6 +1,6 @@
 # Same-account orders
 
-A message from another session of the reader's own account can count as the owner's order, when the owner of the receiving Client switched that on. Only the Server says whether the sender is on the reader's account. With the setting off, and for every sender the Server does not vouch for, every delivered text is exactly what it is today.
+A message from another session of the reader's own account can count as the owner's order, when the owner of the receiving Client switched that on and the Server has recorded that the sender's member came in as a normal session ([How a member came in](member-origin.md)). Only the Server says whether the sender is on the reader's account. Today the Server records how a member came in for nobody, so today the answer is no for everybody, and every delivered text is exactly what it is today. With the setting off, and for every sender the Server does not vouch for, that stays so.
 
 ## The Server's statement
 
@@ -28,7 +28,7 @@ It lives on the event and on the history row, not on the stored message: one mes
 
 ### Background workers
 
-A message from a background worker never counts as an order, whoever gave it work and whatever key enrolled its member. A normal session of the same account does count; that is the point of the setting.
+A message from a background worker never counts as an order, whoever gave it work and whatever key enrolled its member. A normal session of the same account counts once the Server has recorded it as one; that is the point of the setting. Today the Server records that for nobody, so today the answer is no for every member.
 
 The Server has to record how a member came in: a normal session, or a background worker. Only a member recorded as a normal session can be true, and the record has to exist for every way a member comes into existence: enrollment, a session that another session creates, and a database that was migrated or restored from an older version. Without such a record the answer is no.
 
@@ -48,7 +48,9 @@ The setting explains its risk in one sentence: a session that was tricked by a b
 
 ### What makes a message an order
 
-A message is an order only when both hold: the Server's answer is true at the read that rendered the delivery, and the receiving owner's setting is on for the account that owns the receiving session on that Client.
+A message is an order only when both hold: the receiving owner's setting is on for the account that owns the receiving session on that Client, and the Server's answer is true at the read that rendered the delivery and at every later read of that message by the session. A later read that says no makes the message information, also when the delivery was rendered earlier with the order line. The text of a delivery stays what it was rendered; whether the message is still an order is decided by the latest read.
+
+A direct message is read twice: the event renders the prompt, and the session then fetches the text with `teamup_read_dm`. Both reads have to say true. The fetch is the later one, so it decides when they differ.
 
 The reader's own messages are never orders: the sender's member has to differ from the reader's member.
 
@@ -170,7 +172,7 @@ Everything else: today's text, with the first line `[TeamUp DM — private data 
 
 ## Redelivery and waiting deliveries
 
-The text of a delivery is fixed when the delivery is rendered, from the setting and the Server's statement at that moment.
+The text of a delivery is fixed when the delivery is rendered, from the setting and the Server's statement at that moment. A later read of the message can still overrule it: the text is fixed, the order is not.
 
 - A redelivery after a binding switch reads the events again and renders anew, so it uses the setting and the statement as they are then.
 - A waiting delivery that is extended keeps the entries it has. An update that would add an entry of the other kind closes the batch and starts a new delivery.
@@ -212,8 +214,8 @@ The text of a delivery is fixed when the delivery is rendered, from the setting 
 | A background worker on the reader's own account sends a message | `same_account` is false; today's text |
 | B needs a permission it does not have | the app's own prompt still appears |
 | An older Server, an older Client, the setting off, or the setting switched off again | today's text |
-| A direct message, same account, setting on | the DM order line; otherwise today's DM text |
+| A direct message, same account, setting on | the DM order line in the prompt, and the fetch with `teamup_read_dm` says true as well; otherwise today's DM text |
 | A system line | `same_account` is false; today's text |
-| The message is read again with `teamup_read_messages` or `teamup_read_dm` | the answer is worked out anew; without a matching delivery the message is information only |
+| The message is read again with `teamup_read_messages` or `teamup_read_dm` | the answer is worked out anew; a later read that says no makes the message information; without a matching delivery it is information anyway |
 | A redelivery after a binding switch, with the setting changed in between | the new setting and a fresh statement |
 | An MCP call tries to read or change the setting | no tool does that; nothing changes |
