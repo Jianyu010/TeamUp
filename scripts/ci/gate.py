@@ -243,8 +243,30 @@ class GitHub:
         are separate workflows). A re-run attempt keeps its run's check suite. If the workflow
         runs cannot be read, runs stay untagged and tier 1 counts every one.
         """
-        data = self.call("GET", f"/commits/{sha}/check-runs?per_page=100&filter=latest")
-        runs = list(data.get("check_runs", []))
+        # Unlike pages(), never accept a capped list or a missing key as a
+        # complete verdict. Let read failures escape before the workflow fallback.
+        runs: list[dict[str, Any]] = []
+        path = f"/commits/{sha}/check-runs?per_page=100&filter=latest"
+        total = None
+        page = 1
+        while True:
+            data = self.call("GET", f"{path}&page={page}")
+            batch = data.get("check_runs") if isinstance(data, dict) else None
+            if not isinstance(batch, list) or len(batch) > 100:
+                raise urllib.error.URLError(f"invalid check-runs page {page}")
+            count = data.get("total_count")
+            if count is not None and type(count) is not int:
+                raise urllib.error.URLError("invalid check-runs count")
+            if page == 1:
+                total = count
+            runs.extend(batch)
+            if count != total or (total is not None and len(runs) > total):
+                raise urllib.error.URLError("inconsistent check-runs count")
+            if len(batch) < 100:
+                if total is not None and len(runs) != total:
+                    raise urllib.error.URLError("incomplete check-runs list")
+                break
+            page += 1
         try:
             listed = self.workflow_runs(sha)
         except (
