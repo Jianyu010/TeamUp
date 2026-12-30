@@ -76,14 +76,27 @@ ACCESS_LOST = {
 BOARD_KINDS = TASKS | {"send_message"}
 REVIEWABLE_REJECTIONS = {"board_ack_required", "board_read_required"}
 TEMPORARY_AFTER_DISPATCH = {"rate_limited", "binding_cooldown", "wake_in_flight", "sync_reset_required"}
-INVALIDATING = {"server_generation_changed", "membership_changed", "member_identity_changed", "room_archived"}
+INVALIDATING = {
+    "server_generation_changed", "membership_changed", "member_identity_changed", "room_archived",
+    "unsupported_capability",  # Local loss of a required command or field.
+}
 REFUSED_FOR_GOOD = {
     "conflict", "forbidden", "not_found", "not_registered", "unauthorized",
     "invalid_mention", "invalid_request", "invitation_token_retired",
 }
 
+# The native send transport also handles other routes. Its other recognized
+# errors cannot establish a definitive room-command refusal.
+NATIVE_OTHER = {
+    "member_retired", "binding_changed", "binding_displaced", "binding_in_use",
+    "binding_pinned", "binding_unbound", "session_expired", "session_revoked",
+    "private_transport_unavailable", "invalid_peer", "room_has_live_children",
+}
+
 
 def _reason(code: str) -> str:
+    if code == "unsupported_capability":
+        return "capability_lost"
     if code == "server_generation_changed":
         return "server_restored"
     if code == "membership_changed":
@@ -94,7 +107,6 @@ def _reason(code: str) -> str:
     }:
         return "access_lost"
     return "server_conflict" if code == "conflict" else code
-
 
 
 RECONNECT_LIMIT = 16
@@ -927,7 +939,14 @@ class RoomCommands[ActiveBinding: Binding]:
                 if self._store.rollback_command_dispatch(command.operation_id):
                     raise _command_not_sent() from None
                 raise self._current_failure(command) from None
-            if exc.code in {"unavailable", "outcome_unknown"}:
+            if exc.code in NATIVE_OTHER:
+                if _reason(exc.code) == "access_lost":
+                    self._store.block_command(
+                        command.operation_id, reason="access_lost", redact=True, attempt=command.attempts + 1
+                    )
+                raise self._current_failure(command) from None
+            if exc.code not in (REVIEWABLE_REJECTIONS | TEMPORARY_AFTER_DISPATCH | INVALIDATING | REFUSED_FOR_GOOD):
+                # A transport failure or an unrecognized reply proves no refusal.
                 raise self._current_failure(command) from None
             if unoffered and exc.code == "invalid_request":
                 if self._store.reject_command(
