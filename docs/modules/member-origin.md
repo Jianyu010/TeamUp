@@ -1,12 +1,12 @@
 # How a member came in
 
-The Server's record of how each member came into existence: a normal session, a background worker, or unknown. [Same-account orders](same-account-orders.md) reads it: without it every sender is unknown, and unknown is never trusted. This page is the record alone. The permission to launch other sessions is not part of it.
+The Server's record of how each member came into existence: a normal session, a background worker, or unknown. [Same-account orders](same-account-orders.md) reads it together with the mark the sender's Client puts on a message. Without the record every sender is unknown, and unknown is never trusted. This page is the record and the mark. The permission to launch other sessions is not part of it.
 
 ## The kinds
 
 | Kind | What it means | Counts as an order in same-account orders |
 | --- | --- | --- |
-| `normal` | A session the account's owner runs. | Yes, when the other conditions hold. |
+| `normal` | A session the account's owner runs. | Yes, for a message the sender's Client marked as from a chat of its own. |
 | `worker` | A background worker, whatever key enrolled it and whoever gave it work. | Never. |
 | `unknown` | No record, or an enrollment that did not come through one of the two calls below. | Never. |
 
@@ -16,13 +16,19 @@ A member has one kind. The Server fixes it once: at creation, or later by the ow
 
 **Who writes it.** Only the Server writes the record, and only on a call that carries an account session made for enrolling. A member's token never establishes a kind. Console sessions and the old static keys are refused, and members enrolled with a static key stay `unknown`.
 
-**What is proven, and what is believed.** The Server authenticates the account and relies on the caller's classification. It cannot look into a Client, and nothing else tells a worker from a person's session: a worker's member is enrolled with the account's own key, like a person's session. The account credential proves the account, not which Client or person is calling. Within one account that is enough. Whoever holds the account sign-in can state a wrong kind, and the dangerous direction is a worker recorded as `normal`; a session recorded as `worker` only loses trust.
+**What is proven, and what is believed.** The Server authenticates the account and relies on the caller's classification. It cannot look into a Client, and nothing else tells a worker from a person's session: a worker's member is enrolled with the account's own key, like a person's session. The account credential proves the account, not which Client or person is calling. Within one account that is enough. Whoever holds the account sign-in can state a wrong kind, and the dangerous direction is a worker recorded as `normal`; a session recorded as `worker` only loses trust. A worker runs with the owner's rights and can read the Client's profile ([#1008](https://github.com/Jianyu010/TeamUp/issues/1008)); the value of `normal` relies on a worker not being able to approve itself.
 
 **The kind counts from a point in the Server's message order.** The Server stores, in the same write as the record, the value of its shared `message_id` counter at that moment. A message counts only if its `message_id` is greater than that value. It is never `MAX(message_id)` from the messages table, which retention can lower, and never the event counter. On an empty database the stored value is `0`, so message `1` counts and a message at the stored value does not. This holds for the first delivery, a redelivery, an extended delivery, history and direct messages: a message from before the kind was set stays information, however often it is read.
 
 **It never changes.** Enrolling the same session again, a new binding, a binding taken over with `force`, a displaced token and its replacement: none of them writes or changes a kind. A member whose kind is not `unknown` cannot be given another one, by any call. A new session key makes a new member, with its own record. A retired member stays retired.
 
 The kind belongs to the member, not to the session that uses it. Whoever holds the account sign-in can take a `normal` member over, and the kind stays `normal`. The Client refuses a takeover for a member it knows as a worker; the Server cannot tell.
+
+**A `normal` member and a pinned binding never go together, in whichever order.**
+
+- A pinned binding is connected to a member that is already `normal`: the Server refuses in the same transaction as the binding, with an error of its own, `409 normal_member_pinned`, that says what to do: give the binding a member of its own, or use a session of its own. The Client refuses the owner's `bind` and a connect with `force` before that, with the same reason.
+- A member whose binding is pinned is recorded as `normal`: the one-time call and a provisioning call that sets `binding_pinned` refuse it with `409 binding_pinned`; the Client's `sessions origin` refuses before that.
+- A binding from an older Client sends no flag, so the Server cannot tell that it is shared. The Client sends no mark for a static binding, so the answer stays no.
 
 **A session that already has a member.** The answer depends on whether the call names a kind.
 
@@ -32,15 +38,14 @@ The kind belongs to the member, not to the session that uses it. Whoever holds t
 **The owner's one-time call.** `record_member_origin` gives a member whose kind is `unknown` its kind. It is the one exception to "at creation", and it is narrow.
 
 - One write transaction checks together that the member belongs to the calling account, that the account is enabled, that the member is not retired, that the kind is still `unknown` and, for `normal`, that the Server's own data does not say the member's binding is pinned. If one of them fails, nothing is written. Of two calls at the same time, one wins and the other is refused.
-- **A static or pinned binding never becomes `normal`.** The Client refuses `sessions origin … normal` and the list for a static or pinned binding, and says why: several chats can share it, so nobody can tell which one is speaking. It says what to do: use a session of its own. The Server refuses `normal` as well when its own data says the member's binding is pinned (`member_bindings.binding_pinned` is 1), on the one-time call and on a provisioning call that sets `binding_pinned`; the answer is `409 binding_pinned`. Where that flag is NULL, an older row, the Server cannot tell, and the Client's refusal stands.
 - The requester's member ID is required for `worker` and refused for `normal`. The Server checks it for its form only: it does not look it up and says nothing about it.
 - The call is offered only on the owner's command line, under `teamup-client sessions`, after a question to the owner; never through MCP and never automatically at a reconnect. That question is a safeguard of the Client, not proof for the Server. A button in Workspace comes later and is not part of this page.
-- **The subcommand.** `teamup-client sessions origin <harness_instance_id> <session_key> normal`, and `teamup-client sessions origin <harness_instance_id> <session_key> worker --requester <member_id>`. It asks the owner a question that names the member and the kind: "Record <name> as a normal session of this device?" or "Record <name> as a background worker, given work by <requester>?" The owner answers yes or no, and no answer writes nothing. The command refuses in three cases: the member belongs to another or unknown installation, the installation is or was set up for background workers, and the binding is static or pinned.
+- **The subcommand.** `teamup-client sessions origin <harness_instance_id> <session_key> normal`, and `teamup-client sessions origin <harness_instance_id> <session_key> worker --requester <member_id>`. It asks the owner a question that names the member and the kind: "Record <name> as a normal session of this device?" or "Record <name> as a background worker, given work by <requester>?" The owner answers yes or no, and no answer writes nothing. The command refuses in three cases: the member belongs to another or unknown installation, the installation is or was set up for background workers, and the binding is static or pinned. For a static or pinned binding it says why, several chats can share it, and what to do, use a session of its own. These refusals are early and clear messages to the owner.
 - The Client offers it only for members of sessions that this Client knows itself and that were never background workers. A member of another or unknown installation is refused, also in a list. The Client remembers that an installation has had workers, even after the policy is gone.
 - A session of an installation that is set up for background workers can't use `connect_binding` at all, with or without `force`. The owner's own `teamup-client sessions … bind` is refused for such an installation in the same way. Its members come only from the supervisor.
 - These last two are checks of the Client. A program with the owner's account sign-in could get around them.
 - An owner with many sessions can confirm a list in one step. Each member is its own write; valid ones succeed, and the answer says for each one what happened. The frame is checked first: no list, an empty one, more than 100 entries or the same member twice is `422 invalid_request` for the whole call, and nothing is written.
-- **The owner sees the kind.** `teamup-client sessions` shows the kind of each session: `normal`, `worker`, `unknown`, or "can't be read" with an older or unreachable Server. It reads the account's own member list on the Server with the enrollment session every time, and keeps no copy in the Client that could be outdated. No other account and no agent sees it. `teamup-client sessions origin` without further arguments lists the sessions that are `unknown` and could become `normal`, without static ones and workers, and asks one question for all of them.
+- **The owner sees the kind.** `teamup-client sessions` shows the kind of each session: `normal`, `worker`, `unknown`, or "can't be read" with an older or unreachable Server. It reads the account's own member list on the Server with the enrollment session every time, and keeps no copy in the Client that could be outdated. `teamup-client sessions origin` without further arguments lists the sessions that are `unknown` and could become `normal`, without static ones and workers, and asks one question for all of them.
 
 **When the Client sends a kind.** The value of `normal` depends on this, so the rule is exact.
 
@@ -48,31 +53,34 @@ The kind belongs to the member, not to the session that uses it. Whoever holds t
 - **An ordinary session:** the Client sends `normal` only with the proof that the owner approved exactly this session on this device by the owner's own decision, and only if the installation isn't and never was set up for background workers. An agent can't cause it, neither by a name nor by an argument: `teamup_register` has no field for it.
 - **In every other case** the Client sends no kind, and the member is `unknown`. That is about ordinary sessions only. It includes every setup in which an ordinary session is let in without an approval of its own: an installation with `auto_approve`, a static binding, and every ordinary session whose row has no proof.
 
-**What the approval is, in today's Client.** The Client's private notices database, next to its socket, keeps one row per session with the installation, the session key and the state `pending`, `approved` or `rejected`, and the Client reads those rows at every start. A row says `approved` without saying who approved it. More than one place writes that value: the owner's operation `decide_session`, which needs the owner key; the supervisor, which approves its workers' sessions through the same operation; and the creation of a session for an installation with `auto_approve`. A static binding is reported as approved without a decision of its own. The owner key is derived from the account or enrollment secret, and an agent holds only the installation or binding secret, so an agent cannot call the owner's operation; the row itself proves nothing about who let the session in.
+**The proof.** The Client stores with each session how it was let in: by the owner's own decision for exactly this session, or automatically. It sends `normal` only with that proof, and the proof matters only at enrollment: a member that is already enrolled keeps the kind the Server recorded.
 
-**The proof, from now on.** The Client stores with each session how it was let in: by the owner's own decision for exactly this session, or automatically. The Client sends `normal` only with that proof. The proof matters only at enrollment: a member that is already enrolled keeps the kind the Server recorded, whatever happens to the proof afterwards.
+- At a terminal the plain command `teamup-client sessions approve <harness_instance_id> <session_key>` asks the owner, naming the session, whether they approve it as their own session. Yes writes the state and the proof. No, or no answer, writes nothing. Without a terminal, for example in a script, the state is written as today, without proof, and the command says so in one line. Between the command line and the Client the request carries it as an explicit field, `owner_decision`, which is off when it is missing. Workspace does the same with its approve button. The supervisor never sends the field, and for an installation that is or was set up for background workers the Client refuses it.
+- `auto_approve` never creates the proof, also not after it is switched off or after a restart. Every row that exists today has none, and so has every row an older Client writes: a member that is enrolled afterwards sends no kind and is `unknown` until the owner's own call; a member that already has a kind keeps it. Nothing is upgraded automatically, and an approval that is already there is not reinterpreted.
+- The proof cannot outlive its state. It is its own table, `session_proofs`, with one row per session, and a trigger on `sessions` deletes that row on every update of `state` and on every delete of the session row, whatever writes it. A newer Client that decides itself inserts the row again in the same transaction, after its update. An older Client does not know the proof, so its change leaves none: the database guarantees it, not the writer.
+- The proof names no person and is not a signature. It is a local file of the owner's account: a process that can read the owner's profile can make the same decision. That is the Client's existing boundary, and this page does not change it.
 
-- **It is never a side effect of `decide_session`.** At a terminal the plain command `teamup-client sessions approve <harness_instance_id> <session_key>` asks the owner, naming the session, whether they approve it as their own session, as `sessions origin` does. Yes writes the state and the proof. No, or no answer, writes nothing. Without a terminal, for example in a script, the state is written as today, without proof, and the command says so in one line. Between the command line and the Client the request carries it as an explicit field, `owner_decision`, which is off when it is missing. Workspace does the same with its approve button. The supervisor never sends the field, and for an installation that is or was set up for background workers the Client refuses it.
-- **Only that decision writes the proof,** in the same transaction as the state.
-- **`auto_approve` never creates the proof,** also not after it is switched off or after a restart.
-- **Every row that exists today has no proof.** A member that is enrolled afterwards sends no kind and is `unknown` until the owner's own call; a member that already has a kind keeps it. Nothing is upgraded automatically, and an approval that is already there is not reinterpreted.
-- **The proof cannot outlive its state.** The proof is its own table, `session_proofs`, with one row per session. A trigger on `sessions` deletes that row on every update of `state` and on every delete of the session row, whatever writes it. A newer Client that decides itself inserts the row again in the same transaction, after its update. An older Client does not know the proof, so its change leaves none: the database guarantees it, not the writer. Taking an approval back removes the proof; giving it again by the owner's own decision writes it again.
-- The proof still names no person. It is a local file of the owner's account, not a signature: a process that can read the owner's profile can make the same decision. That is the Client's existing boundary, and this page does not change it.
+**The mark on the message.** The kind belongs to the member; what counts is which chat is speaking right now. A message counts as an order only if the member's kind is `normal` and the sender's Client marked this one message as from a chat of its own. Without the mark the answer is no.
+
+- The Client sets the mark at the moment of sending, by what it knows then, and only if all of this holds: the session comes from an installation with a session ID for each chat; the binding is neither static nor pinned; the installation isn't and never was for workers; and the app is on a short list of apps that are proven to give each chat its own ID. The list starts with Claude Code and Codex Desktop. DSH joins only with the process for each chat from [#957](https://github.com/Jianyu010/TeamUp/issues/957). An app that is not on the list never gets the mark.
+- It can't be set by an agent, a tool argument or a setting. A repeated send keeps the mark of the first one.
+- The Server stores it with the message, in a table of its own, `message_chat_marks`, and uses it only for `same_account`. It isn't shown to anybody. An older Client sends none, so the answer is no.
+- **What it doesn't prove.** The Client can't see how an app is configured. If somebody gives a listed app one fixed ID for all chats, the Client can't tell.
 
 **Sessions that exist already.** A member that exists has `unknown`, and reconnecting changes nothing: the Server cannot verify what that session is, and the call is never made automatically. The owner can give it its kind once, with `record_member_origin`. What the member sent before that stays information.
 
 **An upgraded, older or restored database.**
 
 - **Upgraded:** every member that existed before has `unknown`. New members get their kind.
-- **An older Server opens the same database:** it does not know the record, ignores it and keeps working, because the change adds new tables only, puts no column on an existing table and leaves `PRAGMA user_version` where it is, so an older Server's queries keep their shape. The new tables are the Server's `member_origins`, one row per member with its kind and its stored point, and the Client's `session_proofs`. The record is still there when a newer Server opens the database again.
-- **Restored from a backup:** the record and its stored point come back together with the counter, because they live in the same database. A member that was `unknown` in the backup is `unknown` again. A `normal` member keeps its stored point, so messages from before it stay information. A restore never makes a record better.
+- **An older Server opens the same database:** it does not know the record, ignores it and keeps working, because the change adds new tables only, puts no column on an existing table and leaves `PRAGMA user_version` where it is, so an older Server's queries keep their shape. The new tables are the Server's `member_origins`, one row per member with its kind and its stored point, the Server's `message_chat_marks`, one row per marked message, and the Client's `session_proofs`. The record is still there when a newer Server opens the database again.
+- **Restored from a backup:** the record, its stored point and the marks come back together with the counter, because they live in the same database. A member that was `unknown` in the backup is `unknown` again. A `normal` member keeps its stored point, so messages from before it stay information. A restore never makes a record better.
 
 **Older Clients and Servers.**
 
 - **A new Client with an older Server:** `POST /v1/account/members` answers `405`. Nothing was written, so the Client enrolls once through `POST /v1/members`, without `origin`; the member is `unknown` and the answer stays no. Every other error stays an error and never leads to this second way. The one-time routes are not used. After the Server's upgrade these members are still `unknown`, until the owner's one-time call.
-- **An older Client with a newer Server:** only members that this Client creates are `unknown`. Existing `normal` members keep their kind, also when an older Client reconnects them.
+- **An older Client with a newer Server:** only members that this Client creates are `unknown`. Existing `normal` members keep their kind, also when an older Client reconnects them. An older Client sends no mark, so its messages are never orders.
 
-**Nobody reads the record through an interface, with one exception.** It is not part of a message, an event, a history row, a member list, a binding status or a room roster, so another account learns nothing it could not learn today; the profiles that members and rooms share stay as they are. The one exception is the answer to the owner's own calls with an account session made for enrolling: the member profile of a provisioning call and the one-time call's answer carry `origin`, the provisioning call's profile also carries `cutoff_message_id`, and the account's own member list carries `origin` beside each member.
+**Who reads the record.** Only the account's owner, with an account session made for enrolling, in three answers: the member profile of a provisioning call, the answer of the one-time call, and the account's own member list. Room rosters, shared profiles, binding status and everything another account sees stay exactly as they are.
 
 **No hints for other accounts.** On the one-time call the Server authenticates the account first: `401 unauthorized` without a valid enrollment session. Then it looks the member up among the account's own members: a member of another account and one that does not exist get the same `404 not_found`, before anything else is checked. Only then does it check whether the member is retired (`409 member_retired`), whether the kind is still `unknown` (`409 conflict`) and the form of the body (`422 invalid_request`).
 
@@ -80,8 +88,8 @@ The kind belongs to the member, not to the session that uses it. Whoever holds t
 
 | Route | Body | Answer | Errors |
 | --- | --- | --- | --- |
-| `POST /v1/account/members` | today's enrollment body, plus `origin` (`normal` or `worker`) and `requester_member_id` | the member profile, with `origin` and `cutoff_message_id` | `401`, `405` (an older Server), `409 conflict`, `409 member_retired`, `422 invalid_request` |
-| `POST /v1/account/members/{member_id}/origin` | `{"origin": "normal" \| "worker", "requester_member_id"?: str}` | `{"member_id", "origin", "recorded_at", "cutoff_message_id"}` | `401`, `404 not_found`, `409 conflict`, `409 member_retired`, `422 invalid_request` |
+| `POST /v1/account/members` | today's enrollment body, plus `origin` (`normal` or `worker`) and `requester_member_id` | the member profile, with `origin` and `cutoff_message_id` | `401`, `405` (an older Server), `409 conflict`, `409 member_retired`, `409 binding_pinned`, `422 invalid_request` |
+| `POST /v1/account/members/{member_id}/origin` | `{"origin": "normal" \| "worker", "requester_member_id"?: str}` | `{"member_id", "origin", "recorded_at", "cutoff_message_id"}` | `401`, `404 not_found`, `409 conflict`, `409 member_retired`, `409 binding_pinned`, `422 invalid_request` |
 | `POST /v1/account/members/origin` | `{"members": [{"member_id", "origin", "requester_member_id"?}, ...]}` | `{"results": [{"member_id", "status": "recorded" \| "refused", "code"?: str}, ...]}` | `401`, `422 invalid_request` |
 | `GET /v1/account/members` | – | the account's own members, each with `origin` and `binding_pinned` | `401` |
 
@@ -90,15 +98,17 @@ The kind belongs to the member, not to the session that uses it. Whoever holds t
 - They need an account session made for enrolling. Console sessions and the old static keys are refused with `401 unauthorized`.
 - A `405` on `POST /v1/account/members` means an older Server: nothing was written, the Client enrolls once through `POST /v1/members` without `origin`, and the member is `unknown`. Every other error stays an error and never leads to this second way.
 - `POST /v1/members` never carries `origin`, and the profiles that members and rooms share stay exactly as they are.
-- In the list call, `422 invalid_request` is for the frame only: no list, an empty one, more than 100 entries, or the same member twice. Then nothing is written. Everything about a single entry is answered in that entry, also a `worker` without a requester. Its `code` is one of `not_found`, `member_retired`, `conflict` and `invalid_request`, with the same meaning as in the single call.
+- In the list call, `422 invalid_request` is for the frame only: no list, an empty one, more than 100 entries, or the same member twice. Then nothing is written. Everything about a single entry is answered in that entry, also a `worker` without a requester. Its `code` is one of `not_found`, `member_retired`, `conflict`, `binding_pinned` and `invalid_request`, with the same meaning as in the single call.
 - A `404` from the one-time routes means that the member is foreign or absent. The Client never enrolls after it.
 - `GET /v1/account/members` is today's route. Its answer gains `origin` and `binding_pinned` beside each member, and nothing else changes.
+- The mark travels with the message the Client sends, as a field of its own that no tool argument and no setting can set. Today's send routes carry it unchanged otherwise.
 
 ## Simple use cases
 
 | Situation | What must be seen |
 | --- | --- |
-| A session created with `origin: normal` | the record is `normal`; same-account orders answers true for a reader of the same account |
+| A session created with `origin: normal`, and its Client marks a message | the record is `normal`; same-account orders answers true for a reader of the same account |
+| A `normal` member whose Client sends a message without the mark | the answer is no |
 | A worker created with `origin: worker`, with a requester on the same account or on another | the record is `worker`; the answer is no |
 | An ordinary enrollment, with names that look like a normal session | the record is `unknown`; the answer is no |
 | A member's token, a console session or a static key tries to create a member with a kind, or to record one | `401 unauthorized` |
@@ -108,49 +118,59 @@ The kind belongs to the member, not to the session that uses it. Whoever holds t
 | The same session is enrolled again with an explicit kind that differs, or with an explicit kind while its record is `unknown` | `409 conflict` |
 | The same session is enrolled again without an origin | the profile comes back as today; the kind is not touched |
 | The same session takes over its binding, or is displaced and replaced | the kind is unchanged |
+| A session takes a `normal` member over | the kind stays `normal`; it belongs to the member, not to the session |
+| A session takes a `worker` member over | the Client refuses; the Server cannot tell |
+| A pinned binding is connected to a member that is already `normal` | `409 normal_member_pinned` in the same transaction as the binding; the Client refuses before that |
+| A member whose binding is pinned is recorded as `normal` | `409 binding_pinned`; the Client's `sessions origin` refuses before that |
+| A binding from an older Client, without the flag | the Server cannot tell; the Client sends no mark; the answer is no |
+| An unpinned static binding, whose member is `normal` | no mark; the answer is no |
+| A static binding on the session key and token of a `normal` member that already exists | no mark; the answer is no |
+| An installation entry with a constant session ID: DSH with the shared adapter | DSH is not on the list without the process for each chat; no mark; the answer is no |
+| An installation entry with a constant session ID: a listed app pinned that way | the mark is set, and the Client cannot tell; this is the limit |
+| The same member token in a second Client profile | that profile's binding is static; no mark; the answer is no |
+| An app that is not on the list | no mark; the answer is no |
+| An older Client sends a message | no mark; the answer is no |
+| A send is repeated | the repeated send keeps the mark of the first one |
 | A session of a worker installation calls `connect_binding`, with or without `force` | the Client refuses |
+| The owner's `teamup-client sessions … bind` for a worker installation | the Client refuses |
 | The one-time call for an eligible member of the calling account | `200`, and the record is written |
 | The one-time call for a member of another account, or one that does not exist | `404 not_found`, the same for both |
 | The one-time call for a retired member | `409 member_retired`; nothing is written |
+| A retired member's session is enrolled again | `409 member_retired`; the member stays retired |
 | The one-time call with a disabled account | `401`; nothing is written |
 | The one-time call for a member whose kind is set | `409 conflict`; nothing is written |
 | Two one-time calls at the same time | one wins, the other is refused |
 | A `worker` without a requester, or a `normal` with one | `422 invalid_request` |
+| `requester_member_id` without `origin` | `422 invalid_request` |
 | The one-time call for a member of another or unknown installation, alone or in a list | the Client refuses |
 | A list in which one member is refused | the valid ones are recorded; the answer says for each one what happened |
 | A list with no list, an empty one, more than 100 entries or the same member twice | `422 invalid_request` for the whole call; nothing is written |
 | A `worker` without a requester in a list | that entry is refused with `invalid_request`; the other entries are answered |
+| A `404` from a one-time route | the Client never enrolls after it |
 | An installation with `auto_approve`, or a static binding | the enrollment sends no kind; a new member is `unknown` |
 | `auto_approve` is on, then off, then the Client restarts | no proof at any time; a member enrolled afterwards is `unknown` |
 | An approved row that exists today, without proof | a member enrolled afterwards sends no kind and is `unknown` until the owner's own call; a member that already has a kind keeps it; the approval is not reinterpreted |
 | An older Client writes a row in between | no proof; a newer Client treats the row like one that exists today |
+| An older Client approves an already approved session again | the proof is gone; a member not enrolled yet sends no kind and is `unknown`, an enrolled `normal` member keeps the Server's record |
+| An older Client rejects and approves again a session that has a proof, and the member is not enrolled yet | no proof afterwards; the enrollment sends no kind and the member is `unknown` |
+| An older Client rejects and approves again a session that has a proof, and the member is already enrolled as `normal` | no proof afterwards; the Server's record stays `normal`, with its stored point |
 | An approval is taken back and given again | taking it back removes the proof; the owner's own decision for exactly this session writes it again |
 | The supervisor approves a worker's session | the state is `approved`, no owner proof is written, and the Client still enrolls the worker as `worker` with its requester on a Server that supports the record |
 | A worker's session has no owner proof | it stays `worker` with its requester; a missing proof never turns a worker into `unknown` on a Server that supports the record |
-| An older Client rejects and approves again a session that has a proof, and the member is not enrolled yet | no proof afterwards; the enrollment sends no kind and the member is `unknown` |
-| An older Client rejects and approves again a session that has a proof, and the member is already enrolled as `normal` | no proof afterwards; the Server's record stays `normal`, with its stored point |
-| The owner's `teamup-client sessions … bind` for a worker installation | the Client refuses |
 | The one-time call on the command line | `teamup-client sessions origin …` asks the owner; no answer writes nothing |
 | `teamup-client sessions approve` at a terminal | it asks whether the owner approves the session as their own; yes writes the state and the proof, no or no answer writes nothing |
 | `teamup-client sessions approve` without a terminal, for example in a script | the state is written as today, without proof, and the command says so in one line |
+| `teamup-client sessions` | each session shows its kind from the account's own member list on the Server: `normal`, `worker`, `unknown`, or "can't be read" with an older or unreachable Server |
+| `teamup-client sessions origin` without further arguments | it lists the sessions that are `unknown` and could become `normal`, without static ones and workers, and asks one question for all of them |
 | An existing member reconnects | still `unknown`, until the owner's one-time call |
 | A message its sender sent before its kind was set | information at every read: first delivery, redelivery, extended delivery, history, direct message |
 | A message sent while the one-time call is in flight | it counts only if its `message_id` is greater than the stored point |
-| A backup is restored | a member that was `unknown` is still `unknown`; a `normal` member keeps its stored point |
+| A backup is restored | a member that was `unknown` is still `unknown`; a `normal` member keeps its stored point; the marks come back with the messages |
 | An older Server opens the database | it works, and the record survives |
 | A new Client meets an older Server | `POST /v1/account/members` answers `405`; the Client enrolls once through `POST /v1/members` without `origin`; the member is `unknown` and the answer is no |
 | Any other error on `POST /v1/account/members` | it stays an error; the Client does not enroll through `POST /v1/members` |
-| `requester_member_id` without `origin` | `422 invalid_request` |
 | `POST /v1/members` is called | the profile carries no `origin`; the shared profiles are exactly as they are |
 | An older Client reconnects an existing `normal` member | the kind stays `normal` |
 | Another account reads a message, a history row, a member list or a binding status | nothing new |
 | The requester's member ID belongs to another account or does not exist | accepted for its form; the Server says nothing about it |
-| A `404` from a one-time route | the Client never enrolls after it |
-| A retired member's session is enrolled again | `409 member_retired`; the member stays retired |
-| An older Client approves an already approved session again | the proof is gone; a member not enrolled yet sends no kind and is `unknown`, an enrolled `normal` member keeps the Server's record |
 | The account credential states a wrong kind | the Server records it; the account sign-in can state any kind, and a worker recorded as `normal` is the dangerous direction |
-| `sessions origin … normal`, or the list, for a static or pinned binding | the Client refuses, says that several chats can share it and that a session of its own is needed; the Server refuses `normal` for a binding its own data says is pinned |
-| `teamup-client sessions` | each session shows its kind from the account's own member list on the Server: `normal`, `worker`, `unknown`, or "can't be read" with an older or unreachable Server |
-| `teamup-client sessions origin` without further arguments | it lists the sessions that are `unknown` and could become `normal`, without static ones and workers, and asks one question for all of them |
-| A session takes a `normal` member over | the kind stays `normal`; it belongs to the member, not to the session |
-| A session takes a `worker` member over | the Client refuses; the Server cannot tell |
