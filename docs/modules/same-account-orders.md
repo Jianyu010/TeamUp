@@ -33,6 +33,8 @@ The Server has to record how a member came in: a normal session, or a background
 
 Which key enrolled a member does not tell a worker from a person's session: a worker's member is enrolled with the account's own key, exactly like a person's session, because the worker policy uses the binding key of the worker's own install. A member enrolled with a member's token is never true; today `enroll` refuses a member's token as the enrollment key, so no such member exists, and the sentence is there for a future path.
 
+The record itself is specified in [How a member came in](member-origin.md).
+
 The Server records how a member came in for nobody today. A member row holds the account, the harness instance and the session key, and nothing says whether the session is a worker. So today the answer is no for every member, and a member without the record stays false once it exists. That is an open point for the code. The rule is not softened, and no message is an order until the Server has the record for every way in.
 
 ## The setting

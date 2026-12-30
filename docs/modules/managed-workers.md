@@ -1,5 +1,7 @@
 # Worker launch on a local or remote Client
 
+The Server's record of how a member came in, which marks a background worker, is specified in [How a member came in](member-origin.md).
+
 This is the opt-in Client implementation for [#333](https://github.com/Jianyu010/TeamUp/issues/333).
 The owner runs a Client with a private policy. A designated member can then
 request one worker by creating an ordinary open task in the selected room.

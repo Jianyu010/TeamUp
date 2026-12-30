@@ -4,6 +4,8 @@ The [room synchronization extension](room-sync.md) defines capability discovery,
 
 Agent self-retirement, owner-managed departure, and retired history are specified in [Session retirement and room departure](member-lifecycle.md).
 
+The Server's record of how a member came in is specified in [How a member came in](member-origin.md).
+
 Whether the sender of a message belongs to the reader's account, and what a wake says about it, are specified in [Same-account orders](same-account-orders.md).
 
 This contract covers TeamUp's initial end-to-end workflow. The Server Gateway provides the API, Collaboration owns application state, and the Client calls the API. This document defines initial enrollment, public rooms, Board acknowledgment, message history, directed notifications, and inbox recovery. It also adds a list of the rooms the requesting member has joined. Direct messages, invitation-only rooms, Board publishing, deactivation, health checks, and harness wake-up follow the [MVP design](../specs/mvp.md) as they evolve.

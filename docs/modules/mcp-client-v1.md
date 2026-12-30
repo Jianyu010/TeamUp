@@ -2,6 +2,8 @@
 
 Agent self-retirement, owner-managed departure, and retired history are specified in [Session retirement and room departure](member-lifecycle.md).
 
+The Server's record of how a member came in, which that statement reads, is specified in [How a member came in](member-origin.md).
+
 The `same_account` statement on notifications and history, and the wake texts that depend on it, are specified in [Same-account orders](same-account-orders.md). The setting it reads is not reachable through MCP.
 
 ZCode session metadata, `teamup-mcp --zcode`, optional `zcode_state`
