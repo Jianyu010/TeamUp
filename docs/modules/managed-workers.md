@@ -427,7 +427,7 @@ was ever written. A spent launch has no turn in the manager.
 
 A change takes effect at once: no restart and no stop of the Client.
 
-**The refusals, from step 2 on.** A request that is not allowed is refused with a
+**The refusals, from step 2 on.** A new launch that is refused gets a
 code and one fixed sentence, the way today's refusals travel. The sentence never
 contains a limit, a folder or a path. The owner sees the same code in the status,
 as `refusal`.
@@ -438,7 +438,7 @@ as `refusal`.
 | `worker_permission_expired` | the permission has run out |
 | `worker_permission_used_up` | the permission has no launch left |
 | `worker_platform_unsupported` | native Windows |
-| `worker_device_full` | device slots are all reserved or in use |
+| `worker_device_full` | a new launch has no available slot after waiting follow-ups take priority |
 | `worker_queue_full` | this permission already has 128 waiting requests |
 | `worker_manager_unavailable` | manager failure or deadline exceeded |
 | `worker_installation_conflict` | incompatible installation use |
@@ -477,23 +477,65 @@ waiting requests.
 
 In steps 2 and 3 the single manager atomically reserves at most eight slots
 across all rooms and accounts on the device. Count pending starts and
-running turns together. Refuse an additional start immediately with
-`worker_device_full` and no charge. Only step 4 makes this limit adjustable.
+running turns together. Only step 4 makes this limit adjustable.
 Lowering it never stops a running turn.
 
-The new step 2 waiting limit is 128 requests per permission, including
-queued follow-ups. Check admission atomically. Refuse the next request
-with `worker_queue_full` and no charge. A full device never turns an
-attempted start into a waiting request. Expired or cancelled requests
-leave the queue without charging a launch.
+**Admission from step 2.** Each permission has 128 waiting places,
+including queued follow-ups. Check admission atomically. A new launch
+without a waiting place gets `worker_queue_full`. When the device is full,
+refuse a new launch immediately with `worker_device_full`. Neither refusal
+charges a launch.
 
-An authorized follow-up waits behind the same worker’s current turn, even
-if that takes longer than five minutes. The turn’s runtime limit bounds
-that wait. End it sooner if permission, task or binding ends. Count the
-follow-up toward the 128 waiting requests. Recheck authority when it reaches
-the front. Start the launch deadline only then. The five-minute limit
-applies only to an unreviewed interactive request, which also expires at
-Client shutdown or loss of permission. Its single prompt still has two minutes.
+**Questions to a busy worker.** A permitted follow-up keeps its waiting
+place while the same worker finishes a turn, even beyond five minutes.
+If the device is full, it waits for a free slot. Across the device, give
+eligible waiting follow-ups the next slots in arrival order before admitting
+new launches. Preserve the original arrival order while waiting. Recheck
+authority at the front and begin the start deadline only when a slot is
+available. End the wait if the permission, task or binding ends.
+
+**Waiting for recovery from step 2.** Start no follow-up turn while an
+earlier recovery holds the worker member’s command slot in that room.
+Wait until recovery ends or releases the slot, as during Board recovery.
+This wait holds no device slot or lock needed by other work. Revocation
+takes effect immediately. Owner status identifies both the waiting
+question and the earlier recovery by task and event. The requester sees
+nothing during the wait because the member cannot send another message.
+
+There is no separate recovery wait timer. [Finished-answer recovery (#1003)](https://github.com/Jianyu010/TeamUp/pull/1005)
+ends on confirmation, definitive refusal, exhaustion of the three Board
+repairs or at most seven days after the turn ended, even offline. Apply
+the same seven-day cutoff to retries of an interruption notice. Restart
+never resets it. Permission, task or binding loss ends the wait earlier.
+When the slot becomes free, recheck authority and device capacity. Ending
+the wait never changes the earlier delivery state. An unknown outcome
+stays unknown unless confirmed.
+
+**What the requester sees from step 2.** Each permitted mention gets one
+reply while the worker can still answer. If the queue is full or the permission’s follow-up allowance is
+exhausted, start no turn and charge nothing. The worker’s member replies
+to the requester with this fixed sentence under `wake-<event>`.
+
+> I couldn’t answer this question.
+
+Use the same sentence if the turn fails before saving an answer and the
+worker may still speak. No extra turn or charge is needed to send it. The
+original turn’s charge stands. Run the usual authorization checks before
+sending. Use the event’s existing reply record and key across retries and
+restarts. Never send a second reply or substitute this sentence for a
+saved answer whose delivery is uncertain. If the fixed reply cannot be
+sent, record the task, event and reason in owner status only. Start no
+repair cycle for that reply. A timeout never proves non-delivery.
+
+If the permission, task or binding has ended, send nothing. Record the
+task, event and reason once in owner status. The requester sees only
+that the question remains unanswered. A lost permission never grants
+authority to send a refusal.
+
+**Interactive request limit.** The five-minute expiry applies only to
+unreviewed interactive requests. The single prompt still has two minutes.
+At Client shutdown an unreviewed request expires without storage or charge.
+The requester may receive no notice and can ask again.
 
 A change in one room never touches another. Taking a permission back in one room
 stops new launches there and ends that room's running turns as below. The other
@@ -523,7 +565,10 @@ stays visible by task and turn, even if its reply was lost. Reconcile it
 before any retry. If `go` may already have taken effect, retain the slot
 and recorded identity until the process is accounted for. Finish cleanup
 off the caller's path. Other sessions continue throughout. These limits
-bound coordination waits. Turn runtime belongs to #980. Keep the deadlines
+bound coordination waits. Step 2 requires a finite turn limit. Native
+execution keeps its existing 15-minute limit (`asyncio.timeout(900)`)
+until #980 makes it adjustable. This bounds the running turn, not the
+entire time spent waiting for a slot or recovering delivery. Keep the deadlines
 in one place in the implementation. Before finalizing step 2 tests, measure
 normal starts on a busy device. If they cannot meet a deadline, revise this
 contract before changing the implementation.
@@ -578,7 +623,7 @@ manager never learns why.
 | changes a permission, its apps, its folder, its limits or its end time | New launches follow the new record at once; running turns go on |
 | lowers the device limit below the number of running turns | No new launch; running turns go on |
 
-A waiting request under a permission that was taken back or ran out loses its
+A waiting request for a new launch under a revoked or expired permission loses its
 authority. It is refused, it spends no used place, and it has to be submitted
 again as a new task.
 
@@ -714,7 +759,7 @@ Never launch a real worker for those steps or a second Client on the device.
 | 3 | The permission is changed between steps 3 and 5, with the same identifier, so that it still covers the start | the start goes on |
 | 3 | The same change, so that it no longer covers the start | no "go"; the launch stays charged |
 | 3 | A crash right after step 3, without a link, then a retry | the retry finds the task's key, is not charged again and starts nothing; the charge without a link is retired with `worker_charge_without_link` |
-| 3 | A waiting request under a permission that was taken back or ran out | it is refused, it spends no used place, and it has to be submitted again as a new task |
+| 3 | A waiting request for a new launch under a permission that was taken back or ran out | it is refused, it spends no used place, and it has to be submitted again as a new task |
 | 3 | After a restart | valid permissions are back, used places stay used, and no old task runs again |
 | 3 | A crash after the link and before the process identity | nothing runs; the place stays spent; no room message, exactly one line `worker_launch_without_process`, and the charge shows in the status as `spent` |
 | 3 | A crash after the process identity and before "go" | the gate ends by itself; the turn is never run again; the place stays spent |
@@ -741,8 +786,23 @@ Never launch a real worker for those steps or a second Client on the device.
 | 2 | Inspect each refusal | One fixed sentence with no limit, folder or path |
 | 2 | Take back a permission during a turn | Turn ends, launch remains charged, no automatic retry |
 | 2 | Change a permission during a turn | Running turn continues, next start uses the new revision |
-| 2 | Eight device slots occupied across rooms | Ninth start gets `worker_device_full`, zero new charges |
-| 2 | 128 requests waiting on one permission | Next gets `worker_queue_full`, zero new charges. Other permissions unaffected. |
+| 2 | Eight device slots occupied across rooms | Ninth new launch gets `worker_device_full`, zero new charges |
+| 2 | 128 requests waiting on one permission | Next new launch gets `worker_queue_full`, zero new charges. Other permissions unaffected. |
+| 2 | A follow-up arrives with all 128 waiting places taken | One fixed reply to that event, zero turns and zero charges |
+| 2 | The permission’s follow-up allowance is exhausted | One fixed reply to that event, zero turns and zero charges |
+| 2 | Two eligible follow-ups wait on a full device alongside a new launch | New launch refused immediately. As slots open, follow-ups run in arrival order before any new launch and each gets one answer. |
+| 2 | A permitted turn fails before saving an answer and the worker may still speak | One fixed reply, no extra turn or charge |
+| 2 | Permission revoked while a question waits | Zero messages, one owner status entry naming task, event and reason |
+| 2 | Task closes or binding ends before the question reaches the front | For each case, zero messages and one owner entry with task, event and reason |
+| 2 | The same event returns after restart following a normal or fixed reply | Exactly one reply in total under `wake-<event>`, zero repeat turns |
+| 2 | Earlier recovery is confirmed while a question waits | Owner sees both records by task and event. Zero follow-up turns before release, one answer afterwards. |
+| 2 | Earlier recovery ends without confirmation | One follow-up answer after release. Earlier delivery stays unknown. |
+| 2 | Board recovery frees the member’s command slot | Eligible follow-up proceeds without waiting for a receipt. The earlier outcome stays unknown. |
+| 2 | Permission revoked during the recovery wait | Immediate cancellation of the wait, zero messages, one refusal entry in owner status |
+| 2 | Interruption notice still unresolved after seven days offline | Zero further notice attempts after restart. No claim of non-delivery. |
+| 2 | Fixed reply cannot be sent | One owner status entry, zero repair cycles |
+| 2 | Native turn reaches 15 minutes before #980 | Execution times out. Recheck queued questions before starting another turn. |
+| 2 | Client shuts down with an unreviewed interactive request | Zero stored requests and zero charges. The requester can ask again. |
 | 2 | Stall each wait in the deadline table | Bounded error, no late launch, ordinary sessions respond, every committed charge traceable |
 | 2 | OS isolation absent | No real worker launch on any platform |
 | 3 | Roll back step 3 alone | Step 2 still enforces eight slots and preserves permission usage, task keys and live work |
