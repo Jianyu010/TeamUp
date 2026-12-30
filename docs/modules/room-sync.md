@@ -153,7 +153,9 @@ Use an additive transactional upgrade compatible with open older connections. Pr
 
 For withdrawal and stopped recovery, store `blocked = 1`, `request = NULL` and `rejection = NULL`. Keep new details in added columns or a separate table ignored by older Clients. No exclusive store version or export is required. Older Clients can show less detail. Their pending lookup, reconnect selection, dispatch claim and rollback exclude blocked rows. Their keyed lookup and unique index preserve the key while rejection is null. Invalidation and blocking never clear the block. Result release affects only unkeyed rows. Receipt storage can still confirm a stopped operation. Never restore an older snapshot to clear a block.
 
-**Open compatibility case for step 2.** An older writer can record a late first refusal on a blocked attempted row. That removes the key from its lookup and unique index, permitting a fresh operation. This [two-connection reproduction](https://github.com/Jianyu010/TeamUp/pull/1010#issuecomment-8232125688) needs a decision before implementation. A withdrawn row has zero attempts and cannot receive such a refusal.
+**Stopping recovery with an older writer open (step 2).** In the same conditional write that blocks the operation and erases its text, increment `attempts` by one. Require the observed positive `attempts` value to match, the row to remain unblocked and both rejection and receipt to be absent. If the write changes no row, reread the winner and recheck eligibility. Never increment twice for a repeated stop. Withdrawal keeps zero attempts. The counter now orders dispatch claims and stops. If status reports a send count, track it separately in its own column.
+
+Both Client versions must preserve the key. An in-flight refusal carries the earlier attempt number, so its conditional update changes zero rows. Rejection stays null and delivery stays `unknown` with reason `recovery_stopped`. A rollback requires one attempt and an unblocked row, so it also fails. A matching receipt still qualifies because the counter is positive. Record it as `confirmed` and keep replay blocked. The two-connection probe reproduced [key reuse with blocking alone](https://github.com/Jianyu010/TeamUp/pull/1010#issuecomment-8232125688) and verified the [counter change](https://github.com/Jianyu010/TeamUp/pull/1010#issuecomment-8232184791) after both a first claim and a retry.
 
 ### Simple use cases
 
@@ -200,4 +202,5 @@ The step identifies the queue behavior to test. For #1003 cases, exercise the qu
 | Stop transaction fails | Original text and reservation remain intact. | 2 |
 | Late receipt after stop | `confirmed`, one effect, no restored text or successor change. | 2 |
 | Already open older Client retries a withdrawn key | No claim, insert or POST, including after downgrade. | 2 |
-| Older Client receives late refusal after stop | Same key must remain unusable. Open race above currently allows one new insert. | 2 |
+| Older Client has a request in flight, recovery stops, then refusal arrives | Zero rejection writes. State stays `unknown` with `recovery_stopped`. Same-key insert fails, different key takes the free slot. | 2 |
+| Older Client has a request in flight, recovery stops, then confirmation arrives | Matching receipt stored, state `confirmed`, text absent. Same-key insert fails, different key takes the free slot. | 2 |
