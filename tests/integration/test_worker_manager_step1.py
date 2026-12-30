@@ -1,24 +1,29 @@
-"""Workers inside the one normal Client, step 1 (#993; docs/modules/managed-workers.md,
-"Workers inside the one normal Client").
+"""Workers inside the one normal Client, step 1 (#993; docs/modules/managed-workers.md at
+92491b916df0affa76f66d7aeabee7bd4e6dc735, "Workers inside the one normal Client").
 
-Step 1 says: the worker manager exists in every Client and starts nothing without a
-permission. Permissions are step 2, so the use cases step 1 can prove alone are the ones
-that start no worker: a normally started Client stays the same process and starts no second
-Client; a member joining or leaving a room changes nothing; and a task that today would
-launch a worker starts nothing, because there is no permission. The rows that need a
-permission, the names of the three refusals, and an operation that shows the manager itself
-wait for step 2 and for the answers on pull request 1000.
+The four use cases the contract marks as step 1, through public interfaces with a real
+isolated Client and Server:
+
+1. A normally started Client, without the option: the manager exists; ``manager_id`` is new
+   at this start and stays the same until the Client ends; ``teamup-client workers status``
+   shows it.
+2. The same Client with no permission: no process, no thread, no timer and no file;
+   ``<socket>.workers.sqlite3`` does not exist; nothing new is said in a room.
+3. A member joins or leaves a room: the manager is not created, ended or restarted, and
+   ``manager_id`` stays the same.
+4. Native Windows: no journal, no permission record and no process; the status says the
+   platform is not supported. That row belongs to a Windows run and is not here.
 
 The harness is the isolated Client and Server of test_worker_client_loss. Its fixture ends
 with ``workers authorize``, which today stops the running Client so that the owner starts it
 again with the policy; the tests here then start the owner's normal Client, ``serve --config``
-without any worker option, and wait for its socket. A second Client on the same profile is
-refused by design, which is the rule behind #993. The harness is POSIX-only, as the
+without any worker option, and wait for its socket. The harness is POSIX-only, as the
 fixture's stand-in harness is.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -34,6 +39,7 @@ from tests._source import CLIENT_PYTHONPATH
 
 lab = _lab_fixture  # the isolated Client and Server fixture this module runs on
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="POSIX worker harness")
+STATUS_KEYS = {"manager", "manager_id", "platform", "supported", "running_turns"}
 
 
 @contextmanager
@@ -59,48 +65,67 @@ def normal_client(lab, name):
                     child.wait(timeout=5)
 
 
-def assert_nothing_started(home):
+def workers_status(lab) -> dict:
+    """The owner's read-only status, as the command line answers it."""
+    result = subprocess.run(
+        [sys.executable, "-m", "teamup_client.main", "workers", "status", "--config", lab.dev.config_path],
+        env=minimal_env({"PYTHONPATH": CLIENT_PYTHONPATH}, home=lab.dev.config_path.parent),
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    answer = json.loads(result.stdout)
+    assert set(answer) == STATUS_KEYS, answer
+    return answer
+
+
+def assert_nothing_started(lab):
+    home = lab.root / "dsh"
     assert turns(home) == 0, "a turn ran"
     assert not (home / "cli").exists() and not (home / "child").exists(), "a worker process was recorded"
+    assert workers_status(lab)["running_turns"] == 0
 
 
-def test_a_normal_client_stays_one_process_and_starts_nothing_for_a_spawn_task(lab):
-    """A normally started Client gets a task that would launch a worker today. Without a
-    permission nothing starts; the Client's process number stays the same; nobody answers in
-    the room; the task stays open."""
+def test_a_normal_client_has_a_manager_whose_id_lives_as_long_as_the_client(lab):
+    """Row 1: the manager exists in a Client started without the option; its id is new at
+    this start, survives a task that would launch a worker, and is new again after a restart."""
     home = lab.root / "dsh"
-    with normal_client(lab, "normal") as (proc, log):
-        pid = proc.pid
+    with normal_client(lab, "first") as (proc, log):
+        first = workers_status(lab)
+        assert first["manager"] is True and first["manager_id"]
+        assert first["platform"] == sys.platform and first["supported"] is True
         task = lab.create("dsh")
-        time.sleep(3)  # nothing is expected; the wait only gives a wrong start time to show
-        assert proc.poll() is None and proc.pid == pid  # the Client's process number stays
-        assert_nothing_started(home)
+        time.sleep(2)
+        assert workers_status(lab)["manager_id"] == first["manager_id"]
+        assert_nothing_started(lab)
         assert lab.call("get_task", task_id=task["task_id"])["status"] == "open"
-        assert not [m for m in messages(lab) if m["sender_member_id"] != lab.leader], "somebody answered"
         assert "Traceback" not in log.read_text()
-    assert_nothing_started(home)
+    with normal_client(lab, "second") as (proc, _):
+        again = workers_status(lab)
+        assert again["manager"] is True
+        assert again["manager_id"] != first["manager_id"], "the id survived a restart of the Client"
 
 
-def test_a_member_leaving_and_joining_changes_nothing(lab):
-    """A member joins or leaves a room: the worker manager is neither created, ended nor
-    restarted. Visible in step 1: the Client stays the same process and nothing starts."""
+def test_without_a_permission_the_manager_starts_nothing_and_says_nothing(lab):
+    """Row 2: no permission: no process, no journal file, nothing new in the room."""
+    home = lab.root / "dsh"
+    journal = lab.dev.socket_path.with_suffix(".workers.sqlite3")
+    with normal_client(lab, "normal") as (proc, log):
+        said_before = [m["message_id"] for m in messages(lab)]
+        lab.create("dsh")
+        time.sleep(2)
+        assert_nothing_started(lab)
+        assert not journal.exists(), "the worker journal appeared without a start"
+        assert [m["message_id"] for m in messages(lab)] == said_before, "something new was said in the room"
+        assert "Traceback" not in log.read_text()
+
+
+def test_a_member_leaving_and_joining_keeps_the_same_manager(lab):
+    """Row 3: a member joins or leaves a room: the manager is not created, ended or restarted."""
     home = lab.root / "dsh"
     with normal_client(lab, "normal") as (proc, _):
-        pid = proc.pid
+        before = workers_status(lab)["manager_id"]
         lab.call("leave_room", client_request_id="leave-1")
         lab.call("join_room", client_request_id="join-1")
         lab.call("ack_board", version=lab.call("get_board")["version"])
-        assert proc.poll() is None and proc.pid == pid
-        assert_nothing_started(home)
-
-
-def test_no_permission_means_no_start(lab):
-    """No permission: nothing starts for a task that asks for a worker. Which of the three
-    refusals this is cannot be asserted until the contract names it (pull request 1000)."""
-    home = lab.root / "dsh"
-    with normal_client(lab, "normal") as (proc, log):
-        lab.create("dsh")
-        time.sleep(3)
-        assert_nothing_started(home)
-        assert proc.poll() is None
-        assert "Traceback" not in log.read_text()
+        assert workers_status(lab)["manager_id"] == before
+        assert_nothing_started(lab)
