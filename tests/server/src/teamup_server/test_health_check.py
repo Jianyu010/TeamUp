@@ -29,6 +29,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from anyio.from_thread import start_blocking_portal
 from fastapi.testclient import TestClient
 from teamup_core import collaboration as core_collaboration
 from teamup_server import gateway as server_gateway
@@ -484,23 +485,33 @@ def timed_stop(tmp_path, monkeypatch, name, *, with_probe):
     # Each Server gets its own provisioned directory: on Windows the first one consumes the
     # directory's one-use first-setup marker.
     made = make_server(scenario_temp_dir(f"{name}-") / "stopping.sqlite3", monkeypatch)
-    asking = []
-    with made.client as client:
-        held, thread = hold_write_turn(made)
-        waiter = None
-        if with_probe:
-            def under_way():
-                asking.append(client.get(HEALTH, timeout=60))
+    app = made.client.app
 
-            waiter = threading.Thread(target=under_way, daemon=True)
-            waiter.start()
-            time.sleep(0.5)  # the probe is waiting for the turn now
-        started = time.monotonic()
-    elapsed = time.monotonic() - started  # leaving the context is the ordinary stop
+    async def under_way():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            return await client.get(HEALTH)
+
+    # Not ``with TestClient``: that closes its event loop's portal while the request may still
+    # wait for its body, and then the loop can sleep for good. This portal outlives the stop.
+    with start_blocking_portal() as portal:
+        asking = None
+        with portal.wrap_async_context_manager(app.router.lifespan_context(app)):
+            held, thread = hold_write_turn(made)
+            if with_probe:
+                asking = portal.start_task_soon(under_way)
+                time.sleep(0.5)  # the probe is waiting for the turn now
+            started = time.monotonic()
+            late = threading.Timer(60, held.set)  # a stop that waits for the turn fails the test
+            late.daemon = True
+            late.start()
+            made.gateway.stop_streams()  # what the real Server does first
+        answered = asking.result(10) if asking is not None else None
+    # Leaving both contexts is the ordinary stop.
+    elapsed = time.monotonic() - started
+    late.cancel()
     release(held, thread)
-    if waiter is not None:
-        waiter.join(60)
-    return elapsed, asking
+    return elapsed, answered
 
 
 def test_a_caller_whose_full_wait_ended_without_a_result_is_never_told_ok(server, monkeypatch):
@@ -526,10 +537,11 @@ def test_a_caller_whose_full_wait_ended_without_a_result_is_never_told_ok(server
 
 def test_a_stopping_server_answers_unavailable_and_the_stop_does_not_wait_for_a_waiting_probe(tmp_path, monkeypatch):
     plain, _ = timed_stop(tmp_path, monkeypatch, "stop-plain", with_probe=False)
-    with_probe, _ = timed_stop(tmp_path, monkeypatch, "stop-probe", with_probe=True)
+    with_probe, answered = timed_stop(tmp_path, monkeypatch, "stop-probe", with_probe=True)
     # A probe that waits never makes a stop take longer. The stop itself waits for the stuck
     # write, which is #829's subject, so only the difference is asserted here.
     assert with_probe <= plain + 2, f"stop {plain:.1f} s without a probe, {with_probe:.1f} s with one"
+    assert (answered.status_code, answered.json()["error"]["code"]) == (503, "unavailable")
 
 
 def test_an_unknown_path_answers_404(server):
