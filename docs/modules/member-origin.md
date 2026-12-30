@@ -40,9 +40,9 @@ A member has one kind. The Server fixes it once: at creation, or later by the ow
 
 **When the Client sends a kind.** The value of `normal` depends on this, so the rule is exact.
 
-- **The supervisor** always sends `worker`, with the requester. It has no way to send anything else.
+- **The supervisor** always sends `worker`, with the requester. It has no way to send anything else. Its approval creates no owner proof, and a missing proof never turns a worker into `unknown` on a Server that supports the record.
 - **An ordinary session:** the Client sends `normal` only with the proof that the owner approved exactly this session on this device by the owner's own decision, and only if the installation isn't and never was set up for background workers. An agent can't cause it, neither by a name nor by an argument: `teamup_register` has no field for it.
-- **In every other case** the Client sends no kind, and the member is `unknown`. That includes every setup in which sessions are let in without an approval of their own: an installation with `auto_approve`, a static binding, the supervisor's workers, and every session whose row has no proof.
+- **In every other case** the Client sends no kind, and the member is `unknown`. That is about ordinary sessions only. It includes every setup in which an ordinary session is let in without an approval of its own: an installation with `auto_approve`, a static binding, and every ordinary session whose row has no proof.
 
 **What the approval is, in today's Client.** The Client's private notices database, next to its socket, keeps one row per session with the installation, the session key and the state `pending`, `approved` or `rejected`, and the Client reads those rows at every start. A row says `approved` without saying who approved it. More than one place writes that value: the owner's operation `decide_session`, which needs the owner key; the supervisor, which approves its workers' sessions through the same operation; and the creation of a session for an installation with `auto_approve`. A static binding is reported as approved without a decision of its own. The owner key is derived from the account or enrollment secret, and an agent holds only the installation or binding secret, so an agent cannot call the owner's operation; the row itself proves nothing about who let the session in.
 
@@ -119,7 +119,8 @@ A member has one kind. The Server fixes it once: at creation, or later by the ow
 | An approved row that exists today, without proof | the member stays `unknown` until the owner's own call; the approval is not reinterpreted |
 | An older Client writes a row in between | no proof; a newer Client treats the row like one that exists today |
 | An approval is taken back and given again | taking it back removes the proof; the owner's own decision for exactly this session writes it again |
-| The supervisor approves a worker's session | the state is `approved` and no proof is written |
+| The supervisor approves a worker's session | the state is `approved`, no owner proof is written, and the Client still enrolls the worker as `worker` with its requester on a Server that supports the record |
+| A worker's session has no owner proof | it stays `worker` with its requester; a missing proof never turns a worker into `unknown` on a Server that supports the record |
 | An older Client rejects and approves again a session that has a proof | no proof afterwards; the member is `unknown` until the owner's own call |
 | The owner's `teamup-client sessions … bind` for a worker installation | the Client refuses |
 | The one-time call on the command line | `teamup-client sessions origin …` asks the owner; no answer writes nothing |
