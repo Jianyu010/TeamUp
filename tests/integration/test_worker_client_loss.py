@@ -312,3 +312,47 @@ def test_restart_retries_interruption_when_server_returns(lab):
         assert result["client_message_id"] == f"worker-{task['task_id']}"
         assert "was interrupted" in result["text"]
         assert turns(home) == 2
+
+
+def test_second_client_cannot_stop_a_supervised_worker(lab):
+    home = lab.root / "dsh"
+    (home / "hold").write_text("2")
+    with client(lab, "owner") as proc:
+        lab.create("dsh")
+        held(home)
+        other = subprocess.run(
+            [sys.executable, "-m", "teamup_client.main", "serve", "--config", lab.dev.config_path,
+             "--worker-policy", lab.policy],
+            env=minimal_env({"PYTHONPATH": CLIENT_PYTHONPATH}, home=lab.dev.config_path.parent),
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        assert other.returncode != 0 and "already in use" in other.stderr
+        assert proc.poll() is None and alive(home / "cli") and alive(home / "child")
+        assert turns(home) == 2
+
+
+def test_older_journal_still_accepts_new_work(lab):
+    import sqlite3
+    from contextlib import closing
+
+    # The two original tables, before any process identity was recorded.
+    path = lab.dev.socket_path.with_name(lab.dev.socket_path.name + ".workers.sqlite3")
+    path.touch(mode=0o600)
+    with closing(sqlite3.connect(path)) as db:
+        db.executescript("""
+            CREATE TABLE launches (
+                task TEXT PRIMARY KEY, grant_id TEXT NOT NULL, number INTEGER,
+                kind TEXT, session TEXT UNIQUE, member TEXT, epoch INTEGER, state TEXT
+            );
+            CREATE TABLE replies (task TEXT, event INTEGER, state TEXT, PRIMARY KEY(task, event));
+            INSERT INTO launches(task, grant_id, number, kind, state)
+            VALUES ('past', 'old-policy', 19, 'dsh', 'starting');
+        """)
+    home = lab.root / "dsh"
+    (home / "hold").write_text("0")
+    with client(lab, "upgrade"):
+        task = lab.create("dsh")
+        wait_until(lambda: messages(lab))
+        result, = messages(lab)
+        assert result["client_message_id"] == f"worker-{task['task_id']}"
+        assert "FIRST" in result["text"] and turns(home) == 2
