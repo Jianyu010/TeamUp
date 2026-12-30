@@ -13,9 +13,9 @@ from dataclasses import dataclass
 
 from ._config import owner_key
 from ._local import LocalError, private_file
-from ._protocol import is_integer, is_secret
+from ._protocol import is_integer, is_secret, is_string, is_uuid
 from ._worker_approval import Approvals, Consent
-from ._worker_policy import Policy, membership, remote_memberships
+from ._worker_policy import KINDS, Policy, membership, remote_memberships
 from ._worker_sharing import Sharing
 from .ipc import ClientError, call, require_worker_account
 
@@ -24,7 +24,7 @@ _FAILURES = (ClientError, LocalError, OSError, ValueError, KeyError, TypeError, 
 
 def _log(state, number=None, error=None):
     entry = {"worker_supervisor": state}
-    if number is not None:
+    if is_integer(number, 1):
         entry["task_number"] = number
     if error is not None:
         entry["reason"] = error.code if isinstance(error, ClientError) else type(error).__name__
@@ -103,7 +103,7 @@ class Supervisor:
                 CREATE TABLE IF NOT EXISTS launches (
                     task TEXT PRIMARY KEY, grant_id TEXT NOT NULL, number INTEGER,
                     kind TEXT, session TEXT UNIQUE, member TEXT, epoch INTEGER, state TEXT,
-                    pid INTEGER, pgid INTEGER, started TEXT, reply_event INTEGER
+                    pid INTEGER, pgid INTEGER, started TEXT, reply_event TEXT
                 );
                 CREATE TABLE IF NOT EXISTS replies (
                     task TEXT, event INTEGER, state TEXT, PRIMARY KEY(task, event)
@@ -111,7 +111,7 @@ class Supervisor:
             """)
             columns = {row[1] for row in db.execute("PRAGMA table_info(launches)")}
             for column, kind in (
-                ("pid", "INTEGER"), ("pgid", "INTEGER"), ("started", "TEXT"), ("reply_event", "INTEGER"),
+                ("pid", "INTEGER"), ("pgid", "INTEGER"), ("started", "TEXT"), ("reply_event", "TEXT"),
             ):
                 if column not in columns:  # a journal written by an older Client
                     db.execute(f"ALTER TABLE launches ADD COLUMN {column} {kind}")
@@ -129,7 +129,7 @@ class Supervisor:
                 stack.enter_context(self.approvals.published(self.socket))
             # The second check, before this Client accepts any launch. It runs only
             # while this Client holds the lock next to its socket.
-            interrupted = [row for row in self._stop_leftovers() if row[1] == self.policy.digest]
+            interrupted = self._stop_leftovers()
             # A queued answer must not overwrite an interrupted turn while its
             # notice is waiting for the Server. Unrelated tasks stay independent.
             self.recovering = {row[0]: asyncio.Event() for row in interrupted}
@@ -194,26 +194,56 @@ class Supervisor:
             SELECT task, grant_id, number, kind, session, member, epoch, pid, pgid, started, reply_event, state
             FROM launches WHERE pid IS NOT NULL
         """).fetchall()
+        pending = []
         for row in rows:
-            if proves is not None and proves(row[7], row[8], row[9]):
+            task, grant, number, kind, session, member, epoch, pid, pgid, started, raw, state = row
+            try:
+                _require(is_uuid(task) and is_string(grant) and is_integer(number, 1)
+                         and kind in KINDS and state in ("starting", "active", "blocked")
+                         and (session is None or is_string(session))
+                         and (member is None or (is_uuid(member) and is_integer(epoch, 1)))
+                         and is_integer(pid, 2, 2**31 - 1) and pid == pgid and type(pgid) is int
+                         and is_string(started) and started != "None")
+                link = None
+                # The first draft stored just an integer. It cannot prove
+                # process ownership, so apply the legacy uniqueness rule.
+                if raw is not None and not is_integer(raw, 1):
+                    link = json.loads(raw)
+                    _require(isinstance(link, list) and len(link) == 3 and is_integer(link[0], 1)
+                             and is_integer(link[1], 2, 2**31 - 1) and is_string(link[2]))
+                proven = proves is not None and proves(pid, pgid, started)
+            except (ValueError, TypeError, OverflowError, OSError, RecursionError):
+                _log("leftover_invalid")
+                continue
+            if proven:
                 try:
-                    os.killpg(row[8], signal.SIGKILL)
-                except (ProcessLookupError, PermissionError):
-                    pass
-                _log("leftover_stopped", row[2])
+                    os.killpg(pgid, signal.SIGKILL)
+                except OSError:
+                    _log("leftover_stop_failed", number)
+                else:
+                    _log("leftover_stopped", number)
             else:
-                _log("leftover_unproven", row[2])
-        return rows
+                _log("leftover_unproven", number)
+            if grant == self.policy.digest:
+                pending.append((*row[:7], link, pid, started, state))
+        return pending
 
-    def _interrupted_event(self, task, linked, state):
+    def _interrupted_event(self, task, link, pid, started, state):
         running = [event for (event,) in self.db.execute(
             "SELECT event FROM replies WHERE task=? AND state='running'", (task,)
         )]
-        if linked is not None:
-            _require(is_integer(linked, 1) and linked in running)
-            return linked
+        if link is not None:
+            event, owner_pid, owner_start = link
+            if (owner_pid, owner_start) == (pid, started):
+                _require(event in running)
+                if len(running) > 1:
+                    _log("interrupted_unlinked_reply")
+                return event
+            # A downgraded Client replaced the process fields but left the
+            # old link intact. Its previous event cannot belong to this PID.
+            running = [item for item in running if item != event]
         if not running:
-            _require(state == "starting")
+            _require(state == "starting" and link is None)
             return None
         # Legacy process records are usable only with a unique match.
         _require(len(running) == 1 and is_integer(running[0], 1))
@@ -240,7 +270,7 @@ class Supervisor:
                 worker = Worker(task, number, kind, session, member, epoch)
                 sending = False
                 try:
-                    event = self._interrupted_event(task, row[10], row[11])
+                    event = self._interrupted_event(task, *row[7:])
                     key = f"wake-{event}" if event else f"worker-{task}"
                     # Revalidate the original requester on every attempt.
                     if self.approvals:
@@ -265,7 +295,9 @@ class Supervisor:
                 except ClientError as exc:
                     if sending and exc.code == "conflict":
                         pass  # the Server already has a message under this key
-                    elif exc.code == "unavailable":
+                    elif exc.code == "unavailable" or (sending and exc.code in ("not_sent", "outcome_unknown")):
+                        # Identical sends return the stored receipt, even if
+                        # the first response was lost. Never repeat the turn.
                         _log("interrupted_retry", number, exc)
                         retry.append(row)
                         continue
@@ -282,11 +314,20 @@ class Supervisor:
 
     async def _restore(self):
         rows = self.db.execute("""
-            SELECT task, number, kind, session, member, epoch FROM launches
+            SELECT task, number, kind, session, member, epoch, pid FROM launches
             WHERE grant_id=? AND state='active'
         """, (self.policy.digest,)).fetchall()
+        # Snapshot with the rows. A notice may settle while we await a
+        # different worker's authority check below.
+        recovering = set(self.recovering)
         for row in rows:
-            worker = Worker(*row)
+            worker = Worker(*row[:6])
+            if row[6] is not None and worker.task not in recovering:
+                continue  # rejected process record
+            if not (is_integer(worker.number, 1) and is_uuid(worker.task) and is_string(worker.session)
+                    and is_uuid(worker.member) and is_integer(worker.epoch, 1) and worker.kind in self.policy.harnesses):
+                _log("restore_refused")
+                continue
             if worker.session in self.active:
                 continue
             self.owned.add(worker.session)
@@ -532,9 +573,10 @@ class Supervisor:
         adapter = self.policy.harnesses[worker.kind]
 
         def record(pid, pgid, started):
+            link = json.dumps([event, pid, started]) if event is not None else None
             self.db.execute(
                 "UPDATE launches SET pid=?, pgid=?, started=?, reply_event=? WHERE task=?",
-                (pid, pgid, started, event, worker.task),
+                (pid, pgid, started, link, worker.task),
             )
             return True
 
