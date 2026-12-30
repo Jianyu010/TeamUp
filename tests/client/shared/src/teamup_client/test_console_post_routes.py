@@ -222,21 +222,23 @@ ROUTES = (
     Route("/api/admin/session", (call("reader.admin_session"),), private_only=True),
     # Owner release of interrupted Codex mentions (#951, contract in pull request 964). The
     # confirmation token has the contract's format, 64 lowercase hexadecimal characters.
-    # handler checks ``expected_member`` against the Console session itself, so the reader sees
-    # the session and, for the chat, the confirmation; see client-console.md.
+    # handler checks the launch credential, the Origin and the signed-in account; the ConsoleReader
+    # method is ``codex_release(session, expected_member, confirmation)``, with the confirmation
+    # dict for the chat only; see client-console.md.
     Route(
         "/api/codex-owner-release",
-        (call("reader.console_codex_owner_release", True),),
+        (call("reader.codex_owner_release", True),),
         body={"enabled": True},
     ),
     Route(
         "/api/sessions/release-review",
-        (call("reader.console_release_review", SESSION),),
+        (call("reader.codex_release", SESSION, MEMBER),),
         {"session": SESSION, "expected_member": MEMBER}, {},
     ),
     Route(
         "/api/sessions/release-chat",
-        (call("reader.console_release_chat", SESSION, "0123456789abcdef" * 4, True, True),),
+        (call("reader.codex_release", SESSION, MEMBER,
+              {"token": "0123456789abcdef" * 4, "no_turn_running": True, "responsibility": True}),),
         {"session": SESSION, "expected_member": MEMBER},
         {"token": "0123456789abcdef" * 4, "no_turn_running": True, "responsibility": True},
     ),

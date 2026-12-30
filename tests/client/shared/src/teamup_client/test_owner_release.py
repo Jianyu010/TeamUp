@@ -83,8 +83,9 @@ def digest(text: str) -> str:
     return sha256(text.encode()).hexdigest()
 
 
-async def block(rig: Rig, harness, events=(30, 31), text="Original batch\n\n", kind="mention-batch"):
-    """Leave ``events`` in an interrupted, unproven dispatch on the thread."""
+async def block(rig: Rig, harness, events=(30, 31), text="Original batch\n\n", damage=None):
+    """Leave ``events`` in an interrupted, unproven dispatch on the thread. ``damage`` runs
+    after the slot exists and before the one observation, to build a damaged state."""
     for event in events:
         rig.store.record("scope", notice(event), "", epoch=rig.view.target.binding_epoch)
     slot = rig.store.begin_dispatch_slot(
@@ -100,6 +101,8 @@ async def block(rig: Rig, harness, events=(30, 31), text="Original batch\n\n", k
         slot = rig.store.confirm_batch(harness.thread, candidate, "queued")
     slot = rig.store.confirm_batch(harness.thread, slot, "in_flight")  # the input left the Client
     marker = slot.marker
+    if damage is not None:
+        damage(rig)
     harness.turns.append(codex_turn(text, client_id=f"teamup-wake-{marker}", status="interrupted"))
     await rig.manager._settle_in_flight(rig.session)  # the turn does not prove the input
     assert rig.store.dispatch_slot(harness.thread) is not None
@@ -119,8 +122,18 @@ async def review(rig: Rig):
 
 
 async def release(rig: Rig, token: str, **flags):
+    """``release_chat`` at the delivery boundary: a blocked answer, or the ClientError the
+    Coordinator would turn into the blocked HTTP response for an upstream failure."""
     flags = {"no_turn_running": True, "responsibility": True, **flags}
-    return await getattr(rig.manager, RELEASE)(rig.session, OWNER, **flags)
+    try:
+        return await getattr(rig.manager, RELEASE)(rig.session, OWNER, token=token, **flags)
+    except ClientError as error:
+        return {"state": "blocked", "error": error.code}
+
+
+def reason(rig: Rig) -> str:
+    """The diagnosis lives in wake_delivery, not in a blocked answer."""
+    return rig.manager.wake_delivery(IDENTITY, READY, release_enabled=True)["reason"]
 
 
 def slot_gone(rig: Rig, harness) -> bool:
@@ -144,13 +157,14 @@ def test_release_completes_outstanding_mentions_then_frees_the_chat_without_rese
             rig.server.handled = {30}
             await block(rig, harness, text=text)
             listed = await review(rig)
-            assert [m["event_id"] for m in listed["mentions"] if not m["handled"]] == [31]
+            assert [m["event_id"] for m in listed["mentions"] if not m["handled"]] == ["31"]
             assert listed["eligible"] is True and listed["queue"] == "empty"
             done = await release(rig, listed["token"])
             assert done .get("released") is True
             # B completed as the bound member through the existing route; A untouched.
             assert (31, "complete") in rig.server.actions
-            assert all(event != 30 for event, _, *_ in rig.server.actions if _ == "complete")
+            completed = [action[0] for action in rig.server.actions if action[1] == "complete"]
+            assert completed == [31]  # only the outstanding mention, never the answered one
             assert slot_gone(rig, harness)
             assert rig.store.mention_handled("scope", 31)
             # Nothing was sent to Codex: no add, no interrupt, no resume.
@@ -177,16 +191,16 @@ def test_release_is_blocked_while_a_completion_fails_and_only_the_owner_retries(
             listed = await review(rig)
             rig.server.fail_completion = True
             done = await release(rig, listed["token"])
-            assert done["state"] == "blocked" and done["reason"] == "handling_pending"
+            assert done["state"] == "blocked" and "released" not in done
             assert not slot_gone(rig, harness)
-            assert rig.manager.wake_delivery(IDENTITY, READY)["reason"] == "handling_pending"
+            assert reason(rig) == "handling_pending"
             assert harness.adds == []
-            with pytest.raises(ClientError):
-                await release(rig, listed["token"])  # single use: the old token is spent
             rig.server.fail_completion = False
-            again = await review(rig)
-            assert [m["event_id"] for m in again["mentions"] if not m["handled"]] == [30, 31]
-            assert await release(rig, again["token"]) .get("released") is True
+            again = await release(rig, listed["token"])  # the spent token: blocked again, nothing done
+            assert again["state"] == "blocked"
+            fresh = await review(rig)
+            assert [m["event_id"] for m in fresh["mentions"] if not m["handled"]] == ["30", "31"]
+            assert (await release(rig, fresh["token"])).get("released") is True
 
     asyncio.run(run())
 
@@ -199,27 +213,27 @@ def test_release_requires_a_fresh_confirmation_after_a_restart(tmp_path, harness
 
     async def run():
         with closing(sqlite3.connect(path)) as db:
-            rig = Rig(NoticeStore(db), view=harness.view, queue=harness.driver, server=ReleaseServer(), clock=lambda: clock[0])
+            rig = enabled(Rig(NoticeStore(db), view=harness.view, queue=harness.driver, server=ReleaseServer(), clock=lambda: clock[0]))
             rig.server.handled = {30}
             await block(rig, harness)
             listed = await review(rig)
         # (a) restart before any completion: the token is invalid, nothing was completed.
         with closing(sqlite3.connect(path)) as db:
-            rig = Rig(NoticeStore(db), view=harness.view, queue=harness.driver, server=ReleaseServer(), clock=lambda: clock[0] + 1)
+            rig = enabled(Rig(NoticeStore(db), view=harness.view, queue=harness.driver, server=ReleaseServer(), clock=lambda: clock[0] + 1))
             rig.server.handled = {30}
             done = await release(rig, listed["token"])
             assert done["state"] == "blocked"
             assert not slot_gone(rig, harness)
             fresh = await review(rig)
             rig.server.fail_completion = True
-            assert await release(rig, fresh["token"])["state"] == "blocked"
+            assert (await release(rig, fresh["token"]))["state"] == "blocked"
         # (b) restart after the failed attempt: the state is as recorded, a fresh review works.
         with closing(sqlite3.connect(path)) as db:
-            rig = Rig(NoticeStore(db), view=harness.view, queue=harness.driver, server=ReleaseServer(), clock=lambda: clock[0] + 2)
+            rig = enabled(Rig(NoticeStore(db), view=harness.view, queue=harness.driver, server=ReleaseServer(), clock=lambda: clock[0] + 2))
             rig.server.handled = {30}
             again = await review(rig)
-            assert [m["event_id"] for m in again["mentions"] if not m["handled"]] == [31]
-            assert await release(rig, again["token"]) .get("released") is True
+            assert [m["event_id"] for m in again["mentions"] if not m["handled"]] == ["31"]
+            assert (await release(rig, again["token"])).get("released") is True
             assert harness.adds == []
 
     asyncio.run(run())
@@ -234,7 +248,7 @@ def test_release_committed_before_a_restart_is_only_cleaned_up_afterwards(tmp_pa
         with closing(sqlite3.connect(path)) as db:
             rig = enabled(Rig(NoticeStore(db), view=harness.view, queue=harness.driver, server=ReleaseServer()))
             await block(rig, harness)
-            assert await release(rig, await review(rig)["token"]) .get("released") is True
+            assert (await release(rig, (await review(rig))["token"])).get("released") is True
         with closing(sqlite3.connect(path)) as db:
             rig = enabled(Rig(NoticeStore(db), view=harness.view, queue=harness.driver, server=ReleaseServer()))
             assert slot_gone(rig, harness)
@@ -258,7 +272,7 @@ def test_confirmation_is_bound_to_the_slot_binding_and_handling_state(tmp_path, 
             listed = await review(rig)
             rig.server.handled = {31}
             done = await release(rig, listed["token"])
-            assert done["state"] == "blocked"
+            assert done["state"] == "blocked"  # the snapshot changed: fresh confirmation needed
             assert (31, "complete") not in rig.server.actions
         with closing(sqlite3.connect(":memory:")) as db:
             # (c) the binding epoch changes after the review
@@ -267,7 +281,7 @@ def test_confirmation_is_bound_to_the_slot_binding_and_handling_state(tmp_path, 
             listed = await review(rig)
             rig.view.target = replace(rig.view.target, binding_epoch=2)
             rig.session.binding_epoch = 2
-            assert await release(rig, listed["token"])["state"] == "blocked"
+            assert (await release(rig, listed["token"]))["state"] == "blocked"
             assert rig.manager.wake_delivery(IDENTITY, READY)["reason"] == "earlier_binding"
 
     asyncio.run(run())
@@ -283,8 +297,8 @@ def test_a_later_mention_outside_the_slot_does_not_invalidate_the_confirmation(t
             await block(rig, harness)
             listed = await review(rig)
             rig.store.record("scope", notice(32), "", epoch=1)  # arrives while the window is open
-            assert await release(rig, listed["token"]) .get("released") is True
-            assert [e for e, _, *_ in rig.server.actions if _ == "complete"] == [30, 31]
+            assert (await release(rig, listed["token"])).get("released") is True
+            assert [action[0] for action in rig.server.actions if action[1] == "complete"] == [30, 31]
             state, _ = await rig.hand_off(32)
             assert state in ("queued", "in_flight", "submitted")
 
@@ -299,15 +313,19 @@ def test_release_is_refused_while_the_queue_has_items_or_cannot_be_read(monkeypa
         with closing(sqlite3.connect(":memory:")) as db:
             rig = enabled(Rig(NoticeStore(db), view=harness.view, queue=harness.driver, server=ReleaseServer()))
             await block(rig, harness)
+            token = (await review(rig))["token"]  # eligible while the queue is empty
             harness.queued.append({"id": "item-1", "input": "later work"})
+            await rig.manager._settle_in_flight(rig.session)
             listed = await review(rig)
-            assert listed["eligible"] is False and listed["queue"] == "pending"
-            done = await release(rig, listed["token"])
-            assert done["state"] == "blocked" and done["reason"] == "queue_pending"
+            assert listed["state"] == "blocked" and listed["eligible"] is False and listed["queue"] == "pending"
+            assert "token" not in listed  # a refused review issues no token
+            done = await release(rig, token)  # the queue is read again under the dispatch lock
+            assert done["state"] == "blocked" and reason(rig) == "queue_pending"
             assert not slot_gone(rig, harness)
             harness.queued.clear()
             # The app-server stops answering: the queue is unknown, so release is refused.
-            from asynccontextmanager import asynccontextmanager
+            from contextlib import asynccontextmanager
+
             from teamup_harnesses import codex as codex_adapter
 
             @asynccontextmanager
@@ -318,9 +336,9 @@ def test_release_is_refused_while_the_queue_has_items_or_cannot_be_read(monkeypa
 
             monkeypatch.setattr(codex_adapter, "_codex_rpc", failing_rpc)
             listed = await review(rig)
-            assert listed["eligible"] is False and listed["queue"] == "unknown"
-            done = await release(rig, listed["token"])
-            assert done["state"] == "blocked" and done["reason"] == "queue_unknown"
+            assert listed["state"] == "blocked" and listed["queue"] == "unknown"
+            done = await release(rig, token)
+            assert done["state"] == "blocked" and reason(rig) == "queue_unknown"
             assert not slot_gone(rig, harness)
             assert harness.adds == []
 
@@ -333,15 +351,18 @@ def test_release_is_refused_for_an_unbounded_mention_set(tmp_path, harness):
     async def run():
         with closing(sqlite3.connect(":memory:")) as db:
             rig = enabled(Rig(NoticeStore(db), view=harness.view, queue=harness.driver, server=ReleaseServer()))
-            await block(rig, harness)
-            # The manifests are lost (an interrupted upgrade, a damaged row): the set of
-            # mentions that may have been in the input can no longer be bounded.
-            rig.store._db.execute(  # the test damages the row directly; no product path does
-                "UPDATE codex_dispatch_slots SET confirmed = NULL, earlier = '[]', candidate = NULL"
-            )
+            def lose_manifests(rig):
+                # The manifests are lost (an interrupted upgrade, a damaged row): the set of
+                # mentions that may have been in the input can no longer be bounded. The test
+                # damages the row directly; no product path does.
+                rig.store._db.execute(
+                    "UPDATE codex_dispatch_slots SET confirmed = NULL, earlier = '[]', candidate = NULL"
+                )
+
+            await block(rig, harness, damage=lose_manifests)
             listed = await review(rig)
-            assert listed["eligible"] is False and listed["reason"] == "revision_uncertain"
-            assert await release(rig, listed["token"])["state"] == "blocked"
+            assert listed["state"] == "blocked" and listed["eligible"] is False and "token" not in listed
+            assert reason(rig) == "revision_uncertain"
 
     asyncio.run(run())
 
@@ -354,9 +375,9 @@ def test_release_stays_available_when_wake_permission_is_withdrawn(tmp_path, har
         with closing(sqlite3.connect(":memory:")) as db:
             rig = enabled(Rig(NoticeStore(db), view=harness.view, queue=harness.driver, server=ReleaseServer()))
             await block(rig, harness)
-            rig.view.target = replace(rig.view.target, wake_connected=False)
-            assert await review(rig)["eligible"] is True
-            assert await release(rig, await review(rig)["token"]) .get("released") is True
+            rig.view.wake_allowed = lambda identity, notice: False  # wake permission withdrawn
+            assert (await review(rig))["eligible"] is True
+            assert (await release(rig, (await review(rig))["token"])).get("released") is True
             state, _ = await rig.hand_off(32)
             assert state == "not_allowed"
             assert harness.adds == []
@@ -372,13 +393,13 @@ def test_a_second_interruption_needs_the_full_procedure_again(tmp_path, harness)
         with closing(sqlite3.connect(":memory:")) as db:
             rig = enabled(Rig(NoticeStore(db), view=harness.view, queue=harness.driver, server=ReleaseServer()))
             await block(rig, harness)
-            first = await review(rig)["token"]
-            assert await release(rig, first) .get("released") is True
+            first = (await review(rig))["token"]
+            assert (await release(rig, first)).get("released") is True
             await block(rig, harness, events=(40, 41), text="Second batch\n\n")
-            assert await release(rig, first)["state"] == "blocked"
+            assert (await release(rig, first))["state"] == "blocked"
             second = await review(rig)
-            assert [m["event_id"] for m in second["mentions"] if not m["handled"]] == [40, 41]
-            assert await release(rig, second["token"]) .get("released") is True
+            assert [m["event_id"] for m in second["mentions"] if not m["handled"]] == ["40", "41"]
+            assert (await release(rig, second["token"])).get("released") is True
 
     asyncio.run(run())
 
@@ -392,8 +413,8 @@ def test_a_single_tracked_mention_releases_the_same_way(tmp_path, harness):
             rig = enabled(Rig(NoticeStore(db), view=harness.view, queue=harness.driver, server=ReleaseServer()))
             await block(rig, harness, events=(30,))  # a tracked single mention is a batch of one
             listed = await review(rig)
-            assert [m["event_id"] for m in listed["mentions"] if not m["handled"]] == [30]
-            assert await release(rig, listed["token"]) .get("released") is True
+            assert [m["event_id"] for m in listed["mentions"] if not m["handled"]] == ["30"]
+            assert (await release(rig, listed["token"])).get("released") is True
             assert slot_gone(rig, harness)
             assert harness.adds == []
 
@@ -414,8 +435,8 @@ def test_an_earlier_binding_slot_cannot_be_released_by_the_new_epoch(tmp_path, h
             rig.view.target = replace(rig.view.target, binding_epoch=2)
             rig.session.binding_epoch = 2
             listed = await review(rig)
-            assert listed["eligible"] is False and listed["reason"] == "earlier_binding"
-            assert await release(rig, listed["token"])["state"] == "blocked"
+            assert listed["state"] == "blocked" and listed["eligible"] is False and "token" not in listed
+            assert reason(rig) == "earlier_binding"
             assert not slot_gone(rig, harness)
             assert rig.server.actions == []  # nothing was read or completed for the old binding
 
@@ -434,10 +455,10 @@ def test_a_different_member_bound_to_the_chat_sees_only_a_generic_block(tmp_path
             rig.session.member_id = OTHER_MEMBER
             rig.session.binding_epoch = 2
             listed = await review(rig)
-            assert listed["eligible"] is False and listed["reason"] == "earlier_binding"
-            assert "mentions" not in listed or listed.get("mentions") in (None, [])
+            assert listed["state"] == "blocked" and listed["eligible"] is False and "token" not in listed
+            assert listed.get("mentions") in (None, [])  # never the former member's mentions
             assert "member_id" not in str(listed)
-            assert await release(rig, listed["token"])["state"] == "blocked"
+            assert reason(rig) == "earlier_binding"
             assert rig.server.reads == []  # the former member's completions were not queried
 
     asyncio.run(run())
@@ -455,9 +476,9 @@ def test_moving_after_partial_completion_keeps_receipts_and_fences_the_old_slot(
             listed = await review(rig)
             rig.view.target = replace(rig.view.target, binding_epoch=2)
             rig.session.binding_epoch = 2
-            assert await release(rig, listed["token"])["state"] == "blocked"
+            assert (await release(rig, listed["token"]))["state"] == "blocked"
             assert not slot_gone(rig, harness)
-            assert rig.manager.wake_delivery(IDENTITY, READY)["reason"] == "earlier_binding"
+            assert reason(rig) == "earlier_binding"
 
     asyncio.run(run())
 
@@ -475,7 +496,7 @@ def test_the_release_record_holds_no_prompt_text_or_secrets(tmp_path, harness):
         with closing(sqlite3.connect(path)) as db:
             rig = enabled(Rig(NoticeStore(db), view=harness.view, queue=harness.driver, server=ReleaseServer()))
             await block(rig, harness, text=secret_text)
-            assert await release(rig, await review(rig)["token"]) .get("released") is True
+            assert (await release(rig, (await review(rig))["token"])).get("released") is True
 
     asyncio.run(run())
     with closing(sqlite3.connect(path)) as db:
@@ -556,7 +577,7 @@ def test_release_is_refused_while_the_setting_is_off(tmp_path, harness):
             await block(rig, harness)
             try:
                 listed = await review(rig)
-            except ClientError as error:
+            except ClientError as error:  # the Coordinator answers the disabled refusal
                 listed = {"state": "blocked", "code": error.code}
             assert listed.get("state") == "blocked"
             assert rig.server.actions == [] and not slot_gone(rig, harness)
