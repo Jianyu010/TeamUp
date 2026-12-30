@@ -19,25 +19,25 @@ These two points are the Lab lead's recommendation. They are not decided. The re
 
 ## The lock
 
-- **Where.** A lock file of the device, not of a profile: in the user's TeamUp configuration folder on macOS and Linux, and in `%LOCALAPPDATA%\TeamUp` on native Windows. Two profiles of one device take the same lock, and so does a profile in another folder.
-- **How it is taken.** The running Client holds an operating-system lock on that file for its whole life: `flock` on macOS and Linux, a byte-range lock on Windows, as `lock_endpoint` does for an endpoint today.
+- **Where.** A lock file of the device, not of a profile: in the user's TeamUp configuration folder on macOS and Linux, and in `%LOCALAPPDATA%\TeamUp` on native Windows. Two profiles of one device take the same lock, and so does a profile in another folder. The folder comes from the system's user entry, the password database on macOS and Linux and the user profile folder from the system on Windows, never from `HOME` or another environment variable: a process with another `HOME` takes the same lock.
+- **How it is taken.** The running Client holds an operating-system lock on that file for its whole life: `flock` on macOS and Linux, a byte-range lock on Windows, as `lock_endpoint` does for an endpoint today. On Windows a locked byte range can't be read by another process, so the holder's name is written in a header line that is never locked, and the lock is on a byte after it. The file is readable by its owner only.
 - **A crashed Client leaves nothing locked.** The system drops the lock when the process ends. The file may stay; a file that is not locked locks nothing.
 - **How a second Client recognizes the first.** It tries to take the lock without waiting. If it fails, it reads what the holder wrote into the lock file: the name of the connection, its profile path and the Server address.
 - **What it says.** `Another TeamUp Client is running on this device: connection “Work” (https://teamup.example.com). One Client runs on a device. To use this connection, switch to it in the TeamUp window; that stops the other Client. Nothing was lost.` The second Client then ends with a status of its own. It writes nothing and starts nothing.
 - **Who may hold it.** See [Open: repository owner](#open-repository-owner), point 1.
-- **A Client from before this change** does not hold the device lock. A newer Client cannot see it, so the two can run side by side until the older one is stopped. The window stops a Client it started itself, also an older one.
+- **A Client from before this change** does not hold the device lock. A newer Client cannot see it, so the two can run side by side until the older one is stopped. The window stops a Client it started itself, also an older one. At the update the connection selected in the window wins: the window starts its Client first, and a Client of another connection that is already running is asked to stop. The window then tells the person which chats are offline and how to get them back, by switching to that connection. A Client that an agent's connection or a person started by hand is treated like any other: it holds the lock while it runs, and the selected connection cannot start until it has stopped; the window says so and names it.
 
 ## Switching
 
-- **What the window does.** As in [Switching connection profiles](profile-switching.md), with one change: before the window moves, the Client of the connection that was shown is asked to stop, and the Client of the other connection is started once the device lock is free.
+- **What the window does.** As in [Switching connection profiles](profile-switching.md), with one change: before the window moves, the Client of the connection that was shown is asked to stop, and the Client of the other connection is started once the device lock is free. The order is: check what can be checked without the lock (the profile, the launcher, the socket path); ask the shown Client to stop and wait for the lock; start the other Client; only then move the window. If the other Client cannot be started or reached, the shown Client is started again and the window stays where it was; the person sees the reason of the other connection and that the previous one runs again. If the previous Client cannot be started again either, the window shows a page that names both reasons and says that nothing was lost and how to start a Client by hand.
 - **The warning.** See [Open: repository owner](#open-repository-owner), point 2.
 - **Nothing is cut off halfway.** The Client that is asked to stop
   1. stops accepting new requests at once;
   2. finishes what it has already accepted: a tool call from a session or a worker, a message it has passed to the Server and is waiting for, and a delivery it has started;
   3. closes its endpoint and gives the device lock back.
 
-  The switch waits for the lock at most 15 seconds. The Client polls for the stop request every half second, and its IPC layer allows 5 seconds for each read or write step, so 15 seconds leaves room for one accepted request to end. If the lock is still held after that, the switch fails with a message that names the other Client and says that a request is still running. Nothing is killed.
-- **What the rooms see.** The members of the stopped connection are offline, as when a Client is stopped today. What the Server does with a mention for an offline member stays as it is.
+  The switch waits for the lock at most 15 seconds. The Client polls for the stop request every half second, and its IPC layer allows 5 seconds for each read or write step, so 15 seconds leaves room for one accepted request to end. If the lock is still held after that, the switch fails with a message that names the other Client and says that a request is still running. Nothing is killed. The switch then withdraws its request, and the Client that was asked to stop accepts requests again; the device is as it was. If that Client does not answer the withdrawal, the message says that no Client on this device accepts requests and how to stop it by hand.
+- **What the rooms see.** The members of the stopped connection are offline, as when a Client is stopped today. What the Server does with a mention for an offline member stays as it is. The background workers of the connection that is left end with its Client, after their accepted requests are finished, and a personal Server that belongs to that connection ends with it, as when its Client stops today. The warning names the number of chats and the number of running workers that will go offline.
 
 ## People who have several Clients today
 
@@ -57,7 +57,7 @@ A test or a trial build that needs a second Client names its own device on the c
 teamup-client serve --config <profile> --device <name>
 ```
 
-- **When it works.** Only if the profile lies in a temporary folder of the system and the Server is on the same computer: a loopback address, or a personal Server. In every other case the Client refuses and says why.
+- **When it works.** Only if the profile lies in a temporary folder of the system and the Server is on the same computer: a loopback address, or a personal Server. In every other case the Client refuses and says why. A profile that reaches its Server through an SSH connection is refused, because a tunnel can end anywhere. What remains a limit: a loopback address can be forwarded by a proxy on this computer to a Server somewhere else, and the Client can't tell.
 - **Why so strict.** An agent can type `--device` as well, and second Clients came about that way before.
 - **What the name does.** Clients with different names do not see each other. The name is written into the lock file and into the Client's log line, so a test Client is recognizable.
 - **The packaged app never passes it.**
@@ -94,3 +94,12 @@ teamup-client serve --config <profile> --device <name>
 | An older Client runs, started by hand | a newer Client does not see it; the two run side by side until the older one is stopped |
 | Another user of the same computer starts a Client; WSL2 next to Windows | open: repository owner, point 1 |
 | The warning before a switch | open: repository owner, point 2 |
+| The switch fails after 15 seconds | the request is withdrawn; the Client that was asked to stop accepts requests again; the device is as it was |
+| The other Client cannot be started after the shown one has stopped | the shown Client is started again and the window stays; the person sees the reason and that the previous connection runs again |
+| The previous Client cannot be started again either | a page names both reasons, says that nothing was lost and how to start a Client by hand |
+| A process with another `HOME` starts a Client | it takes the same device lock; there is no second Client |
+| On Windows a second Client reads the lock file | it reads the holder's name from the header line that is never locked |
+| `--device` with a profile that reaches its Server through SSH | the Client refuses and says why |
+| At the update two Clients are already running | the connection selected in the window wins; the other is asked to stop; the window says which chats are offline and how to get them back |
+| A Client was started by an agent's connection or by hand | it holds the lock like any other; the selected connection cannot start until it has stopped, and the window names it |
+| Background workers are running, or a personal Server belongs to the connection | at a switch the workers end with the Client after their accepted requests, the personal Server ends with it, and the warning names both numbers |

@@ -62,7 +62,7 @@ reports no Console before it has connected. While its Server cannot be reached, 
 | --- | --- | --- |
 | Opened | `{"state":"switching"}` | New view, new selection |
 | Already shown | `{"state":"current"}` | Unchanged. A pending selection is withdrawn |
-| The Client could not be started or reached | `{"error":"client_startup_failed"}`, or `socket_path_too_long`, `home_unknown`, `runtime_missing`, a code of the [personal Server](personal-server.md#lease) ([#858](client-console.md#why-the-client-could-not-start-858)) | Unchanged |
+| The Client could not be started or reached | `{"error":"client_startup_failed"}`, or `socket_path_too_long`, `home_unknown`, `runtime_missing`, a code of the [personal Server](personal-server.md#lease) ([#858](client-console.md#why-the-client-could-not-start-858)) | With [One Client on a device](one-client-per-device.md) the previous Client is started again and the window stays; see that page. |
 | A change of its connection is unsettled and its outcome is still not known (#577) | `{"error":"change_unconfirmed"}` | Unchanged |
 | The file of a named connection is gone | `{"error":"profile_missing"}` | Unchanged |
 | A later choice took its place, or it was withdrawn | `{"error":"superseded"}` | Set by the later choice |
