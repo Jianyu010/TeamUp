@@ -31,11 +31,20 @@ A member has one kind. The Server fixes it once: at creation, or later by the ow
 
 - One write transaction checks together that the member belongs to the calling account, that the account is enabled, that the member is not retired and that the kind is still `unknown`. If one of them fails, nothing is written. Of two calls at the same time, one wins and the other is refused.
 - The requester's member ID is required for `worker` and refused for `normal`. The Server checks it for its form only: it does not look it up and says nothing about it.
-- The call is offered only in Workspace and on the owner's command line, after a question to the owner; never through MCP and never automatically at a reconnect. That question is a safeguard of the Client, not proof for the Server.
+- The call is offered only on the owner's command line, under `teamup-client sessions`, after a question to the owner; never through MCP and never automatically at a reconnect. That question is a safeguard of the Client, not proof for the Server. A button in Workspace comes later and is not part of this page.
+- **The subcommand.** `teamup-client sessions origin <harness_instance_id> <session_key> normal`, and `teamup-client sessions origin <harness_instance_id> <session_key> worker --requester <member_id>`. It asks the owner a question that names the member and the kind: "Record <name> as a normal session of this device?" or "Record <name> as a background worker, given work by <requester>?" The owner answers yes or no, and no answer writes nothing. The command refuses in two cases: the member belongs to another or unknown installation, and the installation is or was set up for background workers.
 - The Client offers it only for members of sessions that this Client knows itself and that were never background workers. A member of another or unknown installation is refused, also in a list. The Client remembers that an installation has had workers, even after the policy is gone.
-- A session of an installation that is set up for background workers can't use `connect_binding` at all, with or without `force`. Its members come only from the supervisor.
+- A session of an installation that is set up for background workers can't use `connect_binding` at all, with or without `force`. The owner's own `teamup-client sessions … bind` is refused for such an installation in the same way. Its members come only from the supervisor.
 - These last two are checks of the Client. A program with the owner's account sign-in could get around them.
-- An owner with many sessions can confirm a list in one step. Each member is its own write; valid ones succeed, and the answer says for each one what happened.
+- An owner with many sessions can confirm a list in one step. Each member is its own write; valid ones succeed, and the answer says for each one what happened. The frame is checked first: no list, an empty one, more than 100 entries or the same member twice is `422 invalid_request` for the whole call, and nothing is written.
+
+**When the Client sends a kind.** The value of `normal` depends on this, so the rule is exact.
+
+- **The supervisor** always sends `worker`, with the requester. It has no way to send anything else.
+- **An ordinary session:** the Client sends `normal` only if the owner has approved exactly this session on this device, and the installation isn't and never was set up for background workers. An agent can't cause it, neither by a name nor by an argument: `teamup_register` has no field for it.
+- **In every other case** the Client sends no kind, and the member is `unknown`. That includes every setup in which sessions are let in without an approval of their own: an installation with `auto_approve`, and a static binding.
+
+**What the approval is, in today's Client.** The Client stores the owner's decision. Its private notices database, next to its socket, keeps one row per session with the installation, the session key and the state `pending`, `approved` or `rejected`, and the Client reads those rows at every start. The state becomes `approved` only through the owner's operation `decide_session`, which needs the owner key; that key is derived from the account or enrollment secret, and an agent holds only the installation or binding secret. So the Client can check from its own record that the owner approved exactly this session on this device. The record does not name an approver or a time, and it is a local file of the owner's account, not a signature: a process that can read the owner's profile can make the same decision. That is the Client's existing boundary, and this page does not change it.
 
 **Sessions that exist already.** A member that exists has `unknown`, and reconnecting changes nothing: the Server cannot verify what that session is, and the call is never made automatically. The owner can give it its kind once, with `record_member_origin`. What the member sent before that stays information.
 
@@ -47,10 +56,10 @@ A member has one kind. The Server fixes it once: at creation, or later by the ow
 
 **Older Clients and Servers.**
 
-- **A new Client with an older Server:** the member profile comes back without `origin`. The member is `unknown`, the answer stays no, and the one-time routes are not used. After the Server's upgrade these members are still `unknown`, until the owner's one-time call.
+- **A new Client with an older Server:** `POST /v1/account/members` answers `405`. Nothing was written, so the Client enrolls once through `POST /v1/members`, without `origin`; the member is `unknown` and the answer stays no. Every other error stays an error and never leads to this second way. The one-time routes are not used. After the Server's upgrade these members are still `unknown`, until the owner's one-time call.
 - **An older Client with a newer Server:** only members that this Client creates are `unknown`. Existing `normal` members keep their kind, also when an older Client reconnects them.
 
-**Nobody reads the record through an interface, with one exception.** It is not part of a message, an event, a history row, a member list, a binding status or a room roster, so another account learns nothing it could not learn today; the profiles that members and rooms share stay as they are. The one exception is the answer to the owner's own calls with an account session made for enrolling: the member profile of a provisioning call and the one-time call's answer carry `origin`.
+**Nobody reads the record through an interface, with one exception.** It is not part of a message, an event, a history row, a member list, a binding status or a room roster, so another account learns nothing it could not learn today; the profiles that members and rooms share stay as they are. The one exception is the answer to the owner's own calls with an account session made for enrolling: the member profile of a provisioning call and the one-time call's answer carry `origin`, and the provisioning call's profile also carries `cutoff_message_id`.
 
 **No hints for other accounts.** On the one-time call the Server authenticates the account first: `401 unauthorized` without a valid enrollment session. Then it looks the member up among the account's own members: a member of another account and one that does not exist get the same `404 not_found`, before anything else is checked. Only then does it check whether the member is retired (`409 member_retired`), whether the kind is still `unknown` (`409 conflict`) and the form of the body (`422 invalid_request`).
 
@@ -58,14 +67,16 @@ A member has one kind. The Server fixes it once: at creation, or later by the ow
 
 | Route | Body | Answer | Errors |
 | --- | --- | --- | --- |
-| `POST /v1/account/members` | today's enrollment body, plus `origin` (`normal` or `worker`) and `requester_member_id` | the member profile, with `origin` | `401`, `409 conflict`, `422 invalid_request` |
+| `POST /v1/account/members` | today's enrollment body, plus `origin` (`normal` or `worker`) and `requester_member_id` | the member profile, with `origin` and `cutoff_message_id` | `401`, `405` (an older Server), `409 conflict`, `409 member_retired`, `422 invalid_request` |
 | `POST /v1/account/members/{member_id}/origin` | `{"origin": "normal" \| "worker", "requester_member_id"?: str}` | `{"member_id", "origin", "recorded_at", "cutoff_message_id"}` | `401`, `404 not_found`, `409 conflict`, `409 member_retired`, `422 invalid_request` |
 | `POST /v1/account/members/origin` | `{"members": [{"member_id", "origin", "requester_member_id"?}, ...]}` | `{"results": [{"member_id", "status": "recorded" \| "refused", "code"?: str}, ...]}` | `401`, `422 invalid_request` |
 
-- Without `origin`, `POST /v1/account/members` is today's enrollment and the record is `unknown`.
+- Without `origin`, `POST /v1/account/members` is today's enrollment and the record is `unknown`. A `requester_member_id` without `origin` is `422 invalid_request`.
 - The calls take every argument that `enroll` takes today: `harness_instance_id`, `session_key`, `member_token`, `binding_pinned`, `role_description`, `name` and `description`.
 - They need an account session made for enrolling. Console sessions and the old static keys are refused with `401 unauthorized`.
-- The member profile of a new Server carries `origin`. An older Server's profile does not, and then the member is `unknown`. That is how a new Client tells an older Server on the enrollment route.
+- A `405` on `POST /v1/account/members` means an older Server: nothing was written, the Client enrolls once through `POST /v1/members` without `origin`, and the member is `unknown`. Every other error stays an error and never leads to this second way.
+- `POST /v1/members` never carries `origin`, and the profiles that members and rooms share stay exactly as they are.
+- In the list call, `422 invalid_request` is for the frame only: no list, an empty one, more than 100 entries, or the same member twice. Then nothing is written. Everything about a single entry is answered in that entry, also a `worker` without a requester. Its `code` is one of `not_found`, `member_retired`, `conflict` and `invalid_request`, with the same meaning as in the single call.
 - A `404` from the one-time routes means that the member is foreign or absent. The Client never enrolls after it.
 
 ## Simple use cases
@@ -92,12 +103,20 @@ A member has one kind. The Server fixes it once: at creation, or later by the ow
 | A `worker` without a requester, or a `normal` with one | `422 invalid_request` |
 | The one-time call for a member of another or unknown installation, alone or in a list | the Client refuses |
 | A list in which one member is refused | the valid ones are recorded; the answer says for each one what happened |
+| A list with no list, an empty one, more than 100 entries or the same member twice | `422 invalid_request` for the whole call; nothing is written |
+| A `worker` without a requester in a list | that entry is refused with `invalid_request`; the other entries are answered |
+| An installation with `auto_approve`, or a static binding | the Client sends no kind; the member is `unknown` |
+| The owner's `teamup-client sessions … bind` for a worker installation | the Client refuses |
+| The one-time call on the command line | `teamup-client sessions origin …` asks the owner; no answer writes nothing |
 | An existing member reconnects | still `unknown`, until the owner's one-time call |
 | A message its sender sent before its kind was set | information at every read: first delivery, redelivery, extended delivery, history, direct message |
 | A message sent while the one-time call is in flight | it counts only if its `message_id` is greater than the stored point |
 | A backup is restored | a member that was `unknown` is still `unknown`; a `normal` member keeps its stored point |
 | An older Server opens the database | it works, and the record survives |
-| A new Client meets an older Server | the profile comes back without `origin`; the members are `unknown` and the answer is no |
+| A new Client meets an older Server | `POST /v1/account/members` answers `405`; the Client enrolls once through `POST /v1/members` without `origin`; the member is `unknown` and the answer is no |
+| Any other error on `POST /v1/account/members` | it stays an error; the Client does not enroll through `POST /v1/members` |
+| `requester_member_id` without `origin` | `422 invalid_request` |
+| `POST /v1/members` is called | the profile carries no `origin`; the shared profiles are exactly as they are |
 | An older Client reconnects an existing `normal` member | the kind stays `normal` |
 | Another account reads a message, a history row, a member list or a binding status | nothing new |
 | The requester's member ID belongs to another account or does not exist | accepted for its form; the Server says nothing about it |
