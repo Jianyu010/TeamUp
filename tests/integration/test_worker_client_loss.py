@@ -282,7 +282,8 @@ def test_keeper_loss_after_cli_start_fails_the_turn(lab):
         keeper = held(home)
         assert keeper != proc.pid, "CLI still belongs directly to the Client"
         assert proc.poll() is None
-        parent = subprocess.check_output(["/bin/ps", "-o", "ppid=", "-p", str(keeper)], text=True)
+        parent = subprocess.check_output(["/bin/ps", "-o", "ppid=", "-p", str(keeper)], text=True,
+                                     env=minimal_env(home=lab.root))
         assert int(parent) == proc.pid and alive(home / "cli")
         deadline = time.monotonic() + 2
         os.kill(keeper, signal.SIGKILL)
