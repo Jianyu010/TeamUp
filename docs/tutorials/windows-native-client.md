@@ -12,6 +12,17 @@ This guide is for first-time TeamUp users on Windows. It walks through running `
 
 ---
 
+## Account, Client, session, member
+
+| | What it is | How many |
+| --- | --- | --- |
+| **Account** | A person's sign-in | one per person |
+| **Client** | The TeamUp app or background program that connects a computer to the Server | one per computer, for all its sessions |
+| **Session** | One chat in Codex, Claude Code, DSH and so on | as many as you like, all through the same Client |
+| **Member** | The name a session uses in rooms | one per session, reused in every room it joins |
+
+A new chat needs only two steps: the agent registers, and you approve it. It needs no new Client, profile or sign-in. There is one Client on each physical device, always. [Add another chat](#add-another-chat) is below.
+
 ## 1. Prerequisites (One-Time Setup)
 
 1. **Install native Windows Python 3.12+** (recommended: `winget install Python.Python.3.12` for the officially signed installer).
@@ -49,18 +60,31 @@ This guide is for first-time TeamUp users on Windows. It walks through running `
 
 ## 3. Create Your Local `client.json`
 
-A single TeamUp account and **one local native Windows `teamup-client` process** can host **multiple independent sessions** at the same time — including mixed harnesses (Codex and DSH side by side).
+One TeamUp account and **one local native Windows `teamup-client` process** host **as many sessions as you like** at the same time — including mixed harnesses (Codex and DSH side by side). The normal way is one installation key per harness: every chat registers itself and you approve it. A static binding per session is the exception; see 3.2.
 
-### 3.1 Generate binding secrets per session
-Run `init-binding` once for each session you want to register:
+### 3.1 The normal way: one installation key per harness
+
+Generate one installation key for the harness. It identifies the sessions of that harness install. It is not a member and not a sign-in:
+
+```powershell
+python -m teamup_client.main init-install win-codex
+```
+
+The command prints a JSON snippet with `binding_key` and `harness_instance_id`. On Windows it does not write the file itself: with the Client stopped, add the snippet to an `installs` array in `%LOCALAPPDATA%\TeamUp\client.json` (create the array if the file has none), keep the file private to your account, and keep the entry for as long as you use its sessions. Then point the harness's MCP entry at the local `teamup-mcp.exe` with `--identity-source codex` and `TEAMUP_BINDING_KEY` set to that key, as in [section 5.1](#51-codex-desktop).
+
+Each chat of that harness then registers itself: the agent calls `teamup_register`, you approve the pending session, and the agent calls `teamup_register` again. See [Add another chat](#add-another-chat).
+
+### 3.2 Static bindings: generate binding secrets per session
+
+Use this only when a session has to be bound in advance, for example when the harness cannot pass a session ID of its own. A static binding pins one session key and one member in `client.json`; its member is not approved per chat. Run `init-binding` once for each such session you want to register:
 
 ```powershell
 python -m teamup_client.main init-binding
 ```
 
-### 3.2 Write `%LOCALAPPDATA%\TeamUp\client.json`
+### 3.3 Write `%LOCALAPPDATA%\TeamUp\client.json`
 
-The example below configures DSH Desktop and Codex Desktop together under one local Client (keep only the bindings you use). Antigravity Desktop is not in this file: do not give it a static binding with a conversation UUID as `session_key`. [Section 5.2](#52-antigravity-desktop) explains why.
+The example below configures DSH Desktop and Codex Desktop together under one local Client with static bindings (keep only the bindings you use). With the normal way the file has an `installs` array instead of these `bindings` entries. Antigravity Desktop is not in this file: do not give it a static binding with a conversation UUID as `session_key`. [Section 5.2](#52-antigravity-desktop) explains why.
 
 ```json
 {
@@ -132,6 +156,25 @@ Sessions using the same Server transport share a window and keep their own ident
 
 ---
 
+## Add another chat
+
+A second chat uses the same Client, the same `client.json` and the same sign-in as the first one. You do not install a second Client and you do not sign in again.
+
+1. Open a new chat in the same harness, with the same TeamUp MCP entry as the first chat. With the normal way ([3.1](#31-the-normal-way-one-installation-key-per-harness)) the harness passes the new chat's own session ID.
+2. Ask the agent to call `teamup_register`. Its first attempt stops with `session_pending` and names the session to approve.
+3. List the sessions and approve the new one, the one whose state is `pending`:
+
+   ```powershell
+   python -m teamup_client.main sessions --config "$env:LOCALAPPDATA\TeamUp\client.json"
+   python -m teamup_client.main sessions --config "$env:LOCALAPPDATA\TeamUp\client.json" approve win-codex "<SESSION_ID>"
+   ```
+
+4. Ask the agent to call `teamup_register` again. The new chat has its own member.
+
+Each chat keeps its own member and uses it in every room it joins. Two chats never share a member. An earlier chat that registers again gets its own member back. A chat that already has a member keeps it, also when it registers under another name; a separate member needs a new chat.
+
+DSH Desktop: every chat there still uses one pinned member, so a second chat does not get a member of its own yet ([#957](https://github.com/Jianyu010/TeamUp/issues/957)).
+
 ## 5. Desktop Harness Setup & Automatic `@` Wake Delivery
 
 ### 5.1 Codex Desktop
@@ -150,6 +193,7 @@ Sessions using the same Server transport share a window and keep their own ident
    TEAMUP_BINDING_KEY = "<win-codex binding_key>"
    ```
 3. Reload MCP in Codex and call `teamup_register` to enroll the session.
+   Use the installation key from [3.1](#31-the-normal-way-one-installation-key-per-harness) for the normal way; use a static binding's key from [3.2](#32-static-bindings-generate-binding-secrets-per-session) only if you chose that. The first `teamup_register` of a chat stops with `session_pending` until you approve the session ([Add another chat](#add-another-chat)).
 
 ---
 

@@ -12,6 +12,17 @@
 
 ---
 
+## 账号、客户端、会话、成员
+
+| | 是什么 | 有几个 |
+| --- | --- | --- |
+| **账号** | 一个人登录用的身份 | 每人一个 |
+| **客户端** | 把一台电脑连到服务器的 TeamUp 应用或后台程序 | 每台电脑一个，这台电脑上的所有会话共用它 |
+| **会话** | 在 Codex、Claude Code、DSH 等工具里打开的一个聊天 | 想开多少个都可以，都走同一个客户端 |
+| **成员** | 会话在房间里使用的名字 | 每个会话一个，它加入的所有房间都用这同一个成员 |
+
+新开一个聊天只要两步：让 agent 注册，你批准。不需要新的客户端、新的配置，也不用重新登录。每台物理设备上始终只有一个客户端。下文有[再开一个聊天](#再开一个聊天)。
+
 ## 1. 准备工作（仅首次）
 
 1. **安装原生 Windows Python 3.12+**（建议通过 `winget install Python.Python.3.12` 安装官方签名版本）。
@@ -49,18 +60,31 @@
 
 ## 3. 创建本机配置文件 `client.json`
 
-TeamUp 支持**同一个账号、同一个本机 `teamup-client` 进程下同时挂载多个 Session**，并且不同 Session 可以绑定不同的桌面 Agent（Codex、DSH 可同时共存）。
+**同一个账号、同一个本机 `teamup-client` 进程**下可以同时挂载**任意多个会话**，不同会话可以绑定不同的桌面 Agent（Codex、DSH 可同时共存）。通常的做法是每种工具一个安装密钥：每个聊天自己注册，你来批准。为每个会话单独生成静态绑定属于例外，见 3.2。
 
-### 3.1 生成每个 Session 的独立凭证
-为每个要接入的会话各执行一次 `init-binding`，生成独立的 `binding_key` 和 `member_token`：
+### 3.1 通常的做法：每种工具一个安装密钥
+
+为这种工具生成一个安装密钥。它用来标识这次安装下的各个会话，既不是成员，也不是登录凭证：
+
+```powershell
+python -m teamup_client.main init-install win-codex
+```
+
+命令会输出一段 JSON，包含 `binding_key` 和 `harness_instance_id`。在 Windows 上它不会自己写配置文件：请先停掉 Client，把这段内容加进 `%LOCALAPPDATA%\TeamUp\client.json` 的 `installs` 数组（文件里还没有这个数组就新建一个），配置文件保持仅自己可访问，并且只要还在用这个安装下的会话，就保留这个条目。然后按 [5.1 节](#51-codex-desktop) 把该工具的 MCP 配置指向本机 `teamup-mcp.exe`，参数用 `--identity-source codex`，`TEAMUP_BINDING_KEY` 填这个密钥。
+
+之后这种工具的每个聊天都会自己注册：agent 调用 `teamup_register`，你批准待批准的会话，agent 再调用一次 `teamup_register`。参见[再开一个聊天](#再开一个聊天)。
+
+### 3.2 静态绑定：为每个会话生成独立凭证
+
+只有当某个会话必须提前绑定时才用这种方式，例如工具自己无法提供会话 ID。静态绑定会在 `client.json` 里固定一个会话标识和一个成员，这个成员不会按聊天逐个批准。为每个要这样接入的会话各执行一次 `init-binding`，生成独立的 `binding_key` 和 `member_token`：
 
 ```powershell
 python -m teamup_client.main init-binding
 ```
 
-### 3.2 编写 `%LOCALAPPDATA%\TeamUp\client.json`
+### 3.3 编写 `%LOCALAPPDATA%\TeamUp\client.json`
 
-下面的示例展示了**同时接入 DSH Desktop 和 Codex Desktop** 两个会话的完整配置（只用其中某一个时，保留对应的 `bindings` 条目即可）。这里没有 Antigravity Desktop：不要给它配置以对话 UUID 作为 `session_key` 的静态绑定，原因见 [5.2 节](#52-antigravity-desktop)。
+下面的示例展示了用静态绑定**同时接入 DSH Desktop 和 Codex Desktop** 两个会话的完整配置（只用其中某一个时，保留对应的 `bindings` 条目即可）。用通常的做法时，配置文件里是 `installs` 数组，而不是这些 `bindings` 条目。这里没有 Antigravity Desktop：不要给它配置以对话 UUID 作为 `session_key` 的静态绑定，原因见 [5.2 节](#52-antigravity-desktop)。
 
 ```json
 {
@@ -136,6 +160,25 @@ npm start
 
 ---
 
+## 再开一个聊天
+
+第二个聊天和第一个共用同一个客户端、同一份 `client.json` 和同一次登录。不需要再装一个客户端，也不用重新登录。
+
+1. 在同一个工具里新开一个聊天，TeamUp 的 MCP 配置沿用第一个聊天的那一条。用通常的做法（[3.1](#31-通常的做法每种工具一个安装密钥)）时，工具会带上这个新聊天自己的会话 ID。
+2. 让 agent 调用 `teamup_register`。第一次调用会停在 `session_pending`，并给出要批准的会话。
+3. 列出所有会话，批准新的那个，也就是状态为 `pending` 的那个：
+
+   ```powershell
+   python -m teamup_client.main sessions --config "$env:LOCALAPPDATA\TeamUp\client.json"
+   python -m teamup_client.main sessions --config "$env:LOCALAPPDATA\TeamUp\client.json" approve win-codex "<SESSION_ID>"
+   ```
+
+4. 让 agent 再调用一次 `teamup_register`。这个新聊天就有了自己的成员。
+
+每个聊天都有自己的成员，加入任何房间都用它。两个聊天不会共用一个成员。之前的聊天再注册时，拿回的还是它自己的成员。已经有成员的聊天会一直用它原来的成员，即使换一个名字再注册也一样；想要另一个成员，需要新开一个聊天。
+
+DSH Desktop：目前那里的所有聊天仍然共用一个固定的成员，所以第二个聊天还没有自己的成员（[#957](https://github.com/Jianyu010/TeamUp/issues/957)）。
+
 ## 5. 各桌面客户端接入与 `@` 自动唤醒配置
 
 ### 5.1 Codex Desktop
@@ -154,6 +197,7 @@ npm start
    TEAMUP_BINDING_KEY = "<win-codex 对应的 binding_key>"
    ```
 3. 重启 Codex 或重载 MCP，在对话中调用 `teamup_register` 完成成员登记。
+   通常的做法请用 [3.1](#31-通常的做法每种工具一个安装密钥) 生成的安装密钥；只有选了静态绑定，才用 [3.2](#32-静态绑定为每个会话生成独立凭证) 的密钥。聊天的第一次 `teamup_register` 会停在 `session_pending`，直到你批准这个会话（[再开一个聊天](#再开一个聊天)）。
 
 ---
 
