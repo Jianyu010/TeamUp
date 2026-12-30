@@ -37,6 +37,8 @@ def one(job):
     if way == "rule":
         (root / "work/CLAUDE.md").write_text(tasks.RULE)
     env = {"HOME": os.environ["HOME"]}  # the throwaway sign-in is kept in the login keychain
+    if "TRIAL_PROXY" in os.environ:
+        env["HTTPS_PROXY"] = os.environ["TRIAL_PROXY"]
     if "TRIAL_BASE_URL" in os.environ:
         env.update(ANTHROPIC_BASE_URL=os.environ["TRIAL_BASE_URL"], ANTHROPIC_API_KEY="mock")
     began = time.time()

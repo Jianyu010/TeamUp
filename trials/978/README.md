@@ -19,5 +19,5 @@ permission prompt, and never contact a TeamUp Server.
 `mock_model.py` replaces the model in the four scripts that need no account. `tasks.py` holds the six requests and the
 message texts. The old text comes from the Client's own `_wake_prompt.py`.
 
-Settings: `TRIAL_PROXY` (an HTTP proxy for the Codex runs) and `TRIAL_PARALLEL` (how many Codex
-sessions run at once). Use the two `*_send.py` scripts with temporary sessions only.
+Settings: `TRIAL_PROXY` (an HTTP proxy for the runs with a real
+model) and `TRIAL_PARALLEL` (how many sessions run at once). Use the two `*_send.py` scripts with temporary sessions only.
