@@ -98,6 +98,7 @@ Within Collaboration, responsibilities are divided among members and credentials
 
 ## Implementation references
 
+- [Basic structure](basic-structure.md) states the seven structural rules of TeamUp in plain words, who enforces each one, and what is not enforced yet.
 - [Communication backends](communication-backends.md) shows how the shared Client separates communication providers, host services and harness drivers.
 - [Identity, membership and room authority](identity-and-membership.md) states where each identity and room rule lives for TeamUp Native: the Server authenticates, orders and controls reads, and the core owns the rules.
 - [Collaboration requirements v1](collaboration-parity-v1.md) and [Backend contract evidence](parity-evidence.md) state the acceptance criteria and the executable gate that verifies them.
