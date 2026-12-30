@@ -654,7 +654,102 @@ def test_a_restore_brings_back_the_record_of_the_backup(world, tmp_path):
         assert restored.recorded(unknown)["cutoff_message_id"] == last
 
 
-# Nobody else reads it
+# A normal member and a pinned binding never go together
+
+
+def pinned_and_kind(world, member):
+    listed = world.get(MEMBERS, world.account["alice"])["members"]
+    row, = (row for row in listed if row["member_id"] == member)
+    return row["binding_pinned"], row["origin"]
+
+
+SHARED = {"harness_instance_id": "static", "session_key": "every chat", "member_token": secret("every chat"),
+          "force": True, "owner_override": True}
+
+
+def test_a_normal_member_cannot_get_a_pinned_binding(world):
+    member = world.create("session", "normal")
+    before = world.get("/v1/members/me?include_binding=true", secret("session"))
+    error(world.post(f"{MEMBERS}/{member}/bind", world.account["alice"], SHARED | {"binding_pinned": True}),
+          409, "normal_member_pinned")
+    # Nothing was taken from the session that has it.
+    assert world.get("/v1/members/me?include_binding=true", secret("session")) == before
+    assert pinned_and_kind(world, member) == (False, "normal")
+    # The same takeover without the pin is allowed, and so is a pin on any other member.
+    taken = world.post(f"{MEMBERS}/{member}/bind", world.account["alice"], SHARED)
+    assert taken.status_code == 200, taken.text
+    assert pinned_and_kind(world, member) == (False, "normal")
+
+
+@pytest.mark.parametrize("kind", ["worker", "unknown"])
+def test_another_member_can_get_a_pinned_binding(world, kind):
+    member = world.create("session", kind)
+    taken = world.post(f"{MEMBERS}/{member}/bind", world.account["alice"], SHARED | {"binding_pinned": True})
+    assert taken.status_code == 200, taken.text
+    assert pinned_and_kind(world, member) == (True, kind)
+
+
+@pytest.mark.parametrize("route", ["one member", "list"])
+def test_a_member_with_a_pinned_binding_is_not_recorded_as_normal(world, route):
+    pinned, free = world.enroll("pinned", binding_pinned=True), world.enroll("free")
+    if route == "one member":
+        error(world.record(pinned, "normal"), 409, "binding_pinned")
+        world.recorded(free)
+    else:
+        entries = [{"member_id": member, "origin": "normal"} for member in (pinned, free)]
+        response = world.post(f"{MEMBERS}/origin", world.account["alice"], {"members": entries})
+        assert response.status_code == 200, response.text
+        results = {row["member_id"]: (row["status"], row.get("code")) for row in response.json()["results"]}
+        assert results == {pinned: ("refused", "binding_pinned"), free: ("recorded", None)}
+    assert pinned_and_kind(world, pinned) == (True, "unknown")
+    assert pinned_and_kind(world, free) == (False, "normal")
+
+
+@pytest.mark.parametrize("known", [False, True], ids=["new session", "session with a member"])
+def test_no_pinned_member_is_created_as_normal(world, known):
+    if known:
+        world.create("session", "normal")
+    before = world.get(MEMBERS, world.account["alice"])
+    error(world.provision("session", binding_pinned=True, **origin("normal")), 409, "binding_pinned")
+    assert world.get(MEMBERS, world.account["alice"]) == before
+    member = world.create("another session", "normal")
+    assert pinned_and_kind(world, member) == (False, "normal")
+
+
+@pytest.mark.parametrize("path", ["/v1/members", MEMBERS])
+def test_enrolling_again_does_not_pin_a_normal_member(world, path):
+    """An enrollment without a kind sets the pin of a member that exists, so it is a way in too."""
+    member = world.create("session", "normal")
+    again = world.post(path, world.account["alice"], world.body("session", binding_pinned=True))
+    assert again.status_code in {200, 409}, again.text
+    assert pinned_and_kind(world, member) == (False, "normal")
+    assert world.get("/v1/members/me", secret("session"))["member_id"] == member
+
+
+def test_of_a_pin_and_a_kind_at_once_one_wins(world):
+    for number in range(8):
+        member = world.enroll(f"session-{number}")
+        start = Barrier(2)
+        shared = SHARED | {"session_key": f"chat-{number}", "member_token": secret(f"chat-{number}"),
+                           "binding_pinned": True}
+
+        def pin(member=member, start=start, shared=shared):
+            start.wait(timeout=30)
+            return world.post(f"{MEMBERS}/{member}/bind", world.account["alice"], shared)
+
+        def record(member=member, start=start):
+            start.wait(timeout=30)
+            return world.record(member, "normal")
+
+        with ThreadPoolExecutor(2) as pool:
+            answers = [future.result() for future in (pool.submit(pin), pool.submit(record))]
+        assert sorted(answer.status_code for answer in answers) == [200, 409], [a.text for a in answers]
+        won = answers[0].status_code == 200
+        error(answers[won], 409, "binding_pinned" if won else "normal_member_pinned")
+        assert pinned_and_kind(world, member) == ((True, "unknown") if won else (False, "normal"))
+
+
+# Only the owner reads it
 
 
 def fields_of(value):
@@ -676,8 +771,11 @@ def everything_readable(world, path, dm, member):
             "own profile": "/v1/members/me?include_owner=true&include_binding=true",
         }.items():
             reads[f"{label}: {name}"] = world.get(route, secret(label))
-    reads["owner's list"] = world.get(MEMBERS, world.account["alice"])
-    reads["other owner's list"] = world.get(MEMBERS, world.account["bob"])
+    others = world.get(MEMBERS, world.account["bob"])
+    assert member not in json.dumps(others)
+    # The other owner reads the kind of the own members there, and of nobody else.
+    reads["other owner's list"] = [
+        {name: value for name, value in row.items() if name != "origin"} for row in others["members"]]
     assert member in json.dumps(reads["reader: roster"])
     assert reads["reader: history"]["messages"] and reads["reader: private history"]["messages"]
     assert reads["reader: inbox"]["events"]
@@ -700,6 +798,22 @@ def test_nobody_reads_the_record_of_an_unknown_member(world, conversation):
     """It holds today, and it has to stay so."""
     for name, answer in everything_readable(world, *conversation).items():
         assert not fields_of(answer) & RECORD_FIELDS, name
+
+
+@pytest.mark.parametrize("kind", [*KINDS, "unknown"])
+def test_the_owner_reads_the_kind_in_the_own_member_list(world, kind):
+    before = world.enroll("before")
+    member = world.create("session", kind)
+    rows = {row["member_id"]: row for row in world.get(MEMBERS, world.account["alice"])["members"]}
+    assert (rows[member]["origin"], rows[before]["origin"]) == (kind, "unknown")
+    assert fields_of(list(rows.values())) & RECORD_FIELDS == {"origin"}
+    assert rows[member].keys() == {
+        "member_id", "role_description", "owner_username", "name", "description", "bound", "binding_pinned",
+        "bound_harness", "bound_session_key", "binding_epoch", "wake_connected", "cooldown_until",
+        "cooldown_remaining_seconds", "origin",
+    }
+    for token in (secret("session"), world.login("alice", purpose="console")):
+        error(world.client.get(MEMBERS, headers=bearer(token)), 401, "unauthorized")
 
 
 @pytest.mark.parametrize("kind", KINDS)
