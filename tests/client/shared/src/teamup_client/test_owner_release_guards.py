@@ -199,6 +199,7 @@ class Bindings:
         self.sessions = (session,) if session else ()
         self.leases = None
         self.signed_in_console = True
+        self.account = OWNER
         self._session = session
         self.reads = 0
         self.switch_to = None
@@ -214,6 +215,10 @@ class Bindings:
 
     def require_binding(self, session):
         return None
+
+    async def verify_console_account(self, *, include_session_status=False):
+        """The signed-in account as the bindings see it; None when it cannot be verified."""
+        return self.account
 
 
 def console_session(rig, *, owner=OWNER, member=MEMBER):
@@ -232,20 +237,17 @@ def coordinator(rig, session, *, signed_in=True, account=OWNER):
     account are stand-ins, because they are not the checks under test."""
     bindings = Bindings(session)
     bindings.signed_in_console = signed_in
+    bindings.account = account if signed_in else None
     inbox = lifecycle = upstream = object()
     real = Coordinator(
         bindings, rig.manager, inbox, lifecycle, upstream, rig.store,
         sender=None, watcher=None, inbox_reader=None,
     )
 
-    async def signed_in_account(*, include_session_status=False):
-        return account if signed_in else None
-
     async def server_knows_the_member(session):
         return None
 
-    real.verify_console_account = signed_in_account
-    real._verify_member = server_knows_the_member
+    real._verify_member = server_knows_the_member  # the Server's member check, not the guards
     return real, bindings
 
 
@@ -367,5 +369,71 @@ def test_another_expected_member_is_refused_at_the_coordinator(harness):
             finally:
                 coordinator_module.expected_actor.reset(token)
             assert rig.server.actions == []
+
+    asyncio.run(run())
+
+
+# --- the three guards the review found untested (pull request 971, 06:59 UTC) ----------------------------
+
+
+def test_a_local_sign_in_whose_account_cannot_be_verified_is_refused(harness):
+    """The setting is on, so the refusal can only come from the verification of the account."""
+    async def run():
+        with closing(sqlite3.connect(":memory:")) as db:
+            rig = enabled(Rig(NoticeStore(db), view=harness.view, queue=harness.driver, server=ReleaseServer()))
+            await block(rig, harness)
+            session = console_session(rig)
+            real, bindings = coordinator(rig, session)
+            bindings.account = None  # signed in locally, but the account cannot be verified
+            await refused(real.console_release_review(session.id), "forbidden")
+            await refused(real.console_release_chat(session.id, TOKEN, True, True), "forbidden")
+            assert rig.server.actions == [] and not slot_gone(rig, harness)
+
+    asyncio.run(run())
+
+
+def test_a_member_change_during_the_delivery_call_is_caught_by_the_check_after_it(harness):
+    """The member is the same at every check before the call and changes while the release
+    runs; only the check after the delivery call can notice it."""
+    async def run():
+        with closing(sqlite3.connect(":memory:")) as db:
+            rig = enabled(Rig(NoticeStore(db), view=harness.view, queue=harness.driver, server=ReleaseServer()))
+            await block(rig, harness)
+            session = console_session(rig)
+            real, bindings = coordinator(rig, session)
+            real_release = rig.manager.release_chat
+
+            async def release_then_switch(*args, **kwargs):
+                result = await real_release(*args, **kwargs)
+                bindings.switch_to = console_session(rig, member=OTHER_MEMBER)
+                bindings.switch_after = 0  # every later read sees the other member
+                return result
+
+            rig.manager.release_chat = release_then_switch
+            await refused(real.console_release_chat(session.id, TOKEN, True, True), "member_identity_changed")
+
+    asyncio.run(run())
+
+
+def test_something_entering_the_queue_while_the_mentions_are_completed_keeps_the_slot(harness):
+    """The queue was empty at the review and at the first check; a Codex item appears while the
+    mentions are being completed. The completions stand, the final read of the queue sees the
+    item, and the slot stays, as the contract says."""
+    async def run():
+        with closing(sqlite3.connect(":memory:")) as db:
+            rig = enabled(Rig(NoticeStore(db), view=harness.view, queue=harness.driver, server=ReleaseServer()))
+            await block(rig, harness)
+            token = (await review(rig))["token"]
+
+            def enqueue():
+                rig.server.after_completion = None  # only once
+                harness.queued.append({"id": "late-item", "input": "typed while completing"})
+
+            rig.server.after_completion = enqueue
+            done = await release(rig, token)
+            assert done["state"] == "blocked" and not done.get("released")
+            assert rig.store.mention_handled("scope", 30) and rig.store.mention_handled("scope", 31)  # completions stand
+            assert not slot_gone(rig, harness)  # the slot stays
+            assert harness.adds == []
 
     asyncio.run(run())

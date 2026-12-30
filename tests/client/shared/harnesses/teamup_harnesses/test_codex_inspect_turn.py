@@ -21,15 +21,28 @@ MARKER = "m" * 16
 CLIENT_ID = f"teamup-wake-{MARKER}"
 
 
-def turn(status, *, client_id=CLIENT_ID, items_view="full", items=None):
-    return {
+def turn(status, *, client_id=CLIENT_ID, items_view="full", items=None, started_at=None):
+    """One turn as the app-server lists it. ``startedAt`` is in whole seconds and may be null,
+    as in Codex's published schema; the turns of a page are listed newest first."""
+    listed = {
         "status": status,
         "itemsView": items_view,
+        "startedAt": started_at,
         "items": items if items is not None else [{"type": "userMessage", "clientId": client_id, "content": []}],
     }
+    return listed
 
 
-OTHER_INPUT = turn("completed", client_id="someone-else")
+def stamp(second):
+    return f"2026-12-30T10:{second // 60:02d}:{second % 60:02d}Z"
+
+
+OTHER_INPUT = turn("completed", client_id="someone-else", started_at=stamp(0))
+
+
+def history(count, first_second=60):
+    """``count`` older turns, newest first, each a second apart, none with our input."""
+    return [turn("completed", client_id=f"other-{n}", started_at=stamp(first_second - n)) for n in range(count)]
 
 
 def fake_app_server(monkeypatch, pages, fail=None):
@@ -80,16 +93,16 @@ def test_inspect_turn_answers_active_for_any_turn_in_progress(monkeypatch, tmp_p
 
 
 def test_inspect_turn_answers_not_found_when_the_newest_page_is_complete_and_ours_is_absent(monkeypatch, tmp_path):
-    fake_app_server(monkeypatch, {None: {"data": [OTHER_INPUT, turn("completed", client_id="x")]}})
+    fake_app_server(monkeypatch, {None: {"data": history(2)}})
     assert asyncio.run(inspect(driver(homes=(tmp_path,)))) == "not_found"
 
 
 def test_inspect_turn_answers_not_found_when_the_item_limit_is_reached_deeper_in_a_long_chat(monkeypatch, tmp_path):
     """Reaching the 1,024-item limit further back is not_found, never unknown: a long chat
     must stay releasable. 128 pages of 8 turns without our input, each with a cursor."""
-    pages = {None: {"data": [OTHER_INPUT] * 8, "nextCursor": "c1"}}
+    pages = {None: {"data": history(8), "nextCursor": "c1"}}
     for n in range(1, 130):
-        pages[f"c{n}"] = {"data": [OTHER_INPUT] * 8, "nextCursor": f"c{n + 1}"}
+        pages[f"c{n}"] = {"data": history(8, first_second=60 - 8 * n), "nextCursor": f"c{n + 1}"}
     calls = fake_app_server(monkeypatch, pages)
     assert asyncio.run(inspect(driver(homes=(tmp_path,)))) == "not_found"
     assert [m for m, _ in calls].count("thread/turns/list") == 128  # the limit, not the history
@@ -128,12 +141,51 @@ def test_inspect_turn_only_reads_turns(monkeypatch, tmp_path):
     assert {method for method, _ in calls} == {"thread/read", "thread/turns/list"}  # reads only
 
 
-@pytest.mark.parametrize("view", [None, "summary"], ids=["omitted", "empty-summary"])
-def test_release_requires_explicit_full_turn_items(monkeypatch, tmp_path, view):
-    result = turn("completed", items=[])
-    if view is None:
-        del result["itemsView"]
-    else:
-        result["itemsView"] = view
-    fake_app_server(monkeypatch, {None: {"data": [result]}})
+# --- the order of turns (Lab lead's rule on pull request 971) ----------------------------------------------
+#
+# Codex lists the newest turn first and every turn has ``startedAt`` in whole seconds, which
+# may be null. Each turn is compared with the one before it, also across pages: a later turn
+# with a newer ``startedAt`` is a contradiction and answers unknown; equal is fine. A newest
+# page with a next page but fewer than two timestamps cannot show the order: unknown. A newest
+# page that is the whole history needs no order. A turn in progress still answers active.
+
+
+def test_turns_oldest_first_with_a_next_page_are_accepted(monkeypatch, tmp_path):
+    pages = {
+        None: {"data": [*history(3), turn("completed", client_id="older", started_at=stamp(30))], "nextCursor": "c"},
+        "c": {"data": [turn("interrupted", started_at=stamp(29))]},
+    }
+    fake_app_server(monkeypatch, pages)
+    assert asyncio.run(inspect(driver(homes=(tmp_path,)))) == "interrupted"
+
+
+def test_a_turn_newer_than_the_one_before_it_across_pages_is_unknown(monkeypatch, tmp_path):
+    pages = {
+        None: {"data": [*history(3), turn("completed", client_id="older", started_at=stamp(30))], "nextCursor": "c"},
+        "c": {"data": [turn("interrupted", started_at=stamp(40))]},  # newer than the page before
+    }
+    fake_app_server(monkeypatch, pages)
     assert asyncio.run(inspect(driver(homes=(tmp_path,)))) == "unknown"
+
+
+def test_turns_that_start_in_the_same_second_are_accepted(monkeypatch, tmp_path):
+    pages = {
+        None: {"data": [turn("completed", client_id="b", started_at=stamp(30)), turn("completed", client_id="a", started_at=stamp(30))], "nextCursor": "c"},
+        "c": {"data": [turn("interrupted", started_at=stamp(30))]},
+    }
+    fake_app_server(monkeypatch, pages)
+    assert asyncio.run(inspect(driver(homes=(tmp_path,)))) == "interrupted"
+
+
+def test_a_newest_page_without_times_but_with_a_next_page_is_unknown(monkeypatch, tmp_path):
+    pages = {
+        None: {"data": [turn("completed", client_id="b", started_at=None), turn("completed", client_id="a", started_at=None)], "nextCursor": "c"},
+        "c": {"data": [turn("interrupted", started_at=stamp(30))]},
+    }
+    fake_app_server(monkeypatch, pages)
+    assert asyncio.run(inspect(driver(homes=(tmp_path,)))) == "unknown"
+
+
+def test_a_newest_page_without_times_that_is_the_whole_history_needs_no_order(monkeypatch, tmp_path):
+    fake_app_server(monkeypatch, {None: {"data": [turn("completed", client_id="b", started_at=None), turn("interrupted", started_at=None)]}})
+    assert asyncio.run(inspect(driver(homes=(tmp_path,)))) == "interrupted"

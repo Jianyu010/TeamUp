@@ -62,12 +62,15 @@ OTHER_MEMBER = str(UUID(int=9))
 
 
 class ReleaseServer(Server):
-    """The fake Server with the existing completion read; any other route is a failure."""
+    """The fake Server with the existing completion read; any other route is a failure.
+    ``after_completion`` runs after each completion the Client posts, so a test can change
+    the world while the mentions are being completed."""
 
     def __init__(self):
         super().__init__()
         self.handled: set[int] = set()
         self.reads: list[str] = []
+        self.after_completion = None
 
     async def request(self, method, path, token, *, query=None, body=None):
         if path.endswith("/completion"):
@@ -77,6 +80,8 @@ class ReleaseServer(Server):
         answer = await super().request(method, path, token, query=query, body=body)
         if path.endswith("/complete"):
             self.handled.add(int(path.split("/")[2]))
+            if self.after_completion is not None:
+                self.after_completion()
         return answer
 
 
