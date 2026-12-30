@@ -258,6 +258,7 @@ class Supervisor:
 
     async def _tell_lead(self, rows):
         """Tell the lead about each interrupted turn of this installation."""
+        blocked = {}
         pending = rows
         while pending and self.enabled:
             retry = []
@@ -295,6 +296,16 @@ class Supervisor:
                 except ClientError as exc:
                     if sending and exc.code == "conflict":
                         pass  # the Server already has a message under this key
+                    elif sending and exc.code == "command_result_unavailable":
+                        # The queue has the receipt even though it cannot return the message.
+                        _log("interrupted_told", number, exc)
+                    elif sending and exc.code == "command_blocked":
+                        # The queue cannot distinguish a failed read from a permanent block.
+                        blocked[task] = blocked.get(task, 0) + 1
+                        if blocked[task] < 5:
+                            retry.append(row)
+                            continue
+                        _log("interrupted_not_sent", number, exc)
                     elif exc.code == "unavailable" or (sending and exc.code in {
                         "not_sent", "outcome_unknown",
                         "command_not_sent", "command_outcome_unknown", "command_pending",
