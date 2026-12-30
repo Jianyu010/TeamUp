@@ -369,6 +369,22 @@ def test_release_is_refused_for_an_unbounded_mention_set(tmp_path, harness):
     asyncio.run(run())
 
 
+def test_a_later_mention_for_a_chat_that_is_not_attached_waits_and_nothing_is_sent(tmp_path, harness):
+    """The other half of finding 3 (Lab lead, 05:46 UTC): the permission is there but the chat
+    is not attached, so the next mention waits. Nothing is sent to Codex either way."""
+    async def run():
+        with closing(sqlite3.connect(":memory:")) as db:
+            rig = enabled(Rig(NoticeStore(db), view=harness.view, queue=harness.driver, server=ReleaseServer()))
+            await block(rig, harness)
+            rig.view.target = replace(rig.view.target, wake_connected=False)
+            assert (await release(rig, (await review(rig))["token"])).get("released") is True
+            state, _ = await rig.hand_off(32)
+            assert state == "waiting"
+            assert harness.adds == []
+
+    asyncio.run(run())
+
+
 def test_release_stays_available_when_wake_permission_is_withdrawn(tmp_path, harness):
     """U7 as agreed: release delivers nothing, so it needs no wake permission; no wake is sent
     afterwards either."""
