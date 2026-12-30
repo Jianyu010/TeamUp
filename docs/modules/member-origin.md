@@ -22,7 +22,10 @@ A member has one kind. The Server fixes it once: at creation, or later by the ow
 
 **It never changes.** Enrolling the same session again, a new binding, a binding taken over with `force`, a displaced token and its replacement: none of them writes or changes a kind. A member whose kind is not `unknown` cannot be given another one, by any call. A new session key makes a new member, with its own record. A retired member stays retired.
 
-**A session that already has a member.** A provisioning call for a session that already has a member answers with `409 conflict`, unless the member has the same kind and the same member token: then the same profile comes back and nothing is written. A member with the kind `unknown` stays `unknown`; a reconnect never promotes it.
+**A session that already has a member.** The answer depends on whether the call names a kind.
+
+- **With an explicit `origin`** (`normal` or `worker`): the same kind with the same member token gives the same profile back; nothing is written, and the stored point stays where it was. Any other kind, including `unknown`, is `409 conflict`. A reconnect never promotes a member whose record is `unknown`.
+- **Without `origin`** (today's enrollment): the profile comes back as it does today, and the kind is not touched. A member whose record is `unknown` stays `unknown`.
 
 **The owner's one-time call.** `record_member_origin` gives a member whose kind is `unknown` its kind. It is the one exception to "at creation", and it is narrow.
 
@@ -44,7 +47,7 @@ A member has one kind. The Server fixes it once: at creation, or later by the ow
 
 **Older Clients and Servers.**
 
-- **A new Client with an older Server:** the Server does not know the new calls. The Client then uses today's enrollment, and the answer stays no. After the Server's upgrade these members are `unknown`, until the owner's one-time call.
+- **A new Client with an older Server:** the member profile comes back without `origin`. The member is `unknown`, the answer stays no, and the one-time routes are not used. After the Server's upgrade these members are still `unknown`, until the owner's one-time call.
 - **An older Client with a newer Server:** only members that this Client creates are `unknown`. Existing `normal` members keep their kind, also when an older Client reconnects them.
 
 **Nobody reads the record through an interface.** It is not part of a message, an event, a history row, a member list, a binding status or a room roster, so another account learns nothing it could not learn today. The Server uses it only for its own answers.
@@ -55,14 +58,15 @@ A member has one kind. The Server fixes it once: at creation, or later by the ow
 
 | Route | Body | Answer | Errors |
 | --- | --- | --- | --- |
-| `POST /v1/account/members` | today's enrollment body, plus `origin` (`normal` or `worker`) and `requester_member_id` | the member profile, as today | `401`, `409 conflict`, `422 invalid_request` |
+| `POST /v1/account/members` | today's enrollment body, plus `origin` (`normal` or `worker`) and `requester_member_id` | the member profile, with `origin` | `401`, `409 conflict`, `422 invalid_request` |
 | `POST /v1/account/members/{member_id}/origin` | `{"origin": "normal" \| "worker", "requester_member_id"?: str}` | `{"member_id", "origin", "recorded_at", "cutoff_message_id"}` | `401`, `404 not_found`, `409 conflict`, `409 member_retired`, `422 invalid_request` |
 | `POST /v1/account/members/origin` | `{"members": [{"member_id", "origin", "requester_member_id"?}, ...]}` | `{"results": [{"member_id", "status": "recorded" \| "refused", "code"?: str}, ...]}` | `401`, `422 invalid_request` |
 
 - Without `origin`, `POST /v1/account/members` is today's enrollment and the record is `unknown`.
 - The calls take every argument that `enroll` takes today: `harness_instance_id`, `session_key`, `member_token`, `binding_pinned`, `role_description`, `name` and `description`.
 - They need an account session made for enrolling. Console sessions and the old static keys are refused with `401 unauthorized`.
-- An older Server answers `404` to the two new routes. The Client then enrolls as today.
+- The member profile of a new Server carries `origin`. An older Server's profile does not, and then the member is `unknown`. That is how a new Client tells an older Server on the enrollment route.
+- A `404` from the one-time routes means that the member is foreign or absent. The Client never enrolls after it.
 
 ## Simple use cases
 
@@ -73,10 +77,12 @@ A member has one kind. The Server fixes it once: at creation, or later by the ow
 | An ordinary enrollment, with names that look like a normal session | the record is `unknown`; the answer is no |
 | A member's token, a console session or a static key tries to create a member with a kind, or to record one | `401 unauthorized` |
 | A member enrolled with a static key | the record stays `unknown` |
-| The same session is enrolled again with the same kind and token | the same profile comes back; nothing is written |
-| The same session is enrolled again with another kind | `409 conflict`; with `unknown`, the profile without a change |
+| The same session is enrolled again with the same kind and token | the same profile comes back; nothing is written, and the stored point stays |
+| The same session is enrolled again with an explicit kind that differs, or with an explicit kind while its record is `unknown` | `409 conflict` |
+| The same session is enrolled again without an origin | the profile comes back as today; the kind is not touched |
 | The same session takes over its binding, or is displaced and replaced | the kind is unchanged |
 | A session of a worker installation calls `connect_binding`, with or without `force` | the Client refuses |
+| The one-time call for an eligible member of the calling account | `200`, and the record is written |
 | The one-time call for a member of another account, or one that does not exist | `404 not_found`, the same for both |
 | The one-time call for a retired member | `409 member_retired`; nothing is written |
 | The one-time call with a disabled account | `401`; nothing is written |
@@ -90,7 +96,7 @@ A member has one kind. The Server fixes it once: at creation, or later by the ow
 | A message sent while the one-time call is in flight | it counts only if its `message_id` is greater than the stored point |
 | A backup is restored | a member that was `unknown` is still `unknown`; a `normal` member keeps its stored point |
 | An older Server opens the database | it works, and the record survives |
-| A new Client meets an older Server | the Client enrolls as today; the members are `unknown` |
+| A new Client meets an older Server | the profile comes back without `origin`; the members are `unknown` and the answer is no |
 | An older Client reconnects an existing `normal` member | the kind stays `normal` |
 | Another account reads a message, a history row, a member list or a binding status | nothing new |
 | The requester's member ID belongs to another account or does not exist | accepted for its form; the Server says nothing about it |

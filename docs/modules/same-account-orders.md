@@ -222,7 +222,8 @@ The text of a delivery is fixed when the delivery is rendered, from the setting 
 | A backup that holds a `normal` member is restored | the member is `normal`, and messages from before its stored point stay information |
 | The Client is asked to record a kind for a member of a worker installation | it refuses, alone and in a list |
 | A new Client meets an older Server | it enrolls as today; the members are `unknown` and the answer is no |
-| Another account calls the one-time route for a member of its own or for one that does not exist | the same `404 not_found` for both; nothing else is said |
+| The one-time route for an eligible member of the calling account | `200`, and the record is written |
+| Another account calls the one-time route for a member of another account, or for an ID that does not exist | the same `404 not_found` for both; nothing else is said |
 | A passes on a request from another account | the order line is there only if A is on B's account; the passed-on text is inside the message and stays data |
 | A worker that another person asked for work sends B a message | `same_account` is false; today's text |
 | A background worker on the reader's own account sends a message | `same_account` is false; today's text |
