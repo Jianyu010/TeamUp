@@ -112,6 +112,7 @@
         </div>
         <button type="button" id="open-retention" aria-haspopup="dialog">Private room retention</button>
         <label id="wake-settings" class="checkbox-label" hidden><input id="wake-on-mention" type="checkbox"> Wake sessions by default</label>
+        <label id="release-option" class="checkbox-label" hidden><input id="codex-owner-release" type="checkbox"> Allow owner release of interrupted Codex mentions</label>
         <details id="retired-sessions">
           <summary id="retired-summary">Retired sessions (0)</summary>
           <div id="retired-list"></div>
@@ -735,5 +736,23 @@
     </div>
   </dialog>
   <section id="member-detail" popover="manual" aria-label="Room member details"></section>
+  <dialog id="release-review" class="session-dialog" aria-labelledby="release-title">
+    <h2 id="release-title">Release chat without resending</h2>
+    <p id="release-chat-name"></p>
+    <p id="release-status" role="status"></p>
+    <ul id="release-mentions"></ul>
+    <div id="release-checks" hidden>
+      <label class="checkbox-label"><input type="checkbox" id="release-idle"> I confirm no turn is running in any copy of this chat.</label>
+      <div id="release-take" hidden>
+        <label class="checkbox-label"><input type="checkbox" id="release-responsibility"> I'll deal with these myself</label>
+        <p class="muted">This marks outstanding mentions handled on every device without replying. The original messages stay in their rooms.</p>
+      </div>
+    </div>
+    <div class="session-dialog-actions">
+      <button id="release-cancel" autofocus>Cancel</button>
+      <button id="release-refresh" hidden>Review again</button>
+      <button id="release-confirm" class="settings-primary-btn" disabled>Release chat without resending</button>
+    </div>
+  </dialog>
 </body>
 </html>

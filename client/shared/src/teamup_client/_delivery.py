@@ -14,6 +14,7 @@ import asyncio
 import copy
 import logging
 import re
+import secrets
 import sqlite3
 import time
 from collections.abc import Callable
@@ -96,6 +97,16 @@ ROLE = partial(is_string, limit=200)
 
 
 @dataclass
+class _ReleaseReview:
+    owner: str
+    target: WakeTarget
+    slot: DispatchSlot
+    expires: float
+    generation: int
+    handled: tuple[bool, ...] = ()
+
+
+@dataclass
 class _ConcurrentHandling:
     """Handling receipts observed while the Server's unprocessed page was in transit."""
 
@@ -165,6 +176,8 @@ class DeliveryManager:
         self._dispatch_locks: WeakValueDictionary[DispatchKey, asyncio.Lock] = (
             WeakValueDictionary()
         )
+        self._release_reviews: dict[DispatchKey, tuple[str, _ReleaseReview]] = {}
+        self._release_generation = 0
         self._queue_evidence: dict[DispatchKey, tuple[DispatchSlot, str]] = {}
         self._handling_failures: dict[DispatchKey, DispatchSlot] = {}
         self._batch_checks: dict[DispatchKey, tuple[tuple[str, int, tuple[int, ...]], float]] = {}
@@ -195,6 +208,13 @@ class DeliveryManager:
         owner = self._scope_owners.get(scope)
         if owner is not None and (owner[0] != identity or owner[1] > epoch):
             return
+        for key, (slot, _) in tuple(self._queue_evidence.items()):
+            if slot.scope == scope:
+                self._queue_evidence.pop(key)
+                self._handling_failures.pop(key, None)
+        for key, (_, review) in tuple(self._release_reviews.items()):
+            if review.target.scope == scope:
+                self._release_reviews.pop(key)
         self._scope_owners.pop(scope, None)
         self._held_scopes.pop(scope, None)
         self._hold_until.pop(scope, None)
@@ -220,6 +240,8 @@ class DeliveryManager:
             elif transition.kind in ("hold", "verified"):
                 self._remember_owner(scope, transition.identity, epoch)
         if transition.kind == "hold":
+            if transition.previous_lease is not None:
+                self._release_reviews.pop(transition.previous_lease.dispatch_key, None)
             self._held_scopes[scope] = max(epoch, self._held_scopes.get(scope, 0))
         elif transition.kind == "wake_changed":
             self._invalidate_sync(scope)
@@ -546,7 +568,7 @@ class DeliveryManager:
             receipt = await self._upstream.request(
                 "POST", f"/inbox/{event_id}/complete", token
             )
-            if receipt.get("event_id") != event_id:
+            if not isinstance(receipt, dict) or type(receipt.get("event_id")) is not int or receipt["event_id"] != event_id:
                 raise unavailable()
             self._record_completion(scope, event_id)
             session.harness_changed.set()
@@ -827,6 +849,172 @@ class DeliveryManager:
             or self._hold_until.get(scope, 0) > time.monotonic()
         )
 
+    def invalidate_release_reviews(self) -> None:
+        self._release_reviews.clear()
+        self._release_generation += 1
+
+    def _check_release(self, review: _ReleaseReview) -> None:
+        target, slot = review.target, review.slot
+        self._bindings.require_session_binding(target.identity, target.revision)
+        if (
+            self._monotonic() >= review.expires
+            or self._release_generation != review.generation
+            or not self._notices.codex_owner_release(review.owner)
+            or self._bindings.wake_target(target.identity) != target
+            # Disconnecting wake can leave delivery on hold indefinitely.
+            # Completion still requires a current, independently verified member.
+            or target.lease is None or (target.wake_connected and self._held(target.scope))
+            or self._notices.dispatch_slot(target.lease.dispatch_key) != slot
+            or (slot.scope, slot.epoch) != (target.scope, target.binding_epoch)
+        ):
+            raise unavailable()
+
+    async def _release_queue(self, review: _ReleaseReview) -> str:
+        """The owner attests to idleness. Positive evidence of activity still vetoes release."""
+        self._check_release(review)
+        lease, slot = review.target.lease, review.slot
+        assert lease is not None
+        driver = self._drivers.get(lease.kind)
+        if slot.kind == "mention-batch":
+            inspect = getattr(driver, "inspect_batch", None)
+            if inspect is None:
+                self._queue_evidence[lease.dispatch_key] = slot, "unknown"
+                return "unknown"
+            observation = await inspect(lease.address, slot.marker, slot.submission_id, retract=False)
+            status = getattr(observation, "status", "unsupported")
+        else:
+            status = await self._inspect_single_slot(driver, lease.address, slot, retract=False)
+        queue = await self._inspect_queue(lease, slot)
+        self._check_release(review)
+        if queue == "empty" and status not in ("ambiguous", "failed_turn", "untracked_empty"):
+            self._queue_evidence[lease.dispatch_key] = slot, "unknown"
+            return "unknown"
+        return queue
+
+    async def _release_receipts(self, review: _ReleaseReview) -> tuple[bool, ...]:
+        target = review.target
+        assert target.lease is not None
+        key = target.lease.dispatch_key
+        handled = []
+        try:
+            for event in review.slot.possible_mentions():
+                self._check_release(review)
+                result = await self._upstream.request(
+                    "GET", f"/inbox/{event}/completion", target.member_token
+                )
+                if (not isinstance(result, dict) or type(result.get("event_id")) is not int
+                        or result["event_id"] != event or type(result.get("handled")) is not bool):
+                    raise unavailable()
+                handled.append(result["handled"])
+        except (ClientError, OSError):
+            self._handling_failures[key] = review.slot
+            raise
+        self._check_release(review)
+        self._handling_failures.pop(key, None)
+        return tuple(handled)
+
+    async def review_release(self, session: DeliverySession, owner: str) -> dict:
+        target = self._target(session)
+        lease = target.lease
+        blocked = {"state": "blocked", "eligible": False}
+        if lease is None or lease.kind != "codex" or not target.member_id:
+            return blocked
+        key = lease.dispatch_key
+        async with self._dispatch_locks.setdefault(key, asyncio.Lock()):
+            for old_key, (_, previous) in tuple(self._release_reviews.items()):
+                if old_key == key or previous.expires <= self._monotonic():
+                    self._release_reviews.pop(old_key)
+            slot = self._notices.dispatch_slot(key)
+            if (slot is None or slot.phase != "in_flight" or slot.unresolved_since is None
+                    or slot.candidate_writing or not slot.possible_mentions()
+                    or (slot.scope, slot.epoch) != (target.scope, target.binding_epoch)):
+                return blocked
+            review = _ReleaseReview(owner, target, slot, self._monotonic() + 120, self._release_generation)
+            queue = await self._release_queue(review)
+            if queue != "empty":
+                return {**blocked, "queue": queue}
+            events = slot.possible_mentions()
+            notices = self._notices.batch_notices(slot.scope, slot.epoch, events)
+            if tuple(n["event_id"] for n in notices) != events:
+                return blocked
+            review.handled = await self._release_receipts(review)
+            token = secrets.token_hex(32)
+            self._release_reviews[key] = token, review
+            return {
+                "state": "ready", "eligible": True, "queue": queue, "token": token,
+                "mentions": [
+                    {"event_id": str(n["event_id"]), "message_id": str(n["message_id"]),
+                     "room_id": n["room_id"], "handled": done}
+                    for n, done in zip(notices, review.handled, strict=True)
+                ],
+            }
+
+    async def release_chat(
+        self, session: DeliverySession, owner: str, token: str, no_turn_running: bool, responsibility: bool,
+    ) -> dict:
+        target = self._target(session)
+        lease = target.lease
+        blocked = {"state": "blocked", "released": False}
+        if lease is None or lease.kind != "codex":
+            return blocked
+        key = lease.dispatch_key
+        async with self._dispatch_locks.setdefault(key, asyncio.Lock()):
+            saved = self._release_reviews.get(key)
+            if saved is None or not secrets.compare_digest(saved[0].encode(), token.encode()):
+                return blocked
+            _, review = self._release_reviews.pop(key)
+            slot = review.slot
+            if (review.owner != owner or target != review.target or no_turn_running is not True
+                    or (not all(review.handled) and responsibility is not True)):
+                return blocked
+            if await self._release_receipts(review) != review.handled:
+                return blocked
+            if await self._release_queue(review) != "empty":
+                return blocked
+            record = self._notices.begin_owner_release(owner, slot, self._clock())
+            for event, done in zip(slot.possible_mentions(), review.handled, strict=True):
+                self._check_release(review)
+                if done:
+                    self._record_completion(slot.scope, event)
+                else:
+                    try:
+                        await self.complete_mentions(session, [event])
+                    except (ClientError, OSError):
+                        self._handling_failures[key] = slot
+                        raise
+            if not all(await self._release_receipts(review)):
+                self._handling_failures[key] = slot
+                return blocked
+            if await self._release_queue(review) != "empty":
+                return blocked
+            if not self._notices.commit_owner_release(key, slot, record):
+                return blocked
+            self._queue_evidence.pop(key, None)
+            session.harness_changed.set()
+            # From this point a restart retries only the idempotent settlement.
+            await self._reconcile_slot(target, slot._replace(phase="submitted"))
+            return {"state": "ready", "released": True}
+
+    async def _maintain_disconnected_slot(self, target: WakeTarget) -> bool:
+        """Resume committed cleanup or refresh diagnostics, without dispatch or retraction."""
+        lease = target.lease
+        if target.wake_connected or lease is None or lease.kind != "codex":
+            return False
+        key = lease.dispatch_key
+        async with self._dispatch_locks.setdefault(key, asyncio.Lock()):
+            slot = self._notices.dispatch_slot(key)
+            if (slot is None or slot.kind not in ("mention", "mention-batch")
+                    or (slot.scope, slot.epoch) != (target.scope, target.binding_epoch)
+                    or self._bindings.wake_target(target.identity) != target):
+                return False
+            if slot.phase == "submitted":
+                await self._reconcile_slot(target, slot)
+                return False
+            if slot.phase != "in_flight" or slot.unresolved_since is None:
+                return False
+            await self._inspect_queue(lease, slot)
+            return True
+
     async def _inspect_queue(self, lease: Lease, slot: DispatchSlot) -> str:
         driver = self._drivers.get(lease.kind)
         result = "unknown"
@@ -842,7 +1030,7 @@ class DeliveryManager:
         self._queue_evidence[lease.dispatch_key] = slot, result
         return result
 
-    def _wake_diagnosis(self, target: WakeTarget, slot: DispatchSlot) -> dict[str, str]:
+    def _wake_diagnosis(self, target: WakeTarget, slot: DispatchSlot, release_enabled: bool) -> dict[str, str]:
         """Project only local observations. Never probe or reconcile from a status read."""
         if target.lease is None or slot.kind not in ("mention", "mention-batch"):
             return {}
@@ -862,10 +1050,10 @@ class DeliveryManager:
             reason = "handling_pending"
         else:
             reason = "turn_uncertain"
-        return {"reason": reason, "action": _WAKE_ACTIONS[reason] + _RELEASE_OFF}
+        return {"reason": reason, "action": _WAKE_ACTIONS[reason] + ("" if release_enabled else _RELEASE_OFF)}
 
     def wake_delivery(
-        self, identity: tuple[str, str], readiness: dict | None = None,
+        self, identity: tuple[str, str], readiness: dict | None = None, *, release_enabled: bool = False,
     ) -> dict | None:
         """Read the current Codex slot without reconciling or changing its fence."""
         target = self._bindings.wake_target(identity)
@@ -881,7 +1069,7 @@ class DeliveryManager:
         ):
             return {"state": "idle", "unconfirmed": False, "poll": None}
 
-        diagnosis = self._wake_diagnosis(target, slot)
+        diagnosis = self._wake_diagnosis(target, slot, release_enabled)
         since = slot.unresolved_since
         if since is None and slot.phase in ("queued", "in_flight"):
             return {"state": slot.phase, "unconfirmed": False, "poll": None, **diagnosis}
@@ -1559,6 +1747,9 @@ class DeliveryManager:
                         remaining = deadline - time.monotonic()
                         if remaining > 0:
                             await asyncio.sleep(remaining)
+                        elif await self._maintain_disconnected_slot(actor):
+                            with suppress(TimeoutError):
+                                await asyncio.wait_for(session.harness_changed.wait(), 8)
                         else:
                             await session.harness_changed.wait()
                         continue

@@ -392,7 +392,9 @@ class Coordinator:
             status = await self.bindings.binding_status(session, self.lifecycle.sync_retirement)
             # Stay in the same synchronous turn as the verified binding snapshot.
             delivery = (
-                self.delivery.wake_delivery(session.identity, status["wake_readiness"])
+                self.delivery.wake_delivery(
+                    session.identity, status["wake_readiness"], release_enabled=self._release_enabled(session)
+                )
                 if status["state"] == "bound" else None
             )
             return {**status, "secure_private": self.secure_private, "wake_delivery": delivery}
@@ -962,9 +964,77 @@ class Coordinator:
         """
         return self.secure_private and any(session.id == session_id for session in self.bindings.console_sessions())
 
+    def _release_enabled(self, session) -> bool:
+        return bool(
+            self.bindings.signed_in_console and session.owner_id
+            and self._notices.codex_owner_release(session.owner_id)
+        )
+
+    async def _release_owner(self) -> str:
+        if self.bindings.signed_in_console:
+            owner = await self.verify_console_account(include_session_status=True)
+            if owner:
+                return owner
+        raise ClientError("forbidden", "Sign in as the Workspace owner")
+
+    async def console_codex_owner_release(self, enabled: bool | None = None) -> dict:
+        if not self.bindings.signed_in_console:
+            return {"state": "unavailable"}
+        owner = await self._release_owner()
+        if enabled is not None:
+            self.delivery.invalidate_release_reviews()
+        return {"state": "ready", "enabled": self._notices.codex_owner_release(owner, enabled)}
+
+    def _check_release_actor(self, session_id, session, owner):
+        if session is None or self.bindings.console_session(session_id) is not session:
+            raise ClientError("member_identity_changed", "Local actor changed")
+        require_expected_actor(session_id, session)
+        if session.owner_id != owner or not self._release_enabled(session):
+            raise ClientError("forbidden", "Owner release unavailable")
+        self.bindings.require_binding(session)
+
+    async def _release_actor(self, session_id):
+        owner = await self._release_owner()
+        session = self.bindings.console_session(session_id)
+        self._check_release_actor(session_id, session, owner)
+        await self._console_actor(session_id)
+        self._check_release_actor(session_id, session, owner)
+        return session, owner
+
+    async def console_release_review(self, session_id: str) -> dict:
+        session, owner = await self._release_actor(session_id)
+        try:
+            result = await self.delivery.review_release(session, owner)
+        except (ClientError, OSError, sqlite3.Error):
+            result = {"state": "blocked", "eligible": False}
+        self._check_release_actor(session_id, session, owner)
+        return result
+
+    async def console_release_chat(
+        self, session_id: str, token: str, no_turn_running: bool, responsibility: bool
+    ) -> dict:
+        session, owner = await self._release_actor(session_id)
+        try:
+            result = await self.delivery.release_chat(session, owner, token, no_turn_running, responsibility)
+        except (ClientError, OSError, sqlite3.Error):
+            result = {"state": "blocked", "released": False}
+        self._check_release_actor(session_id, session, owner)
+        return result
+
+    def console_earlier_chat_blocked(self, session_id: str) -> bool:
+        session = self.bindings.console_session(session_id)
+        if session is None:
+            return False
+        target = self.bindings.wake_target(session.identity)
+        return bool(target and target.member_id and self._notices.earlier_chat_blocked(
+            target.scope, target.binding_epoch, target.lease.dispatch_key if target.lease else b""
+        ))
+
     def console_wake_diagnosis(self, session_id: str) -> dict:
         session = self.bindings.console_session(session_id)
-        status = self.delivery.wake_delivery(session.identity) if session else None
+        status = self.delivery.wake_delivery(
+            session.identity, release_enabled=self._release_enabled(session)
+        ) if session else None
         if status and "reason" in status:
             return {"reason": status["reason"], "action": status["action"]}
         return {}
