@@ -17,6 +17,7 @@ import asyncio
 import inspect
 import json
 from contextlib import asynccontextmanager
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpcore
@@ -309,18 +310,42 @@ def test_1_5_cancelled_after_the_socket_opened_and_before_any_byte_leaks_no_sock
 
 
 def test_httpcore_still_has_the_parts_the_fix_relies_on():
-    """Pull request 988 names the parts: a renamed or skipped part must be noticed here."""
+    """Pull request 988 names the parts the fix overrides or reads; a later httpcore that
+    renames, moves or stops calling one of them must be noticed here, not silently skipped."""
     assert httpcore.__version__.startswith("1."), httpcore.__version__
+    # The Client package's own manifest, at the repository's client/shared, not the test tree.
+    pin = (Path(__file__).resolve().parents[5] / "client" / "shared" / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'httpcore>=1.0.9,<1.1' in pin, "the httpcore pin moved"
     pool = httpcore.AsyncConnectionPool
+    connection = httpcore.AsyncHTTPConnection
+    # The pool: the override of _assign_requests_to_connections and what it reads.
     assert callable(getattr(pool, "_assign_requests_to_connections", None))
-    assert callable(getattr(pool, "create_connection", None))
-    assert isinstance(getattr(pool, "connections", None), property)
+    assert callable(getattr(pool, "_close_connections", None))
+    assigning = inspect.getsource(pool._assign_requests_to_connections)
+    assert "closing_connections" in assigning  # the pass names the connections to close
     handling = inspect.getsource(pool.handle_async_request)
+    # The cleanup window of case 1.1: after the pass, the handler closes what it named,
+    # and a queued caller wakes through wait_for_connection (case 1.2).
+    assert "_close_connections(" in handling
+    assert "wait_for_connection" in handling
+    assert isinstance(getattr(pool, "connections", None), property)
+    assert callable(getattr(pool, "create_connection", None))
+    initialising = inspect.getsource(pool.__init__)
+    assert "self._requests" in initialising and "self._connections" in initialising
+    # The unwind the fix depends on: the request is removed, then the assignment pass runs.
     assert "except BaseException" in handling
     assert "_requests.remove(pool_request)" in handling
     assert "_assign_requests_to_connections()" in handling
     from httpcore._async.connection_pool import AsyncPoolRequest
 
     assert "connection" in inspect.getsource(AsyncPoolRequest)  # the field the fix reads
-    assert "_connection" in inspect.getsource(httpcore.AsyncHTTPConnection.__init__)
+    assert callable(getattr(AsyncPoolRequest, "wait_for_connection", None))
+    # The connection: the overrides of is_closed, has_expired and aclose, and the field
+    # that tells an unstarted connection from one with an open socket.
+    for name in ("is_closed", "has_expired", "is_idle", "aclose", "handle_async_request"):
+        assert callable(getattr(connection, name, None)), name
+    assert "_connection" in inspect.getsource(connection.__init__)
+    assert "info" in inspect.getsource(connection.info)
     assert callable(getattr(httpcore.AnyIOBackend, "connect_tcp", None))
+    # HTTP/1.1 starts through the connection's handler, the window of case 1.5.
+    assert callable(getattr(httpcore.AsyncHTTP11Connection, "handle_async_request", None))
