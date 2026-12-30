@@ -88,6 +88,8 @@ The Server Gateway provides `GET /v1/version`. It returns HTTP 200, `Cache-Contr
 
 The Client reads the version using its configured Server address and TLS settings. The endpoint exposes only the software build version. It requires no account or member credentials and reads no collaboration data. Older Servers may return 404. This endpoint is independent of login, enrollment, member authorization, and connection status.
 
+`GET /v1/health` also needs no sign-in. It returns `{"status":"ok"}` or `{"status":"slow"}` with HTTP 200, or `{"status":"stuck"}` with HTTP 503, always with `Cache-Control: no-store`. Its 503 has no error object; a Server that is stopping answers the ordinary 503 `unavailable`. The route is for operators and monitoring, and Clients do not call it. Older Servers answer 404. See [Server health](server-health.md#health-check).
+
 ### Server identity and transport tickets ([#577](https://github.com/Jianyu010/TeamUp/issues/577))
 
 These routes let a Client [change how a Workspace reaches the same Server](client-console.md#changing-a-workspaces-connection-577) without sending a long-lived credential to an address it has not checked. The provider is the Server Gateway; the caller is the Client's connection change. No other caller may use a ticket as proof of anything else.
