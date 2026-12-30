@@ -46,16 +46,25 @@ ENROLLMENT = {"alice": new_secret()}  # a 32-byte base64url credential, as the S
 
 
 class Clock:
-    """The real monotonic time plus an offset the test raises."""
+    """The real monotonic time plus an offset the test raises. ``rebase`` takes back the real
+    time that passed since ``mark``, so a sign the test just created reads as new however
+    slowly the machine got there."""
 
     def __init__(self):
         self.offset = 0.0
+        self.marked = time.monotonic()
 
     def monotonic(self):
         return time.monotonic() + self.offset
 
     def advance(self, seconds):
         self.offset += seconds
+
+    def mark(self):
+        self.marked = time.monotonic()
+
+    def rebase(self):
+        self.offset -= time.monotonic() - self.marked
 
 
 def health_module():
@@ -163,7 +172,13 @@ def hold_write_turn(server):
     thread = threading.Thread(target=run, daemon=True)
     thread.start()
     assert got.wait(10), "the write never got the turn"
+    server.clock.mark()
     return held, thread
+
+
+def fresh_turn(server):
+    """Make the held write turn read as just started, whatever the setup cost in real time."""
+    server.clock.rebase()
 
 
 def release(held, thread):
@@ -312,6 +327,7 @@ def test_another_process_holding_the_write_lock_shows_slow_then_stuck_then_ok(se
 def test_one_write_holding_the_turn_for_forty_seconds_shows_slow_then_stuck_then_ok(server):
     held, thread = hold_write_turn(server)
     try:
+        fresh_turn(server)
         for _ in range(3):  # less than 30 seconds: slow, every answer within about 1 second
             started = time.monotonic()
             assert answer(server) == (200, {"status": "slow"})
@@ -502,6 +518,7 @@ def test_a_caller_whose_full_wait_ended_without_a_result_is_never_told_ok(server
     monkeypatch.setattr(health.Health, "_run_probe", late)
     held, thread = hold_write_turn(server)
     try:
+        fresh_turn(server)
         assert answer(server) == (200, {"status": "slow"})
     finally:
         release(held, thread)
@@ -521,17 +538,25 @@ def test_an_unknown_path_answers_404(server):
 
 def test_the_reason_is_only_in_the_log_and_each_line_at_most_once_a_minute(server, caplog):
     held, thread = hold_write_turn(server)
+    answered = set()
     try:
+        fresh_turn(server)
         with caplog.at_level(logging.WARNING, logger=LOGGER):
-            answer(server)
-            server.clock.advance(STUCK_AFTER)
-            answer(server)
+            first = answer(server)[1]["status"]
+            answered.add(first)
+            # Normally slow. On a machine that stalled for 30 real seconds between the hold and
+            # the ask, the turn is already old enough for stuck; the log must match either way.
+            assert first in ("slow", "stuck"), first
+            if first == "slow":
+                server.clock.advance(STUCK_AFTER)
+                assert answer(server) == (503, {"status": "stuck"})
+                answered.add("stuck")
     finally:
         release(held, thread)
     lines = [record.getMessage() for record in caplog.records if record.name == LOGGER]
     assert lines, "the reason goes to the Server's log"
-    assert any("slow" in line.lower() for line in lines)
-    assert any("stuck" in line.lower() for line in lines)
+    for status in ("slow", "stuck"):
+        assert any(status in line.lower() for line in lines) == (status in answered), (status, lines)
     for line in lines:  # no names of operations, rooms, members or paths
         assert not any(word in line for word in ("health.sqlite3", str(server.database), "_transaction", "room", "member"))
     caplog.clear()
