@@ -2753,6 +2753,27 @@ def _sqlite_busy(error: sqlite3.Error) -> bool:
     )
 
 
+# Storage faults of the health check (docs/modules/server-health.md). A constraint
+# violation or another application error is not one of them.
+_STORAGE_ERROR_NAMES = {
+    sqlite3.SQLITE_FULL: "SQLITE_FULL",
+    sqlite3.SQLITE_BUSY: "SQLITE_BUSY",
+    sqlite3.SQLITE_LOCKED: "SQLITE_LOCKED",
+    sqlite3.SQLITE_READONLY: "SQLITE_READONLY",
+    sqlite3.SQLITE_CORRUPT: "SQLITE_CORRUPT",
+    sqlite3.SQLITE_NOTADB: "SQLITE_NOTADB",
+    sqlite3.SQLITE_CANTOPEN: "SQLITE_CANTOPEN",
+    sqlite3.SQLITE_IOERR: "SQLITE_IOERR",
+}
+
+
+def _storage_error_name(error: BaseException) -> str | None:
+    """SQLite's name for a storage fault, or ``None`` for anything else."""
+    if not isinstance(error, sqlite3.Error):
+        return None
+    return _STORAGE_ERROR_NAMES.get(getattr(error, "sqlite_errorcode", 0) & 0xFF)
+
+
 def _open_refusal(error: BaseException) -> str | None:
     """The category for a SQLite failure of the first open, or ``None`` for any other error.
 
@@ -3093,6 +3114,11 @@ class Collaboration:
         self._write_lock = Lock()
         # The running write turn: its method's name and its monotonic start.
         self._write_turn: tuple[str, float] | None = None
+        # Health-check state (docs/modules/server-health.md). Recording never waits.
+        self._last_commit: float | None = None
+        self._storage_errors: dict[str, tuple[float, int]] = {}
+        self._storage_error_seq = 0
+        self._storage_closed_at: float | None = None
         # In a write transaction of a serving Server, the one time that everything in it uses.
         self._transaction_time: ContextVar[datetime | None] = ContextVar("transaction_time", default=None)
         self._command_transaction: ContextVar[_CommandTransaction | None] = ContextVar(
@@ -4697,6 +4723,7 @@ class Collaboration:
         storage, self._storage = self._storage, None
         self._storage_state = "closed"
         self._storage_closed = True
+        self._storage_closed_at = monotonic()
         if storage is not None:
             self._storage_releasing = True
         return storage
@@ -4895,6 +4922,7 @@ class Collaboration:
                 self._db_path, isolation_level=None, check_same_thread=check_same_thread
             )
         except BaseException as error:
+            self._note_storage_error(error)
             if not (isinstance(error, sqlite3.Error) and _sqlite_busy(error)):
                 self._storage_failed()
             raise
@@ -4902,7 +4930,8 @@ class Collaboration:
             self._verify_storage()
             self._configure(connection)
             connection.execute("PRAGMA foreign_keys = ON")
-        except BaseException:
+        except BaseException as error:
+            self._note_storage_error(error)
             connection.close()
             self._storage_failed()
             raise
@@ -5016,6 +5045,7 @@ class Collaboration:
             closing(connection),
         ):
             fixed_time = None
+            changes_before = connection.total_changes
             try:
                 if write:
                     self._verify_storage()
@@ -5035,6 +5065,7 @@ class Collaboration:
                     end_room_change_group(connection)
                 if write:
                     self._verify_storage()
+                    seq = self._storage_error_seq
                     if self._storage is not None:
                         with self._storage_condition:
                             if self._storage_state not in (
@@ -5044,11 +5075,13 @@ class Collaboration:
                             connection.commit()
                     else:
                         connection.commit()
+                    self._note_commit(connection.total_changes > changes_before, seq)
                     self._checkpoint_due = True
                 else:
                     connection.commit()
-            except BaseException:
+            except BaseException as error:
                 connection.rollback()
+                self._note_storage_error(error)
                 raise
             finally:
                 if fixed_time is not None:
@@ -5080,6 +5113,137 @@ class Collaboration:
         """
         turn = self._write_turn
         return None if turn is None else (turn[0], monotonic() - turn[1])
+
+    def _note_storage_error(self, error: BaseException) -> None:
+        """Remember a storage fault by its kind; never waits, raises or writes."""
+        with suppress(Exception):  # Recording must never raise into a write.
+            name = _storage_error_name(error)
+            if name is None:
+                return
+            self._storage_error_seq += 1
+            if name not in self._storage_errors:
+                self._storage_errors[name] = (monotonic(), self._storage_error_seq)
+
+    def _note_commit(self, wrote: bool, seq: int, *, write_test: bool = False) -> None:
+        """Record a commit and end the faults it settles; never waits, raises or writes."""
+        with suppress(Exception):  # Recording must never raise into a write.
+            if wrote:
+                self._last_commit = monotonic()
+            for name, (_first, recorded) in list(self._storage_errors.items()):
+                if recorded <= seq and (write_test or name != "SQLITE_FULL"):
+                    del self._storage_errors[name]
+
+    def seconds_since_commit(self) -> float | None:
+        """Seconds since a write that changed something was last committed."""
+        last = self._last_commit
+        return None if last is None else monotonic() - last
+
+    def storage_error(self) -> tuple[str, float] | None:
+        """SQLite's name of the oldest storage fault that is not over, and its seconds."""
+        if self._storage_closed or self._storage_state in ("closed", "failed"):
+            closed_at = self._storage_closed_at
+            return (
+                "storage_closed",
+                0.0 if closed_at is None else monotonic() - closed_at,
+            )
+        errors = self._storage_errors
+        if not errors:
+            return None
+        name = min(errors, key=lambda key: errors[key][0])
+        return (name, monotonic() - errors[name][0])
+
+    def _health_turn(self) -> None:
+        """Wait for the write turn without counting as a user, so a stop never waits."""
+        while True:
+            if self._storage_closed or self._storage_state not in ("open", "unguarded"):
+                raise CollaborationError("storage_closed")
+            if self._write_lock.acquire(timeout=0.05):
+                return
+
+    def probe_storage(self) -> None:
+        """Read, take a write turn and SQLite's write lock, and write nothing."""
+        connection = self._connect()
+        try:
+            connection.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+        except sqlite3.Error as error:
+            self._note_storage_error(error)
+            if _sqlite_busy(error):
+                return  # Another process holds the lock: an answer, not a failure.
+            raise
+        finally:
+            connection.close()
+        self._health_turn()
+        started = monotonic()
+        self._write_turn = ("probe_storage", started)
+        try:
+            connection = self._connect()
+            try:
+                connection.execute("PRAGMA busy_timeout = 100")
+                try:
+                    connection.execute("BEGIN IMMEDIATE")
+                except sqlite3.Error as error:
+                    self._note_storage_error(error)
+                    if _sqlite_busy(error):
+                        return  # Another process holds the lock: an answer, not a failure.
+                    raise
+                connection.rollback()
+            finally:
+                connection.close()
+        finally:
+            self._write_turn = None
+            seconds = monotonic() - started
+            self._write_lock.release()
+            if seconds >= _SLOW_WRITE_TURN_SECONDS:
+                with suppress(Exception):
+                    _LOGGER.warning("Write turn %s took %d s", "probe_storage", seconds)
+
+    def retry_storage(self) -> bool:
+        """Run the write test while a storage fault is recorded; always ``False``.
+
+        It writes 64 KiB into a new table, removes the table and commits. It never
+        raises and logs nothing, because the health check reports it.
+        """
+        # A maintenance pass must not fail; the health check reports it.
+        with suppress(Exception):
+            if not self._storage_errors or self._storage_closed:
+                return False
+            self._health_turn()
+            started = monotonic()
+            self._write_turn = ("retry_storage", started)
+            try:
+                connection = self._connect()
+                try:
+                    connection.execute("PRAGMA busy_timeout = 100")
+                    try:
+                        connection.execute("BEGIN IMMEDIATE")
+                    except sqlite3.Error as error:
+                        self._note_storage_error(error)
+                        return False  # Not getting the lock is an answer too.
+                    connection.execute(
+                        "CREATE TABLE teamup_health_write_test (payload BLOB)"
+                    )
+                    connection.execute(
+                        "INSERT INTO teamup_health_write_test VALUES (zeroblob(65536))"
+                    )
+                    connection.execute("DROP TABLE teamup_health_write_test")
+                    seq = self._storage_error_seq
+                    connection.commit()
+                    self._note_commit(True, seq, write_test=True)
+                except BaseException as error:
+                    self._note_storage_error(error)
+                    raise
+                finally:
+                    connection.close()
+            finally:
+                self._write_turn = None
+                seconds = monotonic() - started
+                self._write_lock.release()
+                if seconds >= _SLOW_WRITE_TURN_SECONDS:
+                    with suppress(Exception):
+                        _LOGGER.warning(
+                            "Write turn %s took %d s", "retry_storage", seconds
+                        )
+        return False
 
     @contextmanager
     def _transaction_metrics(self) -> Iterator[None]:

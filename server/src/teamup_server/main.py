@@ -49,6 +49,8 @@ _MAX_LEGACY_RETENTION_HOURS = 876_000
 _STORAGE_CLOSE_TIMEOUT_SECONDS = 30.0
 # How long the stop waits for that close before it lets the process exit.
 _STORAGE_CLOSE_WAIT_SECONDS = 35.0
+# The write test of the health check (docs/modules/server-health.md).
+_WRITE_TEST_CADENCE = timedelta(seconds=5)
 _STORAGE_NOT_RELEASED = 5  # The exit code, fixed by windows-server-storage-proposal.md.
 _EMPTY_LEDGER_WARNING = (
     "Warning: the reconciliation ledger is empty. This database holds no hidden room, because none was "
@@ -211,7 +213,10 @@ def _compose(
                     collaboration.maintain_rooms, maintenance_cadence, collaboration.write_turn
                 )
                 if maintenance_cadence is not None
-                else nullcontext()
+                else nullcontext(),
+                Maintenance(collaboration.retry_storage, _WRITE_TEST_CADENCE)
+                if maintenance_cadence is not None
+                else nullcontext(),
             ):
                 async with gateway_lifespan(app):
                     yield

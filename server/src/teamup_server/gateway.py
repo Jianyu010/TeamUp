@@ -9,6 +9,8 @@ from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from importlib.metadata import PackageNotFoundError, version
+from inspect import iscoroutinefunction
+from time import monotonic
 from typing import Annotated, Literal
 from urllib.parse import unquote_to_bytes
 from uuid import UUID
@@ -28,11 +30,12 @@ from pydantic import (
 from pydantic.json_schema import SkipJsonSchema
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
-from starlette.types import Send
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from . import admin_updates, transport_tickets
 from .collaboration import Collaboration, CollaborationError, ObserveInbox
 from .gateway_observations import ERROR_CODE_KEY, GatewayObservations, GatewayTraffic
+from .health import Health
 from .host_observations import HOST_METRIC_NAMES, HostObservations
 from .maintenance_notices import MaintenanceNoticesUnavailable, Notice
 from .operational_events import OperationalEvents
@@ -168,6 +171,37 @@ def _error_route(request: Request) -> str:
 
 def _no_store(response: Response) -> None:
     response.headers["Cache-Control"] = "no-store"
+
+
+class _RememberFinished:
+    """Record a request whose handler ran on a worker thread and returned.
+
+    The health check reads it (docs/modules/server-health.md). A validation failure
+    answers before the handler, so it is no progress.
+    """
+
+    def __init__(self, app: ASGIApp, remember: Callable[[], None]) -> None:
+        self._app = app
+        self._remember = remember
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self._app(scope, receive, send)
+            return
+
+        async def remember_send(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                route = scope.get("route")
+                endpoint = getattr(route, "endpoint", None)
+                if (
+                    endpoint is not None
+                    and not iscoroutinefunction(endpoint)
+                    and message["status"] != 422
+                ):
+                    self._remember()
+            await send(message)
+
+        await self._app(scope, receive, remember_send)
 
 
 def _log_time(value: str) -> datetime:
@@ -842,6 +876,9 @@ class Gateway:
         server_update_runner: admin_updates.ServerUpdateSocket | None = None,
     ):
         self._stopping = False
+        # The last request whose handler ran on a worker thread and returned
+        # (docs/modules/server-health.md). The health check's own probe is not one.
+        self._last_finished: float | None = None
         self._streams: set[_Stream] = set()
         self._shared_check: asyncio.Task[None] | None = None
         self._shared_check_started = 0.0
@@ -884,6 +921,11 @@ class Gateway:
             lifespan=lifespan,
         )
         app.add_middleware(GatewayTraffic, observations=observations)
+
+        def remember_finished() -> None:
+            self._last_finished = monotonic()
+
+        app.add_middleware(_RememberFinished, remember=remember_finished)
 
         @app.exception_handler(CollaborationError)
         async def collaboration_error(
@@ -963,6 +1005,21 @@ class Gateway:
         def server_version(response: Response) -> _BuildVersion:
             _no_store(response)
             return _BuildVersion(version=build_version)
+
+        health = Health(
+            collaboration,
+            stopping=lambda: self._stopping,
+            last_finished=lambda: self._last_finished,
+        )
+
+        @app.get("/v1/health")
+        async def server_health() -> Response:
+            # The answer needs no worker thread; the stopping flag is read again
+            # afterwards, so a request that was under way answers `unavailable` too.
+            response = await health.answer()
+            if self._stopping:
+                return _error("unavailable")
+            return response
 
         @app.post("/v1/auth/login", dependencies=[Depends(_require_utf8)])
         def login(body: _Login) -> dict:
