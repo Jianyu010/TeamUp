@@ -499,7 +499,16 @@ class RoomCommands[ActiveBinding: Binding]:
                 raise self._current_failure(command)
         draft = None if command else self._store.reviewable_draft(scope, kind, retry_key, intent)
         if draft and (draft.room_id != scope.room_id or draft.intent != intent):
-            raise ClientError("conflict", "This key belongs to another request.")
+            # Only a reviewable draft may move to a fresh Board version.
+            # Compare every other field, including task and wake preconditions.
+            if draft.room_id != scope.room_id or kind not in BOARD_KINDS or not draft.request:
+                raise ClientError("conflict", "This key belongs to another request.")
+            original = draft.request["parameters"].copy()
+            original.pop("expected_board_version", None)
+            proposed = {**fields, "membership_id": draft.membership_id}
+            proposed.pop("expected_board_version", None)
+            if _fingerprint(original) != _fingerprint(proposed):
+                raise ClientError("conflict", "This key belongs to another request.")
         pending = self._store.pending_command(scope)
         try:
             generation, commands, task_outcomes, hidden_rooms = await self._capabilities(binding)
@@ -611,6 +620,7 @@ class RoomCommands[ActiveBinding: Binding]:
                 )
                 if (
                     ack is None or not is_integer(ack, 1) or ack != current_version
+                    or fields.get("expected_board_version", current_version) != current_version
                     or (draft.reason == "stale_board_version" and (
                         stale_version is None or not is_integer(stale_version, 1) or ack <= stale_version
                     ))

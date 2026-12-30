@@ -1428,10 +1428,7 @@ export function focusedRoomPanel(context) {
         settled?.();
         await done(result);
       } else {
-        const outcome = result.disposition;
-        if (outcome ? outcome.state === "refused" && outcome.can_retry === false
-          : !["unavailable", "command_outcome_unknown", "outcome_unknown", "command_pending",
-            "command_not_sent", "command_result_unavailable"].includes(result.state)) settled?.();
+        if (result.state !== "unavailable") settled?.();
         if (statusTarget === shareStatus && changed.includes(result.state)) clearOneTimeToken();
         setStatus(refusalReason(result) ?? failures[result.state] ?? failures.unavailable, statusTarget);
         if (changed.includes(result.state)) {

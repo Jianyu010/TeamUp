@@ -877,10 +877,16 @@ def outcome_support_hint(name, arguments, code, disposition=None):
             return " First read the Board, then acknowledge the Board and repeat the exact same call."
         if state == "unknown" and can_retry is False:
             return " Delivery remains unknown. Recovery has ended. Do not resend."
-        keyed = any(arguments.get(field) for field in (
-            "client_message_id", "client_task_id", "client_progress_id", "client_request_id",
-        ))
-        if keyed and state == "refused" and can_retry is False and reason != "key_mismatch":
+        # Only these calls reserve their caller key in the room queue.
+        key_field = {
+            "teamup_send_message": "client_message_id",
+            "teamup_create_task": "client_task_id",
+            "teamup_report_progress": "client_progress_id",
+            "teamup_join_room": "client_request_id",
+            "teamup_leave_room": "client_request_id",
+        }.get(name)
+        if (key_field and arguments.get(key_field) and state == "refused"
+                and can_retry is False and reason != "key_mismatch"):
             subject = "message" if name == "teamup_send_message" else "request"
             return f" This key is used up. A new {subject} needs a new key."
     if code in {"command_not_sent", "command_pending", "command_outcome_unknown"}:
