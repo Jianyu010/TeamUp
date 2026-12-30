@@ -72,7 +72,7 @@ One active command reserves one slot per Server profile, account, member and roo
 
 ### Implementation order
 
-**Step 1, first code pull request.** Apply the states, reasons, slot rules, finished-row lookup and error guidance to existing calls. Distinguish a prerequisite outage from a permanent block in the queue and worker notice handler. This removes the outage path to the five-block limit in #970. Add no callable operation.
+**Step 1, first code pull request.** Add the Server refusal reason below in a separate commit. Apply the states, reasons, slot rules, finished-row lookup and error guidance to existing calls. Distinguish a prerequisite outage from a permanent block in the queue and worker notice handler. This removes the outage path to the five-block limit in #970. Add no callable operation.
 
 **Step 2, second code pull request.** Add three local message operations. `message_status` takes the original room and message key. Both `withdraw_message` and `stop_trying` also require the operation reference returned by status. The owner selects a binding and the internal worker caller supplies a turn reference. All three return the disposition below. None contacts the Server, restores access, approves a session or trusts an arbitrary operation ID. New IPC, CLI and MCP entry points need their interface agreements first. Until step 2, omit action references and controls for these operations and never advise callers to use them.
 
@@ -104,14 +104,18 @@ Today `rate_limited`, `binding_cooldown`, `wake_in_flight` and `sync_reset_requi
 
 1. Read and acknowledge the current Board. A read needs no write slot. If the version advances again, repeat the review. A failed read or another Board error never authorizes replacement.
 2. Only on an explicit recovery request, revalidate the actor, Server generation, room, membership ID and authority. A chat decides for itself. A worker requires its supervisor's two checks and repair budget. Submit the **exact stored command first**, including its original operation ID and old `expected_board_version`. Send the request from the queue. A caller-supplied reconstruction under the same key could produce a misleading conflict. No automatic replay on restart or reconnect.
-3. A matching receipt confirms the operation. Never submit a replacement. Only an authoritative Server `conflict` on this exact repeat with the same generation and membership, a verified strictly newer acknowledged Board and the original matching request fingerprint proves the old operation did not commit. Record a reviewable refusal and retain the draft. Only then may the caller deliberately resubmit with a fresh operation ID and current Board version. Preserve all other fields, including task preconditions and any public key. For unkeyed joins and finishes preserve the same intent. Recheck normal authorization and never relax a task version or outcome.
+3. A matching receipt confirms the operation. Never submit a replacement. Only an authoritative Server `409 conflict` with exactly `error.reason = "stale_board_version"` on this exact repeat with the same generation and membership, a verified strictly newer acknowledged Board and the original matching request fingerprint proves the old operation did not commit. Record a reviewable refusal and retain the draft. Only then may the caller deliberately resubmit with a fresh operation ID and current Board version. Preserve all other fields, including task preconditions and any public key. For unkeyed joins and finishes preserve the same intent. Recheck normal authorization and never relax a task version or outcome.
 4. A local collision, an altered payload, an ordinary conflict on a fresh submission or a response from another attempt cannot supply this proof. Without it, prior delivery stays unknown unless confirmed. Apply normal invalidation or stop rules if recovery is no longer allowed. The proof concerns only that operation. Another operation may already own the public key.
 
 **Draft transfer.** The queue keeps the only copy of a worker’s answer through the reviewable `conflict`. When the successor takes the same key, clear the old row’s text in the same transaction. Identify the predecessor by its recorded operation ID and scope. Fresh preconditions can change the intent fingerprint, so matching on intent alone can leave the old text behind. If staging fails, the original draft stays intact.
 
-**Server dependency.** The effect and receipt commit together. The Server checks identity and generation, then returns an authorized matching receipt before testing a new command's Board precondition. In one generation Board versions only increase. Even an old request still in transit cannot commit against a superseded version. Receipts must survive restart and remain available for the lifetime of that generation and actor. Retirement ends the actor and restore changes generation. Any age or count expiry would invalidate this proof. Disable the inference if receipt retention cannot be guaranteed.
+**Server refusal and receipt retention.** Only `_check_room_command_preconditions` on `POST /v1/room-commands` may return `409 conflict` with `error.reason = "stale_board_version"`, and only when no receipt exists for the operation and the captured `expected_board_version` is stale. A Server that expires receipts of living members in the same generation must never emit this reason. The optional reason leaves the existing status and code intact for older Clients. The new Client must preserve it through error decoding and use it only for this recovery sequence.
 
-**Known upgrade limit.** The proof also assumes the Server computes receipt fingerprints consistently. If an upgrade changes the canonical form of a request, even the exact stored request can return `conflict` although the message arrived. Resubmitting with the same sender, key, room, text and ordered targets returns the first message without creating a duplicate. If the draft is discarded instead, the Client can incorrectly report that the message was never delivered.
+The effect and receipt commit together. The Server checks identity and generation, then returns an authorized matching receipt before testing a new command's Board precondition. In one generation Board versions only increase. Even an old request still in transit cannot commit against a superseded version. Receipts must survive restart and remain available for the lifetime of that generation and actor. Retirement ends the actor and restore changes generation. Any age or count expiry would invalidate this proof. Disable the inference if receipt retention cannot be guaranteed.
+
+**Conflict without proof.** For all five commands, a receipt with a different fingerprint returns `conflict` without this reason, including after a change in canonical form. A conflict with any other reason or none on the recovery repeat leaves delivery `unknown`. Keep the request and key, leave the slot free and authorize no replacement or failure report. Discarding the draft cannot prove non-delivery.
+
+**Older Server limit.** Until the Server is updated it cannot supply this reason. A matching receipt still confirms the command. Otherwise a conflict during Board recovery leaves the operation unknown under the same rule. The member can continue working in the room.
 
 **Older writers.** In the conditional transition that frees the slot, advance the attempt counter as for other blocks, set `blocked = 1` and leave rejection null. Keep the request and record the distinct recoverable reason in the added details. Older Clients skip the row and retain its key. Only a Client that recognizes this reason can conditionally claim an authorized exact repeat. Preserve the block against legacy writers throughout. Recheck the current row before recording the outcome or transferring the draft, and honor a winning receipt, stop or invalidation. A terminal transition from this reason must check the reason and counter even though the legacy block bit is already set.
 
@@ -119,14 +123,14 @@ Today `rate_limited`, `binding_cooldown`, `wake_in_flight` and `sync_reset_requi
 
 | Server code | First definitive refusal |
 | --- | --- |
-| `conflict` | Report `server_conflict`. Another message may exist. Never claim this text arrived. A local key mismatch leaves the original untouched. |
+| `conflict` outside Board recovery | Report `server_conflict`. Another message may exist. Never claim this text arrived. A local key mismatch leaves the original untouched. |
 | `server_generation_changed`, `membership_changed`, `member_identity_changed`, `room_archived` | Apply the corresponding invalidation below. |
 | `forbidden`, `not_found`, `unauthorized` (also surfaced as `not_registered`) | End the captured request. Never move it to another identity. |
 | `invalid_mention`, `invalid_request`, `invitation_token_retired` | End this operation. Include the retired invitation token code in the Client rejection classifier. |
 
 Other native errors outside today's room-command route are `member_retired`, `binding_changed`, `binding_displaced`, `binding_in_use`, `binding_pinned`, `binding_unbound`, `session_expired`, `session_revoked`, `private_transport_unavailable`, `invalid_peer` and `room_has_live_children`.
 
-On first definitive refusal the queue records `refused` and erases the text in the same write, including a worker answer or conflict. On a repeat after uncertainty outside the stale Board proof, stop recovery, erase the text and free the slot while keeping `unknown` and the key. Preserve the refusal code unless a more specific reason applies. Never start a replacement automatically.
+On first definitive refusal the queue records `refused` and erases the text in the same write, including a worker answer or conflict. On a repeat after uncertainty, except for the Board recovery conflicts above, stop recovery, erase the text and free the slot while keeping `unknown` and the key. Preserve the refusal code unless a more specific reason applies. Never start a replacement automatically.
 
 Under #1003 the supervisor may retry Board repair at most three times per answer. Recheck authority and the current turn each time. Persist the count across restarts. After the last Board refusal the supervisor uses `withdraw_message` to discard the reviewable draft. The queue never acknowledges a Board on its own.
 
@@ -211,11 +215,13 @@ Steps 1 and 2 refer to the two queue changes. Rows marked #1003 require the work
 | Board changes before dispatch | Zero stale sends, `board_ack_required`, draft kept and slot free. Same key succeeds after review. | 1 |
 | Dispatch wins the stale Board race | Zero stale rejection writes. Delivery remains unknown with text and key retained. The slot admits acknowledgement. | 1 |
 | Each of the five Board commands committed before one or two Board changes | Acknowledgement succeeds. Exact repeat returns the original receipt, zero replacement submissions. | 1 |
-| Each of the five commands never arrived before one or two Board changes | Exact stale repeat after acknowledgement returns conflict. One deliberate fresh submission succeeds. | 1 |
+| Each of the five commands never arrived before one or two Board changes | Exact repeat after acknowledgement returns `conflict` with `stale_board_version`. One deliberate fresh submission succeeds. | 1 |
 | Original message still in flight through acknowledgement | Delayed old request conflicts, one message after resubmission. | 1 |
 | Accepted command, Server restart, Board change and acknowledgement | Original receipt returned in the same generation. Fail if age or volume cleanup can expire a live actor's receipt. | 1 |
 | Older Client opens a recoverable Board row | Zero reconnect or stale claims, key reserved, draft survives, acknowledgement can take the slot. | 1 |
-| Wrong fingerprint or ordinary key conflict | Zero replacements authorized by the conflict. Prior delivery remains unknown. | 1 |
+| Receipt fingerprint changed for each of the five commands | `conflict` without `stale_board_version`, still `unknown`, zero new submissions or failure reports. | 1 |
+| Older Server during Board recovery | A matching receipt confirms. On conflict without the reason, delivery stays unknown, text and key stay, slot free, zero new submissions. | 1 |
+| Other conflict, such as progress on a finished task | No `stale_board_version` reason. No replacement authorized by that conflict. | 1 |
 | Acknowledgement requires a Board read | Read succeeds without a write slot. Acknowledgement can then proceed. | 1 |
 | Required capability disappears | `capability_lost`, zero fallback message sends. | 1 |
 | First Board refusal | Board acknowledgement uses the free slot, one reviewed resubmission. | 1 |
