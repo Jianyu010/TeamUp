@@ -49,6 +49,7 @@ class World:
     def __init__(self, db, client, store, now):
         self.db, self.client, self.store, self.now = db, client, store, now
         self.account = {}
+        self.dms = {}  # the reader's direct conversation with a member, by member
 
     def login(self, name):
         response = self.client.post(
@@ -82,19 +83,27 @@ class World:
         return response.json()["member_id"], token
 
     def room(self, account, *members):
+        """A public room, created by its first member; the others join it."""
+        creator = members[0][1]
         response = self.client.post(
             "/v1/rooms",
-            headers=bearer(self.account[account]),
+            headers=bearer(creator),
             json={"name": "Marks", "visibility": "public", "rules": "test"},
         )
         assert response.status_code in (200, 201), response.text
         room = response.json()["room_id"]
-        for member, token in members:
-            joined = self.client.post(
-                f"/v1/rooms/{room}/members", headers=bearer(token), json={}
-            )
+        for member, token in members[1:]:
+            joined = self.client.post(f"/v1/rooms/{room}/join", headers=bearer(token), json={})
             assert joined.status_code in (200, 201, 409), joined.text
+        for member, token in members:
+            self.ack(token, room)
         return room
+
+    def ack(self, token, room):
+        """Confirm the room's board for a member, as a send requires."""
+        board = self.client.get(f"/v1/rooms/{room}/board", headers=bearer(token)).json()
+        confirmed = self.client.post(f"/v1/rooms/{room}/board/ack", headers=bearer(token), json={"version": board["version"]})
+        assert confirmed.status_code in (200, 201, 409), confirmed.text
 
     def send(self, token, room, text, key, *, mark=None, mention=None):
         body = {"client_message_id": key, "text": text}
@@ -109,12 +118,12 @@ class World:
     def send_dm(self, token, to, text, key, *, mark=None):
         dm = self.client.post("/v1/dms", headers=bearer(token), json={"member_id": to})
         assert dm.status_code in (200, 201), dm.text
+        dm_id = dm.json()["dm_id"]
+        self.dms[(token, to)] = dm_id
         body = {"client_message_id": key, "text": text}
         if mark is not None:
             body[MARK_FIELD] = mark
-        return self.client.post(
-            f"/v1/dms/{dm.json()['dm_id']}/messages", headers=bearer(token), json=body
-        )
+        return self.client.post(f"/v1/dms/{dm_id}/messages", headers=bearer(token), json=body)
 
     def history(self, token, room):
         response = self.client.get(f"/v1/rooms/{room}/messages", headers=bearer(token))
@@ -122,11 +131,12 @@ class World:
         return {row["client_message_id"]: row for row in response.json()["messages"]}
 
     def dm_history(self, token, to):
-        dms = self.client.get("/v1/dms", headers=bearer(token)).json()
-        dm = next(d for d in dms if to in json_members(d))
-        response = self.client.get(
-            f"/v1/dms/{dm['dm_id']}/messages", headers=bearer(token)
-        )
+        dm_id = self.dms.get((token, to))
+        if dm_id is None:
+            opened = self.client.post("/v1/dms", headers=bearer(token), json={"member_id": to})
+            assert opened.status_code in (200, 201), opened.text
+            dm_id = self.dms[(token, to)] = opened.json()["dm_id"]
+        response = self.client.get(f"/v1/dms/{dm_id}/messages", headers=bearer(token))
         assert response.status_code == 200, response.text
         return {row["client_message_id"]: row for row in response.json()["messages"]}
 
@@ -134,10 +144,6 @@ class World:
         response = self.client.get("/v1/inbox", headers=bearer(token))
         assert response.status_code == 200, response.text
         return response.json()["events"]
-
-
-def json_members(dm):
-    return dm.get("members") or dm.get("member_ids") or []
 
 
 @pytest.fixture
@@ -193,10 +199,9 @@ def test_the_mark_alone_does_not_count_for_an_unknown_member_or_another_account(
         marked_world(world)
     )
     _unknown, unknown_token = world.member("alice", "unknown")
-    joined = world.client.post(
-        f"/v1/rooms/{room}/members", headers=bearer(unknown_token), json={}
-    )
+    joined = world.client.post(f"/v1/rooms/{room}/join", headers=bearer(unknown_token), json={})
     assert joined.status_code in (200, 201, 409)
+    world.ack(unknown_token, room)
     world.send(unknown_token, room, "unknown with mark", "u", mark=True, mention=reader)
     world.send(
         other_token, room, "other account with mark", "o", mark=True, mention=reader
@@ -315,7 +320,7 @@ def test_the_stored_result_is_the_same_in_events_history_and_direct_messages(wor
     world.send_dm(sender_token, reader, "direct", "direct", mark=True)
     world.send_dm(sender_token, reader, "direct plain", "direct-plain")
     events = [
-        e for e in world.inbox(reader_token) if e.get("kind") in ("mention", "dm")
+        e for e in world.inbox(reader_token) if e.get("kind") in ("mention", "dm") and e.get("message_id")
     ]
     {e["message_id"]: e for e in events}
     history = world.history(reader_token, room)
@@ -375,20 +380,15 @@ def test_marks_disappear_with_their_messages_on_retention_and_come_back_with_a_r
     assert marks_in(world.db) == 1
 
 
-def test_a_deleted_room_deletes_its_marks(world):
-    reader, _reader_token, _sender, sender_token, _other, _other_token, room = (
-        marked_world(world)
-    )
+def test_an_archived_room_loses_its_marks_with_its_messages(world):
+    reader, reader_token, _sender, sender_token, _other, _other_token, room = marked_world(world)
     world.send(sender_token, room, "gone", "gone", mark=True, mention=reader)
     assert marks_in(world.db) == 1
-    response = world.client.delete(
-        f"/v1/rooms/{room}", headers=bearer(world.account["alice"])
-    )
-    assert response.status_code in (200, 204, 404), response.text
-    world.store.delete_room(world.account["alice"], room) if hasattr(
-        world.store, "delete_room"
-    ) else None
-    assert marks_in(world.db) == 0
+    response = world.client.post(f"/v1/rooms/{room}/archive", headers=bearer(reader_token))
+    assert response.status_code in (200, 201, 409), response.text
+    world.now[0] += timedelta(days=400)  # past any retention of an archived room
+    world.store.sweep_private_rooms()
+    assert marks_in(world.db) == 0, "a mark outlived its room"
 
 
 # --- 5. Nobody sees the mark -------------------------------------------------------------------
@@ -451,7 +451,7 @@ def test_a_pinned_binding_connected_to_a_normal_member_is_refused_with_its_own_e
         },
     )
     assert (
-        response.status_code == 409 and response.json()["code"] == "binding_pinned"
+        response.status_code == 409 and response.json()["error"]["code"] == "binding_pinned"
     ), response.text
 
 
@@ -470,7 +470,7 @@ def test_a_member_with_a_pinned_binding_cannot_be_recorded_normal(world):
         },
     )
     assert (
-        response.status_code == 409 and response.json()["code"] == "binding_pinned"
+        response.status_code == 409 and response.json()["error"]["code"] == "binding_pinned"
     ), response.text
 
 
