@@ -45,7 +45,7 @@ def row(store):
 
     retry_key, _intent = send_identity()
     columns = {r[1] for r in store._db.execute("PRAGMA table_info(room_commands)")}
-    extra = [name for name in ("state", "reason") if name in columns]
+    extra = [name for name in ("state", "reason", "rejection") if name in columns]
     found = store._db.execute(
         f"SELECT operation_id, request, attempts, blocked, receipt{''.join(', ' + name for name in extra)} FROM room_commands WHERE retry_key = ?",
         (retry_key,),
@@ -54,7 +54,7 @@ def row(store):
         return None
     operation_id, request, attempts, blocked, receipt, *more = found
     values = dict(zip(extra, more))
-    state, reason = values.get("state"), values.get("reason")
+    state, reason, rejection = values.get("state"), values.get("reason"), values.get("rejection")
     return SimpleNamespace(
         operation_id=operation_id,
         request=json.loads(request) if request is not None else None,
@@ -63,6 +63,7 @@ def row(store):
         receipt=json.loads(receipt) if receipt is not None else None,
         state=state,
         reason=reason,
+        rejection=rejection,
     )
 
 
@@ -595,8 +596,14 @@ def test_without_the_reason_a_conflict_on_the_repeat_stays_unknown(tmp_path):
                 await send(client)
             assert heard.value.code == "command_outcome_unknown", heard.value.code
             command = row(store)
-            assert state_of(command) == "unknown" and not command.blocked
+            # The Board answer freed the slot for the acknowledgement: the row is blocked for
+            # replay, carries the recoverable reason, keeps text and key, and has no rejection.
+            assert state_of(command) == "unknown"
+            assert reason_of(command) == "board_changed"
+            assert command.blocked and command.request is not None
             assert text_of(command) == PARAMS["text"], "the text was not kept"
+            acked = await client.execute(Binding(), "ack_board", {"room_id": ROOM, "version": server.version})
+            assert acked, "the freed slot did not admit the acknowledgement"
             await client.retry_pending(Binding())
             assert posts(server) == 2, "something was submitted without proof"
 
@@ -692,8 +699,12 @@ def test_after_an_uncertain_send_a_board_answer_keeps_the_text_and_frees_the_slo
                 await send(client)
             assert heard.value.code == "command_outcome_unknown", heard.value.code
             command = row(store)
-            assert state_of(command) == "unknown" and not command.blocked
+            assert state_of(command) == "unknown"
+            assert reason_of(command) == "board_changed"
+            assert command.blocked and command.request is not None
             assert text_of(command) == PARAMS["text"], "a Board answer erased the text"
+            acked = await client.execute(Binding(), "ack_board", {"room_id": ROOM, "version": server.version})
+            assert acked, "the Board answer did not free the slot for the acknowledgement"
 
 
 
