@@ -323,7 +323,7 @@ def test_restart_retries_interruption_when_server_returns(lab):
     ) as server:
         wait_for_start(lambda: tcp_is_ready(lab.port), server)
         wait_until(lambda: '"ready"' in (lab.root / "offline.log").read_text())
-        wait_until(lambda: messages(lab), 8)
+        wait_until(lambda: messages(lab), 40)  # the supervisor retries after 30 seconds
         result, = messages(lab)
         assert result["client_message_id"] == f"worker-{task['task_id']}"
         assert "was interrupted" in result["text"]
@@ -475,7 +475,7 @@ def test_no_cli_before_identity_commit(lab, case):
         assert turns(home) == 0
 
 
-@pytest.mark.parametrize("case", ["starting", "old_policy", "reused_pid"])
+@pytest.mark.parametrize("case", ["starting", "old_policy", "reused_pid", "nonleader"])
 def test_restart_stops_only_proven_groups(lab, case):
     home = lab.root / "dsh"
     (home / "hold").write_text("2")
@@ -512,6 +512,14 @@ def test_restart_stops_only_proven_groups(lab, case):
         with journal(lab) as db:
             if case == "old_policy":
                 db.execute("UPDATE launches SET grant_id='old-policy' WHERE task=?", (task["task_id"],))
+            if case == "nonleader":
+                from teamup_harnesses.keeper import start_time
+
+                child, pgid, _ = json.loads((home / "child").read_text())
+                birth = start_time(child)
+                assert birth and child != pgid and os.getpgid(child) == pgid
+                db.execute("UPDATE launches SET pid=?, pgid=?, started=? WHERE task=?",
+                           (child, pgid, birth, task["task_id"]))
             if case == "reused_pid":
                 assert other.poll() is None
                 db.execute("UPDATE launches SET pid=?, pgid=? WHERE task=?",
@@ -519,7 +527,7 @@ def test_restart_stops_only_proven_groups(lab, case):
         with client(lab, "recovery"):
             assert other.poll() is None, "stopped a different process with a reused number"
             assert turns(home) == 2
-            if case == "reused_pid":
+            if case in ("reused_pid", "nonleader"):
                 assert alive(home / "cli") and alive(home / "child")
                 log = (lab.root / "recovery.log").read_text()
                 assert str(other.pid) not in log and str(lab.root) not in log
@@ -567,3 +575,86 @@ def test_workspace_modules_are_ignored_and_cli_receives_native_context(lab):
         message, = messages(lab)
         assert message["client_message_id"] == f"worker-{task['task_id']}"
         assert "FIRST" in message["text"] and turns(home) == 2
+
+
+# The process limit applies only inside this temporary Python process. The
+# stand-in records its own start, excluding output drain and shutdown time.
+_NATIVE_PROBE = r"""
+import asyncio, os, resource, sys, time
+from pathlib import Path
+from teamup_harnesses import workers
+
+mode = sys.argv[1]
+home = Path.cwd()
+if mode == "high_limit":
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    limit = 1048576 if hard == resource.RLIM_INFINITY else min(hard, 1048576)
+    if soft < limit:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (limit, hard))
+    assert os.sysconf("SC_OPEN_MAX") >= limit
+
+cli = '''
+import os, signal, sys, time
+from pathlib import Path
+Path("started").write_text(str(time.monotonic()))
+mode = sys.stdin.read()
+if mode == "pause":
+    parent = os.getpid()
+    if os.fork() == 0:
+        time.sleep(.4)
+        if os.getppid() == parent:
+            os.kill(parent, signal.SIGCONT)
+        os._exit(0)
+    os.kill(parent, signal.SIGSTOP)
+    os.wait()
+    Path("continued").touch()
+print('{"type":"session","sessionId":"original"}')
+print('{"type":"final","text":"answer"}')
+'''
+workers._command = lambda *_: [sys.executable, "-c", cli]
+begin = time.monotonic()
+records = []
+
+async def run():
+    if mode == "missing_start":
+        # Run the production keeper with only its OS start-time lookup unavailable.
+        loop = asyncio.get_running_loop()
+        spawn = loop.subprocess_exec
+        async def launch(factory, program, *args, **kwargs):
+            index = args.index("teamup_harnesses.keeper")
+            assert args[index - 1] == "-m"
+            script = ("from pathlib import Path; from teamup_harnesses import keeper; "
+                      f"keeper.start_time = lambda pid: Path({str(home / 'lookup')!r}).touch(); "
+                      "keeper.main()")
+            return await spawn(factory, program, *args[:index-1], "-c", script, *args[index+1:], **kwargs)
+        loop.subprocess_exec = launch
+    return await workers.run_turn(
+        "dsh", Path(sys.executable), home, home, mode, "original",
+        record=lambda *identity: records.append(identity) is None,
+    )
+
+try:
+    answer = asyncio.run(run())
+except (ValueError, OSError):
+    if mode != "missing_start":
+        raise
+    assert (home / "lookup").exists(), "the keeper never attempted the start-time lookup"
+    assert not records and not (home / "started").exists()
+    sys.exit(0)
+assert mode != "missing_start", "started the CLI without a start time"
+assert answer == ("original", "answer")
+if mode == "pause":
+    assert (home / "continued").exists()
+else:
+    elapsed = float((home / "started").read_text()) - begin
+    assert 0 <= elapsed <= 2, elapsed
+"""
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX worker supervisor")
+@pytest.mark.parametrize("mode", ["pause", "high_limit", "missing_start"])
+def test_native_turn_start_and_pause(tmp_path, mode):
+    subprocess.run(
+        [sys.executable, "-c", _NATIVE_PROBE, mode], cwd=tmp_path, timeout=20, check=True,
+        env=minimal_env({"PYTHONPATH": CLIENT_PYTHONPATH}, home=tmp_path),
+    )
