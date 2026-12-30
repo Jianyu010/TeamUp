@@ -1426,6 +1426,10 @@ BRANCH_SUCCESS = (
 )
 AUTO_PENDING = "automatic route: "
 OVERRIDE_SUCCESS = f"tier 1 passed; AI review overridden by a maintainer (`{LABEL}`)"
+OVERRIDE_BRANCH_SUCCESS = (
+    f"tier 1 passed; `{LABEL}` by a maintainer, no AI review on this target: "
+    "an independent review in the Lab is still required"
+)
 OVERRIDE_PENDING = f"`{LABEL}`: "
 BASE_CHANGED = "the PR's base changed; push to run tier 1 again"
 # The sweep's job has 5 minutes and its script fetch may take 2: no PR is started after
@@ -1474,7 +1478,8 @@ def sweep(
                 if tier1_workflow_failed(gh, sha):
                     continue
             elif ready or not (
-                description in (AUTO_SUCCESS, FORK_SUCCESS, BRANCH_SUCCESS)
+                description
+                in (AUTO_SUCCESS, FORK_SUCCESS, BRANCH_SUCCESS, OVERRIDE_BRANCH_SUCCESS)
                 or description.startswith(AUTO_PENDING)
             ):
                 continue
@@ -1602,8 +1607,8 @@ def override(
         description = f"{OVERRIDE_PENDING}{problems[0]}"
         if gh.gate_description(sha) != description[:140]:
             gh.status(sha, "pending", description, run_url)
-    elif gh.gate_description(sha) != OVERRIDE_SUCCESS:
-        gh.status(sha, "success", OVERRIDE_SUCCESS, run_url)
+    elif gh.gate_description(sha) != (success := OVERRIDE_SUCCESS if review_target(pull) else OVERRIDE_BRANCH_SUCCESS):
+        gh.status(sha, "success", success, run_url)
     layer1(gh, pull, run_url, ready=not problems)
     return problems
 
@@ -1661,7 +1666,8 @@ def guard(gh: GitHub, event: dict[str, Any], required: list[str], run_url: str) 
         # blocks the merge and stays.
         if (
             "base" in (event.get("changes") or {})
-            and gh.gate_description(sha) in (AUTO_SUCCESS, FORK_SUCCESS, BRANCH_SUCCESS)
+            and gh.gate_description(sha)
+            in (AUTO_SUCCESS, FORK_SUCCESS, BRANCH_SUCCESS, OVERRIDE_BRANCH_SUCCESS)
         ):
             gh.status(sha, "pending", f"{AUTO_PENDING}{BASE_CHANGED}", run_url)
             # revoke may have failed the gate between the read and this write; a failed tier-1
