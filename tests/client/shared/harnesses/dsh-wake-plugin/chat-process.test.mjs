@@ -551,6 +551,39 @@ for (const setting of ['startLimitMs', 'callLimitMs', 'maxFailedStarts']) {
   });
 }
 
+for (const guard of ['missing', 'throws']) {
+  test(`a DSH whose tool guard ${guard === 'missing' ? 'is missing' : 'throws'}: the route stays off and the log says why once`, LONG, async (t) => {
+    const script = scripted('guard');
+    const shared = scripted('guard-shared');
+    const host = await start(t, { guard, plugin: perChatRow(script), shared: { teamup: sharedEntry(shared) } });
+    const { version } = JSON.parse(readFileSync(join(root, 'profile/dsh/node_modules/@deepseek-ai/dsh-tools/package.json'), 'utf8'));
+    await host.chat(A);
+    await host.chat(B);
+    const told = await settledLog(host, /teamup.*guard/i, 'the reason');
+    assert.ok(told.includes(version), `the log names DSH ${version}: ${told}`);
+    await delay(1000);
+    for (const chat of [A, B]) assert.deepEqual(host.ownTools(chat), {});
+    assert.deepEqual(script.events('start'), []);
+    assert.equal(host.logs.filter((line) => /teamup.*guard/i.test(line)).length, 1, host.logs.join('\n'));
+    assert.ok(!host.logs.join('\n').includes(KEY));
+    assert.ok(existsSync(host.statePath), 'the wake bridge does not depend on the guard');
+  });
+}
+
+test('a DSH without a session controller: every chat still has its own process and the shared entry is refused', LONG, async (t) => {
+  const script = scripted('no-controller');
+  const shared = scripted('no-controller-shared');
+  const host = await start(t, { controller: false, plugin: perChatRow(script), shared: { teamup: sharedEntry(shared) } });
+  for (const chat of [A, B]) {
+    await host.chat(chat);
+    await host.ready(chat);
+    assert.equal(value(await host.call(chat, 'teamup_register')).chat, chat);
+  }
+  refused(await host.callNamed(null, sharedName('teamup_register')));
+  assert.deepEqual(shared.events('call'), []);
+  assert.ok(!existsSync(host.statePath), 'there is nothing for a wake bridge to prompt');
+});
+
 async function wake(host, path, body) {
   const { url, token } = JSON.parse(await until(() => existsSync(host.statePath) && readFileSync(host.statePath, 'utf8'), 'the wake bridge'));
   const response = await fetch(new URL(path, url), {

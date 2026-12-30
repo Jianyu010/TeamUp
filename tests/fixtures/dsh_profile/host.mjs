@@ -48,15 +48,22 @@ function line(value) {
  * `sessions` is the directory of the stored chats. `patch` is the text of the plugin's own
  * cordis.patch.yml. `plugin` is the config of the plugin's row, or false for a profile without the
  * plugin. `shared` maps a server name to the config of a shared MCP entry. `tracked` gives DSH the
- * queue interface of its current versions.
+ * queue interface of its current versions; `controller: false` is a DSH without the session
+ * controller. `guard` is 'works', or 'missing' or 'throws' for a DSH whose tool guard does not.
  */
-export async function openHost({ sessions, patch, plugin = {}, shared = {}, tracked = false }) {
+export async function openHost({ sessions, patch, plugin = {}, shared = {}, tracked = false, controller = true, guard = 'works' }) {
   const ctx = new Context();
   const logs = [];
   ctx.logger.exporter({ export: ({ type, name, args }) => logs.push(`${type} ${name}: ${args.map(line).join(' ')}`) });
+  const Tools = guard === 'works' ? ToolRuntime : class extends ToolRuntime {};
+  if (guard !== 'works') {
+    Object.defineProperty(Tools.prototype, 'guard', {
+      value: guard === 'missing' ? undefined : () => { throw new Error('this guard does not install'); },
+    });
+  }
   for (const service of [
     LlmRuntime, SessionStore, MemorySessionDataService, SessionProjectionRegistry, SystemPrompt,
-    ToolRuntime, NativeToolRegistry, AgentRegistry, AgentLoop,
+    Tools, NativeToolRegistry, AgentRegistry, AgentLoop,
   ]) await ctx.plugin(service, {});
 
   const open = new Map();
@@ -93,7 +100,7 @@ export async function openHost({ sessions, patch, plugin = {}, shared = {}, trac
   };
   ctx.tools.register(ordinary);
 
-  const controller = {
+  const sessionController = {
     async prompt({ sessionId, requestId, content, mode }) {
       if (!ctx.agents.get(sessionId)) {
         if (!existsSync(stored(sessionId))) {
@@ -108,9 +115,9 @@ export async function openHost({ sessions, patch, plugin = {}, shared = {}, trac
   if (tracked) {
     // What the wake bridge asks of a DSH that can say what became of a prompt. Here a prompt is
     // taken from the queue at once and becomes a finished turn in the chat's own log.
-    const { prompt } = controller;
+    const { prompt } = sessionController;
     const eventsOf = (id) => ctx.agents.get(id)?.session.snapshotEvents() ?? JSON.parse(readFileSync(stored(id), 'utf8')).events;
-    Object.assign(controller, {
+    Object.assign(sessionController, {
       async prompt(request) {
         const reply = await prompt(request);
         const { session } = agentOf(request.sessionId);
@@ -138,7 +145,7 @@ export async function openHost({ sessions, patch, plugin = {}, shared = {}, trac
       },
     });
   }
-  ctx.provide('sessionController', controller);
+  if (controller) ctx.provide('sessionController', sessionController);
 
   // The profile file: the shared entries first, then the plugin through its bundle's own patch and
   // the row settings a user writes.
