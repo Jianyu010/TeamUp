@@ -258,17 +258,17 @@ def test_the_windows_steps_use_the_shared_options_and_fit_the_job_limit():
     workflow = (ROOT / ".github/workflows/pr.yml").read_text(encoding="utf-8")
     options = " ".join(windows_pytest.PYTEST_OPTIONS[:-2])
     windows = workflow.split("# Native Windows layer 3", 1)[1].split("windows-javascript:", 1)[0]
-    assert windows.count(f"python -m pytest {options}") == 11
-    assert windows.count("-p no:cacheprovider") == 11
+    assert windows.count(f"python -m pytest {options}") == 9
+    assert windows.count("-p no:cacheprovider") == 9
     # The plugin reads the listed exclusions; the step that runs them must not load it.
-    assert windows.count("-p scripts.ci.windows_pytest --outcomes-file=results/") == 11
-    assert windows.count("-p scripts.ci.windows_pytest") == 11
-    assert windows.count("windows_pytest run-excluded") == 11
+    assert windows.count("-p scripts.ci.windows_pytest --outcomes-file=results/") == 9
+    assert windows.count("-p scripts.ci.windows_pytest") == 9
+    assert windows.count("windows_pytest run-excluded") == 9
     assert "continue-on-error" not in windows  # it would hide a crash of the step (#848)
     # main step 20 + excluded step 5 + setup fit inside #599's 30-minute pull request limit.
-    assert windows.count("    timeout-minutes: 30\n") == 11
-    assert windows.count("        timeout-minutes: 20\n") == 11
-    assert windows.count("        timeout-minutes: 5\n") == 11
+    assert windows.count("    timeout-minutes: 30\n") == 9
+    assert windows.count("        timeout-minutes: 20\n") == 9
+    assert windows.count("        timeout-minutes: 5\n") == 9
 
 
 def _windows_process_substitutions(workflow: str) -> list[str]:
@@ -818,7 +818,7 @@ def test_every_windows_pytest_job_keeps_its_files_on_the_faster_drive():
     workflow = (ROOT / ".github/workflows/pr.yml").read_text(encoding="utf-8")
     jobs = re.split(r"\n  (?=[\w-]+:\n)", workflow)[1:]
     tested = [job for job in jobs if job.startswith("windows-") and "python -m pytest" in job]
-    assert len(tested) == 11
+    assert len(tested) == 9
     for job in tested:
         drive = job.index("python -m scripts.ci.windows_pytest use-fast-drive")
         assert job.index("uv sync") < drive < job.index("python -m pytest"), job[:40]
@@ -903,7 +903,7 @@ def test_windows_checks_cannot_fail_the_ci_run_until_they_are_required():
         name = re.search(r"^    name: (.+)$", job, re.MULTILINE)
         if name and "Windows" in name.group(1):
             windows[name.group(1).strip()] = "\n    continue-on-error: true" in job
-    assert len(windows) == 13
+    assert len(windows) == 11
     for name, informational in windows.items():
         assert informational is (name not in required), name
 

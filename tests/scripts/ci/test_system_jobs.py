@@ -94,10 +94,12 @@ def _expanded(paths: list[str]) -> list[str]:
     ]
 
 
-@pytest.mark.parametrize("platform", PLATFORMS)
-def test_the_cross_component_tests_run_in_several_jobs_at_once(platform):
+@pytest.mark.parametrize("platform, parts", [("linux", 3), ("windows", 1)])
+def test_the_cross_component_tests_run_in_the_jobs_the_platform_has(platform, parts):
+    """Linux splits the cross-component tests into three parts that run at once; Windows keeps
+    its one job, as decided for #992."""
     jobs, cross = _jobs(), _cross(platform)
-    assert len(cross) > 1, f"all cross-component tests of {platform} run one after the other"
+    assert len(cross) == parts, (platform, cross)
     for name in cross:
         assert not set(_needs(jobs[name])) & set(cross), f"{name} waits for another part"
 
@@ -110,13 +112,22 @@ def test_every_system_test_file_is_in_exactly_one_job(platform):
         assert len([name for name, run in parts.items() if run.covers(file)]) == 1, file
 
 
-def test_both_platforms_split_the_files_alike():
+def test_both_platforms_run_the_same_files_in_the_same_jobs_except_the_cross_parts():
+    """Every job but the cross-component ones covers the same files on both platforms; the
+    cross-component tests cover the same files too, split in three on Linux and whole on
+    Windows."""
     split = [
         {name.removeprefix(platform): {file for file in _existing() if run.covers(file)}
          for name, run in _parts(platform).items()}
         for platform in PLATFORMS
     ]
-    assert split[0] == split[1]
+    linux, windows = split
+    cross_linux = set().union(*(files for name, files in linux.items() if name.startswith("-st-cross")))
+    cross_windows = windows.pop("-st-cross")
+    for name in [n for n in linux if n.startswith("-st-cross")]:
+        del linux[name]
+    assert linux == windows
+    assert cross_linux == cross_windows
 
 
 def test_pytest_itself_collects_every_system_test_in_exactly_one_job():
