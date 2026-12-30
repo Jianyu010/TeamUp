@@ -358,6 +358,9 @@ and leaves a redacted line on stderr.
 - A Client and its keeper that are killed at the same moment after "go" leave
   the group running until a Client starts again, which then has a record to
   check. The 2 seconds do not hold there.
+- If the CLI itself has also ended by then, its remaining children can no longer
+  be proved to belong to the turn, and they are left running. A redacted line on
+  stderr says so.
 - The lead learns nothing until a Client of the installation starts again.
 - Windows has no worker supervisor.
 
