@@ -1582,7 +1582,11 @@ def fork_merge_problem(gh, pull, required):
 
 
 def ready_is_stale(events: list[dict[str, Any]]) -> bool:
-    """Whether ``ready`` was added before the PR's target last changed."""
+    """Whether ``ready`` does not clearly follow the PR's last change of target.
+
+    GitHub stamps events in whole seconds, so a label added in the same second as the change is
+    ambiguous and counts as stale.
+    """
     added = [
         e
         for e in events
@@ -1593,7 +1597,7 @@ def ready_is_stale(events: list[dict[str, Any]]) -> bool:
         for e in events
         if e.get("event") == "base_ref_changed"
     ]
-    return bool(added and changed) and str(added[-1].get("created_at") or "") < max(changed)
+    return bool(added and changed) and str(added[-1].get("created_at") or "") <= max(changed)
 
 
 def override(
