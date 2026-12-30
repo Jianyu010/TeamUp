@@ -73,6 +73,10 @@ class Relay:
         self.streams = set()
         self.drop = None  # Reads that get no answer.
         self.refuse_once = None  # The next such read is refused.
+        self.swallow = None  # The next request with this in it gets lost, and nobody hears of it.
+        self.swallowed = threading.Event()
+        self.spoil = None  # The next task that is read like this comes back without its title.
+        self.spoiled = None  # The first line of that request.
         self.reads, self.dropped = [], 0  # The first line of each request that went through.
         self.notices = 0  # How often a Client tried to send one.
         self.up()
@@ -149,6 +153,10 @@ class Relay:
             state["lost"] = self.lose == "answer"
         if _STREAM.search(data):
             self.streams.add(pair)
+        if self.swallow and self.swallow.search(data):
+            self.swallow = None
+            self.swallowed.set()
+            return True
         if self.drop and self.drop.search(data):
             self.dropped += 1
             return False
@@ -159,6 +167,8 @@ class Relay:
             pair[0].sendall(b"HTTP/1.1 403 Forbidden\r\ncontent-type: application/json\r\n"
                             b"connection: close\r\ncontent-length: %d\r\n\r\n%s" % (len(body), body))
             return False
+        if self.spoil and self.spoil.search(data):
+            state["spoil"], self.spoil, self.spoiled = True, None, self.reads[-1]
         if self.leave_after and self.leave_after.search(data):
             state["last"], self.leave_after = True, None
         target.sendall(data)
@@ -178,6 +188,10 @@ class Relay:
                     break
                 target.sendall(more)
             return False
+        if state.get("spoil") and (title := re.search(rb'"title": ?"[^"]*"', data)):
+            state["spoil"] = False
+            # The same length, so that the header still fits.
+            data = data.replace(title[0], b'"title":null'.ljust(len(title[0])), 1)
         target.sendall(data)
         return True
 
@@ -539,7 +553,7 @@ def assert_next_answer(lab, task):  # noqa: F811
     """The task is free again: a new question gets its answer."""
     wait_until(lambda: launched(lab, task)["pid"] is None)
     assert "running" not in marks(lab, task).values()
-    following = ask(lab, task, "two")
+    following = ask(lab, task, f"two-{task['task_number']}")
     wait_until(lambda: marks(lab, task)[following] in ("sent", "blocked"))
     assert "SECOND" in sent(lab, task).get(f"wake-{following}", {"text": "no answer"})["text"]
 
@@ -661,6 +675,66 @@ def test_a_notice_whose_result_cannot_be_read_counts_as_sent(lab, relay):  # noq
         assert_next_answer(lab, task)
         assert notices(lab, task) == [key] and relay.notices == 1
         assert_nothing_ran_again(lab, "after", {dsh: 4})
+
+
+# --- One interrupted task must not harm another ---------------------------------------------------
+
+
+@pytest.mark.parametrize("turn", ["first", "later"])
+def test_a_client_killed_while_it_sends_an_answer_claims_nothing(lab, two, relay, turn):  # noqa: F811
+    """The answer never arrives, and the Client can't know that. It sends nothing in its place."""
+    dsh, codex = lab.root / "dsh", lab.root / "codex"
+    with client(lab, "before") as proc:
+        other = answered(lab, codex, "codex")
+        waiting_event = interrupted_answer(lab, codex, other, "other")
+        text = rb'"text": ?"#\d+ '
+        if turn == "first":
+            (dsh / "hold").write_text("0")
+            relay.swallow = re.compile(text + b"FIRST")
+            task = lab.create("dsh")
+            key = f"worker-{task['task_id']}"
+        else:
+            task = answered(lab, dsh, "dsh")
+            relay.swallow = re.compile(text + b"SECOND")
+            key = f"wake-{ask(lab, task, 'one')}"
+        assert relay.swallowed.wait(15), "the answer was never sent"
+        ran = turns(dsh)
+        kill_client(proc, [dsh, codex])
+    with client(lab, "after", impatient=True):
+        wait_until(lambda: notices(lab, other) == [f"wake-{waiting_event}"])
+        wait_until(lambda: launched(lab, task)["pid"] is None)
+        assert "running" not in marks(lab, task).values()
+        time.sleep(2.5)  # Nothing more comes, neither a message nor a line.
+        assert key not in sent(lab, task) and notices(lab, task) == []
+        assert relay.notices == 1
+        lines = [row[0] for row in said(lab, "after")
+                 if row[1] == task["task_number"] and row[0].startswith("interrupted")]
+        assert lines == ["interrupted_conflict"]
+        assert_redacted(lab, "after")
+        assert_nothing_ran_again(lab, "after", {dsh: ran, codex: 3})
+
+
+def test_an_unexpected_error_with_one_task_does_not_stop_the_others(lab, two, relay):  # noqa: F811
+    dsh, codex = lab.root / "dsh", lab.root / "codex"
+    with client(lab, "before") as proc:
+        tasks = {dsh: answered(lab, dsh, "dsh"), codex: answered(lab, codex, "codex")}
+        events = {home: interrupted_answer(lab, home, task, f"one-{home.name}") for home, task in tasks.items()}
+        kill_client(proc, [dsh, codex])
+    reads = {home: task_read(task) for home, task in tasks.items()}
+    relay.spoil = re.compile(b"|".join(pattern.pattern for pattern in reads.values()))
+    with client(lab, "after", impatient=True):
+        wait_until(lambda: relay.spoiled)
+        (first,) = [home for home, pattern in reads.items() if pattern.match(relay.spoiled + b" ")]
+        (second,) = set(tasks) - {first}
+        wait_until(lambda: notices(lab, tasks[second]) == [f"wake-{events[second]}"])
+        assert_next_answer(lab, tasks[first])
+        assert_next_answer(lab, tasks[second])
+        assert notices(lab, tasks[first]) == [] and relay.notices == 1
+        lines = [row for row in said(lab, "after")
+                 if row[1] == tasks[first]["task_number"] and row[0].startswith("interrupted")]
+        assert [line[0] for line in lines] == ["interrupted_error"], lines
+        assert_redacted(lab, "after")
+        assert_nothing_ran_again(lab, "after", {dsh: 4, codex: 4})
 
 
 def room(lab):  # noqa: F811
