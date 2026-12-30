@@ -295,9 +295,13 @@ class Supervisor:
                 except ClientError as exc:
                     if sending and exc.code == "conflict":
                         pass  # the Server already has a message under this key
-                    elif exc.code == "unavailable" or (sending and exc.code in ("not_sent", "outcome_unknown")):
-                        # Identical sends return the stored receipt, even if
-                        # the first response was lost. Never repeat the turn.
+                    elif exc.code == "unavailable" or (sending and exc.code in {
+                        "not_sent", "outcome_unknown",
+                        "command_not_sent", "command_outcome_unknown", "command_pending",
+                    }):
+                        # The durable room queue reports command_* errors.
+                        # Revalidate and retry only this notice with its original
+                        # key so later replies cannot overtake an unresolved send.
                         _log("interrupted_retry", number, exc)
                         retry.append(row)
                         continue
