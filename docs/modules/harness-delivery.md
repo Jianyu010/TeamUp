@@ -275,65 +275,97 @@ turn and after its process exited. Neither that observation, a later completed
 turn, an empty queue, a timer nor a restart proves the turn ended. Automatic
 release would require a reliable signal and a separate contract.
 
-**Review the batch.** With the Client option enabled (off by default), only
-the authenticated human owner can use **Release chat without resending** in
-local Workspace. Limit this action to a blocked tracked Codex room mention
-batch under the current binding. Never expose it to an Agent, MCP or a
-Driver. Never resume, interrupt or submit work to probe the thread.
+**Review the batch.** With the Client option enabled (off by default), only the
+authenticated human owner can use **Release chat without resending** in local
+Workspace. Limit this action to a blocked tracked Codex room mention batch under
+the current binding. A single tracked room mention counts as a batch of one for
+this procedure. Never expose release to an Agent, MCP or a Driver. Never resume,
+interrupt or submit work to probe the thread.
 
-Show the chat and all mentions that might have been in the old input. Take
-the union of the batch's confirmed, earlier and possibly written candidate
-manifests if the exact revision is uncertain. Refuse release if the set
-cannot be bounded. Verify readability and query each event's existing
-`GET /inbox/{event_id}/completion` as the bound member. Show room message
-links, distinguish handled events and list every outstanding mention
-individually. Missing access or an unknown receipt blocks release. Keep
-later mentions outside this set pending in their original order.
+**Before moving a member**, warn the owner if the chat has a blocked slot.
+Explain that moving may leave the old chat blocked and offer release first when
+eligible. After a move, Workspace explains that the old chat may stay blocked
+and advises using the current chat and contacting support. This version cannot
+release a previous binding's slot. Even the same member's receipts confer no
+authority to finish an earlier epoch's reservation.
 
-**Confirm responsibility.** Ask the owner to check all copies of the chat
-and confirm no turn is running. If any listed mention is outstanding, also
-require explicit confirmation of “I'll deal with these myself”. Explain
-that this marks those mentions handled for the member on every device,
-without replying or resending them. Their text remains in the room under
-normal retention and access rules. Keep the links available to the owner.
-Cancellation before confirmation changes nothing. The Client relies on
-the owner's judgment about running work.
+Verify these three cases in isolation.
 
-**Complete before releasing.** Bind a fresh, single-use confirmation to
-the owner, member scope, binding epoch, lease, thread, batch number, revision,
-manifests and displayed handling state. Expiry, restart or a changed snapshot
-invalidates it. Under the dispatch lock, check the snapshot, current binding,
-wake permission, sender and room access, and a fresh fully paged empty queue.
-Refuse any active work, outstanding mutation or uncertainty. Recheck authority
-before each write and repeat the checks before releasing, allowing only the
-expected receipt changes. Journal the decision locally before the first write.
-Record time, owner, binding, batch revision, event references and outcomes
-without prompt text or secrets.
+- Move from A to B and back to A. The new epoch cannot release A's old slot.
+- Bind a different member to A. Show only a generic block. Never reveal
+  the former member's details or read or complete their mentions.
+- Move after partial completion. Preserve confirmed receipts, invalidate
+  the open confirmation and leave the old slot fenced. Only unhandled
+  mentions remain eligible for normal successor recovery.
+
+**Check the queue.** If any item remains, Workspace shows that Codex still has
+queued work and disables release. Ask the owner to inspect the original chat in
+Codex. Wait for intended work to finish or manually remove only a queued item
+the owner recognizes and wants to cancel. If unsure, leave it alone and contact
+support. The Client never retracts an item through this action. An unreadable or
+incomplete queue also blocks release. After the queue clears, refresh the
+review. Removal alone proves no handling.
+
+Show the chat and all mentions that might have been in the old input. Take the
+union of the batch's confirmed, earlier and possibly written candidate manifests
+if the exact revision is uncertain. Refuse release if the set cannot be bounded.
+Verify readability and query each event's existing `GET
+/inbox/{event_id}/completion` as the bound member. Show room message links,
+distinguish handled events and list every outstanding mention individually.
+Missing access or an unknown receipt blocks release. Keep later mentions outside
+this set pending in their original order.
+
+**Confirm responsibility.** Ask the owner to check all copies of the chat and
+confirm no turn is running. If any listed mention is outstanding, also require
+explicit confirmation of “I'll deal with these myself”. Explain that this marks
+those mentions handled for the member on every device, without replying or
+resending them. Their text remains in the room under normal retention and access
+rules. Keep the links available to the owner. Cancellation before confirmation
+changes nothing. The Client relies on the owner's judgment about running work.
+
+**Complete before releasing.** Bind a fresh, single-use confirmation to the
+owner, member scope, binding epoch, lease, thread, displayed handling state and
+exact slot (batch number, revision and manifests, or event ID and attempt for a
+single dispatch). Expiry, restart or a changed snapshot invalidates it. Under
+the dispatch lock, check the snapshot, current binding, room access, independent
+authority to complete each mention and a fresh fully paged empty queue. Release
+delivers nothing and remains available when wake permission is withdrawn. It
+neither restores nor bypasses wake permission. Loss of completion authority
+still blocks release. Refuse any active work, outstanding mutation or
+uncertainty. Recheck authority before each write and repeat the checks before
+releasing, allowing only the expected receipt changes. Journal the decision
+locally before the first write. Record time, owner, binding, revision or
+attempt, event references and outcomes without prompt text or secrets.
 
 For each outstanding event use the same bound-member completion path as
-`complete_event_ids` (`POST /inbox/{event_id}/complete`). Validate each
-returned event ID and persist its local handling receipt. Reconcile already
-handled events into the same projection. A failure, lost response or changed
-authority keeps the slot occupied. Earlier completions stand. On retry refresh
-the list and require fresh confirmation for the remaining work. Never infer
-handling from a read, a turn status or a batch finish.
+`complete_event_ids` (`POST /inbox/{event_id}/complete`). Validate each returned
+event ID and persist its local handling receipt. Reconcile already handled
+events into the same projection. A failure, lost response or changed authority
+keeps the slot occupied. Earlier completions stand. Only the owner can retry.
+Refresh the list and require fresh confirmation for the remaining work. Never
+infer handling from a read, a turn status or a batch finish.
 
-After verifying every Server receipt and local projection, conditionally
-record the release against the unchanged slot using existing terminal cleanup
-and retryable batch finish at the reserved revision. Finish releases the
-reservation only. Never claim that Codex saw the input. A competing reconciler
+After verifying every Server receipt and local projection, conditionally record
+the release against the unchanged slot using existing terminal cleanup and
+retryable batch finish at the reserved revision. For a single dispatch use its
+own settlement path and original attempt instead. These operations only release
+the reservation. Never claim that Codex saw the input. A competing reconciler
 must reread the slot. Before the local commit a restart requires a fresh review.
 After commit resume cleanup only, without resending. Never finish a former
-binding's batch as its successor. Recheck eligibility before dispatching later
-work. For example, if A was answered and B is outstanding, C waits until the
-owner takes responsibility for B and its completion is confirmed.
+binding's batch as its successor. Recheck current wake permission, room and
+sender restrictions and handling before every new wake. A second interruption
+requires the full procedure again, including fresh owner confirmation.
 
-**Compatibility.** No new Server operation, dispatch phase or downgrade lock
-is required. Completed events are absent from unprocessed recovery and both
-single and batch reservations reject them. Older Clients using those routes
-can finish existing cleanup without replaying completed events. Disabling the
-option removes the action, preserves receipts and audit history, and leaves
-unresolved slots fenced. See [wake delivery progress](mcp-client-v1.md#wake-delivery-progress-402).
+For example, if A was answered and B is outstanding, C waits until the owner
+takes responsibility for B and its completion is confirmed.
+
+**Compatibility.** No new Server operation, dispatch phase or downgrade lock is
+required. Completed events are absent from unprocessed recovery and both single
+and batch reservations reject them. Older Clients using those routes can finish
+existing cleanup without replaying completed events. Disabling the option
+removes the release action but keeps diagnostics, receipts and audit history.
+Unresolved slots remain fenced. See [wake delivery
+progress](mcp-client-v1.md#wake-delivery-progress-402).
 
 When the experimental interface is unsupported, use the same binary's `codex queue` once. Use `--resume` only when that CLI supports it. Reserve the slot across uncertain results and restarts. A rebind retracts only the specific TeamUp item if it is still queued. A successor verifies the Server epoch, wake toggle, device permissions, and target lease and recovers unprocessed mentions before dispatch. An ambiguous event from the former session carries a banner with its original `wake-<event_id>` key. No probe or resume step may enqueue a second copy.
 

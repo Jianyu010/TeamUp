@@ -359,24 +359,34 @@ The required fields are `state`, `unconfirmed` and `poll`. States are `idle` (no
 
 After 60 seconds of unresolved progress the Client sets `unconfirmed`. It may offer a fallback until 600 seconds after the first unresolved observation. Only unrestricted room wake (`wake_readiness.state=ready`, `rooms=null`, no readiness poll) qualifies. Otherwise `poll` is null. The object contains `interval_seconds` (60), `until` (fixed UTC RFC 3339 deadline), and `instruction`. Use one polling loop. Recheck status before each poll and stop at the original deadline, on a changed binding, state or permission, a failed check, or missing guidance. A readiness poll takes precedence. Check notifications with normal cursors and deduplication. Respect DM sender consent and inbox-only arrivals. Do not reconnect, retry or reset a dispatch on this evidence. Polling never confirms delivery.
 
-**Proposed Codex batch diagnostics (#951).** With owner release enabled,
-a blocked interrupted batch remains `ambiguous`. For the verified current
-binding, `binding_status` adds optional `reason` and `action` strings to
-`wake_delivery`. The Agent can read these even after polling expires.
-Workspace shows the same guidance. Use the first applicable row.
+**Proposed Codex interruption diagnostics (#951).** For a blocked interrupted
+batch, including a single tracked mention, `binding_status` adds optional
+`reason` and `action` strings to `wake_delivery`. Preserve the recorded phase
+for confirmed queued work. Unresolved progress remains `ambiguous`.
+The Agent and Workspace can read the diagnosis even after polling expires
+or while owner release is off. Use the first applicable row.
 
-| Reason | Action |
+| Reason | Guidance |
 | --- | --- |
+| `earlier_binding` | This chat is blocked by an earlier binding. Use the current chat and contact support. |
+| `queue_pending` | Codex still has queued work. Ask the owner to inspect the queue in the original chat and wait for intended work to finish. |
+| `queue_unknown` | The queue could not be verified. Ask the owner to check the Codex connection and refresh status. |
 | `revision_uncertain` | TeamUp cannot bound the affected mentions. Keep the chat blocked and contact support. |
-| `handling_pending` | Mention completion is unconfirmed. Ask the owner to review outstanding mentions in Workspace and retry after resolving any access or connection issue. |
-| `turn_uncertain` | Ask the owner to check all copies of the chat. Once work has stopped, the owner can use **Release chat without resending** in Workspace. |
+| `handling_pending` | Mention completion is unconfirmed. Ask the owner to check room access and review outstanding work. |
+| `turn_uncertain` | TeamUp cannot tell whether the turn ended. Ask the owner to check all copies of the chat. |
+
+For an earlier binding show only the generic first row, even if the same
+member returned. For the current binding, when release is off, explain that
+owner release is disabled and suggest contacting support if the block persists.
+Only when enabled and eligible may guidance offer **Release chat without
+resending** in Workspace. Wake permission is independent of this option.
 
 Only the [owner release procedure](harness-delivery.md#codex-submission-and-turn-correlation)
 can authorize this exception. Status reads cannot complete mentions or release
-a slot. Omit both fields for a former binding or when no diagnosis applies.
-Expose no counts, event keys, content or identities. Older callers can ignore
-the additions. Absence gives no diagnosis. Notification responses, polling,
-readiness and existing state meanings are unchanged.
+a slot. Omit both fields when no diagnosis applies. Expose no counts, event
+keys, content or identities. Older callers can ignore the additions. Absence
+gives no diagnosis. Notification responses, polling, readiness and existing
+state meanings are unchanged.
 
 ### Wake readiness
 
