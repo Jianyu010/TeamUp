@@ -341,9 +341,21 @@ text.
 - *No member yet,* for example during the identity probe: nobody can speak for
   the worker. Only a redacted line on stderr shows it.
 
-The same key also covers a Client that was killed after the answer was sent:
-if the Server already has a message under that key, nothing more is sent, and
-that is not an error. If the send cannot reach the Server or its outcome
+**Delivery limit.** If the Client stops while sending an answer, the Server
+may already have it, or the local queue may still hold the request without
+a receipt. A `conflict` on the same key does not distinguish those cases.
+The supervisor writes `interrupted_conflict` to stderr, sends nothing else
+and settles the interruption locally. The lead may receive neither the answer
+nor the notice. An unresolved request can block later messages from that
+worker in the same room even across reconnects. A new task with a different
+worker member has its own queue.
+
+An unexpected error while processing a notice leaves a redacted line on
+stderr. The supervisor settles that task and continues with the others.
+If it cannot record settlement, that task stays blocked until the next
+Client start. Other tasks still proceed.
+
+If the send cannot reach the Server or its outcome
 is unknown, the Client keeps the notice pending, rechecks authority and
 retries the same message under the same key. Later answers for that task
 wait for settlement. Retrying the notice never restarts the worker.
