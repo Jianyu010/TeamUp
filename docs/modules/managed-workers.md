@@ -601,6 +601,11 @@ covers an outage over a weekend. When the bound passes, the Client repeats once
 more. A confirmed failure then brings the one message to the lead; an unknown
 outcome brings "delivery could not be confirmed" in the status and no message.
 
+**What stays after the seven days.** Only the text is deleted. That the answer
+existed, and what is known about its delivery, stays in the owner's status: the
+task number, the turn, and whether the outcome was a confirmed failure or could
+not be confirmed. Nothing disappears silently.
+
 ### An answer that can never be delivered
 
 An unresolved command holds up every later command of the same member in the same
