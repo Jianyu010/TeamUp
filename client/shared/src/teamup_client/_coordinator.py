@@ -962,6 +962,13 @@ class Coordinator:
         """
         return self.secure_private and any(session.id == session_id for session in self.bindings.console_sessions())
 
+    def console_wake_diagnosis(self, session_id: str) -> dict:
+        session = self.bindings.console_session(session_id)
+        status = self.delivery.wake_delivery(session.identity) if session else None
+        if status and "reason" in status:
+            return {"reason": status["reason"], "action": status["action"]}
+        return {}
+
     def console_wake_unconfirmed(self, session_id: str) -> bool:
         session = self.bindings.console_session(session_id)
         return session is not None and self.delivery.wake_unconfirmed(session.identity)

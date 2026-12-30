@@ -1234,13 +1234,16 @@ class ConsoleReader:
             workspace["capability_notice"] = warning
         if self._wake_unconfirmed is None:
             return workspace
-        sessions = [
-            {**session, "wake_unconfirmed": True}
-            if session["state"] == "ready" and session["harness"] == "codex"
-            and self._wake_unconfirmed(session["id"])
-            else session
-            for session in workspace["sessions"]
-        ]
+        diagnose = getattr(self._lifecycle, "console_wake_diagnosis", None)
+        sessions = []
+        for session in workspace["sessions"]:
+            if session["state"] == "ready" and session["harness"] == "codex":
+                session = dict(session)
+                if self._wake_unconfirmed(session["id"]):
+                    session["wake_unconfirmed"] = True
+                if diagnose and (diagnosis := diagnose(session["id"])):
+                    session["wake_delivery"] = diagnosis
+            sessions.append(session)
         return {**workspace, "sessions": sessions}
 
     async def live_workspace(self, *, directory_deadline: float | None = None) -> dict:

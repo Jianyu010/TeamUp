@@ -6,7 +6,7 @@ import sys
 from collections.abc import Callable, Mapping
 from hashlib import sha256
 from pathlib import Path
-from typing import NamedTuple, Protocol
+from typing import Literal, NamedTuple, Protocol
 
 from ._protocol import is_uuid
 
@@ -15,6 +15,7 @@ __all__ = [
     "BatchWakeDriver",
     "EditableBatchWakeDriver",
     "OneShotBatchWakeDriver",
+    "QueueInspector",
     "TrackedWakeDriver",
     "WakeDriver",
     "WakeObservation",
@@ -42,6 +43,12 @@ class OneShotBatchWakeDriver(WakeDriver, Protocol):
     def one_shot_batch_available(self) -> bool: ...
 
     def batch_fits(self, address: str, text: str) -> bool: ...
+
+
+class QueueInspector(Protocol):
+    """Optional read-only capability. Partial reads never establish queue state."""
+
+    async def inspect_queue(self, address: str) -> Literal["empty", "pending", "unknown"]: ...
 
 
 class TrackedWakeDriver(WakeDriver, Protocol):

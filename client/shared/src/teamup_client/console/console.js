@@ -1117,7 +1117,13 @@ function renderWorkspace() {
       if (session.state === "ready") detail.textContent = owner + " · " + label;
       else button.firstElementChild.insertBefore(node("small", owner, "member-owner"), detail);
     }
-    if (session.wake_unconfirmed === true) {
+    if (session.wake_delivery?.reason) {
+      const warning = node("small", session.wake_delivery.action, "wake-unconfirmed wake-guidance");
+      if (session.wake_delivery.reason !== "earlier_binding") {
+        warning.append(" Moving this member may leave this chat blocked.");
+      }
+      button.firstElementChild.append(warning);
+    } else if (session.wake_unconfirmed === true) {
       const warning = node("small", "Wake unconfirmed", "wake-unconfirmed");
       warning.title = "TeamUp is waiting for confirmation of a previous Codex wake.";
       button.firstElementChild.append(warning);

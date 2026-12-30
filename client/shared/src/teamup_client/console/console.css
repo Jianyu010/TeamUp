@@ -906,3 +906,8 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
   .settings-layout aside { border-right: 0; border-bottom: 1px solid var(--edge); }
   .adapter-fields { grid-template-columns: 1fr; }
 }
+
+#sessions .node .wake-guidance {
+  display: block; white-space: normal; overflow-wrap: anywhere; line-height: 1.45;
+  margin-top: 5px; font-size: 12px;
+}

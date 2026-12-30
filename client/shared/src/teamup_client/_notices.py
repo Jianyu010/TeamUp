@@ -132,6 +132,19 @@ class DispatchSlot(NamedTuple):
     # Confirmed manifests this batch has replaced, oldest first.
     earlier: tuple[BatchManifest, ...] = ()
 
+    def possible_mentions(self) -> tuple[int, ...]:
+        """An empty result means the interrupted input cannot be bounded."""
+        if self.kind == "mention":
+            return (self.event_id,)
+        if self.kind != "mention-batch":
+            return ()
+        manifests = [*self.earlier, self.confirmed]
+        if self.candidate_writing:
+            manifests.append(self.candidate)
+        if self.confirmed is None and not (self.candidate_writing and self.candidate):
+            return ()
+        return tuple(sorted({event for item in manifests if item for event in item[0]}))
+
     @property
     def marker(self) -> str:
         profile = hashlib.sha256(self.scope.encode()).hexdigest()[:32]

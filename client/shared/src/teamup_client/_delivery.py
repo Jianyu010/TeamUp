@@ -54,6 +54,7 @@ from .wake_driver import (
     BatchWakeDriver,
     EditableBatchWakeDriver,
     OneShotBatchWakeDriver,
+    QueueInspector,
     TrackedWakeDriver,
     WakeDriver,
     WakeObservation,
@@ -80,6 +81,15 @@ DELIVERY_POLL_INSTRUCTION = (
     "Page teamup_notifications normally, deduplicate by event ID and respect DM consent. "
     "Arrivals are inbox-only. Never reconnect, resend or reset a dispatch to confirm it."
 )
+_WAKE_ACTIONS = {
+    "earlier_binding": "This chat is blocked by an earlier binding. Use the current chat and contact support.",
+    "queue_pending": "Codex still has queued work. Ask the owner to inspect the queue in the original chat and wait for intended work to finish.",
+    "queue_unknown": "The queue could not be verified. Ask the owner to check the Codex connection and refresh status.",
+    "revision_uncertain": "TeamUp cannot bound the affected mentions. Keep the chat blocked and contact support.",
+    "handling_pending": "Mention completion is unconfirmed. Ask the owner to check room access and review outstanding work.",
+    "turn_uncertain": "TeamUp cannot tell whether the turn ended. Ask the owner to check all copies of the chat.",
+}
+_RELEASE_OFF = " Owner release is disabled, so contact support if the chat remains blocked."
 DEFAULT_REBIND_HOLD_SECONDS = 0.05
 BOARD_TEXT = partial(is_string, limit=8_000)
 ROLE = partial(is_string, limit=200)
@@ -155,6 +165,8 @@ class DeliveryManager:
         self._dispatch_locks: WeakValueDictionary[DispatchKey, asyncio.Lock] = (
             WeakValueDictionary()
         )
+        self._queue_evidence: dict[DispatchKey, tuple[DispatchSlot, str]] = {}
+        self._handling_failures: dict[DispatchKey, DispatchSlot] = {}
         self._batch_checks: dict[DispatchKey, tuple[tuple[str, int, tuple[int, ...]], float]] = {}
         # The match, first and latest observation of a turn that took an earlier revision.
         self._earlier_matches: dict[
@@ -815,6 +827,43 @@ class DeliveryManager:
             or self._hold_until.get(scope, 0) > time.monotonic()
         )
 
+    async def _inspect_queue(self, lease: Lease, slot: DispatchSlot) -> str:
+        driver = self._drivers.get(lease.kind)
+        result = "unknown"
+        if callable(getattr(driver, "inspect_queue", None)):
+            try:
+                async with asyncio.timeout(5):
+                    answer = await cast(QueueInspector, driver).inspect_queue(lease.address)
+                if answer in ("empty", "pending"):
+                    result = answer
+            except (OSError, ValueError, TypeError, RuntimeError, ClientError):
+                # Failure of the optional observer must not break ordinary delivery.
+                result = "unknown"
+        self._queue_evidence[lease.dispatch_key] = slot, result
+        return result
+
+    def _wake_diagnosis(self, target: WakeTarget, slot: DispatchSlot) -> dict[str, str]:
+        """Project only local observations. Never probe or reconcile from a status read."""
+        if target.lease is None or slot.kind not in ("mention", "mention-batch"):
+            return {}
+        key = target.lease.dispatch_key
+        if (slot.scope, slot.epoch) != (target.scope, target.binding_epoch):
+            return {"reason": "earlier_binding", "action": _WAKE_ACTIONS["earlier_binding"]}
+        observed, queue = self._queue_evidence.get(key, (None, "unknown"))
+        if observed != slot:
+            if slot.phase != "in_flight" or slot.unresolved_since is None:
+                return {}
+            queue = "unknown"
+        if queue != "empty":
+            reason = "queue_" + queue
+        elif not slot.possible_mentions():
+            reason = "revision_uncertain"
+        elif self._handling_failures.get(key) == slot:
+            reason = "handling_pending"
+        else:
+            reason = "turn_uncertain"
+        return {"reason": reason, "action": _WAKE_ACTIONS[reason] + _RELEASE_OFF}
+
     def wake_delivery(
         self, identity: tuple[str, str], readiness: dict | None = None,
     ) -> dict | None:
@@ -832,9 +881,10 @@ class DeliveryManager:
         ):
             return {"state": "idle", "unconfirmed": False, "poll": None}
 
+        diagnosis = self._wake_diagnosis(target, slot)
         since = slot.unresolved_since
         if since is None and slot.phase in ("queued", "in_flight"):
-            return {"state": slot.phase, "unconfirmed": False, "poll": None}
+            return {"state": slot.phase, "unconfirmed": False, "poll": None, **diagnosis}
 
         now = self._clock()
         overdue = since is not None and now - since >= WAKE_UNCONFIRMED_SECONDS
@@ -853,7 +903,7 @@ class DeliveryManager:
                 "until": deadline.isoformat().replace("+00:00", "Z"),
                 "instruction": DELIVERY_POLL_INSTRUCTION,
             }
-        return {"state": "ambiguous", "unconfirmed": overdue, "poll": poll}
+        return {"state": "ambiguous", "unconfirmed": overdue, "poll": poll, **diagnosis}
 
     def wake_unconfirmed(self, identity: tuple[str, str]) -> bool:
         delivery = self.wake_delivery(identity)
@@ -1172,7 +1222,16 @@ class DeliveryManager:
                 retract = (slot.scope, slot.epoch) != (target.scope, target.binding_epoch) or (
                     not self._bindings.dm_allowed(target.identity, {"kind": "dm", "sender_member_id": sender})
                 )
-            return await self._reconcile_slot(target, slot, retract=retract)
+            busy = await self._reconcile_slot(target, slot, retract=retract)
+            if target.lease.kind == "codex" and slot.kind in ("mention", "mention-batch"):
+                current = self._notices.dispatch_slot(dispatch_key)
+                if (busy and current is not None and current.unresolved_since is not None
+                        and (current.scope, current.epoch) == (target.scope, target.binding_epoch)):
+                    await self._inspect_queue(target.lease, current)
+                else:
+                    self._queue_evidence.pop(dispatch_key, None)
+                    self._handling_failures.pop(dispatch_key, None)
+            return busy
 
     async def _submit(
         self,

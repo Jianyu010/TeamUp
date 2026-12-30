@@ -492,6 +492,26 @@ class CodexDriver:
             address, marker, submission_id, retract=retract, batch=True
         )
 
+    async def inspect_queue(self, address):
+        """Read every page, including pages after the first item, without resuming."""
+        if not self.queue_tracking or not self._command or not is_uuid(address):
+            return "unknown"
+        deadline = asyncio.get_running_loop().time() + CODEX_RPC_TIMEOUT
+        count = 0
+        try:
+            async with asyncio.timeout_at(deadline):
+                home = await self._home_for(address)
+                async with _codex_rpc(self._command, home=home) as request:
+                    async for item in _codex_items(request, "thread/queue/list", address, limit=32):
+                        count += 1
+                        if count >= 1024 or not isinstance(item.get("id"), str) or not item["id"]:
+                            return "unknown"
+        except (_UnsupportedCodexRpc, _CodexRpcError, OSError, ValueError, TypeError, RuntimeError, AttributeError):
+            return "unknown"
+        if asyncio.get_running_loop().time() >= deadline:
+            return "unknown"
+        return "pending" if count else "empty"
+
     async def untracked_queue_empty(self, address):
         """Check a handled slot without a receipt independently of turn history."""
         if not self._homes or not self.queue_tracking or not is_uuid(address):
