@@ -538,7 +538,11 @@ The supervisor may make at most three Board repair attempts per answer,
 persisted across restarts. Recheck permission and the current turn before
 each write. Read and acknowledge the current Board as at registration.
 For a reviewable refusal, including a stale Board before a first send,
-resubmit the same answer under its original key.
+resubmit the same answer under its original key. On the first send with
+no earlier uncertainty, a Server `409 conflict` with exactly
+`error.reason = "stale_board_version"` keeps the draft and frees the slot.
+Count the review and same-key resubmission as one Board repair, as in
+rows 29 and 30. Use a new operation ID and the current Board version.
 
 If a send may have succeeded, follow [Board recovery](room-sync.md#recovering-after-a-board-change).
 The slot is free for acknowledgement. The supervisor must request exact
@@ -558,8 +562,9 @@ If delivery is still uncertain when the budget runs out, stop trying
 without claiming failure or sending a notice.
 
 Use [Refused for good](room-sync.md#refused-for-good) on both the first send
-and repeats. This includes a Server conflict outside Board recovery. The queue erases the text in
-the refusal transaction. Only a definitive refusal warrants a failure notice.
+and repeats. A plain Server conflict on the first send without
+`stale_board_version` is final. The queue erases the text in the refusal
+transaction. Only a definitive refusal warrants a failure notice.
 Tell the lead once that an answer existed and could not be delivered, under
 a separate stable key, with current authorization. If the notice cannot be
 sent, record that in owner status. If a previous send might have succeeded,
@@ -723,7 +728,7 @@ the original worker turn.
 | 31 | Stale Board before a first send | Zero stale POSTs, preserved draft, one reviewed submission | 1 |
 | 32 | Board refusals across restarts | After three unsuccessful repairs with definitive refusal, zero draft copies and exactly one authorized failure notice | 2 |
 | 33 | Board changes after a committed send with lost reply | Slot free, draft kept until exact recovery returns the receipt, one answer and zero replacement sends or notices | 1 |
-| 34 | Server conflict on first send | Zero retained text, one authorized failure notice under a separate key | 1 |
+| 34 | Plain Server conflict on first send without `stale_board_version` | Zero retained text, one authorized failure notice under a separate key | 1 |
 | 35 | Other definitive Server refusal | One authorized notice across retries, no answer, no retained text | 1 |
 | 36 | Permanent refusal after uncertain send | Zero failure notices, no text, owner sees unknown, next turn proceeds | 1 |
 | 37 | Failure notice lacks authorization | Zero notice POSTs, one `answer` entry with delivery `refused`, notice `not_sent` and one stderr line | 1 |

@@ -94,6 +94,8 @@ Use these groups only for a definitive Server rejection with no earlier uncertai
 
 **Reviewable refusal.** `board_read_required` and `board_ack_required` mean `refused` for this dispatch. Retain the text. Read and acknowledge the current Board before explicitly resubmitting the same message and public key with fresh preconditions and a new operation ID. Reconnect must not submit the rejected operation. After a possible send, a Board error alone never proves non-delivery. Use the recovery sequence below.
 
+On a first request with no earlier uncertain attempt, a Server `409 conflict` with exactly `error.reason = "stale_board_version"` is reviewable just like `board_ack_required`. Keep the draft, free the slot and send nothing automatically. After reviewing and acknowledging the Board, the caller may resubmit the same message with the same key, a new operation ID and the current Board version. For a worker answer this counts as one Board repair under #1003. After an uncertain attempt the full recovery sequence below still applies.
+
 A stale Board on an unsent message has the same effect as `board_ack_required`. Conditionally record that rejection with the draft retained only if attempts are still zero and no block, receipt or rejection has won. Leave the row unblocked. The key index excludes rejected rows, so the Board operation can proceed and the same message can reuse the key. A stale dispatcher cannot claim the rejected row. This conditional write must check the block flag even though the older rejection update checks only the attempt and receipt. If the write loses, reread the winner. Never reject a possibly sent message on this evidence.
 
 Today `rate_limited`, `binding_cooldown`, `wake_in_flight` and `sync_reset_required` do not come from room commands. If a future Server returns one after dispatch, treat it as a reviewable refusal, keeping the text and freeing the slot for deliberate resubmission after revalidation. After an earlier uncertain attempt, keep the text, reservation and `unknown` state instead.
@@ -109,7 +111,7 @@ Today `rate_limited`, `binding_cooldown`, `wake_in_flight` and `sync_reset_requi
 
 **Draft transfer.** The queue keeps the only copy of a worker’s answer through the reviewable `conflict`. When the successor takes the same key, clear the old row’s text in the same transaction. Identify the predecessor by its recorded operation ID and scope. Fresh preconditions can change the intent fingerprint, so matching on intent alone can leave the old text behind. If staging fails, the original draft stays intact.
 
-**Server refusal and receipt retention.** Only `_check_room_command_preconditions` on `POST /v1/room-commands` may return `409 conflict` with `error.reason = "stale_board_version"`, and only when no receipt exists for the operation and the captured `expected_board_version` is stale. A Server that expires receipts of living members in the same generation must never emit this reason. The optional reason leaves the existing status and code intact for older Clients. The new Client must preserve it through error decoding and use it only for this recovery sequence.
+**Server refusal and receipt retention.** Only `_check_room_command_preconditions` on `POST /v1/room-commands` may return `409 conflict` with `error.reason = "stale_board_version"`, and only when no receipt exists for the operation and the captured `expected_board_version` is stale. A Server that expires receipts of living members in the same generation must never emit this reason. The optional reason leaves the existing status and code intact for older Clients. The new Client must preserve it through error decoding and use it only for the first-request refusal above or this recovery sequence.
 
 The effect and receipt commit together. The Server checks identity and generation, then returns an authorized matching receipt before testing a new command's Board precondition. In one generation Board versions only increase. Even an old request still in transit cannot commit against a superseded version. Receipts must survive restart and remain available for the lifetime of that generation and actor. Retirement ends the actor and restore changes generation. Any age or count expiry would invalidate this proof. Disable the inference if receipt retention cannot be guaranteed.
 
@@ -123,14 +125,14 @@ The effect and receipt commit together. The Server checks identity and generatio
 
 | Server code | First definitive refusal |
 | --- | --- |
-| `conflict` outside Board recovery | Report `server_conflict`. Another message may exist. Never claim this text arrived. A local key mismatch leaves the original untouched. |
+| First `conflict` without `stale_board_version` outside Board recovery | Report `server_conflict`. Another message may exist. Never claim this text arrived. A local key mismatch leaves the original untouched. |
 | `server_generation_changed`, `membership_changed`, `member_identity_changed`, `room_archived` | Apply the corresponding invalidation below. |
 | `forbidden`, `not_found`, `unauthorized` (also surfaced as `not_registered`) | End the captured request. Never move it to another identity. |
 | `invalid_mention`, `invalid_request`, `invitation_token_retired` | End this operation. Include the retired invitation token code in the Client rejection classifier. |
 
 Other native errors outside today's room-command route are `member_retired`, `binding_changed`, `binding_displaced`, `binding_in_use`, `binding_pinned`, `binding_unbound`, `session_expired`, `session_revoked`, `private_transport_unavailable`, `invalid_peer` and `room_has_live_children`.
 
-On first definitive refusal the queue records `refused` and erases the text in the same write, including a worker answer or conflict. On a repeat after uncertainty, except for the Board recovery conflicts above, stop recovery, erase the text and free the slot while keeping `unknown` and the key. Preserve the refusal code unless a more specific reason applies. Never start a replacement automatically.
+On a first refusal for good the queue records `refused` and erases the text in the same write, including a worker answer or conflict. On a repeat after uncertainty, except for the Board recovery conflicts above, stop recovery, erase the text and free the slot while keeping `unknown` and the key. Preserve the refusal code unless a more specific reason applies. Never start a replacement automatically.
 
 Under #1003 the supervisor may retry Board repair at most three times per answer. Recheck authority and the current turn each time. Persist the count across restarts. After the last Board refusal the supervisor uses `withdraw_message` to discard the reviewable draft. The queue never acknowledges a Board on its own.
 
@@ -224,9 +226,10 @@ Steps 1 and 2 refer to the two queue changes. Rows marked #1003 require the work
 | Other conflict, such as progress on a finished task | No `stale_board_version` reason. No replacement authorized by that conflict. | 1 |
 | Acknowledgement requires a Board read | Read succeeds without a write slot. Acknowledgement can then proceed. | 1 |
 | Required capability disappears | `capability_lost`, zero fallback message sends. | 1 |
+| Board changes between the initial check and the first request | A `409 conflict` with exactly `stale_board_version` retains the draft for review. Slot free, zero automatic sends, then exactly one message with the same key, a new operation ID and the current Board version. A plain first conflict is final. | 1 |
 | First Board refusal | Board acknowledgement uses the free slot, one reviewed resubmission. | 1 |
 | Worker Board retries across restart under #1003 | At most three repair retries, no new budget after restart. | #1003 |
-| Worker conflict under #1003 | Refused, no retained worker text or replacement send. | #1003 |
+| Worker conflict refused for good under #1003 | Refused, no retained worker text or replacement send. | #1003 |
 | Same member submits a later task update | `command_pending`, zero task writes while the message holds the slot. | 1 |
 | Different member in same room | Independent slot, one successful write. | 1 |
 | MCP or CLI receives unknown delivery | Guidance forbids reposting, zero automatic replacement sends, no private content. | 1 |
