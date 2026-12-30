@@ -362,17 +362,32 @@ After 60 seconds of unresolved progress the Client sets `unconfirmed`. It may of
 **Proposed Codex batch diagnostics (#951).** With interrupted batch recovery
 enabled, a blocked batch remains `ambiguous`. The Client adds optional `reason`
 and `action` strings to `wake_delivery` for the verified current binding. Show
-the same guidance in Workspace. Choose the first applicable row.
+the same guidance in Workspace. Use these messages.
 
 | Reason | Action shown to the owner |
 | --- | --- |
-| `turn_uncertain` | Check the original Codex chat for a running turn. Wait for it to end before checking status again. |
-| `revision_uncertain` | TeamUp cannot match the interrupted input. Keep the chat intact and report the blocked wake to support. |
-| `handling_pending` | Some mentions still need confirmation. Review outstanding notifications in this chat and complete only work already handled. Later wakes are waiting. |
+| `turn_uncertain` | Check all copies of the chat. Once all work has stopped, use **Release chat without resending** in Workspace. |
+| `revision_uncertain` | TeamUp cannot match the input. Review the affected mentions in Workspace before using **Release chat without resending**. |
+| `handling_pending` | Review unconfirmed mentions in Workspace. Complete only handled work or use owner release to keep the rest for manual handling. |
 
-If the queue is occupied or fresh proof is incomplete, use `turn_uncertain`.
+When the affected set is known, prefer `handling_pending` for missing
+receipts even if automatic proof is unavailable. Use `revision_uncertain`
+for an unknown match and `turn_uncertain` otherwise. Workspace disables
+release while the queue is occupied or any owner safeguard fails.
+
+On the Agent's next authorized `teamup_notifications` read, include a
+separate advisory for outstanding permitted events even if the cursor
+already passed them. Identify each by its existing event ID and original
+`wake-<event_id>` key. Say whether later wakes are blocked or the owner
+released the chat and manual handling remains. Direct the Agent to check
+room history, reply once with the original key or explicitly complete only
+handled work. Never enqueue a wake, advance a cursor or mark an event read
+because of this advisory. Apply normal room, sender and binding checks on
+every read. Remove entries on handling or loss of access. This proposed
+additive notification change requires MCP caller agreement.
+
 For a previous binding expose only the existing generic state. Omit both
-fields when the diagnosis no longer applies. Never include counts, keys,
+fields when the diagnosis no longer applies. In `wake_delivery` never include counts, keys,
 content or identities. Older callers can ignore the additions. Missing fields
 mean no diagnosis is available. Reads and suggested actions cannot reset the
 slot or extend polling. Readiness and all existing state meanings stay unchanged.

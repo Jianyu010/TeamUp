@@ -274,7 +274,55 @@ The Client may then release the same chat for new work without resending the inp
 This exception to the earlier-manifest rule applies only to tracked room mention
 batches. It excludes controls, individual wakes, DMs, CLI fallback and retraction.
 
-**Evidence.** The Codex Driver reports a distinct internal `interrupted_batch`
+**What the Client can prove.** On macOS with bundled Codex CLI
+`0.180.0-alpha.5.1`, two app-servers shared a disposable home and a loopback
+Responses fixture. With the first response held open, the owner reported
+`active` and `inProgress`. The observer reported `notLoaded` and `interrupted`
+both before and after killing the owning app-server. A concurrent resume
+failed with an active writer conflict. After exit, resume succeeded and the
+new owner completed a distinct turn. A third reader saw that completion,
+the interrupted original and an empty queue. A separate run steering a live
+turn with `turn/start` returned the same turn ID.
+
+The binary's experimental v2 schema describes steering an active turn
+(`TurnStartParams`) and local thread states (`ThreadStatusChangedNotification`).
+Neither the schema nor this experiment establishes exclusive execution across
+all writers. The read responses give no authoritative owner-exit or update
+receipt. Process termination simulated a crash, not an actual app update.
+Never resume a thread to probe ownership. A later completion alone cannot
+prove that the original ended. **Use owner release on this version.**
+
+**Owner release.** In the authenticated local Client Workspace, offer
+**Release chat without resending** for the current binding's blocked batch.
+Only the human owner can confirm through a fresh interactive challenge.
+Expose no Agent, MCP, notification or Driver operation for confirmation.
+Show the affected chat, permitted mention references, handling status,
+uncertain revisions, and which later mentions are waiting. Explain that
+unconfirmed work will need manual attention. Ask the owner to check the
+original chat and all other open copies, stop or wait for running work,
+then explicitly confirm that no turn is running and the old input must
+never be submitted again. Cancel or uncertainty leaves the fence intact.
+
+Bind a single-use confirmation to the displayed snapshot, owner, lease,
+scope, epoch, thread, batch and revision. Invalidate it on restart, timeout
+or change. Apply the commit checks below, substituting the fresh human
+attestation for missing terminal proof. Require a fresh successful empty
+queue read and reject any evidence of active work, stale authority, an
+outstanding mutation or a changed snapshot. Never interrupt, resume or
+submit as part of release. A mistaken attestation is a residual risk.
+
+Release can proceed without handling receipts or a unique digest. Preserve
+all possibly included events across confirmed, candidate and earlier inputs
+for manual handling only. If membership cannot be bounded, refuse release.
+Keep their original keys and readable notifications, without claiming any
+delivery or handling. Later eligible work outside that set can start normally.
+Record the owner, time, affected event references, binding, revision and
+outcome in a protected local audit record without prompt text or secrets.
+Commit the decision and replay exclusions durably before clearing the slot.
+Retries of the same decision return its outcome. A crash resumes cleanup,
+never the old input. A failed write leaves the fence in place.
+
+**Automatic recovery on capable providers only.** The Codex Driver reports a distinct internal `interrupted_batch`
 observation. It retains the exact input digest and both turn IDs. It never infers
 success or failure. Delivery requires all of the following together.
 
@@ -295,16 +343,16 @@ success or failure. Delivery requires all of the following together.
    A single interruption, repeated uncertain reads, elapsed time, a reply or
    an empty queue alone never releases the thread.
 
-**Handling.** For each event in the matched input require a durable handling
-receipt in its original scope, from a reply with its original `wake-<event_id>`
+**Handling.** Automatic recovery requires a durable handling receipt for
+each event in the matched input in its original scope, from a reply with its original `wake-<event_id>`
 key or explicit completion. A read, task closure or later turn cannot substitute.
 If any receipt is missing or uncertain, retain the whole slot. Keep unhandled
 events available through authorized notifications with their original keys.
 Continue syncing later mentions but neither extend nor replay this batch.
-After handling changes, recheck the evidence before release.
+After handling changes, recheck the evidence before automatic release.
 
 For example, if the input contained A and B and only A was answered, C waits
-until B is handled and the checks pass. If the turn took only A before an update
+until B is handled and the checks pass or the owner releases the chat. If the turn took only A before an update
 added B, only A needs a receipt. Return omitted events to pending in original
 order ahead of C, skipping handled events. Never infer that B reached Codex.
 
@@ -312,7 +360,7 @@ order ahead of C, skipping handled events. Never infer that B reached Codex.
 the empty queue, current Server binding scope and epoch, lease, wake grant,
 room and sender access, and handling before the conditional write. Abort on
 change or uncertainty. Compare the dispatch key, batch number, revision and
-manifests. Atomically persist only the matched input as submitted and restore
+manifests. For automatic recovery, atomically persist only the matched input as submitted and restore
 the omitted events as above. Use existing retryable Server finish at the
 reserved revision and cleanup. A losing reconciler rereads the slot. A crash
 before commit discards the observations. After commit resume cleanup without
@@ -321,15 +369,31 @@ replaying input. Recheck authorization and handling before each new dispatch.
 Displacement, lease loss or withdrawn permission invalidates pending proof.
 Never finish under a successor's authority or transfer receipts between scopes.
 Keep the old thread fenced under ordinary rebind and retraction rules. A new
-binding uses normal authorized recovery of unprocessed events. Restoring access
+binding recovers only eligible events outside manual exclusions. Restoring access
 requires fresh observations. No recovery probe submits work.
+
+**Compatibility of manual release.** A local flag alone cannot prevent a
+successor on another device from recovering unprocessed events. If any
+possibly included event is unhandled, require the Server to durably exclude
+it from automatic recovery across epochs while preserving normal inbox
+access. This is a proposed dependency requiring Server and Client owner
+agreement before implementation. Fence the decision by epoch and revision,
+persist local intent before the idempotent Server operation, and resolve
+an uncertain result by decision ID before cleanup. Never fall back to an
+ordinary finish that could replay these events. Without this capability,
+require explicit handling of all possibly included events before release.
+While exclusions remain, require a compatible Client for automatic wake
+in that scope. Reject downgrade before opening the store for dispatch if
+the older Client could replay cached work. Gate this feature on enforceable
+downgrade protection.
+Disabling recovery must retain exclusions until explicit handling.
 
 **Rollout.** Gate this behavior behind a Client opt-in, off by default. Disabling
 it discards transient evidence and restores conservative handling of unresolved
-interruptions. Keep the existing slot schema, phases, fingerprints, history and
+interruptions. Automatic recovery retains the slot schema, phases, fingerprints, history and
 first unresolved time. An older Client can finish committed cleanup and leaves
 unresolved interruptions blocked. Never reconstruct a missing revision from
-current text or handling alone. Legacy slots missing that history remain open
+current text or handling alone. Legacy slots without that history remain ineligible for automatic recovery
 under #556. Show the [blocked reason and safe action](mcp-client-v1.md#wake-delivery-progress-402)
 without exposing input or identities.
 
