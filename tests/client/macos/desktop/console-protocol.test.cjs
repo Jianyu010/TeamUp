@@ -164,8 +164,10 @@ test("relays named reads and writes with the main process credential", async (t)
   ];
   for (const [path, options] of releaseRoutes) {
     assert.equal((await handle(consoleRequest(path, options, "https://example.org"))).status, 403, path);
-    assert.equal((await handle(consoleRequest(path, options))).status, 200, path);
-    assert.ok(received.some((r) => r.url === path), path);
+    // The stub Client answers 409 to every write it receives (line 71 above); a read answers 200.
+    const relayed = (await handle(consoleRequest(path, options))).status;
+    assert.equal(relayed, options.method === "POST" ? 409 : 200, path);
+    assert.ok(received.some((r) => r.url === path && r.method === (options.method || "GET")), path);
   }
   for (const path of [releaseReview, releaseChat]) {
     assert.equal((await handle(consoleRequest(path))).status, 404, path);  // never a read
@@ -228,6 +230,10 @@ test("relays named reads and writes with the main process credential", async (t)
     [archive, "GET", ""],
     [leave, "POST", ""],
     [retire, "POST", ""],
+    ["/api/codex-owner-release", "GET", ""],
+    ["/api/codex-owner-release", "POST", JSON.stringify({ enabled: true })],
+    [releaseReview, "POST", "{}"],
+    [releaseChat, "POST", JSON.stringify({ token: "0123456789abcdef".repeat(4), no_turn_running: true, responsibility: true })],
     [board, "GET", ""],
     [board, "POST", boardBody],
     [remove, "POST", membership],
