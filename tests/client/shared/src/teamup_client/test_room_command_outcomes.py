@@ -76,6 +76,59 @@ def state_of(command):
     return getattr(command, "state", None) if command is not None else None
 
 
+OLDER_STORE_COMMIT = "c83263102c4e762f347d92f71f12258687f79c30"  # the v0.5.3 room store
+OLDER_STORE_SHA256 = "f63dc3ca8597765f352b1e819dfc2ffb46a77f8ee7f67cdaa680dd522a7c9c07"
+
+
+def older_store():
+    """The Client v0.5.3's room store module, from the copy kept as test data. Its relative
+    imports resolve against the real package, as they did in the older Client."""
+    import importlib.util
+
+    path = Path(__file__).with_name("legacy") / "room_store_v0_5_3.py"
+    spec = importlib.util.spec_from_file_location("teamup_client._room_store_v0_5_3", path)
+    module = importlib.util.module_from_spec(spec)
+    module.__package__ = "teamup_client"
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_the_older_clients_store_copy_is_the_named_commit():
+    """The copy of the v0.5.3 room store is unchanged: its body hashes to the recorded value.
+    A changed copy has to be compared with the named commit first."""
+    from hashlib import sha256
+
+    path = Path(__file__).with_name("legacy") / "room_store_v0_5_3.py"
+    source = path.read_text(encoding="utf-8")
+    body = source.split('"""', 2)[2].lstrip("\n")  # the docstring names the commit; the rest is the file
+    assert sha256(body.encode()).hexdigest() == OLDER_STORE_SHA256
+
+
+def stage_full_send(store, server, scope):
+    """A stored send with everything a real one captures, the Board version included."""
+    from uuid import uuid4
+
+    from teamup_client._room_commands import _intent_parameters
+
+    retry_key, intent = send_identity()
+    return store.stage_command(
+        scope,
+        server.generation,
+        server.membership,
+        retry_key,
+        intent,
+        {
+            "operation_id": str(uuid4()),
+            "expected_member_id": scope.member_id,
+            "server_generation": server.generation,
+            "kind": "send_message",
+            "room_id": ROOM,
+            "parameters": _intent_parameters("send_message", {**PARAMS, "expected_board_version": server.version}),
+        },
+    )
+
+
 def text_of(command):
     return None if command is None or command.request is None else command.request.get("parameters", {}).get("text")
 
@@ -482,6 +535,7 @@ def test_an_interrupted_upgrade_reopens_with_complete_records(tmp_path):
         with open_room_store(socket_path) as store:
             saved = store.find_command(SCOPE, "send_message", *send_identity())
             assert saved is not None and saved.receipt is not None, "a receipt was lost in the upgrade"
+            assert saved.receipt == server.receipts[operation], "the receipt is not the one the Server gave"
         copy_store = tmp_path / "copied.sock"
         copied = Path(str(copy_store) + ".rooms.sqlite3")
         copied.write_bytes(copy.read_bytes())
@@ -489,26 +543,15 @@ def test_an_interrupted_upgrade_reopens_with_complete_records(tmp_path):
         with open_room_store(copy_store) as store:
             again = store.find_command(SCOPE, "send_message", *send_identity())
             assert (again.receipt if again else None) == (saved.receipt if saved else None)
+            assert again is not None and again.receipt["operation_id"] == operation
     asyncio.run(scenario())
 
 
 def test_an_older_writer_cannot_record_a_refusal_after_invalidation(tmp_path):
     """Older writer reports refusal after invalidation during dispatch: zero rejection
     writes, the key still reserved, the delivery unknown with the original reason. The
-    older writer is the real v0.5.3 room store, loaded from the repository's history."""
-    import importlib.util
-    import subprocess
-    source = subprocess.run(
-        ["git", "show", "c83263102c4e762f347d92f71f12258687f79c30:client/shared/src/teamup_client/_room_store.py"],
-        capture_output=True, text=True, check=True, cwd=Path(__file__).resolve().parents[4],
-    ).stdout
-    module_path = tmp_path / "old_room_store.py"
-    module_path.write_text(source)
-    spec = importlib.util.spec_from_file_location("teamup_client._old_room_store", module_path)
-    old = importlib.util.module_from_spec(spec)
-    old.__package__ = "teamup_client"  # its relative imports resolve against the package
-    sys.modules["teamup_client._old_room_store"] = old
-    spec.loader.exec_module(old)
+    older writer is the real v0.5.3 room store, kept as test data."""
+    old = older_store()
     async def scenario():
         socket_path = tmp_path / "client.sock"
         server = Server()
@@ -673,7 +716,7 @@ def test_when_dispatch_wins_the_stale_board_race_the_delivery_stays_unknown(tmp_
     socket_path = tmp_path / "client.sock"
     server = Server()
     with open_room_store(socket_path) as store:
-        staged = stage_send(store, server, SCOPE)
+        staged = stage_full_send(store, server, SCOPE)  # the captured Board version is what goes stale
         with open_room_store(socket_path) as racing:
             assert racing.mark_command_dispatch(staged), "the dispatch claim lost the race"
             racing.reject_command(staged.operation_id, "conflict", attempt=0)  # the stale answer, for the attempt before the claim
@@ -712,26 +755,13 @@ def test_after_an_uncertain_send_a_board_answer_keeps_the_text_and_frees_the_slo
 def test_an_older_client_opens_a_recoverable_board_row_without_claiming_it(tmp_path):
     """Older Client opens a recoverable Board row: zero reconnect or stale claims, the key
     reserved, the draft survives, and an acknowledgement can take the slot. The older Client
-    is the real v0.5.3 room store from the repository's history."""
-    import importlib.util
-    import subprocess
-    import sys
-
-    source = subprocess.run(
-        ["git", "show", "c83263102c4e762f347d92f71f12258687f79c30:client/shared/src/teamup_client/_room_store.py"],
-        capture_output=True, text=True, check=True, cwd=Path(__file__).resolve().parents[4],
-    ).stdout
-    module_path = tmp_path / "old_room_store.py"
-    module_path.write_text(source)
-    spec = importlib.util.spec_from_file_location("teamup_client._old_room_store", module_path)
-    old = importlib.util.module_from_spec(spec)
-    old.__package__ = "teamup_client"
-    sys.modules["teamup_client._old_room_store"] = old
-    spec.loader.exec_module(old)
+    is the real v0.5.3 room store, kept as test data."""
+    old = older_store()
     socket_path = tmp_path / "client.sock"
     server = Server()
     with open_room_store(socket_path) as store:
-        stage_send(store, server, SCOPE)
+        staged = stage_full_send(store, server, SCOPE)
+        assert store.mark_command_dispatch(staged)  # an attempted row: the block the contract asks for an older Client
         server.deny, server.denial_code = True, "board_ack_required"
         with pytest.raises(ClientError):
             asyncio.run(send(server.client(store)))
