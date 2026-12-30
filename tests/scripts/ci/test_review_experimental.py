@@ -185,14 +185,14 @@ class FakeGitHub(GitHub):
     def status_of(self, sha: str, context: str) -> tuple[str, str]:
         return self.shown.get(context, ("", ""))
 
-    def retarget(self, base: str, *, guarded: bool = True) -> None:
+    def retarget(self, base: str, *, guarded: bool = True, at: str = RETARGETED) -> None:
         """What GitHub does when somebody changes the target: same commit, no new checks.
 
         Unless ``guarded``, the gate hasn't come to the event yet.
         """
         before = self.pr["base"]["ref"]
         self.pr = {**self.pr, "base": {**self.pr["base"], "ref": base}}
-        self.events.append({"event": "base_ref_changed", "created_at": RETARGETED})
+        self.events.append({"event": "base_ref_changed", "created_at": at})
         if guarded:
             event = {"action": "edited", "pull_request": self.pr, "changes": {"base": {"ref": {"from": before}}}}
             guard(self, event, REQUIRED, RUN_URL)
@@ -495,6 +495,44 @@ def test_an_old_ready_is_no_green_for_main_before_the_gate_has_seen_the_new_targ
     assert merged(gh) == []
 
 
+def test_ready_in_the_same_second_as_the_target_change_is_ambiguous():
+    gh = FakeGitHub(pull_into(LAB))
+    gh.ready(RETARGETED)
+    gh.retarget(MAIN, guarded=False)
+    gh.runs = checks(AGAIN)
+    auto(gh, 7, REQUIRED, RUN_URL)
+    assert gh.gate[0] == "pending"
+    assert merged(gh) == []
+
+
+def test_ready_one_second_after_the_target_change_counts():
+    gh = FakeGitHub(pull_into(LAB))
+    gh.retarget(MAIN, guarded=False)
+    gh.ready("2026-10-20T03:40:01Z")
+    gh.runs = checks(AGAIN)
+    auto(gh, 7, REQUIRED, RUN_URL)
+    assert gh.gate == ("success", OVERRIDE_SUCCESS)
+    assert merged(gh) == [7]
+
+
+@pytest.mark.parametrize("renewed", [False, True])
+def test_only_ready_after_the_last_of_several_target_changes_counts(renewed):
+    gh = FakeGitHub(pull_into(LAB))
+    gh.ready(EARLY)
+    gh.retarget(MAIN, guarded=False, at="2026-10-20T03:32:00Z")
+    gh.unready()
+    gh.retarget(LAB, guarded=False, at="2026-10-20T03:34:00Z")
+    gh.ready("2026-10-20T03:36:00Z")
+    gh.retarget(MAIN, guarded=False)
+    if renewed:
+        gh.unready()
+        gh.ready("2026-10-20T03:42:00Z")
+    gh.runs = checks(AGAIN)
+    auto(gh, 7, REQUIRED, RUN_URL)
+    assert gh.gate[0] == ("success" if renewed else "pending")
+    assert merged(gh) == ([7] if renewed else [])
+
+
 def test_both_routes_after_each_other_always_have_the_text_of_the_target():
     gh = FakeGitHub(pull_into(LAB))
     auto(gh, 7, REQUIRED, RUN_URL)
@@ -541,6 +579,7 @@ class FakeMerger(GitHub):
         self.pulls = {pull["number"]: pull for pull in pulls}
         self.gates = {pull["head"]["sha"]: (state, green) for pull in pulls}
         self.merged: list[int] = []
+        self.after_read: tuple[str, str] | None = None
 
     def check_runs(self, sha: str) -> list[dict[str, Any]]:
         return checks()
@@ -559,7 +598,11 @@ class FakeMerger(GitHub):
         if url.path.startswith("/pulls/"):
             return self.pulls[int(url.path.split("/")[2])]
         if url.path.endswith(("/status", "/statuses")):
-            state, text = self.gates[url.path.split("/")[2]]
+            sha = url.path.split("/")[2]
+            state, text = self.gates[sha]
+            if self.after_read is not None:
+                self.gates[sha] = self.after_read
+                self.after_read = None
             found = [{"context": CONTEXT, "state": state, "description": text, "updated_at": AGAIN}]
             return {"statuses": found} if url.path.endswith("/status") else found
         raise AssertionError(f"unexpected call: {method} {path}")
@@ -596,6 +639,45 @@ def lab_green(request) -> str:
 
 
 main_green = pytest.mark.parametrize("green", [AUTO_SUCCESS, OVERRIDE_SUCCESS], ids=["automatic", "ready"])
+
+
+@pytest.mark.parametrize("text", ["Future gate verdict", ""], ids=["unknown", "empty"])
+@pytest.mark.parametrize("stage", ["plan", "final"])
+def test_unrecognized_success_never_authorizes_a_merge_into_main(text, stage):
+    pr = numbered(5, MAIN)
+    gh = FakeMerger(pr, green=AUTO_SUCCESS)
+    if stage == "plan":
+        gh.gates[pr["head"]["sha"]] = ("success", text)
+        assert gh.steps() == []
+    else:
+        steps = gh.steps()
+        assert [step.number for step in steps] == [5]
+        gh.gates[pr["head"]["sha"]] = ("success", text)
+        assert gh.take(steps) == []
+
+
+def test_lab_green_replaced_by_pending_cannot_enter_the_main_plan(lab_green):
+    gh = FakeMerger(numbered(5, MAIN), green=lab_green)
+    gh.after_read = ("pending", AUTO_PENDING)
+    assert gh.steps() == []
+
+
+def test_lab_green_replaced_by_pending_cannot_pass_the_final_merge_check(lab_green):
+    pr = numbered(5, MAIN)
+    gh = FakeMerger(pr, green=AUTO_SUCCESS)
+    steps = gh.steps()
+    assert [step.number for step in steps] == [5]
+    gh.gates[pr["head"]["sha"]] = ("success", lab_green)
+    gh.after_read = ("pending", AUTO_PENDING)
+    assert gh.take(steps) == []
+
+
+@main_green
+def test_a_fresh_main_green_after_pending_allows_merge(green):
+    gh = FakeMerger(numbered(5, MAIN), state="pending", green=AUTO_PENDING)
+    gh.after_read = ("success", green)
+    assert gh.steps() == []
+    assert gh.take(gh.steps()) == [5]
 
 
 @main_green
