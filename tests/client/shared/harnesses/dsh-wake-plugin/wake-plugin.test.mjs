@@ -39,7 +39,8 @@ test('the Cordis apply hook publishes state and disposes its listener', async ()
   };
 
   try {
-    assert.deepEqual(inject, ['sessionController']);
+    const waits = Array.isArray(inject) ? inject.includes('sessionController') : inject?.sessionController && inject.sessionController.required !== false;
+    assert.ok(!waits, 'the plugin, and with it the guard, must not wait for sessionController (#957)');
     apply(context, { statePath });
     dispose = await setup;
     const deadline = Date.now() + 3000;
