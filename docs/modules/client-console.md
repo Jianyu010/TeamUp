@@ -343,7 +343,14 @@ and before mutation. Refuse a changed member with 409 `member_identity_changed`.
 Reject malformed requests with 400 `invalid_request`, bad credentials with
 401 `unauthorized`, and wrong origin, wrong owner or disabled release with
 403 `forbidden` where applicable. Normal sign-in and offline refusals apply.
-Unavailable checks or timeouts return 503 `unavailable`. Never cache a review.
+Never cache a review.
+
+On both session routes, a queue check that returns `unknown`, including
+when it reaches its own five-second limit, is a decision to block. Return
+409 `{"state":"blocked","eligible":false,"queue":"unknown"}` for review
+and 409 `{"state":"blocked","released":false}` for release. Return
+503 `{"state":"unavailable"}` only when the Console cannot obtain a decision,
+for example when the overall request times out.
 
 - `GET /api/codex-owner-release` takes no parameters and returns
   `{"state":"ready","enabled":false}` or the saved true value.
