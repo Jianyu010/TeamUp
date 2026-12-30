@@ -93,7 +93,7 @@ The automatic review runs once, on the pull request into `main`. For a pull requ
 - Protected paths, deleted tests, the linked issue and all required tests count as before.
 - When the target changes to `main`, the automatic review is required again for the same commit.
 - Nothing changes for pull requests into `main`, for forks, or on the private machine.
-- A green result for another target never counts for `main`, on either route: the merger refuses those texts when it plans and again right before it merges. After the target changes to `main`, `ready` has to be added again; one that is older than the change does not count, also before the gate has seen the new target.
+- A green result for another target never counts for `main`, on either route. For a pull request into `main` only the gate's three verdicts for `main` count as green; every other text, also an unknown one, counts as not green, when the merger plans and again right before it merges. After the target changes to `main`, `ready` has to be added again; one that is not strictly newer than the change does not count, also before the gate has seen the new target.
 
 ### Merge freezes
 
