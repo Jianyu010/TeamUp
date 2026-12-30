@@ -710,7 +710,7 @@ def test_a_full_outage_does_not_use_up_a_try(lab, relay):  # noqa: F811
         assert_nothing_ran_again(lab, "after", {lab.root / "dsh": 4})
 
 
-@pytest.mark.parametrize("then", ["back", "blocked"])
+@pytest.mark.parametrize("then", ["back", "out_again"])
 def test_other_errors_do_not_use_up_a_try(lab, relay, then):  # noqa: F811
     with unsent(lab, relay) as (task, key):
         before = tries(relay, task)
@@ -731,9 +731,18 @@ def test_other_errors_do_not_use_up_a_try(lab, relay, then):  # noqa: F811
             assert_next_answer(lab, task)
             assert relay.notices == 1 and given_up(lab, task) == []
         else:
+            # Out again, more than five failed reads in all: an outage never counts toward the
+            # old limit (#1001), so nothing is given up, and once the read works the notice is
+            # delivered exactly once.
             relay.drop = CAPABILITIES
-            wait_until(lambda: given_up(lab, task), 30)
-            assert tries(relay, task) == before + 5 and notices(lab, task) == []
+            wait_until(lambda: tries(relay, task) >= before + 6 or given_up(lab, task), 30)
+            assert given_up(lab, task) == [] and notices(lab, task) == []
+            relay.drop = None
+            wait_until(lambda: notices(lab, task) == [key] or given_up(lab, task), 30)
+            assert notices(lab, task) == [key] and given_up(lab, task) == []
+            relay.up()
+            assert_next_answer(lab, task)
+            assert relay.notices == 1
 
 
 def test_a_notice_whose_result_cannot_be_read_counts_as_sent(lab, relay):  # noqa: F811

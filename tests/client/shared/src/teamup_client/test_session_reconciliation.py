@@ -395,7 +395,7 @@ def test_binding_revocation_blocks_queued_work_even_after_reapproval(tmp_path, r
             assert store.load(view) is None
             saved = store.find_command(scope, "send_message", "message-key", "intent")
             assert saved is not None and saved.blocked and saved.request is None
-            assert saved.attempts == int(dispatched) and saved.receipt is None
+            assert saved.attempts == (2 if dispatched else 0) and saved.receipt is None  # the block counts as a try
             assert store.reconnect_queue(scope, 10) == []
 
     asyncio.run(scenario())
