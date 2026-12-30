@@ -871,13 +871,18 @@ def outcome_support_hint(name, arguments, code, disposition=None):
         else:
             state, reason = disposition.state, disposition.reason
             can_retry = disposition.can_retry
-        if reason == "board_changed":
+        if state == "confirmed":
+            return " The operation committed. Do not resend."
+        if state == "unknown" and can_retry is True and reason == "board_changed":
             return " First read the Board, then acknowledge the Board and repeat the exact same call."
         if state == "unknown" and can_retry is False:
             return " Delivery remains unknown. Recovery has ended. Do not resend."
-        if (name == "teamup_send_message" and arguments.get("client_message_id")
-                and state == "refused" and can_retry is False and reason != "key_mismatch"):
-            return " This key is used up. A new message needs a new key."
+        keyed = any(arguments.get(field) for field in (
+            "client_message_id", "client_task_id", "client_progress_id", "client_request_id",
+        ))
+        if keyed and state == "refused" and can_retry is False and reason != "key_mismatch":
+            subject = "message" if name == "teamup_send_message" else "request"
+            return f" This key is used up. A new {subject} needs a new key."
     if code in {"command_not_sent", "command_pending", "command_outcome_unknown"}:
         # An unsettled close holds the room's queue, so a room post would be refused.
         if name != "teamup_finish_task" or arguments.get("outcome") not in ("stale", "superseded"):

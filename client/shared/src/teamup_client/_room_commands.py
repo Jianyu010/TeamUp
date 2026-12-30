@@ -292,6 +292,13 @@ def _result_unavailable() -> ClientError:
     )
 
 
+def _pending() -> ClientError:
+    return ClientError(
+        "command_pending",
+        "The room has an unresolved command. This request was not queued. Wait for the earlier command.",
+    )
+
+
 def _command_not_sent() -> ClientError:
     return ClientError(
         "command_not_sent",
@@ -528,9 +535,7 @@ class RoomCommands[ActiveBinding: Binding]:
                 self._store.block_command(command.operation_id, redact=True, reason="capability_lost")
                 raise self._current_failure(command)
             if pending is not None:
-                raise ClientError(
-                    "command_pending", "The room has an unresolved command. This request was not queued. Wait for the earlier command."
-                )
+                raise _pending()
             return None
         membership = Membership(None, 0)
         marked = False
@@ -634,9 +639,7 @@ class RoomCommands[ActiveBinding: Binding]:
                     if winner.intent != intent:
                         raise ClientError("conflict", "This key belongs to another request.")
                     raise self._current_failure(winner)
-                raise ClientError(
-                    "command_pending", "The room has an unresolved command. This request was not queued. Wait for the earlier command."
-                )
+                raise _pending()
         receipt = command.receipt
         if receipt is None:
             try:
@@ -825,19 +828,19 @@ class RoomCommands[ActiveBinding: Binding]:
         self, pending: StoredCommand, membership: Membership, metadata: dict
     ) -> None:
         if pending.request is None:
-            raise _blocked(pending)
+            raise _pending()
         kind = pending.request["kind"]
         if not self._still_eligible(pending, kind, membership):
             self._store.block_command(pending.operation_id, redact=True, reason="membership_changed")
             return
-        if kind in BOARD_KINDS and self._check_board(pending, metadata):
+        if kind in BOARD_KINDS and self._check_board(pending, metadata, competing=True):
             return
         parameters = pending.request["parameters"]
         version = parameters.get("version")
         if version is not None and metadata.get("current_board_version") != version:
             self._store.block_command(pending.operation_id, reason="stale_board_version", redact=True)
             return
-        raise ClientError("command_pending", "The room has an unresolved command. This request was not queued. Wait for the earlier command.")
+        raise _pending()
 
     _capture = staticmethod(capture_context)
 
@@ -878,13 +881,15 @@ class RoomCommands[ActiveBinding: Binding]:
         with suppress(ClientError):
             await self._dispatch(binding, pending, unoffered=True)
 
-    def _check_board(self, command: StoredCommand, metadata: dict) -> bool:
+    def _check_board(self, command: StoredCommand, metadata: dict, *, competing: bool = False) -> bool:
         assert command.request is not None
         observed = metadata.get("current_board_version")
         expected = command.request["parameters"].get("expected_board_version")
-        if not is_integer(observed, 1) or not is_integer(expected, 1):
-            raise self._read_failure(command, unavailable())
-        if observed < expected:
+        if not is_integer(observed, 1) or not is_integer(expected, 1) or observed < expected:
+            if competing:
+                # An unreadable precondition cannot release another command's
+                # reservation or describe its delivery to the waiting caller.
+                raise _pending()
             raise self._read_failure(command, unavailable())
         if observed == expected:
             return False
@@ -1130,7 +1135,7 @@ class RoomCommands[ActiveBinding: Binding]:
             scope, generation, None, retry_key, intent, body, blocked=True
         )
         if command is None:
-            raise ClientError("command_pending", "The room has an unresolved command. This request was not queued. Wait for the earlier command.")
+            raise _pending()
         raise self._current_failure(command)
 
     @staticmethod

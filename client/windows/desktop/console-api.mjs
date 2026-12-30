@@ -218,9 +218,13 @@ export function makeConsoleApi(mcp, { memberId }) {
       }
       try {
         const result=await call({join:'teamup_join_task',progress:'teamup_report_progress',finish:'teamup_finish_task'}[kind],args);
-        if(key)progressIds.delete(key);
+        if(key && progressIds.get(key)===args.client_progress_id)progressIds.delete(key);
         return {state:ready,...result};
       } catch(error) {
+        if(key && progressIds.get(key)===args.client_progress_id
+            && error.disposition?.state==='refused' && error.disposition.can_retry===false) {
+          progressIds.delete(key);
+        }
         if(error.disposition)return refusal(error);
         throw error;
       }

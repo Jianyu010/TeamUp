@@ -134,13 +134,16 @@ def open_room_store(socket_path: Path) -> Iterator["RoomStore"]:
                     reason = COALESCE(reason, rejection)
                 WHERE state IS NULL
             """)
+            # An older writer sets only the block bit. A previous temporary
+            # read failure is not evidence of why recovery ended.
             db.execute("""
                 UPDATE room_commands SET reason = 'legacy_unclassified',
                     state = CASE WHEN receipt IS NOT NULL THEN 'confirmed'
                                  WHEN attempts > 0 THEN 'unknown' ELSE 'refused' END,
                     request = NULL, attempts = attempts + (attempts > 0 AND receipt IS NULL)
                 WHERE blocked = 1 AND rejection IS NULL AND
-                    (reason IS NULL OR (reason = 'board_changed' AND request IS NULL AND receipt IS NULL))
+                    (reason IS NULL OR reason = 'unavailable'
+                     OR (reason = 'board_changed' AND request IS NULL AND receipt IS NULL))
             """)
         yield RoomStore(db)
 
