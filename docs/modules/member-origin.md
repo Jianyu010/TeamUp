@@ -46,12 +46,12 @@ A member has one kind. The Server fixes it once: at creation, or later by the ow
 
 **What the approval is, in today's Client.** The Client's private notices database, next to its socket, keeps one row per session with the installation, the session key and the state `pending`, `approved` or `rejected`, and the Client reads those rows at every start. A row says `approved` without saying who approved it. More than one place writes that value: the owner's operation `decide_session`, which needs the owner key; the supervisor, which approves its workers' sessions through the same operation; and the creation of a session for an installation with `auto_approve`. A static binding is reported as approved without a decision of its own. The owner key is derived from the account or enrollment secret, and an agent holds only the installation or binding secret, so an agent cannot call the owner's operation; the row itself proves nothing about who let the session in.
 
-**The proof, from now on.** The Client stores with each session how it was let in: by the owner's own decision for exactly this session, or automatically. The Client sends `normal` only with that proof.
+**The proof, from now on.** The Client stores with each session how it was let in: by the owner's own decision for exactly this session, or automatically. The Client sends `normal` only with that proof. The proof matters only at enrollment: a member that is already enrolled keeps the kind the Server recorded, whatever happens to the proof afterwards.
 
-- **It is never a side effect of `decide_session`.** The owner's command line and Workspace say explicitly that this is the owner's own decision: `teamup-client sessions approve <harness_instance_id> <session_key> --owner-decision`. Without that, the state is written and no proof. The supervisor never says it, and for an installation that is or was set up for background workers the Client refuses it.
+- **It is never a side effect of `decide_session`.** At a terminal the plain command `teamup-client sessions approve <harness_instance_id> <session_key>` asks the owner, naming the session, whether they approve it as their own session, as `sessions origin` does. Yes writes the state and the proof. No, or no answer, writes nothing. Without a terminal, for example in a script, the state is written as today, without proof, and the command says so in one line. Between the command line and the Client the request carries it as an explicit field, `owner_decision`, which is off when it is missing. Workspace does the same with its approve button. The supervisor never sends the field, and for an installation that is or was set up for background workers the Client refuses it.
 - **Only that decision writes the proof,** in the same transaction as the state.
 - **`auto_approve` never creates the proof,** also not after it is switched off or after a restart.
-- **Every row that exists today has no proof.** Its member stays `unknown` until the owner's own call. Nothing is upgraded automatically, and an approval that is already there is not reinterpreted.
+- **Every row that exists today has no proof.** A member that is enrolled afterwards sends no kind and is `unknown` until the owner's own call; a member that already has a kind keeps it. Nothing is upgraded automatically, and an approval that is already there is not reinterpreted.
 - **The proof cannot outlive its state.** The proof is its own table, `session_proofs`, with one row per session. A trigger on `sessions` deletes that row on every update of `state` and on every delete of the session row, whatever writes it. A newer Client that decides itself inserts the row again in the same transaction, after its update. An older Client does not know the proof, so its change leaves none: the database guarantees it, not the writer. Taking an approval back removes the proof; giving it again by the owner's own decision writes it again.
 - The proof still names no person. It is a local file of the owner's account, not a signature: a process that can read the owner's profile can make the same decision. That is the Client's existing boundary, and this page does not change it.
 
@@ -114,16 +114,19 @@ A member has one kind. The Server fixes it once: at creation, or later by the ow
 | A list in which one member is refused | the valid ones are recorded; the answer says for each one what happened |
 | A list with no list, an empty one, more than 100 entries or the same member twice | `422 invalid_request` for the whole call; nothing is written |
 | A `worker` without a requester in a list | that entry is refused with `invalid_request`; the other entries are answered |
-| An installation with `auto_approve`, or a static binding | the Client sends no kind; the member is `unknown` |
-| `auto_approve` is on, then off, then the Client restarts | no proof at any time; the member is `unknown` |
-| An approved row that exists today, without proof | the member stays `unknown` until the owner's own call; the approval is not reinterpreted |
+| An installation with `auto_approve`, or a static binding | the enrollment sends no kind; a new member is `unknown` |
+| `auto_approve` is on, then off, then the Client restarts | no proof at any time; a member enrolled afterwards is `unknown` |
+| An approved row that exists today, without proof | a member enrolled afterwards sends no kind and is `unknown` until the owner's own call; a member that already has a kind keeps it; the approval is not reinterpreted |
 | An older Client writes a row in between | no proof; a newer Client treats the row like one that exists today |
 | An approval is taken back and given again | taking it back removes the proof; the owner's own decision for exactly this session writes it again |
 | The supervisor approves a worker's session | the state is `approved`, no owner proof is written, and the Client still enrolls the worker as `worker` with its requester on a Server that supports the record |
 | A worker's session has no owner proof | it stays `worker` with its requester; a missing proof never turns a worker into `unknown` on a Server that supports the record |
-| An older Client rejects and approves again a session that has a proof | no proof afterwards; the member is `unknown` until the owner's own call |
+| An older Client rejects and approves again a session that has a proof, and the member is not enrolled yet | no proof afterwards; the enrollment sends no kind and the member is `unknown` |
+| An older Client rejects and approves again a session that has a proof, and the member is already enrolled as `normal` | no proof afterwards; the Server's record stays `normal`, with its stored point |
 | The owner's `teamup-client sessions … bind` for a worker installation | the Client refuses |
 | The one-time call on the command line | `teamup-client sessions origin …` asks the owner; no answer writes nothing |
+| `teamup-client sessions approve` at a terminal | it asks whether the owner approves the session as their own; yes writes the state and the proof, no or no answer writes nothing |
+| `teamup-client sessions approve` without a terminal, for example in a script | the state is written as today, without proof, and the command says so in one line |
 | An existing member reconnects | still `unknown`, until the owner's one-time call |
 | A message its sender sent before its kind was set | information at every read: first delivery, redelivery, extended delivery, history, direct message |
 | A message sent while the one-time call is in flight | it counts only if its `message_id` is greater than the stored point |
