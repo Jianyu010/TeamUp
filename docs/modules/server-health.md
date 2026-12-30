@@ -64,7 +64,7 @@ Rules:
 
 - The answer needs no sign-in and shows the state and nothing else: no names of operations, rooms, members or paths, no times, no counts and no error text. The reason goes only to the Server's log.
 - It carries `Cache-Control: no-store`. The 503 of `stuck` has no error object. Every other status is the ordinary answer of the Gateway: 503 `unavailable` while the Server is stopping, 404 on a Server without the route.
-- The answer itself needs no worker thread and no database. It comes within about 1 second, also while the probe is stuck.
+- The answer itself needs no worker thread and no database. It comes within about 1 second, also while the probe is stuck; for a test, that means every answer within 2 seconds. A query string and a body are ignored, as `GET /v1/version` ignores them today, and the answer is the same; another method gets the Gateway's ordinary 405.
 - The check only reports. It never restarts the Server, stops a request or changes any state.
 
 **Progress** is only what really worked. A write that was committed is progress. A request whose handler ran on a worker thread and returned is progress, whatever its status; the health check's own probe does not count. A write turn that ended with an error is not progress, and neither is a request that was answered without a worker thread.
@@ -76,22 +76,27 @@ Rules:
 | **The probe waits for a worker thread** | After 1 second | After 30 seconds in which no request has finished |
 | **The probe has a thread, but no result, or it failed** | After 1 second, or at once if it failed | After 30 seconds, if no write was committed in that time either |
 
-- **A busy Server is never `stuck`, with two exceptions.** While writes keep being committed and requests keep finishing, the answer is at most `slow`. The exceptions are:
+- **A busy Server is never `stuck`.** While requests that write keep succeeding, the answer is at most `slow`, with two exceptions. Finished reads alone do not prevent `stuck`, for example on a read-only database, and maintenance can still commit while every request is stuck.
   - A turn that has been running for 30 seconds. Nothing can be committed while it runs, so a Server that still answers reads is called `stuck`.
   - A full database. Small changes that need no new space can still commit, and only the write test ends the error, so the answer becomes `stuck` after 30 seconds all the same: new messages cannot be saved.
 - **No fault of the Server** are answers such as 401, 403, 404, 409 and 422. They do not count as storage errors.
 - **Strangers cannot cause an alarm.** The check needs no sign-in, and many callers cause no more than one probe. The answer depends only on the Server's own work.
 - **Recovery** is automatic. Each kind of storage error is remembered by itself, and the next commit ends all of them except a full database. An error that comes while a commit is finishing is not ended by it. A finished request ends the wait for a worker thread. The answer can stay `slow` for up to 5 seconds longer, until the next probe.
-- **A full database** ends only with a write test (below) that begins to commit after the last such error, whatever other errors came before or after it, because a full database can still commit changes that need no new space.
+- **A full database** shows only after one of this Server's writes has failed; with no write traffic the probe, which writes nothing, still answers `ok`. It ends only with a write test (below) that begins to commit after the last such error, whatever other errors came before or after it, because a full database can still commit changes that need no new space.
 
 **The probe** takes a worker thread like any request, reads from the database, then takes a write turn and locks the database for writing. It releases both without writing anything, so a Server without traffic stays `ok` and the check causes no writes to disk.
 
-- There is at most one probe at a time, and all callers share it. A finished probe is used again for 5 seconds, so frequent calls cause no extra load.
-- **Time when nobody asked** proves nothing by itself. A wait counts from the start of the probe that waits. Failures count from the first to the last of those in a row, however far apart. So one old failure does not make a probe `stuck` that has only just begun to wait. A commit ends what was counted before it, except for the wait for a worker thread, which a finished request ends.
-- The probe waits for its write turn as long as it takes, like maintenance. Once it has the turn, it waits at most 0.1 seconds for a lock that another process holds, so that it does not keep other writes waiting. Not getting the lock is the storage error "locked", as it is for any write, not a failed probe. A lock that is held for a moment can therefore show `slow` for a few seconds.
+- There is at most one probe at a time, and all callers share it. A finished probe is used again for 5 seconds, so frequent calls cause no extra load. A finished probe's `ok` is used again for 5 seconds as well, so a Server that freezes right after a probe can answer `ok` for up to 5 seconds.
+- **Time when nobody asked** proves nothing by itself, and each sign counts its own time.
+  - *Storage error:* the 30 seconds count from the first error that is not over yet, whatever later errors of the same or another kind come.
+  - *A probe that failed for another reason:* they count from the first to the last failure in a row, so one old failure is not enough.
+  - *A probe that waits for a worker thread:* they count from the start of this wait; older failures do not shorten it.
+  - A commit ends what was counted before it, except for the wait for a worker thread, which a finished request ends.
+  - A caller that has waited 1 second gets the answer that the signs give at that moment. The probe goes on for the next caller.
+- The probe waits for its write turn as long as it takes, like maintenance, until the Server is told to stop. Once it has the turn, it waits at most 0.1 seconds for a lock that another process holds, so that it does not keep other writes waiting. Not getting the lock is the storage error "locked", as it is for any write, not a failed probe. A lock that is held for a moment can therefore show `slow` for a few seconds.
 - A probe that took 1 second or longer shows `slow` until the next probe has answered.
 
-**The write test.** After a storage error somebody must write to find out whether it is over. A second maintenance loop does this every 5 seconds, and only while there is an error: it writes 64 KiB into a new table, removes the table and commits. A success means that writes of this size work again. A larger one can still fail, and then the error is back at once. It waits at most 0.1 seconds for a lock that another process holds, so it does not keep other writes waiting: not getting the lock is an answer too. Nothing remains in the data. The first test that succeeds can leave the file up to 100 KiB larger, and later writes use that space. A health request never causes such a write.
+**The write test.** After a storage error somebody must write to find out whether it is over. A second maintenance loop does this every 5 seconds, and only while there is an error: it writes 64 KiB into a new table, removes the table and commits. A success means that writes of this size work again. A larger one can still fail, and then the error is back at once. It waits at most 0.1 seconds for a lock that another process holds, so it does not keep other writes waiting: not getting the lock is an answer too. Nothing remains in the data. The first test that succeeds can leave the file up to 100 KiB larger, and later writes use that space. The health request itself writes nothing; a storage error that the probe is the first to record starts the write test.
 
 **The log** gets one warning from `teamup_server.health` when the answer or its reason changes, noticed when somebody asks. The same line comes at most once a minute. If the answer changed to it more often, the next line says how many times. The answer itself is never held back. The lines contain no names. Which write turn is stuck is in the [maintenance report](#slow-maintenance-passes).
 
@@ -135,16 +140,17 @@ Each line says what must be seen. The tests come from these.
 | One write holds the write turn for 40 seconds | 200 `slow` while it has run for less than 30 seconds; 503 `stuck` after that; every answer within about 1 second; 200 `ok` after the turn has ended |
 | Forty stuck writers take every request thread | 200 `slow` after 1 second; 503 `stuck` after 30 seconds; every answer within about 1 second; `GET /v1/version` gets no answer |
 | A busy Server that still makes progress: forty requests in flight, each finishing within a few seconds, writes keep being committed | 200 `ok` or 200 `slow`, never `stuck`, for as long as requests keep finishing |
-| The database is full | 200 `slow` at once; the write test every 5 seconds; 200 `ok` after a write test has committed |
+| The database is full, and one of this Server's writes has failed | 200 `slow` at once; the write test every 5 seconds; 200 `ok` after a write test has committed |
+| The database is full, and no write of this Server has failed yet | 200 `ok`: nothing has recorded the error |
 | The database is full, and small changes that need no new space still commit | 503 `stuck` after 30 seconds, although those commits succeed: the storage error is not over |
-| A Server that is stopping | 503 `unavailable` |
+| A Server that is stopping | 503 `unavailable`; a probe that waits for the write turn gives up without taking it, and the stop does not wait for it |
 | An older Server, or any unknown path | 404 |
 | The reason for `slow` or `stuck` | only in the Server's log; at most one line a minute; no names in it |
 | A Server that stays `stuck` for an hour | nothing restarts and nothing changes; the answer stays 503 `stuck` |
 
 ## Interfaces of Collaboration and the Gateway
 
-- `Collaboration.probe_storage()` reads, then takes a write turn and SQLite's write lock, and writes nothing. It returns nothing and raises when any of that fails, except when another process holds the lock: that it only records for `storage_error()`. It can wait as long as another write holds the turn; a stop ends that wait.
+- `Collaboration.probe_storage()` reads, then takes a write turn and SQLite's write lock, and writes nothing. It returns nothing and raises when any of that fails, except when another process holds the lock: that it only records for `storage_error()`. It can wait as long as another write holds the turn. That wait ends when the Server is told to stop, that is when `Collaboration.close()` has begun and the storage is `closing`; the probe then gives up without taking its turn, so a probe that waits never makes a stop of the Server take longer.
 - `Collaboration.seconds_since_commit()` returns the seconds since a write was last committed, or `None` if none was. A turn that failed or wrote nothing does not count.
 - `Collaboration.storage_error()` returns SQLite's name of the oldest storage error that is not over yet, and the seconds since then, or `None`. The name is `storage_closed` if the storage guard has closed the storage.
 - `Collaboration.retry_storage()` runs the write test if there is a storage error and does nothing otherwise. It always returns `False`, so it can be scheduled like a maintenance pass, and logs no error, because the health check reports it.
