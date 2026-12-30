@@ -47,6 +47,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from scripts.ci.gate import (
+    BRANCH_OVERRIDE_SUCCESS,
+    BRANCH_SUCCESS,
     CONTEXT,
     FORK_SUCCESS,
     HOLD,
@@ -64,6 +66,9 @@ from scripts.ci.gate import (
 )
 
 BASE = "main"
+# Green texts the gate writes for a target other than main (docs/ci/README.md). They never count
+# for a pull request into main, in the plan or right before the merge.
+LAB_TEXTS = frozenset({BRANCH_SUCCESS, BRANCH_OVERRIDE_SUCCESS})
 # How a PR names the freeze issue it repairs: a plain reference, never a closing keyword, which
 # would close the freeze issue on merge, before main is proven green (docs/ci/README.md, 冻结).
 _REF = r"\s*:?\s+(?:([\w.-]+/[\w.-]+))?#([1-9][0-9]*)\b"
@@ -254,6 +259,8 @@ def still_mergeable(
     gate = gate_state(checks, sha)
     if gate != "success":
         return f"`{CONTEXT}` is {gate} now"
+    if gate_description(checks, sha) in LAB_TEXTS:
+        return "its green gate is for another target"
     if pull.get("author_association") not in TRUSTED_AUTHORS:
         manual = LABEL in labels
         expected = OVERRIDE_SUCCESS if manual else FORK_SUCCESS
@@ -330,6 +337,8 @@ def facts(gh: GitHub, required: list[str], checks: GitHub | None = None) -> list
         gate = gate_state(checks, sha)
         if gate == "success" and tier1_problems(checks.check_runs(sha), required):
             gate = "pending"
+        if gate == "success" and gate_description(checks, sha) in LAB_TEXTS:
+            gate = "pending"  # a green result for another target never counts for main
         if gate != "success":
             # One read, no wait: a conflict stops tier 1 itself, so it is reported either way.
             detail = gh.call("GET", f"/pulls/{number}") or {}
