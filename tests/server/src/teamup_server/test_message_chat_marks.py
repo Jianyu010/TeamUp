@@ -357,7 +357,11 @@ def test_a_repeat_on_the_room_commands_way_never_conflicts_and_the_first_mark_st
             "expected_board_version": world.client.get(
                 f"/v1/rooms/{room}/board", headers=bearer(sender_token)
             ).json()["version"],
-            "membership_id": world.membership[(sender_token, room)],
+            "membership_id": world.client.get(
+                f"/v1/rooms/{room}/membership-state",
+                headers=bearer(sender_token),
+                params={"expected_member_id": _sender},
+            ).json()["membership_id"],
         }
         if mark is not None:
             parameters[MARK_FIELD] = mark
@@ -368,6 +372,10 @@ def test_a_repeat_on_the_room_commands_way_never_conflicts_and_the_first_mark_st
                 "operation_id": operation,
                 "kind": "send_message",
                 "room_id": room,
+                "server_generation": world.client.get(
+                    "/v1/sync/capabilities", headers=bearer(sender_token)
+                ).json()["server_generation"],
+                "expected_member_id": _sender,
                 "parameters": parameters,
             },
         )
@@ -450,6 +458,19 @@ def test_the_stored_result_is_the_same_in_events_history_and_direct_messages(wor
 # --- 4. Marks go with their messages -----------------------------------------------------------
 
 
+def copy_database(source, target):
+    """Copy a live SQLite database with its write-ahead log and shared-memory file; a
+    restore that replaces only the main file would leave the old log in charge."""
+    for suffix in ("", "-wal", "-shm"):
+        if (source.parent / (source.name + suffix)).exists():
+            shutil.copy(
+                source.parent / (source.name + suffix),
+                target.parent / (target.name + suffix),
+            )
+        elif (target.parent / (target.name + suffix)).exists():
+            (target.parent / (target.name + suffix)).unlink()
+
+
 def marks_in(db):
     with sqlite3.connect(db) as connection:
         return connection.execute("SELECT COUNT(*) FROM message_chat_marks").fetchone()[
@@ -475,20 +496,27 @@ def test_marks_go_with_a_purged_room_and_come_back_with_a_restore(world):
     invited = world.client.post(
         f"/v1/rooms/{private_id}/invitations",
         headers=bearer(reader_token),
-        json={"member_id": _sender, "client_request_id": str(uuid4())},
+        json={
+            "member_id": _sender,
+            "client_request_id": str(uuid4()),
+        },
     )
     assert invited.status_code in (200, 201, 409), invited.text
+    answer = invited.json()
+    answer = answer.get("invitation", answer)
     joined = world.client.post(
         f"/v1/rooms/{private_id}/join",
         headers=bearer(sender_token),
-        json={"invitation_id": invited.json()["invitation_id"]},
+        json={
+            "invitation_id": answer["invitation_id"],
+        },
     )
     assert joined.status_code in (200, 201, 409), joined.text
     world.ack(sender_token, private_id)
     world.send(sender_token, private_id, "purged", "purged", mark=True, mention=reader)
     assert marks_in(world.db) == 1
     backup = world.db.with_suffix(".backup")
-    shutil.copy(world.db, backup)
+    copy_database(world.db, backup)
     archived = world.client.post(
         f"/v1/rooms/{private_id}/archive", headers=bearer(reader_token)
     )
@@ -496,7 +524,7 @@ def test_marks_go_with_a_purged_room_and_come_back_with_a_restore(world):
     world.now[0] += timedelta(days=2)  # past the private room's grace
     world.store.sweep_private_rooms()
     assert marks_in(world.db) == 0, "a mark outlived its room"
-    shutil.copy(backup, world.db)  # the restore
+    copy_database(backup, world.db)  # the restore
     assert marks_in(world.db) == 1
 
 
