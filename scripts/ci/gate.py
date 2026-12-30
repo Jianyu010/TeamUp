@@ -709,7 +709,7 @@ NO_FORK_REVIEW = (
     "Green is not evidence of a review."
 )
 NO_BRANCH_REVIEW = (
-    "No OpenCode review for this target: it runs on the PR into main. "
+    "No OpenCode review for this target: it runs on the PR into `main`. "
     "Green is not a review; the Lab's own review is still required."
 )
 NO_LIMIT = 10**9
@@ -1420,7 +1420,10 @@ REJUDGES = 2
 REJUDGE_DELAY_S = 30.0
 FORK_SUCCESS = "Accepted guide passed native CI and fork review (automatic)"
 AUTO_SUCCESS = "tier 1 passed and the AI review is clean (automatic)"
-BRANCH_SUCCESS = "tier 1 passed; no AI review on this target, so green is not a review (automatic)"
+BRANCH_SUCCESS = (
+    "tier 1 passed; no AI review on this target, so green is not a review: "
+    "an independent review in the Lab is still required (automatic)"
+)
 AUTO_PENDING = "automatic route: "
 OVERRIDE_SUCCESS = f"tier 1 passed; AI review overridden by a maintainer (`{LABEL}`)"
 OVERRIDE_PENDING = f"`{LABEL}`: "
