@@ -190,7 +190,10 @@ async def run_turn(kind: str, executable: Path, home: Path, workspace: Path,
     try:
         with closing(process):
             try:
-                line = await asyncio.to_thread(_read_line, report_r)
+                try:
+                    line = await asyncio.wait_for(asyncio.to_thread(_read_line, report_r), timeout=10)
+                except TimeoutError:  # a keeper that never reports ends the turn
+                    line = ""
                 if line:
                     pid, pgid, when = line.split(" ", 2)
                     # No record and no "go" unless the number leads its own group
@@ -201,6 +204,8 @@ async def run_turn(kind: str, executable: Path, home: Path, workspace: Path,
                             started = bool(record(*identity))
                         except Exception:  # noqa: BLE001 - a failed record means no "go"
                             started = False
+                            print(json.dumps({"worker_turn": "journal_record_failed"}),
+                                  file=sys.stderr, flush=True)
                 if started:
                     os.write(go_w, b"g")
             finally:
@@ -213,7 +218,11 @@ async def run_turn(kind: str, executable: Path, home: Path, workspace: Path,
                     os.close(life_w)
                     life_done = True
                     with suppress(TimeoutError):
-                        await asyncio.wait_for(asyncio.shield(turn.exited), timeout=5)
+                        await asyncio.wait_for(asyncio.shield(turn.exited), timeout=2)
+                    if process.get_returncode() is None:
+                        # The keeper did not notice: end it.
+                        with suppress(ProcessLookupError):
+                            os.killpg(process.get_pid(), signal.SIGKILL)
                     raise ValueError("Worker turn was not started")
                 life_done = True
                 await turn.run(process, prompt, life_w)

@@ -77,6 +77,7 @@ class Supervisor:
         self.tasks = set()
         self.locks = {}
         self.enabled = False
+        self.revoked = False
         self.approvals = None
         self.sharing = None
 
@@ -132,6 +133,11 @@ class Supervisor:
                 for task in self.tasks:
                     task.cancel()
                 await asyncio.gather(*self.tasks, return_exceptions=True)
+                if self.revoked:
+                    self.db.execute(
+                        "UPDATE launches SET pid=NULL, pgid=NULL, started=NULL "
+                        "WHERE grant_id=? AND pid IS NOT NULL", (self.policy.digest,)
+                    )
 
     def _reserve(self, task, kind, consent=None):
         self.policy.check()
@@ -271,6 +277,10 @@ class Supervisor:
                 self.policy.check()
             except (OSError, ValueError, LocalError) as exc:
                 self.enabled = False
+                # The policy ended the turn, not the Client: each cancelled turn
+                # clears its record once its group is stopped, so that no
+                # interruption is reported at the next start.
+                self.revoked = True
                 for task in self.tasks - {asyncio.current_task()}:
                     task.cancel()
                 if self.sharing:
@@ -587,6 +597,11 @@ class Supervisor:
             self.db.execute("UPDATE launches SET state='blocked' WHERE task=?", (worker.task,))
             _log("blocked", worker.number, exc)
             return
+        except asyncio.CancelledError:
+            # The turn task has ended by now, so its group is stopped.
+            if self.revoked:
+                self._clear_record(worker.task)
+            raise
         self.db.execute("UPDATE launches SET state='active' WHERE task=?", (worker.task,))
         _log("active", worker.number)
 
@@ -635,6 +650,10 @@ class Supervisor:
                 _log("reply_blocked", worker.number, exc)
                 state = "blocked"
                 self._clear_record(worker.task)
+            except asyncio.CancelledError:
+                if self.revoked:
+                    self._clear_record(worker.task)
+                raise
             self.db.execute("UPDATE replies SET state=? WHERE task=? AND event=?",
                             (state, worker.task, event))
 
