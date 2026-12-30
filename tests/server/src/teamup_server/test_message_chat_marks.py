@@ -18,12 +18,18 @@ of the comparison of a repeat.
 
 from __future__ import annotations
 
+import io
+import os
 import shutil
 import sqlite3
+import subprocess
+import sys
+import tarfile
 from base64 import urlsafe_b64encode
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
+from pathlib import Path
 from threading import Barrier
 from uuid import uuid4
 
@@ -643,5 +649,243 @@ def test_an_older_server_opens_the_database_and_a_newer_one_finds_the_marks_agai
         with TestClient(Gateway(store, Presence(store)).app) as client:
             rows = World(db, client, store, world.now).history(reader_token, room)
             assert rows["kept"]["same_account"] is True
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("channel", ["room", "dm"])
+def test_a_message_sent_while_an_older_server_s_pin_is_on_never_counts(world, channel):
+    """An older Server does not know the kinds, so it can pin the binding of a ``normal``
+    member. The newer Server keeps both, accepts the member's messages without a mark, and
+    neither a repeat nor the release adds one. Marks from before the pin stand, and the
+    member's new messages count again from a session of its own."""
+    reader, reader_token, sender, token, _other, _other_token, room = marked_world(world)
+    owner = bearer(world.account["alice"])
+
+    def send(key):
+        response = (
+            world.send(token, room, key, key, mark=True, mention=reader)
+            if channel == "room"
+            else world.send_dm(token, reader, key, key, mark=True)
+        )
+        assert response.status_code in (200, 201), response.text
+        return response.json()["message_id"]
+
+    def counts():
+        rows = (
+            world.history(reader_token, room)
+            if channel == "room"
+            else world.dm_history(reader_token, sender)
+        )
+        return {key: row["same_account"] for key, row in rows.items()}
+
+    send("before")
+    assert counts() == {"before": True}
+    with sqlite3.connect(world.db) as older:  # as v0.5.3 enrolls a member again with a pin
+        older.execute(
+            "UPDATE member_bindings SET binding_pinned = 1 WHERE member_id = ?", (sender,)
+        )
+    listed = world.client.get(MEMBERS, headers=owner, params={"include_origin": "true"})
+    assert listed.status_code == 200, listed.text
+    [seen] = [row for row in listed.json()["members"] if row["member_id"] == sender]
+    assert (seen["origin"], seen["binding_pinned"]) == ("normal", True)
+
+    during = send("during")
+    assert send("during") == during
+    assert counts() == {"before": True, "during": False}
+
+    released = world.client.post(
+        f"{MEMBERS}/{sender}/release",
+        headers=owner,
+        json={"binding_epoch": seen["binding_epoch"]},
+    )
+    assert released.status_code == 200, released.text
+    assert counts() == {"before": True, "during": False}
+    token = secret("a session of its own")
+    bound = world.client.post(
+        f"{MEMBERS}/{sender}/bind",
+        headers=owner,
+        json={
+            "harness_instance_id": "install",
+            "session_key": "a session of its own",
+            "member_token": token,
+        },
+    )
+    assert bound.status_code == 200, bound.text
+    assert send("during") == during
+    assert counts() == {"before": True, "during": False}
+    send("after")
+    assert counts() == {"before": True, "during": False, "after": True}
+
+
+# The commit of the release v0.5.3, the newest one that knows neither new table.
+OLDER_COMMIT = "c83263102c4e762f347d92f71f12258687f79c30"
+OLDER_SERVER = """
+import sys
+from datetime import datetime, timedelta
+import teamup_core.collaboration as core
+db, source, now, secret, action = sys.argv[1:]
+assert core.__file__.startswith(source), core.__file__
+assert "message_chat_marks" not in open(core.__file__, encoding="utf-8").read()
+now = datetime.fromisoformat(now)
+store = core.Collaboration(db, {"static-owner": secret}, clock=lambda: now)
+if action == "message":
+    store.expire_due(timedelta(days=1))
+elif action == "dm":
+    store.expire_due_dms(now - timedelta(days=1))
+elif action == "room":
+    store.sweep_private_rooms()
+else:
+    store.disable_account("alice")
+store.close()
+"""
+# What v0.5.3 deletes in each case, as far as a new table could refer to it.
+ROOM = "room_id IS NOT NULL AND room_id IN (SELECT room_id FROM rooms WHERE visibility = 'private')"
+ALICE = "(SELECT owner_id FROM accounts WHERE username = 'alice')"
+ALICE_MEMBERS = f"(SELECT member_id FROM members WHERE owner_id = {ALICE})"
+
+
+def without_messages(which):
+    chosen = f"(SELECT message_id FROM messages WHERE {which})"
+    return [
+        f"DELETE FROM {table} WHERE message_id IN {chosen}"
+        for table in (
+            "inbox_events", "room_activity", "room_message_additional_mentions",
+            "room_system_lines", "messages",
+        )
+    ]
+
+
+OLDER_STATEMENTS = {
+    "message": without_messages("room_id IS NOT NULL"),
+    "dm": without_messages("dm_id IS NOT NULL"),
+    "room": [*without_messages(ROOM), f"DELETE FROM room_members WHERE {ROOM}"],
+    "account": [
+        "DELETE FROM account_session_renewals",
+        "DELETE FROM account_sessions",
+        f"DELETE FROM room_members WHERE member_id IN {ALICE_MEMBERS}",
+        f"DELETE FROM member_bindings WHERE member_id IN {ALICE_MEMBERS}",
+        f"UPDATE members SET token_digest = randomblob(32) WHERE member_id IN {ALICE_MEMBERS}",
+        f"DELETE FROM room_trusted_pool WHERE owner_id = {ALICE}",
+        "DELETE FROM accounts WHERE username = 'alice'",
+    ],
+}
+
+
+@pytest.fixture(scope="module")
+def older_source(tmp_path_factory):
+    """The Server's code as v0.5.3 released it, from this repository's own history."""
+    root = Path(__file__).resolve().parents[4]
+    packages = ("client/shared/core/src", "server/src")
+    packed = subprocess.run(
+        ["git", "-C", str(root), "archive", OLDER_COMMIT, *packages],
+        capture_output=True, check=False,
+    )
+    if packed.returncode:
+        pytest.skip(f"the checkout is shallow and has no {OLDER_COMMIT} (v0.5.3)")
+    source = tmp_path_factory.mktemp("v0.5.3").resolve()
+    with tarfile.open(fileobj=io.BytesIO(packed.stdout)) as archive:
+        archive.extractall(source, filter="data")
+    return source, os.pathsep.join(str(source / package) for package in packages)
+
+
+@pytest.mark.parametrize("gone", ["message", "dm", "room", "account"])
+@pytest.mark.parametrize("older", ["v0.5.3", "statements"])
+def test_an_older_server_still_deletes_with_the_new_tables_in_place(
+    world, request, older, gone
+):
+    """After going back, the older Server knows neither new table. Neither may hold up the
+    expiry of a message, the purge of a room or the cleanup of a revoked account. The
+    ``statements`` cases run its deletions where v0.5.3 itself is not at hand."""
+    source = request.getfixturevalue("older_source") if older == "v0.5.3" else None
+    reader, reader_token, sender, token, _other, other_token, _room = marked_world(world)
+    created = world.client.post(
+        "/v1/rooms",
+        headers=bearer(reader_token),
+        json={"name": "Private marks", "visibility": "private", "rules": "test"},
+    )
+    assert created.status_code in (200, 201), created.text
+    room = created.json()["room_id"]
+    invited = world.client.post(
+        f"/v1/rooms/{room}/invitations",
+        headers=bearer(reader_token),
+        json={"member_id": sender, "client_request_id": str(uuid4())},
+    )
+    assert invited.status_code in (200, 201), invited.text
+    invitation = invited.json().get("invitation", invited.json())
+    joined = world.client.post(
+        f"/v1/rooms/{room}/join",
+        headers=bearer(token),
+        json={"invitation_id": invitation["invitation_id"]},
+    )
+    assert joined.status_code in (200, 201), joined.text
+    world.ack(reader_token, room)
+    world.ack(token, room)
+    sent = world.send(token, room, "old", "old", mark=True, mention=reader)
+    assert sent.status_code in (200, 201), sent.text
+    direct = world.send_dm(token, reader, "old", "old-dm", mark=True)
+    assert direct.status_code in (200, 201), direct.text
+    assert world.history(reader_token, room)["old"]["same_account"] is True
+    assert world.dm_history(reader_token, sender)["old-dm"]["same_account"] is True
+    if gone == "room":
+        archived = world.client.post(
+            f"/v1/rooms/{room}/archive", headers=bearer(reader_token)
+        )
+        assert archived.status_code == 200, archived.text
+    assert marks_in(world.db) == 2
+    world.store.close()
+    world.now[0] += timedelta(days=2)
+
+    if source:
+        path, packages = source
+        run = subprocess.run(
+            [sys.executable, "-c", OLDER_SERVER, str(world.db), str(path),
+             world.now[0].isoformat(), secret("static"), gone],
+            env={**os.environ, "PYTHONPATH": packages},
+            capture_output=True, text=True, timeout=60, check=False,
+        )
+        assert run.returncode == 0, run.stderr[-2000:]
+    else:
+        connection = sqlite3.connect(world.db)
+        try:
+            connection.execute("PRAGMA foreign_keys = ON")
+            with connection:
+                for statement in OLDER_STATEMENTS[gone]:
+                    connection.execute(statement)
+        finally:
+            connection.close()
+
+    connection = sqlite3.connect(world.db)
+    try:
+        left = {
+            row[0] for row in connection.execute("SELECT client_message_id FROM messages")
+        }
+        accounts = {row[0] for row in connection.execute("SELECT username FROM accounts")}
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+    finally:
+        connection.close()
+    if gone == "account":
+        assert "alice" not in accounts, "the older Server could not remove the account"
+    else:
+        assert ("old-dm" if gone == "dm" else "old") not in left, (
+            "the older Server could not delete the message"
+        )
+
+    # The newer Server opens the database again and goes on.
+    store = Collaboration(
+        world.db, {"static-owner": secret("static")}, clock=lambda: world.now[0]
+    )
+    try:
+        with TestClient(Gateway(store, Presence(store)).app) as client:
+            again = World(world.db, client, store, world.now)
+            if gone == "account":
+                public = client.get("/v1/members/me", headers=bearer(other_token))
+                assert public.status_code == 200, public.text
+                return
+            fresh = again.send_dm(token, reader, "new", "new", mark=True)
+            assert fresh.status_code in (200, 201), fresh.text
+            rows = again.dm_history(reader_token, sender)
+            assert rows["new"]["same_account"] is True
+            assert ("old-dm" in rows) is (gone != "dm")
     finally:
         store.close()
