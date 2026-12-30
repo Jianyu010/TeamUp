@@ -614,7 +614,10 @@ def test_a_creation_whose_answer_was_lost_is_repeated_and_not_doubled(ws):
             first = pool.submit(page.create, **entries)
             assert lost.reached.wait(allow(8)), "The Server never committed the creation"
             lost.release.set()
-            assert first.result(timeout=allow(30)) == (503, {"state": "command_outcome_unknown"})
+            assert first.result(timeout=allow(30)) == (503, {
+                "state": "command_outcome_unknown",
+                "disposition": {"state": "unknown", "reason": "outcome_unknown", "holds_slot": True, "can_retry": True},
+            })
         status, again = page.create(**entries)
         (room,) = stack.api.call("GET", "/v1/rooms", stack.reader.token)["rooms"]
         assert (status, again["room_id"]) == (200, room["room_id"]), again
