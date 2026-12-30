@@ -25,8 +25,8 @@ checks this independently for explicit grants, interactive requests and
 sharing, even when a task is created without MCP. Ineligible tasks cannot
 open forms or consume launch slots. No additional account field is exposed.
 
-Which permission a request is checked against, and how a permission is added,
-changed and taken back while the Client runs, is specified in
+MCP cannot grant or change a worker permission. The Client checks the verified
+Server, account and room under the rules in
 [Workers inside the one normal Client](managed-workers.md#workers-inside-the-one-normal-client-993).
 
 

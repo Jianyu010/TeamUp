@@ -80,8 +80,8 @@ cause an implicit switch to another tool, member or approval mode.
 ## Dispatch between Clients
 
 The lead and execution host may use different Clients on the same Server
-under one account. This also covers two independent profiles on one
-machine. The lead creates an ordinary unaddressed task
+under one account on different physical devices. Each device runs one Client.
+The lead creates an ordinary unaddressed task
 such as `[spawn:dsh@<receiver-member-uuid>] Review the parser`. A receiver
 is a room member on the **target** Client. Look up its exact member ID
 in the Server roster. Local titles without a target retain their meaning
@@ -89,8 +89,8 @@ only for a local grant. Targeted titles never fall back to a local launch.
 The native CLI, its workspace, credentials and session history stay on
 the target machine. Each Client communicates with the shared Server.
 
-The target owner can provision a dedicated static receiver on a stopped
-profile with `workers init-receiver`. With that profile running,
+The target owner can provision a dedicated static receiver in the device’s
+existing profile while its Client is stopped with `workers init-receiver`. With that profile running,
 `workers receive` registers the receiver, joins through ordinary admission
 and reads and acknowledges the Board. It reports the receiver ID even
 when it needs an invitation. This preparation confers no launch permission.
@@ -204,6 +204,505 @@ ignores older tasks, messages, Board instructions and other members' tasks.
 The Server's task creator, current binding and grant determine eligibility.
 A task cannot supply launch flags, an executable, native ID, workspace, grant
 or permission. The supervisor never changes the owner's installation defaults.
+
+## Workers inside the one normal Client (#993)
+
+For [#993](https://github.com/Jianyu010/TeamUp/issues/993). This section is its
+contract. No code follows before the integrator and a reviewer from another
+account agree, and it is not part of the third candidate.
+
+**One Client per physical device.** The desktop app and command line use
+the same normal Client. A worker is a session inside it. No step, fallback,
+rollback or test may start another Client beside the owner's, even with
+another profile, transport or OS environment. A remote receiver needs a
+different device. Use in-process doubles or a dedicated device with no
+running Client for tests. With an older Client already running, ask the
+owner to update it and leave it alone.
+
+**Security prerequisite.** Today a worker runs with the owner's OS rights
+and can read the Client profile, including the owner IPC credential and
+session approvals. A separate workspace or HOME does not prevent this.
+[Decision on #1008](https://github.com/Jianyu010/TeamUp/issues/1008#issuecomment-8232126085)
+keeps step 2 and all later worker launches off for everyone on every platform
+until the OS isolates the worker and its children from both the profile and
+the owner socket. No supported setup provides that today. There is no
+opt-in bypass. Step 1 adds only the idle manager and read-only status.
+It neither enables new launches nor changes existing policy behavior.
+
+**What this section replaces.** These changes apply at the named step, subject to the security prerequisite.
+
+- From step 2 on, `serve --worker-policy POLICY` no longer enables the worker
+  part; see "Today's policies, older Clients and Servers".
+- From step 2 on, a new or changed permission no longer needs a restart of the
+  Client; see "Where the permissions live and who may write them".
+- From step 2 on, a permission is no longer read from a file that the owner
+  edits; see the same section.
+- From step 3 on, the launch journal is split between three owners; see "The
+  three parts and what each one owns".
+
+The following rules continue to apply throughout: the execution boundary, leader sharing, dispatch
+between Clients, interactive requests on a trusted receiver, the keeper, the
+gate, the second check and the interruption message.
+
+### Steps
+
+Four steps. Each one works by itself, can be tested alone and can be taken back
+alone.
+
+| Step | What it adds | Why here |
+| --- | --- | --- |
+| 1 | The worker manager exists in every Client, also in one that runs without `--worker-policy`. Everything else is as today: `--worker-policy` behaves as it does now, and a Client without a permission starts nothing and says nothing new in a room | Later steps need a manager in the normal Client |
+| 2 | The permissions are their own part: scoped permissions, owner-only `worker_permissions`, policy import, bounded waits, eight device slots and refusal codes | A manager that can start something must be governed before a room can reach it |
+| 3 | The order of a start: room side, device slot, permission check and charge, link and process identity, revision check before "go" | It needs both earlier steps |
+| 4 | The owner may adjust the device limit | Steps 2 and 3 already enforce a fixed limit of eight |
+
+Taking a step back leaves the earlier steps in place. Step 1 taken back means the
+Client returns to its earlier behavior without the idle manager. Rolling
+back step 4 restores eight slots. Existing turns finish and count against
+the limit. Rolling back step 3 restores step 2 accounting only after
+outstanding starts are reconciled. Preserve charges, keys and evidence
+of live processes. Refuse a rollback that cannot preserve them.
+
+### The three parts and what each one owns
+
+| Part | Does | Doesn't | Owns |
+| --- | --- | --- | --- |
+| Worker manager, one for each Client | Finds the apps on this device; reserves one free slot of the device; creates, resumes, watches and ends agent sessions | Hold a room or a permission; learn anything about a room or a permission; start anything it was not asked to start | The turn journal: one row for each turn, with its process number, process group, start time and state |
+| Permissions | Keeps the owner's permissions, each limited to one room, with end time and limits; checks every request; counts used places | Start a process; read a task's text; widen a permission | The permission records and the used places of each permission |
+| The Client's room side | Confirms who asks and for which task; brings the new session into the room; passes on tasks and reports | Start a process; widen a permission | The link between a session and its task: task, session, member, binding epoch and the reply keys |
+
+The room side checks eligibility before asking for a slot. The permissions
+part authorizes and charges the start before the manager launches anything.
+The manager learns what to start or end, never why. It reads no permission.
+
+The public interface between the parts, which the code will implement under these
+names:
+
+| From | To | Operation | Carries |
+| --- | --- | --- | --- |
+| Room side | Worker manager | `reserve` | nothing about a room or a permission |
+| Worker manager | Room side | the reservation | the turn identifier, or a refusal with the reason |
+| Room side | Permissions | `charge` | the verified Server and account, the room, who asks, the task's key, the app, the folder, whether it is a first launch or a follow-up, and the turn identifier |
+| Permissions | Room side | the answer | charged or refused with the reason, and the revision of the permission |
+| Room side | Worker manager | `identity` | the turn identifier; the manager records the gate's process identity |
+| Room side | Permissions | `recheck` right before "go" | the turn identifier and the revision |
+| Room side | Worker manager | `go`, or `release` | the turn identifier |
+| Worker manager | Room side | `running` | how many turns run, and which turns ended without a result |
+| Owner | Permissions | `worker_permissions` | one permission record, with the action `add`, `change`, `show` or `remove` |
+
+The worker manager mints the turn identifier, and it is opaque. The room side's
+link and the permission's charge carry it, so that the three records can be
+joined without the manager holding anything about a room.
+
+The rest of the Client reaches the worker part today through `running`, `review`,
+`owns`, `submit_event` and the driver call of the key `managed-worker`. With this
+section these become calls on the room side, which then asks the permissions and
+the manager. The worker modules keep importing only the Client's configuration,
+its local files, its protocol types and its IPC wrapper, and they reach a harness
+only through the injected turn function.
+
+What the manager stores and what it is handed is tested through this interface
+inside one process, not through a Client. The status of "Seeing the manager" is
+checked with a real Client as well.
+
+Today's `launches` table holds all three together, in the private file
+`<socket>.workers.sqlite3` next to the Client's socket. That file stays one file,
+and each part writes only its own tables in it. The columns of today go to the
+owners above:
+
+| Column today | Owner after the split |
+| --- | --- |
+| `task`, `session`, `member`, `epoch`, `kind` | the room side |
+| `grant_id`, `number` | the permissions |
+| `pid`, `pgid`, `started`, `state` | the worker manager |
+| the `replies` table, with the answer key of each event | the room side |
+
+Today a used place is counted for the digest of the policy file, so that a changed
+file starts a new count. With this section it is counted for the permission record
+itself: a record has an identifier of its own, a change of that record keeps its
+used places, and only a new record starts with none.
+
+The task's key, the turn identifier and the revision of the permission are stored
+with the charge, in the permissions' own table. Every change of a record raises
+its revision.
+
+The `launches.reply_event` column that pull request 997 adds belongs to the room
+side with this section, because it links an answer to a turn: the room side owns
+the answer keys, and the manager keeps the process record.
+
+Three rules hold the worker manager, and each one has a test:
+
+1. Joining or leaving a room never creates, ends or restarts the worker manager.
+2. All rooms share the same worker manager.
+3. The worker manager keeps no room or permission state.
+
+### Where the permissions live and who may write them
+
+Each local permission belongs to exactly one `(server_id, owner_id, room_id)`
+in this profile. The Client supplies the Server identity and signed-in
+account ID from the selected connection. Require all three on add, import,
+lookup, change, removal, charge and recheck. Scope task keys and used places
+accordingly. Never use the room ID, username or transport address alone.
+If identity cannot be verified, refuse the request without charging it.
+
+A [verified connection move](client-console.md#changing-a-workspaces-connection-577)
+from SSH to HTTPS preserves the record and its usage. The Client compares
+`server_id` from `GET /v1/server-identity` on both connections and verifies
+the migration ticket and proof for the same `owner_id`. The changed profile
+records both under `expected_server`. Check the current account too.
+An unverified address change grants nothing.
+
+**Worker installation.** For [member origin (#984)](https://github.com/Jianyu010/TeamUp/blob/1efe576c4acf551ccd5764d61731485b35f0510b/docs/modules/member-origin.md#the-rules),
+an installation set up for background workers is one reserved for them
+by a worker policy, import or permission, or previously used for workers.
+The Client records that designation durably by installation identity before
+first use. It survives revocation, restart and key rotation. Sessions on it
+come only from the supervisor with origin `worker` and the requester.
+Refuse ordinary approval, auto-approval, owner binding and `connect_binding`
+even with force. In the opposite order, refuse a grant or import on an
+installation with a non-worker session, ordinary approval or auto-approval.
+Check session history and the designation under the same exclusion as
+approval and grant. Concurrent attempts cannot both succeed. Uncertain
+legacy ownership requires a separate unused installation. None of these
+checks rely on a claim by the session.
+
+There is one way to write them: the Client's owner-only operation
+`worker_permissions`, which requires the owner IPC credential of the profile. Two
+front ends call it, the desktop app and `teamup-client workers` on the command
+line. There is no second writer. Today only the command line writes a permission;
+the app's front end comes with step 2.
+
+**What counts as "the owner did it".** The request came over the Client's owner
+interface with the owner IPC credential, from the app or from the command line
+run by the local user with the private profile. Nothing else counts: not an
+agent's MCP call, not a room message, not a task text or a mention, not a changed
+file, not a policy file edited by hand, and not another Client of the same
+account.
+
+The forms of "Interactive requests on a trusted receiver" and of "Share at join or
+later" stay. They may narrow a choice inside a permission that already exists:
+which tool, and for which requester. They never create a permission, never widen
+one and never raise a limit. A harness can answer such a form by itself, and the
+Client has no proof of a human click, as those sections say.
+
+A record carries the fields of today's policy file, unchanged, so that the import
+copies them without renaming: `install`, `room_id`, `workspace`, `expires_at`,
+`quota`, `invite`, `harnesses`, optional `max_followups`, and the one controller
+variant, `lead` or `receiver` with `remote_lead`, `ask_membership_id` or
+`on_join`. The Client adds `server_id`, `owner_id`, `permission_id` and `revision`.
+
+**The answers of `worker_permissions`.**
+
+| Action | Answer |
+| --- | --- |
+| `add` | `{"permission_id": "…", "revision": 1, "record": {…}}` |
+| `change` | the same fields, with the new `revision` |
+| `show` | the same fields, plus `"used": [{"task_number": 12, "state": "spent"}]` and `"refusal"`, the code a new request under this permission would get now, or `null` |
+| `remove` | `{"permission_id": "…", "removed": true}` |
+
+A used place is one entry of `used`. Its `state` is `starting`, `active` or
+`blocked`, as today, or `spent` when the launch was charged and no process identity
+was ever written. A spent launch has no turn in the manager.
+
+A change takes effect at once: no restart and no stop of the Client.
+
+**The refusals, from step 2 on.** A request that is not allowed is refused with a
+code and one fixed sentence, the way today's refusals travel. The sentence never
+contains a limit, a folder or a path. The owner sees the same code in the status,
+as `refusal`.
+
+| Code | When |
+| --- | --- |
+| `worker_permission_missing` | no permission for this room |
+| `worker_permission_expired` | the permission has run out |
+| `worker_permission_used_up` | the permission has no launch left |
+| `worker_platform_unsupported` | native Windows |
+| `worker_device_full` | device slots are all reserved or in use |
+| `worker_queue_full` | this permission already has 128 waiting requests |
+| `worker_manager_unavailable` | manager failure or deadline exceeded |
+| `worker_installation_conflict` | incompatible installation use |
+
+In step 1 nothing new is said in a room: a Client without a permission starts
+nothing, and whatever it answers today stays.
+
+### Seeing the manager
+
+`teamup-client workers status` is a read-only, owner-only command over the owner
+interface. In step 1 it answers:
+
+```json
+{"manager": true, "manager_id": "…", "platform": "darwin", "supported": true, "running_turns": 0}
+```
+
+`platform` is what `sys.platform` reports, and `supported` says whether a managed
+worker is supported by the platform. It does not grant launch authority or override #1008. `manager_id` is new at every start of the Client and stays
+the same until the Client ends, whatever happens in rooms. The status never shows
+a room or a permission as something the manager holds.
+
+From step 2 on, the same command also answers `permissions`, with the fields of
+the `show` action of `worker_permissions` for each record.
+
+### Next to nothing
+
+Without a permission and without the option, the manager starts no process, no
+thread and no timer, and creates no file for idle operation. Recovery of
+existing work under #1003 still runs before reconnect. `<socket>.workers.sqlite3` appears only
+with the first start.
+
+### Several rooms at once
+
+Separate for each room: the permission, its used places, its end time and its
+waiting requests.
+
+In steps 2 and 3 the single manager atomically reserves at most eight slots
+across all rooms and accounts on the device. Count pending starts and
+running turns together. Refuse an additional start immediately with
+`worker_device_full` and no charge. Only step 4 makes this limit adjustable.
+Lowering it never stops a running turn.
+
+The new step 2 waiting limit is 128 requests per permission, including
+queued follow-ups. Check admission atomically. Refuse the next request
+with `worker_queue_full` and no charge. A full device never turns an
+attempted start into a waiting request. Expired or cancelled requests
+leave the queue without charging a launch.
+
+A change in one room never touches another. Taking a permission back in one room
+stops new launches there and ends that room's running turns as below. The other
+rooms keep their permissions, their waiting requests, their used places and their
+running turns.
+
+### Bounded waits
+
+The worker path never holds the Client event loop, owner IPC service or
+a shared Client lock while waiting. Use asynchronous work and monotonic
+deadlines. The idle status read in step 1 and manager operations from
+step 2 have these maximum waits. The earlier deadline always wins.
+
+| Wait | Maximum |
+| --- | --- |
+| `running`, status or `reserve` | 1 second each |
+| Waiting for a turn to become eligible | 5 minutes or the remaining permission lifetime, whichever ends first |
+| Eligibility, app discovery, permission lookup, charge, link write or revision recheck | 1 second each, including lock contention |
+| Start from admission through `go` | 5 seconds total, including startup of the keeper |
+| Gate identity, recording it, final recheck and `go` | 2 seconds total from gate creation, never extended by a retry |
+| `release`, cancellation or confirmation of termination | 2 seconds each |
+
+On timeout or manager failure, return `worker_manager_unavailable` to the
+waiting caller. An unanswered status is unavailable, never a count of zero.
+Refuse an uncommitted start, invalidate its reservation and ignore late
+replies. No late `go` may start it. A charge committed before the timeout
+stays visible by task and turn, even if its reply was lost. Reconcile it
+before any retry. If `go` may already have taken effect, retain the slot
+and recorded identity until the process is accounted for. Finish cleanup
+off the caller's path. Other sessions continue throughout. These limits
+bound coordination waits. Turn runtime belongs to #980.
+
+### The order of a start
+
+From step 3 on:
+
+1. The room side confirms who asks and for which task.
+2. The worker manager reserves one free slot of the device. It learns nothing
+   about a room or a permission, and hands back the turn identifier. The slot is
+   held only for this start. Recovery releases it only when safe.
+3. The permissions check the live record and charge one launch, in one
+   transaction. The same transaction stores the task's key, the turn identifier
+   and the revision of the permission. If the check refuses, the slot is given
+   back and nothing is charged.
+4. The room side writes its link, and the worker manager writes the process
+   identity.
+5. Right before "go", the permissions compare the revision. A permission that was
+   taken back, ran out or changed so that it no longer covers this start gets no
+   "go". The launch that this start has charged itself does not count against it.
+
+**One charge for each task.** The task's key is unique in the permission's own
+table. After a crash behind step 3, a retry finds the key: it is not charged
+again and starts nothing. Follow-ups have their own key for each event, as today.
+
+**Capacity and launch count are two different things.** The device's capacity
+comes back when the turn has ended for certain, that is when its process group has
+ended and the Client knows it. A slot that was only held for a start comes back
+when that start is refused, released or lost with its Client. A used launch stays
+used.
+
+**Restarts respect capacity.** Reconcile the journal before admitting a
+new launch. Count every potentially live turn until its end is proven.
+Release unused reservations that could not have launched. If the manager
+cannot establish safe capacity, refuse starts and keep serving ordinary
+sessions. Never stop a process without identity proof.
+
+### While a worker runs
+
+The permissions decide, and the room side asks the manager to end a turn. The
+manager never learns why.
+
+| The owner | What happens at once |
+| --- | --- |
+| takes a permission back | No new launch under it. Its running turns end as interrupted: no reply, no retry, the work already done stays done, and the launch still counts |
+| lets it run out | The same |
+| changes a permission, its apps, its folder, its limits or its end time | New launches follow the new record at once; running turns go on |
+| lowers the device limit below the number of running turns | No new launch; running turns go on |
+
+A waiting request under a permission that was taken back or ran out loses its
+authority. It is refused, it spends no used place, and it has to be submitted
+again as a new task.
+
+A used place is spent when the launch is charged, before the process starts. It
+never comes back: not on a take-back, not on an interruption, not on a failed
+start, and not on a change of the permission. Only a new permission record starts
+with none.
+
+### A restart, a crash in the middle of a start, and a lost answer
+
+Nothing runs twice, and no used place comes back.
+
+- **The order of the writes.** The slot comes first, then the charge with the
+  task's key, the turn identifier and the revision, then the link and the process
+  identity, and only then "go". A failure before "go" leaves no running process,
+  because the gate ends by itself within 2 seconds.
+- **A crash behind step 3.** The charge is there and the link is not. A retry finds
+  the task's key: it is not charged again and starts nothing. At the next start of
+  the Client the charge without a link is retired, with one redacted line
+  `worker_charge_without_link`.
+- **What a restart retires.** A link without a process identity, and a charge
+  without a process identity, are retired at the next start of the Client. Nothing
+  runs for them, and no used place comes back.
+- **A spent launch without a process.** A charge without a process stays
+  `spent`. Before a worker member exists it leaves one local diagnostic
+  as specified below. A reply marked `running` without a process instead
+  follows the recovery table of "When the Client ends".
+- **Who reports.** For an unfinished turn, the lead is told only when the worker
+  has a member, under the key the result would have had, as today. Before the
+  worker has a member there is no room message, and the charge shows in the
+  owner's status as a used place with the state `spent`. "No room message" is what
+  the room sees; a "local diagnostic" is a line on stderr and the owner's status.
+- **One line for each launch.** A charge without a link writes
+  `worker_charge_without_link`. A charge with a link and without a process
+  identity writes `worker_launch_without_process`. Every other start that is
+  interrupted before the worker has a member writes `interrupted_without_member`,
+  as today. A launch writes one of these three, never two.
+- **A restart.** The permissions are back with their end times and their used
+  places. The manager's second check stops what an earlier run left behind, with
+  the recorded proof. An interrupted turn is never run again.
+- **A lost answer.** The room side owns the link and keys `worker-<task>`
+  and `wake-<event>`. The room queue alone holds the saved answer text.
+  [Finished-answer recovery (#1003)](https://github.com/Jianyu010/TeamUp/pull/1005)
+  governs saved answers, including cleanup without a current permission.
+  A charge or missing process alone never authorizes a notice or a replay.
+- **One charge, no replay.** A retry of the same task spends one place in all, and
+  starts nothing again.
+
+### Today's policies, older Clients and Servers
+
+- **A policy file from today, from step 2 on.** `serve --worker-policy POLICY`
+  requests a one-time import through the same owner-only permission writer.
+  After migration, the stored grant replaces the option as evidence of
+  current permission for [#1003](https://github.com/Jianyu010/TeamUp/pull/1005).
+  Omitting the option alone does not revoke an imported grant. Without
+  a valid grant, the supervisor still handles saved answers locally.
+  The import carries the permission's limits, its used places, which are the
+  `launches` rows of that grant, and the task keys of its running and interrupted
+  turns. After the import the file is made useless for new starts, so that taking
+  a permission back holds for an older Client too: an older Client that reads the
+  original file finds nothing it may start. Taking a permission back writes that
+  state again, in case the owner restored the file.
+- **Before the import.** A profile with a policy file that was never imported
+  starts nothing.
+- **An older Client.** It has no worker part without the option and ignores the
+  permission store. A journal written by a new Client is read as the table under
+  "Older journals and Clients, and going back" says. A policy file of a shape it
+  does not know still makes it refuse to start, as today.
+- **An older Client that is already running.** It cannot learn a new answer, so it
+  stays as it is. The new command line or app notices that the running Client does
+  not know the operation, and tells the owner to update it. Nobody restarts it for
+  its owner, and no second profile is created.
+- **An older Server.** Existing sessions keep their current behavior.
+  A permission requires verified Server and account identities. Remote launch
+  also needs the account listing and the membership IDs.
+- **Going back and returning.** It is a Client downgrade. The store stays where it
+  is and is ignored, and the older Client starts nothing. A later new Client finds
+  the permissions, the used places and the task keys again.
+
+### Platforms
+
+| Platform | Today | With this section |
+| --- | --- | --- |
+| macOS | supported | step 1 only until #1008 is solved |
+| WSL2 (Linux) | supported | step 1 only until #1008 is solved |
+| native Windows | no worker supervisor | no journal file, no permission record and no process; the status works and says that the platform is not supported; from step 2 on, a start is refused with `worker_platform_unsupported` |
+
+Nothing is refused on WSL2 for being WSL2, as today.
+
+### Left to #980 and #983
+
+- **[#980](https://github.com/Jianyu010/TeamUp/issues/980), the time limit of a
+  turn.** A permission record has a place for a limit for each turn, next to the
+  number of launches and the follow-ups. Its default, its upper limit and the
+  message to the lead when a turn is stopped by it are decided there. A task can
+  never raise a limit; only the permission on the host counts.
+- **[#983](https://github.com/Jianyu010/TeamUp/issues/983) step 2, who may
+  launch.** A permission names who may ask in its room: the room's lead, or a
+  named member for a remote lead, as today. Whether an approved session may start
+  others without the owner's click, and the Server's record of who launched whom,
+  are decided there.
+
+### Simple use cases for #993
+
+Until #1008 is solved, exercise steps 2–4 only with in-process doubles.
+Never launch a real worker for those steps or a second Client on the device.
+
+| Step | Situation | What must be seen |
+| --- | --- | --- |
+| 1 | A normally started Client, without the option | the manager exists; `manager_id` is new at this start and stays the same until the Client ends; the status shows it |
+| 1 | The same Client, with no permission | no process, no thread, no timer and no file; `<socket>.workers.sqlite3` does not exist; nothing new is said in a room |
+| 1 | A member joins or leaves a room | the worker manager is not created, ended or restarted, and `manager_id` stays the same |
+| 1 | Native Windows | no journal file, no permission record and no process; the status works and says that the platform is not supported |
+| 2 | A normally started Client gets its first permission and starts a worker | the worker starts without a restart of the Client |
+| 2 | One Client holds permissions for three rooms | three separate records, and a launch in one room uses that room's permission only |
+| 2 | The owner adds, changes and takes back a permission while the Client runs | each takes effect at once, and the Client's process number stays the same |
+| 2 | No permission, an expired one or a used-up limit | nothing starts; the requester gets `worker_permission_missing`, `worker_permission_expired` or `worker_permission_used_up` with one fixed sentence; the owner sees the same code in the status |
+| 2 | Codex, Claude Code and DSH | each starts a worker under a permission that allows it |
+| 2 | This device, and another device of the same account | both start workers under their own permissions, with the account check of today |
+| 2 | The whole run | no second running Client, no second Client ID and no second TeamUp profile; a working folder of the agent app does not count |
+| 2 | A form answers inside a permission that exists | the choice narrows; no permission is created, widened or raised |
+| 2 | An import of today's policy file | the limits, the used places and the task keys are there; the file can start nothing afterwards |
+| 2 | A take-back after an import, and then an older Client | the older Client starts nothing |
+| 2 | An older Client that is already running | the new command line or app tells the owner to update it; the older Client stays as it is; it is not restarted, and no second profile appears |
+| 2 | Downgrade and return | the older Client starts nothing; the new Client finds permissions, used places and task keys again |
+| 3 | A permission is taken back in one room while a worker runs in another | nothing starts in the first room, and the other room's worker goes on |
+| 3 | Three rooms launch at once | the same worker manager serves all three |
+| 3 | The worker manager is asked what it stores, and what it is handed | no room and no permission is in it, and it is handed none; this is checked through the interface inside one process |
+| 3 | Two requests in the same room for one last launch, with two free slots | one starts, one is refused, and one launch is charged |
+| 3 | A refusal in step 3 | nothing is charged and the slot is given back at once |
+| 3 | The permission is changed between steps 3 and 5, with the same identifier, so that it still covers the start | the start goes on |
+| 3 | The same change, so that it no longer covers the start | no "go"; the launch stays charged |
+| 3 | A crash right after step 3, without a link, then a retry | the retry finds the task's key, is not charged again and starts nothing; the charge without a link is retired with `worker_charge_without_link` |
+| 3 | A waiting request under a permission that was taken back or ran out | it is refused, it spends no used place, and it has to be submitted again as a new task |
+| 3 | After a restart | valid permissions are back, used places stay used, and no old task runs again |
+| 3 | A crash after the link and before the process identity | nothing runs; the place stays spent; no room message, exactly one line `worker_launch_without_process`, and the charge shows in the status as `spent` |
+| 3 | A crash after the process identity and before "go" | the gate ends by itself; the turn is never run again; the place stays spent |
+| 3 | A spent launch without a process, next to a reply mark that says `running` without a process | the two are told apart; the first sends no room message and leaves a local diagnostic, the second follows the recovery table of "When the Client ends" |
+| 3 | A retry of the same task after a crash | one place is charged in all, and nothing runs again |
+| 3 | A lost answer | nothing is sent twice |
+| 2 | A turn has ended for certain | the device's capacity is back; the launch stays charged |
+| 2 | Restart with an earlier turn possibly alive | Its slot stays occupied until its end is proven. No ninth turn starts. |
+| 2 | Identical room ID on a different Server or account | No matching permission and no charge in either case |
+| 2 | Verified SSH to HTTPS move | Same permission ID, revision and used places |
+| 2 | Grant or import after an ordinary session | Refused. No worker designation or launch. |
+| 2 | Ordinary approval or forced binding after worker use, even after removal and restart | Refused. No ordinary session acquires that installation. |
+| 2 | Concurrent ordinary approval and worker grant | At most one succeeds |
+| 2 | MCP call, room message, task text, changed file, hand-edited policy or another device on the account attempts a write | Test each separately. Zero permission writes or revision changes. |
+| 2 | Change a permission, then replace it with a new record | Change preserves used places. New ID starts at zero. |
+| 2 | A policy file exists but was never imported | Zero starts and no permission created |
+| 2 | Inspect each refusal | One fixed sentence with no limit, folder or path |
+| 2 | Take back a permission during a turn | Turn ends, launch remains charged, no automatic retry |
+| 2 | Change a permission during a turn | Running turn continues, next start uses the new revision |
+| 2 | Eight device slots occupied across rooms | Ninth start gets `worker_device_full`, zero new charges |
+| 2 | 128 requests waiting on one permission | Next gets `worker_queue_full`, zero new charges. Other permissions unaffected. |
+| 2 | Stall each wait in the deadline table | Bounded error, no late launch, ordinary sessions respond, every committed charge traceable |
+| 2 | OS isolation absent | No real worker launch on any platform |
+| 3 | Roll back step 3 alone | Step 2 still enforces eight slots and preserves permission usage, task keys and live work |
+| 4 | Roll back step 4 alone | Limit returns to eight. No running turn is killed and excess usage blocks new starts. |
 
 ## Ownership and failure semantics
 
@@ -418,400 +917,3 @@ local user's rights and their own permission settings. A separate HOME is
 configuration isolation, not an OS sandbox. Model replies are shared with
 the entire selected room. Never enable this for a room or workspace whose
 contents the owner would not authorize the harness to process.
-
-## Workers inside the one normal Client (#993)
-
-For [#993](https://github.com/Jianyu010/TeamUp/issues/993). This section is its
-contract. No code follows before the integrator and a reviewer from another
-account agree, and it is not part of the third candidate.
-
-**What changes.** Every normal Client has the worker part, in the desktop app and
-on the command line. Without a permission it starts nothing and uses next to
-nothing. The owner adds, changes, looks up and takes back a permission while the
-Client runs, and it takes effect at once. One Client holds a separate permission
-for each room. A new worker is a new agent session in the same Client; it never
-means a new Client.
-
-**What this section replaces.** Where it differs from the sections above, this
-section wins for the parts it names, and each part names its step:
-
-- From step 2 on, `serve --worker-policy POLICY` no longer enables the worker
-  part; see "Today's policies, older Clients and Servers".
-- From step 2 on, a new or changed permission no longer needs a restart of the
-  Client; see "Where the permissions live and who may write them".
-- From step 2 on, a permission is no longer read from a file that the owner
-  edits; see the same section.
-- From step 3 on, the launch journal is split between three owners; see "The
-  three parts and what each one owns".
-
-Everything else above stays: the execution boundary, leader sharing, dispatch
-between Clients, interactive requests on a trusted receiver, the keeper, the
-gate, the second check and the interruption message.
-
-### Steps
-
-Four steps. Each one works by itself, can be tested alone and can be taken back
-alone.
-
-| Step | What it adds | Why here |
-| --- | --- | --- |
-| 1 | The worker manager exists in every Client, also in one that runs without `--worker-policy`. Everything else is as today: `--worker-policy` behaves as it does now, and a Client without a permission starts nothing and says nothing new in a room | It removes the second Client, and every later step needs a manager in a normal Client |
-| 2 | The permissions are their own part: one permission for each room, the owner-only operation `worker_permissions`, the import of today's policy file, the four refusal codes, and the notice that tells the owner to update an older Client | A manager that can start something must be governed before a room can reach it |
-| 3 | The order of a start: room side, device slot, permission check and charge, link and process identity, revision check before "go" | It needs both earlier steps |
-| 4 | One upper limit for all workers on the device together | It changes nothing until permissions and the order of a start exist, and it comes back alone |
-
-Taking a step back leaves the earlier steps in place. Step 1 taken back means the
-Client is as today: no worker part without `--worker-policy`.
-
-### The three parts and what each one owns
-
-| Part | Does | Doesn't | Owns |
-| --- | --- | --- | --- |
-| Worker manager, one for each Client | Finds the apps on this device; reserves one free slot of the device; creates, resumes, watches and ends agent sessions | Hold a room or a permission; learn anything about a room or a permission; start anything it was not asked to start | The turn journal: one row for each turn, with its process number, process group, start time and state |
-| Permissions | Keeps the owner's permissions, each limited to one room, with end time and limits; checks every request; counts used places | Start a process; read a task's text; widen a permission | The permission records and the used places of each permission |
-| The Client's room side | Confirms who asks and for which task; brings the new session into the room; passes on tasks and reports | Start a process; widen a permission | The link between a session and its task: task, session, member, binding epoch and the reply keys |
-
-A request goes from the room side to the permission check, and only then to the
-worker manager. The manager is told what to start and what to end. It is never
-told why, and it never reads a permission.
-
-The public interface between the parts, which the code will implement under these
-names:
-
-| From | To | Operation | Carries |
-| --- | --- | --- | --- |
-| Room side | Worker manager | `reserve` | nothing about a room or a permission |
-| Worker manager | Room side | the reservation | the turn identifier, or a refusal with the reason |
-| Room side | Permissions | `charge` | the room, who asks, the task's key, the app, the folder, whether it is a first launch or a follow-up, and the turn identifier |
-| Permissions | Room side | the answer | charged or refused with the reason, and the revision of the permission |
-| Room side | Worker manager | `identity` | the turn identifier; the manager records the gate's process identity |
-| Room side | Permissions | `recheck` right before "go" | the turn identifier and the revision |
-| Room side | Worker manager | `go`, or `release` | the turn identifier |
-| Worker manager | Room side | `running` | how many turns run, and which turns ended without a result |
-| Owner | Permissions | `worker_permissions` | one permission record, with the action `add`, `change`, `show` or `remove` |
-
-The worker manager mints the turn identifier, and it is opaque. The room side's
-link and the permission's charge carry it, so that the three records can be
-joined without the manager holding anything about a room.
-
-The rest of the Client reaches the worker part today through `running`, `review`,
-`owns`, `submit_event` and the driver call of the key `managed-worker`. With this
-section these become calls on the room side, which then asks the permissions and
-the manager. The worker modules keep importing only the Client's configuration,
-its local files, its protocol types and its IPC wrapper, and they reach a harness
-only through the injected turn function.
-
-What the manager stores and what it is handed is tested through this interface
-inside one process, not through a Client. The status of "Seeing the manager" is
-checked with a real Client as well.
-
-Today's `launches` table holds all three together, in the private file
-`<socket>.workers.sqlite3` next to the Client's socket. That file stays one file,
-and each part writes only its own tables in it. The columns of today go to the
-owners above:
-
-| Column today | Owner after the split |
-| --- | --- |
-| `task`, `session`, `member`, `epoch`, `kind` | the room side |
-| `grant_id`, `number` | the permissions |
-| `pid`, `pgid`, `started`, `state` | the worker manager |
-| the `replies` table, with the answer key of each event | the room side |
-
-Today a used place is counted for the digest of the policy file, so that a changed
-file starts a new count. With this section it is counted for the permission record
-itself: a record has an identifier of its own, a change of that record keeps its
-used places, and only a new record starts with none.
-
-The task's key, the turn identifier and the revision of the permission are stored
-with the charge, in the permissions' own table. Every change of a record raises
-its revision.
-
-The `launches.reply_event` column that pull request 997 adds belongs to the room
-side with this section, because it links an answer to a turn: the room side owns
-the answer keys, and the manager keeps the process record.
-
-Three rules hold the worker manager, and each one has a test:
-
-1. Joining or leaving a room never creates, ends or restarts the worker manager.
-2. All rooms share the same worker manager.
-3. The worker manager keeps no room or permission state.
-
-### Where the permissions live and who may write them
-
-The permissions live on the Client, in a private store of the profile, one record
-for each room. They are not read from a file that the owner edits.
-
-There is one way to write them: the Client's owner-only operation
-`worker_permissions`, which requires the owner IPC credential of the profile. Two
-front ends call it, the desktop app and `teamup-client workers` on the command
-line. There is no second writer. Today only the command line writes a permission;
-the app's front end comes with step 2.
-
-**What counts as "the owner did it".** The request came over the Client's owner
-interface with the owner IPC credential, from the app or from the command line
-run by the local user with the private profile. Nothing else counts: not an
-agent's MCP call, not a room message, not a task text or a mention, not a changed
-file, not a policy file edited by hand, and not another Client of the same
-account.
-
-The forms of "Interactive requests on a trusted receiver" and of "Share at join or
-later" stay. They may narrow a choice inside a permission that already exists:
-which tool, and for which requester. They never create a permission, never widen
-one and never raise a limit. A harness can answer such a form by itself, and the
-Client has no proof of a human click, as those sections say.
-
-A record carries the fields of today's policy file, unchanged, so that the import
-copies them without renaming: `install`, `room_id`, `workspace`, `expires_at`,
-`quota`, `invite`, `harnesses`, optional `max_followups`, and the one controller
-variant, `lead` or `receiver` with `remote_lead`, `ask_membership_id` or
-`on_join`. Two fields are new: `permission_id` and `revision`.
-
-**The answers of `worker_permissions`.**
-
-| Action | Answer |
-| --- | --- |
-| `add` | `{"permission_id": "…", "revision": 1, "record": {…}}` |
-| `change` | the same fields, with the new `revision` |
-| `show` | the same fields, plus `"used": [{"task_number": 12, "state": "spent"}]` and `"refusal"`, the code a new request under this permission would get now, or `null` |
-| `remove` | `{"permission_id": "…", "removed": true}` |
-
-A used place is one entry of `used`. Its `state` is `starting`, `active` or
-`blocked`, as today, or `spent` when the launch was charged and no process identity
-was ever written. A spent launch has no turn in the manager.
-
-A change takes effect at once: no restart and no stop of the Client.
-
-**The refusals, from step 2 on.** A request that is not allowed is refused with a
-code and one fixed sentence, the way today's refusals travel. The sentence never
-contains a limit, a folder or a path. The owner sees the same code in the status,
-as `refusal`.
-
-| Code | When |
-| --- | --- |
-| `worker_permission_missing` | no permission for this room |
-| `worker_permission_expired` | the permission has run out |
-| `worker_permission_used_up` | the permission has no launch left |
-| `worker_platform_unsupported` | native Windows |
-
-In step 1 nothing new is said in a room: a Client without a permission starts
-nothing, and whatever it answers today stays.
-
-### Seeing the manager
-
-`teamup-client workers status` is a read-only, owner-only command over the owner
-interface. In step 1 it answers:
-
-```json
-{"manager": true, "manager_id": "…", "platform": "darwin", "supported": true, "running_turns": 0}
-```
-
-`platform` is what `sys.platform` reports, and `supported` says whether a managed
-worker can run there. `manager_id` is new at every start of the Client and stays
-the same until the Client ends, whatever happens in rooms. The status never shows
-a room or a permission as something the manager holds.
-
-From step 2 on, the same command also answers `permissions`, with the fields of
-the `show` action of `worker_permissions` for each record.
-
-### Next to nothing
-
-Without a permission and without the option, the manager starts no process, no
-thread and no timer, and creates no file. `<socket>.workers.sqlite3` appears only
-with the first start.
-
-### Several rooms at once
-
-Separate for each room: the permission, its used places, its end time and its
-waiting requests.
-
-Shared on the device: the worker manager, the apps it found, the turns that run,
-and, from step 4 on, one upper limit for all workers together, which the owner
-sets. Before step 4 there is no device limit beyond today's limit of each policy
-or permission, and `reserve` always gives a slot.
-
-A change in one room never touches another. Taking a permission back in one room
-stops new launches there and ends that room's running turns as below. The other
-rooms keep their permissions, their waiting requests, their used places and their
-running turns.
-
-### The order of a start
-
-From step 3 on:
-
-1. The room side confirms who asks and for which task.
-2. The worker manager reserves one free slot of the device. It learns nothing
-   about a room or a permission, and hands back the turn identifier. The slot is
-   held only for this start, and a restart frees it.
-3. The permissions check the live record and charge one launch, in one
-   transaction. The same transaction stores the task's key, the turn identifier
-   and the revision of the permission. If the check refuses, the slot is given
-   back and nothing is charged.
-4. The room side writes its link, and the worker manager writes the process
-   identity.
-5. Right before "go", the permissions compare the revision. A permission that was
-   taken back, ran out or changed so that it no longer covers this start gets no
-   "go". The launch that this start has charged itself does not count against it.
-
-**One charge for each task.** The task's key is unique in the permission's own
-table. After a crash behind step 3, a retry finds the key: it is not charged
-again and starts nothing. Follow-ups have their own key for each event, as today.
-
-**Capacity and launch count are two different things.** The device's capacity
-comes back when the turn has ended for certain, that is when its process group has
-ended and the Client knows it. A slot that was only held for a start comes back
-when that start is refused, released or lost with its Client. A used launch stays
-used.
-
-**A restart can overshoot the device limit for a short time.** A restart frees a
-held slot, while a turn that a killed Client left behind can still run until the
-second check stops it with proof. For that short time more workers can run than
-the device limit allows.
-
-### While a worker runs
-
-The permissions decide, and the room side asks the manager to end a turn. The
-manager never learns why.
-
-| The owner | What happens at once |
-| --- | --- |
-| takes a permission back | No new launch under it. Its running turns end as interrupted: no reply, no retry, the work already done stays done, and the launch still counts |
-| lets it run out | The same |
-| changes a permission, its apps, its folder, its limits or its end time | New launches follow the new record at once; running turns go on |
-| lowers the device limit below the number of running turns | No new launch; running turns go on |
-
-A waiting request under a permission that was taken back or ran out loses its
-authority. It is refused, it spends no used place, and it has to be submitted
-again as a new task. The Client keeps at most 128 waiting requests, as today.
-
-A used place is spent when the launch is charged, before the process starts. It
-never comes back: not on a take-back, not on an interruption, not on a failed
-start, and not on a change of the permission. Only a new permission record starts
-with none.
-
-### A restart, a crash in the middle of a start, and a lost answer
-
-Nothing runs twice, and no used place comes back.
-
-- **The order of the writes.** The slot comes first, then the charge with the
-  task's key, the turn identifier and the revision, then the link and the process
-  identity, and only then "go". A failure before "go" leaves no running process,
-  because the gate ends by itself within 2 seconds.
-- **A crash behind step 3.** The charge is there and the link is not. A retry finds
-  the task's key: it is not charged again and starts nothing. At the next start of
-  the Client the charge without a link is retired, with one redacted line
-  `worker_charge_without_link`.
-- **What a restart retires.** A link without a process identity, and a charge
-  without a process identity, are retired at the next start of the Client. Nothing
-  runs for them, and no used place comes back.
-- **A spent launch without a process is not a stale running mark.** A charge that
-  never got a process keeps the state `spent` and is told apart from a reply mark
-  that says `running` while no process exists. The first sends no room message and
-  always leaves one redacted line, `worker_launch_without_process`; the second
-  follows the recovery table of "When the Client ends".
-- **Who reports.** An interrupted start is told to the lead only when the worker
-  has a member, under the key the result would have had, as today. Before the
-  worker has a member there is no room message, and the charge shows in the
-  owner's status as a used place with the state `spent`. "No room message" is what
-  the room sees; a "local diagnostic" is a line on stderr and the owner's status.
-- **One line for each launch.** A charge without a link writes
-  `worker_charge_without_link`. A charge with a link and without a process
-  identity writes `worker_launch_without_process`. Every other start that is
-  interrupted before the worker has a member writes `interrupted_without_member`,
-  as today. A launch writes one of these three, never two.
-- **A restart.** The permissions are back with their end times and their used
-  places. The manager's second check stops what an earlier run left behind, with
-  the recorded proof. An interrupted turn is never run again.
-- **A lost answer.** The keys are the ones of today, `worker-<task>` and
-  `wake-<event>`. Nothing is sent twice.
-- **One charge, no replay.** A retry of the same task spends one place in all, and
-  starts nothing again.
-
-### Today's policies, older Clients and Servers
-
-- **A policy file from today, from step 2 on.** `serve --worker-policy POLICY`
-  keeps working, and running the Client with that option is the owner's request.
-  The import carries the permission's limits, its used places, which are the
-  `launches` rows of that grant, and the task keys of its running and interrupted
-  turns. After the import the file is made useless for new starts, so that taking
-  a permission back holds for an older Client too: an older Client that reads the
-  original file finds nothing it may start. Taking a permission back writes that
-  state again, in case the owner restored the file.
-- **Before the import.** A profile with a policy file that was never imported
-  starts nothing.
-- **An older Client.** It has no worker part without the option and ignores the
-  permission store. A journal written by a new Client is read as the table under
-  "Older journals and Clients, and going back" says. A policy file of a shape it
-  does not know still makes it refuse to start, as today.
-- **An older Client that is already running.** It cannot learn a new answer, so it
-  stays as it is. The new command line or app notices that the running Client does
-  not know the operation, and tells the owner to update it. Nobody restarts it for
-  its owner, and no second profile is created.
-- **An older Server.** Nothing changes on the Server, so an older Server works.
-  Remote launch still needs the account listing and the membership generations.
-- **Going back and returning.** It is a Client downgrade. The store stays where it
-  is and is ignored, and the older Client starts nothing. A later new Client finds
-  the permissions, the used places and the task keys again.
-
-### Platforms
-
-| Platform | Today | With this section |
-| --- | --- | --- |
-| macOS | supported | supported |
-| WSL2 (Linux) | supported | supported |
-| native Windows | no worker supervisor | no journal file, no permission record and no process; the status works and says that the platform is not supported; from step 2 on, a start is refused with `worker_platform_unsupported` |
-
-Nothing is refused on WSL2 for being WSL2, as today.
-
-### Left to #980 and #983
-
-- **[#980](https://github.com/Jianyu010/TeamUp/issues/980), the time limit of a
-  turn.** A permission record has a place for a limit for each turn, next to the
-  number of launches and the follow-ups. Its default, its upper limit and the
-  message to the lead when a turn is stopped by it are decided there. A task can
-  never raise a limit; only the permission on the host counts.
-- **[#983](https://github.com/Jianyu010/TeamUp/issues/983) step 2, who may
-  launch.** A permission names who may ask in its room: the room's lead, or a
-  named member for a remote lead, as today. Whether an approved session may start
-  others without the owner's click, and the Server's record of who launched whom,
-  are decided there.
-
-### Simple use cases for #993
-
-Each line says what must be seen. The tests come from these, and the table follows
-the order of the text above.
-
-| Step | Situation | What must be seen |
-| --- | --- | --- |
-| 1 | A normally started Client, without the option | the manager exists; `manager_id` is new at this start and stays the same until the Client ends; the status shows it |
-| 1 | The same Client, with no permission | no process, no thread, no timer and no file; `<socket>.workers.sqlite3` does not exist; nothing new is said in a room |
-| 1 | A member joins or leaves a room | the worker manager is not created, ended or restarted, and `manager_id` stays the same |
-| 1 | Native Windows | no journal file, no permission record and no process; the status works and says that the platform is not supported |
-| 2 | A normally started Client gets its first permission and starts a worker | the worker starts without a restart of the Client |
-| 2 | One Client holds permissions for three rooms | three separate records, and a launch in one room uses that room's permission only |
-| 2 | The owner adds, changes and takes back a permission while the Client runs | each takes effect at once, and the Client's process number stays the same |
-| 2 | No permission, an expired one or a used-up limit | nothing starts; the requester gets `worker_permission_missing`, `worker_permission_expired` or `worker_permission_used_up` with one fixed sentence; the owner sees the same code in the status |
-| 2 | Codex, Claude Code and DSH | each starts a worker under a permission that allows it |
-| 2 | This device, and another device of the same account | both start workers under their own permissions, with the account check of today |
-| 2 | The whole run | no second running Client, no second Client ID and no second TeamUp profile; a working folder of the agent app does not count |
-| 2 | A form answers inside a permission that exists | the choice narrows; no permission is created, widened or raised |
-| 2 | An import of today's policy file | the limits, the used places and the task keys are there; the file can start nothing afterwards |
-| 2 | A take-back after an import, and then an older Client | the older Client starts nothing |
-| 2 | An older Client that is already running | the new command line or app tells the owner to update it; the older Client stays as it is; it is not restarted, and no second profile appears |
-| 2 | Downgrade and return | the older Client starts nothing; the new Client finds permissions, used places and task keys again |
-| 3 | A permission is taken back in one room while a worker runs in another | nothing starts in the first room, and the other room's worker goes on |
-| 3 | Three rooms launch at once | the same worker manager serves all three |
-| 3 | The worker manager is asked what it stores, and what it is handed | no room and no permission is in it, and it is handed none; this is checked through the interface inside one process |
-| 3 | Two requests in the same room for one last launch, with two free slots | one starts, one is refused, and one launch is charged |
-| 3 | A refusal in step 3 | nothing is charged, and from step 4 on the slot is given back at once |
-| 3 | The permission is changed between steps 3 and 5, with the same identifier, so that it still covers the start | the start goes on |
-| 3 | The same change, so that it no longer covers the start | no "go"; the launch stays charged |
-| 3 | A crash right after step 3, without a link, then a retry | the retry finds the task's key, is not charged again and starts nothing; the charge without a link is retired with `worker_charge_without_link` |
-| 3 | A waiting request under a permission that was taken back or ran out | it is refused, it spends no used place, and it has to be submitted again as a new task |
-| 3 | After a restart | valid permissions are back, used places stay used, and no old task runs again |
-| 3 | A crash after the link and before the process identity | nothing runs; the place stays spent; no room message, exactly one line `worker_launch_without_process`, and the charge shows in the status as `spent` |
-| 3 | A crash after the process identity and before "go" | the gate ends by itself; the turn is never run again; the place stays spent |
-| 3 | A spent launch without a process, next to a reply mark that says `running` without a process | the two are told apart; the first sends no room message and leaves a local diagnostic, the second follows the recovery table of "When the Client ends" |
-| 3 | A retry of the same task after a crash | one place is charged in all, and nothing runs again |
-| 3 | A lost answer | nothing is sent twice |
-| 4 | A turn has ended for certain | the device's capacity is back; the launch stays charged |
-| 4 | A restart while a turn of the killed Client still runs | for a short time more workers can run than the device limit allows, until the second check stops that turn with proof |
