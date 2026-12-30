@@ -347,6 +347,11 @@ that is not an error. If the send cannot reach the Server or its outcome
 is unknown, the Client keeps the notice pending, rechecks authority and
 retries the same message under the same key. Later answers for that task
 wait for settlement. Retrying the notice never restarts the worker.
+When the queue returns `command_blocked`, the Client cannot tell whether
+the block is temporary, so it repeats the checks and retries the same notice
+under the same key until the fifth blocked attempt. Only blocked sends count
+since the last Client restart, and on the fifth the Client gives up, writes
+a redacted line to stderr and lets later answers proceed.
 The message goes out only if the usual checks still allow it: the
 policy, the member and the open task. If they do not, the Client sends nothing
 and leaves a redacted line on stderr.
