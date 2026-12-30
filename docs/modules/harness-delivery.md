@@ -342,7 +342,8 @@ still blocks release. Refuse release if a turn is active, a local write to the
 slot is open or its result unknown, the queue is nonempty or cannot be read
 fully, the mention set cannot be bounded, or completion authority cannot be
 verified. An interrupted slot with a bounded set is eligible when these
-checks pass even if the exact input revision is unknown.
+checks pass even if the exact input revision is unknown. The same applies to a
+turn that has ended with an input that matches no saved manifest.
 
 Recheck authority before each write and repeat the checks before
 releasing, allowing only the expected receipt changes. Journal the decision
