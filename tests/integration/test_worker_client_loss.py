@@ -5,10 +5,11 @@ import json
 import os
 import secrets
 import signal
+import sqlite3
 import subprocess
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -36,6 +37,14 @@ _HOLD = """
 import fcntl, time
 if (home / "hold").read_text() == str(len(path.read_text().splitlines()) - 1):
     keeper = os.getppid()
+    inherited = []
+    for fd in range(3, 256):
+        try:
+            os.fstat(fd)
+        except OSError:
+            continue
+        inherited.append(fd)
+    (home / "extra-fds").write_text(json.dumps(inherited))
     role = "cli" if os.fork() else "child"
     with (home / role).open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -77,13 +86,19 @@ def turns(home):
 
 
 @contextmanager
-def client(lab, name, *, offline=False):
+def client(lab, name, *, offline=False, checkpoint=False):
     log = lab.root / (name + ".log")
+    source = CLIENT_PYTHONPATH
+    if checkpoint:
+        hook = lab.root / "hooks"
+        hook.mkdir()
+        (hook / "sitecustomize.py").write_text(_CHECKPOINT)
+        source = str(hook) + os.pathsep + source
     with log.open("wb") as output:
         child = subprocess.Popen(
             [sys.executable, "-m", "teamup_client.main", "serve", "--config", lab.dev.config_path,
              "--worker-policy", lab.policy],
-            env=minimal_env({"PYTHONPATH": CLIENT_PYTHONPATH}, home=lab.dev.config_path.parent),
+            env=minimal_env({"PYTHONPATH": source}, home=lab.dev.config_path.parent),
             start_new_session=True, stdout=output, stderr=output,
         )
         try:
@@ -240,6 +255,10 @@ def test_restart_preserves_budget_and_does_not_replay(lab, phase):
                 mention(lab, original["sender_member_id"], "follow")
         if phase != "answered":
             held(home)
+        if phase == "followup":
+            with journal(lab) as db:
+                event, = db.execute("SELECT event FROM replies WHERE task=? AND state='running'",
+                                    (task["task_id"],)).fetchone()
         proc.kill()
         assert proc.wait(timeout=2) == -signal.SIGKILL
     with client(lab, "after"):
@@ -263,11 +282,11 @@ def test_restart_preserves_budget_and_does_not_replay(lab, phase):
                 f"TeamUp · the worker for task #{task['task_number']} was interrupted when its Client "
                 "stopped. This answer will not come."
             )
-            assert result["mention_member_id"] == lab.leader
             if phase == "first":
+                assert result["mention_member_id"] == lab.leader
                 assert result["client_message_id"] == f"worker-{task['task_id']}"
             else:
-                assert result["client_message_id"].startswith("wake-")
+                assert result["client_message_id"] == f"wake-{event}"
                 mention(lab, worker, "next")
                 wait_until(lambda: any("SECOND" in m["text"] for m in messages(lab)))
                 assert turns(home) == expected + 1
@@ -280,11 +299,8 @@ def test_keeper_loss_after_cli_start_fails_the_turn(lab):
     with client(lab, "keeper") as proc:
         lab.create("dsh")
         keeper = held(home)
-        assert keeper != proc.pid, "CLI still belongs directly to the Client"
-        assert proc.poll() is None
-        parent = subprocess.check_output(["/bin/ps", "-o", "ppid=", "-p", str(keeper)], text=True,
-                                     env=minimal_env(home=lab.root))
-        assert int(parent) == proc.pid and alive(home / "cli")
+        verify_keeper(lab, proc, keeper)
+        assert alive(home / "cli")
         deadline = time.monotonic() + 2
         os.kill(keeper, signal.SIGKILL)
         assert_groups_stopped([home], deadline)
@@ -332,9 +348,6 @@ def test_second_client_cannot_stop_a_supervised_worker(lab):
 
 
 def test_older_journal_still_accepts_new_work(lab):
-    import sqlite3
-    from contextlib import closing
-
     # The two original tables, before any process identity was recorded.
     path = lab.dev.socket_path.with_name(lab.dev.socket_path.name + ".workers.sqlite3")
     path.touch(mode=0o600)
@@ -356,3 +369,166 @@ def test_older_journal_still_accepts_new_work(lab):
         result, = messages(lab)
         assert result["client_message_id"] == f"worker-{task['task_id']}"
         assert "FIRST" in result["text"] and turns(home) == 2
+
+
+# An SQLite trigger in the disposable journal stops the real Client inside the
+# write. No synchronization flags or test callbacks are needed in production.
+_CHECKPOINT = """
+import json, sqlite3, time
+from pathlib import Path
+root = Path(__file__).parent.parent
+connect = sqlite3.connect
+def pause(pid, group, started):
+    (root / "identity").write_text(json.dumps([pid, group, str(started)]))
+    (root / "writing").touch()
+    deadline = time.monotonic() + 10
+    while not (root / "continue").exists():
+        if time.monotonic() > deadline:
+            raise TimeoutError()
+        time.sleep(.01)
+def instrument(path, *args, **kwargs):
+    db = connect(path, *args, **kwargs)
+    if str(path).endswith(".workers.sqlite3"):
+        db.create_function("pause_identity", 3, pause)
+    return db
+sqlite3.connect = instrument
+"""
+
+
+def journal(lab):
+    return closing(sqlite3.connect(str(lab.dev.socket_path) + ".workers.sqlite3", autocommit=True))
+
+
+def process_field(lab, pid, field):
+    result = subprocess.run(
+        ["/bin/ps", "-p", str(pid), "-o", field + "="],
+        env=minimal_env(home=lab.root), capture_output=True, text=True, check=False,
+    )
+    assert result.returncode in (0, 1) and not result.stderr
+    return result.stdout.strip()
+
+
+def verify_keeper(lab, proc, keeper):
+    assert keeper != proc.pid, "CLI still belongs directly to the Client"
+    assert keeper > 1 and proc.poll() is None
+    assert process_field(lab, keeper, "ppid") == str(proc.pid)
+    assert "teamup_harnesses.keeper" in process_field(lab, keeper, "command")
+
+
+@pytest.mark.parametrize("case", ["client", "keeper", "write_error", "go"])
+def test_no_cli_before_identity_commit(lab, case):
+    home = lab.root / "dsh"
+    (home / "hold").write_text("1")
+    with client(lab, "gate", checkpoint=True) as proc:
+        with journal(lab) as db:
+            assert {"pid", "pgid", "started"} <= {row[1] for row in db.execute("PRAGMA table_info(launches)")}
+            failure = "SELECT RAISE(ABORT, 'private-write-failure');" if case == "write_error" else ""
+            db.executescript(f"""
+                CREATE TRIGGER hold_gate BEFORE UPDATE OF pid ON launches WHEN NEW.pid IS NOT NULL
+                BEGIN
+                    SELECT pause_identity(NEW.pid, NEW.pgid, NEW.started);
+                    {failure}
+                END;
+            """)
+        task = lab.create("dsh")
+        try:
+            wait_until(lambda: (lab.root / "writing").exists())
+            pid, group, started = json.loads((lab.root / "identity").read_text())
+            assert pid == group == os.getpgid(pid) and started not in ("", "None")
+            assert turns(home) == 0
+            keeper = int(process_field(lab, pid, "ppid"))
+            verify_keeper(lab, proc, keeper)
+            initial = process_field(lab, pid, "lstart")
+            assert initial
+            deadline = time.monotonic() + 2
+            if case == "client":
+                proc.kill()
+                proc.wait(timeout=2)
+            elif case == "keeper":
+                os.kill(keeper, signal.SIGKILL)
+            (lab.root / "continue").touch()
+            if case == "go":
+                assert held(home) == keeper
+                assert json.loads((home / "cli").read_text())[:2] == [pid, group]
+                assert process_field(lab, pid, "lstart") == initial
+                assert json.loads((home / "extra-fds").read_text()) == []
+                with journal(lab) as db:
+                    row = db.execute("SELECT pid, pgid, started FROM launches WHERE task=?",
+                                     (task["task_id"],)).fetchone()
+                    assert (row[0], row[1], str(row[2])) == (pid, group, started)
+                return
+            wait_until(lambda: process_field(lab, pid, "stat")[:1] in ("", "Z"),
+                       deadline - time.monotonic())
+            assert turns(home) == 0
+            if case == "write_error":
+                log = lab.root / "gate.log"
+                wait_until(lambda: "blocked" in log.read_text() or "failed" in log.read_text())
+                assert "private-write-failure" not in log.read_text() and str(lab.root) not in log.read_text()
+                assert proc.poll() is None
+        finally:
+            (lab.root / "continue").touch()
+            with journal(lab) as db:
+                db.execute("DROP TRIGGER IF EXISTS hold_gate")
+    with client(lab, "again"):
+        lab.create("dsh")
+        wait_until(lambda: '"duplicate_or_quota"' in (lab.root / "again.log").read_text())
+        assert turns(home) == 0
+
+
+@pytest.mark.parametrize("case", ["starting", "old_policy", "reused_pid"])
+def test_restart_stops_only_proven_groups(lab, case):
+    home = lab.root / "dsh"
+    (home / "hold").write_text("2")
+    # A different live group with the right leader but the wrong birth time.
+    other = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True,
+        env=minimal_env(home=lab.root), stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        with client(lab, "old") as proc:
+            task = lab.create("dsh")
+            keeper = held(home)
+            verify_keeper(lab, proc, keeper)
+            with journal(lab) as db:
+                pid, group, started, state = db.execute(
+                    "SELECT pid, pgid, started, state FROM launches WHERE task=?", (task["task_id"],),
+                ).fetchone()
+                assert state != "active" and started is not None
+                assert [pid, group] == json.loads((home / "cli").read_text())[:2]
+                # Legacy readers use these projections and ignore the extra identity.
+                assert not db.execute(
+                    "SELECT task, number, kind, session, member, epoch FROM launches WHERE state='active'"
+                ).fetchall()
+            # Lose both supervisors before either can clean up. The old CLI
+            # must still be there when the new Client opens the journal.
+            os.kill(keeper, signal.SIGSTOP)
+            try:
+                proc.kill()
+                proc.wait(timeout=2)
+            finally:
+                os.kill(keeper, signal.SIGKILL)
+        assert alive(home / "cli") and alive(home / "child")
+        with journal(lab) as db:
+            if case == "old_policy":
+                db.execute("UPDATE launches SET grant_id='old-policy' WHERE task=?", (task["task_id"],))
+            if case == "reused_pid":
+                assert other.poll() is None
+                db.execute("UPDATE launches SET pid=?, pgid=? WHERE task=?",
+                           (other.pid, other.pid, task["task_id"]))
+        with client(lab, "recovery"):
+            assert other.poll() is None, "stopped a different process with a reused number"
+            assert turns(home) == 2
+            if case == "reused_pid":
+                assert alive(home / "cli") and alive(home / "child")
+                log = (lab.root / "recovery.log").read_text()
+                assert str(other.pid) not in log and str(lab.root) not in log
+                assert any("worker_supervisor" in line and '"ready"' not in line for line in log.splitlines())
+            else:
+                assert not alive(home / "cli") and not alive(home / "child")
+                if case == "old_policy":
+                    assert not messages(lab)
+    finally:
+        if other.poll() is None:
+            other.kill()
+        other.wait(timeout=5)
