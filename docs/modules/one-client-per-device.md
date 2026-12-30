@@ -25,7 +25,11 @@ These two points are the Lab lead's recommendation. They are not decided. The re
 - **How a second Client recognizes the first.** It tries to take the lock without waiting. If it fails, it reads what the holder wrote into the lock file: the name of the connection, its profile path and the Server address.
 - **What it says.** `Another TeamUp Client is running on this device: connection “Work” (https://teamup.example.com). One Client runs on a device. To use this connection, switch to it in the TeamUp window; that stops the other Client. Nothing was lost.` The second Client then ends with a status of its own. It writes nothing and starts nothing.
 - **Who may hold it.** See [Open: repository owner](#open-repository-owner), point 1.
-- **A Client from before this change** does not hold the device lock. A newer Client cannot see it, so the two can run side by side until the older one is stopped. The window stops a Client it started itself, also an older one. At the update the connection selected in the window wins: the window starts its Client first, and a Client of another connection that is already running is asked to stop. The window then tells the person which chats are offline and how to get them back, by switching to that connection. A Client that an agent's connection or a person started by hand is treated like any other: it holds the lock while it runs, and the selected connection cannot start until it has stopped; the window says so and names it.
+- **A Client from before this change** does not hold the device lock and does not know the request to stop. A newer Client cannot see it, so the two can run side by side until the older one is stopped. The window finds it through the endpoint lock of the profiles in its catalog: if that lock is held, a Client runs there. The window tells the person which connection runs and how to stop it, and does not stop it itself.
+
+**At the update, one rule for all.** The connection selected in the window wins. The window asks every Client that holds the device lock to stop, after the same warning as for a switch, with the number of chats and running workers that will go offline; the selected connection starts when the lock is free. The window then tells the person which chats are offline and how to get them back, by switching to that connection.
+
+**After a switch, an agent's connection can't bring the old Client back.** The adapter only talks to a running Client over its socket, and the Client offers no operation that starts one. A Client started by hand is a new Client: it takes the lock like any other, and the window then asks it to stop like any other.
 
 ## Switching
 
@@ -100,6 +104,8 @@ teamup-client serve --config <profile> --device <name>
 | A process with another `HOME` starts a Client | it takes the same device lock; there is no second Client |
 | On Windows a second Client reads the lock file | it reads the holder's name from the header line that is never locked |
 | `--device` with a profile that reaches its Server through SSH | the Client refuses and says why |
-| At the update two Clients are already running | the connection selected in the window wins; the other is asked to stop; the window says which chats are offline and how to get them back |
-| A Client was started by an agent's connection or by hand | it holds the lock like any other; the selected connection cannot start until it has stopped, and the window names it |
+| At the update two Clients are already running | the connection selected in the window wins; every Client that holds the lock is asked to stop after the same warning as for a switch; the window says which chats are offline and how to get them back |
+| At the update a Client was started by a person or by an agent's connection | the same rule: the window asks it to stop after the warning, and the selected connection starts when the lock is free |
+| An older Client runs at the update | it holds no device lock; the window finds it through the endpoint lock of its profile and tells the person which connection runs and how to stop it |
+| An agent's connection after a switch | it can't start a Client: the adapter only talks to a running Client over its socket; a Client started by hand is a new Client that takes the lock like any other |
 | Background workers are running, or a personal Server belongs to the connection | at a switch the workers end with the Client after their accepted requests, the personal Server ends with it, and the warning names both numbers |
