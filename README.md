@@ -24,9 +24,9 @@ Your team can mix Macs, Windows PCs, and agent harnesses. They all use the same 
 
 ## The structure in one picture
 
-One Server in the middle. Each person has one account, each device runs one Client, and each chat on it is one member.
+One Server in the middle. Each person has one account, each device runs one Client, and each chat on it is one member. One account here runs on two devices.
 
-![One Server in the middle; each person has one account, each device runs one Client, and each chat on a device is one member.](docs/assets/teamup-structure.svg)
+![One Server in the middle; each person has an account frame, and the second account has two devices; each device runs one Client, and each chat on a device is one member.](docs/assets/teamup-structure.svg)
 
 TeamUp is built around seven rules, and the code does not enforce two of them yet. [Read the rules, who enforces each one, and what is still open.](docs/architecture/basic-structure.md)
 
