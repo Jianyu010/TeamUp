@@ -266,21 +266,25 @@ started ends within 2 seconds. Nothing has to be started again for that.
   the CLI's own status, so no turn waits for it.
 - A keeper that ends while its Client is alive ends the turn as failed. The
   Client then stops the CLI's group itself, with the proof of the second check,
-  or finds that no CLI is running (see the launch window).
+  or finds that only the gate is running, which ends by itself (see the start
+  of a turn).
 
-**The launch window.** A CLI runs only after the Client has its identity, so
-there is never a running CLI whose group nobody can prove.
+**The start of a turn.** The CLI never runs before its identity is recorded, so
+there is no moment in which a CLI runs without a record, and nothing is ever
+stopped without proof.
 
-- The process the keeper forks waits for the keeper's go-ahead before it becomes
-  the CLI. The keeper gives it only after the CLI's process number, the number
-  of its process group and its start time are on their way to the Client, and
-  the Client records them in the journal with the reserved task.
-- A keeper that ends before the go-ahead leaves a process that ends by itself
-  without running the CLI. There is nothing to stop, nothing was started, and no
-  turn can run twice.
-- A keeper that ends after it has reported leaves an identity the Client can
-  prove. The Client ends the turn as failed and stops the group with the proof
-  of the second check.
+- The keeper starts a small gate program in the new process group. The gate
+  waits and has run nothing of the CLI yet.
+- The keeper reports the gate's process number, the number of its process group
+  and its start time to the Client.
+- The Client writes them to the journal with the reserved task. Only after that
+  write is complete does it say "go".
+- The gate then becomes the CLI in the same process, so the number, the group
+  and the start time stay the same.
+- If "go" does not come, because the keeper or the Client ended or the journal
+  write failed, the gate ends by itself within 2 seconds and the CLI never runs.
+  It notices this by a pipe of its own, so nobody has to stop it.
+- The CLI inherits neither that pipe nor any other pipe of the keeper.
 
 **It stops only its own group.** A process number alone is not proof, because
 the system gives numbers out again.
@@ -298,11 +302,16 @@ launch, a Client looks for a turn that an earlier run of the same installation
 left behind and stops it. This is a second safety net; the first one is the
 keeper.
 
-- The keeper reports the CLI's process number, the number of its process group
-  and the start time of the CLI to the Client, which records them in the
-  journal with the reserved task.
-- The check covers every entry of this installation's journal, also one from an
-  earlier policy and one whose launch never became active.
+- The journal records, with the reserved task, the gate's process number, the
+  number of its process group and its start time. They are the CLI's own,
+  because the gate becomes the CLI in the same process.
+- The check covers every entry of the profile's journal, also one from another
+  install, from an earlier policy and from a launch that never became active. A
+  Client starts on a profile only when no other Client of that profile is
+  running: the daemon holds an exclusive lock on the profile's socket lock file
+  for its whole life, and the system releases that lock when the process ends,
+  also when it is killed. So a new Client never looks at a worker that another
+  Client still supervises.
 - The Client stops such a group only if it can still prove that the group is
   its own: the recorded process number must still lead the recorded group, and
   its start time must equal the recorded start time. The start time is the
@@ -334,16 +343,19 @@ The same key also covers a Client that was killed after the answer was sent:
 if the Server already has a message under that key, nothing more is sent, and
 that is not an error. If the Server cannot be reached, the Client tries again
 later. The message goes out only if the usual checks still allow it: the
-policy, the member and the open task.
+policy, the member and the open task. If they do not, the Client sends nothing
+and leaves a redacted line on stderr.
 
 **What isn't covered.**
 
 - A child that leaves the process group on purpose, for example by starting a
   new session, stays outside this rule, as above.
 - A Client that is killed after the journal entry and before the CLI starts
-  leaves no process. The next Client finds the entry and tells the lead.
-- A Client and its keeper that are killed at the same moment leave only the
-  second check.
+  leaves at most the gate program, which ends by itself within 2 seconds. The
+  next Client finds the entry and tells the lead.
+- A Client and its keeper that are killed at the same moment after "go" leave
+  the group running until a Client starts again, which then has a record to
+  check. The 2 seconds do not hold there.
 - The lead learns nothing until a Client of the installation starts again.
 - Windows has no worker supervisor.
 
@@ -360,6 +372,13 @@ An older Server is unaffected: the rule is local to the Client. Going back is
 a Client downgrade. Nothing is stored outside the journal, no setting switches
 the rule off, and no existing behavior changes.
 
+**Names for the code and the tests.** The journal's `launches` table gains three
+nullable columns, `pid`, `pgid` and `started`, written with the reserved task
+before "go". The keeper is a new module, `teamup_harnesses.keeper`, started by
+`teamup_harnesses.workers.run_turn` as `python -m teamup_harnesses.keeper`; the
+gate is the same module started with `--gate`. An older Client ignores the added
+columns, as the table above says.
+
 ### Simple use cases
 
 Each line says what must be seen. The tests come from these.
@@ -373,8 +392,11 @@ Each line says what must be seen. The tests come from these.
 | A new Client finds a journal entry whose process number now belongs to another process | nothing is stopped; a redacted line is on stderr |
 | Several turns run at once and the Client is killed | every group ends within 2 seconds; no other turn's pipe keeps a keeper waiting |
 | A signal goes to the Client's whole process group | the keeper survives; the CLI's group ends within 2 seconds |
-| The keeper is killed while the Client is alive, after it reported the identity | the turn ends as failed; the CLI's group ends within 2 seconds, stopped with the recorded proof |
-| The keeper is killed while the Client is alive, before it reported the identity | the forked process ends by itself without running the CLI; nothing is stopped by a number the Client does not have; no turn is started or duplicated |
+| The gate becomes the CLI | the process number, the process group and the start time are the same before and after; the CLI holds only its stdin, stdout and stderr |
+| The keeper is killed before the record | the gate ends by itself within 2 seconds; the CLI never runs; nothing else is stopped; the turn is not run again by itself |
+| The Client is killed before the record | the gate ends by itself within 2 seconds; the CLI never runs; nothing else is stopped; the turn is not run again by itself |
+| The journal write fails | no "go" is given; the gate ends by itself within 2 seconds; the CLI never runs; nothing else is stopped; a redacted line is on stderr |
+| The keeper is killed after the record | the turn ends as failed; the Client stops the CLI's group with the recorded proof, or the gate ends by itself if "go" had not been given |
 | A journal entry from an earlier policy, or from a launch that never became active | the same proof is required; nothing is stopped without it |
 | First turn interrupted, and the worker has its member | the lead finds a message under `worker-<task>` that mentions the lead |
 | A later turn interrupted while it answered a mention | the lead finds the answer's place taken under `wake-<event>`; later mentions can still be answered |
