@@ -6,11 +6,16 @@ import os
 import re
 import shutil
 import signal
+import sys
 from contextlib import closing, suppress
 from pathlib import Path
 
+from .keeper import proves
+
 _OUTPUT_LIMIT = 8 * 1024 * 1024
 _DRAIN_SECONDS = 0.5
+# The keeper and the gate never search the current folder for modules.
+_ISOLATED = ["-P"] if sys.version_info >= (3, 11) else []
 _SETTINGS = {
     "codex": ("CODEX_HOME", ".codex", "CODEX_API_KEY", "OPENAI_BASE_URL"),
     "claude-code": ("CLAUDE_CONFIG_DIR", ".claude", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"),
@@ -119,7 +124,7 @@ class _TurnProtocol(asyncio.SubprocessProtocol):
         if fd == 1:
             self.drained.set_result(None)
 
-    async def run(self, process: asyncio.SubprocessTransport, prompt: str) -> None:
+    async def run(self, process: asyncio.SubprocessTransport, prompt: str, life_w: int) -> None:
         stdin = process.get_pipe_transport(0)
         assert isinstance(stdin, asyncio.WriteTransport)
         try:
@@ -128,14 +133,16 @@ class _TurnProtocol(asyncio.SubprocessProtocol):
                 stdin.close()
                 await asyncio.wait((self.exited, self.failed), return_when=asyncio.FIRST_COMPLETED)
         finally:
-            # The group may outlive its leader, even on a successful turn.
-            with suppress(ProcessLookupError):
-                if os.name == "posix":
-                    os.killpg(process.get_pid(), signal.SIGKILL)
-                elif process.get_returncode() is None:
-                    process.kill()
+            # Closing this pipe tells the keeper to end the CLI's process group. The
+            # group may outlive its leader, even on a successful turn.
+            os.close(life_w)
             if stdin.get_write_buffer_size():
                 stdin.abort()
+            with suppress(TimeoutError):
+                await asyncio.wait_for(asyncio.shield(self.exited), timeout=5)
+            if process.get_returncode() is None:
+                with suppress(ProcessLookupError):
+                    os.killpg(process.get_pid(), signal.SIGKILL)
 
         if process.get_returncode() == 0:
             await asyncio.wait((self.drained, self.failed), timeout=_DRAIN_SECONDS,
@@ -146,22 +153,68 @@ class _TurnProtocol(asyncio.SubprocessProtocol):
             raise ValueError("Worker command failed")
 
 
+def _read_line(fd: int) -> str:
+    return os.read(fd, 4096).decode().strip()
+
+
 async def run_turn(kind: str, executable: Path, home: Path, workspace: Path,
-                   prompt: str, session: str | None = None) -> tuple[str, str]:
-    """Never interpolate a room value into a shell, environment or command switch."""
-    process, turn = await asyncio.get_running_loop().subprocess_exec(
-        _TurnProtocol, *_command(kind, executable, session),
-        cwd=workspace, env=_environment(kind, executable, home), start_new_session=True,
-        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
-    )
+                   prompt: str, session: str | None = None, *, record) -> tuple[str, str]:
+    """Never interpolate a room value into a shell, environment or command switch.
+
+    ``record(pid, pgid, started)`` writes the journal row of the turn and returns
+    True. The CLI starts only after that, through the keeper and its gate
+    (teamup_harnesses.keeper); without a record, or when the keeper or this
+    process ends first, the gate ends by itself and no CLI runs.
+    """
+    life_r, life_w = os.pipe()
+    go_r, go_w = os.pipe()
+    report_r, report_w = os.pipe()
+    try:
+        process, turn = await asyncio.get_running_loop().subprocess_exec(
+            _TurnProtocol, sys.executable, *_ISOLATED, "-m", "teamup_harnesses.keeper",
+            str(life_r), str(report_w), str(go_r), str(workspace), "--",
+            *_command(kind, executable, session),
+            cwd="/", env=_environment(kind, executable, home), start_new_session=True,
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL, pass_fds=(life_r, report_w, go_r),
+        )
+    except BaseException:
+        for fd in (life_r, life_w, go_r, go_w, report_r, report_w):
+            os.close(fd)
+        raise
+    for fd in (life_r, report_w, go_r):
+        os.close(fd)
+    started = False
+    try:
+        line = await asyncio.to_thread(_read_line, report_r)
+        if line:
+            pid, pgid, when = line.split(" ", 2)
+            try:
+                started = bool(record(int(pid), int(pgid), when))
+            except Exception:  # noqa: BLE001 - a failed record means no "go"
+                started = False
+        if started:
+            os.write(go_w, b"g")
+    finally:
+        os.close(report_r)
+        os.close(go_w)
     with closing(process):
         stdout = process.get_pipe_transport(1)
         assert stdout is not None
         try:
-            await turn.run(process, prompt)
+            if not started:
+                os.close(life_w)
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(asyncio.shield(turn.exited), timeout=5)
+                raise ValueError("Worker turn was not started")
+            await turn.run(process, prompt, life_w)
         finally:
             # Reap the CLI, never wait for a detached descendant's pipe.
             stdout.close()
             await asyncio.shield(turn.exited)
     return _decode(kind, turn.output, session)
+
+
+# The Supervisor's second check uses the keeper's proof. It reaches it through
+# this function, because the Client package may not import the harness package.
+run_turn.proves = proves  # type: ignore[attr-defined]
