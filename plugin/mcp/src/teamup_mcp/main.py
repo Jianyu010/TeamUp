@@ -852,7 +852,7 @@ def hidden_room_support_hint(name, arguments, code, message):
     )
 
 
-def outcome_support_hint(name, arguments, code):
+def outcome_support_hint(name, arguments, code, disposition=None):
     """Say what to do when a close is unsettled or a peer predates task outcomes.
 
     An older Server is reported by the Client as unsupported_capability. An older
@@ -862,6 +862,15 @@ def outcome_support_hint(name, arguments, code):
     """
     if not isinstance(arguments, dict):
         return ""
+    if disposition:
+        if disposition.get("reason") == "board_changed":
+            return " Read and acknowledge the current Board, then repeat the exact same call with unchanged arguments."
+        if disposition.get("state") == "unknown" and disposition.get("can_retry") is False:
+            return " Delivery remains unknown. Recovery has ended. Do not resend."
+        if (name == "teamup_send_message" and arguments.get("client_message_id")
+                and disposition.get("state") == "refused" and disposition.get("can_retry") is False
+                and disposition.get("reason") != "key_mismatch"):
+            return " This key is used up. A new message needs a new key."
     if code in {"command_not_sent", "command_pending", "command_outcome_unknown"}:
         # An unsettled close holds the room's queue, so a room post would be refused.
         if name != "teamup_finish_task" or arguments.get("outcome") not in ("stale", "superseded"):
@@ -1166,10 +1175,13 @@ def create_mcp(
                         "This chat's TeamUp identity was retired. A retired identity cannot be reused. "
                         "Start a new chat."
                     )
-            detail += outcome_support_hint(name, arguments, error.code)
+            if error.disposition:
+                detail += " " + json.dumps(error.disposition, sort_keys=True)
+            detail += outcome_support_hint(name, arguments, error.code, error.disposition)
             detail += hidden_room_support_hint(name, arguments, error.code, error.message)
             return CallToolResult(
                 isError=True,
+                _meta={"disposition": error.disposition} if error.disposition else None,
                 content=[
                     TextContent(type="text", text=f"{error.code}: {detail}")
                 ],

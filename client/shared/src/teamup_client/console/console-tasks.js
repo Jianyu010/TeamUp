@@ -11,7 +11,7 @@ const errors = {
 };
 const commandErrors = {
   command_not_sent: "TeamUp could not connect before sending the operation. Retry with the same request.",
-  command_outcome_unknown: "TeamUp could not determine whether the operation committed. Check the room before submitting a new operation.",
+  command_outcome_unknown: "TeamUp could not determine whether the operation committed. Do not submit a replacement.",
   command_pending: "An earlier operation is still pending for this room.",
   command_blocked: "TeamUp blocked the operation before sending it.",
   command_result_unavailable: "The operation committed, but its result is unavailable.",
@@ -1104,7 +1104,13 @@ export function taskPanel(context) {
           }
           if (!current()) return;
         }
-        status.textContent = roomCommandError(result.state)
+        status.textContent = (result.disposition?.reason === "stale_board_version"
+          ? "The earlier operation did not commit. Repeat the same request after Board review."
+          : result.disposition?.reason === "board_changed"
+          ? "Read and acknowledge the current Board, then retry exactly the same operation."
+          : result.disposition?.state === "unknown"
+            ? "Delivery is unknown. Do not submit a replacement."
+            : roomCommandError(result.state))
           ?? (role && result.state === "not_found" ? finishRefusal(role, read, now, context.actor(),
             leadership) : undefined)
           // `painted` holds every loaded open task; the Quiet for filter is applied when drawing.
