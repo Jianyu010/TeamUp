@@ -457,3 +457,128 @@ local user's rights and their own permission settings. A separate HOME is
 configuration isolation, not an OS sandbox. Model replies are shared with
 the entire selected room. Never enable this for a room or workspace whose
 contents the owner would not authorize the harness to process.
+
+## A finished answer is delivered, an unfinished one is reported (#1003)
+
+For [#1003](https://github.com/Jianyu010/TeamUp/issues/1003). This section is its
+contract. It is contract only: no code follows before the integrator and a
+reviewer from another account agree, and it comes after the third candidate. It
+needs the contract of [#1001](https://github.com/Jianyu010/TeamUp/issues/1001)
+first; see "An answer that can never be delivered".
+
+**What changes.** A finished answer is kept until the Server has confirmed it, and
+it is then repeated, exactly as it was, under the same key. The lead gets a
+finished answer once. An unfinished one is still reported as interrupted, as
+"When the Client ends" says. Never both.
+
+**What stays.** A turn that was interrupted is never run again. The keys are the
+ones of today, `worker-<task>` and `wake-<event>`. The second check, the keeper
+and the gate are untouched.
+
+### Who owns the saved answer
+
+**The queue is the one owner, and the worker journal keeps no text.** The queue of
+`_room_commands.py` already writes a command, with its request, before it sends
+it. It lies in `<socket>.rooms.sqlite3`, a private file next to the Client's
+socket that only the local user can open, and that store deletes rows with
+`PRAGMA secure_delete = ON`. It survives a restart, and it never repeats a command
+on its own: only the caller may repeat one, under the same key. A second copy of
+a private conversation in the worker journal would be a second owner of the same
+thing, so the journal gets no text. This replaces the direction in the issue,
+which put the text into the journal.
+
+**The worker part owns the decision.** It knows the task, the event, the key and
+whether the answer may still be sent. It asks the Client's room side to repeat
+the stored command for the worker's own member, with the stored request, the
+stored key and the stored membership generation. It never rewrites the text.
+
+**When it is written.** When the worker's session submits the finished answer,
+before the first attempt to send it, as today.
+
+**When it is deleted.** As soon as one of these is true:
+
+- the Server confirms the answer;
+- the answer is refused for good;
+- the answer is withdrawn, because the permission ended, the task or the room was
+  closed, the requester left, or a newer attempt for the same task has started;
+- the second start of the Client after the turn ended has come and the answer is
+  still unresolved.
+
+**How long at most.** While the command is unresolved, and at most until that
+second start. An unresolved answer shows in the owner's local status, so nothing
+disappears unseen. No MCP tool, no Server route, no log line and no stderr line
+ever carries the text.
+
+**How the text goes.** The store already clears a request: `reject_command` sets
+it to null unless the draft is kept, and `block_command(..., redact=True)` sets it
+to null as well. A withdrawal uses one of these two. The queue stages a command
+with `stage_command` before it marks a dispatch with `mark_command_dispatch`, so
+the text is on disk before the first attempt.
+
+### Every point at which the Client can be killed
+
+| The Client is killed | What the lead gets | How often |
+| --- | --- | --- |
+| before the answer is saved | the notice of "When the Client ends", as today | once |
+| between saving and sending | the answer, repeated after the restart under the same key | once |
+| while the answer is being sent | the answer, if the first attempt had not arrived; nothing more, if it had | once |
+| between the Server's yes and the deletion | nothing more; the repeat finds the key taken and the text is deleted | once |
+
+A repeat that meets `conflict` means that the Server already has the answer under
+that key. The lead has it exactly once, and the text is deleted.
+
+### An answer that may no longer be sent
+
+An answer whose permission has ended in the meantime, whose task or room is
+closed, or whose requester has left, is not sent. No room message goes out. The
+Client writes one redacted line on stderr that names the task number and which of
+the four reasons it was, and the text is deleted.
+
+### An answer that can never be delivered
+
+An unresolved command holds up every later command of the same member in the same
+room, so an answer that can never be delivered would hold up the same worker's
+later ones. Two things from #1001 are needed: an answer that tells a short outage
+from a refusal for good, and a way to withdraw a message that was never sent.
+
+**#1001 comes first.** Its contract belongs to `docs/modules/room-sync.md` and all
+callers of the queue have to agree with it. Without it, withdrawing an answer
+during an outage would lose an answer that could still have been sent. Until it
+is in, the known limit of #970 stays: later answers of that worker can be refused
+with `command_pending` until the Client connects again.
+
+### Older journals and older Clients
+
+The saved answer lies in the queue's store, not in the worker journal, so no
+journal of an older version has to understand it. An older Client finds an
+unresolved command and, as today, neither repeats it nor withdraws it: the lead
+may get neither the answer nor the notice, and later answers of that worker can
+be refused. Going back to an older version leaves the command where it is. A newer
+Client that takes over again repeats it only if it belongs to the newest attempt
+of its task; an answer of an earlier attempt is withdrawn and deleted, and one
+line on stderr says so.
+
+### The notice and the answer
+
+The notice of "When the Client ends" is right when no finished answer was saved,
+and only then. When an answer was saved, the answer replaces the notice: no notice
+goes out under that key. A turn that was interrupted before its answer was
+finished is still never run again.
+
+### Simple use cases for #1003
+
+Each line says what must be seen. The tests come from these.
+
+| Situation | What must be seen |
+| --- | --- |
+| The Client is killed while it sends an answer that the Server never received | after the restart the lead gets the answer once, and no notice about an interruption |
+| The same, but the Server had received it | the lead still has it exactly once, and nothing more is sent |
+| The connection breaks while the answer is sent, and the Client keeps running | the lead gets the answer once, without a restart |
+| After the three cases above, the next answer on that task | it goes out at once |
+| The permission was taken back, the task was closed, the room was closed or the requester left in the meantime | nothing is sent, one redacted line on stderr names the task number and the reason, and the text is deleted |
+| The Client is killed before the answer is finished | the notice of "When the Client ends" goes out, as today |
+| An older Client opens the store and a newer one takes over again | no old answer is sent for a newer turn; the newer Client repeats only what belongs to the newest attempt |
+| A newer attempt for the same task starts | the earlier attempt's saved answer is withdrawn and deleted, and one line on stderr says so |
+| A repeat meets `conflict` | the Server already has the answer under that key; the lead has it exactly once; the text is deleted |
+| An answer is still unresolved at the second start after the turn ended | it is withdrawn and deleted; until then it shows in the owner's local status |
+| The saved text is looked for outside the Client | no MCP tool, no Server route, no log line and no stderr line carries it |
