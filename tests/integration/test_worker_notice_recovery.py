@@ -11,11 +11,12 @@ import json
 import os
 import re
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 
 import pytest
 from teamup_client.ipc import call
@@ -56,6 +57,8 @@ def shorter(delay, *args, **kwargs):
 asyncio.sleep = shorter
 """
 
+_STREAM = re.compile(rb"^GET \S*/events[ ?]")
+
 
 class Relay:
     """Stands at the Server's address and passes everything on, except what a test takes away."""
@@ -66,6 +69,11 @@ class Relay:
         self.pairs, self.listener = set(), None
         self.lose = None  # "request" or "answer": what gets lost of each interruption notice.
         self.leave_after = None  # The Server goes away once it has answered this read.
+        self.keep_streams = False  # Open event streams outlive that; only new requests fail.
+        self.streams = set()
+        self.drop = None  # Reads that get no answer.
+        self.refuse_once = None  # The next such read is refused.
+        self.reads, self.dropped = [], 0  # The first line of each request that went through.
         self.notices = 0  # How often a Client tried to send one.
         self.up()
 
@@ -84,7 +92,8 @@ class Relay:
                     pass
                 self.listener.close()
                 self.listener = None
-            for pair in [pair for pair in self.pairs if pair is not keep]:
+            kept = self.streams if self.keep_streams else set()
+            for pair in [pair for pair in self.pairs if pair is not keep and pair not in kept]:
                 self._end(pair)
 
     def _end(self, pair):
@@ -132,6 +141,18 @@ class Relay:
             if self.lose == "request":
                 return False
             state["lost"] = self.lose == "answer"
+        if _STREAM.search(data):
+            self.streams.add(pair)
+        if self.drop and self.drop.search(data):
+            self.dropped += 1
+            return False
+        self.reads.append(data.split(b"\r\n", 1)[0])
+        if self.refuse_once and self.refuse_once.search(data):
+            self.refuse_once = None
+            body = b'{"error":{"code":"forbidden","message":"Refused"}}'
+            pair[0].sendall(b"HTTP/1.1 403 Forbidden\r\ncontent-type: application/json\r\n"
+                            b"connection: close\r\ncontent-length: %d\r\n\r\n%s" % (len(body), body))
+            return False
         if self.leave_after and self.leave_after.search(data):
             state["last"], self.leave_after = True, None
         target.sendall(data)
@@ -461,6 +482,144 @@ def test_a_notice_lost_on_its_way_arrives_exactly_once(lab, relay, turn, lost): 
         time.sleep(2.5)
         assert relay.notices == tries and notices(lab, task) == [key]
         assert_nothing_ran_again(lab, "after", {dsh: ran})
+
+
+# --- F, continued: the queue answers that the notice is blocked ----------------------------------
+
+CAPABILITIES = re.compile(rb"^GET \S*/sync/capabilities[ ?]")
+ROOMS = re.compile(rb"^GET \S*/rooms\?include_membership")
+MEMBERSHIP = re.compile(rb"^GET \S*/membership-state[ ?]")
+ONE_MESSAGE = re.compile(rb"^GET \S*/messages\?\S*limit=1[ &]")
+
+
+def task_read(task):
+    return re.compile(rb"^GET \S*/tasks/" + task["task_id"].encode() + rb"[ ?]")
+
+
+def tries(relay, task):
+    """How often the Client has checked the task and gone on to send the notice."""
+    return sum(bool(task_read(task).match(line + b" ")) for line in relay.reads)
+
+
+def waiting(lab):  # noqa: F811
+    """How many messages the queue has stored and never sent."""
+    with closing(sqlite3.connect(str(lab.dev.socket_path) + ".rooms.sqlite3")) as db:
+        return db.execute("SELECT count(*) FROM room_commands WHERE attempts=0 AND receipt IS NULL "
+                          "AND blocked=0 AND rejection IS NULL").fetchone()[0]
+
+
+def given_up(lab, task):  # noqa: F811
+    return [row for row in said(lab, "after") if row[:2] == ("interrupted_not_sent", task["task_number"])]
+
+
+@contextmanager
+def unsent(lab, relay):  # noqa: F811
+    """A notice that is in the queue and never left: nobody listened when it was to be sent."""
+    dsh = lab.root / "dsh"
+    with client(lab, "before") as proc:
+        task = answered(lab, dsh, "dsh")
+        key = f"wake-{interrupted_answer(lab, dsh, task, 'one', proc)}"
+    relay.reads.clear()
+    # The queue reads the rooms last, right before it sends.
+    relay.leave_after, relay.keep_streams = ROOMS, True
+    with client(lab, "after", impatient=True, ready=None):
+        wait_until(lambda: relay.listener is None)
+        wait_until(lambda: waiting(lab) == 1)
+        assert relay.notices == 0
+        yield task, key
+
+
+def assert_next_answer(lab, task):  # noqa: F811
+    """The task is free again: a new question gets its answer."""
+    wait_until(lambda: launched(lab, task)["pid"] is None)
+    assert "running" not in marks(lab, task).values()
+    following = ask(lab, task, "two")
+    wait_until(lambda: marks(lab, task)[following] in ("sent", "blocked"))
+    assert "SECOND" in sent(lab, task).get(f"wake-{following}", {"text": "no answer"})["text"]
+
+
+def test_a_notice_blocked_by_a_short_outage_arrives_exactly_once(lab, relay):  # noqa: F811
+    with unsent(lab, relay) as (task, key):
+        before = tries(relay, task)
+        relay.drop = CAPABILITIES  # The checks work again, but not yet the queue's own read.
+        relay.up()
+        # The second try begins once the first was blocked.
+        wait_until(lambda: tries(relay, task) >= before + 2 or given_up(lab, task))
+        relay.drop = None
+        wait_until(lambda: notices(lab, task) == [key] or given_up(lab, task))
+        assert notices(lab, task) == [key]
+        assert sent(lab, task)[key]["mention_member_id"] == lab.leader
+        assert_next_answer(lab, task)
+        assert notices(lab, task) == [key] and relay.notices == 1
+        assert given_up(lab, task) == []
+        assert_nothing_ran_again(lab, "after", {lab.root / "dsh": 4})
+
+
+@pytest.mark.parametrize("why", ["refused", "outage"])
+def test_a_notice_that_stays_blocked_is_given_up_after_five_tries(lab, relay, why):  # noqa: F811
+    with unsent(lab, relay) as (task, _):
+        before = tries(relay, task)
+        if why == "refused":
+            relay.refuse_once = MEMBERSHIP  # The queue keeps that; everything else works.
+        else:
+            relay.drop = CAPABILITIES
+        relay.up()
+        wait_until(lambda: given_up(lab, task), 30)
+        assert tries(relay, task) == before + 5
+        time.sleep(2.5)
+        assert tries(relay, task) == before + 5, "it goes on after it gave up"
+        assert len(given_up(lab, task)) == 1
+        assert_redacted(lab, "after")
+        assert notices(lab, task) == [] and relay.notices == 0
+        relay.drop = None
+        assert_next_answer(lab, task)
+        assert_nothing_ran_again(lab, "after", {lab.root / "dsh": 4})
+
+
+@pytest.mark.parametrize("then", ["back", "blocked"])
+def test_other_errors_do_not_use_up_a_try(lab, relay, then):  # noqa: F811
+    with unsent(lab, relay) as (task, key):
+        before = tries(relay, task)
+        relay.drop = CAPABILITIES
+        relay.up()
+        wait_until(lambda: tries(relay, task) >= before + 4 or given_up(lab, task), 30)
+        assert not given_up(lab, task)
+        # Four were blocked. Now the check before the send gets no answer either.
+        relay.drop = re.compile(CAPABILITIES.pattern + b"|" + task_read(task).pattern)
+        time.sleep(0.5)  # The fourth ends; the next one starts after a second.
+        checks = relay.dropped
+        wait_until(lambda: relay.dropped >= checks + 4 or given_up(lab, task), 30)
+        assert not given_up(lab, task) and tries(relay, task) == before + 4
+        if then == "back":
+            relay.drop = None
+            wait_until(lambda: notices(lab, task) == [key] or given_up(lab, task), 30)
+            assert notices(lab, task) == [key]
+            assert_next_answer(lab, task)
+            assert relay.notices == 1 and given_up(lab, task) == []
+        else:
+            relay.drop = CAPABILITIES
+            wait_until(lambda: given_up(lab, task), 30)
+            assert tries(relay, task) == before + 5 and notices(lab, task) == []
+
+
+def test_a_notice_whose_result_cannot_be_read_counts_as_sent(lab, relay):  # noqa: F811
+    dsh = lab.root / "dsh"
+    with client(lab, "before") as proc:
+        task = answered(lab, dsh, "dsh")
+        key = f"wake-{interrupted_answer(lab, dsh, task, 'one', proc)}"
+    relay.drop = ONE_MESSAGE  # The queue reads the message that it has just sent.
+    with client(lab, "after", impatient=True):
+        wait_until(lambda: launched(lab, task)["pid"] is None)
+        time.sleep(2.5)  # Nothing more comes, neither a message nor a line.
+        assert notices(lab, task) == [key]
+        lines = [row for row in said(lab, "after")
+                 if row[1] == task["task_number"] and row[0].startswith("interrupted")]
+        assert lines and not any("not_sent" in str(row) for row in lines), lines
+        assert_redacted(lab, "after")
+        relay.drop = None
+        assert_next_answer(lab, task)
+        assert notices(lab, task) == [key] and relay.notices == 1
+        assert_nothing_ran_again(lab, "after", {dsh: 4})
 
 
 def room(lab):  # noqa: F811
