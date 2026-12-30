@@ -108,6 +108,11 @@ REVIEW_JOB = (
 # opencode-review.yml's run-name; it ties a dispatched run (whose own head is main) to a PR head.
 REVIEW_RUN_NAME = re.compile(r"#(\d+) at ([0-9a-f]{40})$")
 REVIEW_MARKER = re.compile(r"<!--\s*opencode-review:sha=([0-9a-f]{40})\s*-->")
+# A run that ended without a review says so in a review of its own (model_worker.no_review_body).
+NO_REVIEW_MARKER = re.compile(
+    r"<!--\s*opencode-review:none sha=([0-9a-f]{40}) never=([01])\s*-->"
+)
+NO_REVIEW_LINE = "No OpenCode review ran for this commit: "
 REVIEW_STATE = re.compile(r"<!--\s*opencode-review:state=([A-Za-z0-9+/=_-]+)\s*-->")
 REVIEW_FINDING = re.compile(r"<!--\s*opencode-review:finding=(F[1-9][0-9]*)\s*-->")
 FINDING_REPLY = re.compile(
@@ -605,6 +610,8 @@ def ready_problems(
 
 
 NO_REVIEW = "no OpenCode review of this commit yet"
+# The same, with the reason a run of this commit stated for ending without a review.
+NO_REVIEW_REASON = "no OpenCode review of this commit: "
 # A clean review of the head that no review run of it can vouch for: one posted by a run from
 # before run-names named their PR head (#94), or a hand-posted one. It is reviewed again, forced.
 UNATTRIBUTED = "no review run of this commit vouches for its OpenCode review"
@@ -819,6 +826,7 @@ def layer1_verdicts(
         not (exempt or outside)
         and not pull.get("draft")
         and not _own_reviews(sha, _reviews(gh, number))
+        and not _never_reviews(sha, _reviews(gh, number))
     ):
         runs = _review_runs(gh, sha)
         latest = max(
@@ -889,6 +897,9 @@ def findings_verdict(
         return "success", "no review needed: only review-exempt paths changed"
     sha, number = pull["head"]["sha"], int(pull["number"])
     if not _own_reviews(sha, _reviews(gh, number)):
+        statement = no_review_statement(sha, _reviews(gh, number))
+        if statement is not None:
+            return "pending", f"no OpenCode review ran for this commit: {statement[0]}"
         return "pending", "waiting for the OpenCode review of this commit"
     problems = review_finding_problems(gh, pull, _reviews(gh, number))
     if not problems:
@@ -931,6 +942,7 @@ def request_review(
     sweeping: bool,
     now: float | None = None,
     force: bool = False,
+    reviews: list[dict[str, Any]] | None = None,
 ) -> str:
     """Start the head's review when nothing else stops the PR; a note for the status ("" if none).
 
@@ -939,8 +951,12 @@ def request_review(
     without a review, has had fewer than ``REVIEW_RERUNS`` attempts and ended
     ``REVIEW_RERUN_AFTER_S`` ago. A run still going or cancelled (a newer head replaced it) is
     left alone. ``force`` dispatches a review of a head the reviewer would skip as reviewed.
+    A run that stated it could never give a review is neither dispatched nor re-run.
+    ``reviews`` are the PR's reviews as the judgement already read them, when it has.
     """
     number, sha = int(pull["number"]), pull["head"]["sha"]
+    if _never_reviews(sha, _reviews(gh, number) if reviews is None else reviews):
+        return ""
     runs = gh.review_runs(sha)
     if not runs:
         if str(pull.get("author_association") or "") not in TRUSTED_AUTHORS:
@@ -1005,6 +1021,53 @@ def _own_reviews(sha: str, reviews: list[dict[str, Any]]) -> list[dict[str, Any]
     ]
 
 
+def _only_review_missing(problems: list[str]) -> bool:
+    """Whether nothing but the OpenCode review of the head stops the PR."""
+    rest = [p for p in problems if not p.startswith(ROUTING)]
+    return rest in ([NO_REVIEW], [UNATTRIBUTED]) or (
+        len(rest) == 1 and rest[0].startswith(NO_REVIEW_REASON)
+    )
+
+
+def no_review_statement(
+    sha: str, reviews: list[dict[str, Any]]
+) -> tuple[str, bool] | None:
+    """The reviewer's newest statement that a run of ``sha`` ended without a review.
+
+    Returns ``(reason, never)``; ``never`` is True when no run could have given a
+    review. Only the reviewer's own reviews count, so a marker written by anyone
+    else is ignored. A statement for another commit is not read.
+    """
+    found: list[tuple[str, str, bool]] = []
+    for review in reviews:
+        if (review.get("user") or {}).get("login") != REVIEW_AUTHOR:
+            continue
+        body = str(review.get("body") or "")
+        marker = NO_REVIEW_MARKER.search(body)
+        if marker is None or marker.group(1) != sha:
+            continue
+        lines = body[marker.end() :].strip().splitlines()
+        if not lines or not lines[0].startswith(NO_REVIEW_LINE):
+            continue
+        found.append(
+            (
+                str(review.get("submitted_at") or ""),
+                lines[0][len(NO_REVIEW_LINE) :],
+                marker.group(2) == "1",
+            )
+        )
+    if not found:
+        return None
+    _, reason, never = max(found)
+    return reason, never
+
+
+def _never_reviews(sha: str, reviews: list[dict[str, Any]]) -> bool:
+    """Whether a run of ``sha`` stated that no run could give it a review."""
+    statement = no_review_statement(sha, reviews)
+    return statement is not None and statement[1]
+
+
 def review_problems(
     sha: str,
     reviews: list[dict[str, Any]],
@@ -1022,6 +1085,9 @@ def review_problems(
     """
     own = _own_reviews(sha, reviews)
     if not own:
+        statement = no_review_statement(sha, reviews)
+        if statement is not None:
+            return [f"{NO_REVIEW_REASON}{statement[0]}"]
         return [NO_REVIEW]
     latest = max(own, key=lambda r: str(r.get("submitted_at") or ""))
     if verdict(str(latest.get("body") or "")) != REVIEW_CLEAN:
@@ -1267,16 +1333,20 @@ def _judge(
             gh, {**pull, "mergeable": True} if unknown else pull, required
         )
         layer1(gh, pull, run_url)
+        # The statement a run left is read here, while the reviews are shared.
+        reviews = _reviews(gh, number) if _only_review_missing(problems) else []
     routing = [p for p in problems if p.startswith(ROUTING)]
     rest = [p for p in problems if not p.startswith(ROUTING)]
-    if rest in ([NO_REVIEW], [UNATTRIBUTED]):
+    if _only_review_missing(problems):
         problems = rest
         # Nothing but the review stops the PR, so it is worth a gateway slot now.
         if str(pull.get("author_association") or "") not in TRUSTED_AUTHORS:
             problems = [UNTRUSTED]
         else:
             force = problems == [UNATTRIBUTED]
-            note = request_review(gh, pull, sweeping=not wait, force=force)
+            note = request_review(
+                gh, pull, sweeping=not wait, force=force, reviews=reviews
+            )
             if note:
                 problems = [f"{problems[0]}; {note}"]
         problems = routing + problems  # layer 1 first: it is what the owner must act on

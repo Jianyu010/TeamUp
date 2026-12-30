@@ -50,7 +50,7 @@ jobs:
             "$GITHUB_API_URL/repos/$PUBLIC_REPO/pulls/$PR")
           if jq -e --arg sha "$HEAD_SHA" '
              .head.sha == $sha and .state == "open" and (.draft | not)
-             and .base.ref == "main"
+             and (.base.ref | IN("main", "experimental"))
              and (.author_association | IN("OWNER", "MEMBER", "COLLABORATOR"))
              ' <<<"$pull" >/dev/null; then
             python3 -I "$OPENCODE_REVIEW_HOME/bin/review-pr"
