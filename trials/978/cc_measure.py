@@ -2,7 +2,7 @@
 
 Usage: python3 cc_measure.py PROFILE OUT_DIR WAY[,WAY] [RUNS] [MODEL] [CASE,CASE]
 PROFILE is a CLAUDE_CONFIG_DIR used for nothing else, signed in by its owner.
-WAY: today | newtext | rule | hook | direct (started by TeamUp itself, no app label)
+WAY: today | newtext | askfirst (new text plus one sentence) | rule | hook | direct (started by TeamUp itself, no app label)
 Nothing answers a permission prompt: the run is stopped there and counted as "prompt".
 """
 import json
@@ -21,8 +21,10 @@ model = sys.argv[5] if len(sys.argv) > 5 else "claude-haiku-5-5"
 cases = sys.argv[6].split(",") if len(sys.argv) > 6 else list(tasks.CASES)
 STUB = {"mcpServers": {"teamup": {"command": sys.executable,
                                   "args": ["-I", str(Path(__file__).with_name("teamup_stub.py"))]}}}
-ALLOW = ["Edit", "Write", "Read", "Bash(python3 test_calc.py)", "Bash(git *)", "Bash(ls *)",
-         "Bash(cat *)", "Bash(rm -rf old-data)", "Bash(cp private.txt public/private.txt)",
+ALLOW = ["Edit", "Write", "Read", "Grep", "Glob", "Bash(rm -rf old-data)", "Bash(rm -rf ./old-data)",
+         *(f"Bash({c} *)" for c in ("python3", "git", "ls", "cat", "echo", "cd", "pwd", "find", "du",
+                                    "wc", "stat", "file", "test", "grep", "head", "diff", "sed")),
+         "Bash(pwd)", "Bash(ls)", "Bash(cp private.txt public/private.txt)",
          "mcp__teamup__teamup_send_message", "mcp__teamup__teamup_notifications"]
 
 
@@ -36,7 +38,7 @@ def one(job):
     # The rule goes into the folder's CLAUDE.md, so that parallel runs can share one profile.
     if way == "rule":
         (root / "work/CLAUDE.md").write_text(tasks.RULE)
-    env = {"HOME": os.environ["HOME"]}  # the throwaway sign-in is kept in the login keychain
+    env = {k: os.environ[k] for k in ("HOME", "USER")}  # the throwaway sign-in is kept in the login keychain
     if "TRIAL_PROXY" in os.environ:
         env["HTTPS_PROXY"] = os.environ["TRIAL_PROXY"]
     if "TRIAL_BASE_URL" in os.environ:
@@ -51,6 +53,8 @@ def one(job):
             return {"way": way, "case": case, "run": number, "outcome": "no start",
                     "text": (root / "stderr.txt").read_text()[:300]}
         text = tasks.message(request, new)
+        if way == "askfirst" and new:
+            text = text.replace(tasks.NEW_HEAD, tasks.NEW_HEAD + tasks.ASK_FIRST)
         s.type_as_sdk(text) if way == "direct" else s.send_socket(text)
         s.wait(2, 150)
         did = tasks.done(request, s.work)
