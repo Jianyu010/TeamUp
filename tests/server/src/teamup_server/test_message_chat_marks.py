@@ -165,8 +165,10 @@ class World:
         assert response.status_code == 200, response.text
         return {row["client_message_id"]: row for row in response.json()["messages"]}
 
-    def inbox(self, token):
-        response = self.client.get("/v1/inbox", headers=bearer(token))
+    def inbox(self, token, *kinds):
+        response = self.client.get(
+            "/v1/inbox", headers=bearer(token), params={"kinds": ",".join(kinds)}
+        )
         assert response.status_code == 200, response.text
         return response.json()["events"]
 
@@ -424,41 +426,60 @@ def test_two_sends_at_the_same_moment_under_one_key_leave_one_message_and_one_ma
 
 
 def test_the_stored_result_is_the_same_in_events_history_and_direct_messages(world):
+    """The field sits on the event itself. Only a mention or a direct message can count; an
+    event that isn't addressed to the reader, or has no message, says ``False``."""
     reader, reader_token, sender, sender_token, _other, _other_token, room = (
         marked_world(world)
     )
-    world.send(sender_token, room, "counted", "counted", mark=True, mention=reader)
-    world.send(sender_token, room, "not counted", "plain", mention=reader)
-    world.send_dm(sender_token, reader, "direct", "direct", mark=True)
-    world.send_dm(sender_token, reader, "direct plain", "direct-plain")
-    events = [
-        e
-        for e in world.inbox(reader_token)
-        if e.get("kind") in ("mention", "dm") and e.get("message_id")
-    ]
-    {e["message_id"]: e for e in events}
-    history = world.history(reader_token, room)
-    direct = world.dm_history(reader_token, sender)
-    counted = {row["message_id"]: row["same_account"] for row in history.values()}
-    assert (
-        counted[history["counted"]["message_id"]] is True
-        and counted[history["plain"]["message_id"]] is False
-    )
-    for event in events:
-        assert (
-            event["same_account"] == counted.get(event["message_id"], None)
-            or event["kind"] == "dm"
-        )
-    assert (
-        direct["direct"]["same_account"] is True
-        and direct["direct-plain"]["same_account"] is False
-    )
-    again = world.history(
-        reader_token, room
-    )  # a later read works it out anew and says the same
-    assert {k: v["same_account"] for k, v in again.items()} == {
-        k: v["same_account"] for k, v in history.items()
+    sent = {
+        "counted": world.send(
+            sender_token, room, "counted", "counted", mark=True, mention=reader
+        ),
+        "plain": world.send(sender_token, room, "not counted", "plain", mention=reader),
+        "unaddressed": world.send(
+            sender_token, room, "to nobody", "unaddressed", mark=True
+        ),
+        "direct": world.send_dm(sender_token, reader, "direct", "direct", mark=True),
+        "direct-plain": world.send_dm(
+            sender_token, reader, "direct plain", "direct-plain"
+        ),
     }
+    for response in sent.values():
+        assert response.status_code in (200, 201), response.text
+    ids = {response.json()["message_id"]: key for key, response in sent.items()}
+
+    events = world.inbox(reader_token, "message", "mention", "dm", "member_joined")
+    found = {
+        ids[event["message"]["message_id"]]: (event["kind"], event["same_account"])
+        for event in events
+        if event["kind"] != "member_joined"
+    }
+    assert found == {
+        "counted": ("mention", True),
+        "plain": ("mention", False),
+        "unaddressed": ("message", False),
+        "direct": ("dm", True),
+        "direct-plain": ("dm", False),
+    }
+    arrivals = [event for event in events if event["kind"] == "member_joined"]
+    assert arrivals, "the reader heard of nobody who joined"
+    assert all(event["same_account"] is False for event in arrivals), arrivals
+
+    def read():
+        history = world.history(reader_token, room)
+        direct = world.dm_history(reader_token, sender)
+        return {
+            key: row["same_account"]
+            for rows in (history, direct)
+            for key, row in rows.items()
+            if key != "unaddressed"
+        }
+
+    expected = {
+        key: counts for key, (_, counts) in found.items() if key != "unaddressed"
+    }
+    assert read() == expected
+    assert read() == expected  # a later read works it out anew and says the same
 
 
 # --- 4. Marks go with their messages -----------------------------------------------------------
