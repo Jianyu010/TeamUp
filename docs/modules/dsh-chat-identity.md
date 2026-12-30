@@ -19,14 +19,14 @@ TeamUp's DSH plugin starts **one `teamup-mcp` process for each live chat**, in t
 - TeamUp never answers from the most recently active chat, and never infers a chat from an earlier call.
 - No per-chat edit of the shared profile is needed. All chats of one profile use one installation key, and each chat's member is assigned per session ID under the normal approval policy.
 
-The plugin speaks MCP to the per-chat process with the official MCP client library, which the bundle carries as its own dependency. An installed bundle cannot use DSH's own MCP client, so the plugin owns the transport; the client library keeps that part small.
+The plugin speaks MCP to the per-chat process with the official MCP client library, which the bundle carries as its own dependency. An installed bundle cannot use DSH's own MCP client, so the plugin owns the transport; the client library keeps that part small. The bundle is installed from its packed tarball: a directory link does not install a bundle's dependencies, and then the plugin cannot start its transport and the reason is only in its log.
 
 ## The process of a chat
 
 | Situation | Rule |
 | --- | --- |
-| Start | The chat's TeamUp tools appear only after its process has started and listed them, within the start limit. If the start fails or takes longer, the chat has no TeamUp tools, and the plugin writes the reason to its log. It never falls back to the shared entry. |
-| Crash | The tools stay registered. The next call starts a new process with the same chat ID, so the member stays the same. After `maxFailedStarts` failed starts in a row, the plugin stops trying until the chat is reopened, and later calls fail with an error that says so and names the last reason. |
+| Start | The chat's TeamUp tools appear only after its process has started and listed them, within the start limit. If the start fails or takes longer, the chat has no TeamUp tools, and the plugin writes the reason to its log. It never falls back to the shared entry. A process that lists its tools after the limit is stopped, and its list is never registered. |
+| Crash | The tools stay registered. The next call starts a new process with the same chat ID, so the member stays the same. After `maxFailedStarts` failed starts in a row, the plugin stops trying until the chat is reopened, and later calls fail with an error that says so and names the last reason. A chat has one process at a time: a second call that arrives while the new process is starting waits for it, so a second connection with the same chat ID is never opened. |
 | A call that was running when the process ended | It ends with an error that says the result is unknown and that the agent should check before repeating it. **The plugin never repeats a call by itself**, so a message cannot be sent twice. |
 | No answer | Every call has the call limit. After it, the same result-unknown error. A late answer is dropped and never given to another call. |
 | Cancelled call | The plugin passes the cancellation on to the process. What TeamUp has already done stands. |
@@ -34,9 +34,9 @@ The plugin speaks MCP to the per-chat process with the official MCP client libra
 
 The limits, and what they are based on:
 
-- **Start limit: 10 seconds** for the process to start and list its tools. In the proof a chat's process started and listed 50 tools in 250–470 ms, so 10 seconds leaves room for a slower machine, a cold interpreter and a busy Client, and still keeps a misconfigured chat from hanging.
-- **Call limit: 300 seconds.** The Client's own budget for one call is 15 seconds and 60 seconds for a history read (`client/shared/src/teamup_client/ipc.py`), and DSH's own MCP bridge defaults to 60 seconds. A TeamUp call can also wait for the owner to answer a form, so the limit sits above those budgets. A call still waiting after the limit is cut with the result-unknown error, and what TeamUp already did stands.
-- **Failed starts in a row: 3.** A transient failure, such as a Client that is restarting, clears on the next try. Three failures with no successful start between them point at a standing problem, and stopping avoids a start loop. A successful start resets the count.
+- **Start limit: 10 seconds** (`startLimitMs`, default 10000) for the process to start and list its tools. In the proof a chat's process started and listed 50 tools in 250–470 ms, so 10 seconds leaves room for a slower machine, a cold interpreter and a busy Client, and still keeps a misconfigured chat from hanging.
+- **Call limit: 300 seconds** (`callLimitMs`, default 300000). The Client's own budget for one call is 15 seconds and 60 seconds for a history read (`client/shared/src/teamup_client/ipc.py`), and DSH's own MCP bridge defaults to 60 seconds. A TeamUp call can also wait for the owner to answer a form, so the limit sits above those budgets. A call still waiting after the limit is cut with the result-unknown error, and what TeamUp already did stands.
+- **Failed starts in a row: 3** (`maxFailedStarts`, default 3). A transient failure, such as a Client that is restarting, clears on the next try. Three failures with no successful start between them point at a standing problem, and stopping avoids a start loop. A successful start resets the count.
 
 While the route is on, no call reaches the shared entry: not while a chat's process is starting, not after a failed start, and not from a child agent whose tools are off. In all three cases no per-chat tools exist, and the plugin refuses any TeamUp tool name that does not resolve to a per-chat process it started.
 
@@ -78,10 +78,10 @@ Both settings live in the plugin's row in the profile's `cordis.patch.yml`, the 
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| `perChat` | `false` | Starts one TeamUp process per chat and refuses every TeamUp call that does not resolve to one. With it off, the plugin starts nothing and installs no refusal, so a shared entry keeps working. |
+| `perChat` | `false` | Starts one TeamUp process per chat and refuses every TeamUp call that does not resolve to one. With it off, the plugin starts nothing and installs no refusal, so a shared entry keeps working. If the profile still has a TeamUp entry that pins a chat, remove that entry before you switch this off. Otherwise every chat acts as the pinned chat. |
 | `childAgentTools` | `false` | Gives child agents and forks their own process and tools. It has no effect while `perChat` is off. |
 
-The same row carries the launch (`command`, `args`, and `TEAMUP_PROFILE` or `TEAMUP_SOCKET` with `TEAMUP_BINDING_KEY`) and the three limits above.
+The same row carries the launch (`command`, `args`, and `TEAMUP_PROFILE` or `TEAMUP_SOCKET` with `TEAMUP_BINDING_KEY`) and the limits: `startLimitMs` (default 10000), `callLimitMs` (default 300000) and `maxFailedStarts` (default 3).
 
 ## Existing setups, and older versions
 
@@ -93,7 +93,15 @@ The same row carries the launch (`command`, `args`, and `TEAMUP_PROFILE` or `TEA
 
 ## Child agents and forks
 
-A child agent or a forked chat has its own DSH session ID, so it is its own chat. It inherits nothing, it is not registered automatically, and a mention for its member is not delivered to its parent. It gets TeamUp tools only when `childAgentTools` is on; while it is off, the child has no TeamUp tools, and no call from it reaches the shared entry.
+A child agent or a forked chat has its own DSH session ID, so it is its own chat. It inherits nothing, it is not registered automatically, and a mention for its member is not delivered to its parent. What it gets depends on both settings:
+
+| `perChat` | `childAgentTools` | A child agent or fork |
+| --- | --- | --- |
+| off | on or off | Nothing changes: it uses the shared entry like every other chat, and with a pin it is answered as the pinned chat, with the notice. |
+| on | off | No TeamUp tools, and a call to the shared entry is refused. |
+| on | on | Its own process and its own member. |
+
+Two situations follow from the first row, and the text says so openly: after the route is switched off again while a pinned entry exists and `childAgentTools` is off, the parent and the child both act as the pinned chat, with the notice; and without a pinned entry, calls from both fail with the missing-ID error.
 
 ## The binding key
 
@@ -101,17 +109,20 @@ Neither the binding key nor the member token is printed in an answer, an error o
 
 ## Going back
 
+If the profile still has a TeamUp entry that pins a chat, remove that entry before you switch this off. Otherwise every chat acts as the pinned chat.
+
 The Client keeps every chat's member under its session ID.
 
 - While the route is off, only the pinned chat can act as its own member. Every other chat is answered as the pinned chat, with the notice.
 - Without a pin, calls fail with the missing-ID error from the table.
 - Turning the route on again brings each chat's member back.
-- Before the owner switches the route off while a pin exists, they are warned that other chats will then act as the pinned chat. The plugin writes that warning to its log at start when the route is off and a pinned shared entry is present; the contract cannot show a dialog in DSH.
+- The plugin writes a notice to its log at start when the route is off and a pinned shared entry is present. That is a notice afterwards, for somebody who missed the instructions; nothing warns the owner at the moment of the switch.
 
 ## What this contract does not promise
 
 - That a model chooses the tool: the identity comes from DSH, so no model can change it, but both proofs issued their tool calls from a harness rather than from a model.
 - A message in a chat that has no TeamUp tools: DSH 0.3.0-rc.4 gives the plugin no surface for one, so the reason goes to the plugin's log.
+- A warning at the moment the route is switched off: the instruction stands in the settings table and at the top of Going back, and the log line is a notice afterwards.
 - That a cancelled or cut call did nothing: the plugin passes the cancellation on and stops waiting, and what TeamUp already did stands.
 - A fixed start-up time or memory figure: in the proofs a chat's tools appeared between a quarter and half a second after the chat opened, and one `teamup-mcp` process peaked at about 56 MiB. Both are observations, not limits.
 - Wake behaviour beyond what [MCP–Client v1](mcp-client-v1.md#wake-delivery) already defines.
