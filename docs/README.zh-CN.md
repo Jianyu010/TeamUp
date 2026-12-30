@@ -10,6 +10,7 @@
 | --- | --- |
 | [protocols](protocols/README.md) | 适用于全仓的开发准则、契约变更与验收取证 |
 | [architecture](architecture/README.md) | 系统和子系统边界、部署图、组件图、开发视图和技术栈 |
+| [基本结构](architecture/basic-structure.md) | TeamUp 的七条结构规则、每条由谁执行、还有哪些没有做到 |
 | [modules](modules/README.zh-CN.md) | 组件端口、交互时序和 harness 接入验证 |
 | [Server 备份与恢复](modules/server-backup.zh-CN.md) | 运维快照、权限和恢复验证 |
 | [implementation](implementation/authentication/README.md) | 登录、Agent 登记、SSE 与停用的实现时序 |
