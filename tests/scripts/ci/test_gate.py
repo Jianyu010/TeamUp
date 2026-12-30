@@ -2119,10 +2119,12 @@ class PagedGitHub(FakeGitHub):
         pages: list[list[dict[str, Any]]],
         unreadable_from: int | None = None,
         pull: dict[str, Any] | None = None,
+        totals: list[Any] | None = None,
     ) -> None:
         super().__init__(pull)
         self.pages_of_runs = pages  # not `pages`: that name is the real GitHub method under test
         self.unreadable_from = unreadable_from
+        self.totals = totals  # the ``total_count`` GitHub advertises on each page, when given
         self.check_reads: list[int] = []
         self.runs = [run for page in pages for run in page]
 
@@ -2137,7 +2139,12 @@ class PagedGitHub(FakeGitHub):
         self.check_reads.append(page)
         if self.unreadable_from is not None and page >= self.unreadable_from:
             raise urllib.error.HTTPError(path, 500, "boom", Message(), None)
-        return {"check_runs": self.pages_of_runs[page - 1] if page <= len(self.pages_of_runs) else []}
+        answer: dict[str, Any] = {
+            "check_runs": self.pages_of_runs[page - 1] if page <= len(self.pages_of_runs) else []
+        }
+        if self.totals is not None:
+            answer["total_count"] = self.totals[min(page, len(self.totals)) - 1]
+        return answer
 
 
 def test_check_runs_read_every_page() -> None:
@@ -2254,3 +2261,66 @@ def test_a_failed_second_group_on_a_later_page_is_not_hidden_by_a_passed_first_g
     # gate's own reading of every page.
     assert all(state != "success" for _, state, _ in gh.posted)
     assert "`check` concluded failure" in tier1_problems(gh.check_runs(SHA), REQUIRED)
+
+
+# --- the advertised total (#968, pull request 974) -------------------------------------------------
+#
+# GitHub supplies ``total_count`` on every check-runs page. The gate uses it to notice a list
+# that changed under it (a total that grows, shrinks or vanishes between pages), a short last
+# page that is still below the total, and a count that is not a number. In each case nothing
+# is posted as success and ``ready`` stays; with the right count, several green pages pass.
+
+
+def _ready_on_green_first_page() -> PagedGitHub:
+    """Page one holds every required check, green; the owner has added ``ready``."""
+    gh = PagedGitHub(
+        [_filler(98) + list(GREEN), _filler(100), _filler(20)],
+        totals=[220, 220, 220],
+        pull={"labels": [{"name": LABEL}]},
+    )
+    gh.review_list, gh.review_run_list = [], []
+    return gh
+
+
+def _nothing_green_and_ready_stays(gh: PagedGitHub) -> None:
+    with suppress(urllib.error.URLError):  # the gate may raise instead of posting
+        guard(gh, _ready_event(), REQUIRED, "run")
+    assert gh.removed == 0
+    assert not any(state == "success" for _, state, _ in gh.posted)
+    with suppress(urllib.error.URLError):
+        auto(gh, 7, REQUIRED, "run")
+    assert not any(state == "success" for _, state, _ in gh.posted)
+
+
+def test_a_total_that_changes_between_pages_keeps_the_gate_pending_and_ready_in_place() -> None:
+    for totals in ([220, 240, 220], [220, 200, 200], [220, None, 220]):
+        gh = _ready_on_green_first_page()
+        gh.totals = totals
+        _nothing_green_and_ready_stays(gh)
+        assert 2 in gh.check_reads, totals  # the change was seen on a later page
+
+
+def test_a_short_last_page_below_the_total_keeps_the_gate_pending_and_ready_in_place() -> None:
+    gh = _ready_on_green_first_page()
+    gh.totals = [240, 240, 240]  # 220 runs read, 240 advertised, last page short: incomplete
+    _nothing_green_and_ready_stays(gh)
+
+
+def test_a_count_that_is_not_a_number_keeps_the_gate_pending_and_ready_in_place() -> None:
+    for bad in ("many", 12.0, True, [220]):
+        gh = _ready_on_green_first_page()
+        gh.totals = [220, bad, 220]
+        _nothing_green_and_ready_stays(gh)
+
+
+def test_the_right_total_over_several_green_pages_still_passes_the_gate() -> None:
+    gh = PagedGitHub([_filler(100), _filler(100), list(GREEN)], totals=[202, 202, 202])
+    assert _state(gh) == "success"
+    assert gh.check_reads[:3] == [1, 2, 3]
+    ready = PagedGitHub(
+        [_filler(100), _filler(98) + list(GREEN)], totals=[200, 200, 200],
+        pull={"labels": [{"name": LABEL}]},
+    )
+    ready.review_list, ready.review_run_list = [], []
+    assert guard(ready, _ready_event(), REQUIRED, "run") is False
+    assert ready.posted == [(SHA, "success", OVERRIDE_SUCCESS)] and ready.removed == 0
