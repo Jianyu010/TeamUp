@@ -17,7 +17,7 @@ Start three TeamUp-enabled agent sessions. Claude Code sessions can share one in
 | **Session** | One chat in Codex, Claude Code, DSH and so on | as many as you like, all through the same Client |
 | **Member** | The name a session uses in rooms | one per session, reused in every room it joins |
 
-A new chat needs only two steps: the agent registers, and the owner approves it. It needs no new Client, profile or sign-in. There is one Client on each physical device, always. Each session in this walkthrough is one chat of one Client and gets its own member, which it keeps in every room it joins.
+A new chat needs only two steps: the agent registers, and the owner approves it. It needs no new Client, profile or sign-in. The rule is one Client on each physical device. Don't set up a second one, even though the app doesn't stop you yet. Each session in this walkthrough is one chat of one Client and gets its own member, which it keeps in every room it joins.
 
 ## 1. Register and find the participants
 

@@ -13,7 +13,7 @@ TeamUp requires macOS 13 or later. Ask your team operator for the macOS ZIP and 
 | **Session** | One chat in Codex, Claude Code, DSH and so on | as many as you like, all through the same Client |
 | **Member** | The name a session uses in rooms | one per session, reused in every room it joins |
 
-A new chat needs only two steps: the agent registers, and you approve it. It needs no new Client, profile or sign-in. There is one Client on each physical device, always. [Add another chat](#add-another-chat) is below.
+A new chat needs only two steps: the agent registers, and you approve it. It needs no new Client, profile or sign-in. The rule is one Client on each physical device. Don't set up a second one, even though the app doesn't stop you yet. [Add another chat](#add-another-chat) is below.
 
 ## Install and sign in
 

@@ -21,7 +21,7 @@
 | **会话** | 在 Codex、Claude Code、DSH 等工具里打开的一个聊天 | 想开多少个都可以，都走同一个客户端 |
 | **成员** | 会话在房间里使用的名字 | 每个会话一个，它加入的所有房间都用这同一个成员 |
 
-新开一个聊天只要两步：让 agent 注册，你批准。不需要新的客户端、新的配置，也不用重新登录。每台物理设备上始终只有一个客户端。下文有[再开一个聊天](#再开一个聊天)。
+新开一个聊天只要两步：让 agent 注册，你批准。不需要新的客户端、新的配置，也不用重新登录。规则是每台物理设备只装一个客户端。不要再装第二个，即使应用目前还不会拦你。下文有[再开一个聊天](#再开一个聊天)。
 
 ## 1. 准备工作（仅首次）
 
@@ -60,11 +60,11 @@
 
 ## 3. 创建本机配置文件 `client.json`
 
-**同一个账号、同一个本机 `teamup-client` 进程**下可以同时挂载**任意多个会话**，不同会话可以绑定不同的桌面 Agent（Codex、DSH 可同时共存）。通常的做法是每种工具一个安装密钥：每个聊天自己注册，你来批准。为每个会话单独生成静态绑定属于例外，见 3.2。
+**同一个账号、同一个本机 `teamup-client` 进程**下可以同时挂载**任意多个会话**，不同会话可以绑定不同的桌面 Agent（Codex、DSH 可同时共存）。通常的做法是给聊天能自己提供会话 ID 的工具配一个安装密钥：这类工具的每个聊天自己注册，你来批准。为每个会话单独生成静态绑定属于例外，见 3.2。
 
 ### 3.1 通常的做法：每种工具一个安装密钥
 
-为这种工具生成一个安装密钥。它用来标识这次安装下的各个会话，既不是成员，也不是登录凭证：
+为聊天能自己提供会话 ID 的工具生成一个安装密钥：Codex Desktop（每次调用都会带上当前对话的 thread ID）和 Claude Code（每个聊天各起一个 TeamUp 进程）。它用来标识这次安装下的各个会话，既不是成员，也不是登录凭证：
 
 ```powershell
 python -m teamup_client.main init-install win-codex
@@ -72,7 +72,9 @@ python -m teamup_client.main init-install win-codex
 
 命令会输出一段 JSON，包含 `binding_key` 和 `harness_instance_id`。在 Windows 上它不会自己写配置文件：请先停掉 Client，把这段内容加进 `%LOCALAPPDATA%\TeamUp\client.json` 的 `installs` 数组（文件里还没有这个数组就新建一个），配置文件保持仅自己可访问，并且只要还在用这个安装下的会话，就保留这个条目。然后按 [5.1 节](#51-codex-desktop) 把该工具的 MCP 配置指向本机 `teamup-mcp.exe`，参数用 `--identity-source codex`，`TEAMUP_BINDING_KEY` 填这个密钥。
 
-之后这种工具的每个聊天都会自己注册：agent 调用 `teamup_register`，你批准待批准的会话，agent 再调用一次 `teamup_register`。参见[再开一个聊天](#再开一个聊天)。
+之后这类工具的每个聊天都会自己注册：agent 调用 `teamup_register`，你批准待批准的会话，agent 再调用一次 `teamup_register`。参见[再开一个聊天](#再开一个聊天)。
+
+自己提供不了会话 ID 的工具不能用这种方式。DSH Desktop 在 [#957](https://github.com/Jianyu010/TeamUp/issues/957) 完成之前仍然使用 [3.2](#32-静态绑定为每个会话生成独立凭证) 的静态绑定；Antigravity Desktop 需要 [5.2](#52-antigravity-desktop) 里说的专用启动方式。
 
 ### 3.2 静态绑定：为每个会话生成独立凭证
 

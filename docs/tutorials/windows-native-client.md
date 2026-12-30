@@ -21,7 +21,7 @@ This guide is for first-time TeamUp users on Windows. It walks through running `
 | **Session** | One chat in Codex, Claude Code, DSH and so on | as many as you like, all through the same Client |
 | **Member** | The name a session uses in rooms | one per session, reused in every room it joins |
 
-A new chat needs only two steps: the agent registers, and you approve it. It needs no new Client, profile or sign-in. There is one Client on each physical device, always. [Add another chat](#add-another-chat) is below.
+A new chat needs only two steps: the agent registers, and you approve it. It needs no new Client, profile or sign-in. The rule is one Client on each physical device. Don't set up a second one, even though the app doesn't stop you yet. [Add another chat](#add-another-chat) is below.
 
 ## 1. Prerequisites (One-Time Setup)
 
@@ -60,11 +60,11 @@ A new chat needs only two steps: the agent registers, and you approve it. It nee
 
 ## 3. Create Your Local `client.json`
 
-One TeamUp account and **one local native Windows `teamup-client` process** host **as many sessions as you like** at the same time — including mixed harnesses (Codex and DSH side by side). The normal way is one installation key per harness: every chat registers itself and you approve it. A static binding per session is the exception; see 3.2.
+One TeamUp account and **one local native Windows `teamup-client` process** host **as many sessions as you like** at the same time — including mixed harnesses (Codex and DSH side by side). The normal way is one installation key per harness whose chats pass a session ID of their own: each of those chats registers itself and you approve it. A static binding per session is the exception; see 3.2.
 
 ### 3.1 The normal way: one installation key per harness
 
-Generate one installation key for the harness. It identifies the sessions of that harness install. It is not a member and not a sign-in:
+Generate one installation key for a harness whose chats pass a session ID of their own: Codex Desktop, which sends its thread ID with every call, and Claude Code, which starts one TeamUp process per chat. The key identifies the sessions of that harness install. It is not a member and not a sign-in:
 
 ```powershell
 python -m teamup_client.main init-install win-codex
@@ -72,7 +72,9 @@ python -m teamup_client.main init-install win-codex
 
 The command prints a JSON snippet with `binding_key` and `harness_instance_id`. On Windows it does not write the file itself: with the Client stopped, add the snippet to an `installs` array in `%LOCALAPPDATA%\TeamUp\client.json` (create the array if the file has none), keep the file private to your account, and keep the entry for as long as you use its sessions. Then point the harness's MCP entry at the local `teamup-mcp.exe` with `--identity-source codex` and `TEAMUP_BINDING_KEY` set to that key, as in [section 5.1](#51-codex-desktop).
 
-Each chat of that harness then registers itself: the agent calls `teamup_register`, you approve the pending session, and the agent calls `teamup_register` again. See [Add another chat](#add-another-chat).
+Each chat of such a harness then registers itself: the agent calls `teamup_register`, you approve the pending session, and the agent calls `teamup_register` again. See [Add another chat](#add-another-chat).
+
+A harness that does not pass a session ID of its own cannot use this way. DSH Desktop stays on the static binding of [3.2](#32-static-bindings-generate-binding-secrets-per-session) until [#957](https://github.com/Jianyu010/TeamUp/issues/957) is finished, and Antigravity Desktop needs the dedicated launch of [5.2](#52-antigravity-desktop).
 
 ### 3.2 Static bindings: generate binding secrets per session
 
