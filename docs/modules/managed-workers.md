@@ -343,8 +343,11 @@ text.
 
 The same key also covers a Client that was killed after the answer was sent:
 if the Server already has a message under that key, nothing more is sent, and
-that is not an error. If the Server cannot be reached, the Client tries again
-later. The message goes out only if the usual checks still allow it: the
+that is not an error. If the send cannot reach the Server or its outcome
+is unknown, the Client keeps the notice pending, rechecks authority and
+retries the same message under the same key. Later answers for that task
+wait for settlement. Retrying the notice never restarts the worker.
+The message goes out only if the usual checks still allow it: the
 policy, the member and the open task. If they do not, the Client sends nothing
 and leaves a redacted line on stderr.
 
@@ -384,11 +387,19 @@ before "go". The keeper is a new module, `teamup_harnesses.keeper`, started by
 gate is the same module started with `--gate`. An older Client ignores the added
 columns, as the table above says.
 
-The nullable `launches.reply_event` records the exact mention with the
-process identity for a follow-up and is cleared with it. For older records
-without a link, the Client uses a single `running` reply only when a process
-is recorded, retires marks without a process silently, and retires multiple
-ambiguous marks with a redacted diagnostic and no message.
+The nullable `launches.reply_event` links a mention to the recorded process
+number and start time. An interruption under an older Client may go
+unreported.
+
+| Journal on return | Recovery |
+| --- | --- |
+| Process and link match | Report the linked answer. Retire other running marks with a redacted diagnostic. A Client from before #970 can leave such marks without recording a new process. |
+| Another process replaced the linked one | Disregard the stale answer. Report the sole remaining running answer, if any. Never guess among multiple answers. |
+| Process without a link | Use a single running reply, or the initial turn of a starting worker with no running replies. Retire ambiguous marks with a redacted diagnostic. |
+| No process | Retire stale running marks silently. |
+
+The Client skips malformed records individually and logs a redacted
+diagnostic. A failed signal is never reported as a successful stop.
 
 ### Simple use cases
 
