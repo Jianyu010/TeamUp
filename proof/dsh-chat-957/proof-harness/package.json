@@ -1,0 +1,11 @@
+{
+  "name": "proof-harness",
+  "version": "0.0.0-proof",
+  "private": true,
+  "type": "module",
+  "description": "Throwaway proof driver for issue #957 task 7 part 1.",
+  "main": "./index.js",
+  "exports": { ".": "./index.js" },
+  "files": ["index.js", "cordis.patch.yml"],
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } }
+}

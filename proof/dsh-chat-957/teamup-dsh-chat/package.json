@@ -1,0 +1,23 @@
+{
+  "name": "teamup-dsh-chat",
+  "version": "0.0.0-proof",
+  "private": true,
+  "type": "module",
+  "description": "Proof prototype: one TeamUp MCP process per DSH chat, mounted in that chat's own scope.",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "dependencies": {
+    "@modelcontextprotocol/client": "2.2.0"
+  }
+}
