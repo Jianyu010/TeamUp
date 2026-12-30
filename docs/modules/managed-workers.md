@@ -254,10 +254,18 @@ started ends within 2 seconds. Nothing has to be started again for that.
 - The keeper is the parent of the CLI and holds one end of a pipe whose other
   end belongs to the Client. The system closes the Client's end when the Client
   ends, whatever the reason. The keeper then stops the CLI's process group.
+- Only the Client holds its end of the pipe. No CLI, no other keeper and no
+  other child inherits it, so the pipe closes when the Client ends even while
+  several turns run. The keeper is a fresh program, not a copy of the running
+  Client.
+- The keeper runs in a session and process group of its own, outside the
+  Client's, so that a signal sent to the Client's whole group does not kill it.
 - The keeper also stops the group when the CLI itself ends, as the adapter
   does today. It never reaps the CLI before the group has ended.
 - The keeper holds neither the CLI's stdin nor its stdout, and it ends with
   the CLI's own status, so no turn waits for it.
+- A keeper that ends while its Client is alive ends the turn as failed. The
+  Client then stops the CLI's group itself, with the proof of the second check.
 
 **It stops only its own group.** A process number alone is not proof, because
 the system gives numbers out again.
@@ -275,12 +283,18 @@ launch, a Client looks for a turn that an earlier run of the same installation
 left behind and stops it. This is a second safety net; the first one is the
 keeper.
 
-- The journal records, with the reserved task, the process number of the CLI,
-  the number of its process group and the start time of the CLI.
+- The keeper reports the CLI's process number, the number of its process group
+  and the start time of the CLI to the Client, which records them in the
+  journal with the reserved task.
+- The check covers every entry of this installation's journal, also one from an
+  earlier policy and one whose launch never became active.
 - The Client stops such a group only if it can still prove that the group is
   its own: the recorded process number must still lead the recorded group, and
-  its start time must equal the recorded start time. Otherwise it stops
-  nothing and leaves a redacted line on stderr.
+  its start time must equal the recorded start time. The start time is the
+  absolute time the system reports for the process, or its time since boot
+  together with the boot itself, as exact as the system gives it, so that it
+  cannot repeat after a reboot. Otherwise the Client stops nothing and leaves a
+  redacted line on stderr.
 - A turn that was interrupted is never run again, and it still counts against
   the launch budget.
 
@@ -288,10 +302,24 @@ keeper.
 sends no reply. The next Client of the same installation that finds the
 interrupted turn in its journal tells the lead in the room, as the worker's
 member: `TeamUp · the worker for task #N was interrupted when its Client
-stopped. It will not reply.` The task stays open for the lead. The message
-names the task and nothing else: no path, no process number, no error text.
-If the worker's member can no longer be used, the Client sends nothing and
-leaves a redacted line on stderr.
+stopped. This answer will not come.` The task stays open for the lead. The
+message names the task and nothing else: no path, no process number, no error
+text.
+
+- *First turn, and the worker has its member:* the message goes out under the
+  key the result would have had, `worker-<task>`, and mentions the lead, like a
+  result.
+- *A later turn that was answering a mention:* the message goes out as the
+  answer to that mention, under `wake-<event>`. The worker can still answer
+  later mentions, so this says only that this answer will not come.
+- *No member yet,* for example during the identity probe: nobody can speak for
+  the worker. Only a redacted line on stderr shows it.
+
+The same key also covers a Client that was killed after the answer was sent:
+if the Server already has a message under that key, nothing more is sent, and
+that is not an error. If the Server cannot be reached, the Client tries again
+later. The message goes out only if the usual checks still allow it: the
+policy, the member and the open task.
 
 **What isn't covered.**
 
@@ -299,17 +327,23 @@ leaves a redacted line on stderr.
   new session, stays outside this rule, as above.
 - A Client that is killed after the journal entry and before the CLI starts
   leaves no process. The next Client finds the entry and tells the lead.
+- A Client and its keeper that are killed at the same moment leave only the
+  second check.
+- The lead learns nothing until a Client of the installation starts again.
 - Windows has no worker supervisor.
 
 **Older journals and Clients, and going back.**
 
-- A journal written by an older Client has no process number, group or start
-  time. The Client finds no leftover to stop and never stops a process by a
-  number it did not record.
-- An older Client never writes these fields and never stops a process.
-- An older Server is unaffected: the rule is local to the Client.
-- Going back is a Client downgrade. Nothing is stored outside the journal, no
-  setting switches the rule off, and no existing behavior changes.
+| Journal written by | Client running | What happens |
+| --- | --- | --- |
+| an older Client | an older Client | as today: no keeper and no second check |
+| an older Client | a new Client | nothing to stop, because no record exists; the keeper and the interruption message work |
+| a new Client | an older Client | the older Client ignores the new record and stops no process |
+| a new Client | a new Client | the full rule |
+
+An older Server is unaffected: the rule is local to the Client. Going back is
+a Client downgrade. Nothing is stored outside the journal, no setting switches
+the rule off, and no existing behavior changes.
 
 ### Simple use cases
 
@@ -322,9 +356,19 @@ Each line says what must be seen. The tests come from these.
 | The same, and the CLI has already ended while a child stays in its group | that child ends within 2 seconds as well |
 | The Client starts again after such a kill | no process of the old turn is left; the interrupted turn is not run again; the lead finds the interruption message in the room; the launch still counts against the budget |
 | A new Client finds a journal entry whose process number now belongs to another process | nothing is stopped; a redacted line is on stderr |
-| Several turns run at once and the Client is killed | every group ends within 2 seconds |
+| Several turns run at once and the Client is killed | every group ends within 2 seconds; no other turn's pipe keeps a keeper waiting |
+| A signal goes to the Client's whole process group | the keeper survives; the CLI's group ends within 2 seconds |
+| The keeper is killed while the Client is alive | the turn ends as failed; the CLI's group ends within 2 seconds |
+| A journal entry from an earlier policy, or from a launch that never became active | the same proof is required; nothing is stopped without it |
+| First turn interrupted, and the worker has its member | the lead finds a message under `worker-<task>` that mentions the lead |
+| A later turn interrupted while it answered a mention | the lead finds the answer's place taken under `wake-<event>`; later mentions can still be answered |
+| A turn interrupted before the worker has a member | nothing is sent; a redacted line is on stderr |
+| The Client was killed after the answer was sent | nothing more is sent, and that is not an error |
+| The Server cannot be reached when the message should go out | the Client tries again later |
+| A new journal read by an older Client | the older Client ignores the new record; nothing is stopped |
 | A child that left the group on purpose | it keeps running, as today |
 | An older journal | nothing is stopped; everything else works as before |
+| The same situations on Linux | the same answers and the same 2 seconds |
 
 Use a trusted, dedicated workspace and OS account. Native tools run with the
 local user's rights and their own permission settings. A separate HOME is
