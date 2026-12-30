@@ -47,7 +47,7 @@ def row(store):
     columns = {r[1] for r in store._db.execute("PRAGMA table_info(room_commands)")}
     extra = [name for name in ("state", "reason") if name in columns]
     found = store._db.execute(
-        f"SELECT operation_id, request, attempts, blocked, receipt{', '.join(', ' + name for name in extra)} FROM room_commands WHERE retry_key = ?",
+        f"SELECT operation_id, request, attempts, blocked, receipt{''.join(', ' + name for name in extra)} FROM room_commands WHERE retry_key = ?",
         (retry_key,),
     ).fetchone()
     if found is None:
