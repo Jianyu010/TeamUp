@@ -23,7 +23,7 @@ ROOM = "247629c4-8e54-4d0e-8b25-7a8c43bf85b2"
 MEMBER = "93e57f02-b2d7-4145-a968-9f0b60319c71"
 OTHER_MEMBER = "a4a4610b-42b2-45d3-9002-c4ee89fe3427"
 SCOPE = "a" * 64
-TOKEN = "0123456789abcdef" * 4  # the contract's token format: 64 lowercase hexadecimal characters
+TOKEN = "e" * 64  # the contract's token format: 64 lowercase hexadecimal characters
 QUERY = {"session": SESSION, "expected_member": MEMBER}
 
 REVIEW = "/api/sessions/release-review"

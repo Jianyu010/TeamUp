@@ -35,7 +35,7 @@ from test_owner_release import (
 )
 from test_owner_release import harness as _harness  # noqa: F401
 
-TOKEN = "0123456789abcdef" * 4
+TOKEN = "e" * 64
 
 
 @pytest.fixture
@@ -105,7 +105,7 @@ def test_another_turn_in_progress_refuses_the_review(monkeypatch, harness):
         with closing(sqlite3.connect(":memory:")) as db:
             rig = enabled(Rig(NoticeStore(db), view=harness.view, queue=harness.driver, server=ReleaseServer()))
             await block(rig, harness)
-            rpc_for(monkeypatch, turns=[codex_turn("someone else's work", client_id="other", status="inProgress"), *harness.turns])
+            rpc_for(monkeypatch, turns=[{**codex_turn("someone else's work", client_id="other", status="inProgress"), "itemsView": "full"}, *harness.turns])
             listed = await review(rig)
             assert listed == {"state": "blocked", "eligible": False}
             assert rig.server.actions == [] and not slot_gone(rig, harness)
@@ -121,7 +121,7 @@ def test_a_turn_that_starts_between_review_and_release_refuses_the_release(monke
             turns = list(harness.turns)
             rpc_for(monkeypatch, turns=turns)
             token = (await review(rig))["token"]
-            turns.insert(0, codex_turn("started after the review", client_id="other", status="inProgress"))
+            turns.insert(0, {**codex_turn("started after the review", client_id="other", status="inProgress"), "itemsView": "full"})
             done = await release(rig, token)
             assert done["state"] == "blocked" and not done.get("released")
             assert rig.server.actions == [] and not slot_gone(rig, harness)

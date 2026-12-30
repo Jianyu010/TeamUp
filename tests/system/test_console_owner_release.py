@@ -15,7 +15,7 @@ from tests.system.test_console_reads_after_leaving import loopback_console
 SETTING = "/api/codex-owner-release"
 REVIEW = "/api/sessions/release-review"
 RELEASE = "/api/sessions/release-chat"
-TOKEN = "0123456789abcdef" * 4  # the contract's token format
+TOKEN = "e" * 64  # the contract's token format
 OTHER_MEMBER = "a4a4610b-42b2-45d3-9002-c4ee89fe3427"
 
 

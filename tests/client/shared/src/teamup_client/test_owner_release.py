@@ -105,7 +105,7 @@ async def block(rig: Rig, harness, events=(30, 31), text="Original batch\n\n", d
     marker = slot.marker
     if damage is not None:
         damage(rig)
-    harness.turns.append(codex_turn(turn_text or text, client_id=f"teamup-wake-{marker}", status=turn_status))
+    harness.turns.append({**codex_turn(turn_text or text, client_id=f"teamup-wake-{marker}", status=turn_status), "itemsView": "full"})
     await rig.manager._settle_in_flight(rig.session)  # the turn does not prove the input
     assert rig.store.dispatch_slot(harness.thread) is not None
     assert rig.manager.wake_delivery(IDENTITY, READY)["state"] == "ambiguous"

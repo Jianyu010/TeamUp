@@ -224,7 +224,7 @@ test("forwards login, wake settings and archives through the authenticated loopb
     ["/api/codex-owner-release", "POST", { enabled: true }],
     ["/api/sessions/release-review?session=local&expected_member=01234567-89ab-4cde-8123-456789abcdef", "POST", {}],
     ["/api/sessions/release-chat?session=local&expected_member=01234567-89ab-4cde-8123-456789abcdef", "POST",
-      { token: "0123456789abcdef".repeat(4), no_turn_running: true, responsibility: true }],
+      { token: "e".repeat(64), no_turn_running: true, responsibility: true }],
     ["/api/room-archive?session=creator&after=room", "GET", undefined],
     ["/api/room-archive?session=creator&room=room", "POST", {}],
   ];

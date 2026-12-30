@@ -117,7 +117,7 @@ test('the owner release routes are refused in the native Windows app in this ver
     ['/api/codex-owner-release','GET',undefined],
     ['/api/codex-owner-release','POST',JSON.stringify({enabled:true})],
     [`/api/sessions/release-review?session=local&${expected}`,'POST','{}'],
-    [`/api/sessions/release-chat?session=local&${expected}`,'POST',JSON.stringify({token:'0123456789abcdef'.repeat(4),no_turn_running:true,responsibility:true})],
+    [`/api/sessions/release-chat?session=local&${expected}`,'POST',JSON.stringify({token:'e'.repeat(64),no_turn_running:true,responsibility:true})],
   ];
   for(const [path,method,body] of routes){
     assert.equal((await handler(request(path,method,body))).status,404,path);

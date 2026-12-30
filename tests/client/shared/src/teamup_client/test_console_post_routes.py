@@ -238,9 +238,9 @@ ROUTES = (
     Route(
         "/api/sessions/release-chat",
         (call("reader.codex_release", SESSION, MEMBER,
-              {"token": "0123456789abcdef" * 4, "no_turn_running": True, "responsibility": True}),),
+              {"token": "e" * 64, "no_turn_running": True, "responsibility": True}),),
         {"session": SESSION, "expected_member": MEMBER},
-        {"token": "0123456789abcdef" * 4, "no_turn_running": True, "responsibility": True},
+        {"token": "e" * 64, "no_turn_running": True, "responsibility": True},
     ),
     Route(
         "/api/connection", (call("connection.set_intent", "disconnected"),),
