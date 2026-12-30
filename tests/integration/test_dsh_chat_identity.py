@@ -57,7 +57,10 @@ def note(event):
 sys.path[:0] = json.loads(sys.argv.pop(1))
 from teamup_mcp.main import main
 note("start")
+broken = os.path.join(os.path.dirname(os.path.dirname(journal)), "broken")
 try:
+    if os.path.exists(broken) and os.environ.get("TEAMUP_DSH_SESSION") in open(broken).read().split():
+        sys.exit("this chat's TeamUp does not start")
     main()
 finally:
     note("end")
@@ -247,6 +250,10 @@ class World:
                 child.kill()
                 await child.wait()
             await reader
+
+    def break_start(self, *chats):
+        """From now on, only the TeamUp processes of these chats fail to start."""
+        (self.directory / "broken").write_text(" ".join(chats))
 
     def approve(self, chat):
         self.dsh.owner("sessions", "--config", str(self.dsh.config_path), "approve", INSTALL, chat)
@@ -602,15 +609,21 @@ def test_a_child_agent_without_the_setting_cannot_act_at_all(world):
 
 
 @asynccontextmanager
-async def woken(here, settings=None):
-    """A DSH whose wake bridge the Client uses, and a room with a sender in it."""
-    async with here.host(here.row(**(settings or {}))) as host:
+async def woken(here, settings=None, shared=None, room_id=None):
+    """A DSH whose wake bridge the Client uses, and a room with a sender in it.
+
+    With the ``room_id`` of an earlier one, everything has been restarted and the room goes on.
+    """
+    here.state.unlink(missing_ok=True)
+    async with here.host(here.row(**(settings or {})), shared) as host:
         await until(here.state.is_file)
         config = json.loads(here.dsh.config_path.read_text())
         here.dsh.config_path.write_text(json.dumps(config | {"dsh_state": str(here.state)}))
         with here.sender.daemon(), here.dsh.daemon():
             async with here.sender.agent() as sender:
-                owner, room_id = await register_sender(sender, "DSH chats")
+                owner = None
+                if room_id is None:
+                    owner, room_id = await register_sender(sender, "DSH chats")
 
                 async def join(chat):
                     member = await host.register(chat)
@@ -629,7 +642,7 @@ async def woken(here, settings=None):
                         text=text, mention_member_id=member,
                     ))["message_id"]
 
-                yield SimpleNamespace(host=host, join=join, mention=mention)
+                yield SimpleNamespace(host=host, join=join, mention=mention, room_id=room_id)
 
 
 async def prompted(host, text, limit=15):
@@ -683,6 +696,73 @@ def test_a_mention_for_a_closed_chat_waits_until_it_is_open_again(world):
             page = await host.call(first, "notifications")
             assert message_id in [row.get("message_id") for row in page["notifications"]]
             assert await prompted(host, text, limit=30) == [first]
+
+    world(scenario)
+
+
+async def assert_woken_without_tools(room, chat, member, text):
+    """The mention prompts this open chat and nobody else, and it cannot act as another chat."""
+    host = room.host
+    await room.mention(member, text)
+    assert await prompted(host, text) == [chat]
+    assert await host.ask("own_tools", chat=chat) == {}
+    await host.shared(chat, "binding_status", error=REFUSAL)
+
+
+def test_a_mention_wakes_an_open_chat_whose_start_failed(world):
+    async def scenario(here):
+        first, second = chats(2)
+        async with woken(here, shared=here.shared_entry(second)) as room:
+            host = room.host
+            await host.open(first, second)
+            members = {chat: await room.join(chat) for chat in (first, second)}
+            await host.ask("close", chat=first)
+            here.break_start(first)
+            logged = len(await host.ask("logs"))
+            await host.ask("reopen", chat=first)
+            await until(lambda: set(here.processes(chat=first)[1:]) & set(here.processes("end", first)), timeout=20)
+            async with asyncio.timeout(allow(20)):  # The plugin has noticed when it logs the reason.
+                while len(await host.ask("logs")) == logged:
+                    await asyncio.sleep(0.05)
+            assert await host.ask("own_tools", chat=first) == {}
+
+            await assert_woken_without_tools(room, first, members[first], "Your start failed.")
+            # The other chat is itself all along, and gets its own mention only.
+            await room.mention(members[second], "Yours works.")
+            assert await prompted(host, "Yours works.") == [second]
+            await assert_member(host, second, members[second])
+            assert [row["sessionId"] for row in await host.ask("prompts")] == [first, second]
+
+            # Once it starts again, it's the same member.
+            here.break_start()
+            await host.ask("close", chat=first)
+            await host.open(first, op="reopen")
+            await assert_member(host, first, members[first])
+
+    world(scenario)
+
+
+@pytest.mark.parametrize("kind", ["child", "fork"])
+def test_a_mention_wakes_a_child_agent_whose_tools_were_switched_off(world, kind):
+    async def scenario(here):
+        parent, child = chats(2)
+        async with woken(here, {"childAgentTools": True}) as room:
+            await room.host.open(parent)
+            await room.host.open(child, op=kind, parent=parent)
+            members = {chat: await room.join(chat) for chat in (parent, child)}
+        started = len(here.processes(chat=child))
+
+        off = {"childAgentTools": False}
+        async with woken(here, off, here.shared_entry(parent), room.room_id) as room:
+            host = room.host
+            await host.open(parent, op="reopen")
+            await host.ask("reopen", chat=child)
+            await assert_woken_without_tools(room, child, members[child], "This is for the child.")
+            await room.mention(members[parent], "This is for the parent.")
+            assert await prompted(host, "This is for the parent.") == [parent]
+            await assert_member(host, parent, members[parent])
+            assert [row["sessionId"] for row in await host.ask("prompts")] == [child, parent]
+            assert len(here.processes(chat=child)) == started  # The wake started nothing for it.
 
     world(scenario)
 
