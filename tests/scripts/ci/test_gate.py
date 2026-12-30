@@ -2219,3 +2219,32 @@ def test_an_unreadable_second_page_keeps_the_gate_pending_and_ready_in_place() -
         guard(gh, _ready_event(), REQUIRED, "run")
     assert gh.removed == 0
     assert not any(state == "success" for _, state, _ in gh.posted)
+
+
+def test_a_failed_second_group_on_a_later_page_is_not_hidden_by_a_passed_first_group() -> None:
+    """The reviewer's case on #968: a commit that heads both the pull request and `main` carries
+    every required check twice, once per workflow. The passed group stays on page one and the
+    failed group has sunk to page two. The gate must not post success."""
+    passed = {
+        "name": "check",
+        "id": 1,
+        "status": "completed",
+        "conclusion": "success",
+        "started_at": "2026-12-30T01:00:00Z",
+        "check_suite": {"id": 5},
+    }
+    failed = {
+        "name": "check",
+        "id": 2,
+        "status": "completed",
+        "conclusion": "failure",
+        "started_at": "2026-12-30T01:30:00Z",
+        "check_suite": {"id": 6},
+    }
+    gh = PagedGitHub([_filler(98) + [passed, GREEN[1]], [failed]])
+    gh.workflow_run_list = [
+        {"id": 9, "check_suite_id": 5, "path": ".github/workflows/pr.yml", "event": "pull_request"},
+        {"id": 10, "check_suite_id": 6, "path": ".github/workflows/ci.yml", "event": "push"},
+    ]
+    assert _state(gh) != "success"
+    assert "`check` concluded failure" in _reason(gh)
