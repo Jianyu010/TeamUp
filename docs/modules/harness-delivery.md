@@ -275,9 +275,10 @@ turn and after its process exited. Neither that observation, a later completed
 turn, an empty queue, a timer nor a restart proves the turn ended. Automatic
 release would require a reliable signal and a separate contract.
 
-**Review the batch.** With the Client option enabled (off by default), only the
-authenticated human owner can use **Release chat without resending** in local
-Workspace. Limit this action to a blocked tracked Codex room mention batch under
+**Review the batch.** The Client setting **Allow owner release of interrupted
+Codex mentions** defaults to off. When enabled, only the authenticated human
+owner can use **Release chat without resending** in local Workspace.
+Limit this action to a blocked tracked Codex room mention batch under
 the current binding. A single tracked room mention counts as a batch of one for
 this procedure. Never expose release to an Agent, MCP or a Driver. Never resume,
 interrupt or submit work to probe the thread.
@@ -326,13 +327,23 @@ changes nothing. The Client relies on the owner's judgment about running work.
 **Complete before releasing.** Bind a fresh, single-use confirmation to the
 owner, member scope, binding epoch, lease, thread, displayed handling state and
 exact slot (batch number, revision and manifests, or event ID and attempt for a
-single dispatch). Expiry, restart or a changed snapshot invalidates it. Under
-the dispatch lock, check the snapshot, current binding, room access, independent
+single dispatch). Expiry, restart or a change to the slot, listed mentions,
+their handling state, binding or completion authority invalidates confirmation
+unless the only changes are expected receipts from this release.
+A later mention outside the slot does not invalidate it. That mention stays
+pending for delivery after release under the usual eligibility checks.
+
+Under the dispatch lock, check the snapshot, current binding, room access, independent
 authority to complete each mention and a fresh fully paged empty queue. Release
 delivers nothing and remains available when wake permission is withdrawn. It
 neither restores nor bypasses wake permission. Loss of completion authority
-still blocks release. Refuse any active work, outstanding mutation or
-uncertainty. Recheck authority before each write and repeat the checks before
+still blocks release. Refuse release if a turn is active, a local write to the
+slot is open or its result unknown, the queue is nonempty or cannot be read
+fully, the mention set cannot be bounded, or completion authority cannot be
+verified. An interrupted slot with a bounded set is eligible when these
+checks pass even if the exact input revision is unknown.
+
+Recheck authority before each write and repeat the checks before
 releasing, allowing only the expected receipt changes. Journal the decision
 locally before the first write. Record time, owner, binding, revision or
 attempt, event references and outcomes without prompt text or secrets.
@@ -346,10 +357,12 @@ Refresh the list and require fresh confirmation for the remaining work. Never
 infer handling from a read, a turn status or a batch finish.
 
 After verifying every Server receipt and local projection, conditionally record
-the release against the unchanged slot using existing terminal cleanup and
-retryable batch finish at the reserved revision. For a single dispatch use its
-own settlement path and original attempt instead. These operations only release
-the reservation. Never claim that Codex saw the input. A competing reconciler
+the release against the unchanged slot using existing retryable cleanup.
+The original submission path determines settlement. Even for one mention,
+finish a batch at its reserved revision if submitted as a batch, or settle
+the original attempt if submitted individually. The owner follows the same
+procedure in both cases. Settlement only releases the reservation.
+Never claim that Codex saw the input. A competing reconciler
 must reread the slot. Before the local commit a restart requires a fresh review.
 After commit resume cleanup only, without resending. Never finish a former
 binding's batch as its successor. Recheck current wake permission, room and
@@ -361,9 +374,11 @@ takes responsibility for B and its completion is confirmed.
 
 **Compatibility.** No new Server operation, dispatch phase or downgrade lock is
 required. Completed events are absent from unprocessed recovery and both single
-and batch reservations reject them. Older Clients using those routes can finish
-existing cleanup without replaying completed events. Disabling the option
-removes the release action but keeps diagnostics, receipts and audit history.
+and batch reservations reject them. Older Clients must be able to open the
+store and ignore the new local release record without error. Those using
+the existing routes can finish cleanup without replaying completed events.
+Disabling the option removes the release action but keeps diagnostics, receipts
+and audit history.
 Unresolved slots remain fenced. See [wake delivery
 progress](mcp-client-v1.md#wake-delivery-progress-402).
 

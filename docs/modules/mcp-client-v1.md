@@ -366,18 +366,21 @@ for confirmed queued work. Unresolved progress remains `ambiguous`.
 The Agent and Workspace can read the diagnosis even after polling expires
 or while owner release is off. Use the first applicable row.
 
-| Reason | Guidance |
-| --- | --- |
-| `earlier_binding` | This chat is blocked by an earlier binding. Use the current chat and contact support. |
-| `queue_pending` | Codex still has queued work. Ask the owner to inspect the queue in the original chat and wait for intended work to finish. |
-| `queue_unknown` | The queue could not be verified. Ask the owner to check the Codex connection and refresh status. |
-| `revision_uncertain` | TeamUp cannot bound the affected mentions. Keep the chat blocked and contact support. |
-| `handling_pending` | Mention completion is unconfirmed. Ask the owner to check room access and review outstanding work. |
-| `turn_uncertain` | TeamUp cannot tell whether the turn ended. Ask the owner to check all copies of the chat. |
+| Reason | When it applies | Guidance |
+| --- | --- | --- |
+| `earlier_binding` | The slot belongs to a previous binding. | This chat is blocked by an earlier binding. Use the current chat and contact support. |
+| `queue_pending` | A complete queue read found items. | Codex still has queued work. Ask the owner to inspect the queue in the original chat and wait for intended work to finish. |
+| `queue_unknown` | The queue read failed or was incomplete. | The queue could not be verified. Ask the owner to check the Codex connection and refresh status. |
+| `revision_uncertain` | The set of possible mentions cannot be bounded. | TeamUp cannot bound the affected mentions. Keep the chat blocked and contact support. |
+| `handling_pending` | Completion failed, its result is unknown, or access to complete is missing. | Mention completion is unconfirmed. Ask the owner to check room access and review outstanding work. |
+| `turn_uncertain` | All other cases, including outstanding mentions with no failed completion. | TeamUp cannot tell whether the turn ended. Ask the owner to check all copies of the chat. |
 
 For an earlier binding show only the generic first row, even if the same
-member returned. For the current binding, when release is off, explain that
-owner release is disabled and suggest contacting support if the block persists.
+member returned. For every other row, when release is off, keep the row's
+guidance and append exactly one sentence to `action` and the Workspace text.
+
+> Owner release is disabled, so contact support if the chat remains blocked.
+
 Only when enabled and eligible may guidance offer **Release chat without
 resending** in Workspace. Wake permission is independent of this option.
 
