@@ -523,6 +523,7 @@ class CodexDriver:
         client_id = f"teamup-wake-{marker}"
         seen: set[str] = set()
         remaining = 1024
+        previous_start = None
         reading_history = False
         try:
             async with budget:
@@ -541,11 +542,22 @@ class CodexDriver:
                             not turns or not isinstance(cursor, str) or not cursor or cursor in seen
                         ):
                             return "unknown"
+                        if len(turns) > remaining:
+                            return "unknown"
+                        if any(turn.get("status") == "inProgress" for turn in turns):
+                            return "active"
                         match = None
+                        dated = 0
                         for turn in turns:
+                            # Codex timestamps have second precision. Compare known
+                            # starts across nulls and page boundaries, allowing ties.
+                            start = turn.get("startedAt")
+                            if type(start) is int:
+                                if previous_start is not None and start > previous_start:
+                                    return "unknown"
+                                previous_start = start
+                                dated += 1
                             status = turn.get("status")
-                            if status == "inProgress":
-                                return "active"
                             if status not in ("completed", "failed", "interrupted"):
                                 return "unknown"
                             items = turn.get("items")
@@ -560,9 +572,9 @@ class CodexDriver:
                                         return "unknown"
                                     if identifier == client_id and match is None:
                                         match = "interrupted" if status == "interrupted" else "ended"
-                            remaining -= 1
-                            if not remaining:
-                                break
+                        if not seen and cursor is not None and dated < 2:
+                            return "unknown"
+                        remaining -= len(turns)
                         if loop.time() >= deadline:
                             return "not_found" if seen else "unknown"
                         if match or cursor is None or not remaining:
