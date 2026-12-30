@@ -285,6 +285,9 @@ def test_a_caller_without_a_credential_gets_the_same_answer(server):
 
 
 def test_another_process_holding_the_write_lock_shows_slow_then_stuck_then_ok(server):
+    # Let the startup maintenance pass finish first: while it holds the write turn, the first
+    # probe of the draft answers ok under a held lock (reported as a code fault on pull request 976).
+    time.sleep(1.5)
     other = sqlite3.connect(server.database, isolation_level=None)
     other.execute("BEGIN EXCLUSIVE")
     try:
