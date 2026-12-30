@@ -18,6 +18,7 @@ Gateway, or one child process. Nothing touches a real profile or data.
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import logging
 import sqlite3
@@ -285,6 +286,9 @@ def test_a_caller_without_a_credential_gets_the_same_answer(server):
 
 
 def test_another_process_holding_the_write_lock_shows_slow_then_stuck_then_ok(server):
+    # Let the startup maintenance pass finish first: while it holds the write turn, the first
+    # probe of the draft answers ok under a held lock (reported as a code fault on pull request 976).
+    time.sleep(1.5)
     other = sqlite3.connect(server.database, isolation_level=None)
     other.execute("BEGIN EXCLUSIVE")
     try:
@@ -481,6 +485,26 @@ def timed_stop(tmp_path, monkeypatch, name, *, with_probe):
     if waiter is not None:
         waiter.join(60)
     return elapsed, asking
+
+
+def test_a_caller_whose_full_wait_ended_without_a_result_is_never_told_ok(server, monkeypatch):
+    """The write turn is held and the probe's thread starts 0.2 seconds late, so the caller's
+    full second ends with no result while the probe is a little less than a second old. The
+    first answer must still be slow: somebody who waited a full second without a result is
+    never told that all is well."""
+    health = health_module()
+    real = health.Health._run_probe
+
+    async def late(self):
+        await asyncio.sleep(0.2)  # the probe's thread starts late; the caller's wait does not
+        await real(self)
+
+    monkeypatch.setattr(health.Health, "_run_probe", late)
+    held, thread = hold_write_turn(server)
+    try:
+        assert answer(server) == (200, {"status": "slow"})
+    finally:
+        release(held, thread)
 
 
 def test_a_stopping_server_answers_unavailable_and_the_stop_does_not_wait_for_a_waiting_probe(tmp_path, monkeypatch):
