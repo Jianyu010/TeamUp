@@ -363,6 +363,29 @@ def test_the_real_older_client_goes_on_with_a_static_binding_on_a_normal_member(
         desk.relay.posts.clear()
 
 
+@pytest.mark.parametrize("by", ["session", "owner"])
+def test_after_a_release_a_session_of_its_own_gets_the_member_back(desk, release, by):  # noqa: F811
+    """The older Client's static binding cannot take the member again, and nobody may lose it."""
+    chat = static_on_a_normal_member(desk)
+    configure(desk.dev, installs=[install("one for each chat")])
+    with older_client(desk, release):
+        released = desk.command("release", "ordinary", chat.session)
+        assert released.returncode == 0, released.stderr
+        refused = desk.command("bind", "ordinary", chat.session, chat.member)
+        assert refused.returncode != 0 and "normal_member_pinned" in refused.stderr
+        own = desk.knock("one for each chat")
+        desk.decide(own, install="one for each chat")
+        if by == "session":
+            desk.ask(own, "connect_binding", "one for each chat", member_id=chat.member)
+        else:
+            bound = desk.command("bind", "one for each chat", own, chat.member)
+            assert bound.returncode == 0, bound.stderr
+        desk.ask(own, "send_message", "one for each chat", room_id=chat.room, client_message_id="back",
+                 text="Text of back")
+        assert marks(desk, "back") == [False]
+        assert pinned_as(desk, chat) == (False, "normal")
+
+
 @pytest.mark.parametrize("code", ["conflict", "normal_member_pinned"])
 def test_a_static_binding_on_a_normal_member_gives_no_mark(desk, code):  # noqa: F811
     """Only the Client knows that several chats can share it. Both refusals mean that there is no pin."""
