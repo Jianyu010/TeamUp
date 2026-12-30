@@ -474,7 +474,10 @@ class SessionLifecycle:
                     "harness": session.kind if session is not None else harnesses.get(identity),
                     "static": self.bindings.is_static(identity),
                     "state": state,
-                    "attached": lease.kind if lease else None,
+                    "attached": (
+                        session.kind if lease and lease.kind == "managed-worker" and session
+                        else lease.kind if lease else None
+                    ),
                     "wake_capable": session is not None and self.bindings.wake_supported(session),
                     "wake": self._notices.wake(
                         *identity, server_url=self.bindings.state_profile,

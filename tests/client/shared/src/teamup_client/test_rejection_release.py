@@ -1085,7 +1085,9 @@ def test_a_release_the_server_answers_after_twelve_seconds_still_completes(tmp_p
 
         # The worker has no bound of its own, so the one request is enough.
         assert await attempt == "released"
-        assert loop.time() - began >= 12 and len(server.releases) == 1
+        # A timer may fire up to one clock tick early (about 16 ms on Windows), and the
+        # subtraction can round just below 12.
+        assert loop.time() - began > 11.9 and len(server.releases) == 1
         assert server.bound == {} and owing(store) == []
 
     run(scenario, tmp_path, limit=30)

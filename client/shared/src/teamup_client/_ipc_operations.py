@@ -242,6 +242,16 @@ OPERATIONS = {
     ),
     "leave_room": Operation("POST", "/rooms/{room_id}/leave", ROOM, {"client_request_id": MESSAGE_KEY}),
     "list_room_members": Operation("GET", "/rooms/{room_id}/members", ROOM),
+    "list_worker_offers": Operation("GET", "/rooms/{room_id}/worker-offers", ROOM),
+    "publish_worker_offer": Operation("POST", "/rooms/{room_id}/worker-offers", {
+        **LEADERSHIP, "offer_id": is_uuid, "leader_member_id": is_uuid,
+        "receiver_membership_id": _membership_id, "leader_membership_id": _membership_id,
+        "harnesses": lambda v: isinstance(v, list) and 1 <= len(v) <= 3
+        and all(kind in ("codex", "dsh", "claude-code") for kind in v) and len(v) == len(set(v)),
+        "remaining": partial(is_integer, minimum=0, maximum=32),
+        "max_followups": partial(is_integer, minimum=0, maximum=1000),
+        "lease_seconds": partial(is_integer, minimum=0, maximum=60),
+    }),
     "remove_room_member": Operation(
         "POST",
         "/rooms/{room_id}/members/{member_id}/remove",
@@ -335,11 +345,13 @@ def _uuids(value):
 
 IDENTITY = {"harness_instance_id": SESSION_KEY, "session_key": SESSION_KEY}
 # All agent operations except Client-internal helpers are published as MCP tools.
-# A cross-component contract test checks this against the actual plugin catalog.
+# The two composite adapter tools also need per-call identification. Never
+# expose the private prompt and answer operations as agent tools.
 MCP_TOOL_NAMES = frozenset(
     f"teamup_{method}"
-    for method in OPERATIONS.keys() - {"register_session", "turn_settled", "mention_status"}
-)
+    for method in OPERATIONS.keys() - {"register_session", "turn_settled", "mention_status", "publish_worker_offer"}
+) | {"teamup_request_worker", "teamup_review_worker_request", "teamup_share_workers",
+     "teamup_request_worker_access", "teamup_launch_worker"}
 
 
 TICKET_FIELDS = {

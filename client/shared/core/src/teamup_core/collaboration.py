@@ -3478,6 +3478,23 @@ class Collaboration:
                 connection.execute("PRAGMA user_version = 19")
             self._migrate_access_decisions(connection)
             self._migrate_room_visibility(connection)
+            # Short-lived discovery only. Older binaries ignore the table.
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS room_worker_offers (
+                    room_id TEXT NOT NULL, receiver_id TEXT NOT NULL, offer_id TEXT NOT NULL,
+                    receiver_membership TEXT NOT NULL, receiver_epoch INTEGER NOT NULL,
+                    leader_id TEXT NOT NULL, leader_membership TEXT NOT NULL, epoch INTEGER NOT NULL,
+                    harnesses TEXT NOT NULL, remaining INTEGER NOT NULL, max_followups INTEGER NOT NULL,
+                    expires_us INTEGER NOT NULL, PRIMARY KEY(room_id, receiver_id),
+                    UNIQUE(room_id, offer_id),
+                    FOREIGN KEY(room_id, receiver_id) REFERENCES room_members(room_id, member_id) ON DELETE CASCADE,
+                    FOREIGN KEY(room_id, leader_id) REFERENCES room_members(room_id, member_id) ON DELETE CASCADE
+                )
+            """)
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS room_worker_offers_by_leader "
+                "ON room_worker_offers(room_id, leader_id, receiver_id)"
+            )
             # An earlier release ignores this table, so the schema version stays.
             connection.execute(
                 """
@@ -11792,6 +11809,135 @@ class Collaboration:
                 params,
             ).fetchall()
         return self._projections(connection, rows, member_id, include_origin=False)
+
+    def publish_worker_offer(
+        self, token: str, room_id: str, *, offer_id: str, receiver_membership_id: str,
+        leader_member_id: str, leader_membership_id: str, leadership_epoch: int,
+        harnesses: list[str], remaining: int, max_followups: int, lease_seconds: int,
+    ) -> dict:
+        """Publish only the sender's availability. The host still authorizes every launch."""
+        if not (
+            isinstance(harnesses, list) and 1 <= len(harnesses) <= 3
+            and all(k in ("codex", "dsh", "claude-code") for k in harnesses)
+            and len(set(harnesses)) == len(harnesses)
+            and type(remaining) is int and 0 <= remaining <= 32
+            and type(max_followups) is int and 0 <= max_followups <= 1000
+            and type(lease_seconds) is int and 0 <= lease_seconds <= 60
+            and type(leadership_epoch) is int and leadership_epoch > 0
+        ):
+            raise CollaborationError("invalid_request")
+        try:
+            if str(UUID(offer_id)) != offer_id:
+                raise ValueError
+        except (ValueError, TypeError, AttributeError):
+            raise CollaborationError("invalid_request") from None
+        announce = False
+        with self._transaction(write=True) as connection:
+            publisher = _member(connection, token)
+            sender = publisher["member_id"]
+            room = _room_member(connection, room_id, sender, active=True)
+            _require_current_board(room)
+            role = _room_leader(connection, room_id)
+            if (not role or sender == leader_member_id or role["leader_member_id"] != leader_member_id
+                    or role["leadership_epoch"] != leadership_epoch
+                    or room["membership_id"] != receiver_membership_id
+                    or _available_member(connection, leader_member_id) is None
+                    or _room_member(connection, room_id, leader_member_id, active=True)["membership_id"]
+                    != leader_membership_id):
+                raise CollaborationError("conflict")
+            if not remaining or not lease_seconds:
+                connection.execute(
+                    "DELETE FROM room_worker_offers WHERE room_id=? AND receiver_id=? AND offer_id=?",
+                    (room_id, sender, offer_id),
+                )
+                return {"offer_id": offer_id, "active": False}
+            # A withdrawal above must remain possible for a pre-upgrade offer.
+            # Legacy enrollment labels alone do not establish a signed-in account.
+            if connection.execute("""
+                SELECT 1 FROM members AS m JOIN accounts AS a ON a.owner_id=m.owner_id
+                WHERE m.member_id=? AND m.owner_id=? AND a.disabled=0
+            """, (leader_member_id, publisher["owner_id"])).fetchone() is None:
+                raise CollaborationError("forbidden")
+            binding = connection.execute(
+                "SELECT binding_epoch FROM member_bindings WHERE member_id=? AND bound=1", (sender,),
+            ).fetchone()
+            if not binding:
+                raise CollaborationError("forbidden")
+            previous = connection.execute(
+                "SELECT * FROM room_worker_offers WHERE room_id=? AND offer_id=?", (room_id, offer_id),
+            ).fetchone()
+            kinds = json.dumps(sorted(harnesses))
+            if previous:
+                if (previous["receiver_id"] != sender or previous["receiver_epoch"] != binding[0]
+                        or previous["receiver_membership"] != receiver_membership_id
+                        or previous["leader_id"] != leader_member_id
+                        or previous["leader_membership"] != leader_membership_id
+                        or previous["epoch"] != leadership_epoch or previous["harnesses"] != kinds
+                        or previous["max_followups"] != max_followups or remaining > previous["remaining"]):
+                    raise CollaborationError("conflict")
+            else:
+                dm = self._get_or_create_dm(connection, sender, leader_member_id)
+                key = f"worker-offer-{offer_id}"
+                if connection.execute(
+                    "SELECT 1 FROM messages WHERE dm_id=? AND sender_member_id=? AND client_message_id=?",
+                    (dm, sender, key),
+                ).fetchone():
+                    raise CollaborationError("conflict")
+                self._write_dm(
+                    connection, dm, sender, leader_member_id, key,
+                    f"TeamUp · I shared {', '.join(sorted(harnesses))} for automatic launch in room "
+                    f"{room_id}. Check teamup_list_worker_offers for current availability, "
+                    "then use teamup_launch_worker. This message alone grants no access.",
+                )
+                announce = True
+            until = _utc_micros(self._now_datetime()) + lease_seconds * 1_000_000
+            connection.execute("""
+                INSERT INTO room_worker_offers VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(room_id, receiver_id) DO UPDATE SET
+                    offer_id=excluded.offer_id, receiver_membership=excluded.receiver_membership,
+                    receiver_epoch=excluded.receiver_epoch, leader_id=excluded.leader_id,
+                    leader_membership=excluded.leader_membership, epoch=excluded.epoch,
+                    harnesses=excluded.harnesses, remaining=excluded.remaining,
+                    max_followups=excluded.max_followups, expires_us=excluded.expires_us
+            """, (room_id, sender, offer_id, receiver_membership_id, binding[0], leader_member_id,
+                  leader_membership_id, leadership_epoch, kinds, remaining, max_followups, until))
+        if announce:
+            self._notify((leader_member_id,))
+        return {"offer_id": offer_id, "active": True}
+
+    def list_worker_offers(self, token: str, room_id: str) -> dict:
+        with self._transaction() as connection:
+            leader = _member(connection, token)
+            actor = leader["member_id"]
+            room = _room_member(connection, room_id, actor, active=True)
+            _require_current_board(room)
+            role = _room_leader(connection, room_id)
+            if not role or role["leader_member_id"] != actor:
+                raise CollaborationError("forbidden")
+            rows = connection.execute("""
+                SELECT o.* FROM room_worker_offers AS o
+                JOIN room_members AS m ON m.room_id=o.room_id AND m.member_id=o.receiver_id
+                JOIN member_bindings AS b ON b.member_id=o.receiver_id
+                JOIN members AS host ON host.member_id=o.receiver_id
+                JOIN accounts AS a ON a.owner_id=host.owner_id AND a.disabled=0
+                WHERE o.room_id=? AND o.leader_id=? AND o.leader_membership=? AND o.epoch=?
+                  AND host.owner_id=?
+                  AND m.membership_id=o.receiver_membership AND m.acked_board_version=?
+                  AND b.bound=1 AND b.binding_epoch=o.receiver_epoch AND o.expires_us>?
+                ORDER BY o.receiver_id
+            """, (room_id, actor, room["membership_id"], role["leadership_epoch"], leader["owner_id"], room["version"],
+                  _utc_micros(self._now_datetime())))
+            offers = []
+            for row in rows:
+                if _available_member(connection, row["receiver_id"]) is None:
+                    continue
+                offers.append({
+                    "offer_id": row["offer_id"], "receiver_member_id": row["receiver_id"],
+                    "harnesses": json.loads(row["harnesses"]), "remaining": row["remaining"],
+                    "max_followups": row["max_followups"],
+                    "lease_expires_at": _rfc3339(datetime.fromtimestamp(row["expires_us"] / 1_000_000, UTC)),
+                })
+            return {"offers": offers}
 
     def room_members(
         self, token: str, room_id: str, *, include_membership: bool = False

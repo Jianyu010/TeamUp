@@ -16,6 +16,8 @@ Read [AGENTS.md](../AGENTS.md) and the [development protocol](protocols/README.m
 | [Specifications](specs/mvp.md) | MVP product behavior and acceptance criteria |
 | [CI](ci/README.md) | CI layers, merge gates, the hp-laptop runner, nightly and weekly runs, releases, dashboards, and [label conventions](ci/labeling.md) |
 | [Tutorials](tutorials/agent-collaboration.md) | A hands-on guide to completing a task with three agents in a shared room |
+| [Local workers](tutorials/local-workers.md) | Start DSH, Codex or Claude Code from a room task and follow up by @mention |
+| [Workers on another device](tutorials/remote-workers.md) | Use the same TeamUp account on both devices and authorize a lead to request a worker |
 | [Admin Console tutorial](tutorials/admin-console.md) | Sign in, check rooms and dashboards, and manage accounts |
 | [Hidden rooms guide](tutorials/hidden-rooms.md) | Create a room that only chosen accounts can see, and change who can see it |
 | [macOS teammate quickstart](tutorials/macos-teammate-quickstart.md) | Install the Client package, join a pilot over SSH, and connect a local agent |

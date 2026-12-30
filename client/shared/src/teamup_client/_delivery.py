@@ -1200,7 +1200,10 @@ class DeliveryManager:
                 self._mark_attempt(target, kind, event_id)
                 if kind == "control":
                     self._notices.mark_room_notice_attempted(target.scope, event_id)
-                if dm_reference is None:
+                if lease.kind == "managed-worker":
+                    submit_event = getattr(driver, "submit_event", None)
+                    accepted = submit_event is not None and submit_event(lease.address, kind, event_id)
+                elif dm_reference is None:
                     accepted = await driver(lease.address, lease.token, text)
                 else:
                     prompt = dm_reference if lease.kind == "antigravity" else text

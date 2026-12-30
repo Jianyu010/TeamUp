@@ -1,13 +1,21 @@
 """The public asynchronous TeamUp Client IPC entry point."""
 
 import asyncio
+import os
 from contextlib import asynccontextmanager, suppress
 from os import PathLike
 from os.path import expanduser
 from pathlib import Path
 
-from ._local import LocalError, open_endpoint, require_socket_path
-from ._protocol import REQUEST_LIMIT, RESPONSE_LIMIT, decode_json, frame
+from ._local import LocalError, open_endpoint, private_file, require_socket_path
+from ._protocol import (
+    REQUEST_LIMIT,
+    RESPONSE_LIMIT,
+    decode_json,
+    frame,
+    is_secret,
+    is_uuid,
+)
 
 HANDOFF_REFUSAL_REASONS = frozenset(
     {
@@ -138,6 +146,77 @@ async def call(
         raise ClientError("unavailable", TIMED_OUT) from None
     except (OSError, LocalError, ValueError, RecursionError):
         raise ClientError("unavailable", "TeamUp Client is unavailable") from None
+
+
+def require_worker_account(status, *peers):
+    """Check a fresh binding_status against the Server's account-scoped member IDs."""
+    member = status.get("bound_member")
+    rows = status.get("account_members")
+    if (
+        status.get("state") != "bound" or not isinstance(member, dict)
+        or status.get("account_members_status") != "ready" or not isinstance(rows, list)
+    ):
+        raise ClientError("unauthorized", "Sign in to verify the TeamUp account before remote launch")
+    # GET /account/members is scoped by the authenticated owner ID. A room
+    # roster, even with a matching username, cannot establish this relationship.
+    owned = set()
+    for row in rows:
+        if not isinstance(row, dict) or not is_uuid(row.get("member_id")) or row["member_id"] in owned:
+            raise ClientError("unauthorized", "Invalid account member list")
+        owned.add(row["member_id"])
+    if not all(is_uuid(mid) and mid in owned for mid in (member.get("member_id"), *peers)):
+        raise ClientError("unauthorized", "Remote workers require members of the same TeamUp account")
+
+
+def _prompt_proof(socket_path):
+    path = Path(socket_path)
+    try:
+        with os.fdopen(private_file(path.with_name(path.name + ".worker-prompts")), "rb") as stream:
+            proof = stream.read(44).decode("ascii")
+        if is_secret(proof):
+            return proof
+    except (OSError, LocalError, ValueError):
+        pass
+    raise ClientError("unavailable", "Enable interactive requests on the receiving Client first")
+
+
+async def share_workers(socket_path, binding_key, session, room_id, ask, *, automatic):
+    """Only the native adapter can return a selection from the current local prompt."""
+    if not session or not is_uuid(room_id):
+        raise ClientError("invalid_request", "Use the configured interactive session")
+    params = {"room_id": room_id, "proof": _prompt_proof(socket_path)}
+    prompt = await call(socket_path, binding_key, "worker_share_prompt",
+                        {**params, "automatic": automatic}, session)
+    if prompt.get("state") == "unchanged":
+        return {"state": "unchanged"}
+    challenge = prompt.pop("challenge")
+    selected = await ask(prompt)
+    try:
+        return await call(socket_path, binding_key, "worker_share_answer",
+                          {**params, "challenge": challenge, "harnesses": selected}, session)
+    except ClientError:
+        if automatic and selected:
+            return {"state": "unconfirmed"}
+        raise
+
+
+async def review_worker_request(socket_path, binding_key, session, room_id, task_id, ask):
+    """Trusted local adapter only. Never return the prompt or proof to a tool."""
+    if not session or not is_uuid(room_id) or not is_uuid(task_id):
+        raise ClientError("invalid_request", "Use the configured native receiver for this room and task")
+    path = Path(socket_path)
+    params = {"room_id": room_id, "task_id": task_id, "proof": _prompt_proof(path)}
+    prompt = await call(path, binding_key, "worker_prompt", params, session)
+    if prompt.get("state") == "already_reserved":
+        return {"state": "already_reserved"}
+    challenge = prompt.pop("challenge")
+    decision = await ask(prompt)
+    if decision not in ("once", "allow"):
+        decision = "deny"
+    result = await call(path, binding_key, "worker_answer", {
+        **params, "challenge": challenge, "decision": decision,
+    }, session)
+    return {"state": result["state"]}
 
 
 @asynccontextmanager

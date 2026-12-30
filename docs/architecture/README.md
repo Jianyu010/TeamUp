@@ -110,3 +110,7 @@ Within Collaboration, responsibilities are divided among members and credentials
 ## Self-service password changes
 
 The macOS Settings panel uses the [private Console listener](../modules/client-console.md#change-password-on-macos-355). The Client supplies the signed-in account bearer to Gateway. [Collaboration](../modules/account-login-v1.md#self-service-password-change-355) owns password verification, replacement and human session revocation.
+
+## Proposals
+
+- The [worker supervisor](../modules/managed-workers.md) launches DSH, Codex and Claude Code workers for a local lead or a remote lead on the same TeamUp account. [Managed worker sessions](managed-worker-sessions-proposal.md) covers the proposed desktop and Server extensions.

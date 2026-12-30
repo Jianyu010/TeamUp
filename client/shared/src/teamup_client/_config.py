@@ -865,6 +865,20 @@ def write_dsh_pin(path, data, contents, *, pinned: str | None, migrated: bool):
 
 
 def append_install(path, snippet):
+    _append_entry(path, "installs", snippet)
+
+
+def append_receiver(path, instance):
+    """Provision a unique static receiver without printing either credential."""
+    session = "receiver-" + secrets.token_hex(16)
+    _append_entry(path, "bindings", {
+        "binding_key": secrets.token_urlsafe(32), "member_token": secrets.token_urlsafe(32),
+        "harness_instance_id": instance, "session_key": session,
+    })
+    return {"harness_instance_id": instance, "session_key": session}
+
+
+def _append_entry(path, section, snippet):
     """Insert into an already validated profile without reserializing existing entries."""
     if sys.platform == "win32":
         raise ConfigError(
@@ -872,11 +886,15 @@ def append_install(path, snippet):
             "Run init-install without --config and add the snippet privately."
         )
     with locked_config(path) as (_, data, contents):
-        updated = {**data, "installs": [*data.get("installs", []), snippet]}
+        if section == "bindings" and any(
+            row["harness_instance_id"] == snippet["harness_instance_id"] for row in data["bindings"]
+        ):
+            raise ConfigError("This profile already has a receiver binding")
+        updated = {**data, section: [*data.get(section, []), snippet]}
         _parse(path, updated)
         text = contents.decode("utf-8")
         entry = json.dumps(snippet)
-        if "installs" in data:
+        if section in data:
             # Walk the validated top-level object, skipping complete JSON values.
             # This also handles escaped field names and brackets inside strings.
             decoder = json.JSONDecoder()
@@ -887,13 +905,13 @@ def append_install(path, snippet):
                 while text[start].isspace():
                     start += 1
                 _, cursor = decoder.raw_decode(text, start)
-                if key == "installs":
+                if key == section:
                     break
             index = cursor - 1
-            addition = (", " if data["installs"] else "") + entry
+            addition = (", " if data[section] else "") + entry
         else:
             index = text.rindex("}")
-            addition = ', "installs": [' + entry + ']'
+            addition = f', "{section}": [' + entry + ']'
         result = (text[:index] + addition + text[index:]).encode("utf-8")
         if len(result) > 128 * 1024:
             raise ConfigError("Updated profile exceeds the desktop launcher limit of 128 KiB")

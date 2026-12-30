@@ -6690,6 +6690,106 @@
         "summary": "Grant Room Visibility"
       }
     },
+    "/v1/rooms/{room_id}/worker-offers": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "room_id",
+            "required": true,
+            "schema": {
+              "title": "Room Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response List Worker Offers V1 Rooms  Room Id  Worker Offers Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "List Worker Offers"
+      },
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "room_id",
+            "required": true,
+            "schema": {
+              "title": "Room Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/_WorkerOffer"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Publish Worker Offer V1 Rooms  Room Id  Worker Offers Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Publish Worker Offer"
+      }
+    },
     "/v1/server-identity": {
       "get": {
         "responses": {
@@ -8717,6 +8817,79 @@
         "connected"
       ],
       "title": "_WakeBindingState",
+      "type": "object"
+    },
+    "_WorkerOffer": {
+      "additionalProperties": false,
+      "properties": {
+        "harnesses": {
+          "items": {
+            "enum": [
+              "dsh",
+              "codex",
+              "claude-code"
+            ],
+            "type": "string"
+          },
+          "maxItems": 3,
+          "minItems": 1,
+          "title": "Harnesses",
+          "type": "array"
+        },
+        "leader_member_id": {
+          "title": "Leader Member Id",
+          "type": "string"
+        },
+        "leader_membership_id": {
+          "pattern": "^[0-9a-f]{32}$",
+          "title": "Leader Membership Id",
+          "type": "string"
+        },
+        "leadership_epoch": {
+          "exclusiveMinimum": 0.0,
+          "title": "Leadership Epoch",
+          "type": "integer"
+        },
+        "lease_seconds": {
+          "maximum": 60.0,
+          "minimum": 0.0,
+          "title": "Lease Seconds",
+          "type": "integer"
+        },
+        "max_followups": {
+          "maximum": 1000.0,
+          "minimum": 0.0,
+          "title": "Max Followups",
+          "type": "integer"
+        },
+        "offer_id": {
+          "title": "Offer Id",
+          "type": "string"
+        },
+        "receiver_membership_id": {
+          "pattern": "^[0-9a-f]{32}$",
+          "title": "Receiver Membership Id",
+          "type": "string"
+        },
+        "remaining": {
+          "maximum": 32.0,
+          "minimum": 0.0,
+          "title": "Remaining",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "offer_id",
+        "receiver_membership_id",
+        "leader_member_id",
+        "leader_membership_id",
+        "leadership_epoch",
+        "harnesses",
+        "remaining",
+        "max_followups",
+        "lease_seconds"
+      ],
+      "title": "_WorkerOffer",
       "type": "object"
     }
   }

@@ -238,6 +238,7 @@ class BindingManager:
         self._dsh_state_reader = dsh_state_reader
         self._notifier = notifier
         self._drivers = drivers
+        self._workers = drivers.get("managed-worker")
         self._static = {
             binding.binding_key: (binding.harness_instance_id, binding.session_key)
             for binding in config.bindings
@@ -1610,6 +1611,9 @@ class BindingManager:
             session.harness_changed.set()
             session.reachability_changed.set()
 
+    def _managed(self, identity):
+        return self._workers is not None and self._workers.owns(identity)
+
     async def resolve(
         self, identity: tuple[str, str], install, session_ref: dict | None
     ) -> Session:
@@ -1634,7 +1638,7 @@ class BindingManager:
                 *identity, self._new_credential(), state, session_ref["kind"],
                 server_url=self.state_profile,
             )
-            if row["state"] == "pending":
+            if row["state"] == "pending" and not self._managed(identity):
                 await self._notifier.show(
                     "A new agent session asks to join TeamUp",
                     identity[0],
@@ -1647,7 +1651,7 @@ class BindingManager:
             row["harness"] = session_ref["kind"]
         if row["state"] == "rejected":
             raise ClientError("unauthorized", "The owner declined this session")
-        if session_ref["kind"] in PERSISTED_LEASE_KINDS:
+        if self._managed(identity) or session_ref["kind"] in PERSISTED_LEASE_KINDS:
             self.set_lease(identity, Lease(session_ref["kind"], session_ref["id"]))
         if row["state"] == "pending":
             raise ClientError(
@@ -1670,6 +1674,10 @@ class BindingManager:
 
     def set_lease(self, identity: tuple[str, str], lease: Lease) -> Lease:
         self.identify(identity, lease.kind)
+        if self._managed(identity):
+            # The supervisor owns the native session. Never persist a fallback
+            # lease to a desktop or a different host for this installation.
+            lease = Lease("managed-worker", identity[1])
         if lease.kind not in PERSISTED_LEASE_KINDS or lease.token is not None:
             self._notices.delete_session_lease(*identity)
         current = self.leases.get(identity)
@@ -1723,6 +1731,8 @@ class BindingManager:
     # BindingView Implementation (consumed by DeliveryManager) ---------------
 
     def wake_supported(self, session: Session) -> bool:
+        if self._managed(session.identity):
+            return True
         return session.kind is not None and self._drivers.get(session.kind) is not None
 
     def dm_allowed(self, identity: tuple[str, str], notice: dict) -> bool:
@@ -2668,6 +2678,8 @@ class BindingManager:
         if identity not in self.retired:
             lease = self.leases.get(identity)
             harness = lease.kind if lease else identity[0]
+            if harness == "managed-worker" and session.kind:
+                harness = session.kind
             self.pending_retirements[identity] = session, receipt
             self.suspend_binding(session)
             if self._on_invalidate_binding is not None:

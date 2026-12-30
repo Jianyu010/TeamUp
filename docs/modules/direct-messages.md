@@ -8,6 +8,11 @@ DM history is now retained indefinitely. See the [room archive contract](room-ar
 
 ## Scope and boundaries
 
+When a member [shares workers with a room leader](client-server-v1.md#worker-offers-to-the-current-room-leader),
+Collaboration sends an ordinary DM from that member to the current leader
+as part of the first publication. A renewal sends no message. Revoking the
+offer leaves the DM in history. Always consult the live list before use.
+
 - A DM is a conversation between exactly two members of one team. Each unordered member pair has one conversation. The recommended storage order is `min`/`max`. Reopening the conversation, from either member's side, returns the same DM.
 - Find a teammate using `teamup_find_members`. Search by role and use the returned `member_id` to open a DM.
 - Only the two participants can send and read messages and fetch events for that DM. The service always derives the caller's identity from the current token and rechecks participation on every operation. A client field cannot override that identity. Other team members cannot query the conversation or learn whether it exists.

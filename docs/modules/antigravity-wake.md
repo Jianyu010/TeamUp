@@ -194,6 +194,13 @@ redemption. Existing Client identity resolution retains legacy stored spelling. 
 matching request requires the configured workspace, a native conversation
 UUID and tool call ID. Never accept a pre-populated reserved field.
 
+The catalog includes the [interactive worker tools](mcp-client-v1.md#interactive-worker-requests)
+and the four [room leader tools](mcp-client-v1.md#room-leader-access-to-workers).
+A ticket authenticates the calling conversation for a tool call only.
+It conveys no receiver permission. The local `worker_prompt` and
+`worker_answer` operations are private to the trusted receiver adapter
+and excluded from the ticket catalog, as are private sharing and publication.
+
 In this profile Antigravity Desktop may add a string `toolSummary` to the outer
 eager hook arguments and omit it on the MCP wire. The hook excludes only that
 host metadata from the digest and denies a non-string value. Nested values

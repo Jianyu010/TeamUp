@@ -374,6 +374,12 @@ def room_requests(ids: dict[str, str]) -> dict[str, list[tuple[str, dict | None]
         "GET /v1/rooms/{room_id}/invitations": [("", None)],
         "GET /v1/rooms/{room_id}/leadership/candidates": [("", None)],
         "GET /v1/rooms/{room_id}/members": [("", None)],
+        "GET /v1/rooms/{room_id}/worker-offers": [("", None)],
+        "POST /v1/rooms/{room_id}/worker-offers": [
+            ("", {"offer_id": uid(), "receiver_membership_id": MEMBERSHIP, "leader_member_id": m,
+                  "leader_membership_id": MEMBERSHIP, "leadership_epoch": 1, "harnesses": ["dsh"],
+                  "remaining": 1, "max_followups": 0, "lease_seconds": 30}),
+        ],
         "GET /v1/rooms/{room_id}/membership-state": [(f"?expected_member_id={ids['self']}", None)],
         "GET /v1/rooms/{room_id}/messages": [("", None), ("?after=0&limit=1", None)],
         "GET /v1/rooms/{room_id}/revive": [("", None)],

@@ -12,6 +12,47 @@ See [Account login v1](account-login-v1.md) for human account login and deactiva
 
 [Room tasks v1](room-tasks.md) defines the additional endpoints for room tasks.
 
+## Worker offers to the current room leader
+
+The Gateway exposes two additive member operations for the [worker
+supervisor](managed-workers.md#share-at-join-or-later). Collaboration owns
+the advertised availability, the Server's clock and the leadership check.
+The target Client owns execution permission. The Server never executes a CLI.
+
+| Method and path | Request | Successful response |
+| --- | --- | --- |
+| `POST /v1/rooms/{room_id}/worker-offers` | `offer_id`, `receiver_membership_id`, `leader_member_id`, `leader_membership_id`, `leadership_epoch`, `harnesses`, `remaining`, `max_followups`, `lease_seconds` | `{offer_id, active}` |
+| `GET /v1/rooms/{room_id}/worker-offers` | No body. Current room leader only. | `{offers: [WorkerOffer]}` |
+
+Both require active membership and current Board acknowledgement.
+Within the same transaction Collaboration checks the authenticated
+publisher and current leader against the same active account ID. Publishing
+across accounts is forbidden before any offer or DM is written. Listing
+omits other accounts' offers, including those stored before this restriction.
+These routes expose no account IDs. The Server derives the publisher
+from its member token. The offer ID is a
+fresh UUID, the two membership IDs are the roster generations, the
+leader ID is a member UUID and the epoch is the positive leadership
+epoch. A unique list of one to three harnesses can contain `dsh`,
+`codex` and `claude-code`. The remaining attempts are 0–32, the per-worker
+follow-up cap is 0–1000 and the lease is 0–60 seconds. Zero attempts or
+seconds withdraws the matching offer. Use a new ID to change the set.
+Initial publication and one ordinary private DM to the named leader
+commit together. Repeating a publication renews the lease without
+sending another DM. The sender, receiver binding, membership generations,
+leader, epoch, tool set and follow-up cap must match on renewal. The
+remaining budget can only decrease. A withdrawal never deletes a newer ID.
+
+Each WorkerOffer reports the offer ID, receiver member ID, harnesses,
+remaining attempts, follow-up cap and Server lease expiry. The leader
+can resolve names through the roster. Recheck both memberships, receiver
+binding, active accounts, Board, epoch and expiry before listing.
+A deputy or ordinary member receives `forbidden`. Stale publication
+receives `conflict`. Other eligibility and validation errors use the
+existing room contract. No credential, workspace or native session ID
+crosses the network. Older Servers lack these routes. A failed discovery
+never enables a launch.
+
 ## Transport and authentication
 
 The JSON API is prefixed with `/v1`. Requests and responses use UTF-8 JSON. The internal network uses HTTPS. Development environments allow HTTP on loopback addresses. Clients verify TLS certificates.

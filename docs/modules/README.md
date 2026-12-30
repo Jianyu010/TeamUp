@@ -24,6 +24,7 @@
 | [Client and local MCP](client-mcp.md) | Session bindings, process boundaries, and loading tools and skills |
 | [ZCode MCP integration](zcode-mcp.md) | Native session identity, owner approval, authorized wake bridge, and live acceptance evidence |
 | [Harness delivery](harness-delivery.md) | Member-to-session mapping, session onboarding, and @mention delivery, with partial implementation for Claude Code |
+| [Worker supervisor](managed-workers.md) | Local launch and follow-up mentions for Codex, DSH and Claude Code. Cross-device launches require the same TeamUp account and explicit authorization. |
 | [DSH Wake queue](dsh-wake-queue.md) | Tracked Wake batching and the Desktop bridge contract |
 | [Codex desktop wake verification](codex-wake.md) | Standalone Harness Driver checks and pass criteria |
 | [Claude Code desktop wake verification](claude-code-wake.md) | Local socket entry point and evidence of a model turn |

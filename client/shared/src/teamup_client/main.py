@@ -29,6 +29,7 @@ from teamup_harnesses.antigravity import default_antigravity_command
 from teamup_harnesses.codex import default_codex_command
 from teamup_harnesses.dsh import default_dsh_state
 from teamup_harnesses.kimi import default_kimi_state
+from teamup_harnesses.workers import discover, run_turn
 from teamup_harnesses.zcode import default_zcode_state
 
 from . import _headless_renewal, _hidden_rooms
@@ -36,6 +37,7 @@ from ._bindings import BindingManager, server_moved
 from ._config import (
     ConfigError,
     append_install,
+    append_receiver,
     canonical_profile_path,
     create_managed_profile,
     locked_config,
@@ -75,6 +77,8 @@ from ._room_sync import RoomSync
 from ._session_hook import authorize_antigravity, register_session
 from ._session_lifecycle import SessionLifecycle
 from ._upstream import WorkspaceRenewal, connect, console_account_owner
+from ._worker_policy import KINDS, RECEIVER, authorize_workers, receive
+from ._workers import Supervisor
 from .ipc import ClientError, call
 from .providers.native import NativeInbox, NativeSender, NativeWatcher
 
@@ -82,8 +86,10 @@ from .providers.native import NativeInbox, NativeSender, NativeWatcher
 def build_coordinator(
     config, upstream, notices, notice_output, notifier, drivers, *,
     signed_in_console=False, open_console=None, transport_ready=None, clock=time.time,
-    dsh_connect=None, dsh_state_reader=None,
+    dsh_connect=None, dsh_state_reader=None, workers=None,
 ):
+    if workers is not None:
+        drivers = {**drivers, "managed-worker": workers}
     bindings = BindingManager(
         config, upstream, notices, notifier, drivers, signed_in_console=signed_in_console,
         dsh_connect=dsh_connect,
@@ -98,6 +104,7 @@ def build_coordinator(
     coordinator = Coordinator(
         bindings, delivery, inbox, lifecycle, upstream, notices, open_console=open_console,
         sender=NativeSender, watcher=partial(NativeWatcher, upstream), inbox_reader=NativeInbox,
+        review_worker=workers.review if workers is not None else None,
     )
     bindings.set_lifecycle_callbacks(
         start_session=coordinator.start_session, stop_session=coordinator.stop_session,
@@ -158,7 +165,7 @@ def _migrate_dsh_pin(path, config, data, contents):
 async def _activate_client(
     runtime, config, open_desktop, *, signed_in_console=False, transport_ready=None,
     renewal_secret: str | None = None, headless_secret: str | None = None, profile_path=None,
-    personal=None,
+    personal=None, worker_policy=None,
 ):
     async with AsyncExitStack() as startup:
         upstream = await startup.enter_async_context(connect(
@@ -189,6 +196,7 @@ async def _activate_client(
                 account_checked=config.account_token is not None and personal is None,
             )
 
+        workers = Supervisor(config, worker_policy, run_turn) if worker_policy else None
         coordinator = build_coordinator(
             config,
             upstream,
@@ -204,6 +212,7 @@ async def _activate_client(
                 codex_homes=config.codex_homes,
                 zcode_state=default_zcode_state() if config.zcode_state is None else config.zcode_state,
             ),
+            workers=workers,
             signed_in_console=signed_in_console,
             open_console=open_console,
             transport_ready=transport_ready,
@@ -248,6 +257,8 @@ async def _activate_client(
             listen(config.socket_path, partial(handle, coordinator=coordinator))
         )
         await startup.enter_async_context(coordinator.watching_inboxes())
+        if workers is not None:
+            await startup.enter_async_context(workers.running(coordinator.bindings.wake_allowed))
         runtime.push_async_exit(startup.pop_all())
         return reader
 
@@ -278,7 +289,10 @@ def _sign_out_profile(path, config):
     return sha256(identity.encode()).hexdigest()
 
 
-async def _serve(path, *, console=False, desktop=False, ssh_provider=None, allow_stop_for_update=False):
+async def _serve(path, *, console=False, desktop=False, ssh_provider=None, allow_stop_for_update=False,
+                 worker_policy=None):
+    if worker_policy and console:
+        raise ConfigError("Use --worker-policy with a headless Client")
     stop = asyncio.Event()
     updating = False
 
@@ -431,6 +445,7 @@ async def _serve(path, *, console=False, desktop=False, ssh_provider=None, allow
                     activation, config, open_desktop, transport_ready=transport_ready,
                     headless_secret=None if console else _headless_renewal.load_secret(path, config),
                     profile_path=path, personal=personal,
+                    **({"worker_policy": worker_policy} if worker_policy else {}),
                 )
                 if desktop:
                     endpoint = await open_desktop(
@@ -724,6 +739,35 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="command", required=True)
     serve = commands.add_parser("serve")
     serve.add_argument("--config", required=True, type=Path)
+    serve.add_argument("--worker-policy", type=Path, help="Private local worker launch policy")
+    workers = commands.add_parser("workers", help="Discover and authorize local worker CLIs")
+    actions = workers.add_subparsers(dest="action", required=True)
+    actions.add_parser("discover", help="Locate worker executables on PATH")
+    setup_receiver = actions.add_parser("init-receiver", help="Add a receiver to a stopped target profile")
+    setup_receiver.add_argument("--config", required=True, type=Path)
+    join = actions.add_parser("receive", help="Register the receiver and join a shared room")
+    join.add_argument("--config", required=True, type=Path)
+    join.add_argument("--room", required=True)
+    join.add_argument("--name", default="Worker Host")
+    grant = actions.add_parser("authorize", help="Allow local or same-account remote worker requests")
+    grant.add_argument("--config", type=Path, required=True)
+    grant.add_argument("--install", default="teamup-workers")
+    source = grant.add_mutually_exclusive_group(required=True)
+    source.add_argument("--lead", nargs=2, metavar=("INSTALL", "SESSION"))
+    source.add_argument("--remote-lead", metavar="MEMBER_ID", help="Authorize a remote member of your TeamUp account")
+    source.add_argument("--ask", action="store_true", help="Ask about same-account requests using an MCP form")
+    source.add_argument("--on-join", action="store_true", help="Offer tools to a same-account leader on Board acknowledgement")
+    grant.add_argument("--receiver", nargs=2, metavar=("INSTALL", "SESSION"),
+                       help="Use this local binding instead of the dedicated receiver")
+    grant.add_argument("--room", required=True)
+    grant.add_argument("--workspace", type=Path, required=True)
+    grant.add_argument("--homes", type=Path, required=True, help="Dedicated worker home parent")
+    grant.add_argument("--allow", nargs="+", choices=sorted(KINDS), required=True)
+    grant.add_argument("--hours", type=int, default=8)
+    grant.add_argument("--quota", type=int, default=1)
+    grant.add_argument("--max-followups", type=int, help="Maximum follow-up turns per worker (remote default 8)")
+    grant.add_argument("--invite", action="store_true", help="Allow the local controller to invite this worker")
+    grant.add_argument("--output", type=Path, required=True)
     serve.add_argument(
         "--console", action="store_true", help="Start the local console with interactive sign-in"
     )
@@ -919,6 +963,16 @@ def main(argv=None):
             print(json.dumps(updated, ensure_ascii=False, indent=2))
         elif args.command == "rooms":
             print(json.dumps(asyncio.run(_manage_hidden_room(args)), ensure_ascii=False, indent=2))
+        elif args.command == "workers":
+            if args.action == "discover":
+                result = discover()
+            elif args.action == "init-receiver":
+                result = append_receiver(args.config, RECEIVER)
+            elif args.action == "receive":
+                result = asyncio.run(receive(args))
+            else:
+                result = asyncio.run(authorize_workers(args, discover()))
+            print(json.dumps(result, indent=2))
         elif args.command == "serve":
             with suppress(KeyboardInterrupt):
                 asyncio.run(_serve(
@@ -927,6 +981,7 @@ def main(argv=None):
                     desktop=args.desktop_console,
                     ssh_provider=args.ssh_provider,
                     allow_stop_for_update=args.allow_stop_for_update,
+                    **({"worker_policy": args.worker_policy} if args.worker_policy else {}),
                 ))
         elif args.command == "connection-setup":
             return asyncio.run(_setup_managed_connection(

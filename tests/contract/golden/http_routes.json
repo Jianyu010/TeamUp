@@ -58,6 +58,7 @@
   "GET /v1/rooms/{room_id}/tasks/{task_id}/events",
   "GET /v1/rooms/{room_id}/trusted-pool",
   "GET /v1/rooms/{room_id}/visible-to",
+  "GET /v1/rooms/{room_id}/worker-offers",
   "GET /v1/server-identity",
   "GET /v1/sync/capabilities",
   "GET /v1/task-reminders",
@@ -129,5 +130,6 @@
   "POST /v1/rooms/{room_id}/tasks/{task_id}/progress",
   "POST /v1/rooms/{room_id}/trusted-pool/proposals",
   "POST /v1/rooms/{room_id}/visible-to",
+  "POST /v1/rooms/{room_id}/worker-offers",
   "POST /v1/task-reminders/{reminder_id}/claim"
 ]

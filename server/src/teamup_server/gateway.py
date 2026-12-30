@@ -513,6 +513,18 @@ _MembershipValue = Annotated[str, StringConstraints(strict=True, pattern=_MEMBER
 _PositiveVersion = Annotated[int, Field(strict=True, gt=0)]
 
 
+class _WorkerOffer(_Body):
+    offer_id: _Identifier
+    receiver_membership_id: _MembershipValue
+    leader_member_id: _Identifier
+    leader_membership_id: _MembershipValue
+    leadership_epoch: _PositiveVersion
+    harnesses: Annotated[list[Literal["dsh", "codex", "claude-code"]], Field(min_length=1, max_length=3)]
+    remaining: Annotated[int, Field(strict=True, ge=0, le=32)]
+    max_followups: Annotated[int, Field(strict=True, ge=0, le=1000)]
+    lease_seconds: Annotated[int, Field(strict=True, ge=0, le=60)]
+
+
 class _SyncGeneration(_Body):
     server_generation: _ShortText
 
@@ -1776,6 +1788,16 @@ class Gateway:
         ) -> dict:
             _no_store(response)
             return collaboration.revive_private_room_guidance(token, room_id)
+
+        @app.get("/v1/rooms/{room_id}/worker-offers", dependencies=[Depends(_reject_body)])
+        def list_worker_offers(token: _Bearer, room_id: _Identifier, response: Response) -> dict:
+            _no_store(response)
+            return collaboration.list_worker_offers(token, room_id)
+
+        @app.post("/v1/rooms/{room_id}/worker-offers", dependencies=[Depends(_require_utf8)])
+        def publish_worker_offer(token: _Bearer, room_id: _Identifier, body: _WorkerOffer, response: Response) -> dict:
+            _no_store(response)
+            return collaboration.publish_worker_offer(token, room_id, **body.model_dump())
 
         @app.get("/v1/rooms/{room_id}/members", dependencies=[Depends(_reject_body)])
         def room_members(

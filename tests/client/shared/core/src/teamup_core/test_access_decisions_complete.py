@@ -123,6 +123,8 @@ OTHER_TABLES = {
     "server_running", "server_sync_metadata", "sqlite_sequence", "task_addressees", "task_assignments", "task_events",
     "task_origins", "task_outcomes", "task_participants", "task_reminders", "task_retries", "tasks",
     "transcript_access_audit", "wake_batch_slots",
+    # Offers advertise availability. Only the receiving Client can authorize a launch.
+    "room_worker_offers",
     # A restore ends every share that nobody has claimed, so no revoked one comes back.
     "room_shares", "room_share_fences", "room_share_owner_fences",
 }

@@ -13,6 +13,72 @@ New pilot deployments use the local login command in [Account login v1](account-
 
 See [Room tasks v1](room-tasks.md) for the additions to HTTP, IPC, and tools that support room tasks.
 
+## Room leader access to workers
+
+All worker tools are limited to members of the caller's signed-in TeamUp
+account. The adapter checks the live Client `binding_status` before
+requesting access, creating a request or launching from an offer. Client
+IPC provides `require_worker_account(status, *peers)` to validate the
+bound member and peers against the Server's authenticated account
+listing. Missing or mismatched proof yields `unauthorized`. The receiver
+checks this independently for explicit grants, interactive requests and
+sharing, even when a task is created without MCP. Ineligible tasks cannot
+open forms or consume launch slots. No additional account field is exposed.
+
+
+TeamUp MCP and the Client supervisor implement [sharing at join or
+later](managed-workers.md#share-at-join-or-later). The adapter tries the
+form after a successful Board acknowledgement in the selected native
+session. A one-time prompt challenge and the same private local proof
+as interactive requests protect `worker_share_prompt` and
+`worker_share_answer`. The owner chooses a subset or none. The Client
+rechecks the live leadership and both memberships when consuming the
+challenge. `publish_worker_offer` is internal to the Client. None of these
+operations is an agent tool or an Antigravity ticket target.
+
+- `teamup_share_workers(room_id)` asks the owner now. It accepts no choice
+  or recipient argument. A skipped or unsupported form grants nothing.
+  Results are `unchanged`, `private` or `shared` (with the selected
+  `harnesses`). An unsuccessful first publication does not enable the
+  selection. A failed automatic publication leaves Board acknowledgement
+  successful and adds a prompt to retry sharing later.
+- `teamup_request_worker_access(room_id, receiver_member_id, client_request_id)`
+  sends a normal mention from the current leader to the selected member.
+  It neither chooses a tool nor creates work. Retry with identical arguments.
+- `teamup_list_worker_offers(room_id)` forwards the leader's authorized
+  Server read through `list_worker_offers`.
+- `teamup_launch_worker(room_id, offer_id, client_task_id, title, description,
+  harness?)` checks that live offer before using ordinary task creation.
+  Omit the harness only for a single choice. Reuse the same request key on
+  retry. If the offer is gone, check existing tasks before requesting more work.
+
+## Interactive worker requests
+
+The [worker supervisor](managed-workers.md#interactive-requests-on-a-trusted-receiver)
+owns local authority. TeamUp MCP provides two additive tools to harnesses.
+No changes to existing arguments or Server messages are required.
+
+- `teamup_request_worker(room_id, receiver_member_id, harness, client_task_id,
+  title, description)` accepts one of `dsh`, `codex` and `claude-code`.
+  The adapter creates a targeted request task and sends a normal mention
+  with the task ID. Both steps are idempotent. Retry with the same values
+  if only the task succeeded. The receipt confirms dispatch only.
+- `teamup_review_worker_request(room_id, task_id)` takes exactly two UUIDs.
+  During this call, the target adapter requests a required, single-choice
+  MCP form with no affirmative default. It accepts only an explicit
+  choice returned by the negotiated form channel. Unsupported clients
+  receive an error. No MCP tool accepts a response, grant or launch flags.
+- The local Client library exposes `review_worker_request` to its trusted
+  adapter. The Client provides private IPC operations `worker_prompt`
+  (room and task IDs) and `worker_answer` (same IDs, single-use challenge
+  and decision). Both require the configured receiver binding with native
+  session identity and a separate process-lifetime proof read by the
+  adapter from the user-private file beside the socket. Only an active
+  `--ask` policy issues that proof. A normal binding key alone is
+  insufficient. The proof, challenge and local details never appear in
+  MCP tool results or room messages. Ineligible identities and stale
+  requests are refused. The Client reserves a launch at most once.
+
 ## Startup and binding
 
 For multiple Claude Code sessions, the standard setup uses one secret for the local installation. Run `teamup-client init-install <harness_instance_id>` to generate a configuration snippet with `binding_key` and `harness_instance_id`. Add the snippet to `installs`, then use the same MCP launch settings for Claude Code sessions under that installation. The Client assigns a member identity to each Claude Code session ID and asks the owner to approve each session by default.

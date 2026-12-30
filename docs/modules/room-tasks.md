@@ -33,6 +33,19 @@ Titles follow the existing 200-character name limit. Description and progress no
 
 Because every member can see every unaddressed task, the exact number of distinct tasks visible to sessions S1..Sn is `max(unaddressed_count) + |task_numbers(S1) ∪ … ∪ task_numbers(Sn)|`. The read discloses nothing beyond what the caller could already page through with `GET /v1/rooms/{room_id}/tasks`. The route is additive. An older Server answers `404 not_found`, and the Client then keeps reporting a lower bound as before.
 
+## Requests for interactive worker approval
+
+The [worker launch tool](mcp-client-v1.md#room-leader-access-to-workers)
+uses an unaddressed task with `[auto:KIND@OFFER_UUID] ` only for a live
+offer to the room leader. The Client checks its local grant separately.
+The following explicit per-task mode remains available.
+
+The [request tool](mcp-client-v1.md#interactive-worker-requests) creates an
+unaddressed task with the prefix `[ask:KIND@RECEIVER_UUID] `. The adapter
+then mentions that member separately, so the new worker can still join
+the task. The Server treats both as ordinary operations. The local Client
+decides whether a request may run. A mention grants no permission.
+
 ## Directed assignments
 
 [#118](https://github.com/Jianyu010/TeamUp/issues/118) adds explicit assignment to the existing create operation. Collaboration provides the task and room message transaction. Gateway, Client IPC and MCP carry the same fields, and the local console renders authorized task metadata.
@@ -168,6 +181,18 @@ The person or agent asking chooses the threshold. The Server stores no threshold
 When the deployment does enable stalled-task tracing, `stalled_since` and reminders work as before and `inactive_for` works the same way beside them.
 
 ## Agent and console views
+
+The [local worker supervisor](managed-workers.md) can act on a new unaddressed task
+from its owner-designated lead. The task description in MCP explains the opt-in
+title prefixes. Task creation alone confirms only the Server record. The lead
+checks participation and the worker's reply to confirm the launch.
+Remote worker requests require the Server to verify the same account for
+both members. Other accounts can create ordinary tasks, but their text
+cannot authorize a launch. For a target on another Client the lead
+includes the receiver member UUID
+in the prefix, for example `[spawn:codex@<receiver-member-uuid>] Review`.
+The receiver observes the task over the shared Server. Leave addressees
+empty so the new worker can join. The task grants no local permissions.
 
 MCP calls use the same field names plus the route IDs as arguments. IPC method names remove the `teamup_` prefix: `teamup_create_task`, `teamup_list_tasks`, `teamup_get_task`, `teamup_join_task`, `teamup_report_progress`, `teamup_finish_task`, `teamup_task_history`. Agents interpret natural requests and create explicit task records. Room chat and mentions keep their current behavior.
 

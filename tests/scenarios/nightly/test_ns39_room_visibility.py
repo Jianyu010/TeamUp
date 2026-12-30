@@ -191,7 +191,7 @@ def _tool_arguments(name: str, schema: dict, room_id: str, target: dict) -> dict
             continue
         if key.endswith("room_id"):
             arguments[key] = room_id
-        elif key in ("member_id", "task_id", "invitation_id"):
+        elif key in ("member_id", "receiver_member_id", "task_id", "invitation_id", "offer_id"):
             arguments[key] = target[key]
         elif key == "membership_id":
             arguments[key] = MEMBERSHIP
@@ -415,7 +415,10 @@ def test_hidden_room_leaks_nothing_to_unlisted_and_revoked_accounts(ws):
                 assert await _mcp_lists(outsider_agent) == mcp_before
                 stored = room_rows(server.db, family)
                 compared = await _http_sweep(server, outsider_token, keys["outsider"], caller, target)
-                compared += await _mcp_sweep(outsider_agent, target)
+                # A worker tool checks that the receiver is on the caller's own account before it
+                # names the room to the Server, so any other member would end the probe too early.
+                worker = {"receiver_member_id": listener.member_id, "offer_id": GHOST}
+                compared += await _mcp_sweep(outsider_agent, target | worker)
                 with closing(sqlite3.connect(server.db)) as connection:
                     ((event_id,),) = connection.execute(
                         "SELECT MIN(e.event_id) FROM inbox_events AS e JOIN messages AS m USING (message_id) "
