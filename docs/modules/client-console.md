@@ -367,6 +367,10 @@ for example when the overall request times out.
   The token is 64 lowercase hexadecimal characters and expires after 120 seconds.
   Refusal returns 409 `{"state":"blocked","eligible":false}`, with an additional
   `queue` of `pending` or `unknown` when the queue check prevents release.
+  A turn veto with a verified empty queue omits `queue` and keeps the
+  `turn_uncertain` diagnosis. Workspace says “This chat can't be released
+  right now. Check that Codex can be reached and that no turn is running,
+  then refresh.”
 - `POST /api/sessions/release-chat` takes exactly
   `{"token":"…","no_turn_running":true,"responsibility":true}`.
   Responsibility may be false only if all listed mentions were handled.
