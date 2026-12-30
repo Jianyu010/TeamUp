@@ -17,6 +17,7 @@ __all__ = [
     "OneShotBatchWakeDriver",
     "QueueInspector",
     "TrackedWakeDriver",
+    "TurnInspector",
     "WakeDriver",
     "WakeObservation",
     "is_uuid",
@@ -49,6 +50,14 @@ class QueueInspector(Protocol):
     """Optional read-only capability. Partial reads never establish queue state."""
 
     async def inspect_queue(self, address: str) -> Literal["empty", "pending", "unknown"]: ...
+
+
+class TurnInspector(Protocol):
+    """Optional owner-release observation, separate from ordinary wake settlement."""
+
+    async def inspect_turn(
+        self, address: str, marker: str, submission_id: str | None,
+    ) -> Literal["active", "ended", "interrupted", "not_found", "unknown"]: ...
 
 
 class TrackedWakeDriver(WakeDriver, Protocol):

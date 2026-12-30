@@ -57,6 +57,7 @@ from .wake_driver import (
     OneShotBatchWakeDriver,
     QueueInspector,
     TrackedWakeDriver,
+    TurnInspector,
     WakeDriver,
     WakeObservation,
     wake_input_digest,
@@ -870,32 +871,26 @@ class DeliveryManager:
             raise unavailable()
 
     async def _release_queue(self, review: _ReleaseReview) -> str | None:
-        """The owner attests to idleness. Positive evidence of activity still vetoes release."""
+        """A turn veto returns no queue error. Caller holds the dispatch lock."""
         self._check_release(review)
         lease, slot = review.target.lease, review.slot
         assert lease is not None
-        driver = self._drivers.get(lease.kind)
-        if slot.kind == "mention-batch":
-            inspect = getattr(driver, "inspect_batch", None)
-            if inspect is None:
-                return None
-            observation = await inspect(lease.address, slot.marker, slot.submission_id, retract=False)
-            status = getattr(observation, "status", "unsupported")
-            # A completed turn with an edited input cannot settle automatically.
-            # Owner review already requires a bounded set and no open write.
-            if status == "completed" and observation.digest:
-                digests = (observation.digest, observation.digest_without_final_lf)
-                manifests = (*slot.earlier, slot.confirmed, slot.candidate)
-                if not any(item and item[1] in digests for item in manifests):
-                    status = "ambiguous"
-        else:
-            status = await self._inspect_single_slot(driver, lease.address, slot, retract=False)
         queue = await self._inspect_queue(lease, slot)
         self._check_release(review)
-        if queue == "empty" and status not in ("ambiguous", "failed_turn", "untracked_empty"):
-            # The turn vetoes release. Preserve the successful queue read.
+        if queue != "empty":
+            return queue
+        driver = self._drivers.get(lease.kind)
+        if not callable(getattr(driver, "inspect_turn", None)):
             return None
-        return queue
+        try:
+            async with asyncio.timeout(5):
+                turn = await cast(TurnInspector, driver).inspect_turn(
+                    lease.address, slot.marker, slot.submission_id,
+                )
+        except (OSError, ValueError, TypeError, RuntimeError, ClientError):
+            return None
+        self._check_release(review)
+        return queue if turn in ("ended", "interrupted", "not_found") else None
 
     async def _release_receipts(self, review: _ReleaseReview) -> tuple[bool, ...]:
         target = review.target
@@ -993,8 +988,9 @@ class DeliveryManager:
             if not all(await self._release_receipts(review)):
                 self._handling_failures[key] = slot
                 return blocked
-            if await self._release_queue(review) != "empty":
+            if await self._inspect_queue(lease, slot) != "empty":
                 return blocked
+            self._check_release(review)
             if not self._notices.commit_owner_release(key, slot, record):
                 return blocked
             self._queue_evidence.pop(key, None)

@@ -512,6 +512,72 @@ class CodexDriver:
             return "unknown"
         return "pending" if count else "empty"
 
+    async def inspect_turn(self, address, marker, submission_id):
+        """Inspect full turns for release. Only the client ID survives queue consumption."""
+        if not self.queue_tracking or not self._command or not is_uuid(address) or not marker:
+            return "unknown"
+        loop = asyncio.get_running_loop()
+        # Leave room for observer shutdown before the Client's five-second limit.
+        deadline = loop.time() + CODEX_RPC_TIMEOUT * 0.99
+        budget = asyncio.timeout_at(deadline)
+        client_id = f"teamup-wake-{marker}"
+        seen: set[str] = set()
+        remaining = 1024
+        reading_history = False
+        try:
+            async with budget:
+                home = await self._home_for(address)
+                async with _codex_rpc(self._command, home=home) as request:
+                    query = {"threadId": address, "sortDirection": "desc", "itemsView": "full"}
+                    while remaining:
+                        reading_history = bool(seen)
+                        page = await request("thread/turns/list", {**query, "limit": min(8, remaining)})
+                        reading_history = False
+                        if loop.time() >= deadline:
+                            return "not_found" if seen else "unknown"
+                        turns = _page_items(page)
+                        cursor = page.get("nextCursor")
+                        if cursor is not None and (
+                            not turns or not isinstance(cursor, str) or not cursor or cursor in seen
+                        ):
+                            return "unknown"
+                        match = None
+                        for turn in turns:
+                            status = turn.get("status")
+                            if status == "inProgress":
+                                return "active"
+                            if status not in ("completed", "failed", "interrupted"):
+                                return "unknown"
+                            items = turn.get("items")
+                            if turn.get("itemsView", "full") != "full" or not isinstance(items, list):
+                                return "unknown"
+                            for item in items:
+                                if not isinstance(item, dict) or not isinstance(item.get("type"), str):
+                                    return "unknown"
+                                if item["type"] == "userMessage":
+                                    identifier = item.get("clientId")
+                                    if identifier is not None and not isinstance(identifier, str):
+                                        return "unknown"
+                                    if identifier == client_id and match is None:
+                                        match = "interrupted" if status == "interrupted" else "ended"
+                            remaining -= 1
+                            if not remaining:
+                                break
+                        if loop.time() >= deadline:
+                            return "not_found" if seen else "unknown"
+                        if match or cursor is None or not remaining:
+                            return match or "not_found"
+                        # A complete newest page rules out visible activity in this
+                        # session. Only the history search may time out from here.
+                        seen.add(cursor)
+                        query["cursor"] = cursor
+        except TimeoutError:
+            return "not_found" if reading_history and budget.expired() else "unknown"
+        except (_UnsupportedCodexRpc, _CodexRpcError, OSError, ValueError, TypeError,
+                RuntimeError, AttributeError):
+            return "unknown"
+        return "unknown"
+
     async def untracked_queue_empty(self, address):
         """Check a handled slot without a receipt independently of turn history."""
         if not self._homes or not self.queue_tracking or not is_uuid(address):

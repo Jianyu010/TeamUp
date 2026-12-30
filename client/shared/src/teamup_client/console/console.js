@@ -2170,13 +2170,14 @@ function updateReleaseConfirm() {
     (!get("release-take").hidden && !get("release-responsibility").checked);
 }
 
-function releaseBlocked(queue) {
+function releaseBlocked(queue, review = false) {
   get("release-checks").hidden = true;
   releaseConfirm.hidden = true;
   get("release-refresh").hidden = false;
   releaseStatus.textContent = queue === "pending"
     ? "Inspect the queue in Codex. Wait for intended work to finish or remove only an item you recognize and want to cancel. If unsure, contact support."
     : queue === "unknown" ? "Check the Codex connection and wait for all work to stop before reviewing again."
+    : review ? "This chat can't be released right now. Check that Codex can be reached and that no turn is running, then refresh."
     : "Release could not be confirmed. Check access and connection, then review again. Completed mentions stay handled.";
 }
 
@@ -2195,7 +2196,7 @@ async function reviewWake(session) {
     const result = await read("/api/sessions/release-review",
       {session: session.id, expected_member: session.member_id}, {body: {}, timeout: 30000});
     if (releaseView !== view) return;
-    if (result.state !== "ready" || !result.eligible) return releaseBlocked(result.queue);
+    if (result.state !== "ready" || !result.eligible) return releaseBlocked(result.queue, result.state === "blocked");
     view.token = result.token;
     get("release-mentions").replaceChildren(...result.mentions.map(item => releaseRow(session, item)));
     get("release-take").hidden = result.mentions.every(item => item.handled);
