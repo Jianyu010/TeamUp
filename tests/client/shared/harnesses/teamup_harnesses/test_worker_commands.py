@@ -121,6 +121,7 @@ def test_turn_ends_its_process_group(tmp_path, monkeypatch, mode):
             monkeypatch.setattr(workers.asyncio, "timeout", lambda _: deadline)
         task = asyncio.create_task(workers.run_turn(
             "dsh", Path(sys.executable), tmp_path, tmp_path, mode, "original",
+            record=lambda pid, pgid, started: True,
         ))
         try:
             async with timeout(PROCESS_START_TIMEOUT):
