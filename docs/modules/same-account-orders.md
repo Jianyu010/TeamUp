@@ -235,7 +235,7 @@ The text of a delivery is fixed when the delivery is rendered, from the setting 
 | The mark is missing | the answer is no, and the reason is not shown |
 | Automatic detection, without `--identity-source` | no mark; the answer is no |
 | An older adapter that sends no value | no mark; the answer is no |
-| A Codex call without a thread ID | no mark; the answer is no |
+| A Codex call without a thread ID | today's adapter refuses the call, so nothing is sent; no mark |
 | A fork of a Claude Code session | it is tested with the real app before the code goes in; an app that fails comes off the list |
 | A program that drives the Codex adapter with one thread ID for several chats | the mark is set, and the Client cannot tell; it stands with #1008 |
 | A pinned binding is connected to a member that is already `normal` | refused with an error of its own; the answer is no |

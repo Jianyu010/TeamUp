@@ -148,7 +148,7 @@ The kind belongs to the member, not to the session that uses it. Whoever holds t
 | The app is not on the list, or the source is unclear at the moment of sending | no mark |
 | Automatic detection, without `--identity-source` | no mark; the answer is no |
 | An older adapter that sends no value | no mark; the answer is no |
-| A Codex call without a thread ID | no mark; the answer is no |
+| A Codex call without a thread ID | today's adapter refuses the call, so nothing is sent; no mark |
 | A fork of a Claude Code session | it is tested with the real app before the code goes in; an app that fails comes off the list |
 | A program that drives the Codex adapter with one thread ID for several chats | the mark is set, and the Client cannot tell; it stands with #1008 |
 | A session of a worker installation calls `connect_binding`, with or without `force` | the Client refuses |
