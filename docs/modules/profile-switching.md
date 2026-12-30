@@ -4,6 +4,8 @@
 It replaces the relaunch that followed every selection since [#359](client-console.md#settings-and-connection-profiles-359).
 The native Windows shell shows several Clients at once, publishes no connection types and keeps its relaunch.
 
+**Changed by [One Client on a device](one-client-per-device.md).** A switch now stops the Client of the connection that was shown, and the native Windows shell shows one Client. Where the two pages disagree, the new page wins.
+
 ## Use case
 
 A person with two saved connections chooses the other one in Settings. Today the app quits and starts again. With this
@@ -14,6 +16,8 @@ Agents notice nothing.
 
 Every profile already has its own Client process, socket, sign-in and bindings, and that Client already keeps running
 when the app quits. So nothing about a Client changes. **Only the window moves, and only between whole pages:**
+
+With [One Client on a device](one-client-per-device.md) the Client of the shown profile is asked to stop before the window moves, so it no longer keeps running, and the Client of the other connection is started. The views, the origins and the fences below are unchanged.
 
 - The desktop host keeps one **view** for each profile it opened in this run. A view owns everything the host knows about
   that profile: the Client endpoint and its launch attempts, the reason of a failed launch, an update stop that was not
@@ -113,18 +117,19 @@ reports no Console before it has connected. While its Server cannot be reached, 
 8. **Change Password.** The window does not move while the sheet is open, and the sheet does not open while it moves.
 9. **Connection menu.** It shows and changes the shown view. A pending **Disconnect** finishes in its own Client.
 
-**Coming back.** Showing a profile again runs its launcher again, which attaches to the same running Client: the same
-process, sign-in, bindings and agent sessions. If that Client ended meanwhile, the launcher starts it, as at a start of
-the app.
+**Coming back.** Showing a profile again runs its launcher again, which starts its Client (it ended when the person
+switched away) and attaches to it: the same profile, sign-in, bindings and agent sessions.
 
-**Agents.** No step sends anything to the previous profile's Client, stops it or changes its files. After the switch it
-keeps receiving events and waking its sessions. **Prepare for Update** stops the Client
+**Agents.** No step changes the previous profile's files. With [One Client on a device](one-client-per-device.md) the
+switch asks the previous profile's Client to stop once it has finished what it accepted; until then it keeps receiving
+events and waking its sessions, and afterwards they are offline until the person switches back. **Prepare for Update** stops the Client
 of the shown profile and every listed Client with a [personal Server](personal-server.md#updates), which the app starts again.
 
 ## What the person sees
 
 - Settings says **Opening “Work”… This window stays on “Home” until it is ready.** The other connections stay
-  selectable, and choosing one replaces the first choice. Closing Settings withdraws it.
+  selectable, and choosing one replaces the first choice. Closing Settings withdraws it. The warning before the
+  switch is [open: repository owner](one-client-per-device.md#open-repository-owner).
 - **Save & connect** says **Checking and opening “Work”… This window stays on “Home” until it is ready.** The form waits
   for its answer. Closing Settings, with **×** or Escape, withdraws the opening. The connection may still be saved.
 - On success the window shows the other Workspace, its sign-in form or its connection problem.
