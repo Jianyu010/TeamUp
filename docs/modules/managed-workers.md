@@ -478,6 +478,24 @@ interrupted, as "When the Client ends" says. Never both.
 ones of today, `worker-<task>` and `wake-<event>`. The second check, the keeper
 and the gate are untouched.
 
+### Never sent, dispatched, confirmed, refused
+
+The queue counts an attempt when it stages a command that is about to be sent
+(`dispatching=True`), and `rollback_command_dispatch` takes that count back when
+the attempt never left.
+
+| The stored command | What it means |
+| --- | --- |
+| `attempts = 0`, no receipt, no rejection | never sent |
+| `attempts ≥ 1`, no receipt, no rejection | dispatched, outcome unknown |
+| a matching receipt | confirmed |
+| a rejection | refused for good |
+
+**Only a matching receipt proves success.** A `conflict` proves nothing: the queue
+can raise it locally for a different intent before the Server is contacted. While
+the outcome is unknown the same request is repeated under the same key. After a
+matching receipt nothing is repeated again.
+
 ### Who owns the saved answer
 
 **The queue is the one owner, and the worker journal keeps no text.** The queue of
@@ -513,24 +531,6 @@ withdrawal uses one of these two.
 **The privacy promise is scoped to recovery surfaces.** The text is sent to the
 room as the answer, and that is its purpose. It never appears in a log line, on
 stderr, in the status or in any other recovery surface.
-
-### Never sent, dispatched, confirmed, refused
-
-The queue counts an attempt when it stages a command that is about to be sent
-(`dispatching=True`), and `rollback_command_dispatch` takes that count back when
-the attempt never left.
-
-| The stored command | What it means |
-| --- | --- |
-| `attempts = 0`, no receipt, no rejection | never sent |
-| `attempts ≥ 1`, no receipt, no rejection | dispatched, outcome unknown |
-| a matching receipt | confirmed |
-| a rejection | refused for good |
-
-**Only a matching receipt proves success.** A `conflict` proves nothing: the queue
-can raise it locally for a different intent before the Server is contacted. While
-the outcome is unknown the same request is repeated under the same key. After a
-matching receipt nothing is repeated again.
 
 ### The live retry
 
