@@ -399,12 +399,70 @@ jobs:
       - name: Sync the locked workspace
         run: uv sync --frozen --all-packages
       - name: Server, Client daemons and MCP end to end
-        run: uv run --no-sync python -m pytest -q --ignore-glob='tests/system/test_console_*.py' tests/system -p scripts.ci.pytest_outcomes --outcomes-file=results/linux-st-cross.jsonl
+        run: uv run --no-sync python -m pytest -q --ignore-glob='tests/system/test_console_*.py' --ignore-glob='tests/system/test_connection_move.py' --ignore-glob='tests/system/test_credential_server_address.py' --ignore-glob='tests/system/test_personal_*.py' --ignore-glob='tests/system/test_rejected_session_member.py' tests/system -p scripts.ci.pytest_outcomes --outcomes-file=results/linux-st-cross.jsonl
       - name: Keep outcomes
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
           name: outcomes-linux-st-cross
+          path: results/*.jsonl
+          overwrite: true
+          retention-days: 30
+          if-no-files-found: error
+
+  linux-st-cross-move:
+    name: 3 · Linux ST · 跨组件 · Move
+    needs: [lint, architecture]
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        run: python -m pip install uv==0.11.14
+      - name: Sync the locked workspace
+        run: uv sync --frozen --all-packages
+      - name: Server, Client daemons and MCP end to end
+        run: uv run --no-sync python -m pytest -q tests/system/test_connection_move.py tests/system/test_credential_server_address.py -p scripts.ci.pytest_outcomes --outcomes-file=results/linux-st-cross-move.jsonl
+      - name: Keep outcomes
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: outcomes-linux-st-cross-move
+          path: results/*.jsonl
+          overwrite: true
+          retention-days: 30
+          if-no-files-found: error
+
+  linux-st-cross-personal:
+    name: 3 · Linux ST · 跨组件 · Personal
+    needs: [lint, architecture]
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        run: python -m pip install uv==0.11.14
+      - name: Sync the locked workspace
+        run: uv sync --frozen --all-packages
+      - name: Server, Client daemons and MCP end to end
+        run: uv run --no-sync python -m pytest -q tests/system/test_personal_*.py tests/system/test_rejected_session_member.py -p scripts.ci.pytest_outcomes --outcomes-file=results/linux-st-cross-personal.jsonl
+      - name: Keep outcomes
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: outcomes-linux-st-cross-personal
           path: results/*.jsonl
           overwrite: true
           retention-days: 30
@@ -874,14 +932,14 @@ jobs:
           mkdir -p results
           uv run --no-sync python -m pytest -v -rfEs --continue-on-collection-errors -o faulthandler_timeout=300 \
             --junitxml=results/windows-st-cross.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes -p scripts.ci.windows_pytest --outcomes-file=results/windows-st-cross.jsonl \
-            --ignore-glob='tests/system/test_console_*.py' tests/system 2>&1 | tee results/windows-st-cross.log
+            --ignore-glob='tests/system/test_console_*.py' --ignore-glob='tests/system/test_connection_move.py' --ignore-glob='tests/system/test_credential_server_address.py' --ignore-glob='tests/system/test_personal_*.py' --ignore-glob='tests/system/test_rejected_session_member.py' tests/system 2>&1 | tee results/windows-st-cross.log
       - name: Run the listed exclusions (their results never fail the job)
         if: ${{ !cancelled() }}
         timeout-minutes: 5
         run: |
           set -o pipefail
           uv run --no-sync python -m scripts.ci.windows_pytest run-excluded \
-            --out results/windows-st-cross.excluded.jsonl --ignore-glob='tests/system/test_console_*.py' tests/system 2>&1 | tee results/windows-st-cross.excluded.log
+            --out results/windows-st-cross.excluded.jsonl --ignore-glob='tests/system/test_console_*.py' --ignore-glob='tests/system/test_connection_move.py' --ignore-glob='tests/system/test_credential_server_address.py' --ignore-glob='tests/system/test_personal_*.py' --ignore-glob='tests/system/test_rejected_session_member.py' tests/system 2>&1 | tee results/windows-st-cross.excluded.log
       - name: Keep logs and JUnit
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
@@ -897,6 +955,132 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: outcomes-windows-st-cross
+          path: results/*.jsonl
+          overwrite: true
+          retention-days: 30
+          if-no-files-found: error
+
+  windows-st-cross-move:
+    name: 3 · Windows ST · 跨组件 · Move
+    needs: [lint, architecture]
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        run: python -m pip install uv==0.11.14
+      - name: Sync the locked workspace
+        run: uv sync --frozen --all-packages
+      - name: Keep the tests' files on the faster drive
+        run: uv run --no-sync python -m scripts.ci.windows_pytest use-fast-drive
+      - name: Run the tests, without the listed exclusions
+        timeout-minutes: 20
+        env:
+          # A tool call or wake wait still running after 4 s logs the Server's and
+          # Client's stacks: function names and lines, never values (#640).
+          TEAMUP_TEST_SERVER_STALL_DUMP: "1"
+          # Uploaded with the logs, so a stall in a test that passes is kept too.
+          TEAMUP_TEST_STALL_DUMP_LOG: ${{ github.workspace }}/results/windows-st-cross-move.stalls.log
+        run: |
+          set -euo pipefail
+          mkdir -p results
+          uv run --no-sync python -m pytest -v -rfEs --continue-on-collection-errors -o faulthandler_timeout=300 \
+            --junitxml=results/windows-st-cross-move.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes -p scripts.ci.windows_pytest --outcomes-file=results/windows-st-cross-move.jsonl \
+            tests/system/test_connection_move.py tests/system/test_credential_server_address.py 2>&1 | tee results/windows-st-cross-move.log
+      - name: Run the listed exclusions (their results never fail the job)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        run: |
+          set -o pipefail
+          uv run --no-sync python -m scripts.ci.windows_pytest run-excluded \
+            --out results/windows-st-cross-move.excluded.jsonl tests/system/test_connection_move.py tests/system/test_credential_server_address.py 2>&1 | tee results/windows-st-cross-move.excluded.log
+      - name: Keep logs and JUnit
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-st-cross-move-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            results/*.xml
+            results/*.log
+          retention-days: 30
+          if-no-files-found: warn
+      - name: Keep outcomes
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: outcomes-windows-st-cross-move
+          path: results/*.jsonl
+          overwrite: true
+          retention-days: 30
+          if-no-files-found: error
+
+  windows-st-cross-personal:
+    name: 3 · Windows ST · 跨组件 · Personal
+    needs: [lint, architecture]
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        run: python -m pip install uv==0.11.14
+      - name: Sync the locked workspace
+        run: uv sync --frozen --all-packages
+      - name: Keep the tests' files on the faster drive
+        run: uv run --no-sync python -m scripts.ci.windows_pytest use-fast-drive
+      - name: Run the tests, without the listed exclusions
+        timeout-minutes: 20
+        env:
+          # A tool call or wake wait still running after 4 s logs the Server's and
+          # Client's stacks: function names and lines, never values (#640).
+          TEAMUP_TEST_SERVER_STALL_DUMP: "1"
+          # Uploaded with the logs, so a stall in a test that passes is kept too.
+          TEAMUP_TEST_STALL_DUMP_LOG: ${{ github.workspace }}/results/windows-st-cross-personal.stalls.log
+        run: |
+          set -euo pipefail
+          mkdir -p results
+          uv run --no-sync python -m pytest -v -rfEs --continue-on-collection-errors -o faulthandler_timeout=300 \
+            --junitxml=results/windows-st-cross-personal.xml -p no:cacheprovider -p scripts.ci.pytest_outcomes -p scripts.ci.windows_pytest --outcomes-file=results/windows-st-cross-personal.jsonl \
+            tests/system/test_personal_*.py tests/system/test_rejected_session_member.py 2>&1 | tee results/windows-st-cross-personal.log
+      - name: Run the listed exclusions (their results never fail the job)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        run: |
+          set -o pipefail
+          uv run --no-sync python -m scripts.ci.windows_pytest run-excluded \
+            --out results/windows-st-cross-personal.excluded.jsonl tests/system/test_personal_*.py tests/system/test_rejected_session_member.py 2>&1 | tee results/windows-st-cross-personal.excluded.log
+      - name: Keep logs and JUnit
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-st-cross-personal-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            results/*.xml
+            results/*.log
+          retention-days: 30
+          if-no-files-found: warn
+      - name: Keep outcomes
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: outcomes-windows-st-cross-personal
           path: results/*.jsonl
           overwrite: true
           retention-days: 30
@@ -1065,9 +1249,32 @@ jobs:
           retention-days: 30
           if-no-files-found: warn
 
+  system-test-results:
+    name: 3 · System test results
+    needs: [linux-st-cross, linux-st-cross-move, linux-st-cross-personal, windows-st-cross, windows-st-cross-move, windows-st-cross-personal]
+    # Skipped draft checks carry no verdict. On a full run, require this run's
+    # six results even if another run on the same commit passed earlier.
+    if: ${{ always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require every cross-component job in this run
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        shell: python
+        run: |
+          import json
+          import os
+
+          jobs = json.loads(os.environ["NEEDS"])
+          results = {job: value["result"] for job, value in jobs.items()}
+          print(results)
+          if len(results) != 6 or set(results.values()) != {"success"}:
+              raise SystemExit("All six cross-component jobs must pass")
+
   windows-coverage:
     name: 3 · Windows Coverage
-    needs: [linux-ut-server, linux-ut-client, linux-ut, linux-st, linux-st-console, linux-st-cross, contract, install, windows-server-members, windows-server, windows-client, windows-unit, windows-st, windows-st-console, windows-st-cross, windows-contract, windows-install]
+    needs: [linux-ut-server, linux-ut-client, linux-ut, linux-st, linux-st-console, linux-st-cross, linux-st-cross-move, linux-st-cross-personal, contract, install, windows-server-members, windows-server, windows-client, windows-unit, windows-st, windows-st-console, windows-st-cross, windows-st-cross-move, windows-st-cross-personal, windows-contract, windows-install]
     # Runs only when every upstream job finished; otherwise ends skipped, which the gate
     # treats as no verdict (docs/ci/contract.md, "Pull request Windows coverage").
     if: ${{ always() && !contains(needs.*.result, 'cancelled') && !contains(needs.*.result, 'skipped') }}
@@ -1088,7 +1295,9 @@ jobs:
         run: |
           python3 -m scripts.ci.windows_pytest coverage \
             --linux outcomes/outcomes-linux-ut-server/linux-ut-server.jsonl outcomes/outcomes-linux-ut-client/linux-ut-client.jsonl outcomes/outcomes-linux-ut/linux-ut.jsonl \
-            outcomes/outcomes-linux-st/linux-st.jsonl outcomes/outcomes-linux-st-console/linux-st-console.jsonl outcomes/outcomes-linux-st-cross/linux-st-cross.jsonl outcomes/outcomes-linux-contract/linux-contract.jsonl outcomes/outcomes-linux-install/linux-install.jsonl \
+            outcomes/outcomes-linux-st/linux-st.jsonl outcomes/outcomes-linux-st-console/linux-st-console.jsonl outcomes/outcomes-linux-st-cross/linux-st-cross.jsonl \
+            outcomes/outcomes-linux-st-cross-move/linux-st-cross-move.jsonl \
+            outcomes/outcomes-linux-st-cross-personal/linux-st-cross-personal.jsonl outcomes/outcomes-linux-contract/linux-contract.jsonl outcomes/outcomes-linux-install/linux-install.jsonl \
             --windows outcomes/outcomes-windows-server-members/windows-server-members.jsonl outcomes/outcomes-windows-server-members/windows-server-members.excluded.jsonl \
             outcomes/outcomes-windows-server/windows-server.jsonl outcomes/outcomes-windows-server/windows-server.excluded.jsonl \
             outcomes/outcomes-windows-client/windows-client.jsonl outcomes/outcomes-windows-client/windows-client.excluded.jsonl \
@@ -1096,5 +1305,7 @@ jobs:
             outcomes/outcomes-windows-st/windows-st.jsonl outcomes/outcomes-windows-st/windows-st.excluded.jsonl \
             outcomes/outcomes-windows-st-console/windows-st-console.jsonl outcomes/outcomes-windows-st-console/windows-st-console.excluded.jsonl \
             outcomes/outcomes-windows-st-cross/windows-st-cross.jsonl outcomes/outcomes-windows-st-cross/windows-st-cross.excluded.jsonl \
+            outcomes/outcomes-windows-st-cross-move/windows-st-cross-move.jsonl outcomes/outcomes-windows-st-cross-move/windows-st-cross-move.excluded.jsonl \
+            outcomes/outcomes-windows-st-cross-personal/windows-st-cross-personal.jsonl outcomes/outcomes-windows-st-cross-personal/windows-st-cross-personal.excluded.jsonl \
             outcomes/outcomes-windows-contract/windows-contract.jsonl outcomes/outcomes-windows-contract/windows-contract.excluded.jsonl \
             outcomes/outcomes-windows-install/windows-install.jsonl outcomes/outcomes-windows-install/windows-install.excluded.jsonl

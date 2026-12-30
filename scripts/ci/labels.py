@@ -62,6 +62,11 @@ GATE_LABELS = {
     "3 · Windows Contract": "gate/windows-contract-failed",
     "3 · Windows Install": "gate/windows-install-failed",
     "3 · Windows JavaScript": "gate/windows-javascript-failed",
+    "3 · Linux ST · 跨组件 · Move": "gate/linux-st-cross-move-failed",
+    "3 · Linux ST · 跨组件 · Personal": "gate/linux-st-cross-personal-failed",
+    "3 · Windows ST · 跨组件 · Move": "gate/windows-st-cross-move-failed",
+    "3 · Windows ST · 跨组件 · Personal": "gate/windows-st-cross-personal-failed",
+    "3 · System test results": "gate/system-test-results-failed",
     "3 · Windows Coverage": "gate/windows-coverage-failed",
 }
 REVIEW_LABEL = "gate/ai-review-failed"
