@@ -2294,6 +2294,21 @@
         "summary": "Events"
       }
     },
+    "/v1/health": {
+      "get": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Server Health"
+      }
+    },
     "/v1/inbox": {
       "get": {
         "parameters": [
