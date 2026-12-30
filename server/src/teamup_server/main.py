@@ -461,7 +461,8 @@ def main() -> None:
                     marker = args.path / FIRST_SETUP_MARKER
                     if marker.exists():
                         parser.error("private_path_marker")
-                    marker.touch(exist_ok=False)
+                    # Private at creation, whatever the system's default permissions are.
+                    marker.touch(exist_ok=False, mode=0o600)
             else:
                 verify_private_tree(args.path)
         except PrivatePathError as exc:
