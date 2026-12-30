@@ -99,7 +99,14 @@ class World:
         response = self.provision(label, account=account, **origin(kind))
         assert response.status_code == 200, f"no member can be created with a kind: {response.text}"
         assert response.json()["origin"] == kind
+        assert isinstance(response.json()["cutoff_message_id"], int)
         return response.json()["member_id"]
+
+    def point(self, label, **fields):
+        """The stored point of a member with a kind, as the owner reads it."""
+        response = self.provision(label, **fields)
+        assert response.status_code == 200, f"the record cannot be read: {response.text}"
+        return response.json()["cutoff_message_id"]
 
     def kind(self, label, *, account="alice", **fields):
         response = self.provision(label, account=account, **fields)
@@ -241,7 +248,7 @@ def test_a_member_from_a_static_key_stays_unknown(world):
     """No account owns it, so no account session can give it a kind."""
     enrolled = world.post("/v1/members", STATIC_KEY, world.body("static"))
     assert enrolled.status_code == 200, enrolled.text
-    assert enrolled.json().get("origin", "unknown") == "unknown"
+    assert not enrolled.json().keys() & RECORD_FIELDS
     member = enrolled.json()["member_id"]
     for account in world.account:
         error(world.record(member, "normal", account=account), 404, "not_found")
@@ -256,6 +263,7 @@ def test_the_same_kind_and_token_give_the_same_profile(world, kind):
     fields = origin(kind)
     first = world.provision("session", **fields)
     assert first.status_code == 200, first.text
+    # Messages came after the kind, so a point that was written again would be another one.
     path = world.room("session")
     world.send(path, "session")
     again = world.provision("session", **fields | {"name": "Another name"})
@@ -298,14 +306,24 @@ def test_an_older_client_reconnects_as_today(world):
     again = world.post("/v1/members", world.account["alice"], world.body("session"))
     assert first.status_code == again.status_code == 200
     assert first.json() == again.json()
-    assert first.json().keys() >= {"member_id", "role_description", "name", "description", "owner_username"}
+    assert first.json().keys() == {"member_id", "role_description", "name", "description", "owner_username"}
 
 
 @pytest.mark.parametrize("kind", KINDS)
 def test_an_older_client_leaves_a_kind_that_is_set(world, kind):
     member = world.create("session", kind)
-    assert world.enroll("session") == member
+    again = world.post("/v1/members", world.account["alice"], world.body("session"))
+    assert again.status_code == 200, again.text
+    assert again.json()["member_id"] == member
+    assert not again.json().keys() & RECORD_FIELDS
     assert world.kind("session") == kind
+
+
+def test_a_retired_session_gets_no_new_member(world):
+    world.create("session", "normal")
+    assert world.post("/v1/members/me/retire", secret("session")).status_code == 200
+    for fields in ({}, origin("normal")):
+        error(world.provision("session", **fields), 409, "member_retired")
 
 
 @pytest.mark.parametrize("how", ["force", "release"])
@@ -339,6 +357,7 @@ def test_the_one_time_call_records_an_unknown_member(world, kind):
     member = world.enroll("session")
     before = world.get("/v1/members/me", secret("session"))
     answer = world.recorded(member, kind)
+    assert world.point("session") == answer["cutoff_message_id"]
     assert datetime.fromisoformat(answer["recorded_at"]) == world.now[0]
     assert world.kind("session") == kind
     assert world.get("/v1/members/me", secret("session")) == before
@@ -424,7 +443,9 @@ def test_of_two_calls_at_once_one_wins(world):
     {"origin": "normal", "requester_member_id": str(uuid4())},
     {"origin": "unknown"},
     {"origin": "launched"},
-], ids=["worker without requester", "worker with empty requester", "normal with requester", "unknown", "launched"])
+    {"requester_member_id": str(uuid4())},
+], ids=["worker without requester", "worker with empty requester", "normal with requester", "unknown", "launched",
+        "requester without a kind"])
 def test_a_malformed_kind_is_refused(world, fields):
     member = world.enroll("session")
     error(world.provision("new", **fields), 422, "invalid_request")
@@ -438,26 +459,46 @@ def test_a_malformed_kind_is_refused(world, fields):
 def test_a_list_records_the_valid_members_and_answers_for_each(world):
     normal, worker, retired = (world.enroll(label) for label in ("normal", "worker", "retired"))
     known = world.create("known", "worker")
-    foreign = world.enroll("foreign", account="bob")
+    foreign, incomplete = world.enroll("foreign", account="bob"), world.enroll("incomplete")
     absent = str(uuid4())
     assert world.post("/v1/members/me/retire", secret("retired")).status_code == 200
     entries = [{"member_id": member, **origin(kind)} for member, kind in (
         (foreign, "normal"), (normal, "normal"), (retired, "normal"), (absent, "normal"),
         (known, "normal"), (worker, "worker"),
     )]
+    entries.insert(2, {"member_id": incomplete, "origin": "worker"})
     response = world.post(f"{MEMBERS}/origin", world.account["alice"], {"members": entries})
     assert response.status_code == 200, response.text
     results = {row["member_id"]: row for row in response.json()["results"]}
     assert len(response.json()["results"]) == len(entries)
-    assert {member: row["status"] for member, row in results.items()} == {
-        foreign: "refused", normal: "recorded", retired: "refused", absent: "refused",
-        known: "refused", worker: "recorded",
-    }
     # As on the single route, a foreign member looks like none at all.
-    assert ({k: v for k, v in results[foreign].items() if k != "member_id"}
-            == {k: v for k, v in results[absent].items() if k != "member_id"})
+    assert {member: (row["status"], row.get("code")) for member, row in results.items()} == {
+        normal: ("recorded", None), worker: ("recorded", None),
+        foreign: ("refused", "not_found"), absent: ("refused", "not_found"),
+        retired: ("refused", "member_retired"), known: ("refused", "conflict"),
+        incomplete: ("refused", "invalid_request"),
+    }
+    assert world.kind("incomplete") == "unknown"
     assert [world.kind(label) for label in ("normal", "worker", "known")] == ["normal", "worker", "worker"]
     assert world.kind("foreign", account="bob") == "unknown"
+
+
+@pytest.mark.parametrize("frame", ["no list", "not a list", "empty", "too long", "twice"])
+def test_a_list_with_a_wrong_frame_writes_nothing(world, frame):
+    member = world.enroll("session")
+    entry = {"member_id": member, "origin": "normal"}
+    others = [{"member_id": str(uuid4()), "origin": "normal"} for _ in range(100)]
+    body = {
+        "no list": {}, "not a list": {"members": entry}, "empty": {"members": []},
+        "too long": {"members": [entry, *others]}, "twice": {"members": [entry, *others[:2], entry]},
+    }[frame]
+    error(world.post(f"{MEMBERS}/origin", world.account["alice"], body), 422, "invalid_request")
+    assert world.kind("session") == "unknown"
+    # A hundred are allowed.
+    allowed = world.post(f"{MEMBERS}/origin", world.account["alice"], {"members": [entry, *others[:99]]})
+    assert allowed.status_code == 200, allowed.text
+    assert [row["status"] for row in allowed.json()["results"]].count("recorded") == 1
+    assert world.kind("session") == "normal"
 
 
 # The point from which a kind counts
@@ -483,6 +524,23 @@ def test_the_point_is_the_last_message_id_of_the_whole_server(world):
                          {"client_message_id": "private", "text": "Private"})
     assert private.status_code == 200, private.text
     assert world.recorded(sender)["cutoff_message_id"] == private.json()["message_id"] > last
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_the_point_of_a_created_member_stays_where_it_was(world, kind):
+    world.enroll("sender")
+    path = world.room("sender")
+    last = world.send(path, "sender")
+    member = world.create("session", kind)
+    assert world.point("session") == last
+    world.send(path, "sender")
+    error(world.record(member, kind), 409, "conflict")
+    replacement = {"harness_instance_id": "second machine", "session_key": "replacement",
+                   "member_token": secret("replacement")}
+    taken = world.post(f"{MEMBERS}/{member}/bind", world.account["alice"], replacement | {"force": True})
+    assert taken.status_code == 200, taken.text
+    assert world.point("session", **replacement) == last
+    assert world.point("session", **replacement, **origin(kind)) == last
 
 
 def test_expired_messages_do_not_lower_the_point(world):
@@ -570,13 +628,14 @@ def test_the_record_survives_an_older_server(world):
     between = enroll_as_an_older_server(world.db, normal, "between")
     with serve(world.db) as later:
         later.account["alice"] = later.login("alice")
-        assert later.kind("session") == "normal"
+        assert (later.kind("session"), later.point("session")) == ("normal", 0)
         assert later.kind("between") == "unknown"
         later.recorded(between)
 
 
 def test_a_restore_brings_back_the_record_of_the_backup(world, tmp_path):
     world.create("normal", "normal")
+    point = world.point("normal")
     unknown = world.enroll("unknown")
     path = world.room("normal")
     last = world.send(path, "normal")
@@ -588,7 +647,7 @@ def test_a_restore_brings_back_the_record_of_the_backup(world, tmp_path):
     world.enroll("late")
     with serve(backup) as restored:
         restored.account["alice"] = restored.login("alice")
-        assert restored.kind("normal") == "normal"
+        assert (restored.kind("normal"), restored.point("normal")) == ("normal", point)
         assert restored.kind("unknown") == "unknown"
         error(restored.provision("unknown", **origin("normal")), 409, "conflict")
         # The counter came back with the record.
