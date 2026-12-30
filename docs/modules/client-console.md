@@ -327,6 +327,55 @@ After an account-based console signs in, TeamUp enables automatic wake for appro
 
 The Client publishes `GET /api/wake-settings` and `POST /api/wake-settings` on the Local Client Console. The read reports `{"state":"ready","enabled":true}` or the current false value. The write accepts `{"enabled":false}` or true and returns the saved value. Both require the launch credential and an active account-based console, and writes also require the exact loopback Origin. A legacy workspace reports `{"state":"unavailable"}` for this control. The Client owns the setting and stores it alongside local wake policies. Desktop forwards only the named routes through its existing bridge.
 
+### Owner release of interrupted Codex mentions (#951)
+
+The local browser, macOS and Windows with WSL expose these four operations.
+Native Windows refuses all four and shows diagnostics without a setting or
+release button. A live Workspace session card can include `wake_delivery`
+with only the [reason and action](mcp-client-v1.md#wake-delivery-progress-402).
+No Agent, MCP, Driver or owner IPC operation can release a chat.
+
+Require the launch credential, a live signed-in owner
+and the normal account checks. Writes require the exact loopback Origin
+and JSON. Both session routes require exactly `?session=ID&expected_member=UUID`.
+Verify the approved session's member and owner before and after reading
+and before mutation. Refuse a changed member with 409 `member_identity_changed`.
+Reject malformed requests with 400 `invalid_request`, bad credentials with
+401 `unauthorized`, and wrong origin with 403 `forbidden`. Normal sign-in and offline refusals apply.
+While the setting is off, `release-review` and `release-chat` answer 403 `{"state":"forbidden"}`. The two setting routes work either way.
+The session's recorded owner must equal the signed-in account. A different owner or no recorded owner is refused with 403 `{"state":"forbidden"}`.
+On a Console without a signed-in account, the setting routes answer exactly as `/api/wake-settings` does there, and both session routes answer 403 `{"state":"forbidden"}`.
+Never cache a review.
+
+On both session routes, a queue check that returns `unknown`, including
+when it reaches its own five-second limit, is a decision to block. Return
+409 `{"state":"blocked","eligible":false,"queue":"unknown"}` for review
+and 409 `{"state":"blocked","released":false}` for release. Return
+503 `{"state":"unavailable"}` only when the Console cannot obtain a decision,
+for example when the overall request times out.
+
+- `GET /api/codex-owner-release` takes no parameters and returns
+  `{"state":"ready","enabled":false}` or the saved true value.
+  `POST /api/codex-owner-release` accepts exactly `{"enabled":true}` or false
+  and returns the saved setting in the same shape. Store it in the local
+  profile's notice database per signed-in owner, off by default.
+- `POST /api/sessions/release-review` takes `{}`. It changes no delivery,
+  receipt or queue state. Success returns
+  `{"state":"ready","eligible":true,"queue":"empty","mentions":[{"event_id":"41","room_id":"UUID","message_id":"32","handled":false}],"token":"…"}`.
+  A fresh review replaces the previous single-use token for that thread.
+  A token is valid only for the session, member and thread it was issued for. With any other session, the release is refused as a stale confirmation.
+  The token is 64 lowercase hexadecimal characters and expires after 120 seconds.
+  Refusal returns 409 `{"state":"blocked","eligible":false}`, with an additional
+  `queue` of `pending` or `unknown` when the queue check prevents release.
+- `POST /api/sessions/release-chat` takes exactly
+  `{"token":"…","no_turn_running":true,"responsibility":true}`.
+  Responsibility may be false only if all listed mentions were handled.
+  Apply the [owner confirmation and completion rules](harness-delivery.md#codex-submission-and-turn-correlation).
+  Success returns `{"state":"ready","released":true}`. A stale or reused
+  confirmation, failed completion or unsafe release returns
+  409 `{"state":"blocked","released":false}`. On any uncertain outcome,
+  refresh the review before retrying. Confirmed completions stand.
+
 ### Silent account renewal on macOS
 
 An active signed-in macOS Workspace with a verified Server transport uses its existing online account checks to renew the session through the [account login contract](account-login-v1.md#silent-workspace-renewal-275). The Client coalesces renewal attempts and checks at most once per minute after a successful attempt or a 404 from a Server that lacks the renewal route. After a Server rollback removes the route, a live account check still keeps the Workspace online until the existing deadline. A transport failure follows the existing reconnect flow, which can retry before expiry. At or after expiry the Workspace follows its existing sign-in and offline-view rules. Restart follows the existing sign-in flow, including Remember Me when configured. Member traffic and cached offline views do not trigger renewal.
