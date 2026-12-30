@@ -39,6 +39,7 @@ from test_loop import (
     wait_for_start,
 )
 from test_member_origin_approval import (
+    ENROLL,
     PROVISION,
     Desk,
     configure,
@@ -317,8 +318,8 @@ def test_a_static_binding_gives_no_mark(desk):  # noqa: F811
                 assert marks(desk, f"{name} {place}") == [False], name
 
 
-def test_a_static_binding_on_a_normal_member_gives_no_mark(desk):  # noqa: F811
-    """A second configuration takes over the token. The Server refuses the pin, so only the Client knows."""
+def static_on_a_normal_member(desk):  # noqa: F811
+    """A second configuration takes over the token of a chat. The Server refuses to pin it."""
     with desk.client():
         chat = Chat(desk)
         chat.say("room", "own", CALL)
@@ -328,6 +329,45 @@ def test_a_static_binding_on_a_normal_member_gives_no_mark(desk):  # noqa: F811
     static = {"harness_instance_id": "ordinary", "session_key": chat.session, "member_token": token,
               "binding_key": secrets.token_urlsafe(32)}
     configure(desk.dev, installs=[], bindings=[static])
+    desk.relay.posts.clear()
+    return chat
+
+
+def pinned_as(desk, chat):  # noqa: F811
+    account = json.loads(desk.dev.config_path.read_text())["account_token"]
+    listed = httpx.get(f"http://127.0.0.1:{desk.server_port}{PROVISION}?include_origin=true",
+                       headers={"Authorization": f"Bearer {account}"}, timeout=30, trust_env=False).json()["members"]
+    row, = (row for row in listed if row["member_id"] == chat.member)
+    return row["binding_pinned"], row["origin"]
+
+
+def test_the_real_older_client_goes_on_with_a_static_binding_on_a_normal_member(desk, release):  # noqa: F811
+    """It works today, so an upgrade of the Server must not stop it."""
+    chat = static_on_a_normal_member(desk)
+    for start in (1, 2):  # And again after a restart.
+        written = desk.dev.log.stat().st_size
+        with older_client(desk, release):
+            for place in ("room", "dm"):
+                chat.say(place, f"older {place} {start}")
+                assert marks(desk, f"older {place} {start}") == [False]
+                chat.arrived_once(place, f"older {place} {start}")
+            assert chat.ask("binding_status")["state"] == "bound"
+            assert chat.ask("register", name="Careful Reader", description="Reads.")["member_id"] == chat.member
+            chat.meet_the_server()
+        # It asked for the pin once, on its own, and never tried to bind.
+        assert [path for path, body in desk.relay.posts if body.get("binding_pinned")] == [ENROLL]
+        assert not [path for path, _ in desk.relay.posts if path.endswith("/bind")]
+        log = desk.dev.log.read_bytes()[written:].decode(errors="replace")
+        assert log.count("works with a member of another account") == 1
+        assert pinned_as(desk, chat) == (False, "normal")
+        desk.relay.posts.clear()
+
+
+@pytest.mark.parametrize("code", ["conflict", "normal_member_pinned"])
+def test_a_static_binding_on_a_normal_member_gives_no_mark(desk, code):  # noqa: F811
+    """Only the Client knows that several chats can share it. Both refusals mean that there is no pin."""
+    chat = static_on_a_normal_member(desk)
+    desk.relay.answers["POST", ENROLL] = desk.relay.answers["POST", PROVISION] = (409, code)
     with desk.client():
         chat.meet_the_server()
 
@@ -340,6 +380,7 @@ def test_a_static_binding_on_a_normal_member_gives_no_mark(desk):  # noqa: F811
         for place in ("room", "dm"):
             assert marks(desk, f"static {place}") == [False]
             chat.arrived_once(place, f"static {place}")
+        assert pinned_as(desk, chat) == (False, "normal")
 
 
 @PLACES

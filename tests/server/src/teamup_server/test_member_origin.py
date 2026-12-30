@@ -732,13 +732,17 @@ def seen_by_the_owner(world):
     return world.get(WITH_KIND, world.account["alice"]), world.get("/v1/members/me", secret("session"))
 
 
-@pytest.mark.parametrize("path", ["/v1/members", MEMBERS])
-def test_enrolling_again_cannot_pin_a_normal_member(world, path):
-    """An enrollment sets the pin of a member that exists, so it is a way in too."""
+@pytest.mark.parametrize("path,code", [("/v1/members", "conflict"), (MEMBERS, "normal_member_pinned")])
+def test_enrolling_again_cannot_pin_a_normal_member(world, path, code):
+    """An enrollment sets the pin of a member that exists, so it is a way in too.
+
+    A released Client does this by itself for a static binding. It goes on after ``conflict``,
+    and any other code would stop every call of that binding.
+    """
     member = world.create("session", "normal")
     before = seen_by_the_owner(world)
     changed = world.body("session", binding_pinned=True) | {"description": "Shared by every chat."}
-    error(world.post(path, world.account["alice"], changed), 409, "normal_member_pinned")
+    error(world.post(path, world.account["alice"], changed), 409, code)
     # Not the pin, not the kind, not the profile.
     assert seen_by_the_owner(world) == before
     assert pinned_and_kind(world, member) == (False, "normal")
