@@ -19,7 +19,7 @@ import time
 from contextlib import closing, contextmanager
 
 import pytest
-from teamup_client.ipc import call
+from teamup_client.ipc import ClientError, call
 from test_loop import (
     available_port,
     client_is_ready,
@@ -589,33 +589,111 @@ def give_up(lab, relay, task):  # noqa: F811
     assert notices(lab, task) == [] and relay.notices == 0
 
 
-def test_a_notice_refused_for_good_is_given_up_after_five_tries(lab, relay):  # noqa: F811
-    with unsent(lab, relay) as (task, _):
-        relay.refuse_once = MEMBERSHIP  # The queue keeps that; everything else works.
-        give_up(lab, relay, task)
+def test_a_notice_whose_membership_read_is_refused_once_is_delivered_afterwards(lab, relay):  # noqa: F811
+    """A single refused membership read is temporary under #1001, not final: nothing is given
+    up, and once the read works the notice is delivered once, without a reconnect."""
+    with unsent(lab, relay) as (task, key):
+        relay.refuse_once = MEMBERSHIP  # the queue keeps that read; everything else works
+        relay.up()
+        wait_until(lambda: notices(lab, task) == [key] or given_up(lab, task), 60)
+        assert given_up(lab, task) == [], "a temporary refusal was counted as final"
+        assert notices(lab, task) == [key] and relay.notices == 1
+        assert sent(lab, task)[key]["mention_member_id"] == lab.leader
+        if relay.listener is None:
+            relay.up()  # the queue's room read let the relay go; the next question needs it back
         assert_next_answer(lab, task)
-        assert notices(lab, task) == [] and relay.notices == 0
+        assert notices(lab, task) == [key]
         assert_nothing_ran_again(lab, "after", {lab.root / "dsh": 4})
 
 
-def test_a_notice_left_in_the_queue_holds_up_answers_until_the_client_connects_again(lab, relay):  # noqa: F811
-    """A known limit of the queue, and the contract says so. A repair of the queue changes this test."""
+def test_a_notice_whose_capability_read_fails_more_than_five_times_is_not_given_up(lab, relay):  # noqa: F811
+    """The decisive case of #1001 for the queue: the supervisor's checks work and only the
+    queue's capability read fails, more than five times. An outage never counts toward the
+    old limit; when the read works again the notice is delivered once, without a reconnect,
+    and the next answer is accepted."""
     with unsent(lab, relay) as (task, key):
-        relay.drop = CAPABILITIES
-        give_up(lab, relay, task)
+        relay.drop = CAPABILITIES  # the checks work again, but not yet the queue's own read
+        relay.up()
+        # Each failed capability read leaves one retry line on stderr; the relay sees none of them.
+        def failed_reads():
+            return sum(1 for row in said(lab, "after") if row[0] == "interrupted_retry" and row[1] == task["task_number"])
+
+        wait_until(lambda: failed_reads() >= 6 or given_up(lab, task), 90)
+        assert given_up(lab, task) == [], "an outage was counted toward the limit"
+        assert failed_reads() >= 6
         relay.drop = None
-        refused = ask(lab, task, "refused")
-        wait_until(lambda: marks(lab, task)[refused] in ("sent", "blocked"))
-        assert ("reply_blocked", task["task_number"], "command_pending") in said(lab, "after")
-        assert f"wake-{refused}" not in sent(lab, task) and notices(lab, task) == []
-        ran = turns(lab.root / "dsh")
-        relay.end_streams()
-        wait_until(lambda: notices(lab, task) == [key], 30)
-        assert sent(lab, task)[key]["mention_member_id"] == lab.leader
-        assert_next_answer(lab, task)
+        if relay.listener is None:
+            relay.up()
+        wait_until(lambda: notices(lab, task) == [key] or given_up(lab, task), 60)
+        assert given_up(lab, task) == []
         assert notices(lab, task) == [key] and relay.notices == 1
-        assert f"wake-{refused}" not in sent(lab, task)
-        assert_nothing_ran_again(lab, "after", {lab.root / "dsh": ran + 1})
+        assert sent(lab, task)[key]["mention_member_id"] == lab.leader
+        if relay.listener is None:
+            relay.up()  # the queue's room read let the relay go; the next question needs it back
+        assert_next_answer(lab, task)
+        assert notices(lab, task) == [key]
+        assert_nothing_ran_again(lab, "after", {lab.root / "dsh": 4})
+
+
+@contextmanager
+def plain_client(lab, name):  # noqa: F811
+    """The owner's Client without the worker option: it serves the lead's calls and starts
+    no worker, so a queued notice stays where it is."""
+    log = lab.root / f"{name}.log"
+    with log.open("wb") as output:
+        child = subprocess.Popen(
+            [sys.executable, "-m", "teamup_client.main", "serve", "--config", lab.dev.config_path],
+            env=minimal_env({"PYTHONPATH": CLIENT_PYTHONPATH}, home=lab.dev.config_path.parent),
+            start_new_session=True, stdout=output, stderr=output,
+        )
+        def answers():
+            try:
+                return lab.call("get_board") is not None
+            except ClientError:  # the killed Client's stale socket, or not up yet
+                return False
+
+        try:
+            wait_until(answers)
+            yield child
+        finally:
+            if child.poll() is None:
+                child.terminate()
+                try:
+                    child.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait(timeout=5)
+
+
+def test_a_notice_refused_for_good_by_a_lost_scope_is_given_up_once(lab, relay):  # noqa: F811
+    """A real final block: the worker's member is removed from the room while its notice is
+    unsent. Then the notice is given up: one redacted line on stderr, no further try, nothing
+    in the room, and the task is settled."""
+    dsh = lab.root / "dsh"
+    with client(lab, "before") as proc:
+        task = answered(lab, dsh, "dsh")
+        key = f"wake-{interrupted_answer(lab, dsh, task, 'one', proc)}"
+    worker = launched(lab, task)["member"]
+    with closing(sqlite3.connect(lab.db)) as db:  # the Server's own record of the membership
+        (membership_id,) = db.execute(
+            "SELECT membership_id FROM room_members WHERE room_id=? AND member_id=?", (task["room_id"], worker)
+        ).fetchone()
+    # The lead removes the worker while the relay still stands: the scope is truly lost. A
+    # plain owner Client serves the lead's calls; it has no supervisor, so nothing is sent yet.
+    with plain_client(lab, "lead"):
+        lab.call("remove_room_member", member_id=worker, membership_id=membership_id)
+    # The relay stays up: with the member gone the queue never reaches the room read that
+    # would make it let go, and the Client meets the final block on its next try.
+    with client(lab, "after", impatient=True):  # its second check settles the turn
+        wait_until(lambda: given_up(lab, task), 60)
+        tries_before = tries(relay, task)
+        time.sleep(3)
+        assert len(given_up(lab, task)) == 1, "a final block is reported in one line"
+        assert tries(relay, task) == tries_before, "the Client went on after the final block"
+        assert notices(lab, task) == [] and relay.notices == 0
+        assert_redacted(lab, "after")
+        assert "running" not in marks(lab, task).values()
+        assert sent(lab, task).get(key) is None
 
 
 def test_a_full_outage_does_not_use_up_a_try(lab, relay):  # noqa: F811
