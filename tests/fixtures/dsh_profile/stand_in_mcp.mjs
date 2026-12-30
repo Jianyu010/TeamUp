@@ -38,8 +38,13 @@ const record = (event, extra = {}) => appendFileSync(
 const environment = Object.fromEntries(Object.entries(process.env).filter(([name]) => /^(?:TEAMUP|DSH)_/.test(name)));
 record('start', { argv: process.argv.slice(3), environment });
 
+// A process that the plugin failed to stop ends with the test run, which could not end otherwise.
+setInterval(() => { if (!existsSync(directory)) process.exit(); }, 500).unref();
+
 if (behaviour.child) {
-  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  const child = spawn(process.execPath, [
+    '-e', 'setInterval(() => { if (!fs.existsSync(process.argv[1])) process.exit(); }, 500)', directory,
+  ], { stdio: 'ignore' });
   record('child', { child: child.pid });
 }
 if (behaviour.stubborn) {

@@ -14,6 +14,7 @@
 // Install it with install.mjs. As a program it answers one JSON request per line on stdin.
 
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -33,6 +34,8 @@ import ToolRuntime from '@deepseek-ai/dsh-tools';
 
 const PROFILE = dirname(fileURLToPath(import.meta.url));
 const TEAMUP_TOOL = /(?:^|__)(teamup(?:_[a-z0-9]+)+)$/;
+
+const installGuard = ToolRuntime.prototype.guard;
 
 /** The public name of a tool in a shared entry, as DSH's own MCP bridge builds it. */
 export const sharedName = (tool, server = 'teamup') => `mcp__${server}__${tool}`;
@@ -56,18 +59,37 @@ export async function openHost({ sessions, patch, plugin = {}, shared = {}, trac
   const logs = [];
   ctx.logger.exporter({ export: ({ type, name, args }) => logs.push(`${type} ${name}: ${args.map(line).join(' ')}`) });
   const guards = [];
-  class Tools extends ToolRuntime {
-    guard(check) {
+  // One DSH runs at a time in this process, so the last one opened decides.
+  Object.defineProperty(ToolRuntime.prototype, 'guard', {
+    configurable: true,
+    value: guard === 'missing' ? undefined : function install(check) {
       if (guard === 'throws') throw new Error('this guard does not install');
       guards.push(check);
-      return super.guard(check);
-    }
+      return installGuard.call(this, check);
+    },
+  });
+
+  // DSH's base profile: the tool runtime is a row of the loader, and `pluginPackages` finds the
+  // package behind a row, which is how DSH itself learns the version of one.
+  mkdirSync(join(PROFILE, 'runs'), { recursive: true });
+  const run = mkdtempSync(join(PROFILE, 'runs', 'host-'));
+  const file = join(run, 'cordis.yml');
+  ctx.provide('pluginPackages', {
+    packageOf(specifier, parentURL) {
+      for (const path of createRequire(parentURL).resolve.paths(specifier)) {
+        const manifest = join(path, specifier, 'package.json');
+        if (existsSync(manifest)) return JSON.parse(readFileSync(manifest, 'utf8'));
+      }
+      return undefined;
+    },
+  });
+  await ctx.plugin(Loader, { baseUrl: pathToFileURL(file).href });
+  for (const service of [LlmRuntime, SessionStore, MemorySessionDataService, SessionProjectionRegistry, SystemPrompt]) {
+    await ctx.plugin(service, {});
   }
-  if (guard === 'missing') Object.defineProperty(Tools.prototype, 'guard', { value: undefined });
-  for (const service of [
-    LlmRuntime, SessionStore, MemorySessionDataService, SessionProjectionRegistry, SystemPrompt,
-    Tools, NativeToolRegistry, AgentRegistry, AgentLoop,
-  ]) await ctx.plugin(service, {});
+  await ctx.loader.create({ name: '@deepseek-ai/dsh-tools', config: {} });
+  await ctx.loader.await();
+  for (const service of [NativeToolRegistry, AgentRegistry, AgentLoop]) await ctx.plugin(service, {});
 
   const open = new Map();
   const names = new Map();
@@ -153,9 +175,6 @@ export async function openHost({ sessions, patch, plugin = {}, shared = {}, trac
 
   // The profile file: the shared entries first, then the plugin through its bundle's own patch and
   // the row settings a user writes.
-  mkdirSync(join(PROFILE, 'runs'), { recursive: true });
-  const run = mkdtempSync(join(PROFILE, 'runs', 'host-'));
-  const file = join(run, 'cordis.yml');
   writeFileSync(file, JSON.stringify(Object.entries(shared).map(([serverName, config]) => ({
     id: `shared-${serverName}`,
     name: '@deepseek-ai/dsh-mcp-client',
@@ -165,7 +184,6 @@ export async function openHost({ sessions, patch, plugin = {}, shared = {}, trac
     ...parseEntryYaml(patch),
     ...(Object.keys(plugin).length ? [{ id: 'teamup-dsh-wake', config: plugin }] : []),
   ];
-  await ctx.plugin(Loader, { baseUrl: pathToFileURL(file).href });
   const mount = async () => {
     await ctx.loader.create({ name: '@deepseek-ai/cordis-plugin-include', config: { path: file, patches } });
     await ctx.loader.await();

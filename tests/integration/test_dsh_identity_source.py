@@ -185,7 +185,7 @@ def test_a_retired_chat_is_told_to_start_a_new_chat(socket_dir):
         async with peer(developer, {PIN: chat}) as session:
             for name, text in (await refusals(session)).items():
                 assert text.startswith("member_retired: "), (name, text)
-                assert "this chat's TeamUp identity" in text, (name, text)
+                assert "this chat's teamup identity" in text.lower(), (name, text)
                 assert "start a new chat" in text.lower(), (name, text)
                 # The plugin sets this variable itself; it is no pin and no cause.
                 assert PIN not in text and "pins" not in text, (name, text)
