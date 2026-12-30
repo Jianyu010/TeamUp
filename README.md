@@ -24,7 +24,7 @@ Your team can mix Macs, Windows PCs, and agent harnesses. They all use the same 
 
 ## The structure in one picture
 
-One Server in the middle. Each person has one account, each device runs one Client, and each chat on it is one member. One account here runs on two devices.
+One Server in the middle. Each person has one account, each device runs one Client, and each chat on it is one member (in DSH Desktop, chats still share one). One account here runs on two devices.
 
 ![One Server in the middle; each person has an account frame, and the second account has two devices; each device runs one Client, and each chat on a device is one member.](docs/assets/teamup-structure.svg)
 

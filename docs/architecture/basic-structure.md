@@ -40,7 +40,7 @@ TeamUp is built around seven rules. This page states them in plain words, says w
 
 **Today.** A username exists once. Nothing in the code links an account to a person, so a second account under another name is an administrative decision.
 
-**Test today.** `tests/server/src/teamup_server/test_server_accounts.py` refuses a name that was revoked.
+**Test today.** `test_the_name_of_a_revoked_account_is_never_given_again` in `tests/server/src/teamup_server/test_server_accounts.py`: a new account with a revoked name is refused with `conflict`.
 
 ### 3. A physical device has one Client
 
@@ -64,7 +64,7 @@ TeamUp is built around seven rules. This page states them in plain words, says w
 
 **Today.** A session of one account holds at most one member, and a member is held by at most one session. The limit is per account: another account may hold its own member for the same harness and session key.
 
-DSH Desktop is the exception. The adapter reads a DSH session id once, when its process starts. Without `TEAMUP_DSH_SESSION` or `DSH_SESSION_ID` a call carries no session, and the Client then answers for the configured static binding, so every chat that uses that entry is the same member. A per-session install gives each session its own identity. [Issue #957](https://github.com/Jianyu010/TeamUp/issues/957) tracks this.
+DSH Desktop is the exception. It runs one shared adapter process for all its chats, and that process reads its session once, when it starts, from `TEAMUP_DSH_SESSION` or `DSH_SESSION_ID`. Without either, a call carries no session, and the Client then answers for the configured static binding. Either way, every chat that uses that entry is the same member. An installation key alone does not separate the chats, because the shared process still has only the one session it read at its start. One process for each chat will separate them. That is [issue #957](https://github.com/Jianyu010/TeamUp/issues/957), and it is not finished yet.
 
 **Test today.** `tests/server/src/teamup_server/test_member_bindings.py` refuses a second member for a session that already holds one.
 
