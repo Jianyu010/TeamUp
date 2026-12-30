@@ -2121,7 +2121,7 @@ class PagedGitHub(FakeGitHub):
         pull: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(pull)
-        self.pages = pages
+        self.pages_of_runs = pages  # not `pages`: that name is the real GitHub method under test
         self.unreadable_from = unreadable_from
         self.check_reads: list[int] = []
         self.runs = [run for page in pages for run in page]
@@ -2137,7 +2137,7 @@ class PagedGitHub(FakeGitHub):
         self.check_reads.append(page)
         if self.unreadable_from is not None and page >= self.unreadable_from:
             raise urllib.error.HTTPError(path, 500, "boom", Message(), None)
-        return {"check_runs": self.pages[page - 1] if page <= len(self.pages) else []}
+        return {"check_runs": self.pages_of_runs[page - 1] if page <= len(self.pages_of_runs) else []}
 
 
 def test_check_runs_read_every_page() -> None:
@@ -2203,8 +2203,11 @@ def test_a_newer_failure_on_a_later_page_is_not_hidden_by_an_older_success() -> 
     gh.workflow_run_list = [
         {"id": 9, "check_suite_id": 5, "path": ".github/workflows/pr.yml", "event": "pull_request"}
     ]
-    assert _state(gh) != "success"
-    assert "`check` concluded failure" in _reason(gh)
+    auto(gh, 7, REQUIRED, "run")
+    # The gate posts no success over the failure that is already there; the failure is the
+    # gate's own reading of every page.
+    assert all(state != "success" for _, state, _ in gh.posted)
+    assert "`check` concluded failure" in tier1_problems(gh.check_runs(SHA), REQUIRED)
 
 
 def test_an_unreadable_second_page_keeps_the_gate_pending_and_ready_in_place() -> None:
@@ -2246,5 +2249,8 @@ def test_a_failed_second_group_on_a_later_page_is_not_hidden_by_a_passed_first_g
         {"id": 9, "check_suite_id": 5, "path": ".github/workflows/pr.yml", "event": "pull_request"},
         {"id": 10, "check_suite_id": 6, "path": ".github/workflows/ci.yml", "event": "push"},
     ]
-    assert _state(gh) != "success"
-    assert "`check` concluded failure" in _reason(gh)
+    auto(gh, 7, REQUIRED, "run")
+    # The gate posts no success over the failure that is already there; the failure is the
+    # gate's own reading of every page.
+    assert all(state != "success" for _, state, _ in gh.posted)
+    assert "`check` concluded failure" in tier1_problems(gh.check_runs(SHA), REQUIRED)
