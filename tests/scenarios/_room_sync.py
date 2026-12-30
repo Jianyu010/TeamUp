@@ -147,7 +147,12 @@ class LoopbackRelay:
         }
         length = int(handler.headers.get("Content-Length", "0"))
         body = handler.rfile.read(length) if length else None
-        if not self._release_exchange(handler.command, request.path, before=True):
+        operation_id = kind = None
+        if handler.command == "POST" and request.path == COMMANDS and body:
+            sent = json.loads(body)
+            operation_id, kind = sent["operation_id"], sent.get("kind")
+        held = operation_id, kind
+        if not self._release_exchange(handler.command, request.path, held, before=True):
             handler.close_connection = True
             return
         try:
@@ -161,10 +166,6 @@ class LoopbackRelay:
         except httpx.TransportError:
             handler.close_connection = True
             return
-        operation_id = kind = None
-        if handler.command == "POST" and request.path == COMMANDS and body:
-            sent = json.loads(body)
-            operation_id, kind = sent["operation_id"], sent.get("kind")
         content = response.content
         overridden = None
         if self.without_error_reason and response.status_code == 409:
@@ -192,7 +193,9 @@ class LoopbackRelay:
                 kind,
             )
         )
-        if not self._release_exchange(handler.command, request.path, before=False):
+        if not self._release_exchange(
+            handler.command, request.path, held, before=False
+        ):
             handler.close_connection = True
             return
         with suppress(BrokenPipeError, ConnectionResetError):
@@ -248,7 +251,7 @@ class LoopbackRelay:
                 chunk(b": keepalive\n\n")
             handler.wfile.write(b"0\r\n\r\n")
 
-    def _release_exchange(self, method, path, *, before):
+    def _release_exchange(self, method, path, held, *, before):
         with self._lock:
             pause = self._pause
             if (
@@ -258,6 +261,7 @@ class LoopbackRelay:
             ):
                 return True
             pause.claimed = True
+            pause.operation_id, pause.kind = held
         pause.reached.set()
         return pause.release.wait(allow(8)) and not pause.drop
 
@@ -282,6 +286,9 @@ class ExchangePause:
     reached: threading.Event = field(default_factory=threading.Event)
     release: threading.Event = field(default_factory=threading.Event)
     claimed: bool = False
+    # The room command that was held. A dropped one never becomes one of the calls.
+    operation_id: str | None = None
+    kind: str | None = None
 
 
 class RoomSyncStack:

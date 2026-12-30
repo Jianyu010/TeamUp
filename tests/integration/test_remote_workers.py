@@ -549,6 +549,5 @@ def test_a_receiver_join_with_an_unknown_outcome_is_repeated_and_not_replaced(ar
                 time.sleep(0.5)
         assert ready["receiver_member_id"] == member
         assert lab.members().count(member) == 1
-        # A request lost on its way never reached the Server. Had it been replaced, the
-        # queue would still hold it and refuse the new one, so no run would succeed.
-        assert len(set(lab.joins()) - set(refused)) == 1, "the request in doubt was replaced"
+        assert pause.kind == "join_room" and pause.operation_id not in refused
+        assert set(lab.joins()) - set(refused) == {pause.operation_id}, "the request in doubt was replaced"

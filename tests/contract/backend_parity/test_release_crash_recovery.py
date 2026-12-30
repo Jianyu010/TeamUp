@@ -28,7 +28,8 @@ async def interrupt(app, agent, request, before):
         ), lost.content
     app.server.restart()
     assert len(app.relay.calls(COMMANDS, "POST")) == count + int(not before)
-    return count
+    assert pause.operation_id and pause.kind == "create_task"
+    return count, pause.operation_id
 
 
 async def recover(app):
@@ -41,7 +42,7 @@ async def recover(app):
             "client_task_id": f"task-{index}",
         }
         async with app.client.agent() as agent:
-            count = await interrupt(app, agent, request, before)
+            count, lost = await interrupt(app, agent, request, before)
         assert len(app.tasks()) == index - int(before)
         app.restart_client()
         async with app.client.agent() as agent:
@@ -50,7 +51,7 @@ async def recover(app):
             assert await tool(agent, "create_task", **request) == receipt
         attempts = app.relay.calls(COMMANDS, "POST")[count:]
         assert len(attempts) >= (1 if before else 2)
-        assert attempts[0].operation_id and len({x.operation_id for x in attempts}) == 1
+        assert {x.operation_id for x in attempts} == {lost}, "the request was replaced"
         assert [item["task_number"] for item in app.tasks()] == list(
             range(1, index + 1)
         )
@@ -88,7 +89,7 @@ async def recover(app):
 async def crash_before_a_board_change(app, request, version):
     """Lose an unsent request with its Client, then move the Board on and read it."""
     async with app.client.agent() as agent:
-        count = await interrupt(app, agent, request, True)
+        held = await interrupt(app, agent, request, True)
     app.api.call(
         "POST",
         f"/v1/rooms/{app.room}/board",
@@ -96,7 +97,7 @@ async def crash_before_a_board_change(app, request, version):
         json={"version": version, "rules": "New rules", "protocol": "Reconfirm"},
     )
     app.api.read_and_ack_board(app.lead, app.room)
-    return count
+    return held
 
 
 def operations(app, count):
@@ -112,7 +113,7 @@ async def deny_replay(app):
     # the old Board, so the first request had no effect (room-sync.md, "Recovering
     # after a Board change", step 3). Never `command_blocked`.
     request = {"room_id": app.room, "title": "Stale", "client_task_id": "stale"}
-    count = await crash_before_a_board_change(app, request, 1)
+    count, lost = await crash_before_a_board_change(app, request, 1)
     assert not app.tasks()
     app.restart_client()
     async with app.client.agent() as agent:
@@ -125,20 +126,19 @@ async def deny_replay(app):
             "stale_board_version",
         )
         assert not app.tasks()
-        refused = set(operations(app, count))
-        assert len(refused) == 1
+        assert set(operations(app, count)) == {lost}, "the first request was replaced"
         # The same request now goes out as a new command and has one effect.
         count = len(app.relay.calls(COMMANDS, "POST"))
         receipt = await tool(agent, "create_task", **request)
         assert await tool(agent, "create_task", **request) == receipt
         sent = set(operations(app, count))
-        assert len(sent) == 1 and not sent & refused
+        assert len(sent) == 1 and lost not in sent
     assert [x["task_id"] for x in app.tasks()] == [receipt["task_id"]]
 
     # An older Server gives no reason. That proves nothing about the first
     # request, so the result stays unknown and nothing replaces it.
     request = {"room_id": app.room, "title": "Older", "client_task_id": "older"}
-    count = await crash_before_a_board_change(app, request, 2)
+    count, lost = await crash_before_a_board_change(app, request, 2)
     app.relay.without_error_reason = True
     app.restart_client()
     async with app.client.agent() as agent:
@@ -148,7 +148,7 @@ async def deny_replay(app):
             assert retry.content[0].text.startswith("command_outcome_unknown:"), (
                 retry.content
             )
-    assert len(set(operations(app, count))) == 1
+    assert set(operations(app, count)) == {lost}, "the first request was replaced"
     assert [x["task_id"] for x in app.tasks()] == [receipt["task_id"]]
 
 
