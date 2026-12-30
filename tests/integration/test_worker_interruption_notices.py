@@ -25,6 +25,8 @@ from contextlib import contextmanager
 
 import pytest
 from test_loop import (
+    process,
+    tcp_is_ready,
     tool,
     wait_for_start,
 )
@@ -315,6 +317,84 @@ def test_a_requester_who_left_the_room_gets_nothing_and_one_line_is_on_stderr(sh
             assert str(short_root) not in lines[0] and task["task_id"] not in lines[0]
 
     run(scenario())
+
+
+# --- the Lab lead's additions: the unclear old journal, and the race with a waiting retry --------
+
+
+def interrupted_follow_up(lab, home, name="before"):
+    """One interrupted follow-up turn: the task, the worker, the mention's event."""
+    (home / "hold").write_text("3")
+    with client(lab, name) as proc:
+        task = lab.create("dsh")
+        wait_until(lambda: any("FIRST" in m["text"] for m in messages(lab)))
+        worker = messages(lab)[0]["sender_member_id"]
+        mention(lab, worker, "follow-a")
+        held(home)
+        with journal(lab) as db:
+            event, = db.execute("SELECT event FROM replies WHERE task=? AND state='running'", (task["task_id"],)).fetchone()
+        proc.kill()
+        assert proc.wait(timeout=2) == -signal.SIGKILL
+    return task, worker, event
+
+
+def test_an_unclear_old_journal_sends_no_guessed_message_and_retires_the_rows(lab):
+    """Several old running rows, a recorded process and no link between them: only the
+    rejected candidate could leave that. No guessed message goes to the lead; one redacted
+    line on stderr names the task; the rows are retired."""
+    home = lab.root / "dsh"
+    task, _worker, event = interrupted_follow_up(lab, home)
+    with journal(lab) as db:
+        # The second stale mark of the rejected candidate, and no link to the process record.
+        db.execute("INSERT INTO replies (task, event, state) VALUES (?, ?, 'running')", (task["task_id"], event + 1))
+        columns = {row[1] for row in db.execute("PRAGMA table_info(launches)")}
+        for link in (c for c in columns if c.startswith("reply")):
+            db.execute(f"UPDATE launches SET {link}=NULL WHERE task=?", (task["task_id"],))
+
+    def check(log):
+        wait_until(lambda: "interrupted" in log.read_text())
+        assert not [m for m in messages(lab) if INTERRUPTED in m["text"]], "a guessed message was sent"
+        lines = [line for line in log.read_text().splitlines() if "interrupted" in line and f'"task_number": {task["task_number"]}' in line]
+        assert len(lines) == 1, lines
+        assert str(lab.root) not in lines[0] and task["task_id"] not in lines[0]
+        with journal(lab) as db:
+            left = db.execute("SELECT COUNT(*) FROM replies WHERE task=? AND state='running'", (task["task_id"],)).fetchone()[0]
+        assert left == 0, "the old running rows were not retired"
+
+    restart_and_settle(lab, "after", home, expected_turns=3, check=check)
+
+
+def test_a_new_mention_waits_until_the_waiting_notice_is_settled(lab):
+    """The notice cannot be sent when the Client restarts, so it waits to retry. Meanwhile the
+    Server returns and a new mention for the same task arrives. The mention is not lost and
+    its turn does not start before the notice has settled; then it runs, once."""
+    home = lab.root / "dsh"
+    _task, worker, event_a = interrupted_follow_up(lab, home)
+    lab.server.terminate()
+    lab.server.wait(timeout=5)
+    with client(lab, "offline", offline=True):
+        wait_until(lambda: '"interrupted_retry"' in (lab.root / "offline.log").read_text())
+        with process("teamup_server.main", "server/src", ["--db", lab.db, "--port", lab.port],
+                     lab.root / "again.log") as server:
+            wait_for_start(lambda: tcp_is_ready(lab.port), server)
+            wait_until(lambda: '"ready"' in (lab.root / "offline.log").read_text())
+            mention(lab, worker, "follow-b")
+            seen = []
+            deadline = time.monotonic() + 60
+            while time.monotonic() < deadline:
+                keys = [m["client_message_id"] for m in notices(lab, worker)]
+                # The first follow-up's answer never came, so the worker's first SECOND is follow-b's.
+                answered = any("SECOND" in m["text"] and m["sender_member_id"] == worker for m in messages(lab))
+                if keys and "notice" not in seen:
+                    seen.append("notice")
+                if answered and "answer" not in seen:
+                    seen.append("answer")
+                if len(seen) == 2:
+                    break
+                time.sleep(0.1)
+            assert seen == ["notice", "answer"], seen  # the notice settles before the new turn runs
+            assert [m["client_message_id"] for m in notices(lab, worker)] == [f"wake-{event_a}"]
+            assert turns(home) == 4
 
 
 # --- 5: killed after sending, before clearing -----------------------------------------------------------
