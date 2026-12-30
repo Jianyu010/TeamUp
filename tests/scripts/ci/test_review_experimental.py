@@ -14,13 +14,14 @@ from typing import Any
 
 import pytest
 
-from scripts.ci import merge
+from scripts.ci import gate, merge
 from scripts.ci.gate import (
     AUTO_PENDING,
     AUTO_SUCCESS,
     CONTEXT,
     FINDINGS_STATUS,
     ISSUE_STATUS,
+    LABEL,
     LIMITS_STATUS,
     NO_FORK_REVIEW,
     NO_REVIEW,
@@ -101,7 +102,7 @@ class FakeGitHub(GitHub):
         self.runs = checks()
         self.own_reviews: list[dict[str, Any]] = []
         self.own_review_runs: list[dict[str, Any]] = []
-        self.retargeted_at = ""
+        self.events: list[dict[str, Any]] = []
         self.started: list[str] = []
         self.gates: list[tuple[str, str]] = []
         self.shown: dict[str, tuple[str, str]] = {}
@@ -121,7 +122,20 @@ class FakeGitHub(GitHub):
         if method == "POST" and path.startswith("/actions/"):
             self.started.append(path)  # A dispatch or a re-run, whatever makes it.
             return None
+        if method == "DELETE" and path == f"/issues/7/labels/{LABEL}":
+            self.pr = {**self.pr, "labels": []}
+            return None
         raise AssertionError(f"unexpected call: {method} {path}")
+
+    def pages(self, path: str, *args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        assert path.startswith("/issues/7/events"), path
+        return self.events
+
+    def role(self, user: str) -> str:
+        return "admin" if user == "owner" else "none"
+
+    def comment(self, number: int, text: str) -> None:
+        pass
 
     def dispatch_review(self, number: int, sha: str, force: bool = False) -> None:
         self.started.append("dispatched")
@@ -165,25 +179,44 @@ class FakeGitHub(GitHub):
     def issue(self, number: int) -> dict[str, Any] | None:
         return {"number": 3} if number == 3 else None
 
-    def base_changed_at(self, number: int) -> str:
-        return self.retargeted_at
-
     def gate_description(self, sha: str) -> str:
         return self.gate[1]
 
     def status_of(self, sha: str, context: str) -> tuple[str, str]:
         return self.shown.get(context, ("", ""))
 
-    def retarget(self, base: str) -> None:
-        """What GitHub does when somebody changes the target: same commit, no new checks."""
-        before, self.pr = self.pr["base"]["ref"], pull_into(base)
-        self.retargeted_at = RETARGETED
-        event = {
-            "action": "edited",
-            "pull_request": self.pr,
-            "changes": {"base": {"ref": {"from": before}}},
-        }
-        guard(self, event, REQUIRED, RUN_URL)
+    def retarget(self, base: str, *, guarded: bool = True) -> None:
+        """What GitHub does when somebody changes the target: same commit, no new checks.
+
+        Unless ``guarded``, the gate hasn't come to the event yet.
+        """
+        before = self.pr["base"]["ref"]
+        self.pr = {**self.pr, "base": {**self.pr["base"], "ref": base}}
+        self.events.append({"event": "base_ref_changed", "created_at": RETARGETED})
+        if guarded:
+            event = {"action": "edited", "pull_request": self.pr, "changes": {"base": {"ref": {"from": before}}}}
+            guard(self, event, REQUIRED, RUN_URL)
+
+    def ready(self, at: str = EARLY) -> None:
+        """A maintainer adds ``ready``."""
+        self.pr = {**self.pr, "labels": [{"name": LABEL}]}
+        self.events.append({
+            "event": "labeled", "label": {"name": LABEL}, "actor": {"login": "owner"}, "created_at": at,
+        })
+        self._label("labeled")
+
+    def unready(self) -> None:
+        self.pr = {**self.pr, "labels": []}
+        self._label("unlabeled")
+
+    def _label(self, action: str) -> None:
+        guard(self, {
+            "action": action, "pull_request": self.pr, "label": {"name": LABEL}, "sender": {"login": "owner"},
+        }, REQUIRED, RUN_URL)
+
+    @property
+    def has_ready(self) -> bool:
+        return bool(self.pr["labels"])
 
 
 @pytest.fixture(autouse=True)
@@ -199,15 +232,19 @@ def judge(gh: FakeGitHub) -> None:
     sweep(gh, REQUIRED, RUN_URL)
 
 
-def assert_left_to_the_lab(gh: FakeGitHub) -> None:
-    """Green without an automatic review, and nothing in it reads as if one took place."""
-    assert gh.started == []
+def assert_green_needs_the_lab(gh: FakeGitHub) -> None:
     state, text = gh.gate
     assert state == "success", text
-    assert text != AUTO_SUCCESS and "review is clean" not in text
+    assert text not in (AUTO_SUCCESS, OVERRIDE_SUCCESS) and "review is clean" not in text
     assert re.search(r"\blab\b", text, re.IGNORECASE), text
     assert re.search(r"independent\b.*\breview", text, re.IGNORECASE), text
     assert len(text) < 140  # GitHub's limit; the gate cuts a longer text.
+
+
+def assert_left_to_the_lab(gh: FakeGitHub) -> None:
+    """Green without an automatic review, and nothing in it reads as if one took place."""
+    assert gh.started == []
+    assert_green_needs_the_lab(gh)
     state, text = gh.shown[FINDINGS_STATUS]
     assert state == "success", text  # "pending" would announce a review that never comes.
     assert re.search(r"\breview", text, re.IGNORECASE) and "`main`" in text, text
@@ -392,16 +429,104 @@ def test_a_fork_still_waits_for_a_maintainer(base):
     assert gh.shown[LIMITS_STATUS] == WITHIN
 
 
-# --- 6: nothing merges into experimental by itself -----------------------------------------------
+# --- 6: `ready` -----------------------------------------------------------------------------------
+
+
+def test_ready_into_experimental_does_not_replace_the_review_in_the_lab():
+    gh = FakeGitHub(pull_into(LAB))
+    gh.ready()
+    assert_green_needs_the_lab(gh)
+    judge(gh)
+    assert len(gh.gates) == 1  # The same verdict is posted only once.
+    assert gh.started == [] and gh.has_ready
+    assert gh.gate[1] == gate.BRANCH_OVERRIDE_SUCCESS != gate.BRANCH_SUCCESS
+
+
+def test_ready_into_main_is_as_before():
+    gh = FakeGitHub(pull_into(MAIN))
+    gh.ready()
+    judge(gh)
+    assert gh.gates == [("success", OVERRIDE_SUCCESS)]
+    assert gh.started == [] and gh.has_ready
+
+
+@pytest.mark.parametrize(("base", "other"), [(LAB, MAIN), (MAIN, LAB)])
+def test_ready_ends_when_the_target_changes(base, other):
+    gh = FakeGitHub(pull_into(base))
+    gh.ready()
+    assert gh.gate[0] == "success"
+    gh.retarget(other)
+    assert gh.gate[0] == "pending" and not gh.has_ready
+    judge(gh)
+    assert gh.gate[0] == "pending"
+
+    gh.runs = checks(AGAIN)
+    auto(gh, 7, REQUIRED, RUN_URL)
+    if other == LAB:
+        assert_left_to_the_lab(gh)
+    else:
+        assert gh.started == ["dispatched"]
+        assert gh.gate == ("pending", f"{AUTO_PENDING}{NO_REVIEW}; review requested")
+        gh.ready(AGAIN)  # Added for this target, it counts.
+        assert gh.gate == ("success", OVERRIDE_SUCCESS) and merged(gh) == [7]
+
+
+def test_an_old_ready_is_no_green_for_main_before_the_gate_has_seen_the_new_target():
+    """A test that ends in between makes the gate judge the pull request while it has the label."""
+    gh = FakeGitHub(pull_into(LAB))
+    gh.ready()
+    gh.retarget(MAIN, guarded=False)
+    gh.runs = checks(AGAIN)
+    auto(gh, 7, REQUIRED, RUN_URL)
+    assert gh.gate != ("success", OVERRIDE_SUCCESS), "a `ready` for experimental counts for main"
+    assert merged(gh) == []
+
+
+def test_both_routes_after_each_other_always_have_the_text_of_the_target():
+    gh = FakeGitHub(pull_into(LAB))
+    auto(gh, 7, REQUIRED, RUN_URL)
+    assert_left_to_the_lab(gh)
+    automatic = gh.gate
+    gh.ready()
+    assert_green_needs_the_lab(gh)
+    assert gh.gate != automatic
+    gh.unready()
+    assert gh.gate == automatic
+
+    gh.retarget(MAIN)
+    gh.runs = checks(AGAIN)
+    gh.own_reviews, gh.own_review_runs = [CLEAN_REVIEW], [review_run()]
+    auto(gh, 7, REQUIRED, RUN_URL)
+    assert gh.gate == ("success", AUTO_SUCCESS)
+    gh.ready(AGAIN)
+    assert gh.gate == ("success", OVERRIDE_SUCCESS)
+    gh.unready()
+    assert gh.gate == ("success", AUTO_SUCCESS)
+
+
+@pytest.mark.parametrize("seen", ["guard", "schedule"])
+def test_a_green_from_a_ready_that_is_gone_ends_with_the_change_to_main(seen):
+    """The gate's run for the removed label was lost, so its green is all that is left."""
+    gh = FakeGitHub(pull_into(LAB))
+    gh.ready()
+    assert_green_needs_the_lab(gh)
+    gh.pr = {**gh.pr, "labels": []}
+    gh.retarget(MAIN, guarded=seen == "guard")
+    if seen == "schedule":
+        sweep(gh, REQUIRED, RUN_URL)
+    assert gh.gate[0] == "pending", gh.gate
+
+
+# --- 7: the merger ---------------------------------------------------------------------------------
 
 
 class FakeMerger(GitHub):
     """Open pull requests with green checks; it answers a list request by its own filter."""
 
-    def __init__(self, *pulls: dict[str, Any], gate: str) -> None:
+    def __init__(self, *pulls: dict[str, Any], green: str, state: str = "success") -> None:
         super().__init__("o/r", "t")
         self.pulls = {pull["number"]: pull for pull in pulls}
-        self.gate = gate
+        self.gates = {pull["head"]["sha"]: (state, green) for pull in pulls}
         self.merged: list[int] = []
 
     def check_runs(self, sha: str) -> list[dict[str, Any]]:
@@ -420,11 +545,25 @@ class FakeMerger(GitHub):
             return found if query.get("page", "1") == "1" else []
         if url.path.startswith("/pulls/"):
             return self.pulls[int(url.path.split("/")[2])]
-        if url.path.endswith("/status"):
-            return {"statuses": [{
-                "context": CONTEXT, "state": "success", "description": self.gate, "updated_at": AGAIN,
-            }]}
+        if url.path.endswith(("/status", "/statuses")):
+            state, text = self.gates[url.path.split("/")[2]]
+            found = [{"context": CONTEXT, "state": state, "description": text, "updated_at": AGAIN}]
+            return {"statuses": found} if url.path.endswith("/status") else found
         raise AssertionError(f"unexpected call: {method} {path}")
+
+    def steps(self, **options: Any) -> list[merge.Step]:
+        return merge.plan(merge.facts(self, REQUIRED), **options)
+
+    def take(self, steps: list[merge.Step]) -> list[int]:
+        merge.apply(self, steps, RUN_URL, required=REQUIRED)
+        return self.merged
+
+
+def merged(gh: FakeGitHub) -> list[int]:
+    """What the merger does with the pull request and the gate exactly as they are."""
+    state, text = gh.gate
+    merger = FakeMerger(gh.pr, green=text, state=state)
+    return merger.take(merger.steps())
 
 
 def numbered(number: int, base: str) -> dict[str, Any]:
@@ -432,26 +571,58 @@ def numbered(number: int, base: str) -> dict[str, Any]:
 
 
 @pytest.fixture(params=["automatic", "ready"])
-def green(request) -> str:
-    """The text of a green gate, for the first as the gate itself writes it into experimental."""
-    if request.param == "ready":
-        return OVERRIDE_SUCCESS
+def lab_green(request) -> str:
+    """The text of a green gate as the gate itself writes it into experimental, on each route."""
     gh = FakeGitHub(pull_into(LAB))
-    auto(gh, 7, REQUIRED, RUN_URL)
+    if request.param == "ready":
+        gh.ready()
+    else:
+        auto(gh, 7, REQUIRED, RUN_URL)
+    assert gh.gate[0] == "success"
     return gh.gate[1]
 
 
+main_green = pytest.mark.parametrize("green", [AUTO_SUCCESS, OVERRIDE_SUCCESS], ids=["automatic", "ready"])
+
+
+@main_green
 def test_the_merger_takes_only_pull_requests_into_main(green):
-    gh = FakeMerger(numbered(5, LAB), numbered(6, MAIN), gate=green)
-    steps = merge.plan(merge.facts(gh, REQUIRED))
-    merge.apply(gh, steps, RUN_URL, required=REQUIRED)
-    assert gh.merged == [6]
+    gh = FakeMerger(numbered(5, LAB), numbered(6, MAIN), green=green)
+    assert gh.take(gh.steps()) == [6]
 
 
+@pytest.mark.parametrize("frozen", [False, True])
+def test_the_merger_never_plans_a_green_from_experimental_for_main(lab_green, frozen):
+    """The target has changed, and the gate hasn't judged the pull request again yet."""
+    gh = FakeMerger(numbered(5, LAB), numbered(6, MAIN), green=lab_green)
+    assert gh.steps(frozen=frozen) == []
+
+    gh.gates[numbered(6, MAIN)["head"]["sha"]] = ("success", OVERRIDE_SUCCESS)
+    assert gh.take(gh.steps(frozen=frozen)) == [6]  # With a fresh one for main it does.
+
+
+@main_green
+def test_the_merger_stops_when_the_green_is_from_experimental_after_its_plan(green, lab_green):
+    gh = FakeMerger(numbered(5, MAIN), numbered(6, MAIN), green=green)
+    steps = gh.steps()
+    assert [step.number for step in steps] == [5, 6]
+    gh.gates[numbered(5, MAIN)["head"]["sha"]] = ("success", lab_green)
+    assert gh.take(steps) == [6]
+
+
+@main_green
 def test_the_merger_stops_when_the_target_becomes_experimental_after_its_plan(green):
-    gh = FakeMerger(numbered(5, MAIN), gate=green)
-    steps = merge.plan(merge.facts(gh, REQUIRED))
+    gh = FakeMerger(numbered(5, MAIN), green=green)
+    steps = gh.steps()
     assert [step.number for step in steps] == [5]
     gh.pulls[5] = numbered(5, LAB)
-    merge.apply(gh, steps, RUN_URL, required=REQUIRED)
-    assert gh.merged == []
+    assert gh.take(steps) == []
+
+
+@pytest.mark.parametrize("route", ["automatic", "ready"])
+def test_nothing_merges_between_the_change_to_main_and_the_new_verdict(route):
+    gh = FakeGitHub(pull_into(LAB))
+    gh.ready() if route == "ready" else judge(gh)
+    assert gh.gate[0] == "success" and merged(gh) == []
+    gh.retarget(MAIN, guarded=False)
+    assert merged(gh) == []
