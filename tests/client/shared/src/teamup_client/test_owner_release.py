@@ -16,6 +16,7 @@ import sqlite3
 from contextlib import closing
 from dataclasses import replace
 from hashlib import sha256
+from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
@@ -83,7 +84,8 @@ def digest(text: str) -> str:
     return sha256(text.encode()).hexdigest()
 
 
-async def block(rig: Rig, harness, events=(30, 31), text="Original batch\n\n", damage=None):
+async def block(rig: Rig, harness, events=(30, 31), text="Original batch\n\n", damage=None,
+               turn_status="interrupted", turn_text=None):
     """Leave ``events`` in an interrupted, unproven dispatch on the thread. ``damage`` runs
     after the slot exists and before the one observation, to build a damaged state."""
     for event in events:
@@ -103,7 +105,7 @@ async def block(rig: Rig, harness, events=(30, 31), text="Original batch\n\n", d
     marker = slot.marker
     if damage is not None:
         damage(rig)
-    harness.turns.append(codex_turn(text, client_id=f"teamup-wake-{marker}", status="interrupted"))
+    harness.turns.append(codex_turn(turn_text or text, client_id=f"teamup-wake-{marker}", status=turn_status))
     await rig.manager._settle_in_flight(rig.session)  # the turn does not prove the input
     assert rig.store.dispatch_slot(harness.thread) is not None
     assert rig.manager.wake_delivery(IDENTITY, READY)["state"] == "ambiguous"
@@ -367,6 +369,22 @@ def test_release_is_refused_for_an_unbounded_mention_set(tmp_path, harness):
     asyncio.run(run())
 
 
+def test_a_later_mention_for_a_chat_that_is_not_attached_waits_and_nothing_is_sent(tmp_path, harness):
+    """The other half of finding 3 (Lab lead, 05:46 UTC): the permission is there but the chat
+    is not attached, so the next mention waits. Nothing is sent to Codex either way."""
+    async def run():
+        with closing(sqlite3.connect(":memory:")) as db:
+            rig = enabled(Rig(NoticeStore(db), view=harness.view, queue=harness.driver, server=ReleaseServer()))
+            await block(rig, harness)
+            rig.view.target = replace(rig.view.target, wake_connected=False)
+            assert (await release(rig, (await review(rig))["token"])).get("released") is True
+            state, _ = await rig.hand_off(32)
+            assert state == "waiting"
+            assert harness.adds == []
+
+    asyncio.run(run())
+
+
 def test_release_stays_available_when_wake_permission_is_withdrawn(tmp_path, harness):
     """U7 as agreed: release delivers nothing, so it needs no wake permission; no wake is sent
     afterwards either."""
@@ -581,5 +599,49 @@ def test_release_is_refused_while_the_setting_is_off(tmp_path, harness):
                 listed = {"state": "blocked", "code": error.code}
             assert listed.get("state") == "blocked"
             assert rig.server.actions == [] and not slot_gone(rig, harness)
+
+    asyncio.run(run())
+
+
+def test_an_edited_completed_input_with_a_bounded_set_can_be_released(tmp_path, harness):
+    """Review finding 1 on pull request 971: a turn that completed with an edited input matches
+    no saved manifest, so the slot stays unresolved. The contract calls such a slot eligible
+    when its set is bounded and the queue is empty: the owner can release it."""
+    async def run():
+        with closing(sqlite3.connect(":memory:")) as db:
+            rig = enabled(Rig(NoticeStore(db), view=harness.view, queue=harness.driver, server=ReleaseServer()))
+            await block(rig, harness, turn_status="completed", turn_text="Edited batch\n\n")
+            listed = await review(rig)
+            assert listed["state"] == "ready" and listed["eligible"] is True and listed["queue"] == "empty"
+            assert reason(rig) == "turn_uncertain"  # the card offers the review, not a queue problem
+            assert (await release(rig, listed["token"])).get("released") is True
+            assert slot_gone(rig, harness) and harness.adds == []
+
+    asyncio.run(run())
+
+
+def test_a_confirmation_does_not_cross_member_scopes_or_binding_epochs(tmp_path, harness):
+    """Review of pull request 971: the contract binds a confirmation to the owner, the member
+    scope, the binding epoch, the lease and the thread. Presented for another scope or epoch
+    it is a stale confirmation and nothing is released."""
+    async def run():
+        with closing(sqlite3.connect(":memory:")) as db:
+            rig = enabled(Rig(NoticeStore(db), view=harness.view, queue=harness.driver, server=ReleaseServer()))
+            await block(rig, harness)
+            token = (await review(rig))["token"]
+            # Another session of the same Client: another identity with its own binding target.
+            other = SimpleNamespace(**{**vars(rig.session), "identity": ("harness", "other-session")})
+            other_target = replace(rig.view.target, scope="another-member-scope", binding_epoch=2)
+            wake_target = rig.view.wake_target
+            rig.view.wake_target = lambda identity: other_target if identity == other.identity else wake_target(identity)
+            try:
+                done = await getattr(rig.manager, RELEASE)(
+                    other, OWNER, token=token, no_turn_running=True, responsibility=True,
+                )
+            except ClientError as error:  # refused at the boundary
+                done = {"state": "blocked", "error": error.code}
+            assert done["state"] == "blocked" and not done.get("released")
+            assert not slot_gone(rig, harness)
+            assert rig.server.actions == []  # no completion under the other identity
 
     asyncio.run(run())

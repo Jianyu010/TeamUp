@@ -148,8 +148,10 @@ def test_release_routes_refuse_another_member_and_a_missing_expected_member():
                 answer = await client.post(path, params=query, json=body, headers=credentials)
                 assert answer.status_code == 400, (query, path, answer.status_code)
         # Only the two other-member calls reached the reader; nothing was released.
+        # Only the two other-member calls reached the reader, each without a release body
+        # from the refused review; nothing was released.
         assert [c[:3] for c in reader.calls] == [("codex_release", SESSION, OTHER_MEMBER)] * 2
-        assert all(c[3] is not None or True for c in reader.calls)
+        assert [c[3] for c in reader.calls] == [None, {"token": TOKEN, "no_turn_running": True, "responsibility": True}]
 
     asyncio.run(run(cases))
 
