@@ -96,6 +96,12 @@ class Relay:
             for pair in [pair for pair in self.pairs if pair is not keep and pair not in kept]:
                 self._end(pair)
 
+    def end_streams(self):
+        """The event streams break, and the Clients connect again."""
+        with self.lock:
+            for pair in self.streams & self.pairs:
+                self._end(pair)
+
     def _end(self, pair):
         with self.lock:
             self.pairs.discard(pair)
@@ -513,7 +519,7 @@ def given_up(lab, task):  # noqa: F811
 
 
 @contextmanager
-def unsent(lab, relay):  # noqa: F811
+def unsent(lab, relay, *, keep_streams=True):  # noqa: F811
     """A notice that is in the queue and never left: nobody listened when it was to be sent."""
     dsh = lab.root / "dsh"
     with client(lab, "before") as proc:
@@ -521,7 +527,7 @@ def unsent(lab, relay):  # noqa: F811
         key = f"wake-{interrupted_answer(lab, dsh, task, 'one', proc)}"
     relay.reads.clear()
     # The queue reads the rooms last, right before it sends.
-    relay.leave_after, relay.keep_streams = ROOMS, True
+    relay.leave_after, relay.keep_streams = ROOMS, keep_streams
     with client(lab, "after", impatient=True, ready=None):
         wait_until(lambda: relay.listener is None)
         wait_until(lambda: waiting(lab) == 1)
@@ -555,24 +561,59 @@ def test_a_notice_blocked_by_a_short_outage_arrives_exactly_once(lab, relay):  #
         assert_nothing_ran_again(lab, "after", {lab.root / "dsh": 4})
 
 
-@pytest.mark.parametrize("why", ["refused", "outage"])
-def test_a_notice_that_stays_blocked_is_given_up_after_five_tries(lab, relay, why):  # noqa: F811
+def give_up(lab, relay, task):  # noqa: F811
+    """The notice is blocked five times, then there is one line and no message."""
+    before = tries(relay, task)
+    relay.up()
+    wait_until(lambda: given_up(lab, task), 30)
+    assert tries(relay, task) == before + 5
+    time.sleep(2.5)
+    assert tries(relay, task) == before + 5, "it goes on after it gave up"
+    assert len(given_up(lab, task)) == 1
+    assert_redacted(lab, "after")
+    assert notices(lab, task) == [] and relay.notices == 0
+
+
+def test_a_notice_refused_for_good_is_given_up_after_five_tries(lab, relay):  # noqa: F811
     with unsent(lab, relay) as (task, _):
-        before = tries(relay, task)
-        if why == "refused":
-            relay.refuse_once = MEMBERSHIP  # The queue keeps that; everything else works.
-        else:
-            relay.drop = CAPABILITIES
-        relay.up()
-        wait_until(lambda: given_up(lab, task), 30)
-        assert tries(relay, task) == before + 5
-        time.sleep(2.5)
-        assert tries(relay, task) == before + 5, "it goes on after it gave up"
-        assert len(given_up(lab, task)) == 1
-        assert_redacted(lab, "after")
-        assert notices(lab, task) == [] and relay.notices == 0
-        relay.drop = None
+        relay.refuse_once = MEMBERSHIP  # The queue keeps that; everything else works.
+        give_up(lab, relay, task)
         assert_next_answer(lab, task)
+        assert notices(lab, task) == [] and relay.notices == 0
+        assert_nothing_ran_again(lab, "after", {lab.root / "dsh": 4})
+
+
+def test_a_notice_left_in_the_queue_holds_up_answers_until_the_client_connects_again(lab, relay):  # noqa: F811
+    """A known limit of the queue, and the contract says so. A repair of the queue changes this test."""
+    with unsent(lab, relay) as (task, key):
+        relay.drop = CAPABILITIES
+        give_up(lab, relay, task)
+        relay.drop = None
+        refused = ask(lab, task, "refused")
+        wait_until(lambda: marks(lab, task)[refused] in ("sent", "blocked"))
+        assert ("reply_blocked", task["task_number"], "command_pending") in said(lab, "after")
+        assert f"wake-{refused}" not in sent(lab, task) and notices(lab, task) == []
+        ran = turns(lab.root / "dsh")
+        relay.end_streams()
+        wait_until(lambda: notices(lab, task) == [key], 30)
+        assert sent(lab, task)[key]["mention_member_id"] == lab.leader
+        assert_next_answer(lab, task)
+        assert notices(lab, task) == [key] and relay.notices == 1
+        assert f"wake-{refused}" not in sent(lab, task)
+        assert_nothing_ran_again(lab, "after", {lab.root / "dsh": ran + 1})
+
+
+def test_a_full_outage_does_not_use_up_a_try(lab, relay):  # noqa: F811
+    with unsent(lab, relay, keep_streams=False) as (task, key):
+        # Without a Server, the checks fail before the queue is asked.
+        time.sleep(8)  # More than five tries, one second apart.
+        assert given_up(lab, task) == []
+        relay.up()
+        wait_until(lambda: room(lab) and (notices(lab, task) == [key] or given_up(lab, task)), 40)
+        assert sent(lab, task)[key]["mention_member_id"] == lab.leader
+        assert_next_answer(lab, task)
+        assert notices(lab, task) == [key] and relay.notices == 1
+        assert given_up(lab, task) == []
         assert_nothing_ran_again(lab, "after", {lab.root / "dsh": 4})
 
 
