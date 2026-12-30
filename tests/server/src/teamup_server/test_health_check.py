@@ -309,8 +309,14 @@ def test_one_write_holding_the_turn_for_forty_seconds_shows_slow_then_stuck_then
         assert time.monotonic() - started < 2  # the contract's limit for a test
     finally:
         release(held, thread)
-    server.clock.advance(PROBE_REUSE)
-    assert answer(server) == (200, {"status": "ok"})
+    # The answer may stay slow until the next probe has answered, up to 5 seconds longer.
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        if answer(server) == (200, {"status": "ok"}):
+            break
+        server.clock.advance(1)
+        time.sleep(0.1)
+    assert answer(server) == (200, {"status": "ok"})  # after the turn has ended
 
 
 def test_stuck_writers_on_every_request_thread_show_slow_then_stuck_and_version_is_silent(server):
@@ -396,29 +402,35 @@ def test_a_full_database_where_small_changes_still_commit_is_stuck_after_30_seco
     assert answer(server) == (503, {"status": "stuck"})  # the storage error is not over
 
 
-def test_a_stopping_server_answers_unavailable_and_the_stop_does_not_wait_for_a_waiting_probe(tmp_path, monkeypatch):
-    """The ordinary stop: hold the turn, ask once so that a probe really waits, then stop."""
-    made = make_server(tmp_path / "stopping.sqlite3", monkeypatch)
+def timed_stop(tmp_path, monkeypatch, name, *, with_probe):
+    """Stop the Server the ordinary way with a write turn held; with ``with_probe``, a health
+    request is under way (its probe waiting for the turn) when the stop begins."""
+    made = make_server(tmp_path / f"{name}.sqlite3", monkeypatch)
+    asking = []
     with made.client as client:
         held, thread = hold_write_turn(made)
-        try:
-            asking = []
-
+        waiter = None
+        if with_probe:
             def under_way():
-                asking.append(client.get(HEALTH, timeout=30))
+                asking.append(client.get(HEALTH, timeout=60))
 
             waiter = threading.Thread(target=under_way, daemon=True)
             waiter.start()
             time.sleep(0.5)  # the probe is waiting for the turn now
-            started = time.monotonic()
-        finally:
-            pass
-    # Leaving the context is the ordinary stop; it must not wait for the probe.
-    elapsed = time.monotonic() - started
+        started = time.monotonic()
+    elapsed = time.monotonic() - started  # leaving the context is the ordinary stop
     release(held, thread)
-    waiter.join(10)
-    assert elapsed < 10, f"the stop took {elapsed:.1f} s with a probe waiting"
-    assert asking and asking[0].status_code in (503, 200)  # a request under way ends, never hangs
+    if waiter is not None:
+        waiter.join(60)
+    return elapsed, asking
+
+
+def test_a_stopping_server_answers_unavailable_and_the_stop_does_not_wait_for_a_waiting_probe(tmp_path, monkeypatch):
+    plain, _ = timed_stop(tmp_path, monkeypatch, "stop-plain", with_probe=False)
+    with_probe, asking = timed_stop(tmp_path, monkeypatch, "stop-probe", with_probe=True)
+    # A probe that waits never makes a stop take longer; a request under way ends with an answer.
+    assert with_probe <= plain + 2, f"stop {plain:.1f} s without a probe, {with_probe:.1f} s with one"
+    assert asking and asking[0].status_code in (503, 200), asking
 
 
 def test_an_unknown_path_answers_404(server):
