@@ -2205,3 +2205,17 @@ def test_a_newer_failure_on_a_later_page_is_not_hidden_by_an_older_success() -> 
     ]
     assert _state(gh) != "success"
     assert "`check` concluded failure" in _reason(gh)
+
+
+def test_an_unreadable_second_page_keeps_the_gate_pending_and_ready_in_place() -> None:
+    """The Lab lead's decision for #968: a page that cannot be read is no reason to remove
+    `ready`. The gate stays pending and the label stays until the list can be read again."""
+    gh = PagedGitHub(
+        [_filler(98) + list(GREEN), []], unreadable_from=2,
+        pull={"labels": [{"name": LABEL}]},
+    )
+    gh.review_list, gh.review_run_list = [], []
+    with suppress(urllib.error.URLError):  # the gate may raise instead of posting
+        guard(gh, _ready_event(), REQUIRED, "run")
+    assert gh.removed == 0
+    assert not any(state == "success" for _, state, _ in gh.posted)
