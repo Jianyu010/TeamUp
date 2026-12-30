@@ -60,8 +60,9 @@ class _Relay(BaseHTTPRequestHandler):
         if self.command == "POST":
             self.server.posts.append((self.path, json.loads(body) if body else {}))
         try:
-            if self.command == "POST" and self.path in self.server.answers:
-                status, code = self.server.answers[self.path]
+            asked = (self.command, self.path.partition("?")[0])
+            if asked in self.server.answers:
+                status, code = self.server.answers[asked]
                 self._answer(status, json.dumps({"error": {"code": code, "message": code}}).encode())
                 return
             upstream = HTTPConnection("127.0.0.1", self.server.upstream, timeout=60)
@@ -201,7 +202,7 @@ class Desk:
             os.close(owner_side)
         text = output.decode(errors="replace")
         assert asked is not None, f"no question names {about!r}: {text}"
-        return code, asked
+        return code, text
 
     def _argv(self, args):
         return [sys.executable, "-m", "teamup_client.main", "sessions", "--config", str(self.dev.config_path), *args]
@@ -410,13 +411,14 @@ def test_the_one_time_call_writes_nothing_without_a_yes(desk, answer):
 
 
 def refused_at_terminal(desk, *args, about):
-    """A refusal may come before the question or after a yes."""
+    """What the owner reads. A refusal may come before the question or after a yes."""
     try:
-        code, _ = desk.at_terminal(*args, answer="yes\n", about=about)
+        code, output = desk.at_terminal(*args, answer="yes\n", about=about)
     except AssertionError as error:
         assert "no question names" in str(error)
-        return True
-    return code != 0
+        return str(error)
+    assert code != 0, output
+    return output
 
 
 @posix_terminal
@@ -432,6 +434,97 @@ def test_the_one_time_call_is_refused_for_another_installation(desk):
         session, _ = unknown_member(desk, name="Careful Reader")
         desk.at_terminal("origin", "ordinary", session, "normal", answer="yes\n", about="Careful Reader")
         assert desk.kind(session) == "normal"
+
+
+# What the owner sees, and one question for all
+
+
+def static_member(desk, name="Build Lead"):
+    return asyncio.run(call(desk.dev.socket_path, desk.dev.binding_key, "register",
+                            {"name": name, "description": "Leads."}))["member_id"]
+
+
+def shown(desk):
+    """Every session with what the list says about it."""
+    done = desk.command()
+    assert done.returncode == 0, done.stderr
+    return {row["session_key"]: [value for value in row.values() if isinstance(value, str)]
+            for row in json.loads(done.stdout)["sessions"]}
+
+
+def test_the_owner_sees_the_kind_that_the_server_has_now(desk):
+    with desk.client():
+        normal = desk.approved_by_owner()
+        desk.register(normal)
+        session, member = unknown_member(desk)
+        rows = shown(desk)
+        assert "normal" in rows[normal] and "unknown" in rows[session]
+        # Recorded behind the Client's back: a copy in the Client would be outdated now.
+        account = json.loads(desk.dev.config_path.read_text())["account_token"]
+        recorded = httpx.post(
+            f"http://127.0.0.1:{desk.server_port}{PROVISION}/{member}/origin",
+            headers={"Authorization": f"Bearer {account}"},
+            json={"origin": "worker", "requester_member_id": str(uuid4())}, timeout=30, trust_env=False,
+        )
+        assert recorded.status_code == 200, recorded.text
+        assert "worker" in shown(desk)[session]
+        # The session itself is not told.
+        for answer in (desk.ask(session, "binding_status"), desk.ask(session, "find_members", q="Reviewer")):
+            assert "origin" not in json.dumps(answer) and "worker" not in json.dumps(answer)
+        desk.relay.answers["GET", PROVISION] = (503, "unavailable")
+        rows = shown(desk)
+        assert "can't be read" in rows[normal] and "can't be read" in rows[session]
+        assert not {"normal", "worker", "unknown"} & {*rows[normal], *rows[session]}
+
+
+@posix_terminal
+@pytest.mark.parametrize("answer", ["yes\n", "no\n"], ids=["yes", "no"])
+def test_one_question_records_every_session_that_can_be_normal(desk, answer):
+    with desk.client():
+        static_member(desk, "Shared Chats")
+        known = desk.approved_by_owner()
+        desk.register(known, name="Known Already")
+        first, _ = unknown_member(desk, name="Careful Reader")
+        second, _ = unknown_member(desk, name="Quick Writer")
+        code, text = desk.at_terminal("origin", answer=answer, about="Quick Writer")
+        assert "Careful Reader" in text
+        assert "Shared Chats" not in text and "Known Already" not in text
+        if answer == "yes\n":
+            assert code == 0
+        else:
+            assert not [path for path, _ in desk.relay.posts if path.endswith("/origin")]
+        expected = "normal" if answer == "yes\n" else "unknown"
+        assert [desk.kind(first), desk.kind(second), desk.kind(known)] == [expected, expected, "normal"]
+
+
+@posix_terminal
+def test_a_static_binding_cannot_become_normal(desk):
+    with desk.client():
+        static_member(desk, "Shared Chats")
+        text = refused_at_terminal(desk, "origin", "desktop", "test-agent", "normal", about="Shared Chats")
+        assert "share" in text and "of its own" in text  # Why, and what to do instead.
+        assert not [path for path, _ in desk.relay.posts if path.endswith("/origin")]
+        binding, = json.loads(desk.dev.config_path.read_text())["bindings"]
+        assert desk.read("desktop", "test-agent", binding["member_token"])[0] == "unknown"
+
+
+def test_a_static_binding_cannot_take_a_normal_member(desk):
+    with desk.client():
+        session = desk.approved_by_owner()
+        member = desk.register(session)
+        _, free = unknown_member(desk)
+        for force in ([], ["--force"]):
+            done = desk.command("bind", "desktop", "test-agent", member, *force)
+            assert done.returncode != 0, done.stdout
+        with pytest.raises(ClientError):
+            asyncio.run(call(desk.dev.socket_path, desk.dev.binding_key, "connect_binding",
+                             {"member_id": member, "force": True}))
+        # The Client knows it before the Server has to refuse.
+        assert not [path for path, _ in desk.relay.posts if path.endswith(f"/{member}/bind")]
+        assert desk.ask(session, "binding_status")["bound_member"]["member_id"] == member
+        # A member without a kind can be taken, as today.
+        done = desk.command("bind", "desktop", "test-agent", free, "--force")
+        assert done.returncode == 0, done.stderr
 
 
 # Sessions that came in without a decision of their own
@@ -457,8 +550,7 @@ def test_auto_approve_never_leaves_a_proof(desk, when):
 
 def test_a_static_binding_is_unknown(desk):
     with desk.client():
-        asyncio.run(call(desk.dev.socket_path, desk.dev.binding_key, "register",
-                         {"name": "Build Lead", "description": "Leads."}))
+        static_member(desk)
     assert desk.kinds_sent("test-agent") == {None}
     binding, = json.loads(desk.dev.config_path.read_text())["bindings"]
     assert desk.read("desktop", "test-agent", binding["member_token"])[0] == "unknown"
@@ -542,7 +634,7 @@ def test_the_proof_goes_with_the_row_and_with_nothing_else(desk):
 
 
 def test_an_older_server_gets_one_enrollment_without_a_kind(desk):
-    desk.relay.answers[PROVISION] = (405, "invalid_request")
+    desk.relay.answers["POST", PROVISION] = (405, "invalid_request")
     with desk.client():
         session = desk.approved_by_owner()
         member = desk.register(session)
@@ -561,7 +653,7 @@ def test_an_older_server_gets_one_enrollment_without_a_kind(desk):
 ], ids=lambda value: str(value))
 def test_every_other_error_stays_an_error(desk, status, code):
     """A 405 carries the code ``invalid_request`` too, so the code alone does not tell them apart."""
-    desk.relay.answers[PROVISION] = (status, code)
+    desk.relay.answers["POST", PROVISION] = (status, code)
     with desk.client():
         session = desk.approved_by_owner()
         with pytest.raises(ClientError):
@@ -651,3 +743,14 @@ def test_the_owner_cannot_bind_a_worker_session_to_a_member(worker_desk):
         desk.decide(successor)
         assert desk.command("bind", "ordinary", successor, member).returncode == 0
         assert desk.ask(successor, "binding_status")["bound_member"]["member_id"] == member
+
+
+@posix_workers
+def test_one_question_for_all_leaves_workers_out(worker_desk):
+    desk = worker_desk
+    with client(desk.lab, "workers"):
+        worker, _ = unknown_member(desk, "workers", "Busy Hand")
+        session, _ = unknown_member(desk, name="Careful Reader")
+        _, text = desk.at_terminal("origin", answer="yes\n", about="Careful Reader")
+        assert "Busy Hand" not in text
+        assert (desk.kind(worker, "workers"), desk.kind(session)) == ("unknown", "normal")

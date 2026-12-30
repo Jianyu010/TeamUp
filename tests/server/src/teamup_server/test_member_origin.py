@@ -33,6 +33,7 @@ PASSWORD = "a sufficiently long password"
 KINDS = ("normal", "worker")
 RECORD_FIELDS = {"origin", "recorded_at", "cutoff_message_id", "requester_member_id"}
 MEMBERS = "/v1/account/members"
+WITH_KIND = f"{MEMBERS}?include_origin=true"
 
 
 def secret(label):
@@ -658,7 +659,7 @@ def test_a_restore_brings_back_the_record_of_the_backup(world, tmp_path):
 
 
 def pinned_and_kind(world, member):
-    listed = world.get(MEMBERS, world.account["alice"])["members"]
+    listed = world.get(WITH_KIND, world.account["alice"])["members"]
     row, = (row for row in listed if row["member_id"] == member)
     return row["binding_pinned"], row["origin"]
 
@@ -709,21 +710,37 @@ def test_a_member_with_a_pinned_binding_is_not_recorded_as_normal(world, route):
 def test_no_pinned_member_is_created_as_normal(world, known):
     if known:
         world.create("session", "normal")
-    before = world.get(MEMBERS, world.account["alice"])
+    before = world.get(WITH_KIND, world.account["alice"])
     error(world.provision("session", binding_pinned=True, **origin("normal")), 409, "binding_pinned")
-    assert world.get(MEMBERS, world.account["alice"]) == before
+    assert world.get(WITH_KIND, world.account["alice"]) == before
     member = world.create("another session", "normal")
     assert pinned_and_kind(world, member) == (False, "normal")
 
 
+def seen_by_the_owner(world):
+    return world.get(WITH_KIND, world.account["alice"]), world.get("/v1/members/me", secret("session"))
+
+
 @pytest.mark.parametrize("path", ["/v1/members", MEMBERS])
-def test_enrolling_again_does_not_pin_a_normal_member(world, path):
-    """An enrollment without a kind sets the pin of a member that exists, so it is a way in too."""
+def test_enrolling_again_cannot_pin_a_normal_member(world, path):
+    """An enrollment sets the pin of a member that exists, so it is a way in too."""
     member = world.create("session", "normal")
-    again = world.post(path, world.account["alice"], world.body("session", binding_pinned=True))
-    assert again.status_code in {200, 409}, again.text
+    before = seen_by_the_owner(world)
+    changed = world.body("session", binding_pinned=True) | {"description": "Shared by every chat."}
+    error(world.post(path, world.account["alice"], changed), 409, "normal_member_pinned")
+    # Not the pin, not the kind, not the profile.
+    assert seen_by_the_owner(world) == before
     assert pinned_and_kind(world, member) == (False, "normal")
-    assert world.get("/v1/members/me", secret("session"))["member_id"] == member
+
+
+@pytest.mark.parametrize("fields", [{}, {"binding_pinned": False}], ids=["no pin named", "not pinned"])
+@pytest.mark.parametrize("path", ["/v1/members", MEMBERS])
+def test_enrolling_again_without_a_pin_stays_as_it_is(world, path, fields):
+    member = world.create("session", "normal")
+    again = world.post(path, world.account["alice"], world.body("session", **fields))
+    assert again.status_code == 200, again.text
+    assert again.json()["member_id"] == member
+    assert pinned_and_kind(world, member) == (False, "normal")
 
 
 def test_of_a_pin_and_a_kind_at_once_one_wins(world):
@@ -771,7 +788,10 @@ def everything_readable(world, path, dm, member):
             "own profile": "/v1/members/me?include_owner=true&include_binding=true",
         }.items():
             reads[f"{label}: {name}"] = world.get(route, secret(label))
-    others = world.get(MEMBERS, world.account["bob"])
+    # A released Client hands the plain list on to every session, so it shows no kind either.
+    reads["owner's list"] = world.get(MEMBERS, world.account["alice"])
+    assert member in json.dumps(reads["owner's list"])
+    others = world.get(WITH_KIND, world.account["bob"])
     assert member not in json.dumps(others)
     # The other owner reads the kind of the own members there, and of nobody else.
     reads["other owner's list"] = [
@@ -801,19 +821,23 @@ def test_nobody_reads_the_record_of_an_unknown_member(world, conversation):
 
 
 @pytest.mark.parametrize("kind", [*KINDS, "unknown"])
-def test_the_owner_reads_the_kind_in_the_own_member_list(world, kind):
+def test_the_owner_reads_the_kind_in_the_own_member_list_when_asking(world, kind):
     before = world.enroll("before")
     member = world.create("session", kind)
-    rows = {row["member_id"]: row for row in world.get(MEMBERS, world.account["alice"])["members"]}
-    assert (rows[member]["origin"], rows[before]["origin"]) == (kind, "unknown")
-    assert fields_of(list(rows.values())) & RECORD_FIELDS == {"origin"}
-    assert rows[member].keys() == {
-        "member_id", "role_description", "owner_username", "name", "description", "bound", "binding_pinned",
-        "bound_harness", "bound_session_key", "binding_epoch", "wake_connected", "cooldown_until",
-        "cooldown_remaining_seconds", "origin",
-    }
+    plain = world.get(MEMBERS, world.account["alice"])["members"]
+    asked = world.get(WITH_KIND, world.account["alice"])["members"]
+    assert {row["member_id"]: row["origin"] for row in asked} == {member: kind, before: "unknown"}
+    # Today's answer, key for key, and one more field for the one who asks.
+    assert plain == [{name: value for name, value in row.items() if name != "origin"} for row in asked]
+    assert plain == world.get(f"{MEMBERS}?include_origin=false", world.account["alice"])["members"]
+    for row in plain:
+        assert row.keys() == {
+            "member_id", "role_description", "owner_username", "name", "description", "bound", "binding_pinned",
+            "bound_harness", "bound_session_key", "binding_epoch", "wake_connected", "cooldown_until",
+            "cooldown_remaining_seconds",
+        }
     for token in (secret("session"), world.login("alice", purpose="console")):
-        error(world.client.get(MEMBERS, headers=bearer(token)), 401, "unauthorized")
+        error(world.client.get(WITH_KIND, headers=bearer(token)), 401, "unauthorized")
 
 
 @pytest.mark.parametrize("kind", KINDS)
