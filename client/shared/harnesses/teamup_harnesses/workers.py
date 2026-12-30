@@ -184,42 +184,54 @@ async def run_turn(kind: str, executable: Path, home: Path, workspace: Path,
         raise
     for fd in (life_r, report_w, go_r):
         os.close(fd)
-    started = False
     identity = None
+    started = False
+    life_done = False
     try:
-        line = await asyncio.to_thread(_read_line, report_r)
-        if line:
-            pid, pgid, when = line.split(" ", 2)
-            identity = (int(pid), int(pgid), when)
+        with closing(process):
             try:
-                started = bool(record(*identity))
-            except Exception:  # noqa: BLE001 - a failed record means no "go"
-                started = False
-        if started:
-            os.write(go_w, b"g")
+                line = await asyncio.to_thread(_read_line, report_r)
+                if line:
+                    pid, pgid, when = line.split(" ", 2)
+                    # No record and no "go" unless the number leads its own group
+                    # and the keeper could read its start time.
+                    if pid == pgid and int(pid) > 1 and when not in ("", "None"):
+                        identity = (int(pid), int(pgid), when)
+                        try:
+                            started = bool(record(*identity))
+                        except Exception:  # noqa: BLE001 - a failed record means no "go"
+                            started = False
+                if started:
+                    os.write(go_w, b"g")
+            finally:
+                os.close(report_r)
+                os.close(go_w)
+            stdout = process.get_pipe_transport(1)
+            assert stdout is not None
+            try:
+                if not started:
+                    os.close(life_w)
+                    life_done = True
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(asyncio.shield(turn.exited), timeout=5)
+                    raise ValueError("Worker turn was not started")
+                life_done = True
+                await turn.run(process, prompt, life_w)
+            finally:
+                # Reap the CLI, never wait for a detached descendant's pipe.
+                stdout.close()
+                await asyncio.shield(turn.exited)
+        return _decode(kind, turn.output, session)
     finally:
-        os.close(report_r)
-        os.close(go_w)
-    with closing(process):
-        stdout = process.get_pipe_transport(1)
-        assert stdout is not None
-        try:
-            if not started:
-                os.close(life_w)
-                with suppress(TimeoutError):
-                    await asyncio.wait_for(asyncio.shield(turn.exited), timeout=5)
-                raise ValueError("Worker turn was not started")
-            await turn.run(process, prompt, life_w)
-        finally:
-            # Reap the CLI, never wait for a detached descendant's pipe.
-            stdout.close()
-            await asyncio.shield(turn.exited)
-            # A keeper that ended by itself could not end the CLI's process group.
-            # The Client ends it here, and only while the recorded identity proves it.
-            if identity is not None and proves(*identity):
-                with suppress(ProcessLookupError, PermissionError):
-                    os.killpg(identity[1], signal.SIGKILL)
-    return _decode(kind, turn.output, session)
+        if not life_done:
+            # No turn took the pipe: close it, so that the keeper ends the gate.
+            os.close(life_w)
+        # A keeper that ended by itself could not end the CLI's process group. The
+        # Client ends it here, on every way out, and only while the recorded
+        # identity proves it.
+        if identity is not None and proves(*identity):
+            with suppress(ProcessLookupError, PermissionError):
+                os.killpg(identity[1], signal.SIGKILL)
 
 
 # The Supervisor's second check uses the keeper's proof. It reaches it through

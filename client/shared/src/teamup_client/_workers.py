@@ -236,7 +236,7 @@ class Supervisor:
                 self._clear_record(task)
             pending = retry
             if pending:
-                await asyncio.sleep(1)
+                await asyncio.sleep(30)
 
     async def _restore(self):
         rows = self.db.execute("""

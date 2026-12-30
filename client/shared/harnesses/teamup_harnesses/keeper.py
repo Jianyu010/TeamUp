@@ -28,19 +28,8 @@ _GATE_SECONDS = 2.0
 _ISOLATED = ["-P"] if sys.version_info >= (3, 11) else []
 
 
-def start_time(pid):
-    """The start time of a process as the system reports it, or None.
-
-    macOS reports an absolute time. Linux counts from the boot, so the identity
-    of the boot is part of the answer and it cannot repeat after a reboot.
-    """
-    try:
-        with open(f"/proc/{pid}/stat", "rb") as handle:
-            fields = handle.read().rsplit(b")", 1)[1].split()
-        with open("/proc/sys/kernel/random/boot_id") as handle:
-            return f"linux:{handle.read().strip()}:{fields[19].decode()}"
-    except (OSError, IndexError):
-        pass
+def _info(pid):
+    """The system's record of a process, or None when it has none."""
     try:
         import ctypes
 
@@ -59,14 +48,45 @@ def start_time(pid):
         info = _Info()
         size = ctypes.sizeof(info)
         if lib.proc_pidinfo(pid, 3, 0, ctypes.byref(info), size) == size:
-            return f"macos:{info.sec}.{info.usec}"
+            return info
     except Exception:  # noqa: BLE001 - a system without libproc answers None
         return None
     return None
 
 
+def start_time(pid):
+    """The start time of a process as the system reports it, or None.
+
+    macOS reports an absolute time. Linux counts from the boot, so the identity
+    of the boot is part of the answer and it cannot repeat after a reboot.
+    """
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as handle:
+            fields = handle.read().rsplit(b")", 1)[1].split()
+        with open("/proc/sys/kernel/random/boot_id") as handle:
+            return f"linux:{handle.read().strip()}:{fields[19].decode()}"
+    except (OSError, IndexError):
+        pass
+    info = _info(pid)
+    if info is None:
+        return None
+    return f"macos:{info.sec}.{info.usec}"
+
+
+def ended(pid):
+    """Whether the process has ended, without reaping it. A stopped one has not."""
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as handle:
+            return handle.read().rsplit(b")", 1)[1].split()[0] == b"Z"
+    except (OSError, IndexError):
+        pass
+    return _info(pid) is None
+
+
 def proves(pid, pgid, started):
-    """Whether the number still leads the recorded group with the recorded start time."""
+    """Whether the recorded number still leads the recorded group with the recorded start time."""
+    if pid != pgid or pid <= 1 or not started or started == "None":
+        return False
     if start_time(pid) != started:
         return False
     try:
@@ -75,45 +95,26 @@ def proves(pid, pgid, started):
         return False
 
 
-def _close_above(n):
-    try:
-        limit = os.sysconf("SC_OPEN_MAX")
-    except (ValueError, OSError):
-        limit = 1024
-    for fd in range(n + 1, limit):
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-
-
 def _gate(go, workspace, argv):
     ready, _, _ = select.select([go], [], [], _GATE_SECONDS)
     data = os.read(go, 1) if ready else b""
     if not data:
         # No "go": the gate ends by itself, and the CLI never runs.
         os._exit(0)
-    # The CLI inherits neither the gate's pipe nor any other pipe of the keeper.
-    _close_above(2)
+    # The keeper holds no other descriptor for the CLI: it closed them before it
+    # started the gate, and everything Python opened is closed on exec.
+    os.close(go)
     os.chdir(workspace)
     os.execvp(argv[0], argv)
 
 
 def _keeper(life, report, go_in, workspace, argv):
-    ended = False
-
-    def on_child(signum, frame):
-        nonlocal ended
-        ended = True
-
-    # Learn that the gate or the CLI ended without reaping it.
-    signal.signal(signal.SIGCHLD, on_child)
     gate_r, gate_w = os.pipe()
     ready_r, ready_w = os.pipe()
     pid = os.fork()
     if pid == 0:
-        os.close(gate_w)
-        os.close(ready_r)
+        for fd in (gate_w, ready_r, life, report, go_in):
+            os.close(fd)  # the gate and the CLI inherit no pipe of the keeper
         os.set_inheritable(gate_r, True)  # a pipe from os.pipe() is closed on exec
         os.setpgid(0, 0)
         os.write(ready_w, b"x")  # the gate is in its own process group now
@@ -127,10 +128,11 @@ def _keeper(life, report, go_in, workspace, argv):
     os.close(ready_r)
     os.close(0)  # the keeper holds neither the CLI's stdin nor its stdout
     os.close(1)
-    os.write(report, f"{pid} {os.getpgid(pid)} {start_time(pid)}\n".encode())
+    started = start_time(pid)
+    os.write(report, f"{pid} {os.getpgid(pid)} {started or 'None'}\n".encode())
     os.close(report)
     watched = [life, go_in]
-    while not ended:
+    while True:
         ready, _, _ = select.select(watched, [], [], 0.05)
         if go_in in ready:
             data = os.read(go_in, 1)
@@ -141,6 +143,8 @@ def _keeper(life, report, go_in, workspace, argv):
             watched.remove(go_in)
         if life in ready and not os.read(life, 1):
             break  # the Client is gone
+        if ended(pid):
+            break  # the CLI ended; one that is only stopped has not
     try:
         os.killpg(pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
