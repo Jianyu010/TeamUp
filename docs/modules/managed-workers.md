@@ -341,7 +341,7 @@ text.
 - *No member yet,* for example during the identity probe: nobody can speak for
   the worker. Only a redacted line on stderr shows it.
 
-**Delivery limit.** If the Client stops while sending an answer, the Server
+**Delivery limit before [finished-answer recovery](#a-finished-answer-is-delivered-an-unfinished-one-is-reported-1003).** If the Client stops while sending an answer, the Server
 may already have it, or the local queue may still hold the request without
 a receipt. A `conflict` on the same key does not distinguish those cases.
 The supervisor writes `interrupted_conflict` to stderr, sends nothing else
@@ -362,16 +362,15 @@ If the send cannot reach the Server or its outcome
 is unknown, the Client keeps the notice pending, rechecks authority and
 retries the same message under the same key. Later answers for that task
 wait for settlement. Retrying the notice never restarts the worker.
-When the queue returns `command_blocked`, the Client cannot tell whether
-the block is temporary. The supervisor repeats the checks and retries the
-same notice under the same key. Only `command_blocked` counts toward the
-limit, and restarting the Client resets the count. On the fifth blocked
-attempt, the supervisor stops retrying and writes a redacted line to stderr.
-If the queue permanently refused the notice, later answers can go through.
-If the unsent notice is still queued, the queue refuses later answers with
-`command_pending` until the Client reconnects. On a successful reconnect
-the queue delivers the notice once, and new answers can go through.
-The Client does not replay the answers refused in the meantime.
+With [step 1 of the room command contract](room-sync.md#durable-room-command-outcomes-1001),
+a failed prerequisite read before any possible send returns `unavailable`
+with state `temporary`. The queue keeps the notice and its place. The
+supervisor retries after rechecking authority, even after five such failures,
+without waiting for reconnect. An outage never counts toward the old
+five-block limit. Only a final block returns `command_blocked`. The
+supervisor stops retrying that notice, records a redacted reason and
+settles the task. The released slot allows later answers to proceed.
+
 The message goes out only if the usual checks still allow it: the
 policy, the member and the open task. If they do not, the Client sends nothing
 and leaves a redacted line on stderr.
@@ -463,186 +462,195 @@ contents the owner would not authorize the harness to process.
 
 ## A finished answer is delivered, an unfinished one is reported (#1003)
 
-For [#1003](https://github.com/Jianyu010/TeamUp/issues/1003). This section is its
-contract. It is contract only: no code follows before the integrator and a
-reviewer from another account agree, and it comes after the third candidate. It
-needs the contract of [#1001](https://github.com/Jianyu010/TeamUp/issues/1001)
-first; see "An answer that can never be delivered".
+[Issue #1003](https://github.com/Jianyu010/TeamUp/issues/1003) changes recovery
+after a worker has produced its answer. Both the contract and implementation of
+[durable room commands](room-sync.md#durable-room-command-outcomes-1001)
+must land first. Step 1 supplies outcomes, reasons and lookup of finished work.
+Step 2 supplies [local message controls](room-sync.md#local-message-controls-step-2).
+A reconnect alone cannot release an unknown answer. Until it is resolved or
+recovery stops, later commands from that member in the room can still receive
+`command_pending` across reconnects.
 
-**What changes.** A finished answer is kept until a matching receipt proves that
-the Server has it. It is repeated only while its outcome is unknown, under the
-same key and exactly as it was, and never after a receipt. The lead gets a
-finished answer once. An unfinished one is still reported as interrupted, as
-"When the Client ends" says. Never both.
+### When to send an answer
 
-**What stays.** A turn that was interrupted is never run again. The keys are the
-ones of today, `worker-<task>` and `wake-<event>`. The second check, the keeper
-and the gate are untouched.
+A turn is never run again. The charge, process checks, keeper and gate in
+[When the Client ends](#when-the-client-ends) still apply. Before the first
+send, the supervisor must be able to match the journal's turn and task to the
+queue's saved operation, including after a crash. Use `worker-<task>` for
+the first answer and `wake-<event>` for a mention. Once a finished answer
+is saved, never issue an interruption notice for that turn.
 
-### The states of a turn and its answer
+Before **each** send, including a live retry, reconnect dispatch, restart or
+Board repair, check permission against the recorded revision and verify that
+the turn is still current. Use the original worker member, Server generation,
+membership ID, message key and intent. A failed read proves neither withdrawal
+nor delivery. Wait for revalidation. A known withdrawal takes effect even
+offline. No worker CLI is needed for recovery.
 
-Every row is a state a restart can find. The columns say what is on disk, what
-each way of trying again does, what the lead gets, what the owner sees, and when
-the queue is free for the next turn. The rest of this section explains the table,
-and the tests come from it.
+| Turn found on disk | Live retry | Reconnect | Restart | Owner and queue |
+| --- | --- | --- | --- | --- |
+| Preparing, charged but no process or answer | No answer to retry | No dispatch | Retire the turn without stopping a process | Interrupted, no answer reservation |
+| Running, recorded process identity but no answer | No answer to retry | No dispatch | Stop remnants only with proof, then apply the interruption rules | Interrupted, no answer reservation |
+| Saved, proven unsent | Submit after both checks | Allow eligible dispatch only after both checks | Resume the saved request after both checks | Used place in `starting`, slot held |
+| Attempted, delivery unknown | Supervisor requests exact recovery | Only the supervisor can request recovery after reconnect | Same as live recovery | Used place in `starting`, slot held while recoverable |
+| Reviewable refusal | Repair as below | No blind replay | Resume with the persisted retry count | Draft retained, slot free |
+| Confirmed, settlement incomplete | No send | No send | Settle locally even after receipt cleanup | Used place in `active`, then `settled`, slot already free |
+| Settled, withdrawn, stopped or definitively refused | No answer retry | No answer retry | Finish any local cleanup | Reason or confirmation retained, answer slot free |
 
-| State | On disk | Live retry | Reconnect | Restart | What the lead gets | What the owner sees | Queue free for the next turn |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| Preparing, before the process starts | the turn record with its identifier, the reserved slot and the charge; no process identity, no answer | nothing to retry | nothing | no process ran, so nothing is stopped; the turn is never run again | the notice of "When the Client ends" if the worker has a member; nothing otherwise | the turn as interrupted; `interrupted_without_member` if there is no member | yes: no command was staged |
-| Running | the turn record with its identifier and the process number, group and start time; no answer yet | nothing to retry | nothing | the group ends with the Client; the next Client stops what is left, with proof; the turn is never run again | the notice, if the worker has a member; nothing otherwise | the turn as interrupted; `interrupted_without_member` if there is no member | yes: no command was staged |
-| Saved, never sent | the turn record, the charge with the task's key, and the staged command with its request and `attempts = 0` | sends it, after both checks | the automatic dispatch may send it, after both checks | the same request goes out under the same key, after both checks | the answer, once | a used place in state `starting` | no, until it is sent and settled |
-| Sent, outcome unknown | the same, with `attempts ≥ 1`, no receipt and no rejection | repeats the same request under the same key, after both checks; a local `conflict` sends nothing | the same | the same | the answer once, whenever an attempt lands; nothing more after the receipt | a used place in state `starting`; after seven days, "delivery could not be confirmed" | no, until a receipt, a rejection or the expiry cleanup |
-| Confirmed, journal not settled | the turn record with the confirmation; the command's text may be gone and its receipt cleaned up | nothing: after a receipt nothing is ever repeated | nothing | settles the turn locally: zero sends, no notice | nothing more; the lead already has the answer | a used place in state `active`, then `settled` | yes, from the receipt on; the settlement is local |
-| Settled | the turn record as settled; no text | nothing | nothing | nothing | nothing more | the used place as settled | yes |
-| Given up for certain | the turn record with the reason; the text deleted | nothing | nothing | nothing | one message that the answer existed and couldn't be delivered, but only when the Server refused the answer for good; under its own key, deduplicated, and only with current authorization | the reason in the status | yes, after the release |
-| Withdrawn | the turn record with the reason; the text deleted | nothing | nothing | nothing | nothing: the right to speak in that room is gone, or the answer is outdated | the withdrawn answer with its reason, without the text | yes, after the release |
-| Expired after seven days | the turn record as expired, the text deleted, and what is known about the delivery | nothing is sent any more | nothing is sent any more | nothing is sent; the first start past the expiry cleans up before any reconnect dispatch | nothing; an unknown outcome never claims a failure | "delivery could not be confirmed", or the confirmed failure if there was one | yes, after the cleanup |
-
-**Both checks before every send.** A live retry, a reconnect dispatch and a
-restart repeat ask the permissions first, with the stored revision, and they check
-that the turn is still the current one. A permission that was taken back, ran out
-or no longer covers the answer stops the repeat, and so does a turn that is no
-longer current.
-
-**A local `conflict` sends nothing.** The queue can raise a `conflict` locally
-when the key belongs to a different intent, before the Server is contacted.
-Repeating the colliding request under that key cannot resolve it. So there is
-zero dispatch on a mismatch, the original command stays as it is, and the
-conflict becomes visible: one redacted line on stderr and an entry in the owner's
-status. Only a matching receipt proves success.
-
-**The confirmation stays with the turn.** A matching receipt is recorded with the
-turn and stays there until the journal is settled, also after the queue has
-deleted the text and cleaned up its receipt. A restart that finds such a turn
-settles it locally, with zero sends and no notice.
+**What the lead sees.** A delivered answer appears once. Only an unfinished
+turn qualifies for the interruption notice above. Without a worker member,
+the lead sees nothing and the Client records `interrupted_without_member`.
+If a later turn's notice key is already taken, the lead gets nothing new
+and the Client records `interrupted_conflict`. A saved answer with a local
+key mismatch sends nothing. Leave the original operation untouched and
+record one redacted conflict line and one owner status entry. A local
+collision is no proof that the lead received the answer.
 
 ### Who owns the saved answer
 
-**The queue is the one owner, and the worker journal keeps no text.** The queue of
-`_room_commands.py` already stages a command, with its request, before it sends
-it. It lies in `<socket>.rooms.sqlite3`, a private file next to the Client's
-socket that only the local user can open, and that store deletes rows with
-`PRAGMA secure_delete = ON`. It survives a restart, and it never repeats a command
-on its own: only the caller may repeat one, under the same key. A second copy of
-a private conversation in the worker journal would be a second owner of the same
-thing, so the journal gets no text. This replaces the direction in the issue,
-which put the text into the journal.
+The queue holds the only recovery copy in `<socket>.rooms.sqlite3`. The
+worker journal retains the turn identifier, charge, operation reference,
+checks, retry count and eventual confirmation or reason without the text.
+Keep confirmation with the turn until settlement. If the Client stops before
+that record is written, consult the queue's durable disposition before
+deciding anything about delivery. The queue already clears the request at
+receipt for every command. Its [message text rule](room-sync.md#durable-room-command-outcomes-1001)
+also governs drafts and terminal refusals. A supervisor never edits the store.
 
-**The worker part owns the decision.** It knows the task, the event, the key and
-whether the answer may still be sent. It asks the Client's room side to repeat
-the stored command for the worker's own member, with the stored request, the
-stored key and the stored membership generation. It never rewrites the text.
+**Privacy limit.** No Client recovery surface, including logs, stderr or
+owner status, contains the answer or harness session identifier. The room
+message itself contains the delivered text. The store is private to the local
+account, but [#1008](https://github.com/Jianyu010/TeamUp/issues/1008) applies.
+A worker or any other process with the owner's rights can read the store.
+Profile copies, harness transcripts and worker files are outside this cleanup.
 
-**When it is written.** When the worker's session submits the finished answer,
-before the first attempt to send it, as today. The queue counts that first attempt
-when it stages the command (`dispatching=True`), and `rollback_command_dispatch`
-takes the count back when the attempt never left; that is the difference between
-"never sent" and "sent, outcome unknown" in the table.
+### Board review and refusal
 
-**When the text is deleted.** As soon as one of these is true:
+For a reviewable Board refusal, including a stale Board on an unsent answer,
+read and acknowledge the current Board as at registration. After both checks,
+resubmit the same answer under the same key. Allow at most three such repair
+retries per answer across restarts. After the last refusal, discard the
+reviewable draft with `withdraw_message` and record a definitive refusal.
+A Board error after a possible send proves no failure. Keep the unknown
+outcome and do not bypass the reservation to acknowledge a Board.
 
-- a matching receipt proves that the Server has the answer;
-- the answer is refused for good;
-- the answer is withdrawn, because the permission ended, the task or the room was
-  closed, the requester left, or a newer attempt for the same task has started;
-- the seven days are over.
+Use [Refused for good](room-sync.md#refused-for-good) on both the first send
+and repeats. This includes a Server conflict. The queue erases the text in
+the refusal transaction. Only a definitive refusal warrants a failure notice.
+Tell the lead once that an answer existed and could not be delivered, under
+a separate stable key, with current authorization. If the notice cannot be
+sent, record that in owner status. If a previous send might have succeeded,
+report “delivery could not be confirmed” to the owner and send no failure
+notice. A late matching receipt updates the owner’s status to confirmed.
 
-The store already clears a request: `reject_command` sets it to null unless the
-draft is kept, and `block_command(..., redact=True)` sets it to null as well. A
-withdrawal uses one of these two. Deleting the text never deletes the record of
-the turn, its confirmation or its reason.
+### When recovery ends without a room message
 
-**The privacy promise is scoped to recovery surfaces.** The text is sent to the
-room as the answer, and that is its purpose. It never appears in a log line, on
-stderr, in the status or in any other recovery surface.
+Every Client checks saved worker answers before allowing reconnect dispatch,
+including a Client started without `--worker-policy`. This cleanup does not
+depend on #993. Without the option there is no current permission. Even
+forgetting it ends recovery. The owner sees that the option was missing.
 
-### An answer that may no longer be sent
+For an unsent answer or retained reviewable draft, request `withdraw_message`.
+For an unknown answer, explicitly request `stop_trying` and preserve delivery
+uncertainty. A worker withdrawal describes the decision to end recovery,
+never proof of non-delivery. If a claim wins, reread the disposition before
+acting. Honor confirmation even if authority has since ended. A failed
+cleanup remains pending for another attempt. Never send while cleanup is due.
 
-An answer whose permission has ended in the meantime, whose task or room is
-closed, whose requester has left, or whose task has a newer attempt, is withdrawn:
-it is not sent, and nothing goes into the room, because the right to speak there is
-gone or the answer is outdated. The Client writes one redacted line on stderr that
-names the task number and which of the four reasons it was, the text is deleted,
-and the owner's status shows the withdrawn answer with its reason, without the
-text. This is the row "Withdrawn" of the table.
+For each withdrawal or room invalidation, write one redacted stderr line
+naming the task and reason and one entry in owner status with the known
+delivery state. Use [the queue's reported reason](room-sync.md#one-reason-for-each-invalidation)
+for room decisions, including those made by another caller.
 
-### An answer that is given up
+| What ended recovery | What the owner sees | What the lead sees |
+| --- | --- | --- |
+| Permission revoked, expired or missing | Withdrawn and why, including missing policy | No signal. The worker no longer has permission to speak. |
+| Newer task attempt | Earlier answer superseded | No message from the old turn. The new attempt can answer. |
+| Task closed | Task closed | No further answer requested |
+| Requester left | Requester departed | No notice to the departed requester |
+| Server generation changed | “Dropped, the Server was restored” and any earlier uncertainty | No replay into the restored room, which might duplicate the answer |
+| Membership gone or replaced | Captured membership changed | No message under a new membership |
+| Access lost, including room closure | Access lost and the known cause | No new room message |
+| Worker left the room | Departure invalidated the answer | No message after leaving |
+| Required capability disappeared | Recovery ended for lack of capability | No fallback send |
 
-**A finished answer is never dropped silently.** If the Server refused it for
-good, the lead gets one message saying that the answer existed and couldn't be
-delivered, as soon as a message can get through. A withdrawal sends nothing into
-the room, and the owner's status shows it with its reason. That message has a key of its
-own, is deduplicated like every other message, and needs the current
-authorization, like the notice of "When the Client ends". If it cannot be sent,
-the owner sees it in the status.
+**Limit for the lead.** Revoking permission after the answer was saved does
+not close the task or remove the worker member. No withdrawal message goes
+out, even under another key. The lead cannot distinguish this from a turn
+still running. Only the owner sees the withdrawal in status.
 
-**"Couldn't be delivered" is reserved for a refusal for good**: the Server
-rejected the answer. For a dispatch whose
-outcome is unknown, the status says "delivery could not be confirmed", and no
-failure notice goes out. Expiry alone never proves non-delivery. The lead never
-gets both the answer and a failure notice.
-
-**How long an unconfirmed answer is kept at most: seven days after the turn
-ended.** A restart never gives an answer up by itself, so two restarts during an
-outage cannot lose the only undelivered answer. The bound exists because the text
-is a private conversation and should not stay on disk for months; seven days
-covers an outage over a weekend. When the seven days are over, nothing is sent any
-more: not live, not by a reconnect, and not at a start. Only the text is deleted.
-That the answer existed, and what is known about its delivery, stays in the
-owner's status.
-
-### An answer that can never be delivered
-
-An unresolved command holds up every later command of the same member in the same
-room, so an answer that can never be delivered would hold up the same worker's
-later ones. Two things from #1001 are needed: an answer that tells a short outage
-from a refusal for good, and a safe way to release a message from the queue. The
-release is what frees the queue in the last column of the table.
-
-**#1001 comes first.** Its contract belongs to `docs/modules/room-sync.md` and all
-callers of the queue have to agree with it. Without it, releasing an answer during
-an outage would lose an answer that could still have been sent. Until it is in,
-the known limit of #970 stays: later answers of that worker can be refused with
-`command_pending` until the Client connects again.
+**Seven days from the end of the turn.** A restart alone never discards
+an answer. A Server restore detected on restart is different, because the
+restored Server may have lost the key. Two offline restarts do not reset the
+deadline. At expiry the supervisor ends recovery locally before any further
+send, including on the first start after the deadline. Use the controls above
+even offline. Keep the fact of the answer and its disposition. Expiry proves
+no failure and sends no notice. A previously confirmed answer stays confirmed.
 
 ### Older journals and older Clients
 
-The saved answer lies in the queue's store, not in the worker journal, so no
-journal of an older version has to understand it. An older Client finds an
-unresolved command and, as today, neither repeats it nor withdraws it: the lead
-may get neither the answer nor the notice, and later answers of that worker can
-be refused. Going back to an older version leaves the command where it is. A newer
-Client that takes over again repeats it only if it belongs to the newest attempt
-of its task; an answer of an earlier attempt is withdrawn and deleted, and one
-line on stderr says so.
-
-### The notice and the answer
-
-The notice of "When the Client ends" is right when no finished answer was saved,
-and only then. When an answer was saved, the answer replaces the notice: no notice
-goes out under that key. A turn that was interrupted before its answer was
-finished is still never run again.
+An older journal need not hold the answer. An older Client cannot make the
+worker recovery decision for an unresolved attempted send. Neither the
+lead nor the owner gets a recovery signal. Text can remain in the store and
+later answers can be blocked until a newer Client opens it. On return, check
+the deadline, current authority and newest attempt before dispatch. Settle
+an older permanently blocked answer before the queue clears its remaining
+text. Never infer permission or a new turn from a legacy key alone.
 
 ### Simple use cases for #1003
 
-Each line says what must be seen. The tests come from these and from the table.
+The dependency column names the last queue step needed. “Existing” uses
+the interruption path. Count requests at the relay, separately from
+messages visible in the room. Count retries after the stated event and
+exclude unrelated reads. For every recovery case count zero restarts of
+the original worker turn.
 
-| Situation | What must be seen |
-| --- | --- |
-| The Client is killed while it sends an answer that the Server never received | after the restart the lead gets the answer once, and no notice about an interruption |
-| The same, but the Server had received it | the lead still has it exactly once, and nothing more is sent |
-| The connection breaks while the answer is sent, and the Client keeps running | the lead gets the answer once, without a restart |
-| After the three cases above, the next answer on that task | it goes out at once |
-| The permission was taken back, the task was closed, the room was closed, the requester left or a newer attempt started | nothing is sent and nothing goes into the room; one redacted line on stderr names the task number and the reason; the text is deleted; the status shows the withdrawn answer with its reason, without the text |
-| The Client is killed before the process starts | no process ran; the turn is never run again; the notice goes out if the worker has a member, and `interrupted_without_member` if it has none |
-| The Client is killed before the answer is finished, while the process runs | the group ends with the Client; the next Client stops what is left, with proof; the notice goes out as today |
-| An older Client opens the store and a newer one takes over again | no old answer is sent for a newer turn; the newer Client repeats only what belongs to the newest attempt |
-| A newer attempt for the same task starts | the earlier attempt's saved answer is withdrawn and deleted, and one line on stderr says so |
-| A local `conflict`, because the key belongs to a different intent | zero dispatch; the original command stays; one redacted line on stderr and an entry in the status make the conflict visible |
-| A matching receipt | nothing is repeated again, live, by a reconnect or at a start |
-| A restart finds a confirmed turn whose journal is not settled, also after the text was deleted and the receipt cleaned up | it settles the turn locally, with zero sends and no notice |
-| A retry is due, and the turn is no longer the current one | nothing is sent |
-| Two restarts during an outage, then recovery | the answer is still there, it is repeated once, and a later turn works |
-| An offline restart on day eight | no replay; a later turn proceeds; the status says "delivery could not be confirmed", and no failure notice goes out |
-| The Server refuses the answer for good | the lead gets one message that the answer existed and couldn't be delivered, under its own key, deduplicated, and only with current authorization |
-| The text is looked for in a log, on stderr or in the status | it is not there; it is only in the room message itself |
+| ID | Situation | What to count or inspect | Dependency |
+| --- | --- | --- | --- |
+| 01 | Kill before process launch with a member | Zero launches, one interruption notice | Existing |
+| 02 | Kill before a member exists | Zero notices, one `interrupted_without_member` | Existing |
+| 03 | Kill a running turn before saving | One interruption notice, zero answers, no surviving proven group | Existing |
+| 04 | Later interruption with occupied notice key | Zero new messages, one `interrupted_conflict` | Existing |
+| 05 | Kill after the relay swallows an answer | One answer after restart, zero interruption notices | 1 |
+| 06 | Kill after the Server receives the answer | One room answer total, zero extra notices | 1 |
+| 07 | Break connection while sending and keep Client alive | One answer, zero notices without restart | 1 |
+| 08 | Next mention after each successful recovery | One follow-up answer and one new turn | 1 |
+| 09 | Two offline restarts before recovery | One answer after service returns, one successful follow-up | 1 |
+| 10 | Reconnect with proven unsent answer and both checks valid | One eligible answer POST and one delivery | 1 |
+| 11 | Live retry after permission ends | Zero further answer POSTs, one reason in owner status | 2 |
+| 12 | Reconnect after permission ends | Zero answer POSTs before or after cleanup | 2 |
+| 13 | Live retry for a superseded turn | Zero old answer POSTs | 2 |
+| 14 | Reconnect for a superseded turn | Zero old answer POSTs | 2 |
+| 15 | Restart without the worker option after revocation | Zero sends, unchanged task and membership, owner sees missing permission | 2 |
+| 16 | Restart after task closure | Zero sends, owner sees task closed | 2 |
+| 17 | Restart after room closure | Zero sends, owner sees access lost | 1 |
+| 18 | Restart after requester leaves | Zero sends even on rejoin, owner sees departure | 2 |
+| 19 | Restart after a newer attempt | Zero old sends, owner sees superseded answer | 2 |
+| 20 | Restore Server before recovery | Zero replay POSTs, status says Server restored | 1 |
+| 21 | Replace worker membership | Zero sends under replacement, status names membership change | 1 |
+| 22 | Revoke room access | Zero sends, status names access loss | 1 |
+| 23 | Worker leaves | Zero sends, status names departure | 1 |
+| 24 | Remove required capability | Zero fallback POSTs, status names capability loss | 1 |
+| 25 | Local conflict with another intent | Zero POSTs, original unchanged, one redacted line and one status entry | 1 |
+| 26 | Matching receipt before live retry | Zero further answer POSTs | 1 |
+| 27 | Matching receipt before reconnect | Zero further answer POSTs | 1 |
+| 28 | Restart with confirmation after receipt cleanup and before settlement | One local settlement, zero POSTs or notices | 1 |
+| 29 | First Board read refusal | Read and acknowledge, one same-key resubmission after both checks | 1 |
+| 30 | First Board acknowledgement refusal | One acknowledgement and one same-key resubmission | 1 |
+| 31 | Stale Board before a first send | Zero stale POSTs, preserved draft, one reviewed submission | 1 |
+| 32 | Board refusals across restarts | Three repair retries at most, zero remaining draft copies after exhaustion | 2 |
+| 33 | Board refusal after uncertain dispatch | Zero failure notices, unknown status, draft retained | 1 |
+| 34 | Server conflict on first send | Zero retained text, one authorized failure notice under a separate key | 1 |
+| 35 | Other definitive Server refusal | One authorized notice across retries, no answer, no retained text | 1 |
+| 36 | Permanent refusal after uncertain send | Zero failure notices, no text, owner sees unknown, next turn proceeds | 1 |
+| 37 | Failure notice lacks authorization | Zero notice POSTs, one owner status entry | 1 |
+| 38 | Offline restart on day eight with unknown delivery | Zero sends, no text, unknown status, next turn proceeds when online | 2 |
+| 39 | Expiry while running with unsent answer | Zero later dispatches, no text, no failure notice | 2 |
+| 40 | Older Client opens unresolved attempted answer | Zero recovery signals, text still present | 1 |
+| 41 | New Client returns to an obsolete saved answer | Zero old sends, one cleanup, newest turn eligible | 2 |
+| 42 | Inspect recovery surfaces | Zero answer or session identifier matches in logs, stderr and status | 1 |
+| 43 | Late receipt after stopping recovery | One confirmation, zero new sends or failure notices | 2 |
+
+For rows 15–24 also check one redacted line and one owner status entry for
+the task and reason, zero retained answer text and zero new room notices.
+For a possible earlier delivery, verify that status preserves uncertainty.
