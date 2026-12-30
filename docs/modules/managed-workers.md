@@ -351,13 +351,21 @@ worker in the same room even across reconnects. A new task with a different
 worker member has its own queue.
 
 **Running mark without a process.** At startup handle each task separately.
-With #1003, use the matching turn record, regardless of Client version.
+With #1003, check the matching turn record and the queue, regardless of
+Client version. “No answer saved” requires both a matching no-answer record
+and a successful queue lookup finding no answer operation for that turn.
+If the queue saved the answer before the journal recorded it, recover that
+answer. If the lookup fails, the task waits. Send nothing until it succeeds.
 
 | Evidence for this turn | Action |
 | --- | --- |
 | No answer saved | Apply the usual interruption checks. With a worker member, send one notice under `worker-<task>` for the first turn or `wake-<event>` for a later mention. Never rerun the turn or refund the charge. |
 | Answer saved | Recover the saved answer. Never send an interruption notice. |
-| Missing, unreadable or mismatched record, including a mark written after downgrade | Retire the mark without a notice. Write one neutral `running_without_process` line to stderr for that task. |
+| Missing, unreadable or mismatched record, including a mark written after downgrade | Retire the mark without a notice or owner status entry. Write one neutral `running_without_process` line to stderr for that task. |
+
+A first turn for which an older Client left only a reserved launch also
+counts as a missing record. Keep the charge and never launch again. The
+lead hears nothing because there is no record of what happened.
 
 An unexpected error while processing a notice leaves a redacted line on
 stderr. The supervisor settles that task and continues with the others.
@@ -649,7 +657,7 @@ including those outside the displayed list.
 - Keep the first `reason`. Use the queue’s reason or the Server code for
   another refusal. Worker reasons are `permission_missing` (started without
   the option), `permission_ended`, `superseded`, `task_closed`,
-  `requester_left`, `expired` and `board_refused`.
+  `requester_left`, `expired`, `board_refused` and `no_member`.
 - `notice` is `null` unless a failure notice is due. In that case it
   starts at `not_sent` and stays there for a provably unsent, refused
   or unauthorized notice. Use `unknown` while delivery is uncertain,
@@ -662,8 +670,19 @@ Never expose it in a room, to a session tool or to the Server. Exclude
 answer, question and notice text, harness session identifiers, caller
 keys and queue operation references.
 
-The journal entry is authoritative. After saving it, write one JSON line
-to stderr in the form below. If the Client crashes between those writes,
+Each interruption notice that ends without confirmation has one
+`interruption_notice` entry, including when no member exists. After saving
+the entry, write at most one redacted line to stderr for the turn.
+
+- With no worker member, use `never_sent` and reason `no_member`. Write
+  `interrupted_without_member` as the only line.
+- With an occupied notice key, write only `interrupted_conflict`. Record
+  `never_sent` for a local mismatch, `refused` for a definitive first Server
+  refusal or `unknown` if a previous attempt may have succeeded.
+- For every other ending without confirmation, write `recovery_ended` as
+  shown below.
+
+The journal entry is authoritative. If the Client crashes between those writes,
 the line is missing. Never backfill it on restart or write a second line
 for a late receipt.
 
@@ -696,9 +715,9 @@ the original worker turn.
 | ID | Situation | What to count or inspect | Dependency |
 | --- | --- | --- | --- |
 | 01 | Kill before process launch with a member and a matching no-answer record, first or later turn | Zero launches, one interruption notice under the turn’s key, no refund | 1 |
-| 02 | Kill before a member exists | Zero notices, one `interrupted_without_member` | Existing |
+| 02 | Kill before a member exists | Zero notices, one `interruption_notice` entry with `never_sent` and `no_member`, only the `interrupted_without_member` line | 1 |
 | 03 | Kill a running turn before saving | One interruption notice, zero answers, no surviving proven group | Existing |
-| 04 | Later interruption with occupied notice key | Zero new messages, one `interrupted_conflict` | Existing |
+| 04 | Later interruption with occupied notice key | Zero new messages, one `interruption_notice` entry with `never_sent`, `refused` or `unknown` according to the evidence, only the `interrupted_conflict` line | 1 |
 | 05 | Kill after the relay swallows an answer | One answer after restart, zero interruption notices | 1 |
 | 06 | Kill after the Server receives the answer | One room answer total, zero extra notices | 1 |
 | 07 | Break connection while sending and keep Client alive | One answer, zero notices without restart | 1 |
@@ -744,12 +763,14 @@ the original worker turn.
 | 47 | Repair budget exhausted while delivery remains unknown | Zero failure notices, recovery stopped, status still unknown | 2 |
 | 48 | Same task number in two rooms | Two distinct entries with the correct room and task IDs | 1 |
 | 49 | Late matching receipt for an unknown ending | Same entry now confirmed, unchanged reason, time and total, zero extra stderr lines | 2 |
-| 50 | Restart after recording an ending | Entry survives. One `recovery_ended` line across both starts, or zero if killed between writes. Never two. | 1 |
+| 50 | Restart after recording an ending that uses `recovery_ended` | Entry survives. One `recovery_ended` line across both starts, or zero if killed between writes. Never two. | 1 |
 | 51 | Record the 101st ending | Total 101, exactly 100 shown newest first, oldest omitted | 1 |
 | 52 | Owner requests status without `--worker-policy` | Both fields are returned and prior endings remain visible | 1 |
 | 53 | Failure notice response lost, receipt arrives late | One answer entry. Only `notice` changes from `unknown` to `sent`. Delivery remains `refused`, no second line. | 2 |
 | 54 | Kill after a later mention is marked with no answer but before its process starts | One notice under `wake-<event>`, no repeated turn, next mention answered once | 1 |
-| 55 | A real older Client writes a processless mark between two starts of the newer Client, with no matching turn record | Zero notices, one `running_without_process` line | 1 |
+| 55 | A real older Client writes a processless mark between two starts of the newer Client, with no matching turn record | Zero notices, no ending entry, one `running_without_process` line | 1 |
+| 56 | Kill after the queue saves an answer but before the journal records it | No send while the queue is unreadable. After restart and successful lookup, one answer, zero interruption notices and zero second turns | 1 |
+| 57 | An older Client leaves only the reserved first launch without a process or matching turn record | One `running_without_process` line, zero notices, ending entries, second launches or refunds | 1 |
 
 For rows 15–24 also check one redacted line and one owner status entry for
 the task and reason, zero retained answer text and zero new room notices.
