@@ -221,6 +221,7 @@ ROUTES = (
     task("finish", {"outcome": "stale", "outcome_reason": "Owner left", "expected_version": 4}),
     Route("/api/admin/session", (call("reader.admin_session"),), private_only=True),
     # Owner release of interrupted Codex mentions (#951, contract in pull request 964). The
+    # confirmation token has the contract's format, 64 lowercase hexadecimal characters.
     # handler checks ``expected_member`` against the Console session itself, so the reader sees
     # the session and, for the chat, the confirmation; see client-console.md.
     Route(
@@ -235,9 +236,9 @@ ROUTES = (
     ),
     Route(
         "/api/sessions/release-chat",
-        (call("reader.console_release_chat", SESSION, "t" * 43, True, True),),
+        (call("reader.console_release_chat", SESSION, "0123456789abcdef" * 4, True, True),),
         {"session": SESSION, "expected_member": MEMBER},
-        {"token": "t" * 43, "no_turn_running": True, "responsibility": True},
+        {"token": "0123456789abcdef" * 4, "no_turn_running": True, "responsibility": True},
     ),
     Route(
         "/api/connection", (call("connection.set_intent", "disconnected"),),

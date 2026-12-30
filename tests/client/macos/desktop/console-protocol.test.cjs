@@ -160,7 +160,7 @@ test("relays named reads and writes with the main process credential", async (t)
     ["/api/codex-owner-release", {}],
     ["/api/codex-owner-release", json({ enabled: true })],
     [releaseReview, json({})],
-    [releaseChat, json({ token: "t".repeat(43), no_turn_running: true, responsibility: true })],
+    [releaseChat, json({ token: "0123456789abcdef".repeat(4), no_turn_running: true, responsibility: true })],
   ];
   for (const [path, options] of releaseRoutes) {
     assert.equal((await handle(consoleRequest(path, options, "https://example.org"))).status, 403, path);
