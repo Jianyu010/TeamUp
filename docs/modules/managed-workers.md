@@ -494,6 +494,13 @@ The worker manager mints the turn identifier, and it is opaque. The room side's
 link and the permission's charge carry it, so that the three records can be
 joined without the manager holding anything about a room.
 
+The rest of the Client reaches the worker part today through `running`, `review`,
+`owns`, `submit_event` and the driver call of the key `managed-worker`. With this
+section these become calls on the room side, which then asks the permissions and
+the manager. The worker modules keep importing only the Client's configuration,
+its local files, its protocol types and its IPC wrapper, and they reach a harness
+only through the injected turn function.
+
 What the manager stores and what it is handed is tested through this interface
 inside one process, not through a Client. The status of "Seeing the manager" is
 checked with a real Client as well.
@@ -595,11 +602,11 @@ nothing, and whatever it answers today stays.
 interface. In step 1 it answers:
 
 ```json
-{"manager": true, "instance_id": "…", "platform": "darwin", "supported": true, "running_turns": 0}
+{"manager": true, "manager_id": "…", "platform": "darwin", "supported": true, "running_turns": 0}
 ```
 
 `platform` is what `sys.platform` reports, and `supported` says whether a managed
-worker can run there. `instance_id` is new at every start of the Client and stays
+worker can run there. `manager_id` is new at every start of the Client and stays
 the same until the Client ends, whatever happens in rooms. The status never shows
 a room or a permission as something the manager holds.
 
@@ -703,10 +710,14 @@ Nothing runs twice, and no used place comes back.
   follows the recovery table of "When the Client ends".
 - **Who reports.** An interrupted start is told to the lead only when the worker
   has a member, under the key the result would have had, as today. Before the
-  worker has a member there is no room message: the Client writes the redacted
-  line `interrupted_without_member`, as today, and the charge shows in the owner's
-  status as a used place with the state `spent`. "No room message" is what the
-  room sees; a "local diagnostic" is a line on stderr and the owner's status.
+  worker has a member there is no room message, and the charge shows in the
+  owner's status as a used place with the state `spent`. "No room message" is what
+  the room sees; a "local diagnostic" is a line on stderr and the owner's status.
+- **One line for each launch.** A charge without a link writes
+  `worker_charge_without_link`. A charge with a link and without a process
+  identity writes `worker_launch_without_process`. Every other start that is
+  interrupted before the worker has a member writes `interrupted_without_member`,
+  as today. A launch writes one of these three, never two.
 - **A restart.** The permissions are back with their end times and their used
   places. The manager's second check stops what an earlier run left behind, with
   the recorded proof. An interrupted turn is never run again.
@@ -771,9 +782,9 @@ the order of the text above.
 
 | Step | Situation | What must be seen |
 | --- | --- | --- |
-| 1 | A normally started Client, without the option | the manager exists; `instance_id` is new at this start and stays the same until the Client ends; the status shows it |
+| 1 | A normally started Client, without the option | the manager exists; `manager_id` is new at this start and stays the same until the Client ends; the status shows it |
 | 1 | The same Client, with no permission | no process, no thread, no timer and no file; `<socket>.workers.sqlite3` does not exist; nothing new is said in a room |
-| 1 | A member joins or leaves a room | the worker manager is not created, ended or restarted, and `instance_id` stays the same |
+| 1 | A member joins or leaves a room | the worker manager is not created, ended or restarted, and `manager_id` stays the same |
 | 1 | Native Windows | no journal file, no permission record and no process; the status works and says that the platform is not supported |
 | 2 | A normally started Client gets its first permission and starts a worker | the worker starts without a restart of the Client |
 | 2 | One Client holds permissions for three rooms | three separate records, and a launch in one room uses that room's permission only |
@@ -797,7 +808,7 @@ the order of the text above.
 | 3 | A crash right after step 3, without a link, then a retry | the retry finds the task's key, is not charged again and starts nothing; the charge without a link is retired with `worker_charge_without_link` |
 | 3 | A waiting request under a permission that was taken back or ran out | it is refused, it spends no used place, and it has to be submitted again as a new task |
 | 3 | After a restart | valid permissions are back, used places stay used, and no old task runs again |
-| 3 | A crash after the link and before the process identity | nothing runs; the place stays spent; no room message, one line `worker_launch_without_process`, and the charge shows in the status as `spent` |
+| 3 | A crash after the link and before the process identity | nothing runs; the place stays spent; no room message, exactly one line `worker_launch_without_process`, and the charge shows in the status as `spent` |
 | 3 | A crash after the process identity and before "go" | the gate ends by itself; the turn is never run again; the place stays spent |
 | 3 | A spent launch without a process, next to a reply mark that says `running` without a process | the two are told apart; the first sends no room message and leaves a local diagnostic, the second follows the recovery table of "When the Client ends" |
 | 3 | A retry of the same task after a crash | one place is charged in all, and nothing runs again |
