@@ -146,7 +146,7 @@ jobs:
     name: 3 · Linux UT · Server
     if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
@@ -341,12 +341,44 @@ jobs:
       - name: Cross-process tests (server, clients, MCP sessions)
         run: >-
           uv run --no-sync python -m pytest -q tests/integration tests/plugin/mcp
+          --ignore-glob='tests/integration/test_worker_*.py'
           -p scripts.ci.pytest_outcomes --outcomes-file=results/linux-st.jsonl
       - name: Keep outcomes
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
           name: outcomes-linux-st
+          path: results/*.jsonl
+          overwrite: true
+          retention-days: 30
+          if-no-files-found: error
+
+  linux-st-workers:
+    name: 3 · Linux ST · Workers
+    needs: [lint, architecture]
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        run: python -m pip install uv==0.11.14
+      - name: Sync the locked workspace
+        run: uv sync --frozen --all-packages
+      - name: Worker integration tests
+        run: >-
+          uv run --no-sync python -m pytest -q tests/integration/test_worker_*.py
+          -p scripts.ci.pytest_outcomes --outcomes-file=results/linux-st-workers.jsonl
+      - name: Keep outcomes
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: outcomes-linux-st-workers
           path: results/*.jsonl
           overwrite: true
           retention-days: 30
@@ -1274,7 +1306,7 @@ jobs:
 
   windows-coverage:
     name: 3 · Windows Coverage
-    needs: [linux-ut-server, linux-ut-client, linux-ut, linux-st, linux-st-console, linux-st-cross, linux-st-cross-move, linux-st-cross-personal, contract, install, windows-server-members, windows-server, windows-client, windows-unit, windows-st, windows-st-console, windows-st-cross, windows-st-cross-move, windows-st-cross-personal, windows-contract, windows-install]
+    needs: [linux-ut-server, linux-ut-client, linux-ut, linux-st, linux-st-workers, linux-st-console, linux-st-cross, linux-st-cross-move, linux-st-cross-personal, contract, install, windows-server-members, windows-server, windows-client, windows-unit, windows-st, windows-st-console, windows-st-cross, windows-st-cross-move, windows-st-cross-personal, windows-contract, windows-install]
     # Runs only when every upstream job finished; otherwise ends skipped, which the gate
     # treats as no verdict (docs/ci/contract.md, "Pull request Windows coverage").
     if: ${{ always() && !contains(needs.*.result, 'cancelled') && !contains(needs.*.result, 'skipped') }}
@@ -1295,7 +1327,7 @@ jobs:
         run: |
           python3 -m scripts.ci.windows_pytest coverage \
             --linux outcomes/outcomes-linux-ut-server/linux-ut-server.jsonl outcomes/outcomes-linux-ut-client/linux-ut-client.jsonl outcomes/outcomes-linux-ut/linux-ut.jsonl \
-            outcomes/outcomes-linux-st/linux-st.jsonl outcomes/outcomes-linux-st-console/linux-st-console.jsonl outcomes/outcomes-linux-st-cross/linux-st-cross.jsonl \
+            outcomes/outcomes-linux-st/linux-st.jsonl outcomes/outcomes-linux-st-workers/linux-st-workers.jsonl outcomes/outcomes-linux-st-console/linux-st-console.jsonl outcomes/outcomes-linux-st-cross/linux-st-cross.jsonl \
             outcomes/outcomes-linux-st-cross-move/linux-st-cross-move.jsonl \
             outcomes/outcomes-linux-st-cross-personal/linux-st-cross-personal.jsonl outcomes/outcomes-linux-contract/linux-contract.jsonl outcomes/outcomes-linux-install/linux-install.jsonl \
             --windows outcomes/outcomes-windows-server-members/windows-server-members.jsonl outcomes/outcomes-windows-server-members/windows-server-members.excluded.jsonl \
