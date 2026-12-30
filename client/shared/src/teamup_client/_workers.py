@@ -215,7 +215,7 @@ class Supervisor:
                              and worker.member in current["participant_member_ids"])
                     await self._child(
                         worker, "send_message", room_id=self.room, client_message_id=key,
-                        text=(f"#{number} TeamUp · the worker for task #{number} was interrupted "
+                        text=(f"TeamUp · the worker for task #{number} was interrupted "
                               "when its Client stopped. This answer will not come."),
                         mention_member_id=self._lead(worker),
                         **({"wake_event_id": event[0]} if event else {}),
@@ -236,7 +236,7 @@ class Supervisor:
                 self._clear_record(task)
             pending = retry
             if pending:
-                await asyncio.sleep(30)
+                await asyncio.sleep(1)
 
     async def _restore(self):
         rows = self.db.execute("""

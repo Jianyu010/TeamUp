@@ -185,12 +185,14 @@ async def run_turn(kind: str, executable: Path, home: Path, workspace: Path,
     for fd in (life_r, report_w, go_r):
         os.close(fd)
     started = False
+    identity = None
     try:
         line = await asyncio.to_thread(_read_line, report_r)
         if line:
             pid, pgid, when = line.split(" ", 2)
+            identity = (int(pid), int(pgid), when)
             try:
-                started = bool(record(int(pid), int(pgid), when))
+                started = bool(record(*identity))
             except Exception:  # noqa: BLE001 - a failed record means no "go"
                 started = False
         if started:
@@ -212,6 +214,11 @@ async def run_turn(kind: str, executable: Path, home: Path, workspace: Path,
             # Reap the CLI, never wait for a detached descendant's pipe.
             stdout.close()
             await asyncio.shield(turn.exited)
+            # A keeper that ended by itself could not end the CLI's process group.
+            # The Client ends it here, and only while the recorded identity proves it.
+            if identity is not None and proves(*identity):
+                with suppress(ProcessLookupError, PermissionError):
+                    os.killpg(identity[1], signal.SIGKILL)
     return _decode(kind, turn.output, session)
 
 
