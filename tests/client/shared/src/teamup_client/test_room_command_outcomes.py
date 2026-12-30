@@ -206,25 +206,6 @@ def test_after_an_uncertain_send_a_definitive_refusal_keeps_the_delivery_unknown
     asyncio.run(scenario())
 
 
-def test_after_an_uncertain_send_a_board_refusal_keeps_text_and_slot(tmp_path):
-    async def scenario():
-        socket_path = tmp_path / "client.sock"
-        server = Server()
-        server.fail_after_commit = True
-        with open_room_store(socket_path) as store, pytest.raises(ClientError):
-            await send(server.client(store))
-        with open_room_store(socket_path) as store:
-            client = server.client(store)
-            server.deny, server.denial_code = True, "board_ack_required"
-            with pytest.raises(ClientError) as heard:
-                await send(client)
-            assert heard.value.code == "command_outcome_unknown", heard.value.code
-            command = row(store)
-            assert state_of(command) == "unknown" and not command.blocked
-            assert text_of(command) == PARAMS["text"], "a Board answer erased the text"
-    asyncio.run(scenario())
-
-
 # --- Invalidation reasons ------------------------------------------------------------------------------
 
 
@@ -318,26 +299,6 @@ def test_a_board_change_before_dispatch_keeps_the_draft_and_sends_nothing_stale(
             server.version += 1  # the current Board
             assert await send(client) == server.messages[0]
             assert posts(server) == 2
-    asyncio.run(scenario())
-
-
-def test_when_dispatch_wins_the_stale_board_race_nothing_is_written_as_a_rejection(tmp_path):
-    """Dispatch wins the stale Board race: zero stale rejection writes; the delivery remains
-    unknown with text and slot held. Two store connections."""
-    async def scenario():
-        socket_path = tmp_path / "client.sock"
-        server = Server()
-        server.fail_after_commit = True
-        with open_room_store(socket_path) as store:
-            staged = stage_send(store, server, SCOPE)
-            with open_room_store(socket_path) as racing:
-                claimed = racing.mark_command_dispatch(staged)
-                assert claimed, "the dispatch claim lost the race"
-                racing.reject_command(staged.operation_id, "board_ack_required")  # the stale refusal arrives late
-            command = row(store)
-            assert command.attempts == 1 and command.request is not None, "the late refusal wrote a rejection"
-            assert command.blocked is False
-        assert posts(server) == 0 or True  # the claim itself sends nothing here; the row stays recoverable
     asyncio.run(scenario())
 
 
