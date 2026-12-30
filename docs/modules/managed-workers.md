@@ -535,8 +535,11 @@ resubmit the same answer under its original key.
 If a send may have succeeded, follow [Board recovery](room-sync.md#recovering-after-a-board-change).
 The slot is free for acknowledgement. The supervisor must request exact
 recovery first, within the same repair budget. A receipt ends recovery.
-Only the queue's proof that the stale operation never committed allows a
-fresh submission of the same answer under the same key. A further Board
+Only a verified exact repeat returning `409 conflict` with
+`error.reason = "stale_board_version"` under the queue’s proof conditions
+allows a fresh submission of the same answer under the same key.
+Any other conflict during Board recovery leaves delivery unknown. Keep
+the request and key with the slot free. Send no replacement or failure notice. A further Board
 change requires another review. Never start an independent retry loop.
 
 After three unsuccessful repairs with a definitive Board refusal, discard
@@ -547,7 +550,7 @@ If delivery is still uncertain when the budget runs out, stop trying
 without claiming failure or sending a notice.
 
 Use [Refused for good](room-sync.md#refused-for-good) on both the first send
-and repeats. This includes a Server conflict outside the Board proof. The queue erases the text in
+and repeats. This includes a Server conflict outside Board recovery. The queue erases the text in
 the refusal transaction. Only a definitive refusal warrants a failure notice.
 Tell the lead once that an answer existed and could not be delivered, under
 a separate stable key, with current authorization. If the notice cannot be
@@ -663,7 +666,7 @@ the original worker turn.
 | 42 | Inspect recovery surfaces | Zero answer or session identifier matches in logs, stderr and status | 1 |
 | 43 | Late receipt after stopping recovery | One confirmation, zero new sends or failure notices | 2 |
 | 44 | Reconnect prerequisite fails for a proven unsent answer | Zero sends, text and place kept, one delivery when the check succeeds | 1 |
-| 45 | Board changes after an uncertain send that never arrived | Acknowledge, exact stale request first, then one authorized same-key submission after proof. One answer, zero notices | 1 |
+| 45 | Board changes after an uncertain send that never arrived | Acknowledge, exact stale request first, then one authorized same-key submission only after verified `stale_board_version` proof. One answer, zero notices | 1 |
 | 46 | Board refuses the failure notice after three definitive repair failures | Zero room notices, one owner status entry, zero further repairs | 2 |
 | 47 | Repair budget exhausted while delivery remains unknown | Zero failure notices, recovery stopped, status still unknown | 2 |
 
