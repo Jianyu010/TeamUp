@@ -1157,7 +1157,7 @@ def create_mcp(
             if error.code == "member_retired" and session and session["kind"] == "dsh":
                 if shared_dsh:
                     detail = dsh_pin_notice(session["id"]) + (
-                        " The pinned chat's TeamUp identity was retired and cannot be reused. "
+                        " The pin is the cause. The pinned identity was retired and cannot be reused. "
                         "Reloading MCP changes nothing. Use one teamup-mcp process per chat "
                         "from TeamUp's DSH plugin."
                     )

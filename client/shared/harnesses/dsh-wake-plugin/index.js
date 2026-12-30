@@ -126,7 +126,7 @@ export async function startWakeBridge(
         return sendJson(res, 400, { ok: false, error: 'invalid_session_id' });
       }
       if (isLive && !isLive(sessionId)) {
-        return sendJson(res, 404, { ok: false, error: 'session_not_open' });
+        return sendJson(res, 404, { ok: false, error: 'not_found' });
       }
       if (queueRequest) {
         if (!validQueueIdentity(body)) {
@@ -204,10 +204,10 @@ export async function startWakeBridge(
 }
 
 export function apply(ctx, config = {}) {
-  const live = new Set();
-  const isLive = config.perChat === true ? id => live.has(id) : undefined;
+  // Wake follows the agent, even if its tools are disabled or failed to start.
+  const isLive = config.perChat === true ? id => ctx.get('agents')?.get(id)?.id === id : undefined;
   if (isLive) {
-    const mount = scope => installPerChat(scope, config, live);
+    const mount = scope => installPerChat(scope, config);
     if (ctx.inject) ctx.inject(['tools'], mount);
     else mount(ctx);
   } else {
@@ -443,7 +443,7 @@ function hostVersion(ctx) {
   return ctx.dshVersion ?? ctx.version ?? process.env.DSH_VERSION ?? 'version unavailable';
 }
 
-function installPerChat(ctx, config, live) {
+function installPerChat(ctx, config) {
   const prefix = 'mcp__' + (config.serverName ?? 'teamup') + '__';
   const entries = new Map();
   const limits = { ...DEFAULTS };
@@ -476,7 +476,6 @@ function installPerChat(ctx, config, live) {
     const entry = entries.get(agent.id);
     if (!entry || entry.agent !== agent) return;
     entries.delete(agent.id);
-    live.delete(agent.id);
     entry.chat.stop();
     for (const dispose of entry.definitions.values()) dispose();
   }
@@ -484,11 +483,11 @@ function installPerChat(ctx, config, live) {
   async function created({ agent }) {
     if (typeof agent?.id !== 'string' || !SESSION_ID_RE.test(agent.id) || entries.has(agent.id)) return;
     const header = agent.session?.header;
-    if (config.childAgentTools !== true && (header?.parentSession || ['subagent', 'fork'].includes(header?.origin))) return;
+    const child = header?.parentSession || header?.isSeeded || ['subagent', 'fork'].includes(header?.origin);
+    if (config.childAgentTools !== true && child) return;
     const chat = chatProcess(ctx, config, limits, agent.id);
     const entry = { agent, chat, definitions: new Map() };
     entries.set(agent.id, entry);
-    live.add(agent.id);
     try {
       const tools = await chat.ensureStarted();
       if (entries.get(agent.id) !== entry) return;
@@ -503,11 +502,13 @@ function installPerChat(ctx, config, live) {
   }
 
   ctx.effect(() => {
-    ctx.on('agent/created', created);
-    ctx.on('agent/disposed', disposed);
+    const stopCreated = ctx.on('agent/created', created);
+    const stopDisposed = ctx.on('agent/disposed', disposed);
+    // Subscribe before enumerating so a chat opened during startup is not lost.
+    for (const agent of ctx.get('agents')?.list() ?? []) void created({ agent });
     return () => {
-      ctx.off('agent/created', created);
-      ctx.off('agent/disposed', disposed);
+      stopCreated();
+      stopDisposed();
       for (const entry of entries.values()) disposed(entry);
     };
   });
