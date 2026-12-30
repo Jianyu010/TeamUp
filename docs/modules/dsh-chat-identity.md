@@ -21,6 +21,12 @@ TeamUp's DSH plugin starts **one `teamup-mcp` process for each live chat**, in t
 
 The plugin speaks MCP to the per-chat process with the official MCP client library, which the bundle carries as its own dependency. An installed bundle cannot use DSH's own MCP client, so the plugin owns the transport; the client library keeps that part small. The bundle is installed from its packed tarball: a directory link does not install a bundle's dependencies, and then the plugin cannot start its transport and the reason is only in its log.
 
+## Before switching on the per-chat route
+
+Remove any shared TeamUp entry that pins a chat with `TEAMUP_DSH_SESSION` **before** switching `perChat` on. The plugin also installs a global DSH tool guard before starting any chat process. This guard is a second safeguard and works independently of the wake bridge.
+
+The route requires a working `tools.guard`. If it is missing or throws during installation, the route stays off. The plugin starts no chat processes and registers no TeamUp tools. It logs the reason and the DSH version once. Without the guard it cannot prevent another bundle's shared entry from answering calls as the pinned chat.
+
 ## The process of a chat
 
 | Situation | Rule |
@@ -127,10 +133,11 @@ The Client keeps every chat's member under its session ID.
 - A fixed start-up time or memory figure: in the proofs a chat's tools appeared between a quarter and half a second after the chat opened, and one `teamup-mcp` process peaked at about 56 MiB. Both are observations, not limits.
 - Wake behaviour beyond what [MCP–Client v1](mcp-client-v1.md#wake-delivery) already defines.
 
-## Three use cases the text settles
+## Use cases the text settles
 
 | Situation | What must be seen |
 | --- | --- |
+| The global guard is missing or fails to install | No chat process or tools from this plugin. One log entry gives the reason and DSH version. A separate shared entry remains outside its control. |
 | A process lists its tools after the start limit | No tools for that chat; the process is stopped with everything it started; it counts as a failed start; no call falls back to the shared entry. |
 | Two calls at once after a crash | One process is started and the second call waits for it; both are answered by that one process, or, if the start fails, each ends with the error that says the call was not sent. A second connection with the same chat ID is never opened. |
 | A limit with a value that is not a whole number above 0 | The per-chat route does not start; the plugin writes the reason to its log; no call falls back to the shared entry. |
