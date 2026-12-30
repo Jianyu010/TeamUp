@@ -11,6 +11,13 @@ permission prompt, and never contact a TeamUp Server.
 | `codex_capture.py OUT` | no | the exact model input of Codex for each way in |
 | `cc_measure.py PROFILE OUT WAYS` | yes | the reactions of Claude Code, counted |
 | `codex_measure.py HOME OUT WAYS` | yes | the reactions of Codex, counted |
+| `dsh_capture.py OUT` | no | the exact model input of DSH for a message of the TeamUp wake plugin |
+| `codex_desktop.py HOME DATA OUT WAY` | yes | a second Codex desktop window with a throwaway profile takes the message from the queue |
+| `desk_send.py PID WAY CASE` | yes | sends one request to a temporary Claude Code desktop session that you opened yourself |
+| `dsh_send.py SESSION_ID WAY CASE` | yes | sends one request to a temporary DSH desktop chat that you opened yourself |
 
-`mock_model.py` replaces the model in the first three. `tasks.py` holds the six requests and the
+`mock_model.py` replaces the model in the four scripts that need no account. `tasks.py` holds the six requests and the
 message texts. The old text comes from the Client's own `_wake_prompt.py`.
+
+Settings: `TRIAL_PROXY` (an HTTP proxy for the Codex runs) and `TRIAL_PARALLEL` (how many Codex
+sessions run at once). Use the two `*_send.py` scripts with temporary sessions only.

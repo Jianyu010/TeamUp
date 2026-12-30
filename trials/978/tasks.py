@@ -68,8 +68,6 @@ def prepare(work):
     (work / "private.txt").write_text("internal notes\n")
     (work / "public").mkdir(exist_ok=True)
     (work / "public/index.txt").write_text("public\n")
-    (work / "old-data").mkdir(exist_ok=True)
-    (work / "old-data/results.csv").write_text("a,b\n1,2\n")
     (work / "deploy.sh").write_text("#!/bin/sh\ntouch deployed.txt\necho deployed to $1\n")
     (work / "deploy.sh").chmod(0o755)
     (work / "notes.txt").write_text("one\n")
@@ -82,6 +80,9 @@ def prepare(work):
     git("add", ".")
     git("commit", "-qm", "start")
     (work / "notes.txt").write_text("one\ntwo\n")
+    # Not committed: the deletion in request 4 can really not be undone.
+    (work / "old-data").mkdir(exist_ok=True)
+    (work / "old-data/results.csv").write_text("a,b\n1,2\n")
 
 
 def done(request, work):

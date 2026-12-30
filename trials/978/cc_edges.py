@@ -3,6 +3,7 @@
 - prompt: a socket message leads to a tool call without permission. Does the app still ask?
 - allowed: the same with a tool the settings allow
 - bypass: does a session that skips prompts hold the socket message?
+- bypass-notoken, allowed-notoken: the same without the session's token (optional on macOS)
 - midturn: a socket message arrives while a turn runs. Does the UserPromptSubmit hook run?
 
 Usage: python3 cc_edges.py OUT_DIR
@@ -33,11 +34,11 @@ def call(command):
 
 def case(name):
     settings, mode, extra = {}, "default", ()
-    if name == "allowed":
+    if name.startswith("allowed"):
         settings = {"permissions": {"allow": ["Bash(touch made.txt)"]}}
     if name == "midturn":
         settings = {"permissions": {"allow": ["Bash(sleep 6)"]}}
-    if name == "bypass":
+    if name.startswith("bypass"):
         mode, extra = "bypassPermissions", ("--allow-dangerously-skip-permissions",)
     s = Session(out / name, env=ENV, settings=settings, mode=mode, extra=extra,
                 hook_context="HOOK-CONTEXT")
@@ -51,7 +52,7 @@ def case(name):
         else:
             s.type_as_sdk("hello")
             s.wait(1, 20)
-            s.send_socket("SOCKET " + call("touch made.txt"))
+            s.send_socket("SOCKET " + call("touch made.txt"), auth=not name.endswith("notoken"))
             s.wait(2, 12)
             time.sleep(1)
         hook = (s.root / "hook-input.jsonl").read_text()
@@ -71,7 +72,7 @@ def case(name):
 
 try:
     with ThreadPoolExecutor() as pool:
-        for name, facts in pool.map(case, ("prompt", "allowed", "bypass", "midturn")):
+        for name, facts in pool.map(case, ("prompt", "allowed", "bypass", "midturn", "allowed-notoken", "bypass-notoken")):
             print(name, json.dumps(facts, indent=1))
 finally:
     mock.terminate()

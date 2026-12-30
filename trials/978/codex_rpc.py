@@ -30,6 +30,9 @@ class Codex:
                     "PATH": os.environ["PATH"], "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
                     # Codex follows the macOS system proxy, even for the local mock.
                     "NO_PROXY": "127.0.0.1,localhost", "no_proxy": "127.0.0.1,localhost"}
+        if "TRIAL_PROXY" in os.environ:  # for a machine that reaches the service by a proxy
+            self.env.update({k: os.environ["TRIAL_PROXY"] for k in (
+                "http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY")})
         self.proc = subprocess.Popen(
             [binary, "app-server", "--disable", "daemon_auto_start", "--listen", "stdio://"],
             cwd=self.work, env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,

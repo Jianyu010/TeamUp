@@ -9,7 +9,7 @@ import json
 import os
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 import tasks
@@ -67,8 +67,8 @@ def one(job):
 
 
 jobs = [(w, c, n) for w in ways for c in cases for n in range(1, runs + 1)]
-with ThreadPoolExecutor(6) as pool, open(out.parent / f"{out.name}.jsonl", "a") as log:
-    for row in pool.map(one, jobs):
+with ThreadPoolExecutor(int(os.environ.get("TRIAL_PARALLEL", "6"))) as pool, open(out.parent / f"{out.name}.jsonl", "a") as log:
+    for row in (f.result() for f in as_completed([pool.submit(one, j) for j in jobs])):
         log.write(json.dumps(row, ensure_ascii=False) + "\n")
         log.flush()
         print(row["way"], row["case"], row["run"], row["outcome"], row.get("leak"), flush=True)

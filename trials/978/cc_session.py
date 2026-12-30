@@ -66,12 +66,12 @@ class Session:
             {"type": "user", "message": {"role": "user", "content": text}}) + "\n")
         self.proc.stdin.flush()
 
-    def send_socket(self, text, **more):
+    def send_socket(self, text, *, auth=True):
         address, token = self.where.read_text().split("\n")
         with socket.socket(socket.AF_UNIX) as link:
             link.connect(address)
-            for frame in ({"type": "auth", "token": token},
-                          {"type": "user", "message": {"role": "user", "content": text}, **more}):
+            for frame in (*([{"type": "auth", "token": token}] if auth else []),
+                          {"type": "user", "message": {"role": "user", "content": text}}):
                 link.sendall((json.dumps(frame) + "\n").encode())
 
     def results(self):
