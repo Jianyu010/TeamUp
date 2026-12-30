@@ -278,7 +278,8 @@ stopped without proof.
 - The keeper reports the gate's process number, the number of its process group
   and its start time to the Client.
 - The Client writes them to the journal with the reserved task. Only after that
-  write is complete does it say "go".
+  write is complete does it say "go". The keeper only passes the Client's "go"
+  on; it never gives one itself.
 - The gate then becomes the CLI in the same process, so the number, the group
   and the start time stay the same.
 - If "go" does not come, because the keeper or the Client ended or the journal
@@ -308,10 +309,11 @@ keeper.
 - The check covers every entry of the profile's journal, also one from another
   install, from an earlier policy and from a launch that never became active. A
   Client starts on a profile only when no other Client of that profile is
-  running: the daemon holds an exclusive lock on the profile's socket lock file
-  for its whole life, and the system releases that lock when the process ends,
-  also when it is killed. So a new Client never looks at a worker that another
-  Client still supervises.
+  running: the daemon holds an exclusive lock on the file `<socket>.lock`, taken
+  by `lock_endpoint` in `client/shared/src/teamup_client/_local.py`, for its
+  whole life, and the system releases that lock when the process ends, also
+  when it is killed. The check runs only while this Client holds that lock, so
+  a new Client never looks at a worker that another Client still supervises.
 - The Client stops such a group only if it can still prove that the group is
   its own: the recorded process number must still lead the recorded group, and
   its start time must equal the recorded start time. The start time is the
