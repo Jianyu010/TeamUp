@@ -256,6 +256,13 @@ class Supervisor:
         self.db.execute("UPDATE replies SET state='blocked' WHERE task=? AND state='running'", (task,))
         self.recovering.pop(task).set()
 
+    def _try_settle_interruption(self, task, number):
+        try:
+            self._settle_interruption(task)
+        except Exception as exc:  # noqa: BLE001 - isolate journal failures by task
+            # Leave the recovery event unset until restart. Other tasks can proceed.
+            _log("interrupted_settlement_failed", number, exc)
+
     async def _tell_lead(self, rows):
         """Tell the lead about each interrupted turn of this installation."""
         blocked = {}
@@ -266,11 +273,11 @@ class Supervisor:
                 task, _, number, kind, session, member, epoch = row[:7]
                 if session is None or member is None:
                     _log("interrupted_without_member", number)
-                    self._settle_interruption(task)
+                    self._try_settle_interruption(task, number)
                     continue
-                worker = Worker(task, number, kind, session, member, epoch)
                 sending = False
                 try:
+                    worker = Worker(task, number, kind, session, member, epoch)
                     event = self._interrupted_event(task, *row[7:])
                     key = f"wake-{event}" if event else f"worker-{task}"
                     # Revalidate the original requester on every attempt.
@@ -295,7 +302,8 @@ class Supervisor:
                     )
                 except ClientError as exc:
                     if sending and exc.code == "conflict":
-                        pass  # the Server already has a message under this key
+                        # A local key collision cannot establish delivery.
+                        _log("interrupted_conflict", number, exc)
                     elif sending and exc.code == "command_result_unavailable":
                         # The queue has the receipt even though it cannot return the message.
                         _log("interrupted_told", number, exc)
@@ -320,9 +328,11 @@ class Supervisor:
                         _log("interrupted_not_sent", number, exc)
                 except _FAILURES as exc:
                     _log("interrupted_not_sent", number, exc)
+                except Exception as exc:  # noqa: BLE001 - one faulty notice must not stop the batch
+                    _log("interrupted_error", number, exc)
                 else:
                     _log("interrupted_told", number)
-                self._settle_interruption(task)
+                self._try_settle_interruption(task, number)
             pending = retry
             if pending:
                 await asyncio.sleep(30)
