@@ -78,9 +78,9 @@ REVIEWABLE_REJECTIONS = {"board_ack_required", "board_read_required"}
 TEMPORARY_AFTER_DISPATCH = {"rate_limited", "binding_cooldown", "wake_in_flight", "sync_reset_required"}
 INVALIDATING = {
     "server_generation_changed", "membership_changed", "member_identity_changed", "room_archived",
-    "unsupported_capability",  # Local loss of a required command or field.
 }
 REFUSED_FOR_GOOD = {
+    "unsupported_capability",  # Local loss of a required command or field.
     "conflict", "forbidden", "not_found", "not_registered", "unauthorized",
     "invalid_mention", "invalid_request", "invitation_token_retired",
 }
