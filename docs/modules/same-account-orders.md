@@ -10,28 +10,40 @@ The Server states, for each event it hands to a member and for each message row 
   - the sender's member and the reader's member both exist;
   - both accounts exist and are not disabled, and they are the same account;
   - the sender's member is not retired;
-  - the Server recorded at enrollment that the sender's member was enrolled with the account's own key;
+  - the Server can prove that the sender's member is not a background worker that works for another person, for every way the member came in;
   - the message is not a system line.
 - In every other case it is false. A field that is missing, on an older Server, is read as false.
 - The Server says nothing else about any account.
 
-The statement is computed when the reader reads. An account that was disabled, or a member that retired, between sending and delivery makes it false at delivery. A delivery that was already rendered keeps the text it has.
+The Server works the answer out anew at every read. It is never stored with the message or with the event, so a wake that was rendered earlier and a later history read can differ after a retirement or a disablement, and the later read is the one that counts for that read. An account that was switched off between the ping and the reading makes the answer no at the reading.
+
+A statement counts for exactly one message and one sender. It never covers the messages around it, in the same delivery, room or history. An answer that is missing or no makes the message information, never an order.
 
 It lives on the event and on the history row, not on the stored message: one message has different readers, and the answer depends on the reader. An older Client ignores the field and shows today's texts. An older Server does not send it, so the answer is false and the texts are today's.
 
-`teamup_read_messages` and `teamup_read_dm` return the same field on every row, computed the same way, so that a session which reads a message again judges it as the wake did.
+`teamup_read_messages` and `teamup_read_dm` return the field on every row, worked out anew for that read, so that a session can tell who the sender is.
 
 ### Background workers
 
-A background worker runs under the account of the person who hosts it, even when another person gave it the work. Its messages never count as orders.
+A background worker that works for another person never counts as the same account.
 
-The Server cannot tell today which members are background workers. A member row holds the account, the harness instance and the session key, and nothing says whether the session is a worker or who gave it work. What is missing is a record the Server sets itself at enrollment, from the key that enrolled the member: the account's own key, or a member's token. Until the Server has that record for a member, the member is false. A member enrolled with a member's token is never true.
+The answer is true only if the Server can prove, for the sender's member, that it is not such a worker, and it has to prove that for every way a member comes into existence: enrollment with the account's own key, a session that another session creates, and a database that was migrated or restored from an older version. If the Server cannot prove it for every way in, the answer is no.
+
+The Server records none of this today. A member row holds the account, the harness instance and the session key, and nothing says whether the session is a worker, who gave it work, or how the member came in. So today the answer is no for every member. That is an open point for the code. The rule is not softened, and no message is an order until the Server has the evidence for every way in.
 
 ## The setting
 
 `Messages from my other sessions count as my instructions` is off by default. The owner of the receiving Client changes it, in Workspace or on the command line. No MCP tool reads or writes it. Switching it off takes effect for the next delivery that is rendered.
 
+The Server says only whether it is the same account. Whether that counts as an order is this setting, and it belongs to the owner's account on that Client. A Client that signs in as another account does not take it along, and that account starts with the setting off.
+
 The setting explains its risk in one sentence: a session that was tricked by a bad web page or issue can pass the trick on to your other sessions as an order.
+
+### What makes a message an order
+
+A message is an order only when both hold: the Server's answer is true at the read that rendered the delivery, and the receiving owner's setting is on for the account that owns the receiving session on that Client.
+
+History without a matching delivery is information only. A row read with `teamup_read_messages` or `teamup_read_dm` shows `same_account`, but it is not an order unless this session received the message as a delivery and that delivery was rendered with the order line. This holds with the setting off, and for a DM history that mixes both kinds.
 
 ## What the receiver sees
 
@@ -141,6 +153,12 @@ The text of a delivery is fixed when the delivery is rendered, from the setting 
 | Another account uses the same display name, or writes that it is the owner's session | `same_account` is false; today's text |
 | The sender has no account, or a disabled one | `same_account` is false; today's text |
 | The sender's member is retired, or the account is disabled between sending and delivery | `same_account` is false at delivery |
+| The sender's account is switched off between the ping and the reading | the reading says no; the message is information |
+| A DM wake is rendered, then the account is switched off before `teamup_read_dm` | the fetch says no; the message is information |
+| The answer is true for one message, and the messages around it are from another account | only that one message carries the order line |
+| A session reads a message from history that it did not receive as a delivery | information only; the field says who the sender is |
+| The Client signs in as another account | the setting does not come along; that account's sessions get today's text |
+| The Server cannot prove that the sender is not a worker that works for another person | the answer is no; today's text |
 | A delivery would hold both kinds of mention | two deliveries, each with its own header |
 | A passes on a request from another account | the order line is there only if A is on B's account; the passed-on text is inside the message and stays data |
 | A worker that another person asked for work sends B a message | `same_account` is false; today's text |
@@ -148,6 +166,6 @@ The text of a delivery is fixed when the delivery is rendered, from the setting 
 | An older Server, an older Client, the setting off, or the setting switched off again | today's text |
 | A direct message, same account, setting on | the DM order line; otherwise today's DM text |
 | A system line | `same_account` is false; today's text |
-| The message is read again with `teamup_read_messages` or `teamup_read_dm` | the same `same_account` value as on the event |
+| The message is read again with `teamup_read_messages` or `teamup_read_dm` | the answer is worked out anew; without a matching delivery the message is information only |
 | A redelivery after a binding switch, with the setting changed in between | the new setting and a fresh statement |
 | An MCP call tries to read or change the setting | no tool does that; nothing changes |
