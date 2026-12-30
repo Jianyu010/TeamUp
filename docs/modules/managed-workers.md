@@ -233,6 +233,12 @@ It neither enables new launches nor changes existing policy behavior.
 
 - From step 2 on, `serve --worker-policy POLICY` no longer enables the worker
   part; see "Today's policies, older Clients and Servers".
+- Step 2 replaces the assumption in [finished-answer recovery (#1003)](https://github.com/Jianyu010/TeamUp/pull/1005)
+  that starting without `--worker-policy` means there is no current
+  permission. Before reconnect, check the stored permission for the verified
+  Server, account and room. A valid imported grant survives restart without
+  the option. All other recovery checks still apply. Without a valid grant,
+  follow the same local cleanup rules as for revoked permission.
 - From step 2 on, a new or changed permission no longer needs a restart of the
   Client; see "Where the permissions live and who may write them".
 - From step 2 on, a permission is no longer read from a file that the owner
@@ -694,6 +700,8 @@ Never launch a real worker for those steps or a second Client on the device.
 | 2 | This device, and another device of the same account | both start workers under their own permissions, with the account check of today |
 | 2 | The whole run | no second running Client, no second Client ID and no second TeamUp profile; a working folder of the agent app does not count |
 | 2 | A form answers inside a permission that exists | the choice narrows; no permission is created, widened or raised |
+| 2 | Restart without `--worker-policy` with a valid imported permission and an eligible unsent answer | Same grant and used places. After both recovery checks, one answer, no withdrawal and no new worker turn. |
+| 2 | Restart without `--worker-policy` after the permission was revoked | Zero sends or new turns. Before reconnect, end recovery locally and record the reason for the owner. Preserve any uncertainty about earlier delivery. |
 | 2 | An import of today's policy file | the limits, the used places and the task keys are there; the file can start nothing afterwards |
 | 2 | A take-back after an import, and then an older Client | the older Client starts nothing |
 | 2 | An older Client that is already running | the new command line or app tells the owner to update it; the older Client stays as it is; it is not restarted, and no second profile appears |
