@@ -1426,7 +1426,7 @@ BRANCH_SUCCESS = (
 )
 AUTO_PENDING = "automatic route: "
 OVERRIDE_SUCCESS = f"tier 1 passed; AI review overridden by a maintainer (`{LABEL}`)"
-OVERRIDE_BRANCH_SUCCESS = (
+BRANCH_OVERRIDE_SUCCESS = (
     f"tier 1 passed; `{LABEL}` by a maintainer, no AI review on this target: "
     "an independent review in the Lab is still required"
 )
@@ -1479,7 +1479,7 @@ def sweep(
                     continue
             elif ready or not (
                 description
-                in (AUTO_SUCCESS, FORK_SUCCESS, BRANCH_SUCCESS, OVERRIDE_BRANCH_SUCCESS)
+                in (AUTO_SUCCESS, FORK_SUCCESS, BRANCH_SUCCESS, BRANCH_OVERRIDE_SUCCESS)
                 or description.startswith(AUTO_PENDING)
             ):
                 continue
@@ -1581,6 +1581,21 @@ def fork_merge_problem(gh, pull, required):
     return None
 
 
+def ready_is_stale(events: list[dict[str, Any]]) -> bool:
+    """Whether ``ready`` was added before the PR's target last changed."""
+    added = [
+        e
+        for e in events
+        if e.get("event") == "labeled" and (e.get("label") or {}).get("name") == LABEL
+    ]
+    changed = [
+        str(e.get("created_at") or "")
+        for e in events
+        if e.get("event") == "base_ref_changed"
+    ]
+    return bool(added and changed) and str(added[-1].get("created_at") or "") < max(changed)
+
+
 def override(
     gh: GitHub,
     pull: dict[str, Any],
@@ -1603,11 +1618,14 @@ def override(
     others = [n for n in gh.open_pulls_with_head(sha) if n != number]
     if others:
         problems.append(f"head is also the head of open PR #{others[0]}")
+    if ready_is_stale(gh.pages(f"/issues/{number}/events")):
+        # The label vouched for another target; it does not count until it is added again.
+        problems.append(f"`{LABEL}` was added before the target last changed; add it again")
     if problems:
         description = f"{OVERRIDE_PENDING}{problems[0]}"
         if gh.gate_description(sha) != description[:140]:
             gh.status(sha, "pending", description, run_url)
-    elif gh.gate_description(sha) != (success := OVERRIDE_SUCCESS if review_target(pull) else OVERRIDE_BRANCH_SUCCESS):
+    elif gh.gate_description(sha) != (success := OVERRIDE_SUCCESS if review_target(pull) else BRANCH_OVERRIDE_SUCCESS):
         gh.status(sha, "success", success, run_url)
     layer1(gh, pull, run_url, ready=not problems)
     return problems
@@ -1667,7 +1685,7 @@ def guard(gh: GitHub, event: dict[str, Any], required: list[str], run_url: str) 
         if (
             "base" in (event.get("changes") or {})
             and gh.gate_description(sha)
-            in (AUTO_SUCCESS, FORK_SUCCESS, BRANCH_SUCCESS, OVERRIDE_BRANCH_SUCCESS)
+            in (AUTO_SUCCESS, FORK_SUCCESS, BRANCH_SUCCESS, BRANCH_OVERRIDE_SUCCESS)
         ):
             gh.status(sha, "pending", f"{AUTO_PENDING}{BASE_CHANGED}", run_url)
             # revoke may have failed the gate between the read and this write; a failed tier-1
