@@ -602,6 +602,57 @@ send, including on the first start after the deadline. Use the controls above
 even offline. Keep the fact of the answer and its disposition. Expiry proves
 no failure and sends no notice. A previously confirmed answer stays confirmed.
 
+### Recovery endings in owner status
+
+`teamup-client workers status` returns one `endings` entry per worker
+message whose recovery ends without a normal confirmation. A normal
+confirmation creates no entry. Pending cleanup creates none until it
+finishes. The worker journal preserves entries across restarts. Show the
+newest 100 first, in descending order of `ended_at`. `endings_total`
+counts all entries, including those outside the displayed list.
+
+```json
+{
+  "endings": [{
+    "room_id": "…", "task_id": "…", "task_number": 12,
+    "turn": "…", "event": null, "kind": "answer",
+    "delivery": "unknown", "reason": "server_restored",
+    "notice": null, "ended_at": "2026-12-30T20:00:00Z"
+  }],
+  "endings_total": 1
+}
+```
+
+- Use `room_id` and `task_id` because task numbers repeat across rooms.
+  `turn` is the journal’s turn identifier or `null` when no turn exists.
+  `event` is the mention number or `null` for the first turn.
+- `kind` is `answer`, `interruption_notice` or `failure_notice`.
+- `delivery` is `never_sent`, `refused`, `unknown` or `confirmed`.
+  A late matching receipt changes only `delivery` to `confirmed` in
+  the same entry. Keep the original ending time, reason and count.
+- Keep the first `reason`. Use the queue’s reason or the Server code for
+  another refusal. Worker reasons are `permission_missing` (started without
+  the option), `permission_ended`, `superseded`, `task_closed`,
+  `requester_left`, `expired` and `board_refused`.
+- For an answer that required a failure notice, `notice` reports
+  `sent`, `not_sent` or `unknown`. Otherwise it is `null`.
+
+Only the owner interface exposes this list, even without `--worker-policy`.
+Never expose it in a room, to a session tool or to the Server. Exclude
+answer, question and notice text, harness session identifiers, caller
+keys and queue operation references.
+
+When creating an entry, write exactly one JSON line to stderr in this
+form. Neither restart nor a late receipt writes another line.
+
+```json
+{"worker_supervisor":"recovery_ended","kind":"answer","task_number":12,"reason":"server_restored"}
+```
+
+If #1003 lands before step 1 of [#1000](https://github.com/Jianyu010/TeamUp/pull/1000),
+it introduces the command with only `endings` and `endings_total`.
+Step 1 adds its own fields. Neither change removes the other’s fields.
+
 ### Older journals and older Clients
 
 An older journal need not hold the answer. An older Client cannot make the
@@ -669,6 +720,11 @@ the original worker turn.
 | 45 | Board changes after an uncertain send that never arrived | Acknowledge, exact stale request first, then one authorized same-key submission only after verified `stale_board_version` proof. One answer, zero notices | 1 |
 | 46 | Board refuses the failure notice after three definitive repair failures | Zero room notices, one owner status entry, zero further repairs | 2 |
 | 47 | Repair budget exhausted while delivery remains unknown | Zero failure notices, recovery stopped, status still unknown | 2 |
+| 48 | Same task number in two rooms | Two distinct entries with the correct room and task IDs | 1 |
+| 49 | Late matching receipt for an unknown ending | Same entry now confirmed, unchanged reason, time and total, zero extra stderr lines | 2 |
+| 50 | Restart after recording an ending | Entry survives. Exactly one `recovery_ended` line across both starts | 1 |
+| 51 | Record the 101st ending | Total 101, exactly 100 shown newest first, oldest omitted | 1 |
+| 52 | Owner requests status without `--worker-policy` | Both fields are returned and prior endings remain visible | 1 |
 
 For rows 15–24 also check one redacted line and one owner status entry for
 the task and reason, zero retained answer text and zero new room notices.
