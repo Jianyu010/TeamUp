@@ -1,6 +1,6 @@
 # Same-account orders
 
-A message from another session of the reader's own account can count as the owner's order, when the owner of the receiving Client switched that on and the Server has recorded that the sender's member came in as a normal session ([How a member came in](member-origin.md)). Only the Server says whether the sender is on the reader's account. Today the Server records how a member came in for nobody, so today the answer is no for everybody, and every delivered text is exactly what it is today. With the setting off, and for every sender the Server does not vouch for, that stays so.
+A message from another session of the reader's own account can count as the owner's order, when the owner of the receiving Client switched that on, the Server has recorded that the sender's member came in as a normal session, and the sender's Client marked this message as from a chat of its own ([How a member came in](member-origin.md)). Only the Server says whether the sender is on the reader's account. Today the Server records how a member came in for nobody and no Client sets the mark, so today the answer is no for everybody, and every delivered text is exactly what it is today. With the setting off, and for every sender the Server does not vouch for, that stays so.
 
 ## The Server's statement
 
@@ -12,6 +12,7 @@ The Server states, for each event it hands to a member and for each message row 
   - the sender's member is not retired;
   - the sender's member is not the reader's member;
   - the Server has recorded that the sender's member came in as a normal session, for every way the member came in;
+  - the sender's Client marked this message as from a chat of its own;
   - the message's ID is greater than the value of the Server's shared `message_id` counter at which that kind was set ([How a member came in](member-origin.md));
   - the message is not a system line.
 - In every other case it is false. A field that is missing, on an older Server, is read as false.
@@ -26,17 +27,25 @@ It lives on the event and on the history row, not on the stored message: one mes
 
 `teamup_read_messages` and `teamup_read_dm` return the field on every row, worked out anew for that read, so that a session can tell who the sender is.
 
+### The mark on the message
+
+The kind belongs to the member; what counts is which chat is speaking right now. So a message counts only if the sender's Client marked it, at the moment of sending, as from a chat of its own. Without the mark the answer is no, and the reason is not shown: nothing says whether the kind or the mark was missing.
+
+- The Client sets the mark only for a session of an installation with a session ID for each chat, with a binding that is neither static nor pinned, on an installation that isn't and never was for workers, and when the adapter says the ID came from a source on the list: Codex with the ID from the call under `--identity-source codex`, Claude Code with the ID from the launch under `--identity-source claude-code`. Automatic detection, `standalone`, every other app and an older adapter that sends no value get no mark. The value proves which code path in the adapter produced the ID, not which program started the adapter, and not that the ID differs for each chat. A fixed `CLAUDE_CODE_SESSION_ID` in the configuration can't be recognized; for Codex, any program that drives the adapter can put one thread ID for several chats into `_meta`, and the Client can't tell. Whoever holds the installation key can claim anything (#1008).
+- It can't be set by an agent, a tool argument or a setting. Only the request that creates the message may carry it.
+- The mark stays with the first request. The Client saves it with the first staged request; a queued request whose binding has changed goes out without it, a retry of a stored command goes out with the stored mark, and a repeated request never turns "no mark" into "mark". A repeat with another mark gets the normal answer with the stored message, and the first mark stands.
+- The Server can't check the mark: it believes the Client that holds the member's token. The mark protects against mix-ups in an honest Client, not against somebody who has the token and talks to the Server directly (#1008).
+- What the mark doesn't prove: the Client can't see how an app is configured. If somebody gives a listed app one fixed ID for all chats, the Client can't tell.
+
+[How a member came in](member-origin.md) has the rules.
+
 ### Background workers
 
-A message from a background worker never counts as an order, whoever gave it work and whatever key enrolled its member. A normal session of the same account counts once the Server has recorded it as one; that is the point of the setting. Today the Server records that for nobody, so today the answer is no for every member.
+A message from a background worker never counts as an order, whoever gave it work and whatever key enrolled its member: its kind is `worker`, and an installation for workers never gets the mark. A normal session of the same account counts once the Server has recorded it as one and its Client has marked the message; that is the point of the setting.
 
-The Server has to record how a member came in: a normal session, or a background worker. Only a member recorded as a normal session can be true, and the record has to exist for every way a member comes into existence: enrollment, a session that another session creates, and a database that was migrated or restored from an older version. Without such a record the answer is no.
+Which key enrolled a member does not tell a worker from a person's session: a worker's member is enrolled with the account's own key, exactly like a person's session. A member enrolled with a member's token is never true; today `enroll` refuses a member's token as the enrollment key, so no such member exists, and the sentence is there for a future path.
 
-Which key enrolled a member does not tell a worker from a person's session: a worker's member is enrolled with the account's own key, exactly like a person's session, because the worker policy uses the binding key of the worker's own install. A member enrolled with a member's token is never true; today `enroll` refuses a member's token as the enrollment key, so no such member exists, and the sentence is there for a future path.
-
-The record itself is specified in [How a member came in](member-origin.md).
-
-The Server records how a member came in for nobody today. A member row holds the account, the harness instance and the session key, and nothing says whether the session is a worker. So today the answer is no for every member, and a member without the record stays false once it exists. That is an open point for the code. The rule is not softened, and no message is an order until the Server has the record for every way in.
+The record and the mark are specified in [How a member came in](member-origin.md). The Server records how a member came in for nobody today, so today the answer is no for every member, and a member without the record stays false once it exists. That is an open point for the code. The rule is not softened, and no message is an order until the Server has the record for every way in.
 
 ## The setting
 
@@ -209,6 +218,27 @@ The text of a delivery is fixed when the delivery is rendered, from the setting 
 | A session reads a message from history that it did not receive as a delivery | information only; the field says who the sender is |
 | The Client signs in as another account and back | the other account starts with the setting off; the first account's setting is as it was left |
 | The sender's record is `unknown` or `worker` | the answer is no; today's text |
+| A `normal` member whose Client set the mark | the answer can be true; the other conditions still hold |
+| A `normal` member whose Client sent no mark | the answer is no; today's text |
+| An unpinned static binding, whose member is `normal` | no mark; the answer is no |
+| A static binding on the session key and token of a `normal` member that already exists | no mark; the answer is no |
+| An installation entry with a constant session ID: DSH with the shared adapter | DSH is not on the list; no mark; the answer is no |
+| An installation entry with a constant session ID: a listed app pinned that way | the mark is set and the Client cannot tell; this is the limit |
+| The same member token in a second Client profile | that profile's binding is static; no mark; the answer is no |
+| An app that is not on the list | no mark; the answer is no |
+| An older Client sends a message | no mark; the answer is no |
+| A send is repeated | the repeated send keeps the mark of the first one |
+| The first send is stored with the mark, the answer is lost, the repeat comes without it | one message, the normal answer, the first mark stands |
+| The first send is stored without the mark, a later repeat by a qualifying session carries it | one message, the normal answer, still no mark |
+| Two sends of the same key at the same moment, one with the mark and one without | the one that creates the message decides; the other gets the stored message |
+| A queued request is sent after the binding changed | it goes out without the mark |
+| The mark is missing | the answer is no, and the reason is not shown |
+| Automatic detection, without `--identity-source` | no mark; the answer is no |
+| An older adapter that sends no value | no mark; the answer is no |
+| A Codex call without a thread ID | no mark; the answer is no |
+| A fork of a Claude Code session | it is tested with the real app before the code goes in; an app that fails comes off the list |
+| A program that drives the Codex adapter with one thread ID for several chats | the mark is set, and the Client cannot tell; it stands with #1008 |
+| A pinned binding is connected to a member that is already `normal` | refused with an error of its own; the answer is no |
 | The reader reads its own message | `same_account` is false; today's text |
 | An event without a message and a sender, such as `room_left` or `member_joined` | `same_account` is false |
 | A worker's member, once the Server records how it came in | false, because it came in as a background worker |
