@@ -344,7 +344,7 @@ Reject malformed requests with 400 `invalid_request`, bad credentials with
 401 `unauthorized`, and wrong origin with 403 `forbidden`. Normal sign-in and offline refusals apply.
 While the setting is off, `release-review` and `release-chat` answer 403 `{"state":"forbidden"}`. The two setting routes work either way.
 The session's recorded owner must equal the signed-in account. A different owner or no recorded owner is refused with 403 `{"state":"forbidden"}`.
-On a Console without a signed-in account, the setting routes answer exactly as `/api/wake-settings` does there, and both session routes are refused.
+On a Console without a signed-in account, the setting routes answer exactly as `/api/wake-settings` does there, and both session routes answer 403 `{"state":"forbidden"}`.
 Never cache a review.
 
 On both session routes, a queue check that returns `unknown`, including
