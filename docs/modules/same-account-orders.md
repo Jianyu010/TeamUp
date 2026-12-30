@@ -12,6 +12,7 @@ The Server states, for each event it hands to a member and for each message row 
   - the sender's member is not retired;
   - the sender's member is not the reader's member;
   - the Server has recorded that the sender's member came in as a normal session, for every way the member came in;
+  - the message came after the point in the Server's message order at which that kind was set ([How a member came in](member-origin.md));
   - the message is not a system line.
 - In every other case it is false. A field that is missing, on an older Server, is read as false.
 - Only a `mention` or `dm` event can be true. An event without a message and a sender, such as `room_left` or `member_joined`, is false.
