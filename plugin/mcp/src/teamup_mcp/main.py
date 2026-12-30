@@ -863,13 +863,20 @@ def outcome_support_hint(name, arguments, code, disposition=None):
     if not isinstance(arguments, dict):
         return ""
     if disposition:
-        if disposition.get("reason") == "board_changed":
-            return " Read and acknowledge the current Board, then repeat the exact same call with unchanged arguments."
-        if disposition.get("state") == "unknown" and disposition.get("can_retry") is False:
+        # The IPC envelope carries a mapping. Local callers can supply the
+        # same fields on a record. Never interpolate caller content in hints.
+        if isinstance(disposition, dict):
+            state, reason = disposition.get("state"), disposition.get("reason")
+            can_retry = disposition.get("can_retry")
+        else:
+            state, reason = disposition.state, disposition.reason
+            can_retry = disposition.can_retry
+        if reason == "board_changed":
+            return " First read the Board, then acknowledge the Board and repeat the exact same call."
+        if state == "unknown" and can_retry is False:
             return " Delivery remains unknown. Recovery has ended. Do not resend."
         if (name == "teamup_send_message" and arguments.get("client_message_id")
-                and disposition.get("state") == "refused" and disposition.get("can_retry") is False
-                and disposition.get("reason") != "key_mismatch"):
+                and state == "refused" and can_retry is False and reason != "key_mismatch"):
             return " This key is used up. A new message needs a new key."
     if code in {"command_not_sent", "command_pending", "command_outcome_unknown"}:
         # An unsettled close holds the room's queue, so a room post would be refused.
