@@ -475,6 +475,13 @@ A request goes from the room side to the permission check, and only then to the
 worker manager. The manager is told what to start and what to end. It is never
 told why, and it never reads a permission.
 
+The rest of the Client reaches the worker part today through `running`, `review`,
+`owns`, `submit_event` and the driver call of the key `managed-worker`. With this
+section these become calls on the room side, which then asks the permissions and
+the manager. The worker modules keep importing only the Client's configuration,
+its local files, its protocol types and its IPC wrapper, and they reach a harness
+only through the injected turn function.
+
 The public interface between the parts, which the code will implement under these
 names:
 
@@ -521,7 +528,8 @@ for each room. They are not read from a file that the owner edits.
 
 There is one way to write them: the Client's owner-only operation, which requires
 the owner IPC credential of the profile. Two front ends call it, the desktop app
-and `teamup-client workers` on the command line. There is no second writer.
+and `teamup-client workers` on the command line. There is no second writer. Today
+only the command line writes a permission; the app's front end comes with step 2.
 
 **What counts as "the owner did it".** The request came over the Client's owner
 interface with the owner IPC credential, from the app or from the command line
@@ -529,6 +537,12 @@ run by the local user with the private profile. Nothing else counts: not an
 agent's MCP call, not a room message, not a task text or a mention, not a changed
 file, not a policy file edited by hand, and not another Client of the same
 account.
+
+The forms of "Interactive requests on a trusted receiver" and of "Share at join or
+later" stay. They may narrow a choice inside a permission that already exists:
+which tool, and for which requester. They never create a permission, never widen
+one and never raise a limit. A harness can answer such a form by itself, and the
+Client has no proof of a human click, as those sections say.
 
 The same operation adds, changes, looks up and takes back a permission. A record
 carries the room, who may start, which apps, which folder, how many launches,
@@ -582,7 +596,10 @@ Nothing runs twice, and no used place comes back.
   itself within 2 seconds.
 - **A failure between the two records.** If the used place is spent and the
   process identity is not recorded, nothing runs and the place stays spent. If
-  the used place is not spent, nothing is recorded and nothing runs.
+  the used place is not spent, nothing is recorded and nothing runs. A start that
+  was interrupted between the two records is told to the lead like any other
+  interrupted turn, under the key the result would have had. Today such a start
+  stays silent, because its record has no process identity.
 - **A restart.** The permissions are back with their end times and their used
   places. The manager's second check stops what an earlier run left behind, with
   the recorded proof. An interrupted turn is never run again, and the room side
@@ -602,7 +619,8 @@ Nothing runs twice, and no used place comes back.
   starts nothing.
 - **An older Client.** It has no worker part without the option and ignores the
   permission store. A journal written by a new Client is read as the table under
-  "Older journals and Clients, and going back" says.
+  "Older journals and Clients, and going back" says. A policy file of a shape it
+  does not know still makes it refuse to start, as today.
 - **An older Server.** Nothing changes on the Server, so an older Server works.
   Remote launch still needs the account listing and the membership generations.
 - **Going back.** It is a Client downgrade. The store stays where it is and is
@@ -614,7 +632,9 @@ Nothing runs twice, and no used place comes back.
 | --- | --- | --- |
 | macOS | supported | supported |
 | WSL2 (Linux) | supported | supported |
-| native Windows | no worker supervisor | the manager exists and refuses every start with a clear message that names the reason; a permission can be written and looked up, and nothing starts |
+| native Windows | no worker supervisor | the manager exists and refuses every start with an answer that names the platform and says that a managed worker needs macOS or Linux; `workers authorize` still refuses before it writes anything; nothing starts |
+
+Nothing is refused on WSL2 for being WSL2, as today.
 
 ### Left to #980 and #983
 
