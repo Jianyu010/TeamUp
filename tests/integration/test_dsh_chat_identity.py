@@ -46,9 +46,11 @@ REFUSAL = (
     "TEAMUP_DSH_SESSION in the profile."
 )
 # teamup-mcp from this checkout, which also records when it starts and when it ends by itself.
+# Each process has a file of its own: on Windows, two processes that append to one file at the
+# same time overwrite each other's lines.
 LAUNCHER = """
-import json, os, sys
-journal = sys.argv.pop(1)
+import json, os, sys, time
+journal = os.path.join(sys.argv.pop(1), f"{time.time_ns():020}-{os.getpid()}.jsonl")
 def note(event):
     with open(journal, "a", encoding="utf-8") as file:
         file.write(json.dumps([event, os.getpid(), os.environ.get("TEAMUP_DSH_SESSION")]) + "\\n")
@@ -165,7 +167,8 @@ class World:
         self.sender = Developer(directory, "alice", self.port)
         self.dsh = InstallDeveloper(directory, "bob", self.port, auto_approve=auto_approve)
         self.state = directory / "wake.json"
-        self.journal = directory / "processes.jsonl"
+        self.journal = directory / "processes"
+        self.journal.mkdir()
         self.printed = []
 
     @contextmanager
@@ -206,9 +209,11 @@ class World:
         return {"teamup": {**self.launch(*arguments), "env": env}}
 
     def processes(self, event="start", chat=None):
-        if not self.journal.exists():
-            return []
-        rows = [json.loads(line) for line in self.journal.read_text("utf-8").splitlines(True) if line.endswith("\n")]
+        rows = [
+            json.loads(line)
+            for file in sorted(self.journal.iterdir())
+            for line in file.read_text("utf-8").splitlines(True) if line.endswith("\n")
+        ]
         return [pid for kind, pid, owner in rows if kind == event and chat in (None, owner)]
 
     @asynccontextmanager
@@ -374,6 +379,7 @@ def test_two_calls_at_once_after_a_crash_stay_with_the_same_member(world):
             async with here.host() as host:
                 await host.open(first, second)
                 members = {chat: await host.register(chat) for chat in (first, second)}
+                assert members[first] != members[second]
                 [pid] = here.processes(chat=first)
                 os.kill(pid, signal.SIGTERM if os.name == "nt" else signal.SIGKILL)
                 await until(lambda: not alive(pid))
