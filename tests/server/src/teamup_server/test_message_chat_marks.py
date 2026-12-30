@@ -25,6 +25,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from threading import Barrier
+from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
@@ -52,6 +53,7 @@ class World:
     def __init__(self, db, client, store, now):
         self.db, self.client, self.store, self.now = db, client, store, now
         self.account = {}
+        self.membership = {}  # a member's membership id in a room, as a room command needs it
         self.dms = {}  # the reader's direct conversation with a member, by member
 
     def login(self, name):
@@ -95,11 +97,15 @@ class World:
         )
         assert response.status_code in (200, 201), response.text
         room = response.json()["room_id"]
+        self.membership[(creator, room)] = response.json().get("membership_id")
         for member, token in members[1:]:
             joined = self.client.post(
                 f"/v1/rooms/{room}/join", headers=bearer(token), json={}
             )
             assert joined.status_code in (200, 201, 409), joined.text
+            self.membership[(token, room)] = (
+                joined.json().get("receipt", {}).get("membership_id")
+            )
         for member, token in members:
             self.ack(token, room)
         return room
@@ -348,6 +354,10 @@ def test_a_repeat_on_the_room_commands_way_never_conflicts_and_the_first_mark_st
             "text": "by command",
             "client_message_id": "by-command",
             "mention_member_id": reader,
+            "expected_board_version": world.client.get(
+                f"/v1/rooms/{room}/board", headers=bearer(sender_token)
+            ).json()["version"],
+            "membership_id": world.membership[(sender_token, room)],
         }
         if mark is not None:
             parameters[MARK_FIELD] = mark
@@ -362,14 +372,14 @@ def test_a_repeat_on_the_room_commands_way_never_conflicts_and_the_first_mark_st
             },
         )
 
-    first = command("op-1", True)
+    first = command(str(uuid4()), True)
     assert first.status_code == 200, first.text
-    again = command("op-2", None)
+    again = command(str(uuid4()), None)
     assert again.status_code == 200 and "error" not in again.json(), again.text
     rows = world.history(reader_token, room)
     assert list(rows) == ["by-command"], "the repeat made a second message"
     assert rows["by-command"]["same_account"] is True, "the first mark did not stand"
-    without = command("op-3", False)
+    without = command(str(uuid4()), False)
     assert without.status_code == 200, without.text
     assert list(world.history(reader_token, room)) == ["by-command"]
 
@@ -447,42 +457,47 @@ def marks_in(db):
         ]
 
 
-def test_marks_disappear_with_their_messages_on_retention_and_come_back_with_a_restore(
-    world,
-):
-    reader, _reader_token, _sender, sender_token, _other, _other_token, room = (
+def test_marks_go_with_a_purged_room_and_come_back_with_a_restore(world):
+    """A deleted room is a private room purged after its grace: its messages and their marks
+    go together, and a restore from a backup brings both back. Retention of single messages
+    is not written here: a public room has no public setting that gives a message an expiry,
+    so no public interface can drive that deletion today."""
+    reader, reader_token, _sender, sender_token, _other, _other_token, _room = (
         marked_world(world)
     )
-    world.send(sender_token, room, "kept", "kept", mark=True, mention=reader)
+    private = world.client.post(
+        "/v1/rooms",
+        headers=bearer(reader_token),
+        json={"name": "Private marks", "visibility": "private", "rules": "test"},
+    )
+    assert private.status_code in (200, 201), private.text
+    private_id = private.json()["room_id"]
+    invited = world.client.post(
+        f"/v1/rooms/{private_id}/invitations",
+        headers=bearer(reader_token),
+        json={"member_id": _sender, "client_request_id": str(uuid4())},
+    )
+    assert invited.status_code in (200, 201, 409), invited.text
+    joined = world.client.post(
+        f"/v1/rooms/{private_id}/join",
+        headers=bearer(sender_token),
+        json={"invitation_id": invited.json()["invitation_id"]},
+    )
+    assert joined.status_code in (200, 201, 409), joined.text
+    world.ack(sender_token, private_id)
+    world.send(sender_token, private_id, "purged", "purged", mark=True, mention=reader)
     assert marks_in(world.db) == 1
     backup = world.db.with_suffix(".backup")
     shutil.copy(world.db, backup)
-    world.now[0] += timedelta(days=400)  # past any retention
-    response = world.client.post(
-        f"/v1/rooms/{room}/retention",
-        headers=bearer(world.account["alice"]),
-        json={"hours": 1},
+    archived = world.client.post(
+        f"/v1/rooms/{private_id}/archive", headers=bearer(reader_token)
     )
-    assert response.status_code in (200, 201, 404), response.text
-    world.store.expire_retention() if hasattr(world.store, "expire_retention") else None
-    assert marks_in(world.db) == 0, "a mark outlived its message"
-    shutil.copy(backup, world.db)  # the restore
-    assert marks_in(world.db) == 1
-
-
-def test_an_archived_room_loses_its_marks_with_its_messages(world):
-    reader, reader_token, _sender, sender_token, _other, _other_token, room = (
-        marked_world(world)
-    )
-    world.send(sender_token, room, "gone", "gone", mark=True, mention=reader)
-    assert marks_in(world.db) == 1
-    response = world.client.post(
-        f"/v1/rooms/{room}/archive", headers=bearer(reader_token)
-    )
-    assert response.status_code in (200, 201, 409), response.text
-    world.now[0] += timedelta(days=400)  # past any retention of an archived room
+    assert archived.status_code in (200, 201, 409), archived.text
+    world.now[0] += timedelta(days=2)  # past the private room's grace
     world.store.sweep_private_rooms()
     assert marks_in(world.db) == 0, "a mark outlived its room"
+    shutil.copy(backup, world.db)  # the restore
+    assert marks_in(world.db) == 1
 
 
 # --- 5. Nobody sees the mark -------------------------------------------------------------------
