@@ -461,7 +461,9 @@ def test_a_full_database_where_small_changes_still_commit_is_stuck_after_30_seco
 def timed_stop(tmp_path, monkeypatch, name, *, with_probe):
     """Stop the Server the ordinary way with a write turn held; with ``with_probe``, a health
     request is under way (its probe waiting for the turn) when the stop begins."""
-    made = make_server(tmp_path / f"{name}.sqlite3", monkeypatch)
+    # Each Server gets its own provisioned directory: on Windows the first one consumes the
+    # directory's one-use first-setup marker.
+    made = make_server(scenario_temp_dir(f"{name}-") / "stopping.sqlite3", monkeypatch)
     asking = []
     with made.client as client:
         held, thread = hold_write_turn(made)
@@ -598,7 +600,7 @@ def test_a_real_server_whose_database_another_process_locks_is_stuck_in_real_tim
             other.close()
         with httpx.Client(base_url=base, timeout=2) as client:
             deadline = time.monotonic() + 10
-            while time.monotonic() < deadline and client.get(HEALTH).status_code != 200:
+            while time.monotonic() < deadline and client.get(HEALTH).json() != {"status": "ok"}:  # slow is 200 too
                 time.sleep(0.5)
             assert client.get(HEALTH).json() == {"status": "ok"}  # within 10 seconds after the release
         child.stop()
