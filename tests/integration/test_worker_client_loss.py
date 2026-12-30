@@ -463,7 +463,12 @@ def test_no_cli_before_identity_commit(lab, case):
             if case == "write_error":
                 log = lab.root / "gate.log"
                 wait_until(lambda: "blocked" in log.read_text() or "failed" in log.read_text())
+                lines = [line for line in log.read_text().splitlines()
+                         if "journal" in line.lower() or "record" in line.lower()]
+                assert lines, "no diagnostic identifies the failed journal write"
                 assert "private-write-failure" not in log.read_text() and str(lab.root) not in log.read_text()
+                for line in lines:
+                    assert str(pid) not in line and lab.dev.binding_key not in line
                 assert proc.poll() is None
         finally:
             (lab.root / "continue").touch()
@@ -658,3 +663,79 @@ def test_native_turn_start_and_pause(tmp_path, mode):
         [sys.executable, "-c", _NATIVE_PROBE, mode], cwd=tmp_path, timeout=20, check=True,
         env=minimal_env({"PYTHONPATH": CLIENT_PYTHONPATH}, home=tmp_path),
     )
+
+
+@pytest.mark.parametrize("stop", ["policy", "client"])
+def test_interruption_notice_depends_on_what_stopped(lab, stop):
+    home = lab.root / "dsh"
+    (home / "hold").write_text("2")
+    with client(lab, "before") as proc:
+        task = lab.create("dsh")
+        held(home)
+        if stop == "policy":
+            # Reuse the same grant at restart. A different policy would itself
+            # suppress the message and mask a stale record.
+            saved = lab.policy.rename(lab.root / "paused-policy")
+            wait_until(lambda: '"revoked"' in (lab.root / "before.log").read_text())
+            assert_groups_stopped([home], time.monotonic() + 2)
+            assert proc.poll() is None
+        else:
+            proc.terminate()
+            assert proc.wait(timeout=5) == 0
+            assert_groups_stopped([home], time.monotonic() + 2)
+    if stop == "policy":
+        saved.rename(lab.policy)
+    with client(lab, "after"):
+        lab.create("dsh")
+        wait_until(lambda: '"duplicate_or_quota"' in (lab.root / "after.log").read_text())
+        if stop == "policy":
+            assert not messages(lab), "policy cancellation reported as Client loss"
+        else:
+            wait_until(lambda: messages(lab))
+            result, = messages(lab)
+            assert result["client_message_id"] == f"worker-{task['task_id']}"
+            assert result["mention_member_id"] == lab.leader
+            assert "was interrupted when its Client stopped" in result["text"]
+        assert turns(home) == 2
+
+
+def test_keeper_that_never_reports_is_ended(tmp_path, monkeypatch):
+    from teamup_harnesses import workers
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        spawn = loop.subprocess_exec
+        keepers = []
+        records = []
+
+        async def silent_keeper(factory, program, *args, **kwargs):
+            assert "teamup_harnesses.keeper" in args
+            # Hold the real report descriptor open. The sleep is a final
+            # backstop, longer than the supervisor's ten-second deadline.
+            child, protocol = await spawn(factory, sys.executable, "-c", "import time; time.sleep(18)", **kwargs)
+            keepers.append(child)
+            return child, protocol
+
+        monkeypatch.setattr(loop, "subprocess_exec", silent_keeper)
+        started = time.monotonic()
+        turn = asyncio.create_task(workers.run_turn(
+            "dsh", tmp_path / "unused", tmp_path, tmp_path, "probe", "original",
+            record=lambda *identity: records.append(identity) is None,
+        ))
+        try:
+            done, _ = await asyncio.wait({turn}, timeout=13)
+            assert done, "still waiting for the keeper after its ten-second report deadline"
+            with pytest.raises((ValueError, TimeoutError)):
+                await turn
+            assert 9.5 <= time.monotonic() - started <= 13
+            assert len(keepers) == 1 and not records
+            async with asyncio.timeout(1):
+                while keepers[0].get_returncode() is None:
+                    await asyncio.sleep(.01)
+        finally:
+            for child in keepers:
+                if child.get_returncode() is None:
+                    child.kill()
+            await asyncio.gather(turn, return_exceptions=True)
+
+    asyncio.run(run())
