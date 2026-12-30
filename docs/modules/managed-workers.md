@@ -366,7 +366,22 @@ approval and grant. Concurrent attempts cannot both succeed. Uncertain
 legacy ownership requires a separate unused installation. None of these
 checks rely on a claim by the session.
 
-There is one way to write them: the Client's owner-only operation
+**First permission or import.** Before permanently reserving an eligible
+installation, the terminal or desktop dialog asks the owner once, using
+the actual installation name in place of `INSTALL`.
+
+> Reserve INSTALL for background workers only? You will never be able to
+> use INSTALL for your own sessions, even after you remove the permission.
+
+Only an explicit yes allows the reservation. When the CLI has no terminal,
+the owner must supply `confirm_worker_install` equal to the exact installation
+ID on the owner request. A policy file cannot supply confirmation.
+If the owner declines, dismisses the prompt or provides no matching
+confirmation, write nothing and leave the import file intact. Recheck eligibility and commit
+the designation and first grant together. Later grants for that reserved
+installation need no further reservation prompt.
+
+The Client has one owner-only operation for writing permissions,
 `worker_permissions`, which requires the owner IPC credential of the profile. Two
 front ends call it, the desktop app and `teamup-client workers` on the command
 line. There is no second writer. Today only the command line writes a permission;
@@ -466,6 +481,14 @@ with `worker_queue_full` and no charge. A full device never turns an
 attempted start into a waiting request. Expired or cancelled requests
 leave the queue without charging a launch.
 
+An authorized follow-up waits behind the same worker’s current turn, even
+if that takes longer than five minutes. The turn’s runtime limit bounds
+that wait. End it sooner if permission, task or binding ends. Count the
+follow-up toward the 128 waiting requests. Recheck authority when it reaches
+the front. Start the launch deadline only then. The five-minute limit
+applies only to an unreviewed interactive request, which also expires at
+Client shutdown or loss of permission. Its single prompt still has two minutes.
+
 A change in one room never touches another. Taking a permission back in one room
 stops new launches there and ends that room's running turns as below. The other
 rooms keep their permissions, their waiting requests, their used places and their
@@ -481,7 +504,6 @@ step 2 have these maximum waits. The earlier deadline always wins.
 | Wait | Maximum |
 | --- | --- |
 | `running`, status or `reserve` | 1 second each |
-| Waiting for a turn to become eligible | 5 minutes or the remaining permission lifetime, whichever ends first |
 | Eligibility, app discovery, permission lookup, charge, link write or revision recheck | 1 second each, including lock contention |
 | Start from admission through `go` | 5 seconds total, including startup of the keeper |
 | Gate identity, recording it, final recheck and `go` | 2 seconds total from gate creation, never extended by a retry |
@@ -495,7 +517,10 @@ stays visible by task and turn, even if its reply was lost. Reconcile it
 before any retry. If `go` may already have taken effect, retain the slot
 and recorded identity until the process is accounted for. Finish cleanup
 off the caller's path. Other sessions continue throughout. These limits
-bound coordination waits. Turn runtime belongs to #980.
+bound coordination waits. Turn runtime belongs to #980. Keep the deadlines
+in one place in the implementation. Before finalizing step 2 tests, measure
+normal starts on a busy device. If they cannot meet a deadline, revise this
+contract before changing the implementation.
 
 ### The order of a start
 
@@ -519,17 +544,21 @@ From step 3 on:
 table. After a crash behind step 3, a retry finds the key: it is not charged
 again and starts nothing. Follow-ups have their own key for each event, as today.
 
-**Capacity and launch count are two different things.** The device's capacity
-comes back when the turn has ended for certain, that is when its process group has
-ended and the Client knows it. A slot that was only held for a start comes back
-when that start is refused, released or lost with its Client. A used launch stays
-used.
+**Capacity and launch count are separate.** Slots count turns. Releasing
+a slot never refunds a charge. Return an unused reservation once the start
+is refused or released and cannot launch. Reconcile the journal before
+admitting new starts after a restart. Keep the diagnostic for uncertain
+children even if the PID has been reused.
 
-**Restarts respect capacity.** Reconcile the journal before admitting a
-new launch. Count every potentially live turn until its end is proven.
-Release unused reservations that could not have launched. If the manager
-cannot establish safe capacity, refuse starts and keep serving ordinary
-sessions. Never stop a process without identity proof.
+| Recorded evidence | Slot and diagnostic |
+| --- | --- |
+| Older entry without a process number | No slot. Write one redacted line. |
+| Device rebooted, number reused or start time different | The recorded turn ended. Free its slot and leave any replacement process alone. |
+| CLI exited but children in its group cannot be attributed to the turn | Free the slot. Keep the existing redacted diagnostic and never stop unproven processes. |
+| Process absent and no uncertain children | Free the slot. |
+| Recorded process still exists with the same start time, or its identity cannot be read | Hold its slot. Owner status identifies the turn and says whether it is running or unverifiable. Recheck before refusing a later start for lack of capacity. |
+
+Recovery never blocks ordinary sessions.
 
 ### While a worker runs
 
@@ -685,11 +714,18 @@ Never launch a real worker for those steps or a second Client on the device.
 | 3 | A retry of the same task after a crash | one place is charged in all, and nothing runs again |
 | 3 | A lost answer | nothing is sent twice |
 | 2 | A turn has ended for certain | the device's capacity is back; the launch stays charged |
-| 2 | Restart with an earlier turn possibly alive | Its slot stays occupied until its end is proven. No ninth turn starts. |
+| 2 | Eight older entries without process numbers | Eight redacted lines, zero occupied slots, an eligible start succeeds. |
+| 2 | Reboot, dead CLI or reused process number | Slot free in each case. No unrelated process is stopped. |
+| 2 | CLI gone with unattributed children | Slot free, one redacted diagnostic, no signal to those children. |
+| 2 | Matching live process or unreadable identity | Slot held in each case. Owner status identifies the turn and reason. |
+| 2 | A permitted mention arrives during a turn lasting over five minutes | It waits and is answered exactly once after that turn. |
 | 2 | Identical room ID on a different Server or account | No matching permission and no charge in either case |
 | 2 | Verified SSH to HTTPS move | Same permission ID, revision and used places |
 | 2 | Grant or import after an ordinary session | Refused. No worker designation or launch. |
 | 2 | Ordinary approval or forced binding after worker use, even after removal and restart | Refused. No ordinary session acquires that installation. |
+| 2 | Owner confirms first grant or import | One warning names the installation and explains permanence. Reservation survives removal. No second warning on reuse. |
+| 2 | Owner declines or leaves the question unanswered | Zero writes. The installation remains available for ordinary sessions. |
+| 2 | No terminal on first grant or import | Zero writes unless the owner request explicitly confirms this installation ID. |
 | 2 | Concurrent ordinary approval and worker grant | At most one succeeds |
 | 2 | MCP call, room message, task text, changed file, hand-edited policy or another device on the account attempts a write | Test each separately. Zero permission writes or revision changes. |
 | 2 | Change a permission, then replace it with a new record | Change preserves used places. New ID starts at zero. |
