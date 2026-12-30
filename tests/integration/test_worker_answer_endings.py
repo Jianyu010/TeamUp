@@ -215,14 +215,17 @@ def failure_notice(lab, relay, task):  # noqa: F811
 
 
 def test_a_conflict_at_the_server_is_told_once_under_another_key(lab, relay):  # noqa: F811
-    """34. Another message has the key, so nobody may claim that the answer arrived."""
+    """34. Another message has the key, so nobody may claim that the answer arrived. The conflict
+    names no reason. One about an old Board is repaired like 29 and 30."""
     with worker_client(lab, "before", impatient=True):
         task = finished(lab)
         request(relay, "POST", f"/rooms/{task['room_id']}/messages",
                 {"client_message_id": key(task), "text": "Something else"}, worker_token(lab, task))
         release(lab)
         failure_notice(lab, relay, task)
-        assert len(relay.answers()) == 1 and len(relay.others()) == 1
+        (post,) = relay.answers()
+        assert post.error["code"] == "conflict" and "reason" not in post.error
+        assert len(relay.others()) == 1
         assert sent(lab, task)[key(task)]["text"] == "Something else"
         assert_ended(lab, task, delivery="refused", reason="server_conflict", notice="sent")
         assert_no_text_kept(lab)

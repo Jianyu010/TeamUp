@@ -22,7 +22,7 @@ from threading import RLock, Thread
 
 import pytest
 from teamup_client._room_store import open_room_store
-from teamup_client.ipc import call
+from teamup_client.ipc import ClientError, call
 from test_loop import (
     available_port,
     client_is_ready,
@@ -441,6 +441,27 @@ def operation(lab, identifier):
         return dict(zip([column[0] for column in cursor.description], cursor.fetchone(), strict=True))
 
 
+def copy(source, target):
+    """All of one database, in place of all of another."""
+    with closing(sqlite3.connect(source)) as old, closing(sqlite3.connect(target)) as new:
+        old.backup(new)
+
+
+@contextmanager
+def unreadable(lab, identifier):
+    """The queue's row for this operation is damaged, and whole again afterwards."""
+    def write(value):
+        with _queue(lab) as db, db:
+            db.execute("UPDATE room_commands SET request_fingerprint=? WHERE operation_id=?", (value, identifier))
+
+    whole = operation(lab, identifier)["request_fingerprint"]
+    write("damaged")
+    try:
+        yield
+    finally:
+        write(whole)
+
+
 def confirm(lab, seen):
     """The Server's receipt reaches the queue on another way than the caller's reply."""
     with open_room_store(lab.dev.socket_path) as store:
@@ -512,10 +533,20 @@ def unsent(lab, relay):
     return task
 
 
+def arrived(lab, task, name):
+    """The lead can't read the room between a new Board and its own confirmation of it."""
+    try:
+        return name in sent(lab, task)
+    except ClientError as exc:
+        if exc.code not in ("board_ack_required", "board_read_required"):
+            raise
+        return False
+
+
 def assert_delivered_once(lab, relay, task, name=None, word="FIRST"):
     """The room has the answer once, and nobody was told that it won't come."""
     name = name or key(task)
-    wait_until(lambda: name in sent(lab, task), 60)
+    wait_until(lambda: arrived(lab, task, name), 60)
     rows = sent(lab, task)
     assert word in rows[name]["text"] and rows[name]["mention_member_id"] == lab.leader
     assert [row["text"] for row in rows.values() if word in row["text"]] == [rows[name]["text"]]
@@ -561,14 +592,31 @@ def lines(lab, task=None):
     return [line for line in found if task is None or line.get("task_number") == task["task_number"]]
 
 
-def assert_ended(lab, task, *, delivery, reason, notice=None, event=None, kind="answer"):
+def last_words(lab, task):
+    """Every line that closes a turn of this task, over every start of the Client. A line about
+    another try closes nothing."""
+    found = []
+    for log in sorted(lab.root.glob("*.log")):
+        for line in log.read_text(errors="replace").splitlines():
+            if '"worker_supervisor"' in line:
+                row = json.loads(line)
+                if row.get("task_number") == task["task_number"]:
+                    found.append(row["worker_supervisor"])
+    return [name for name in found if name in (LINE, "running_without_process")
+            or name.startswith("interrupted_") and name != "interrupted_retry"]
+
+
+def endings(lab, task):
+    return [entry for entry in status(lab)["endings"] if entry["task_id"] == task["task_id"]]
+
+
+def assert_ended(lab, task, *, delivery, reason, notice=None, event=None, kind="answer", line=LINE):
     """Exactly one entry and exactly one line name how this turn's recovery ended."""
     expected = {"room_id": task["room_id"], "task_id": task["task_id"], "task_number": task["task_number"],
                 "event": event, "kind": kind, "delivery": delivery, "reason": reason, "notice": notice}
     deadline = time.monotonic() + 45
     while True:
-        answer = status(lab)
-        found = [entry for entry in answer["endings"] if entry["task_id"] == task["task_id"]]
+        found = endings(lab, task)
         if [{name: entry[name] for name in expected} for entry in found] == [expected]:
             break
         if time.monotonic() > deadline:
@@ -579,8 +627,10 @@ def assert_ended(lab, task, *, delivery, reason, notice=None, event=None, kind="
     assert isinstance(entry["turn"], str) and entry["turn"]
     assert entry["turn"] != launched(lab, task)["session"], "a harness session is no turn identifier"
     assert datetime.fromisoformat(entry["ended_at"]).tzinfo is not None
-    assert lines(lab, task) == [
-        {"worker_supervisor": LINE, "kind": kind, "task_number": task["task_number"], "reason": reason}]
+    assert last_words(lab, task) == [line]
+    if line == LINE:
+        assert lines(lab, task) == [
+            {"worker_supervisor": LINE, "kind": kind, "task_number": task["task_number"], "reason": reason}]
     return entry
 
 

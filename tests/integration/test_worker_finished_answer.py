@@ -13,12 +13,15 @@ from _worker_answers import (
     _lab,  # noqa: F401 - the fixture behind lab
     as_worker,
     assert_delivered_once,
+    assert_ended,
     assert_next_answer,
     assert_no_text_kept,
     assert_private,
     confirm,
+    copy,
     cut,
     drafts,
+    endings,
     finished,
     first,
     forget_receipts,
@@ -27,6 +30,7 @@ from _worker_answers import (
     key,
     kill,
     lab,  # noqa: F401 - the fixture
+    last_words,
     later,
     lose_reply,
     messages_at,
@@ -36,11 +40,14 @@ from _worker_answers import (
     refuse,
     relay,  # noqa: F401 - the fixture
     release,
+    request,
     settled,
     spoken,
     swallow,
     two,  # noqa: F401 - the fixture
+    unreadable,
     unsent,
+    worker_token,
 )
 from test_worker_client_loss import (
     assert_groups_stopped,
@@ -84,7 +91,7 @@ def assert_place_used(lab, task, name):  # noqa: F811
     assert launched(lab, task)["task"] == task["task_id"]
 
 
-# --- 01 to 04, 54 and 55: no answer was saved ----------------------------------------------------
+# --- 01 to 04, 54, 55 and 57: no answer was saved ------------------------------------------------
 
 
 def before_a_process(relay):  # noqa: F811
@@ -147,13 +154,47 @@ def test_a_mark_that_an_older_client_left_is_retired_in_silence(lab, relay):  # 
         wait_until(lambda: marks(lab, task) == {event: "blocked"})
         quiet()
         assert relay.said(start) == []
-        assert said(lab, "after").count(("running_without_process", task["task_number"], None)) == 1
+        assert last_words(lab, task) == ["running_without_process"]
+        assert endings(lab, task) == []
         assert turns(home) == 2
         assert_next_answer(lab, relay, task)
 
 
+@pytest.mark.parametrize("member", ["no_member", "member"])
+def test_a_first_launch_that_an_older_client_only_reserved_is_retired_in_silence(lab, relay, member):  # noqa: F811
+    """57. Without a record nobody can say what became of it. Its place stays used."""
+    home = lab.root / "dsh"
+    if member == "member":
+        before_a_process(relay)
+    else:
+        # The lead's look at the new task, right before the first CLI starts.
+        relay.on(lambda seen: seen.token == relay.leader and seen.reads(r"/tasks/[0-9a-f-]{36}"), swallow)
+    with older_client(lab, "older") as proc:
+        # The lead creates it from elsewhere, so only the supervisor reads it through the relay.
+        room = lab.call("get_board")["room_id"]
+        task = request(relay, "POST", f"/rooms/{room}/tasks", {
+            "client_task_id": "from-elsewhere", "title": "[spawn:dsh] Review", "description": "test task marker"})
+        wait_until(lambda: not relay.rules, 30)
+        left = launched(lab, task)
+        assert left["state"] == "starting" and left.get("pid") is None
+        assert (left["member"] is not None) == (member == "member")
+        kill(proc)
+    ran, start = turns(home), relay.now()
+    with worker_client(lab, "after", impatient=True):
+        wait_until(lambda: "running_without_process" in last_words(lab, task))
+        quiet()
+        assert relay.said(start) == [] and spoken(lab) == []
+        assert endings(lab, task) == []
+        assert turns(home) == ran
+        assert_place_used(lab, task, "after")
+    with worker_client(lab, "again", impatient=True):
+        quiet()
+        assert last_words(lab, task) == ["running_without_process"], "the same launch was reported again"
+        assert relay.said(start) == [] and turns(home) == ran
+
+
 def test_killed_before_a_member_exists_nobody_speaks_for_the_worker(lab, relay):  # noqa: F811
-    """02."""
+    """02. The room hears nothing, so the owner has to."""
     home = lab.root / "dsh"
     (home / "hold").write_text("1")
     with worker_client(lab, "before") as proc:
@@ -161,10 +202,10 @@ def test_killed_before_a_member_exists_nobody_speaks_for_the_worker(lab, relay):
         held(home)
         kill(proc)
     with worker_client(lab, "after", impatient=True):
-        line = ("interrupted_without_member", task["task_number"], None)
-        wait_until(lambda: line in said(lab, "after"))
+        wait_until(lambda: "interrupted_without_member" in last_words(lab, task))
         quiet()
-        assert said(lab, "after").count(line) == 1
+        assert_ended(lab, task, kind="interruption_notice", delivery="never_sent", reason="no_member",
+                     line="interrupted_without_member")
         assert relay.said() == [] and spoken(lab) == [] and turns(home) == 1
 
 
@@ -185,8 +226,10 @@ def test_killed_before_the_answer_is_finished_only_the_notice_goes_out(lab, rela
         assert turns(home) == 2
 
 
-def test_a_notice_whose_key_is_taken_is_not_sent(lab, relay):  # noqa: F811
-    """04. Something else already went out under the key of the interrupted turn."""
+@pytest.mark.parametrize("delivery", ["never_sent", "refused", "unknown"])
+def test_a_notice_whose_key_is_taken_is_not_sent(lab, relay, delivery):  # noqa: F811
+    """04. Something else already went out under the key of the interrupted turn. This Client knows
+    that itself, or only the Server does, at the first try or after one that nobody answered."""
     home = lab.root / "dsh"
     with worker_client(lab, "before") as proc:
         task = lab.create("dsh")
@@ -194,19 +237,34 @@ def test_a_notice_whose_key_is_taken_is_not_sent(lab, relay):  # noqa: F811
         hold_next(home)
         event = ask(lab, task, "one")
         held(home)
-        as_worker(lab, task, f"wake-{event}", "Something else", wake_event_id=event)
+        if delivery == "never_sent":
+            as_worker(lab, task, f"wake-{event}", "Something else", wake_event_id=event)
         kill(proc)
-    before, start = messages_at(relay, task), relay.now()
+
+    def take():
+        request(relay, "POST", f"/rooms/{task['room_id']}/messages",
+                {"client_message_id": f"wake-{event}", "text": "Something else"}, worker_token(lab, task))
+
+    if delivery == "refused":
+        take()
+    elif delivery == "unknown":
+        relay.on(lambda seen: seen.message and relay.by_worker(seen), first(take, cut))
+    start = relay.now()
     with worker_client(lab, "after", impatient=True):
-        line = ("interrupted_conflict", task["task_number"], "conflict")
-        wait_until(lambda: line in said(lab, "after"))
+        wait_until(lambda: "interrupted_conflict" in last_words(lab, task), 30)
         quiet()
-        assert said(lab, "after").count(line) == 1
-        assert relay.said(start) == [] and messages_at(relay, task) == before
+        reason = "key_mismatch" if delivery == "never_sent" else "server_conflict"
+        assert_ended(lab, task, kind="interruption_notice", delivery=delivery, reason=reason, event=event,
+                     line="interrupted_conflict")
+        posts = relay.said(start)
+        assert len(posts) == {"never_sent": 0, "refused": 1, "unknown": 2}[delivery]
+        assert len({seen.raw for seen in posts}) <= 1, "a repeated notice differs from the first one"
+        assert sent(lab, task)[f"wake-{event}"]["text"] == "Something else"
+        assert len(spoken(lab)) == 3  # The first answer, the question and the other message.
         assert turns(home) == 3
 
 
-# --- 05 to 09: the Client or the connection breaks while a finished answer is sent ----------------
+# --- 05 to 09 and 56: the Client or the connection breaks while a finished answer is sent ---------
 
 
 @pytest.mark.parametrize("turn", ["first", "later"])
@@ -231,6 +289,42 @@ def test_the_answer_the_server_never_received_is_delivered_once_after_a_restart(
         assert_delivered_once(lab, relay, task, name, word)
         assert_one_operation(relay.answers(start))
         assert len(relay.answers(restarted)) == 1 and turns(home) == ran
+        assert_next_answer(lab, relay, task)
+
+
+@pytest.mark.parametrize("turn", ["first", "later"])
+def test_an_answer_that_only_the_queue_knows_is_recovered(lab, relay, turn):  # noqa: F811
+    """56. Killed after the queue stored the answer and before the journal did: the journal is put
+    back to the moment before. While the queue's row can't be read, nobody may decide anything."""
+    home, saved = lab.root / "dsh", str(lab.dev.socket_path) + ".workers.sqlite3"
+    with worker_client(lab, "before") as proc:
+        if turn == "first":
+            task = finished(lab)
+            name, word = key(task), "FIRST"
+        else:
+            task = lab.create("dsh")
+            wait_until(lambda: settled(lab, task), 30)
+            name, word = f"wake-{later(lab, task, 'one')}", "SECOND"
+        start = relay.now()
+        copy(saved, lab.root / "journal")
+        relay.on(answer, swallow)
+        release(lab)
+        wait_until(lambda: relay.answers(start), 30)
+        kill(proc)
+    copy(lab.root / "journal", saved)
+    ((stored, _),) = drafts(lab)
+    ran, restarted = turns(home), relay.now()
+    with unreadable(lab, stored), worker_client(lab, "unreadable", impatient=True):
+        quiet(5)
+        assert relay.said(restarted) == [], "something went out on a guess"
+        assert last_words(lab, task) == [] and not settled(lab, task), "the turn was given up"
+        assert turns(home) == ran
+    assert [identifier for identifier, _ in drafts(lab)] == [stored]
+    with worker_client(lab, "after", impatient=True):
+        assert_delivered_once(lab, relay, task, name, word)
+        assert_one_operation(relay.answers(start))
+        assert len(relay.answers(restarted)) == 1 and turns(home) == ran
+        assert last_words(lab, task) == [] and endings(lab, task) == []
         assert_next_answer(lab, relay, task)
 
 
@@ -389,13 +483,15 @@ def test_a_confirmed_answer_is_settled_after_a_restart_without_a_request(lab, re
 # --- 29 to 31, 33 and 45: the Board is in the way -------------------------------------------------
 
 
-@pytest.mark.parametrize("code", ["board_read_required", "board_ack_required"])
+@pytest.mark.parametrize("code", ["board_read_required", "board_ack_required", "stale_board_version"])
 def test_a_first_refusal_because_of_the_board_is_repaired_once(lab, relay, code):  # noqa: F811
-    """29 and 30. The Board changes just before the first request arrives."""
+    """29 and 30, and what 34 leaves out: a first conflict whose reason is the old Board. The Board
+    changes just before the first request arrives."""
     home, versions = lab.root / "dsh", []
+    refusal = refuse("conflict", reason=code) if code == "stale_board_version" else refuse(code)
     with worker_client(lab, "before", impatient=True):
         task = finished(lab)
-        relay.on(answer, first(lambda: versions.append(new_board(relay, task)), refuse(code)))
+        relay.on(answer, first(lambda: versions.append(new_board(relay, task)), refusal))
         release(lab)
         assert_delivered_once(lab, relay, task)
         quiet()
