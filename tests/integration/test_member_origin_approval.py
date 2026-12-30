@@ -65,12 +65,22 @@ class _Relay(BaseHTTPRequestHandler):
                 status, code = self.server.answers[asked]
                 self._answer(status, json.dumps({"error": {"code": code, "message": code}}).encode())
                 return
+            if held := self.server.held.get(asked):
+                held.wait(60)
             upstream = HTTPConnection("127.0.0.1", self.server.upstream, timeout=60)
             with closing(upstream):
                 headers = {name: value for name, value in self.headers.items()
                            if name.lower() not in {"host", "connection", "content-length"}}
                 upstream.request(self.command, self.path, body or None, headers)
                 response = upstream.getresponse()
+                if asked in self.server.lost:
+                    response.read()
+                    self.close_connection = True
+                    return
+                if asked in self.server.edits:
+                    body = self.server.edits[asked](json.loads(response.read()))
+                    self._answer(response.status, json.dumps(body).encode())
+                    return
                 self.send_response(response.status)
                 for name, value in response.getheaders():
                     if name.lower() not in {"connection", "transfer-encoding", "date", "server"}:
@@ -101,6 +111,9 @@ class _RelayServer(ThreadingHTTPServer):
 def relayed(upstream, port=0):
     with _RelayServer(("127.0.0.1", port), _Relay) as relay:
         relay.upstream, relay.posts, relay.answers = upstream, [], {}
+        # A request that the Server gets while its answer is lost, one that waits for an event,
+        # and an answer that is changed on its way.
+        relay.lost, relay.held, relay.edits = set(), {}, {}
         thread = Thread(target=relay.serve_forever, args=(0.05,), daemon=True)
         thread.start()
         try:

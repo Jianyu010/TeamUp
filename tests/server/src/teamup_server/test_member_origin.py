@@ -682,6 +682,17 @@ def test_a_normal_member_cannot_get_a_pinned_binding(world):
     assert pinned_and_kind(world, member) == (False, "normal")
 
 
+def test_the_same_session_cannot_pin_its_normal_member(world):
+    member = world.create("session", "normal")
+    same = {"harness_instance_id": world.body("session")["harness_instance_id"],
+            "session_key": world.body("session")["session_key"], "member_token": secret("session")}
+    before = seen_by_the_owner(world)
+    for force in (False, True):
+        error(world.post(f"{MEMBERS}/{member}/bind", world.account["alice"],
+                         same | {"binding_pinned": True, "force": force}), 409, "normal_member_pinned")
+    assert seen_by_the_owner(world) == before
+
+
 @pytest.mark.parametrize("kind", ["worker", "unknown"])
 def test_another_member_can_get_a_pinned_binding(world, kind):
     member = world.create("session", kind)
