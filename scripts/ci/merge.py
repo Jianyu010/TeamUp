@@ -175,16 +175,27 @@ def plan(
     return steps
 
 
-def gate_description(gh: GitHub, sha: str) -> str:
-    """The newest ``merge-gate`` description on ``sha`` ("" when it has none)."""
+def gate_record(gh: GitHub, sha: str) -> tuple[str, str]:
+    """``merge-gate``'s newest state and description on ``sha``, from the same status record.
+
+    The combined status lists one status per context, but the newest is picked by time anyway, so
+    a stale ``success`` can never outrank a later ``pending`` or ``failure``. State and
+    description are read together: two requests could answer from different moments, when the
+    gate posted in between.
+    """
     data = gh.call("GET", f"/commits/{sha}/status?per_page=100") or {}
     found = [s for s in data.get("statuses") or [] if s.get("context") == CONTEXT]
     if not found:
-        return ""
+        return "missing", ""
     newest = max(
         found, key=lambda s: str(s.get("updated_at") or s.get("created_at") or "")
     )
-    return str(newest.get("description") or "")
+    return str(newest.get("state") or "missing"), str(newest.get("description") or "")
+
+
+def gate_description(gh: GitHub, sha: str) -> str:
+    """The newest ``merge-gate`` description on ``sha`` ("" when it has none)."""
+    return gate_record(gh, sha)[1]
 
 
 def freezes(gh: GitHub, label: str) -> list[tuple[int, str]]:
@@ -198,19 +209,8 @@ def freezes(gh: GitHub, label: str) -> list[tuple[int, str]]:
 
 
 def gate_state(gh: GitHub, sha: str) -> str:
-    """``merge-gate``'s newest state on ``sha`` (``missing`` when it has none).
-
-    The combined status lists one status per context, but the newest is picked by time anyway, so
-    a stale ``success`` can never outrank a later ``pending`` or ``failure``.
-    """
-    data = gh.call("GET", f"/commits/{sha}/status?per_page=100") or {}
-    found = [s for s in data.get("statuses") or [] if s.get("context") == CONTEXT]
-    if not found:
-        return "missing"
-    newest = max(
-        found, key=lambda s: str(s.get("updated_at") or s.get("created_at") or "")
-    )
-    return str(newest.get("state") or "missing")
+    """``merge-gate``'s newest state on ``sha`` (``missing`` when it has none)."""
+    return gate_record(gh, sha)[0]
 
 
 def fork_frozen(checks: GitHub) -> bool:
@@ -256,15 +256,15 @@ def still_mergeable(
             return f"it would close freeze #{closed[0]} on merge"
         if not named & set(repairs):
             return f"it no longer refers to freeze #{repairs[0]}"
-    gate = gate_state(checks, sha)
+    gate, description = gate_record(checks, sha)
     if gate != "success":
         return f"`{CONTEXT}` is {gate} now"
-    if gate_description(checks, sha) in LAB_TEXTS:
+    if description in LAB_TEXTS:
         return "its green gate is for another target"
     if pull.get("author_association") not in TRUSTED_AUTHORS:
         manual = LABEL in labels
         expected = OVERRIDE_SUCCESS if manual else FORK_SUCCESS
-        if gate_description(checks, sha) != expected:
+        if description != expected:
             return "outside PR needs matching manual or automatic approval"
         statuses = checks.pages(f"/commits/{sha}/statuses")
         latest = next((s for s in statuses if s["context"] == CONTEXT), {})
@@ -334,10 +334,10 @@ def facts(gh: GitHub, required: list[str], checks: GitHub | None = None) -> list
         if item.get("draft") or HOLD_NAMES & labels:
             pulls.append(Pull(number, sha, labels, bool(item.get("draft")), "skipped"))
             continue
-        gate = gate_state(checks, sha)
+        gate, description = gate_record(checks, sha)
         if gate == "success" and tier1_problems(checks.check_runs(sha), required):
             gate = "pending"
-        if gate == "success" and gate_description(checks, sha) in LAB_TEXTS:
+        if gate == "success" and description in LAB_TEXTS:
             gate = "pending"  # a green result for another target never counts for main
         if gate != "success":
             # One read, no wait: a conflict stops tier 1 itself, so it is reported either way.
@@ -354,7 +354,7 @@ def facts(gh: GitHub, required: list[str], checks: GitHub | None = None) -> list
                 False,
                 gate,
                 conflicts=pull.get("mergeable") is False,
-                override=gate_description(checks, sha) == OVERRIDE_SUCCESS,
+                override=description == OVERRIDE_SUCCESS,
                 refs=refs,
                 closes=closes,
             )
