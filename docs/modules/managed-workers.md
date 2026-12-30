@@ -457,7 +457,7 @@ alone.
 | --- | --- | --- |
 | 1 | The worker manager exists in every Client and starts nothing without a permission | It removes the second Client, and every later step needs a manager in a normal Client |
 | 2 | The permissions are their own part: one permission for each room, one way to write them, effective at once | A manager that can start something must be governed before a room can reach it |
-| 3 | The order of the checks, room side, then permission check, then worker manager, and the manager's interface without rooms or permissions | It needs both earlier steps |
+| 3 | The order of the checks, room side, then permission check, then worker manager, and the manager's one reservation decision without rooms or permissions | It needs both earlier steps |
 | 4 | One upper limit for all workers on the device together | It changes nothing until permissions exist, and it comes back alone |
 
 Taking a step back leaves the earlier steps in place. Step 1 taken back means the
@@ -467,7 +467,7 @@ Client is as today: no worker part without `--worker-policy`.
 
 | Part | Does | Doesn't | Owns |
 | --- | --- | --- | --- |
-| Worker manager, one for each Client | Finds the apps on this device; creates, resumes, watches and ends agent sessions | Hold or decide anything about rooms or permissions; start anything it was not asked to start | The turn journal: one row for each turn, with its process number, process group, start time and state |
+| Worker manager, one for each Client | Finds the apps on this device; creates, resumes, watches and ends agent sessions; checks the room's budget it is handed, the starts that are pending and the limit of the device, and reserves in one step | Hold a room or a permission; decide whether a permission allows something; start anything it was not asked to start | The turn journal: one row for each turn, with its process number, process group, start time and state |
 | Permissions | Keeps the owner's permissions, each limited to one room, with end time and limits; checks every request; counts used places | Start a process; read a task's text; widen a permission | The permission records and the used places of each permission |
 | The Client's room side | Confirms who asks and for which task; brings the new session into the room; passes on tasks and reports | Start a process; widen a permission | The link between a session and its task: task, session, member, binding epoch and the reply keys |
 
@@ -488,11 +488,17 @@ names:
 | From | To | Operation | Carries |
 | --- | --- | --- | --- |
 | Room side | Permissions | `check` | the room, who asks, the task, the app, the folder, and whether it is a first launch or a follow-up |
-| Permissions | Room side | the decision | allowed or refused, and the reason |
-| Room side | Worker manager | `start` | the app, the folder, the task text and the session identity to use; never a permission |
-| Room side | Worker manager | `end` | the turn |
+| Permissions | Room side | the answer | allowed or refused with the reason, the permission's identifier, and how many launches the room may still spend |
+| Room side | Worker manager | `start` | the app, the folder, the task text, the session identity to use, the permission's identifier and the room's remaining budget; never a permission |
+| Worker manager | Room side | the reservation | the turn identifier, or a refusal with the reason |
+| Room side | Permissions | `check` again, right before "go" | the same values; the permission has to hold still |
+| Room side | Worker manager | `go`, or `cancel` | the turn identifier |
 | Worker manager | Room side | `running` | how many turns run, and which turns ended without a result |
 | Owner | Permissions | the owner-only write operation | one permission record |
+
+The worker manager mints the turn identifier, and it is opaque. The room side's
+link and the permission's reservation carry it, so that the three records can be
+joined without the manager holding anything about a room.
 
 Today's `launches` table holds all three together, in the private file
 `<socket>.workers.sqlite3` next to the Client's socket. That file stays one file,
@@ -555,9 +561,23 @@ Separate for each room: the permission, its used places, its end time and its
 waiting requests.
 
 Shared on the device: the worker manager, the apps it found, the turns that run,
-and one upper limit for all workers together, which the owner sets. The
-permissions count that limit from what the manager reports; the manager keeps no
-permission state for it.
+and one upper limit for all workers together, which the owner sets.
+
+**One place decides about a start.** The worker manager decides, in one step. It
+checks three things together and reserves: the room's budget, which the
+permissions hand over with the request; the starts that are pending, which it
+holds itself; and the limit of the device. Two rooms that both see the last free
+place cannot both pass, because the reservation is one decision in the manager's
+own store.
+
+**The permission is checked again right before "go".** A permission that changed,
+expired or was taken back while the start was pending gets no "go". The
+reservation is retired, the device's capacity is free again, and the launch stays
+spent.
+
+**Capacity and launch count are two different things.** The device's capacity
+comes back when the turn has ended for certain, that is when its process group has
+ended and the Client knows it. A used launch stays used.
 
 A change in one room never touches another. Taking a permission back in one room
 stops new launches there and ends that room's running turns as below. The other
@@ -589,42 +609,60 @@ with none.
 
 Nothing runs twice, and no used place comes back.
 
-- **The order of the writes.** The room side records the link between the session
-  and the task. The permissions spend a used place. The worker manager records
-  the gate's process number, process group and start time. Only then does it say
-  "go". A failure before "go" leaves no running process, because the gate ends by
-  itself within 2 seconds.
-- **A failure between the two records.** If the used place is spent and the
-  process identity is not recorded, nothing runs and the place stays spent. If
-  the used place is not spent, nothing is recorded and nothing runs. A start that
-  was interrupted between the two records is told to the lead like any other
-  interrupted turn, under the key the result would have had. Today such a start
+- **One write where it can be one.** The three records of a start, the link of the
+  room side, the reservation of the permissions and the process identity of the
+  worker manager, are written in one transaction of the one private file, so that
+  a start is recorded completely or not at all. Where two stores cannot share one
+  transaction, the reservation comes first, and a restart retires whatever is left
+  without a process.
+- **The order of the writes.** The reservation is written before the process
+  identity, and the process identity before "go". A failure before "go" leaves no
+  running process, because the gate ends by itself within 2 seconds.
+- **What a restart retires.** A link without a reservation, and a reservation
+  without a process identity, are retired at the next start of the Client. Nothing
+  runs for them, and no used place comes back.
+- **A spent reservation with no process is not a stale running mark.** A
+  reservation that was spent and never got a process keeps a state of its own,
+  `spent`, and is told apart from a reply mark that says `running` while no process
+  exists. The first is retired silently; the second follows the recovery table of
+  "When the Client ends".
+- **Who reports.** An interrupted start is told to the lead only when the worker
+  has a member, under the key the result would have had, as today. Before the
+  worker has a member nobody speaks for it: the Client writes a redacted line on
+  stderr, and the reservation shows in the owner's local status. Today such a start
   stays silent, because its record has no process identity.
 - **A restart.** The permissions are back with their end times and their used
   places. The manager's second check stops what an earlier run left behind, with
-  the recorded proof. An interrupted turn is never run again, and the room side
-  tells the lead under the key the result would have had.
+  the recorded proof. An interrupted turn is never run again.
 - **A lost answer.** The keys are the ones of today, `worker-<task>` and
-  `wake-<event>`. Nothing is sent twice, and a retry of the same task spends one
-  place.
+  `wake-<event>`. Nothing is sent twice.
+- **One charge, no replay.** A retry of the same task spends one place in all, and
+  starts nothing again.
 
 ### Today's policies, older Clients and Servers
 
-- **A policy file from today.** `serve --worker-policy POLICY` keeps working. It
-  imports the file into the permission store once, and running the Client with
-  that option is the owner's request. After the import the file is not read
-  again: a later edit of the file changes nothing, and it no longer takes a
-  permission back.
+- **A policy file from today.** `serve --worker-policy POLICY` keeps working, and
+  running the Client with that option is the owner's request. The import carries
+  the permission's limits, its used places, which are the `launches` rows of that
+  grant, and the task keys of its running and interrupted turns. After the import
+  the file is made useless for new starts, so that taking a permission back holds
+  for an older Client too: an older Client that reads the original file finds
+  nothing it may start. Taking a permission back writes that state again, in case
+  the owner restored the file.
 - **Before the import.** A profile with a policy file that was never imported
   starts nothing.
 - **An older Client.** It has no worker part without the option and ignores the
   permission store. A journal written by a new Client is read as the table under
   "Older journals and Clients, and going back" says. A policy file of a shape it
   does not know still makes it refuse to start, as today.
+- **An older Client that is already running.** It is only told to update: its
+  answers say that it is too old for worker permissions and name the update.
+  Nobody restarts it for its owner, and no second profile is created.
 - **An older Server.** Nothing changes on the Server, so an older Server works.
   Remote launch still needs the account listing and the membership generations.
-- **Going back.** It is a Client downgrade. The store stays where it is and is
-  ignored.
+- **Going back and returning.** It is a Client downgrade. The store stays where it
+  is and is ignored, and the older Client starts nothing. A later new Client finds
+  the permissions, the used places and the task keys again.
 
 ### Platforms
 
@@ -667,3 +705,15 @@ Each line says what must be seen. The tests come from these.
 | A member joins or leaves a room | the worker manager is not created, ended or restarted |
 | Three rooms launch at once | the same worker manager serves all three |
 | The worker manager is asked what it stores | no room and no permission is in it |
+| Two rooms ask for the last free place of the device at the same time | one reservation is made and the other is refused; nothing starts twice |
+| A permission is taken back between the check and "go" | no "go"; the reservation is retired; the device's capacity is free again; the launch stays spent |
+| A turn has ended for certain | the device's capacity is back; the launch stays spent |
+| A crash after the link and before the reservation | the link is retired at the next start; nothing runs; nothing is spent |
+| A crash after the reservation and before the process identity | nothing runs; the place stays spent; a redacted line is on stderr and the reservation shows in the owner's local status; no message goes out, because the worker has no member |
+| A crash after the process identity and before "go" | the gate ends by itself; the turn is never run again; the place stays spent |
+| A spent reservation with no process, next to a reply mark that says `running` without a process | the two are told apart; the first is retired silently, the second follows the recovery table of "When the Client ends" |
+| A retry of the same task after a crash | one place is charged in all, and nothing runs again |
+| An import of today's policy file | the limits, the used places and the task keys are there; the file can start nothing afterwards |
+| A take-back after an import, and then an older Client | the older Client starts nothing |
+| An older Client that is already running | it is told to update and names the update; it is not restarted; no second profile appears |
+| Downgrade and return | the older Client starts nothing; the new Client finds permissions, used places and task keys again |
