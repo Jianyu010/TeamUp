@@ -349,6 +349,9 @@ and settles the interruption locally. The lead may receive neither the answer
 nor the notice. An unresolved request can block later messages from that
 worker in the same room even across reconnects. A new task with a different
 worker member has its own queue.
+A running mark without a process can precede launch or follow delivery, so
+at startup the Client retires these marks one task at a time, writes one
+neutral `running_without_process` line to stderr per task and sends no notice.
 
 An unexpected error while processing a notice leaves a redacted line on
 stderr. The supervisor settles that task and continues with the others.
@@ -418,7 +421,7 @@ unreported.
 | Process and link match | Report the linked answer. Retire other running marks with a redacted diagnostic. A Client from before #970 can leave such marks without recording a new process. |
 | Another process replaced the linked one | Disregard the stale answer. Report the sole remaining running answer, if any. Never guess among multiple answers. |
 | Process without a link | Use a single running reply, or the initial turn of a starting worker with no running replies. Retire ambiguous marks with a redacted diagnostic. |
-| No process | Retire stale running marks silently. |
+| No process | Retire stale running marks per task as described under Delivery limit. |
 
 The Client skips malformed records individually and logs a redacted
 diagnostic. A failed signal is never reported as a successful stop.
