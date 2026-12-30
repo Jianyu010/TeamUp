@@ -852,7 +852,7 @@ def hidden_room_support_hint(name, arguments, code, message):
     )
 
 
-def outcome_support_hint(name, arguments, code):
+def outcome_support_hint(name, arguments, code, disposition=None):
     """Say what to do when a close is unsettled or a peer predates task outcomes.
 
     An older Server is reported by the Client as unsupported_capability. An older
@@ -862,6 +862,33 @@ def outcome_support_hint(name, arguments, code):
     """
     if not isinstance(arguments, dict):
         return ""
+    if disposition:
+        # The IPC envelope carries a mapping. Local callers can supply the
+        # same fields on a record. Never interpolate caller content in hints.
+        if isinstance(disposition, dict):
+            state, reason = disposition.get("state"), disposition.get("reason")
+            can_retry = disposition.get("can_retry")
+        else:
+            state, reason = disposition.state, disposition.reason
+            can_retry = disposition.can_retry
+        if state == "confirmed":
+            return " The operation committed. Do not resend."
+        if state == "unknown" and can_retry is True and reason == "board_changed":
+            return " First read the Board, then acknowledge the Board and repeat the exact same call."
+        if state == "unknown" and can_retry is False:
+            return " Delivery remains unknown. Recovery has ended. Do not resend."
+        # Only these calls reserve their caller key in the room queue.
+        key_field = {
+            "teamup_send_message": "client_message_id",
+            "teamup_create_task": "client_task_id",
+            "teamup_report_progress": "client_progress_id",
+            "teamup_join_room": "client_request_id",
+            "teamup_leave_room": "client_request_id",
+        }.get(name)
+        if (key_field and arguments.get(key_field) and state == "refused"
+                and can_retry is False and reason != "key_mismatch"):
+            subject = "message" if name == "teamup_send_message" else "request"
+            return f" This key is used up. A new {subject} needs a new key."
     if code in {"command_not_sent", "command_pending", "command_outcome_unknown"}:
         # An unsettled close holds the room's queue, so a room post would be refused.
         if name != "teamup_finish_task" or arguments.get("outcome") not in ("stale", "superseded"):
@@ -1166,10 +1193,13 @@ def create_mcp(
                         "This chat's TeamUp identity was retired. A retired identity cannot be reused. "
                         "Start a new chat."
                     )
-            detail += outcome_support_hint(name, arguments, error.code)
+            if error.disposition:
+                detail += " " + json.dumps(error.disposition, sort_keys=True)
+            detail += outcome_support_hint(name, arguments, error.code, error.disposition)
             detail += hidden_room_support_hint(name, arguments, error.code, error.message)
             return CallToolResult(
                 isError=True,
+                _meta={"disposition": error.disposition} if error.disposition else None,
                 content=[
                     TextContent(type="text", text=f"{error.code}: {detail}")
                 ],

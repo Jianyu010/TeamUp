@@ -1014,7 +1014,9 @@ def main(argv=None):
         return 1
     except ClientError as exc:
         print(
-            json.dumps({"error": {"code": exc.code, "message": exc.message}}),
+            json.dumps({"error": {"code": exc.code, "message": exc.message,
+                                  **({"reason": exc.reason} if exc.reason else {}),
+                                  **({"disposition": exc.disposition} if exc.disposition else {})}}),
             file=sys.stderr,
         )
         return 1

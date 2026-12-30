@@ -280,7 +280,6 @@ class Supervisor:
 
     async def _tell_lead(self, rows):
         """Tell the lead about each interrupted turn of this installation."""
-        blocked = {}
         pending = rows
         while pending and self.enabled:
             retry = []
@@ -322,12 +321,11 @@ class Supervisor:
                     elif sending and exc.code == "command_result_unavailable":
                         # The queue has the receipt even though it cannot return the message.
                         _log("interrupted_told", number, exc)
+                    elif (sending and exc.disposition and exc.disposition["state"] == "unknown"
+                          and not exc.disposition["can_retry"]):
+                        _log("interrupted_unknown", number, exc)
                     elif sending and exc.code == "command_blocked":
-                        # The queue cannot distinguish a failed read from a permanent block.
-                        blocked[task] = blocked.get(task, 0) + 1
-                        if blocked[task] < 5:
-                            retry.append(row)
-                            continue
+                        # Temporary prerequisite failures now surface as unavailable.
                         _log("interrupted_not_sent", number, exc)
                     elif exc.code == "unavailable" or (sending and exc.code in {
                         "not_sent", "outcome_unknown",
@@ -689,7 +687,10 @@ class Supervisor:
             await self._controller("invite_to_room", room_id=self.room, member_id=worker.member,
                              client_request_id=f"invite-{worker.task}")
             await self._check_worker(worker)
-            await self._child(worker, "join_room", **join)
+            # The first refusal consumed its key. After invitation this is a
+            # new intent, with a stable key if the same step must be resumed.
+            await self._child(worker, "join_room", room_id=self.room,
+                              client_request_id=f"join-{worker.task}-invited")
         await self._ack_board(worker)
         await self._new_task(worker)
         await self._check_worker(worker)
