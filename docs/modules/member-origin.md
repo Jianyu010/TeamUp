@@ -88,6 +88,7 @@ Enrolling again without `binding_pinned`, or with `false`, stays as it is today.
 
 - **Upgraded:** every member that existed before has `unknown`. New members get their kind.
 - **An older Server opens the same database:** it does not know the record, ignores it and keeps working, because the change adds new tables only, puts no column on an existing table and leaves `PRAGMA user_version` where it is, so an older Server's queries keep their shape. The new tables are the Server's `member_origins`, one row per member with its kind and its stored point, the Server's `message_chat_marks`, one row per marked message, and the Client's `session_proofs`. The record is still there when a newer Server opens the database again.
+- **An older Server pinned a `normal` member.** On upgrade, the Server keeps the pin, kind, stored point and connection. The owner sees both the kind and the pin in the session list. Chat continues and the usual refusals for new pins still apply. In the transaction that stores each room or direct message, the Server checks the sender's binding. While pinned, it accepts the message without a mark even if `from_own_chat` is true. Reads follow the usual rules, so earlier marks stand. Neither a repeat nor releasing the binding can add a missing mark. Once the member connects to a session of its own, new messages can qualify again.
 - **Restored from a backup:** the record, its stored point and the marks come back together with the counter, because they live in the same database. A member that was `unknown` in the backup is `unknown` again. A `normal` member keeps its stored point, so messages from before it stay information. A restore never makes a record better.
 
 **Older Clients and Servers.**
@@ -213,6 +214,7 @@ Enrolling again without `binding_pinned`, or with `false`, stays as it is today.
 | A message sent while the one-time call is in flight | it counts only if its `message_id` is greater than the stored point |
 | A backup is restored | a member that was `unknown` is still `unknown`; a `normal` member keeps its stored point; the marks come back with the messages |
 | An older Server opens the database | it works, and the record survives |
+| An older Server pins a `normal` member between upgrades | A marked message from before the pin keeps its mark. A request with `from_own_chat: true` while pinned succeeds without a mark. After release and reconnection to a session of its own, a repeat still adds no mark and a reread still gives `same_account: false`. A fresh marked message qualifies for an eligible same-account reader. |
 | A new Client meets an older Server | `POST /v1/account/members` answers `405`; the Client enrolls once through `POST /v1/members` without `origin`; the member is `unknown` and the answer is no |
 | Any other error on `POST /v1/account/members` | it stays an error; the Client does not enroll through `POST /v1/members` |
 | `POST /v1/members` is called | the profile carries no `origin`; the shared profiles are exactly as they are |
