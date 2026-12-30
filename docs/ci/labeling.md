@@ -171,6 +171,7 @@ The `gate/*` labels correspond to layer 2 and 3 checks. Each failure has one lab
 | `gate/linux-ut-failed` | `3 · Linux UT` |
 | `gate/linux-coverage-failed` | `3 · Linux Coverage` |
 | `gate/linux-st-failed` | `3 · Linux ST` |
+| `gate/linux-st-workers-failed` | `3 · Linux ST · Workers` |
 | `gate/ai-review-failed` | `3 · AI Review` run failed |
 | `gate/type-check-failed` | `2 · Type Check` (mypy) |
 | `gate/secrets-failed` | `2 · Secrets` (gitleaks) |
@@ -192,8 +193,6 @@ The `gate/*` labels correspond to layer 2 and 3 checks. Each failure has one lab
 | `gate/windows-javascript-failed` | `3 · Windows JavaScript` |
 | `gate/linux-st-cross-move-failed` | `3 · Linux ST · 跨组件 · Move` |
 | `gate/linux-st-cross-personal-failed` | `3 · Linux ST · 跨组件 · Personal` |
-| `gate/windows-st-cross-move-failed` | `3 · Windows ST · 跨组件 · Move` |
-| `gate/windows-st-cross-personal-failed` | `3 · Windows ST · 跨组件 · Personal` |
 | `gate/system-test-results-failed` | `3 · System test results` |
 | `gate/windows-coverage-failed` | `3 · Windows Coverage` |
 
@@ -259,6 +258,7 @@ Use the label names, colors, and descriptions in this table. Run `python3 -m scr
 | gate/linux-ut-failed | E99695 | Linux Server member, script, WSL and Node unit tests failed |
 | gate/linux-coverage-failed | E99695 | Linux unit coverage is too low or incomplete |
 | gate/linux-st-failed | E99695 | Linux system tests failed |
+| gate/linux-st-workers-failed | E99695 | Linux worker integration tests failed |
 | gate/ai-review-failed | E99695 | AI review failed |
 | gate/type-check-failed | E99695 | Type check failed |
 | gate/secrets-failed | E99695 | Secret scan found a problem |
@@ -280,7 +280,5 @@ Use the label names, colors, and descriptions in this table. Run `python3 -m scr
 | gate/windows-javascript-failed | E99695 | Windows JavaScript tests failed |
 | gate/linux-st-cross-move-failed | E99695 | Linux connection move and credential system tests failed |
 | gate/linux-st-cross-personal-failed | E99695 | Linux personal client and rejected session system tests failed |
-| gate/windows-st-cross-move-failed | E99695 | Windows connection move and credential system tests failed |
-| gate/windows-st-cross-personal-failed | E99695 | Windows personal client and rejected session system tests failed |
 | gate/system-test-results-failed | E99695 | A cross-component system test job did not pass in this run |
 | gate/windows-coverage-failed | E99695 | Windows doesn't cover a test Linux ran |

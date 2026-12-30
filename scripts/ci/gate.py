@@ -708,7 +708,16 @@ NO_FORK_REVIEW = (
     "No OpenCode review ran for this status: the gate requests none for outside (fork) PRs. "
     "Green is not evidence of a review."
 )
+NO_BRANCH_REVIEW = (
+    "No OpenCode review for this target: it runs on the PR into `main`. "
+    "Green is not a review; the Lab's own review is still required."
+)
 NO_LIMIT = 10**9
+
+
+def review_target(pull: dict[str, Any]) -> bool:
+    """The automatic review runs once, on the pull request into ``main``."""
+    return str((pull.get("base") or {}).get("ref") or "") == "main"
 
 
 def _short(problem: str) -> str:
@@ -816,7 +825,8 @@ def layer1_verdicts(
     if len(entries) >= limit:
         limits.append(f"the PR changes {len(entries)} files or more (limit {limit})")
     if (
-        not (exempt or outside)
+        review_target(pull)
+        and not (exempt or outside)
         and not pull.get("draft")
         and not _own_reviews(sha, _reviews(gh, number))
     ):
@@ -877,6 +887,8 @@ def layer1_verdicts(
         ISSUE_STATUS: linked,
         FINDINGS_STATUS: ("success", NO_FORK_REVIEW)
         if outside
+        else ("success", NO_BRANCH_REVIEW)
+        if not review_target(pull)
         else findings_verdict(gh, pull, ready, exempt),
     }
 
@@ -940,6 +952,8 @@ def request_review(
     ``REVIEW_RERUN_AFTER_S`` ago. A run still going or cancelled (a newer head replaced it) is
     left alone. ``force`` dispatches a review of a head the reviewer would skip as reviewed.
     """
+    if not review_target(pull):
+        return ""  # the review takes place on the pull request into main
     number, sha = int(pull["number"]), pull["head"]["sha"]
     runs = gh.review_runs(sha)
     if not runs:
@@ -1217,7 +1231,7 @@ def auto_problems(gh: GitHub, pull: dict[str, Any], required: list[str]) -> list
     if linked_issue(gh, pull) is None:
         problems.append(NO_ISSUE)
     paths = sorted({str(e.get("filename") or "") for e in entries})
-    if review_exempt(paths, policy):
+    if review_exempt(paths, policy) or not review_target(pull):
         return problems
     reviews = _reviews(gh, number)
     review_runs = _review_runs(gh, sha) if _own_reviews(sha, reviews) else []
@@ -1292,11 +1306,12 @@ def _judge(
                 f"auto: #{number}: the PR changed while it was judged; nothing posted"
             )
             return _recomputing(now, pull)
-        verdict = (
-            AUTO_SUCCESS
-            if pull.get("author_association") in TRUSTED_AUTHORS
-            else FORK_SUCCESS
-        )
+        if pull.get("author_association") not in TRUSTED_AUTHORS:
+            verdict = FORK_SUCCESS
+        elif review_target(pull):
+            verdict = AUTO_SUCCESS
+        else:
+            verdict = BRANCH_SUCCESS
         if gh.gate_description(pull["head"]["sha"]) == verdict:
             return False  # identical periodic evaluations are a no-op
         return _post(gh, pull, "success", verdict, run_url, required)
@@ -1405,8 +1420,16 @@ REJUDGES = 2
 REJUDGE_DELAY_S = 30.0
 FORK_SUCCESS = "Accepted guide passed native CI and fork review (automatic)"
 AUTO_SUCCESS = "tier 1 passed and the AI review is clean (automatic)"
+BRANCH_SUCCESS = (
+    "tier 1 passed; no AI review on this target, so green is not a review: "
+    "an independent review in the Lab is still required (automatic)"
+)
 AUTO_PENDING = "automatic route: "
 OVERRIDE_SUCCESS = f"tier 1 passed; AI review overridden by a maintainer (`{LABEL}`)"
+BRANCH_OVERRIDE_SUCCESS = (
+    f"tier 1 passed; `{LABEL}` by a maintainer, no AI review on this target: "
+    "an independent review in the Lab is still required"
+)
 OVERRIDE_PENDING = f"`{LABEL}`: "
 BASE_CHANGED = "the PR's base changed; push to run tier 1 again"
 # The sweep's job has 5 minutes and its script fetch may take 2: no PR is started after
@@ -1455,7 +1478,9 @@ def sweep(
                 if tier1_workflow_failed(gh, sha):
                     continue
             elif ready or not (
-                description in (AUTO_SUCCESS, FORK_SUCCESS) or description.startswith(AUTO_PENDING)
+                description
+                in (AUTO_SUCCESS, FORK_SUCCESS, BRANCH_SUCCESS, BRANCH_OVERRIDE_SUCCESS)
+                or description.startswith(AUTO_PENDING)
             ):
                 continue
             auto(gh, int(pull["number"]), required, run_url, wait=False)
@@ -1556,6 +1581,25 @@ def fork_merge_problem(gh, pull, required):
     return None
 
 
+def ready_is_stale(events: list[dict[str, Any]]) -> bool:
+    """Whether ``ready`` does not clearly follow the PR's last change of target.
+
+    GitHub stamps events in whole seconds, so a label added in the same second as the change is
+    ambiguous and counts as stale.
+    """
+    added = [
+        e
+        for e in events
+        if e.get("event") == "labeled" and (e.get("label") or {}).get("name") == LABEL
+    ]
+    changed = [
+        str(e.get("created_at") or "")
+        for e in events
+        if e.get("event") == "base_ref_changed"
+    ]
+    return bool(added and changed) and str(added[-1].get("created_at") or "") <= max(changed)
+
+
 def override(
     gh: GitHub,
     pull: dict[str, Any],
@@ -1578,12 +1622,15 @@ def override(
     others = [n for n in gh.open_pulls_with_head(sha) if n != number]
     if others:
         problems.append(f"head is also the head of open PR #{others[0]}")
+    if ready_is_stale(gh.pages(f"/issues/{number}/events")):
+        # The label vouched for another target; it does not count until it is added again.
+        problems.append(f"`{LABEL}` was added before the target last changed; add it again")
     if problems:
         description = f"{OVERRIDE_PENDING}{problems[0]}"
         if gh.gate_description(sha) != description[:140]:
             gh.status(sha, "pending", description, run_url)
-    elif gh.gate_description(sha) != OVERRIDE_SUCCESS:
-        gh.status(sha, "success", OVERRIDE_SUCCESS, run_url)
+    elif gh.gate_description(sha) != (success := OVERRIDE_SUCCESS if review_target(pull) else BRANCH_OVERRIDE_SUCCESS):
+        gh.status(sha, "success", success, run_url)
     layer1(gh, pull, run_url, ready=not problems)
     return problems
 
@@ -1641,7 +1688,8 @@ def guard(gh: GitHub, event: dict[str, Any], required: list[str], run_url: str) 
         # blocks the merge and stays.
         if (
             "base" in (event.get("changes") or {})
-            and gh.gate_description(sha) in (AUTO_SUCCESS, FORK_SUCCESS)
+            and gh.gate_description(sha)
+            in (AUTO_SUCCESS, FORK_SUCCESS, BRANCH_SUCCESS, BRANCH_OVERRIDE_SUCCESS)
         ):
             gh.status(sha, "pending", f"{AUTO_PENDING}{BASE_CHANGED}", run_url)
             # revoke may have failed the gate between the read and this write; a failed tier-1
