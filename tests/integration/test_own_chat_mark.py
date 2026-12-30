@@ -12,6 +12,7 @@ import asyncio
 import contextlib
 import json
 import os
+import secrets
 import socket
 import socketserver
 import sqlite3
@@ -316,6 +317,31 @@ def test_a_static_binding_gives_no_mark(desk):  # noqa: F811
                 assert marks(desk, f"{name} {place}") == [False], name
 
 
+def test_a_static_binding_on_a_normal_member_gives_no_mark(desk):  # noqa: F811
+    """A second configuration takes over the token. The Server refuses the pin, so only the Client knows."""
+    with desk.client():
+        chat = Chat(desk)
+        chat.say("room", "own", CALL)
+        assert marks(desk, "own") == [True]
+        assert desk.kind(chat.session) == "normal"
+    token, = desk.sql("SELECT member_token FROM sessions WHERE session_key = ?", chat.session)[0]
+    static = {"harness_instance_id": "ordinary", "session_key": chat.session, "member_token": token,
+              "binding_key": secrets.token_urlsafe(32)}
+    configure(desk.dev, installs=[], bindings=[static])
+    with desk.client():
+        chat.meet_the_server()
+
+        async def talk():
+            async with adapter(desk, chat.key, CODEX) as agent:
+                for place in ("room", "dm"):
+                    await tool_say(agent, chat, place, f"static {place}", thread(chat))
+
+        asyncio.run(talk())
+        for place in ("room", "dm"):
+            assert marks(desk, f"static {place}") == [False]
+            chat.arrived_once(place, f"static {place}")
+
+
 @PLACES
 def test_a_pinned_binding_gives_no_mark(desk, place):  # noqa: F811
     with desk.client():
@@ -392,6 +418,20 @@ def test_a_server_that_does_not_know_the_question_gets_no_mark(desk, place):  # 
         chat.say(place, "first", CALL)
         assert marks(desk, "first") == [False]
         chat.arrived_once(place, "first")
+
+
+@PLACES
+def test_an_older_server_that_takes_over_gets_no_mark(desk, place):  # noqa: F811
+    """The same Client has seen the newer one. What it heard last counts."""
+    with desk.client():
+        chat = Chat(desk)
+        chat.say(place, "newer", CALL)
+        assert marks(desk, "newer") == [True]
+        desk.relay.answers["GET", CAPABILITIES] = (404, "not_found")
+        chat.meet_the_server()
+        chat.say(place, "older", CALL)
+        assert marks(desk, "older") == [False]
+        chat.arrived_once(place, "older")
 
 
 @pytest.mark.parametrize("trouble", ["error", "silence"])
@@ -485,6 +525,37 @@ def test_nothing_is_sent_while_the_loss_of_the_mark_cannot_be_saved(desk, place)
         chat.say(place, "first", CALL)
         assert set(marks(desk, "first")) == {False}
         chat.arrived_once(place, "first")
+
+
+@PLACES
+def test_a_loss_that_could_not_be_saved_does_not_go_out(desk, place):  # noqa: F811
+    """One file of the Client at a time cannot be written. What went out without the mark stays so."""
+    with desk.client():
+        files = sorted(desk.dev.socket_path.parent.glob("*.sqlite3"))
+        assert files
+        for number, path in enumerate(files):
+            chat, key = Chat(desk), f"first {number}"
+            desk.relay.answers[chat.route(place)] = (503, "unavailable")
+            with pytest.raises(ClientError):
+                chat.say(place, key, CALL)
+            assert set(marks(desk, key)) == {True}
+            desk.relay.edits["GET", CAPABILITIES] = not_said(None)
+            chat.meet_the_server_without(place, desk)
+            desk.relay.posts.clear()
+            with closing(sqlite3.connect(path, isolation_level=None)) as db:
+                db.execute("BEGIN IMMEDIATE")
+                with pytest.raises(ClientError):
+                    chat.say(place, key, CALL)
+            went_out = f"Text of {key}" in json.dumps(desk.relay.posts)
+            if went_out:
+                assert set(marks(desk, key)) == {False}
+            desk.relay.edits.clear()
+            desk.relay.answers.clear()
+            chat.meet_the_server()
+            desk.relay.posts.clear()
+            chat.say(place, key, CALL)
+            assert not (went_out and any(marks(desk, key))), f"the mark came back after a failure in {path.name}"
+            chat.arrived_once(place, key)
 
 
 @pytest.fixture(scope="module")
