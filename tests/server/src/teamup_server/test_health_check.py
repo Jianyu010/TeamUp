@@ -18,6 +18,7 @@ Gateway, or one child process. Nothing touches a real profile or data.
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import logging
 import sqlite3
@@ -484,6 +485,26 @@ def timed_stop(tmp_path, monkeypatch, name, *, with_probe):
     if waiter is not None:
         waiter.join(60)
     return elapsed, asking
+
+
+def test_a_caller_whose_full_wait_ended_without_a_result_is_never_told_ok(server, monkeypatch):
+    """The write turn is held and the probe's thread starts 0.2 seconds late, so the caller's
+    full second ends with no result while the probe is a little less than a second old. The
+    first answer must still be slow: somebody who waited a full second without a result is
+    never told that all is well."""
+    health = health_module()
+    real = health.Health._run_probe
+
+    async def late(self):
+        await asyncio.sleep(0.2)  # the probe's thread starts late; the caller's wait does not
+        await real(self)
+
+    monkeypatch.setattr(health.Health, "_run_probe", late)
+    held, thread = hold_write_turn(server)
+    try:
+        assert answer(server) == (200, {"status": "slow"})
+    finally:
+        release(held, thread)
 
 
 def test_a_stopping_server_answers_unavailable_and_the_stop_does_not_wait_for_a_waiting_probe(tmp_path, monkeypatch):
