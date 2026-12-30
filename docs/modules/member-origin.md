@@ -156,7 +156,7 @@ Enrolling again without `binding_pinned`, or with `false`, stays as it is today.
 | The first send is stored without the mark, a later repeat by a qualifying session carries it | one message, the normal answer, still no mark |
 | Two sends of the same key at the same moment, one with the mark and one without | the one that creates the message decides; the other gets the stored message |
 | A queued request is sent after the binding changed | it goes out without the mark |
-| A repeated send after a restart | it keeps the mark of the first attempt |
+| A repeated send after a restart | the Client checks again before sending; the mark goes out only if it is still in the stored command and still allowed, otherwise it is deleted first |
 | The mark is missing | the answer is no, and the reason is not shown |
 | The app is not on the list, or the source is unclear at the moment of sending | no mark |
 | Automatic detection, without `--identity-source` | no mark; the answer is no |
