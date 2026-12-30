@@ -265,7 +265,22 @@ started ends within 2 seconds. Nothing has to be started again for that.
 - The keeper holds neither the CLI's stdin nor its stdout, and it ends with
   the CLI's own status, so no turn waits for it.
 - A keeper that ends while its Client is alive ends the turn as failed. The
-  Client then stops the CLI's group itself, with the proof of the second check.
+  Client then stops the CLI's group itself, with the proof of the second check,
+  or finds that no CLI is running (see the launch window).
+
+**The launch window.** A CLI runs only after the Client has its identity, so
+there is never a running CLI whose group nobody can prove.
+
+- The process the keeper forks waits for the keeper's go-ahead before it becomes
+  the CLI. The keeper gives it only after the CLI's process number, the number
+  of its process group and its start time are on their way to the Client, and
+  the Client records them in the journal with the reserved task.
+- A keeper that ends before the go-ahead leaves a process that ends by itself
+  without running the CLI. There is nothing to stop, nothing was started, and no
+  turn can run twice.
+- A keeper that ends after it has reported leaves an identity the Client can
+  prove. The Client ends the turn as failed and stops the group with the proof
+  of the second check.
 
 **It stops only its own group.** A process number alone is not proof, because
 the system gives numbers out again.
@@ -358,7 +373,8 @@ Each line says what must be seen. The tests come from these.
 | A new Client finds a journal entry whose process number now belongs to another process | nothing is stopped; a redacted line is on stderr |
 | Several turns run at once and the Client is killed | every group ends within 2 seconds; no other turn's pipe keeps a keeper waiting |
 | A signal goes to the Client's whole process group | the keeper survives; the CLI's group ends within 2 seconds |
-| The keeper is killed while the Client is alive | the turn ends as failed; the CLI's group ends within 2 seconds |
+| The keeper is killed while the Client is alive, after it reported the identity | the turn ends as failed; the CLI's group ends within 2 seconds, stopped with the recorded proof |
+| The keeper is killed while the Client is alive, before it reported the identity | the forked process ends by itself without running the CLI; nothing is stopped by a number the Client does not have; no turn is started or duplicated |
 | A journal entry from an earlier policy, or from a launch that never became active | the same proof is required; nothing is stopped without it |
 | First turn interrupted, and the worker has its member | the lead finds a message under `worker-<task>` that mentions the lead |
 | A later turn interrupted while it answered a mention | the lead finds the answer's place taken under `wake-<event>`; later mentions can still be answered |
