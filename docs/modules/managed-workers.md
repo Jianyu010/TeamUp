@@ -594,6 +594,11 @@ ended and the Client knows it. A slot that was only held for a start comes back
 when that start is refused, released or lost with its Client. A used launch stays
 used.
 
+**A restart can overshoot the device limit for a short time.** A restart frees a
+held slot, while a turn that a killed Client left behind can still run until the
+second check stops it with proof. For that short time more workers can run than
+the device limit allows.
+
 A change in one room never touches another. Taking a permission back in one room
 stops new launches there and ends that room's running turns as below. The other
 rooms keep their permissions, their waiting requests, their used places and their
@@ -727,6 +732,7 @@ table follows the order of the text above.
 | The same change, so that it no longer covers the start | no "go"; the slot is given back; the launch stays charged |
 | A crash right after step 3, without a link, then a retry | the retry finds the task's key, is not charged again and starts nothing |
 | A turn has ended for certain | the device's capacity is back; the launch stays charged |
+| A restart while a turn of the killed Client still runs | for a short time more workers can run than the device limit allows, until the second check stops that turn with proof |
 | A waiting request under a permission that was taken back or ran out | it is refused, it spends no used place, and it has to be submitted again as a new task |
 | After a restart | valid permissions are back, used places stay used, and no old task runs again |
 | A crash after the link and before the process identity | nothing runs; the place stays spent; no room message, one local diagnostic, and the charge shows in the owner's local status |
