@@ -48,19 +48,22 @@ function line(value) {
  * `sessions` is the directory of the stored chats. `patch` is the text of the plugin's own
  * cordis.patch.yml. `plugin` is the config of the plugin's row, or false for a profile without the
  * plugin. `shared` maps a server name to the config of a shared MCP entry. `tracked` gives DSH the
- * queue interface of its current versions; `controller: false` is a DSH without the session
- * controller. `guard` is 'works', or 'missing' or 'throws' for a DSH whose tool guard does not.
+ * queue interface of its current versions; `controller: false` is a DSH that has no
+ * session controller until `provideController()` is called. `guard` is 'works', or 'missing' or 'throws' for a DSH whose tool guard does not.
  */
 export async function openHost({ sessions, patch, plugin = {}, shared = {}, tracked = false, controller = true, guard = 'works' }) {
   const ctx = new Context();
   const logs = [];
   ctx.logger.exporter({ export: ({ type, name, args }) => logs.push(`${type} ${name}: ${args.map(line).join(' ')}`) });
-  const Tools = guard === 'works' ? ToolRuntime : class extends ToolRuntime {};
-  if (guard !== 'works') {
-    Object.defineProperty(Tools.prototype, 'guard', {
-      value: guard === 'missing' ? undefined : () => { throw new Error('this guard does not install'); },
-    });
+  const guards = [];
+  class Tools extends ToolRuntime {
+    guard(check) {
+      if (guard === 'throws') throw new Error('this guard does not install');
+      guards.push(check);
+      return super.guard(check);
+    }
   }
+  if (guard === 'missing') Object.defineProperty(Tools.prototype, 'guard', { value: undefined });
   for (const service of [
     LlmRuntime, SessionStore, MemorySessionDataService, SessionProjectionRegistry, SystemPrompt,
     Tools, NativeToolRegistry, AgentRegistry, AgentLoop,
@@ -145,7 +148,8 @@ export async function openHost({ sessions, patch, plugin = {}, shared = {}, trac
       },
     });
   }
-  if (controller) ctx.provide('sessionController', sessionController);
+  const provideController = () => ctx.provide('sessionController', sessionController);
+  if (controller) provideController();
 
   // The profile file: the shared entries first, then the plugin through its bundle's own patch and
   // the row settings a user writes.
@@ -194,6 +198,9 @@ export async function openHost({ sessions, patch, plugin = {}, shared = {}, trac
     ctx,
     logs,
     prompts,
+    /** Every tool guard that was installed in this DSH. */
+    guards,
+    provideController,
     mount,
     /** Open a new chat and give it one finished turn, so that it can be stored and forked. */
     async chat(id, meta = {}) {

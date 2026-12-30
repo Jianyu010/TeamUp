@@ -563,6 +563,7 @@ for (const guard of ['missing', 'throws']) {
     assert.ok(told.includes(version), `the log names DSH ${version}: ${told}`);
     await delay(1000);
     for (const chat of [A, B]) assert.deepEqual(host.ownTools(chat), {});
+    for (const chat of [A, B]) assert.deepEqual(host.visible(chat).sort(), host.visible().sort(), 'only the shared entry has TeamUp tools');
     assert.deepEqual(script.events('start'), []);
     assert.equal(host.logs.filter((line) => /teamup.*guard/i.test(line)).length, 1, host.logs.join('\n'));
     assert.ok(!host.logs.join('\n').includes(KEY));
@@ -581,6 +582,7 @@ test('a DSH without a session controller: every chat still has its own process a
   }
   refused(await host.callNamed(null, sharedName('teamup_register')));
   assert.deepEqual(shared.events('call'), []);
+  assert.ok(host.guards.length > 0);
   assert.ok(!existsSync(host.statePath), 'there is nothing for a wake bridge to prompt');
 });
 
@@ -591,6 +593,49 @@ async function wake(host, path, body) {
   });
   return { status: response.status, body: await response.json() };
 }
+
+test('a session controller that arrives later: the guard was active all along and the wake bridge starts once', LONG, async (t) => {
+  const script = scripted('late-controller');
+  const shared = scripted('late-controller-shared');
+  const host = await start(t, { controller: false, plugin: perChatRow(script), shared: { teamup: sharedEntry(shared) } });
+  await host.chat(A);
+  await host.ready(A);
+  const { pid } = script.events('start', A)[0];
+  const guards = host.guards.length;
+  refused(await host.callNamed(null, sharedName('teamup_register')));
+  assert.ok(!existsSync(host.statePath));
+
+  host.provideController();
+  // Refused while the bridge is starting, too.
+  refused(await host.callNamed(null, sharedName('teamup_register')));
+  assert.equal((await wake(host, '/wake', { sessionId: A, text: 'for A' })).status, 200);
+  const state = readFileSync(host.statePath, 'utf8');
+  await delay(1000);
+  assert.equal(readFileSync(host.statePath, 'utf8'), state, 'a second bridge would write its own address and token');
+  assert.deepEqual(host.prompts.map(({ sessionId }) => sessionId), [A]);
+  refused(await host.callNamed(null, sharedName('teamup_register')));
+  assert.deepEqual(shared.events('call'), []);
+  assert.equal(host.guards.length, guards, 'the guard is not installed a second time');
+  assert.deepEqual(script.events('start').map((row) => row.pid), [pid], 'the chat keeps its process');
+  assert.equal(value(await host.call(A, 'teamup_register')).chat, A);
+});
+
+test('existing setup: with the route off the wake bridge works and no guard is installed', LONG, async (t) => {
+  const shared = scripted('off-guard');
+  const entry = { teamup: sharedEntry(shared) };
+  const without = await start(t, { plugin: false, shared: entry });
+  const before = without.guards.length;
+  await without.stop();
+  for (const plugin of [{}, { perChat: false }]) {
+    const host = await start(t, { plugin, shared: entry });
+    await host.chat(A);
+    assert.equal((await wake(host, '/wake', { sessionId: A, text: 'for A' })).status, 200);
+    assert.deepEqual(host.prompts.map(({ sessionId, text }) => [sessionId, text]), [[A, 'for A']]);
+    assert.equal(host.guards.length, before);
+    assert.equal(value(await host.callNamed(A, sharedName('teamup_register'))).chat, PINNED);
+    await host.stop();
+  }
+});
 
 test('with the route on, a wake reaches its open chat and is refused for a chat without a live agent', LONG, async (t) => {
   const script = scripted('wake');
