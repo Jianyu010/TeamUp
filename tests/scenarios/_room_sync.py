@@ -36,6 +36,8 @@ class LoopbackRelay:
         self._member_override = None
         # A Server that predates the session status check ignores its parameter.
         self.without_session_status = False
+        # A Server that predates refusal reasons sends the code and message alone.
+        self.without_error_reason = False
         relay = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -159,11 +161,16 @@ class LoopbackRelay:
         except httpx.TransportError:
             handler.close_connection = True
             return
-        operation_id = None
+        operation_id = kind = None
         if handler.command == "POST" and request.path == COMMANDS and body:
-            operation_id = json.loads(body)["operation_id"]
+            sent = json.loads(body)
+            operation_id, kind = sent["operation_id"], sent.get("kind")
         content = response.content
         overridden = None
+        if self.without_error_reason and response.status_code == 409:
+            answer = response.json()
+            answer["error"].pop("reason", None)
+            content = json.dumps(answer).encode()
         if (
             (replacement := self._member_override) is not None
             and handler.command == "GET"
@@ -182,6 +189,7 @@ class LoopbackRelay:
                 response.status_code,
                 operation_id,
                 overridden,
+                kind,
             )
         )
         if not self._release_exchange(handler.command, request.path, before=False):
@@ -262,6 +270,7 @@ class Exchange:
     status: int | None
     operation_id: str | None = None
     overridden_member_id: str | None = None
+    kind: str | None = None
 
 
 @dataclass

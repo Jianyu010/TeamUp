@@ -85,30 +85,71 @@ async def recover(app):
             ]
 
 
-async def deny_replay(app):
+async def crash_before_a_board_change(app, request, version):
+    """Lose an unsent request with its Client, then move the Board on and read it."""
     async with app.client.agent() as agent:
-        await app.prepare(agent)
-        request = {"room_id": app.room, "title": "Stale", "client_task_id": "stale"}
-        await interrupt(app, agent, request, True)
-    assert not app.tasks()
+        count = await interrupt(app, agent, request, True)
     app.api.call(
         "POST",
         f"/v1/rooms/{app.room}/board",
         app.lead.token,
-        json={"version": 1, "rules": "New rules", "protocol": "Reconfirm"},
+        json={"version": version, "rules": "New rules", "protocol": "Reconfirm"},
     )
     app.api.read_and_ack_board(app.lead, app.room)
+    return count
+
+
+def operations(app, count):
+    return [x.operation_id for x in app.relay.calls(COMMANDS, "POST")[count:]]
+
+
+async def deny_replay(app):
+    async with app.client.agent() as agent:
+        await app.prepare(agent)
+
+    # The Client died after marking the dispatch, so it cannot know the command
+    # was unsent. The Server's reason proves it: the exact repeat was refused for
+    # the old Board, so the first request had no effect (room-sync.md, "Recovering
+    # after a Board change", step 3). Never `command_blocked`.
+    request = {"room_id": app.room, "title": "Stale", "client_task_id": "stale"}
+    count = await crash_before_a_board_change(app, request, 1)
+    assert not app.tasks()
     app.restart_client()
     async with app.client.agent() as agent:
         retry = await agent.call_tool("teamup_create_task", request)
         assert retry.isError, retry.content
-        # The Client died after marking the dispatch, so it cannot know the
-        # command was unsent. A later denial must keep it unknown, never
-        # `command_blocked`, which would tell the caller nothing was sent.
-        assert retry.content[0].text.startswith("command_outcome_unknown:"), (
-            retry.content
+        assert retry.content[0].text.startswith("conflict:"), retry.content
+        disposition = retry.meta["disposition"]
+        assert (disposition["state"], disposition["reason"]) == (
+            "refused",
+            "stale_board_version",
         )
         assert not app.tasks()
+        refused = set(operations(app, count))
+        assert len(refused) == 1
+        # The same request now goes out as a new command and has one effect.
+        count = len(app.relay.calls(COMMANDS, "POST"))
+        receipt = await tool(agent, "create_task", **request)
+        assert await tool(agent, "create_task", **request) == receipt
+        sent = set(operations(app, count))
+        assert len(sent) == 1 and not sent & refused
+    assert [x["task_id"] for x in app.tasks()] == [receipt["task_id"]]
+
+    # An older Server gives no reason. That proves nothing about the first
+    # request, so the result stays unknown and nothing replaces it.
+    request = {"room_id": app.room, "title": "Older", "client_task_id": "older"}
+    count = await crash_before_a_board_change(app, request, 2)
+    app.relay.without_error_reason = True
+    app.restart_client()
+    async with app.client.agent() as agent:
+        for _ in range(2):
+            retry = await agent.call_tool("teamup_create_task", request)
+            assert retry.isError, retry.content
+            assert retry.content[0].text.startswith("command_outcome_unknown:"), (
+                retry.content
+            )
+    assert len(set(operations(app, count))) == 1
+    assert [x["task_id"] for x in app.tasks()] == [receipt["task_id"]]
 
 
 @pytest.mark.parametrize("case", ["crash_recovery"])
