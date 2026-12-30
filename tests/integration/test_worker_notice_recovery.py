@@ -683,7 +683,7 @@ def test_a_notice_whose_result_cannot_be_read_counts_as_sent(lab, relay):  # noq
 
 @pytest.mark.parametrize("turn", ["first", "later"])
 def test_a_client_killed_while_it_sends_an_answer_claims_nothing(lab, two, relay, turn):  # noqa: F811
-    """The answer never arrives, and the Client can't know that. It sends nothing in its place."""
+    """The answer is recovered, and nobody is told that it was interrupted (#1003, rows 05 and 08)."""
     dsh, codex = lab.root / "dsh", lab.root / "codex"
     with client(lab, "before") as proc:
         other = answered(lab, codex, "codex")
@@ -703,14 +703,16 @@ def test_a_client_killed_while_it_sends_an_answer_claims_nothing(lab, two, relay
         kill_client(proc, [dsh, codex])
     with client(lab, "after", impatient=True):
         wait_until(lambda: notices(lab, other) == [f"wake-{waiting_event}"])
+        wait_until(lambda: key in sent(lab, task), 60)
+        assert ("FIRST" if turn == "first" else "SECOND") in sent(lab, task)[key]["text"]
         wait_until(lambda: launched(lab, task)["pid"] is None)
         assert "running" not in marks(lab, task).values()
         time.sleep(2.5)  # Nothing more comes, neither a message nor a line.
-        assert key not in sent(lab, task) and notices(lab, task) == []
+        assert notices(lab, task) == []
         assert relay.notices == 1
         lines = [row[0] for row in said(lab, "after")
                  if row[1] == task["task_number"] and row[0].startswith("interrupted")]
-        assert lines == ["interrupted_conflict"]
+        assert lines == []
         assert_redacted(lab, "after")
         assert_nothing_ran_again(lab, "after", {dsh: ran, codex: 3})
 
@@ -824,7 +826,7 @@ def test_a_task_that_still_cannot_be_settled_does_not_stop_the_next_start(lab, t
 def test_a_mark_without_a_process_that_cannot_be_retired_holds_up_only_its_task(lab, two, relay):  # noqa: F811
     """The Client is killed after it took up an answer and before a process exists.
 
-    Nobody can know whether that answer was sent, so the lead gets no message about it.
+    The turn's record says that no answer was saved, so the lead gets one notice for it.
     """
     dsh, codex = lab.root / "dsh", lab.root / "codex"
     with client(lab, "before") as proc:
@@ -854,8 +856,8 @@ def test_a_mark_without_a_process_that_cannot_be_retired_holds_up_only_its_task(
         wait_until(lambda: f"wake-{queued}" in sent(lab, stuck))
         assert "SECOND" in sent(lab, stuck)[f"wake-{queued}"]["text"]
         wait_until(lambda: marks(lab, stuck) == {stale: "blocked", queued: "sent"})
-        assert said(lab, "writable").count((RETIRED, stuck["task_number"], None)) == 1
-        assert f"wake-{stale}" not in sent(lab, stuck) and notices(lab, stuck) == []
+        assert (RETIRED, stuck["task_number"], None) not in said(lab, "writable")
+        assert notices(lab, stuck) == [f"wake-{stale}"]
         assert notices(lab, other) == [f"wake-{others}"]
         assert_nothing_ran_again(lab, "writable", {dsh: 3, codex: 4})
 
