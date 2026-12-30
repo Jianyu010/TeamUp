@@ -532,3 +532,38 @@ def test_restart_stops_only_proven_groups(lab, case):
         if other.poll() is None:
             other.kill()
         other.wait(timeout=5)
+
+
+def test_workspace_modules_are_ignored_and_cli_receives_native_context(lab):
+    workspace = lab.root / "workspace"
+    shadow = workspace / "teamup_harnesses"
+    shadow.mkdir()
+    marker = lab.root / "workspace-imported"
+    for module in (shadow / "__init__.py", shadow / "keeper.py", workspace / "signal.py"):
+        module.write_text(f"from pathlib import Path\nPath({str(marker)!r}).touch()\n")
+    home = lab.root / "dsh"
+    (home / "hold").write_text("0")
+    program = lab.root / "harness"
+    # Keep the original stdin, argument, session and JSON stdout checks. Only
+    # the stand-in CLI may use the workspace as its working directory.
+    program.write_text(program.read_text() + """
+(home / "context").write_text(json.dumps({
+    "cwd": Path.cwd().samefile(home.parent / "workspace"),
+    "dsh": Path(os.environ["DSH_HOME"]) == home / ".dsh",
+    "lang": os.environ["LANG"],
+    "proxy": os.environ["NO_PROXY"] == os.environ["no_proxy"] == "127.0.0.1,localhost,::1",
+    "path": os.environ["PATH"].split(os.pathsep),
+    "isolated": not (os.environ.keys() & {"PYTHONHOME", "PYTHONPATH", "TEAMUP_SOCKET", "TEAMUP_BINDING_KEY"}),
+}))
+""")
+    with client(lab, "isolation"):
+        task = lab.create("dsh")
+        wait_until(lambda: marker.exists() or messages(lab) or '"blocked"' in (lab.root / "isolation.log").read_text())
+        assert not marker.exists(), "imported a module from the worker workspace"
+        assert json.loads((home / "context").read_text()) == {
+            "cwd": True, "dsh": True, "lang": "en_US.UTF-8", "proxy": True, "isolated": True,
+            "path": [str(lab.root / "bin"), *os.defpath.split(os.pathsep), "/usr/local/bin", "/opt/homebrew/bin"],
+        }
+        message, = messages(lab)
+        assert message["client_message_id"] == f"worker-{task['task_id']}"
+        assert "FIRST" in message["text"] and turns(home) == 2
