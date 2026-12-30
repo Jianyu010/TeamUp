@@ -44,6 +44,7 @@ from tests._source import CLIENT_PYTHONPATH
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="POSIX worker supervisor")
 
 NOTICE = b"was interrupted when its Client"
+RETIRED = "running_without_process"
 IDENTITY = ("pid", "pgid", "started")
 # The columns of a journal from before the Client linked a process to its answer.
 OLD_COLUMNS = {"task", "grant_id", "number", "kind", "session", "member", "epoch", "state", *IDENTITY}
@@ -774,6 +775,89 @@ def test_a_task_that_cannot_be_settled_waits_for_the_next_start(lab, two, table)
         assert notices(lab, stuck) == [f"wake-{interrupted}"]
         assert notices(lab, other) == [f"wake-{others}"]
         assert_nothing_ran_again(lab, "again", {dsh: 4, codex: 4})
+
+
+def test_a_task_that_still_cannot_be_settled_does_not_stop_the_next_start(lab, two):  # noqa: F811
+    """The answers of one task can't be written for two starts. The other task is interrupted before each."""
+    dsh, codex = lab.root / "dsh", lab.root / "codex"
+    with client(lab, "before") as proc:
+        stuck, other = answered(lab, dsh, "dsh"), answered(lab, codex, "codex")
+        interrupted = interrupted_answer(lab, dsh, stuck, "one")
+        others = [interrupted_answer(lab, codex, other, "other")]
+        kill_client(proc, [dsh, codex])
+    with journal(lab) as db:
+        db.execute(f"CREATE TRIGGER refuse BEFORE UPDATE ON replies WHEN OLD.task='{stuck['task_id']}' "
+                   "AND NEW.state='blocked' BEGIN SELECT RAISE(ABORT, 'private-journal-value'); END")
+    failed = ("interrupted_settlement_failed", stuck["task_number"], "IntegrityError")
+    with client(lab, "after", impatient=True) as proc:
+        wait_until(lambda: failed in said(lab, "after"))
+        assert_next_answer(lab, other)
+        queued = ask(lab, stuck, "queued")
+        others.append(interrupted_answer(lab, codex, other, "other again", proc))
+    keys = sorted(f"wake-{event}" for event in others)
+    ran = turns(codex)
+    with client(lab, "again", impatient=True):
+        wait_until(lambda: notices(lab, other) == keys)
+        (codex / "hold").write_text("0")
+        following = ask(lab, other, "following")
+        wait_until(lambda: f"wake-{following}" in sent(lab, other))
+        assert "SECOND" in sent(lab, other)[f"wake-{following}"]["text"]
+        wait_until(lambda: failed in said(lab, "again"))
+        time.sleep(2.5)
+        assert said(lab, "again").count(failed) == 1
+        assert marks(lab, stuck)[queued] == "queued" and turns(dsh) == 3
+        assert notices(lab, stuck) == [f"wake-{interrupted}"]
+        assert_redacted(lab, "again", "private-journal-value")
+    with journal(lab) as db:
+        db.execute("DROP TRIGGER refuse")
+    with client(lab, "writable", impatient=True):
+        # The answer that had to wait comes now, and the lead isn't told a second time.
+        wait_until(lambda: f"wake-{queued}" in sent(lab, stuck))
+        assert "SECOND" in sent(lab, stuck)[f"wake-{queued}"]["text"]
+        wait_until(lambda: launched(lab, stuck)["pid"] is None)
+        assert "running" not in marks(lab, stuck).values()
+        assert notices(lab, stuck) == [f"wake-{interrupted}"]
+        assert notices(lab, other) == keys
+        assert_nothing_ran_again(lab, "writable", {dsh: 4, codex: ran + 1})
+
+
+def test_a_mark_without_a_process_that_cannot_be_retired_holds_up_only_its_task(lab, two, relay):  # noqa: F811
+    """The Client is killed after it took up an answer and before a process exists.
+
+    Nobody can know whether that answer was sent, so the lead gets no message about it.
+    """
+    dsh, codex = lab.root / "dsh", lab.root / "codex"
+    with client(lab, "before") as proc:
+        stuck, other = answered(lab, dsh, "dsh"), answered(lab, codex, "codex")
+        others = interrupted_answer(lab, codex, other, "other")
+        relay.swallow = task_read(stuck)  # The last thing the worker reads before it starts a process.
+        stale = ask(lab, stuck, "stale")
+        wait_until(lambda: marks(lab, stuck)[stale] == "running")
+        assert relay.swallowed.wait(15)
+        kill_client(proc, [codex])
+    assert marks(lab, stuck) == {stale: "running"} and launched(lab, stuck)["pid"] is None
+    with journal(lab) as db:
+        db.execute(f"CREATE TRIGGER refuse BEFORE UPDATE ON replies WHEN OLD.task='{stuck['task_id']}' "
+                   "AND NEW.state='blocked' BEGIN SELECT RAISE(ABORT, 'private-journal-value'); END")
+    with client(lab, "after", impatient=True):
+        wait_until(lambda: notices(lab, other) == [f"wake-{others}"])
+        assert_next_answer(lab, other)
+        queued = ask(lab, stuck, "queued")
+        time.sleep(2.5)
+        assert marks(lab, stuck) == {stale: "running", queued: "queued"} and turns(dsh) == 2
+        assert said(lab, "after").count(
+            ("interrupted_settlement_failed", stuck["task_number"], "IntegrityError")) == 1
+        assert_redacted(lab, "after", "private-journal-value")
+    with journal(lab) as db:
+        db.execute("DROP TRIGGER refuse")
+    with client(lab, "writable", impatient=True):
+        wait_until(lambda: f"wake-{queued}" in sent(lab, stuck))
+        assert "SECOND" in sent(lab, stuck)[f"wake-{queued}"]["text"]
+        wait_until(lambda: marks(lab, stuck) == {stale: "blocked", queued: "sent"})
+        assert said(lab, "writable").count((RETIRED, stuck["task_number"], None)) == 1
+        assert f"wake-{stale}" not in sent(lab, stuck) and notices(lab, stuck) == []
+        assert notices(lab, other) == [f"wake-{others}"]
+        assert_nothing_ran_again(lab, "writable", {dsh: 3, codex: 4})
 
 
 def room(lab):  # noqa: F811
