@@ -76,7 +76,9 @@ Rules:
 | **The probe waits for a worker thread** | After 1 second | After 30 seconds in which no request has finished |
 | **The probe has a thread, but no result, or it failed** | After 1 second, or at once if it failed | After 30 seconds, if no write was committed in that time either |
 
-- **A busy Server is never `stuck`.** While writes keep being committed and requests keep finishing, the answer is at most `slow`. A turn that has been running for 30 seconds is the one case in which a Server that still answers reads is called `stuck`: nothing can be committed while it runs.
+- **A busy Server is never `stuck`, with two exceptions.** While writes keep being committed and requests keep finishing, the answer is at most `slow`. The exceptions are:
+  - A turn that has been running for 30 seconds. Nothing can be committed while it runs, so a Server that still answers reads is called `stuck`.
+  - A full database. Small changes that need no new space can still commit, and only the write test ends the error, so the answer becomes `stuck` after 30 seconds all the same: new messages cannot be saved.
 - **No fault of the Server** are answers such as 401, 403, 404, 409 and 422. They do not count as storage errors.
 - **Strangers cannot cause an alarm.** The check needs no sign-in, and many callers cause no more than one probe. The answer depends only on the Server's own work.
 - **Recovery** is automatic. Each kind of storage error is remembered by itself, and the next commit ends all of them except a full database. An error that comes while a commit is finishing is not ended by it. A finished request ends the wait for a worker thread. The answer can stay `slow` for up to 5 seconds longer, until the next probe.
@@ -133,7 +135,8 @@ Each line says what must be seen. The tests come from these.
 | One write holds the write turn for 40 seconds | 200 `slow` while it has run for less than 30 seconds; 503 `stuck` after that; every answer within about 1 second; 200 `ok` after the turn has ended |
 | Forty stuck writers take every request thread | 200 `slow` after 1 second; 503 `stuck` after 30 seconds; every answer within about 1 second; `GET /v1/version` gets no answer |
 | A busy Server that still makes progress: forty requests in flight, each finishing within a few seconds, writes keep being committed | 200 `ok` or 200 `slow`, never `stuck`, for as long as requests keep finishing |
-| The database is full | 200 `slow` at once; 503 `stuck` after 30 seconds; the write test every 5 seconds; 200 `ok` after a write test has committed |
+| The database is full | 200 `slow` at once; the write test every 5 seconds; 200 `ok` after a write test has committed |
+| The database is full, and small changes that need no new space still commit | 503 `stuck` after 30 seconds, although those commits succeed: the storage error is not over |
 | A Server that is stopping | 503 `unavailable` |
 | An older Server, or any unknown path | 404 |
 | The reason for `slow` or `stuck` | only in the Server's log; at most one line a minute; no names in it |
