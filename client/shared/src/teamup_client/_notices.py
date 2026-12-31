@@ -899,7 +899,7 @@ class NoticeStore:
             for row in cursor
         }
 
-    def record(self, scope, notice, preview="", *, epoch=1, deliver_dm=False, recovery=None):
+    def record(self, scope, notice, preview="", *, epoch=1, deliver_dm=False, recovery=None, provisional=False):
         fields = {
             key: value for key, value in notice.items() if key not in ("kind", "scope")
         }
@@ -930,11 +930,12 @@ class NoticeStore:
                         state, attempts, preview, harness_state, delivery_epoch
                     ) VALUES (
                         :scope, :event_id, :room_id, :message_id, :sender_member_id,
-                        'pending', 0, :preview, NULL, :epoch
+                        'pending', 0, :preview, :harness_state, :epoch
                     )
                     ON CONFLICT (binding_scope, event_id) DO NOTHING
                     """,
-                    {"scope": scope, "preview": preview, "epoch": epoch, **fields},
+                    {"scope": scope, "preview": preview, "epoch": epoch, **fields,
+                     "harness_state": "recovering" if provisional else None},
                 )
             if result.rowcount == 1:
                 if recovery:
@@ -947,25 +948,46 @@ class NoticeStore:
             "SELECT 1 FROM wake_recovery_epochs WHERE binding_scope = ? AND epoch >= ?", (scope, epoch),
         ).fetchone() is None
 
-    def finish_recovery(self, scope, epoch):
+    def _release_recovered(self, scope, epoch, event, reason):
+        released = self._db.execute(
+            """UPDATE notices SET harness_state = 'waiting'
+               WHERE binding_scope = ? AND event_id = ? AND delivery_epoch = ?
+                 AND harness_state = 'recovering' AND completed_on_server = 0""",
+            (scope, event, epoch),
+        )
+        if released.rowcount and reason:
+            self._queue_reconciliation(scope, event, 0, reason)
+        return bool(released.rowcount)
+
+    def finish_recovery(self, scope, epoch, decisions):
+        """Publish the first complete scan atomically. An interrupted scan cannot dispatch."""
         with self._db:
+            for event, reason in decisions.items():
+                self._release_recovered(scope, epoch, event, reason)
             self._db.execute(
                 """INSERT INTO wake_recovery_epochs VALUES (?, ?) ON CONFLICT(binding_scope)
                    DO UPDATE SET epoch = MAX(epoch, excluded.epoch)""", (scope, epoch),
             )
 
-    def recover_mention(self, scope, notice, preview, epoch, ambiguous, *, wake_allowed=False, recovery=None):
+    def recover_mention(
+        self, scope, notice, preview, epoch, ambiguous, *, wake_allowed=False, recovery=None, provisional=False,
+    ):
         """Return whether the notice arrived and whether its dispatch state changed."""
         event_id = notice["event_id"]
-        # Persist an unknown handoff and its no-replay fence in the same transaction.
-        added = self.record(scope, notice, preview, epoch=epoch, recovery=recovery)
+        # Keep page arrivals readable, but fence their delivery until the final page.
+        # Same-epoch rows already handled or dispatched never enter this state.
+        # Unknown events first seen *after* recovery are ordinary arrivals.
+        immediate = "taken" if not provisional and recovery == "taken" else None
+        added = self.record(
+            scope, notice, preview, epoch=epoch, recovery=immediate, provisional=provisional,
+        )
         dispatch_changed = False
         with self._db:
             reset = self._db.execute(
-                """UPDATE notices SET delivery_epoch = ?, harness_state = 'waiting',
+                """UPDATE notices SET delivery_epoch = ?, harness_state = ?,
                        state = 'pending', completed_on_server = 0, redeliver_count = ?
                    WHERE binding_scope = ? AND event_id = ? AND delivery_epoch < ?""",
-                (epoch, int(ambiguous), scope, event_id, epoch),
+                (epoch, "recovering" if provisional else "waiting", int(ambiguous), scope, event_id, epoch),
             )
             if reset.rowcount:
                 # Only an unspent budget can change on takeover. The previous
@@ -974,8 +996,8 @@ class NoticeStore:
                     "DELETE FROM wake_reconciliation WHERE binding_scope = ? AND event_id = ? AND state = 'pending'",
                     (scope, event_id),
                 )
-                if recovery:
-                    self._queue_reconciliation(scope, event_id, 0, recovery)
+                if immediate:
+                    self._queue_reconciliation(scope, event_id, 0, immediate)
                 self._note_arrival(scope, event_id)
             elif ambiguous:
                 tagged = self._db.execute(
@@ -984,6 +1006,10 @@ class NoticeStore:
                          AND redeliver_count = 0""", (scope, event_id, epoch),
                 )
                 dispatch_changed = bool(tagged.rowcount)
+            if not provisional and not added and not reset.rowcount:
+                # A provisional row omitted from the successful scan (e.g. lost
+                # room access) stays fenced until a readable page includes it.
+                dispatch_changed |= self._release_recovered(scope, epoch, event_id, recovery)
             if wake_allowed:
                 requeued = self._db.execute(
                     """UPDATE notices SET harness_state = 'waiting'

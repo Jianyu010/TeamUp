@@ -701,6 +701,8 @@ class DeliveryManager:
                 return
             await self._ensure_settlement(session, target)
             first = self._notices.first_recovery(scope, epoch)
+            # Only this scan's decisions can be committed with its final page.
+            provisional: dict[int, str | None] = {}
             token, revision = target.member_token, target.revision
             generation = self._sync_generation.setdefault(scope, object())
             after, limit = 0, 100
@@ -755,14 +757,18 @@ class DeliveryManager:
                     }
                     text = message.get("text")
                     preview = clean(text, PREVIEW_LIMIT) if BOARD_TEXT(text) else ""
+                    mark = event.get("wake_taken")
+                    decision = "taken" if mark is True else None if mark is False else "unknown"
+                    if first:
+                        provisional[after] = decision
                     arrived, dispatch_changed = self._notices.recover_mention(
                         scope,
                         notice,
                         preview,
                         epoch,
                         event.get("wake_ambiguous") is True,
-                        recovery=("taken" if event.get("wake_taken") is True else
-                                  None if not first or event.get("wake_taken") is False else "unknown"),
+                        recovery=decision,
+                        provisional=first,
                         wake_allowed=self._bindings.wake_allowed(
                             session.identity, notice
                         ),
@@ -776,7 +782,9 @@ class DeliveryManager:
                     if self._sync_generation.get(scope) is not generation:
                         raise unavailable()
                     if first:
-                        self._notices.finish_recovery(scope, epoch)
+                        self._notices.finish_recovery(scope, epoch, provisional)
+                        if provisional:
+                            session.harness_changed.set()
                     self._synced_epochs[scope] = epoch
                     return
 
