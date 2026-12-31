@@ -534,6 +534,60 @@ whose turn was running when the Client ended stays interrupted, counts against
 the budget and is reported to the lead under `wake-<event>`. An answered
 mention is done.
 
+**When the Server is away during registration or admission ([#1062](https://github.com/Jianyu010/TeamUp/issues/1062)).**
+Once the Client has approved the worker's session, keep the same reservation,
+native conversation and binding until the worker joins the task. Apply the
+[turn-start rule](https://github.com/Jianyu010/TeamUp/issues/1057) below to
+the whole admission, starting with its first unanswered check or operation.
+The same 30 minutes of connected time cover all steps together. Neither
+progress nor retries reset the clock. Recheck all applicable permissions,
+identities, the room and the open request before continuing from the uncertain
+step. Other workers continue. Never run the probe again, repeat an approval,
+replace a credential or start another worker for this request.
+
+- Read back registration with the same member credential. If enrollment is
+  still needed, repeat it only for the same account, installation, session,
+  credential and origin on the same Server generation. Accept only the original
+  identity. Verify the binding and wake settings locally. Never undo a
+  withdrawal or overwrite changed settings.
+- Follow [room command recovery](room-sync.md) for every room write. Retry
+  a provably unsent step with the original intent. For a lost reply, check
+  the receipt and current state. Only an explicitly authorized recovery of
+  the original operation may resolve an unknown write. The timer never
+  resends it automatically or clears a command slot. Never change actor,
+  membership, generation or parameters to get past a block.
+- Keep `join-<task>` for joining the room. Only a confirmed refusal of
+  `forbidden` and the existing invitation permission allow the controller's
+  `invite-<task>` and then the worker's `join-<task>-invited`. Never replace
+  a removed membership or renew an expired invitation as recovery.
+- Read the current Board again and acknowledge only the version read.
+  Confirm the worker appears on the open task after joining. A lost join
+  reply with confirmed participation needs no new join. Once admission is
+  confirmed, record the first turn as `queued` exactly once as described
+  below. Its own clock starts only with its own first unanswered check.
+
+A definitive refusal outside the invitation path, lost authority or an
+unsafe recovery ends the launch immediately. So does reaching the limit
+without confirmation. Shutdown stops the wait. A restart never replays an
+ambiguous launch. Record the failure before reporting it and keep the task
+open. The reservation still counts because the native conversation already
+started and a member may exist. Refunding it would let repeated outages
+bypass the owner's cap on creation attempts.
+
+Show the owner the task number, failed step and plain reason on stderr,
+for example `Worker for task #N stopped. The Server did not confirm registration in time.`
+Include no private details. Keep a pending notice across disconnection and
+restart. When contact returns, apply the notice checks below to the saved
+request and sender. Prefer the worker if its room membership is confirmed,
+otherwise use the original local controller only if authorized to report
+for this request. Send `TeamUp · the worker for task #N could not launch. No answer will come.`
+in the room under `worker-<task>`, mentioning the requesting lead unless
+the sender is that lead. Save one sender before dispatch and never switch
+senders or keys after a possible send. Apply the same delivery limits as
+for a final notice. No interruption notice or first turn follows this failure.
+If neither sender is eligible or delivery cannot be confirmed, tell the
+owner on stderr to check the room and inform the lead privately if needed.
+
 **When the Server is away as a turn begins ([#1057](https://github.com/Jianyu010/TeamUp/issues/1057)).**
 A worker can have taken a mention and still be waiting to start its turn.
 Before starting the CLI, the Client confirms the worker's permission, the
@@ -698,3 +752,14 @@ contents the owner would not authorize the harness to process.
   already committed, it never starts the turn again.
 - A save finishes after the gate expires. The CLI never runs and the fixed
   diagnostic is logged. No startup retry or extra notice follows.
+
+### Registration and admission examples
+
+- Registration loses its reply during a brief outage. The Client finds the
+  same member on recovery and continues with one worker and one reservation.
+- The Server adds the worker to the task but the reply is lost. The Client
+  confirms participation and queues one first turn, even after a duplicate
+  request for the same task.
+- Unanswered checks exhaust the connected-time limit. The owner sees the
+  step and cause. After recovery the lead gets one failure message if allowed,
+  otherwise the owner relays the outcome. The worker never starts the task.
