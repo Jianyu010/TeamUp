@@ -48,13 +48,18 @@ function validFinish(body) {
   if('expected_version' in body&&!(Number.isSafeInteger(version)&&version>=1))return false;
   return !['stale','superseded'].includes(outcome)||('outcome_reason' in body&&'expected_version' in body);
 }
+function refusal(error) {
+  if(failureStates.has(error.code)||finishStates.has(error.code)) {
+    return {state:error.code,...(error.disposition?{disposition:error.disposition}:{})};
+  }
+  throw error;
+}
 const attempt=async run=>{
   try {
     return {state:ready,...await run()};
   } catch(error) {
     if(error.toolUnavailable)return unsupported;
-    if(failureStates.has(error.code))return {state:error.code};
-    throw error;
+    return refusal(error);
   }
 };
 const metadata=(source,fields)=>Object.fromEntries(fields.filter((field)=>source[field]!==undefined&&source[field]!==null)
@@ -208,13 +213,21 @@ export function makeConsoleApi(mcp, { memberId }) {
         try {
           return {state:ready,task:await call('teamup_finish_task',args)};
         } catch(error) {
-          if(failureStates.has(error.code)||finishStates.has(error.code))return {state:error.code};
-          throw error;
+          return refusal(error);
         }
       }
-      const result=await call({join:'teamup_join_task',progress:'teamup_report_progress',finish:'teamup_finish_task'}[kind],args);
-      if(key)progressIds.delete(key);
-      return {state:ready,...result};
+      try {
+        const result=await call({join:'teamup_join_task',progress:'teamup_report_progress',finish:'teamup_finish_task'}[kind],args);
+        if(key && progressIds.get(key)===args.client_progress_id)progressIds.delete(key);
+        return {state:ready,...result};
+      } catch(error) {
+        if(key && progressIds.get(key)===args.client_progress_id
+            && error.disposition?.state==='refused' && error.disposition.can_retry===false) {
+          progressIds.delete(key);
+        }
+        if(error.disposition)return refusal(error);
+        throw error;
+      }
     }
     return unsupported;
   };

@@ -749,15 +749,29 @@ async def _redeem(socket_path, binding_key, tool, arguments):
     return {"kind": "antigravity", "id": result["conversation"]}
 
 
-def dsh_session(environ=os.environ) -> dict[str, str] | None:
-    """DeepSeek Harness Desktop identifies a session by its session ID."""
-    session_id = (
-        environ.get("TEAMUP_DSH_SESSION")
-        or environ.get("DSH_SESSION_ID")
+def dsh_session(environ=os.environ, *, explicit=False) -> dict[str, str] | None:
+    """Only the per-chat launcher supplies identity in explicit DSH mode."""
+    pin = environ.get("TEAMUP_DSH_SESSION")
+    if explicit:
+        if not pin or not pin.strip():
+            raise ClientError(
+                "invalid_request",
+                "DSH supplied no chat ID. Use the per-chat TeamUp entry from TeamUp's DSH plugin.",
+            )
+        return {"id": pin, "kind": "dsh"}
+    native = environ.get("DSH_SESSION_ID")
+    if pin and native and pin != native:
+        raise ClientError(
+            "invalid_request", "TEAMUP_DSH_SESSION and DSH_SESSION_ID identify different DSH chats.",
+        )
+    return {"id": pin or native, "kind": "dsh"} if pin or native else None
+
+
+def dsh_pin_notice(chat: str) -> str:
+    return (
+        f"This MCP entry pins DSH chat {chat} with TEAMUP_DSH_SESSION. "
+        "Every chat that uses this entry is answered as that chat."
     )
-    if session_id:
-        return {"id": session_id, "kind": "dsh"}
-    return None
 
 
 async def hold_attachment(
@@ -838,7 +852,7 @@ def hidden_room_support_hint(name, arguments, code, message):
     )
 
 
-def outcome_support_hint(name, arguments, code):
+def outcome_support_hint(name, arguments, code, disposition=None):
     """Say what to do when a close is unsettled or a peer predates task outcomes.
 
     An older Server is reported by the Client as unsupported_capability. An older
@@ -848,6 +862,33 @@ def outcome_support_hint(name, arguments, code):
     """
     if not isinstance(arguments, dict):
         return ""
+    if disposition:
+        # The IPC envelope carries a mapping. Local callers can supply the
+        # same fields on a record. Never interpolate caller content in hints.
+        if isinstance(disposition, dict):
+            state, reason = disposition.get("state"), disposition.get("reason")
+            can_retry = disposition.get("can_retry")
+        else:
+            state, reason = disposition.state, disposition.reason
+            can_retry = disposition.can_retry
+        if state == "confirmed":
+            return " The operation committed. Do not resend."
+        if state == "unknown" and can_retry is True and reason == "board_changed":
+            return " First read the Board, then acknowledge the Board and repeat the exact same call."
+        if state == "unknown" and can_retry is False:
+            return " Delivery remains unknown. Recovery has ended. Do not resend."
+        # Only these calls reserve their caller key in the room queue.
+        key_field = {
+            "teamup_send_message": "client_message_id",
+            "teamup_create_task": "client_task_id",
+            "teamup_report_progress": "client_progress_id",
+            "teamup_join_room": "client_request_id",
+            "teamup_leave_room": "client_request_id",
+        }.get(name)
+        if (key_field and arguments.get(key_field) and state == "refused"
+                and can_retry is False and reason != "key_mismatch"):
+            subject = "message" if name == "teamup_send_message" else "request"
+            return f" This key is used up. A new {subject} needs a new key."
     if code in {"command_not_sent", "command_pending", "command_outcome_unknown"}:
         # An unsettled close holds the room's queue, so a room post would be refused.
         if name != "teamup_finish_task" or arguments.get("outcome") not in ("stale", "superseded"):
@@ -1027,6 +1068,7 @@ def create_mcp(
     ) -> tuple[list[TextContent], dict[str, Any]] | CallToolResult:
         # Client validates the exact IPC values and returns the published error code.
         session = None
+        shared_dsh = False
         pin = None  # Diagnostic text only. It never selects a conversation.
         try:
             if name not in methods:
@@ -1047,6 +1089,8 @@ def create_mcp(
                 session = None
             elif identity_source == "antigravity":
                 session = antigravity_session(explicit=True)
+            elif identity_source == "dsh":
+                session = dsh_session(explicit=True)
             elif identity_source == "codex":
                 session = codex_session(server.request_context.meta)
                 if session is None:
@@ -1062,7 +1106,10 @@ def create_mcp(
                 session = claude or kimi or antigravity
                 if not session and not identity_source and (session := antigravity_session()):
                     pin = antigravity_pin()
-                session = session or dsh or codex_session(server.request_context.meta)
+                if not session and not identity_source:
+                    session = dsh or dsh_session()
+                    shared_dsh = bool(session and os.getenv("TEAMUP_DSH_SESSION") == session["id"])
+                session = session or codex_session(server.request_context.meta)
             if name == "teamup_create_room" and arguments.get("visible_to", ()) is None:
                 # Null is the same as leaving it out. Dropped here, after the ticket's digest
                 # was checked, so a local Client from before hidden rooms accepts it too.
@@ -1106,6 +1153,8 @@ def create_mcp(
                         type="text",
                         text=f"TeamUp: {pending} pending invitation(s). Call teamup_list_my_invitations.",
                     ))
+            if session and shared_dsh and name in PIN_TOOLS:
+                content.append(TextContent(type="text", text=dsh_pin_notice(session["id"])))
             if pin and name in PIN_TOOLS:
                 content.append(TextContent(type="text", text=pin_notice(pin)))
             if name not in {"teamup_notifications", "teamup_retire_identity"} and (
@@ -1132,10 +1181,25 @@ def create_mcp(
                         "remove any global conversation pin and reconnect with its own dedicated "
                         "launch and the existing installation key."
                     )
-            detail += outcome_support_hint(name, arguments, error.code)
+            if error.code == "member_retired" and session and session["kind"] == "dsh":
+                if shared_dsh:
+                    detail = dsh_pin_notice(session["id"]) + (
+                        " The pin is the cause. The pinned identity was retired and cannot be reused. "
+                        "Reloading MCP changes nothing. Use one teamup-mcp process per chat "
+                        "from TeamUp's DSH plugin."
+                    )
+                else:
+                    detail = (
+                        "This chat's TeamUp identity was retired. A retired identity cannot be reused. "
+                        "Start a new chat."
+                    )
+            if error.disposition:
+                detail += " " + json.dumps(error.disposition, sort_keys=True)
+            detail += outcome_support_hint(name, arguments, error.code, error.disposition)
             detail += hidden_room_support_hint(name, arguments, error.code, error.message)
             return CallToolResult(
                 isError=True,
+                _meta={"disposition": error.disposition} if error.disposition else None,
                 content=[
                     TextContent(type="text", text=f"{error.code}: {detail}")
                 ],
@@ -1167,7 +1231,7 @@ async def serve(
         token = os.getenv("CLAUDE_CODE_MESSAGING_TOKEN")
         kimi = antigravity = dsh = None
         require_claude_session = True
-    elif identity_source in ("codex", "antigravity", "antigravity-per-call"):
+    elif identity_source in ("codex", "dsh", "antigravity", "antigravity-per-call"):
         if identity_source == "antigravity-per-call":
             _check_per_call_environment()
         # Dedicated launch modes isolate their source.
@@ -1183,7 +1247,7 @@ async def serve(
         token = None if zcode else os.getenv("CLAUDE_CODE_MESSAGING_TOKEN")
         kimi = None if zcode else kimi_session()
         antigravity = None  # Validate at tool call time to return actionable errors.
-        dsh = None if zcode else dsh_session()
+        dsh = None  # Report conflicting IDs as a tool error, not a startup failure.
         require_claude_session = not zcode and bool(
             os.getenv("CLAUDECODE") or address or token
         )
@@ -1215,7 +1279,7 @@ async def serve(
                 await holder
 
 
-IDENTITY_SOURCES = ("standalone", "claude-code", "codex", "antigravity", "antigravity-per-call")
+IDENTITY_SOURCES = ("standalone", "claude-code", "codex", "dsh", "antigravity", "antigravity-per-call")
 
 
 def main(argv: list[str] | None = None, *, zcode: bool = False) -> None:
@@ -1235,7 +1299,7 @@ def main(argv: list[str] | None = None, *, zcode: bool = False) -> None:
             help=(
                 "Declare where this process's harness identity comes from: "
                 "'standalone' for scripted peers, which ignores inherited harness "
-                "environment and skips native wake attachment; 'antigravity', 'claude-code' or "
+                "environment and skips native wake attachment; 'antigravity', 'dsh', 'claude-code' or "
                 "'codex' for native harness sessions, which fail clearly when the "
                 "identity is missing instead of falling back to another source. "
                 "For a shared native Antigravity host, 'antigravity-per-call' "

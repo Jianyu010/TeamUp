@@ -343,10 +343,37 @@ text.
 - *No member yet,* for example during the identity probe: nobody can speak for
   the worker. Only a redacted line on stderr shows it.
 
-The same key also covers a Client that was killed after the answer was sent:
-if the Server already has a message under that key, nothing more is sent, and
-that is not an error. If the Server cannot be reached, the Client tries again
-later. The message goes out only if the usual checks still allow it: the
+**Delivery limit.** If the Client stops while sending an answer, the Server
+may already have it, or the local queue may still hold the request without
+a receipt. A `conflict` on the same key does not distinguish those cases.
+The supervisor writes `interrupted_conflict` to stderr, sends nothing else
+and settles the interruption locally. The lead may receive neither the answer
+nor the notice. An unresolved request can block later messages from that
+worker in the same room even across reconnects. A new task with a different
+worker member has its own queue.
+A running mark without a process can precede launch or follow delivery, so
+at startup the Client retires these marks one task at a time, writes one
+neutral `running_without_process` line to stderr per task and sends no notice.
+
+An unexpected error while processing a notice leaves a redacted line on
+stderr. The supervisor settles that task and continues with the others.
+If it cannot record settlement, that task stays blocked until the next
+Client start. Other tasks still proceed.
+
+If the send cannot reach the Server or its outcome
+is unknown, the Client keeps the notice pending, rechecks authority and
+retries the same message under the same key. Later answers for that task
+wait for settlement. Retrying the notice never restarts the worker.
+With [step 1 of the room command contract](room-sync.md#durable-room-command-outcomes-1001),
+a failed prerequisite read before any possible send returns `unavailable`
+with state `temporary`. The queue keeps the notice and its place. The
+supervisor retries after rechecking authority, even after five such failures,
+without waiting for reconnect. An outage never counts toward the old
+five-block limit. Only a final block returns `command_blocked`. The
+supervisor stops retrying that notice, records a redacted reason and
+settles the task. The released slot allows later answers to proceed.
+
+The message goes out only if the usual checks still allow it: the
 policy, the member and the open task. If they do not, the Client sends nothing
 and leaves a redacted line on stderr.
 
@@ -385,6 +412,20 @@ before "go". The keeper is a new module, `teamup_harnesses.keeper`, started by
 `teamup_harnesses.workers.run_turn` as `python -m teamup_harnesses.keeper`; the
 gate is the same module started with `--gate`. An older Client ignores the added
 columns, as the table above says.
+
+The nullable `launches.reply_event` links a mention to the recorded process
+number and start time. An interruption under an older Client may go
+unreported.
+
+| Journal on return | Recovery |
+| --- | --- |
+| Process and link match | Report the linked answer. Retire other running marks with a redacted diagnostic. A Client from before #970 can leave such marks without recording a new process. |
+| Another process replaced the linked one | Disregard the stale answer. Report the sole remaining running answer, if any. Never guess among multiple answers. |
+| Process without a link | Use a single running reply, or the initial turn of a starting worker with no running replies. Retire ambiguous marks with a redacted diagnostic. |
+| No process | Retire stale running marks per task as described under Delivery limit. |
+
+The Client skips malformed records individually and logs a redacted
+diagnostic. A failed signal is never reported as a successful stop.
 
 ### Simple use cases
 

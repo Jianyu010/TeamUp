@@ -16,6 +16,7 @@ from uuid import UUID
 
 import httpx
 import pytest
+from fastapi.testclient import TestClient
 from teamup_core import collaboration
 from teamup_server.main import create_app
 from test_contract import (
@@ -34,6 +35,7 @@ from test_contract import (
 )
 
 from tests._env import PROCESS_START_TIMEOUT
+from tests._same_account import answered_no
 
 PASSWORD = "  TeamUp 口令 for test  "
 NEW_PASSWORD = "second TeamUp password"
@@ -343,7 +345,7 @@ def test_account_lifecycle_and_credential_isolation(tmp_path):
         history = get(client, "target", f"{original_room}/messages").json()["messages"]
         # Disabling the leader's account hands the room to the remaining member,
         # which TeamUp announces with a system line after the original message.
-        assert history[0] == sent.json()
+        assert history[:1] == answered_no(sent.json())
         assert [message["system"]["reason"] for message in history[1:]] == ["account_disabled"]
         assert bind(client, bob, "target").json() == second.json()
         enter_password(db_path, "create", "alice", NEW_PASSWORD, check=False)
@@ -427,6 +429,34 @@ def test_expired_login_cannot_enroll_but_members_remain_authorized(
             )
 
     run(exercise())
+
+
+def test_the_name_of_a_revoked_account_is_never_given_again(tmp_path):
+    db_path = tmp_path / "team.sqlite3"
+    store = collaboration.Collaboration(db_path, {})
+    store.create_account("admin", PASSWORD)
+    store.grant_console_read("admin")
+    store.set_account_admin("admin", granted=True)
+    with TestClient(create_app(db_path)) as client:
+        signed_in = client.post(
+            "/v1/auth/login", json={"username": "admin", "password": PASSWORD, "purpose": "console"}
+        )
+        admin_session = auth(signed_in.json()["access_token"])
+
+        def create(username):
+            return client.post("/v1/console/accounts", headers=admin_session,
+                               json={"username": username, "password": NEW_PASSWORD})
+
+        assert create("alice").status_code == 201
+        disabled = client.post("/v1/console/accounts/alice/disable", headers=admin_session)
+        assert disabled.status_code == 200
+        listed = client.get("/v1/console/accounts", headers=admin_session).json()["accounts"]
+        assert [account["username"] for account in listed] == ["admin"]
+        for _ in range(2):
+            error(create("alice"), 409, "conflict")
+        error(login(client, "alice", NEW_PASSWORD), 401, "unauthorized")
+        # Only that name is gone.
+        assert create("bob").status_code == 201
 
 
 def test_disabling_an_account_closes_open_sse_before_the_next_hint(tmp_path):

@@ -9,6 +9,7 @@
     ".": "./index.js"
   },
   "files": ["index.js", "queue.js", "cordis.patch.yml"],
+  "dependencies": { "@modelcontextprotocol/client": "2.2.0" },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"

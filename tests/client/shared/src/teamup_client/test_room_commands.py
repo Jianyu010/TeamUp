@@ -289,18 +289,52 @@ def test_uncertain_attempt_then_handoff_refusal_has_no_reason(tmp_path):
     asyncio.run(scenario())
 
 
-def test_definitive_first_denial_allows_a_new_operation(tmp_path):
+def test_a_definitive_first_denial_keeps_its_key_used_up_and_lets_a_new_key_through(tmp_path):
+    """#1001: after a definitive first denial the same key returns the original reason and
+    sends nothing, before and after a restart. A new key is a new message and goes out."""
+    socket_path = tmp_path / "client.sock"
+
     async def scenario():
         server = Server()
         server.deny = True
-        with open_room_store(tmp_path / "client.sock") as store:
+        with open_room_store(socket_path) as store:
             client = server.client(store)
             with pytest.raises(ClientError) as rejected:
                 await send(client)
             assert rejected.value.code == "forbidden"
             server.deny = False
-            assert (await send(client))["text"] == "Private draft"
-        assert len(server.attempts) == 2
+            with pytest.raises(ClientError) as again:
+                await send(client)
+            assert again.value.code == "forbidden", "the used key was sent again or told something else"
+        assert len(server.attempts) == 1, "the same key went out a second time"
+        with open_room_store(socket_path) as store:  # the restart changes nothing about the key
+            client = server.client(store)
+            with pytest.raises(ClientError) as after_restart:
+                await send(client)
+            assert after_restart.value.code == "forbidden"
+            assert len(server.attempts) == 1, "the restart made the used key go out"
+            fresh = await send(client, client_message_id="fresh-message")
+            assert fresh["text"] == "Private draft" and len(server.attempts) == 2
+            assert server.attempts[0]["operation_id"] != server.attempts[1]["operation_id"]
+
+    asyncio.run(scenario())
+
+
+def test_a_command_without_a_key_can_be_asked_again_after_a_settled_refusal(tmp_path):
+    """#1001, the limit of the rule above: an ordinary acknowledgement has no key of the
+    caller, so after a settled refusal it can be asked again, with a new operation."""
+    async def scenario():
+        server = Server()
+        server.deny = True
+        with open_room_store(tmp_path / "client.sock") as store:
+            client = server.client(store)
+            ack = {"room_id": ROOM, "version": 1}
+            with pytest.raises(ClientError) as refused:
+                await client.execute(Binding(), "ack_board", ack)
+            assert refused.value.code == "forbidden"
+            server.deny = False
+            assert await client.execute(Binding(), "ack_board", ack) == {"version": 1}
+        assert len(server.attempts) == 2 and [a["kind"] for a in server.attempts] == ["acknowledge_board"] * 2
         assert server.attempts[0]["operation_id"] != server.attempts[1]["operation_id"]
 
     asyncio.run(scenario())
@@ -1165,7 +1199,10 @@ def test_explicit_request_id_can_start_a_new_membership_intent(tmp_path, method)
             client.invalidate_room("profile", "account", MEMBER, ROOM)
             with pytest.raises(ClientError, match="outcome"):
                 await client.execute(Binding(), method, params)
-        assert len(server.attempts) == 1
+            with closing(sqlite3.connect(str(socket_path) + ".rooms.sqlite3")) as db:
+                (stored,) = db.execute("SELECT attempts FROM room_commands").fetchone()
+        assert len(server.attempts) == 1, "the old intent was sent again"
+        assert stored == 2, "the stored counter did not go up by one with the block"
         server.membership_revision += 2
         if method == "leave_room":
             server.membership = "2" * 32
@@ -1192,7 +1229,7 @@ def test_explicit_request_id_can_start_a_new_membership_intent(tmp_path, method)
             assert db.execute(
                 "SELECT blocked, attempts, receipt FROM room_commands WHERE operation_id = ?",
                 (old["operation_id"],),
-            ).fetchone() == (1, 1, None)
+            ).fetchone() == (1, 2, None)  # the block counted as a try, as the contract says
 
     asyncio.run(scenario())
 

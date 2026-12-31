@@ -7920,7 +7920,10 @@ class Collaboration:
             and room is not None
             and room["version"] != parameters["expected_board_version"]
         ):
-            raise CollaborationError("conflict")
+            # This proof depends on retaining receipts for every live actor
+            # throughout the generation. Never emit it on a receipt mismatch.
+            reason = "stale_board_version" if room["version"] > parameters["expected_board_version"] else None
+            raise CollaborationError("conflict", reason=reason)
 
     def _execute_room_command(
         self, token: _Actor, kind: str, room_id: str | None, parameters: dict

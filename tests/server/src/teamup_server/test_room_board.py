@@ -18,6 +18,8 @@ from test_contract import (
     room,
 )
 
+from tests._same_account import answered_no
+
 
 @pytest.fixture
 def team(tmp_path):
@@ -205,9 +207,9 @@ def test_creator_moderation_terminates_only_the_selected_join(team):
     ).is_success
     assert get(team, "target", "/inbox?kinds=message,room_left").json() == {
         "events": [{"kind": "room_left", "room_id": receipt["room_id"],
-                    "event_id": receipt["departure_event_id"]}]
+                    "event_id": receipt["departure_event_id"], "same_account": False}]
     }
-    assert get(team, "sender", f"{path}/messages").json()["messages"][-2] == sent.json()
+    assert get(team, "sender", f"{path}/messages").json()["messages"][-2:-1] == answered_no(sent.json())
     join(team, "target", path)
     assert current_join() != chosen["membership_id"]
     error(post(team, "sender", removal, json=chosen), 409, "membership_changed")

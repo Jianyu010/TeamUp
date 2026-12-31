@@ -734,7 +734,7 @@ async def run_dm_exchange(root, port):
                         agent_b, "open_dm", member_id=alice["member_id"]
                     ) == {"dm_id": dm["dm_id"], "peer_member_id": alice["member_id"]}
                     assert await tool(agent_b, "read_dm", dm_id=dm["dm_id"]) == {
-                        "messages": [sent]
+                        "messages": [{**sent, "same_account": False}]
                     }
 
                     reply = await tool(
@@ -759,7 +759,9 @@ async def run_dm_exchange(root, port):
                     ]
                     assert notifications == [notice]
                     recovered = await tool(agent_b, "read_dm", dm_id=dm["dm_id"])
-                    assert recovered == {"messages": [sent, reply]}
+                    assert recovered == {
+                        "messages": [{**row, "same_account": False} for row in (sent, reply)]
+                    }
 
         server_log = (root / "dm-server.log").read_text(errors="replace")
         assert "Private handoff for the adapter." not in server_log
