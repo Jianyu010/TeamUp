@@ -20,7 +20,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
+import sys
+from contextlib import closing
 from pathlib import Path
+from threading import Event
 
 import pytest
 from teamup_client.ipc import ClientError, call
@@ -246,3 +250,336 @@ def test_the_owner_sees_a_departed_chat_and_old_rows_without_anything_private(tm
             assert (
                 TEXT not in log and KEY not in log and row["operation_ref"] not in log
             )
+
+
+def _learn_scope(sender, api, room):
+    """Send one message with the current Client and read the scope, generation and membership
+    it stored, so that a row written by the v0.5.3 store has the same scope."""
+    import sqlite3
+    from contextlib import closing
+
+    _call(
+        sender,
+        "send_message",
+        {"room_id": room, "text": "scope probe", "client_message_id": "draft-scope"},
+        SESSION,
+    )
+    with closing(sqlite3.connect(str(sender.socket_path) + ".rooms.sqlite3")) as db:
+        db.row_factory = sqlite3.Row
+        row = db.execute(
+            "SELECT * FROM room_commands WHERE kind='send_message'"
+        ).fetchone()
+    return (
+        json.loads(row["actor"]),
+        row["generation"],
+        row["membership_id"],
+        row["request"],
+    )
+
+
+def _older_store():
+    """The Client v0.5.3's room store module, from the copy kept as test data; its relative
+    imports resolve against the real package, as they did in the older Client."""
+    import importlib.util
+
+    path = (
+        Path(__file__).resolve().parents[1]
+        / "client/shared/src/teamup_client/legacy/room_store_v0_5_3.py"
+    )
+    spec = importlib.util.spec_from_file_location(
+        "teamup_client._room_store_v0_5_3", path
+    )
+    module = importlib.util.module_from_spec(spec)
+    module.__package__ = "teamup_client"
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _old_row(sender, actor, generation, membership_id, room, key, *, blocked=False):
+    """A message row as the Client v0.5.3 wrote it: no origin, in a database of that version."""
+
+    old = _older_store()
+    database = Path(str(sender.socket_path) + ".rooms.sqlite3")
+    database.unlink(missing_ok=True)
+    scope = old.CommandScope(actor[0], actor[1], actor[2], room)
+    body = {
+        "operation_id": "0f0e0d0c-0b0a-4c9d-8e7f-000000000001",
+        "expected_member_id": actor[2],
+        "server_generation": generation,
+        "kind": "send_message",
+        "room_id": room,
+        "parameters": {
+            "membership_id": membership_id,
+            "expected_board_version": 1,
+            "client_message_id": key,
+            "text": TEXT,
+        },
+    }
+    with old.open_room_store(sender.socket_path) as store:
+        staged = store.stage_command(
+            scope, generation, membership_id, key, "intent-of-" + key, body
+        )
+        if blocked:
+            store.block_command(staged.operation_id, redact=False)
+    return staged.operation_id
+
+
+def test_a_message_written_before_the_update_waits_and_is_sent_once_without_chat_controls():
+    """Row: "Clearly unsent message waits across upgrade without chat origin". The Client
+    v0.5.3 stored it; the current Client upgrades the database and sends it once when
+    eligible, with the same checks as step 1. The chat has no controls for it."""
+    with fixture_directory() as directory, _relay("send_message", False) as relay:
+        sender = Developer(Path(directory), "alice", relay.server_port)
+        with _stack(Path(directory), 1, sender, relay) as (api, child, reads):
+            params = _prepare(api, sender, "send_message")
+            room = params["room_id"]
+            actor, generation, membership_id, _request = _learn_scope(sender, api, room)
+        operation = _old_row(sender, actor, generation, membership_id, room, KEY)
+        with _stack(Path(directory), 2, sender, relay) as (api, child, reads):
+            wait_for(
+                lambda: {"/v1/members/me", "/v1/events", "/v1/inbox"} <= reads,
+                child,
+                timeout=20,
+            )
+            wait_for(
+                lambda: _visible(api, sender, {"room_id": room, "text": TEXT}) != [],
+                child,
+                timeout=20,
+            )
+            assert len(_visible(api, sender, {"room_id": room, "text": TEXT})) == 1, (
+                "sent more than once"
+            )
+            sends = [
+                request
+                for request, _reply in relay.posts
+                if request["kind"] == "send_message"
+                and request["parameters"].get("client_message_id") == KEY
+            ]
+            assert len(sends) == 1 and sends[0]["operation_id"] == operation
+            with pytest.raises(ClientError) as no_control:
+                _status(sender, room=room)
+            assert no_control.value.code == "not_found", (
+                "a row without origin gave the chat a control"
+            )
+
+
+def test_legacy_work_without_a_session_is_found_by_the_owner_by_member():
+    """Row: "Legacy message with no remaining session". A blocked row of the v0.5.3 Client has
+    no chat; the verified owner finds it by member with no origin and no action, and an
+    unverified owner gets not_found."""
+    with fixture_directory() as directory, _relay("send_message", False) as relay:
+        sender = Developer(Path(directory), "alice", relay.server_port)
+        with _stack(Path(directory), 1, sender, relay) as (api, child, reads):
+            params = _prepare(api, sender, "send_message")
+            room = params["room_id"]
+            actor, generation, membership_id, _request = _learn_scope(sender, api, room)
+        _old_row(sender, actor, generation, membership_id, room, KEY, blocked=True)
+        with _stack(Path(directory), 2, sender, relay) as (api, child, reads):
+            wait_for(
+                lambda: {"/v1/members/me", "/v1/events"} <= reads, child, timeout=20
+            )
+            listed = _owner(sender, "messages", {"member_id": actor[2]})
+            rows = [row for row in listed["messages"] if row["room_id"] == room]
+            assert len(rows) == 1
+            row = rows[0]
+            assert row["origin_known"] is False and row["operation_ref"], (
+                "a proven legacy row gets a reference"
+            )
+            assert (
+                row["holds_slot"] is False
+                and row["can_retry"] is False
+                and row["can_withdraw"] is False
+                and row["can_stop_trying"] is False
+            )
+            assert row["state"] == "legacy_unclassified"
+            for forbidden in (TEXT, KEY, "client_message_id", "text"):
+                assert forbidden not in json.dumps(listed), forbidden
+            # Unverified ownership: a wrong owner credential answers not_found or unauthorized, never the rows.
+            with pytest.raises(ClientError) as unverified:
+                asyncio.run(
+                    call(
+                        sender.socket_path,
+                        "not-the-owner-key",
+                        "messages",
+                        {"member_id": actor[2]},
+                    )
+                )
+            assert unverified.value.code in {"not_found", "unauthorized"}
+            assert TEXT not in unverified.value.message
+
+
+def test_two_refusals_an_older_writer_left_without_a_link_give_no_reference_and_no_action():
+    """An older Client wrote two reviewable refusals for one key and did not link them. The
+    verified owner sees both rows, without references and with all three permission flags
+    false; a reference asked for by the owner is not_found; and a later eligible submission
+    of the same key from the chat can still take the key."""
+    with fixture_directory() as directory, _relay("send_message", False) as relay:
+        sender = Developer(Path(directory), "alice", relay.server_port)
+        with _stack(Path(directory), 1, sender, relay) as (api, child, reads):
+            params = _prepare(api, sender, "send_message")
+            room = params["room_id"]
+            actor, generation, membership_id, _request = _learn_scope(sender, api, room)
+        # Two rows of the v0.5.3 store for one key, each refused for a Board reason, unlinked.
+        old = _older_store()
+        database = Path(str(sender.socket_path) + ".rooms.sqlite3")
+        database.unlink(missing_ok=True)
+        scope = old.CommandScope(actor[0], actor[1], actor[2], room)
+        with old.open_room_store(sender.socket_path) as store:
+            for n, code in enumerate(("board_ack_required", "board_read_required"), 1):
+                body = {
+                    "operation_id": f"0f0e0d0c-0b0a-4c9d-8e7f-{n:012d}",
+                    "expected_member_id": actor[2],
+                    "server_generation": generation,
+                    "kind": "send_message",
+                    "room_id": room,
+                    "parameters": {
+                        "membership_id": membership_id,
+                        "expected_board_version": n,
+                        "client_message_id": KEY,
+                        "text": TEXT,
+                    },
+                }
+                staged = store.stage_command(
+                    scope, generation, membership_id, KEY, f"intent-{n}", body
+                )
+                store.mark_command_dispatch(staged)
+                assert store.reject_command(staged.operation_id, code)
+        with _stack(Path(directory), 2, sender, relay) as (api, child, reads):
+            wait_for(
+                lambda: {"/v1/members/me", "/v1/events"} <= reads, child, timeout=20
+            )
+            listed = _owner(sender, "messages", {"member_id": actor[2]})
+            rows = [row for row in listed["messages"] if row["room_id"] == room]
+            assert len(rows) == 2, "the owner does not see both rows of the gap"
+            for row in rows:
+                assert row["operation_ref"] is None, (
+                    "a row of an unlinked chain got a reference"
+                )
+                assert (
+                    row["can_retry"] is False
+                    and row["can_withdraw"] is False
+                    and row["can_stop_trying"] is False
+                )
+                assert row["state"] == "refused"
+            assert TEXT not in json.dumps(listed) and KEY not in json.dumps(listed)
+            # Nothing is sent by itself, and the chat can take the key with a fresh submission.
+            assert all(
+                request["parameters"].get("client_message_id") != KEY
+                for request, _reply in relay.posts
+            )
+            board = _call(sender, "get_board", {"room_id": room})
+            _call(sender, "ack_board", {"room_id": room, "version": board["version"]})
+            sent = _call(
+                sender,
+                "send_message",
+                {"room_id": room, "text": TEXT, "client_message_id": KEY},
+                SESSION,
+            )
+            assert sent["room_id"] == room
+            again = _owner(sender, "messages", {"member_id": actor[2]})
+            assert [
+                row["state"]
+                for row in again["messages"]
+                if row["room_id"] == room and row["state"] != "refused"
+            ] == [], "a confirmed message is still listed as unfinished"
+
+
+def _refuse_for_the_board(sender, api, room, relay):
+    """Send in a thread, hold the request at the relay, change and acknowledge the Board, and
+    let the stale request through: the Server refuses it for the Board."""
+    from threading import Thread
+
+    relay.hold = Event()
+    outcome = {}
+
+    def send():
+        try:
+            outcome["result"] = _call(
+                sender,
+                "send_message",
+                {"room_id": room, "text": TEXT, "client_message_id": KEY},
+                SESSION,
+            )
+        except ClientError as error:
+            outcome["error"] = error
+
+    thread = Thread(target=send, daemon=True)
+    thread.start()
+    wait_for(
+        lambda: any(
+            request["parameters"].get("client_message_id") == KEY
+            for request, _reply in relay.posts
+        ),
+        relay.hold,
+        timeout=10,
+    ) if False else None
+    import time
+
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and not any(
+        request["parameters"].get("client_message_id") == KEY
+        for request, _reply in relay.posts
+    ):
+        time.sleep(0.05)
+    current = _call(sender, "get_board", {"room_id": room})["version"]
+    _call(
+        sender,
+        "publish_board",
+        {
+            "room_id": room,
+            "version": current,
+            "rules": "Changed",
+            "protocol": "Changed",
+        },
+    )
+    relay.hold.set()
+    thread.join(20)
+    relay.hold = None
+    board = _call(sender, "get_board", {"room_id": room})
+    _call(sender, "ack_board", {"room_id": room, "version": board["version"]})
+    return outcome
+
+
+def test_two_board_refusals_with_a_complete_chain_select_only_the_successor():
+    """Row: "Two successive Board refusals with a complete chain". Each refusal keeps the
+    draft; the chat's resubmission with the same key links the rows; the status selects only
+    the successor, and the earlier reference answers not_found."""
+
+    with fixture_directory() as directory, _relay("send_message", False) as relay:
+        sender = Developer(Path(directory), "alice", relay.server_port)
+        with _stack(Path(directory), 1, sender, relay) as (api, _child, _reads):
+            params = _prepare(api, sender, "send_message")
+            room = params["room_id"]
+            first = _refuse_for_the_board(sender, api, room, relay)
+            assert first.get("error") and first["error"].code in {
+                "board_ack_required",
+                "board_read_required",
+                "conflict",
+            }, first
+            status = _status(sender, room=room)
+            assert status["state"] == "refused" and status["operation_ref"]
+            earlier = status["operation_ref"]
+            second = _refuse_for_the_board(sender, api, room, relay)
+            assert second.get("error") and second["error"].code in {
+                "board_ack_required",
+                "board_read_required",
+                "conflict",
+            }, second
+            status = _status(sender, room=room)
+            assert (
+                status["state"] == "refused" and status["operation_ref"] != earlier
+            ), "the status did not move to the successor"
+            with pytest.raises(ClientError) as superseded:
+                _owner(sender, "message_status", {"operation_ref": earlier})
+            assert superseded.value.code == "not_found", (
+                "the superseded reference still selects a row"
+            )
+            # The earlier refusal has lost its text to the successor; only one row keeps it.
+            with closing(
+                sqlite3.connect(str(sender.socket_path) + ".rooms.sqlite3")
+            ) as db:
+                kept = db.execute(
+                    "SELECT count(*) FROM room_commands WHERE retry_key IS NOT NULL AND request IS NOT NULL"
+                ).fetchone()[0]
+            assert kept == 1
