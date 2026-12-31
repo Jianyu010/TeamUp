@@ -53,7 +53,7 @@ import json, os, sys, time
 journal = os.path.join(sys.argv.pop(1), f"{time.time_ns():020}-{os.getpid()}.jsonl")
 def note(event):
     with open(journal, "a", encoding="utf-8") as file:
-        file.write(json.dumps([event, os.getpid(), os.environ.get("TEAMUP_DSH_SESSION")]) + "\\n")
+        file.write(json.dumps([event, os.getpid(), os.environ.get("TEAMUP_DSH_SESSION"), os.getppid()]) + "\\n")
 sys.path[:0] = json.loads(sys.argv.pop(1))
 from teamup_mcp.main import main
 note("start")
@@ -96,19 +96,23 @@ class DshHost:
                 answer = json.loads(line)
             except ValueError:
                 continue
-            if isinstance(answer, dict) and (future := self.waiting.pop(answer.get("id"), None)):
+            future = self.waiting.pop(answer.get("id"), None) if isinstance(answer, dict) else None
+            if future and not future.done():  # Nobody waits any more for a late answer.
                 future.set_result(answer)
         for future in self.waiting.values():
-            future.set_exception(AssertionError("The DSH host ended"))
+            if not future.done():
+                future.set_exception(AssertionError("The DSH host ended"))
         self.waiting.clear()
 
     async def ask(self, op, **params):
-        self.last += 1
-        future = asyncio.get_running_loop().create_future()
-        self.waiting[self.last] = future
-        self.child.stdin.write(json.dumps({"id": self.last, "op": op, **params}).encode() + b"\n")
-        await self.child.stdin.drain()
-        answer = await asyncio.wait_for(future, allow(60))
+        self.last = number = self.last + 1
+        future = self.waiting[number] = asyncio.get_running_loop().create_future()
+        try:
+            self.child.stdin.write(json.dumps({"id": number, "op": op, **params}).encode() + b"\n")
+            await self.child.stdin.drain()
+            answer = await asyncio.wait_for(future, allow(60))
+        finally:
+            self.waiting.pop(number, None)
         self.world.printed.append(json.dumps(answer))
         if "error" in answer:
             raise AssertionError(answer["error"])
@@ -130,6 +134,21 @@ class DshHost:
             "call_named", chat=chat, name=f"mcp__teamup__teamup_{name}", args=arguments
         )
         return settle(answer, error)
+
+    async def crash(self, pid):
+        """Kill this TeamUp process and return once DSH has handled its closed connection.
+
+        DSH shows no sign of that, so this goes by order, not by time. The connection is closed
+        when every process that held it is gone: this one and, in a Windows virtual environment,
+        the launcher that DSH started it through. DSH then learns of it no later than in the
+        round of its event loop that reads the next request, so before anything that is sent
+        after the answer to that request.
+        """
+        [parent] = {row[3] for row in self.world.journaled() if row[1] == pid}
+        started = {pid} | ({parent} - {self.child.pid})
+        os.kill(pid, signal.SIGTERM if os.name == "nt" else signal.SIGKILL)
+        await until(lambda: not any(map(alive, started)))
+        await self.ask("logs")
 
     async def register(self, chat):
         return (await self.call(chat, "register", **role(chat)))["member_id"]
@@ -211,13 +230,15 @@ class World:
         env = self.connection() | ({PIN: pin} if pin else {})
         return {"teamup": {**self.launch(*arguments), "env": env}}
 
-    def processes(self, event="start", chat=None):
-        rows = [
+    def journaled(self):
+        return [
             json.loads(line)
             for file in sorted(self.journal.iterdir())
             for line in file.read_text("utf-8").splitlines(True) if line.endswith("\n")
         ]
-        return [pid for kind, pid, owner in rows if kind == event and chat in (None, owner)]
+
+    def processes(self, event="start", chat=None):
+        return [pid for kind, pid, owner, _ in self.journaled() if kind == event and chat in (None, owner)]
 
     @asynccontextmanager
     async def host(self, plugin=None, shared=None, path=None):
@@ -388,9 +409,7 @@ def test_two_calls_at_once_after_a_crash_stay_with_the_same_member(world):
                 members = {chat: await host.register(chat) for chat in (first, second)}
                 assert members[first] != members[second]
                 [pid] = here.processes(chat=first)
-                os.kill(pid, signal.SIGTERM if os.name == "nt" else signal.SIGKILL)
-                await until(lambda: not alive(pid))
-                await asyncio.sleep(0.2)  # DSH learns of it from the closed connection.
+                await host.crash(pid)
                 await asyncio.gather(*(assert_member(host, first, members[first]) for _ in range(2)))
                 assert len(here.processes(chat=first)) == 2
                 await assert_member(host, second, members[second])
@@ -709,9 +728,9 @@ async def woken(here, settings=None, shared=None, room_id=None):
         here.dsh.config_path.write_text(json.dumps(config | {"dsh_state": str(here.state)}))
         with here.sender.daemon(), here.dsh.daemon():
             async with here.sender.agent() as sender:
-                owner = None
                 if room_id is None:
-                    owner, room_id = await register_sender(sender, "DSH chats")
+                    _, room_id = await register_sender(sender, "DSH chats")
+                owner = (await tool(sender, "binding_status"))["bound_member"]
 
                 async def join(chat):
                     member = await host.register(chat)
