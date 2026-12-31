@@ -1411,7 +1411,7 @@ export function focusedRoomPanel(context) {
       ? loadChildren(false) : null;
   }
 
-  async function write({working, run, settled, done, statusTarget}) {
+  async function write({working, run, settled, done, statusTarget, undecided, finalMessage}) {
     const current = scope;
     busy = true;
     render();
@@ -1428,9 +1428,14 @@ export function focusedRoomPanel(context) {
         settled?.(result);
         await done(result);
       } else {
-        if (result.state !== "unavailable") settled?.(result);
+        // `undecided` says whether this caller's request key stays. A caller without one
+        // keeps it only while the answer is unavailable.
+        const kept = result.state === "unavailable" || undecided?.(result) === true;
+        if (!kept) settled?.(result);
         if (statusTarget === shareStatus && changed.includes(result.state)) clearOneTimeToken();
-        setStatus(refusalReason(result) ?? failures[result.state] ?? failures.unavailable, statusTarget);
+        // The promise of a repeated request belongs to a kept key alone.
+        setStatus(refusalReason(result) ?? failures[result.state]
+          ?? (kept || !finalMessage ? failures.unavailable : finalMessage(result)), statusTarget);
         if (changed.includes(result.state)) {
           rows = null;
           leadState = "unknown";
@@ -1520,13 +1525,26 @@ export function focusedRoomPanel(context) {
       working: "Sending invitation…",
       statusTarget: inviteStatus,
       run: () => request(invitationPath, {room: room.id, session: actor.id}, {body}),
-      settled: (result) => {
-        // The queue's own word decides whether this was an answer. An unknown or temporary
-        // outcome is none: the key stays, so the next press is the same request. Every
-        // other outcome, a refusal included, discards it (client-console.md).
-        const outcome = result?.disposition?.state;
-        if (outcome !== "unknown" && outcome !== "temporary") requestIds.delete(key);
+      undecided: (result) => {
+        // The key stays as long as nobody knows whether the invitation arrived. The
+        // queue's own word decides; every final answer discards it (client-console.md).
+        const outcome = result?.disposition;
+        if (outcome?.state === "unknown" || outcome?.state === "temporary") return true;
+        // An unsent request keeps its place in the queue, a withdrawn one does not.
+        if (outcome?.state === "never_sent") return outcome.holds_slot === true;
+        // An explicitly unknown answer is no answer, also without a disposition.
+        return result?.state === "command_outcome_unknown";
       },
+      finalMessage: (result) => {
+        if (result?.state === "command_result_unavailable") {
+          return "The invitation was sent, but its result can't be shown. Do not send it again.";
+        }
+        if (result?.disposition?.state === "never_sent" || result?.state === "command_not_sent") {
+          return "The invitation was not sent.";
+        }
+        return "The invitation was refused.";
+      },
+      settled: () => requestIds.delete(key),
       done: async () => {
         setStatus("Invitation sent to " + (name ? memberLabel(name, team) : member) + ".", inviteStatus);
         await Promise.all([loadTeam(), loadPendingInvitations()]);
