@@ -205,13 +205,19 @@ export async function startWakeBridge(
 
 export function apply(ctx, config = {}) {
   // Wake follows the agent, even if its tools are disabled or failed to start.
-  const isLive = config.perChat === true ? id => ctx.get('agents')?.get(id)?.id === id : undefined;
+  const missing = missingSetup(config);
+  const isLive = missing.length ? undefined : id => ctx.get('agents')?.get(id)?.id === id;
+  if (config.perChat !== undefined) {
+    ctx.logger?.warn?.('TeamUp: perChat no longer counts. Every chat gets its own TeamUp process when the row '
+      + 'carries the launch and the connection; remove perChat from the plugin row.');
+  }
   if (isLive) {
     const mount = scope => installPerChat(scope, config);
     if (ctx.inject) ctx.inject(['tools'], mount);
     else mount(ctx);
   } else {
-    warnSharedPin(ctx);
+    ctx.logger?.warn?.('TeamUp: no chat process starts: the plugin row has no ' + missing.join(' and no ') + '.'
+      + (pinnedSharedEntry(ctx) ? ' A shared entry that pins a chat still answers every chat as that chat.' : ''));
   }
   let mounted = false;
   const wake = scope => {
@@ -243,14 +249,33 @@ function mountWake(ctx, config, isLive) {
 // Per-chat MCP lifecycle. The SDK loads only for an enabled chat.
 
 const REFUSAL = 'TeamUp: this call would reach a shared TeamUp MCP entry, which cannot tell which chat made it. '
-  + 'Use the per-chat TeamUp entry, or remove the shared entry that sets TEAMUP_DSH_SESSION in the profile.';
+  + 'Remove that entry from the profile\'s cordis.patch.yml and restart DSH Desktop; '
+  + 'TeamUp\'s DSH plugin then gives every chat its own TeamUp tools.';
 const UNKNOWN = 'TeamUp: the result is unknown. Check with teamup_read_messages or teamup_binding_status before repeating the call.';
 const DEFAULTS = { startLimitMs: 10000, callLimitMs: 300000, maxFailedStarts: 3 };
 
-function warnSharedPin(ctx) {
-  const pinned = [...(ctx.loader?.entries?.() ?? [])].some(({ options }) =>
+function pinnedSharedEntry(ctx) {
+  return [...(ctx.loader?.entries?.() ?? [])].some(({ options }) =>
     options?.name === '@deepseek-ai/dsh-mcp-client' && options.config?.env?.TEAMUP_DSH_SESSION);
-  if (pinned) ctx.logger?.warn?.('TeamUp: perChat is off. A shared entry sets TEAMUP_DSH_SESSION. Every chat acts as the pinned chat.');
+}
+
+function warnSharedPin(ctx) {
+  if (pinnedSharedEntry(ctx)) {
+    ctx.logger?.warn?.('TeamUp: a shared entry sets TEAMUP_DSH_SESSION. The guard refuses it; remove that entry '
+      + 'from the profile\'s cordis.patch.yml and restart DSH Desktop.');
+  }
+}
+
+/** What the row still lacks before every chat gets its own process. There is no switch for it. */
+function missingSetup(config) {
+  const settings = config?.env ?? config ?? {};
+  const named = (value) => typeof value === 'string' && value.trim().length > 0;
+  const missing = [];
+  if (!named(config?.command)) missing.push('command');
+  if (!(named(settings.TEAMUP_PROFILE) || (named(settings.TEAMUP_SOCKET) && named(settings.TEAMUP_BINDING_KEY)))) {
+    missing.push('connection (TEAMUP_PROFILE, or TEAMUP_SOCKET with TEAMUP_BINDING_KEY)');
+  }
+  return missing;
 }
 
 // The SDK handles MCP framing and requests. Own the spawn so that closing a
@@ -460,10 +485,12 @@ function installPerChat(ctx, config) {
   } catch {
     const reason = typeof ctx.tools?.guard === 'function' ? 'failed to install' : 'is missing';
     ctx.logger?.warn?.('TeamUp: DSH ' + hostVersion(ctx) + ' global tools.guard ' + reason
-      + '. Per-chat tools are off. Remove any shared TeamUp entry that pins a chat.');
+      + '. No chat process starts and no TeamUp tools are registered; a shared TeamUp entry stays outside this plugin.');
     return;
   }
   ctx.effect(() => unguard);
+  // Only now does the guard refuse a pinned shared entry, so only now is the notice true.
+  warnSharedPin(ctx);
   for (const key of Object.keys(limits)) {
     if (config[key] !== undefined) limits[key] = config[key];
     if (!Number.isSafeInteger(limits[key]) || limits[key] <= 0) {
