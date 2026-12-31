@@ -9,6 +9,7 @@ pause. Every Server and database is temporary.
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import logging
 import sqlite3
@@ -183,6 +184,76 @@ def test_a_fault_that_comes_while_a_commit_finishes_has_its_own_age(core, monkey
     assert not aged, f"a new fault did not count from 0, by step after the commit: {aged}"
 
 
+def end_a_commit(core, how, during):
+    """Commit, run ``during`` on this thread while SQLite commits, and end as ``how`` says."""
+    seen = []
+
+    def on_commit(statement):
+        if statement.upper().startswith("COMMIT") and not seen:
+            seen.append(True)
+            during()
+
+    if how == "write test":  # its own connection, so the callback is set where it opens one
+        connect = core._connect
+
+        def traced(*args, **kwargs):
+            connection = connect(*args, **kwargs)
+            connection.set_trace_callback(on_commit)
+            return connection
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(core, "_connect", traced)
+            core.retry_storage()
+    else:
+        try:
+            with core._transaction(write=True) as connection:
+                if how == "refused":  # SQLite looks at this reference only when it commits
+                    connection.execute("CREATE TABLE health_parent (n INTEGER PRIMARY KEY)")
+                    connection.execute(
+                        "CREATE TABLE health_child (n REFERENCES health_parent DEFERRABLE INITIALLY DEFERRED)")
+                    connection.execute("INSERT INTO health_child VALUES (1)")
+                else:
+                    connection.execute("INSERT INTO health_signs VALUES (1)")
+                connection.set_trace_callback(on_commit)
+        except sqlite3.IntegrityError:
+            assert how == "refused"
+        else:
+            assert how == "ordinary"
+    assert seen, "nothing was committed"
+
+
+@pytest.mark.parametrize("code, name, how, age", [
+    (sqlite3.SQLITE_IOERR, "SQLITE_IOERR", "ordinary", 5),
+    (sqlite3.SQLITE_IOERR, "SQLITE_IOERR", "refused", 45),
+    (sqlite3.SQLITE_FULL, "SQLITE_FULL", "ordinary", 45),
+    (sqlite3.SQLITE_FULL, "SQLITE_FULL", "refused", 45),
+    (sqlite3.SQLITE_FULL, "SQLITE_FULL", "write test", 5),
+])
+def test_only_a_successful_commit_that_ends_the_fault_gives_it_a_new_age(
+    core, monkeypatch, code, name, how, age
+):
+    """The same fault comes again during a commit, 40 seconds after the first and 5 before the end.
+
+    Until the commit has succeeded nothing is over, so the Server must not look better meanwhile.
+    An ordinary commit never ends a full database; the write test does."""
+    now, meanwhile = 1000.0, []
+    monkeypatch.setattr(core_module, "monotonic", lambda: now)
+    fail(core, code)
+    now += 40
+
+    def during():
+        nonlocal now
+        fail(core, code)
+        meanwhile.append(core.storage_error())
+        now += 5
+        meanwhile.append(core.storage_error())
+
+    end_a_commit(core, how, during)
+    after = core.storage_error()
+    assert meanwhile == [(name, 40), (name, 45)], "the fault looked new before the commit had succeeded"
+    assert after == (name, age)
+
+
 # --- the probe and the log, with a clock that only the test moves ----------------------------
 
 
@@ -192,6 +263,7 @@ class Storage:
     def __init__(self, monkeypatch):
         self.now = 1000.0
         self.commit_at = self.fault = None
+        self.reading = lambda: 0.0  # how long it takes to read the time of the last commit
         self.probe = lambda: None
         monkeypatch.setattr(health_module, "monotonic", lambda: self.now)
         self.health = health_module.Health(self, stopping=lambda: False, last_finished=lambda: None)
@@ -204,6 +276,7 @@ class Storage:
         self.probe()
 
     def seconds_since_commit(self):
+        self.now += self.reading()
         return None if self.commit_at is None else self.now - self.commit_at
 
     def write_turn(self):
@@ -245,6 +318,92 @@ def test_a_commit_ends_only_a_probe_failure_that_came_before_it(monkeypatch, com
         assert await storage.answer() == expected
 
     asyncio.run(scenario())
+
+
+def broken():
+    raise RuntimeError("planted by the test")
+
+
+def test_one_failure_after_a_commit_is_not_enough_for_stuck(monkeypatch):
+    """The commit ended the old failure. What counts is the first probe that failed after it,
+    not the time since the commit, when nobody asked."""
+    storage = Storage(monkeypatch)
+    storage.probe = broken
+    start, answers = storage.now, {}
+
+    async def scenario():
+        for second in (0, 50, 60, 70, 79, 85):
+            if second == 50:
+                storage.commit_at = start + 5
+            storage.now = start + second
+            answers[second] = await storage.answer()
+
+    asyncio.run(scenario())
+    assert answers == {0: SLOW, 50: SLOW, 60: SLOW, 70: SLOW, 79: SLOW, 85: STUCK}
+
+
+async def fail_after_a_commit_during_the_probe(storage, *, commit, failure):
+    """A probe starts now, a write commits and then the probe fails, so many seconds later."""
+    running, go_on, start = threading.Event(), threading.Event(), storage.now
+
+    def probe():
+        running.set()
+        go_on.wait(allow(15))
+        broken()
+
+    storage.probe = probe
+    asking = asyncio.create_task(storage.answer())
+    try:
+        await asyncio.to_thread(wait_until, running.is_set, "the probe runs")
+        await asking  # waited its second, so nobody reads the clock while the test moves it
+        storage.commit_at = start + commit
+        storage.now = start + failure
+    finally:
+        go_on.set()
+    probing = storage.health._probe
+    await asyncio.wait({probing}, timeout=allow(15))
+    assert probing.done()
+    storage.probe = broken
+
+
+@pytest.mark.parametrize("failed_before", [False, True], ids=["first failure", "failed before"])
+def test_a_probe_that_fails_after_a_commit_counts_from_the_commit(monkeypatch, failed_before):
+    """The probe was already running at the commit, so it was failing from then on."""
+    storage = Storage(monkeypatch)
+    answers = {}
+
+    async def scenario():
+        if failed_before:
+            storage.probe = broken
+            assert await storage.answer() == SLOW
+            storage.now += 10
+        start = storage.now
+        await fail_after_a_commit_during_the_probe(storage, commit=10, failure=20)
+        for second in (30, 39, 45):
+            storage.now = start + second
+            answers[second] = await storage.answer()
+
+    asyncio.run(scenario())
+    assert answers == {30: SLOW, 39: SLOW, 45: STUCK}
+
+
+def test_a_server_that_keeps_failing_stays_stuck_however_long_reading_the_clock_takes(monkeypatch):
+    """The Server works out the time of the commit from two readings of the clock, so the same
+    commit comes out a little different each time. That must not count as a new commit."""
+    storage = Storage(monkeypatch)
+    readings = itertools.cycle((0.004, 0.0, 0.002, 0.007, 0.001))
+    storage.reading = lambda: next(readings)
+    answers = {}
+
+    async def scenario():
+        start = storage.now
+        await fail_after_a_commit_during_the_probe(storage, commit=10, failure=20)
+        for second in range(30, 151, 6):
+            storage.now = start + second
+            answers[second] = await storage.answer()
+
+    asyncio.run(scenario())
+    assert answers == {second: SLOW if second < 40 else STUCK for second in answers}
 
 
 def test_a_warning_that_keeps_coming_back_is_logged_once_a_minute_with_its_count(monkeypatch, caplog):
