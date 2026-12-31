@@ -15,6 +15,7 @@ TeamUp's DSH plugin starts **one `teamup-mcp` process for each live chat**, in t
 - The plugin launches `teamup-mcp --identity-source dsh`. In that mode identity comes only from `TEAMUP_DSH_SESSION`; a missing value fails the call instead of falling back to another source. `DSH_SESSION_ID` is not read in that mode, so two sources cannot disagree there.
 - Autodetection keeps reading `TEAMUP_DSH_SESSION` or `DSH_SESSION_ID` for existing setups. When both are set and differ, the call is refused with an error that names the conflict; neither wins silently. Today the pin wins silently, so this is a change for an existing setup that sets both.
 - In both modes a nonempty `TEAMUP_DSH_SESSION` consisting only of whitespace fails before any fallback or conflict check, even with a valid `DSH_SESSION_ID`. Return `invalid_request` with “DSH supplied no chat ID. Use the per-chat TeamUp entry from TeamUp's DSH plugin.” No session or approval is created.
+- An empty pin counts as unset. In autodetection without a pin, a nonempty `DSH_SESSION_ID` consisting only of whitespace gives the same missing-ID error.
 - Chat IDs are compared exactly, including case. Never trim a nonblank ID to select a different chat.
 - A chat ID inside tool arguments has no effect. No tool has a chat-ID parameter, and a `teamup_authorization` argument outside the [Antigravity per-call profile](mcp-client-v1.md#antigravity-per-call-identity-opt-in-prototype) stays `invalid_request`.
 - TeamUp never answers from the most recently active chat, and never infers a chat from an earlier call.
@@ -45,7 +46,9 @@ The route requires a working `tools.guard`. If it is missing or throws during in
 | Cancelled call | The plugin passes the cancellation on to the process. What TeamUp has already done stands. |
 | The chat closes or DSH ends | The plugin stops the process and everything it started. A process also ends by itself when its connection to the plugin closes. A process never serves another chat. |
 
-Closing a chat immediately removes its tools and prevents new calls. Cleanup runs asynchronously so other chats, timers and the DSH event loop can continue. Closing during startup, a transport error and disposal all share one cleanup operation for that process. DSH shutdown waits for every outstanding cleanup, including chats already closing. On Windows, wait asynchronously for tree termination before falling back to stopping the parent. Keep the two-second timeout for the tree helper. A timeout or a parent exit alone does not prove the descendants have stopped. Cleanup must cover descendants even if the launcher exits first. Report any cleanup failure once without exposing command arguments, tokens or paths.
+Closing a chat immediately removes its tools and prevents new calls. Cleanup runs asynchronously so other chats, timers and the DSH event loop can continue. Closing during startup, a transport error and disposal all share one cleanup operation for that process. Separate chats clean up concurrently. DSH shutdown waits for every outstanding cleanup, including chats already closing. Report any cleanup failure once without exposing command arguments, tokens or paths.
+
+On Windows, use a separate Job Object with kill-on-close for each process tree. Assign the launcher before it can start children and prevent breakaway. If containment fails, do not let the launcher run. Keep the job handle even if the launcher exits first. Terminate the job and wait asynchronously until it has no active processes before closing the handle. A parent exit or a timeout alone cannot establish this. A helper such as `taskkill /T` cannot find the tree after the parent exits. If used, keep its two-second timeout.
 
 The limits, and what they are based on:
 
@@ -196,5 +199,7 @@ A takeover between two chats was tried on `experimental` at `e928dbd9c1648c09c92
 
 - The controller arrives during normal startup. The bridge mounts without a waiting warning. If it stays absent for ten seconds, one warning appears. A later mount produces no second warning.
 - A chat closes while its launcher is starting. Another chat answers during cleanup. Quitting DSH waits for both process trees, including grandchildren of the closing launcher.
+- On Windows the launcher exits first. Closing the chat still stops the grandchild in its job. Two chats closing together clean up concurrently.
+- With an empty pin and a native ID of only spaces, autodetection refuses the call.
 - A shared pin contains three spaces and the native ID names a live chat. Both identity modes give the same missing-ID error and neither chat receives a call.
 - A current plugin with an old MCP binary exposes no per-chat tools. A wake-only plugin with a shared pinned entry still uses the pinned member.

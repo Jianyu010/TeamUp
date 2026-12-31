@@ -654,21 +654,26 @@ On macOS, the bundled CLI from Desktop `0.2.2-rc.5` installed bundle `0.1.1` in 
 
 ### DSH startup replies (#1051)
 
-For a new room mention, the Client sends `TeamUp-DSH-Startup: 1` on authenticated `POST /wake` and tracked `POST /wake/queue` with action `submit`. A bridge that requires a live agent and cannot yet consult the `agents` service may return HTTP 503 with response header `TeamUp-DSH-Startup: 1` and exactly `{"ok":false,"error":"dsh_starting"}`. It does this only for an otherwise valid request, **before** calling the controller or touching the queue. Only the bridge can set this response header. It never echoes a controller error as a startup reply. No new setting is needed.
+New room mentions, direct messages and room control notices use the following rules. On the [tracked queue](dsh-wake-queue.md), nothing changes. The Client sends no startup header on `POST /wake/queue`. While the registry is unavailable, the existing 404 maps to `busy` and the Client keeps waiting with its usual backoff. No startup deadline ends a tracked wake.
 
-Only that complete reply proves startup prevented this submission. The Client keeps the mention `waiting` in order and checks again every two seconds, at most five more times over ten seconds from the first such reply. This gives DSH one normal startup window. No check starts after the window. The normal response timeout still applies to a check already sent. A slow reply can leave time for fewer checks. Never catch up by sending several requests at once. A batch shares the limit and cannot restart it by falling back to individual sends. Waiting never blocks other sessions. Recheck the current binding, permission and message eligibility before each attempt. A change of authority stops the old attempt. Never send to a substitute chat.
+On plain authenticated `POST /wake` the Client sends `TeamUp-DSH-Startup: 1`. For an otherwise valid request with this header, a bridge that requires a live agent but cannot yet consult `agents` returns HTTP 503 with response header `TeamUp-DSH-Startup: 1` and exactly `{"ok":false,"error":"dsh_starting"}`. Only the bridge can set that response header, before calling the controller. It never converts a controller error into a startup reply. No new setting is needed.
 
-On exhaustion the Client records `failed` for this automatic wake and lets later mentions proceed. The startup failure does not mark the mention read. It remains available through `teamup_notifications` under the usual access rules. The sender or lead sees the original message and normal handling status, with no automatic room reply, completion or claim that a turn ran. No retry follows a lost or uncertain write. A Client restart does not turn an unresolved submission into a safe retry.
+Only this complete reply proves that startup prevented delivery. The first such reply opens one 60-second window per chat on the Client's monotonic clock. Keep eligible wakes for that chat in order. Later arrivals share the remaining time. Other chats continue independently. Retry the first eligible wake at 2, 6, 14, 29, 44 and 59 seconds from the first reply. A due check may start slightly late. Skip times that pass while a previous request is running. Never send parallel checks or catch up in a burst. A request in flight retains its normal timeout. Once the registry is available, resume ordinary delivery in order.
 
-A live registry with no matching agent still gives `404 not_found`. This never starts the startup timer. Plain delivery fails that wake and existing tracked delivery keeps its closed-chat behavior. A generic 503, malformed reply or missing response header gives no startup permission. Existing rules for [tracked queue outcomes](dsh-wake-queue.md) and plain errors still apply. Edits, observations, retractions, inspection and retries of uncertain work gain no new rights.
+Before each attempt recheck the binding, permission and eligibility, including direct message consent and whether a control notice is still current. Stop obsolete attempts. Never substitute another chat. After a Client restart, a surviving `waiting` wake known to be unsent may start a fresh window on a new marked reply. Never retry an unresolved or uncertain write. Edits, inspections, observations and retractions gain no new retry rights.
+
+If startup persists at 60 seconds, settle any outstanding check first. End the plain automatic wakes waiting for that chat at expiry together. Record `failed` for mentions and direct messages and mark control notices attempted. A later arrival can start a new window. Failure does not mark a message read. Normal access and privacy rules still apply. The sender or lead sees only the original information and handling status they may ordinarily see. No automatic reply, completion or claim that a turn ran is generated.
+
+A missing state file or refused connection before the bridge listens still fails plain delivery immediately. A generic 503, malformed reply or missing response header grants no startup retry. A live registry with no matching agent gives `404 not_found` and ends that plain wake immediately. Other errors follow their existing rules.
 
 An older plugin ignores the request header. A newer Client applies the old response rules unless it sees the complete startup reply. An older Client sends no header, so a newer plugin keeps the old refusal when it cannot verify a live agent. In either mixed pair a plain 404 can still miss an automatic wake.
 
 **Examples**
 
 - The registry is absent twice, then shows the requested chat. Only the third request prompts it, once.
-- The registry stays absent. Six startup replies end the attempt. The sender sees no generated reply and the recipient can still read the mention.
-- The chat is unknown or permission is withdrawn while waiting. No prompt reaches it or any other chat.
+- The registry appears during the wait but the chat is still closed. The plain wake ends on 404. No other chat receives it.
+- Ten plain mentions queue during one outage. Seven startup replies and one minute later, all ten have failed. A tracked mention still waits and can arrive once the registry returns.
+- Direct message consent is withdrawn or a room notice expires while waiting. The next check omits that item.
 - The controller accepted a prompt but the response was lost. The Client never resends it as a startup retry.
 
 ### One-shot Wake batches
