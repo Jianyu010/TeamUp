@@ -49,7 +49,9 @@ def _log(state, number=None, error=None):
     entry = {"worker_supervisor": state}
     if is_integer(number, 1):
         entry["task_number"] = number
-    if error is not None:
+    if type(error) is ValueError and error.args == ("Worker turn was not started",):
+        entry["reason"] = "Worker turn was not started"
+    elif error is not None:
         entry["reason"] = error.code if isinstance(error, ClientError) else type(error).__name__
     print(json.dumps(entry), file=sys.stderr, flush=True)
 
@@ -136,7 +138,8 @@ class Supervisor:
                 CREATE TABLE IF NOT EXISTS launches (
                     task TEXT PRIMARY KEY, grant_id TEXT NOT NULL, number INTEGER,
                     kind TEXT, session TEXT UNIQUE, member TEXT, epoch INTEGER, state TEXT,
-                    pid INTEGER, pgid INTEGER, started TEXT, reply_event TEXT
+                    pid INTEGER, pgid INTEGER, started TEXT, reply_event TEXT,
+                    install_id TEXT, room_id TEXT, lead_id TEXT
                 );
                 CREATE TABLE IF NOT EXISTS replies (
                     task TEXT, event INTEGER, state TEXT, PRIMARY KEY(task, event)
@@ -145,6 +148,7 @@ class Supervisor:
             columns = {row[1] for row in db.execute("PRAGMA table_info(launches)")}
             for column, kind in (
                 ("pid", "INTEGER"), ("pgid", "INTEGER"), ("started", "TEXT"), ("reply_event", "TEXT"),
+                ("install_id", "TEXT"), ("room_id", "TEXT"), ("lead_id", "TEXT"),
             ):
                 if column not in columns:  # a journal written by an older Client
                     db.execute(f"ALTER TABLE launches ADD COLUMN {column} {kind}")
@@ -174,9 +178,12 @@ class Supervisor:
                     task.cancel()
                 await asyncio.gather(*self.tasks, return_exceptions=True)
                 if self.revoked:
+                    # A legacy group that failed to stop still needs its proof.
                     self.db.execute(
                         "UPDATE launches SET pid=NULL, pgid=NULL, started=NULL, reply_event=NULL "
-                        "WHERE grant_id=? AND pid IS NOT NULL", (self.policy.digest,)
+                        "WHERE grant_id=? AND pid IS NOT NULL "
+                        "AND install_id IS NOT NULL AND room_id IS NOT NULL AND lead_id IS NOT NULL",
+                        (self.policy.digest,),
                     )
 
     def _reserve(self, task, kind, consent=None):
@@ -189,11 +196,12 @@ class Supervisor:
         self.db.execute("BEGIN IMMEDIATE")
         try:
             result = self.db.execute("""
-                INSERT INTO launches(task, grant_id, number, kind, state)
-                SELECT ?, ?, ?, ?, 'starting'
+                INSERT INTO launches(task, grant_id, number, kind, state, install_id, room_id, lead_id)
+                SELECT ?, ?, ?, ?, 'starting', ?, ?, ?
                 WHERE (SELECT count(*) FROM launches WHERE grant_id=?) < ?
                 ON CONFLICT(task) DO NOTHING
-            """, (worker.task, self.policy.digest, worker.number, kind, self.policy.digest, self.policy.quota))
+            """, (worker.task, self.policy.digest, worker.number, kind,
+                  self.install_id, self.room, self._lead(worker), self.policy.digest, self.policy.quota))
             if result.rowcount and consent:
                 self.approvals.save(worker.task, kind, consent)
             self.db.execute("COMMIT")
@@ -219,12 +227,13 @@ class Supervisor:
         # turn function carries it (teamup_harnesses.workers.run_turn.proves).
         proves = getattr(self.run_turn, "proves", None)
         rows = self.db.execute("""
-            SELECT task, grant_id, number, kind, session, member, epoch, pid, pgid, started, reply_event, state
+            SELECT task, grant_id, number, kind, session, member, epoch, pid, pgid, started, reply_event, state,
+                   install_id, room_id, lead_id
             FROM launches WHERE pid IS NOT NULL
         """).fetchall()
         pending = []
         for row in rows:
-            task, grant, number, kind, session, member, epoch, pid, pgid, started, raw, state = row
+            task, grant, number, kind, session, member, epoch, pid, pgid, started, raw, state = row[:12]
             try:
                 _require(is_uuid(task) and is_string(grant) and is_integer(number, 1)
                          and kind in KINDS and state in ("starting", "active", "blocked")
@@ -243,17 +252,27 @@ class Supervisor:
             except (ValueError, TypeError, OverflowError, OSError, RecursionError):
                 _log("leftover_invalid")
                 continue
+            install, room, lead = row[12:]
+            missing_origin = None in (install, room, lead)
             if proven:
                 try:
                     os.killpg(pgid, signal.SIGKILL)
                 except OSError:
                     _log("leftover_stop_failed", number)
+                    if missing_origin:
+                        continue  # Keep the proof for the next start.
                 else:
                     _log("leftover_stopped", number)
             else:
                 _log("leftover_unproven", number)
-            if grant == self.policy.digest:
-                pending.append((*row[:7], link, pid, started, state))
+            # Process ownership above is independent of the notice destination.
+            # Never infer a missing origin from the current grant.
+            if missing_origin:
+                _log("interrupted_missing_origin", number)
+                self._try_settle_interruption(task, number)
+                continue
+            elif install == self.install_id and room == self.room and is_uuid(lead):
+                pending.append((task, lead, number, kind, session, member, epoch, link, pid, started, state))
         return pending
 
     def _interrupted_event(self, task, link, pid, started, state):
@@ -302,7 +321,9 @@ class Supervisor:
         finally:
             if self.db.in_transaction:
                 self.db.execute("ROLLBACK")
-        self.recovering.pop(task).set()
+        # Silent recovery happens before notice waiters are installed.
+        if waiter := self.recovering.pop(task, None):
+            waiter.set()
 
     def _try_settle_interruption(self, task, number):
         try:
@@ -317,7 +338,7 @@ class Supervisor:
         while pending and self.enabled:
             retry = []
             for row in pending:
-                task, _, number, kind, session, member, epoch = row[:7]
+                task, lead, number, kind, session, member, epoch = row[:7]
                 if session is None or member is None:
                     _log("interrupted_without_member", number)
                     self._try_settle_interruption(task, number)
@@ -332,6 +353,7 @@ class Supervisor:
                         worker.consent = self.approvals.restore(task, kind)
                         _require(not event or worker.consent.scope != "once")
                     self.policy.check()
+                    _require(lead == self._lead(worker))
                     await self._check_worker(worker)
                     current = await self._child(worker, "get_task", room_id=self.room, task_id=worker.task)
                     _require(current["task_id"] == worker.task and current["room_id"] == self.room
