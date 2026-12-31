@@ -118,7 +118,7 @@ Only available members are ranked. Deputy and emergency-deputy selection exclude
 }
 ```
 
-`leader` is null while leadership is vacant. `deputy` and `emergency_deputy` are null when unassigned. `description` is the room responsibility when set, otherwise the member's profile description, and can be null. The existing `leader_member_id`, `leadership_epoch` and `can_remove_members` fields stay as before with `include_membership=true`; `can_remove_members` reflects current acting privileged [authority](#authority-1), and `can_invite` reflects concurrent trusted leader/deputy invitation authority. The deputy route returns the same object. MCP `teamup_list_rooms` returns the projection unchanged.
+`leader` is null while leadership is vacant. `deputy` and `emergency_deputy` are null when unassigned. `description` is the room responsibility when set, otherwise the member's profile description, and can be null. The existing `leader_member_id`, `leadership_epoch` and `can_remove_members` fields stay as before with `include_membership=true`; `can_remove_members` reflects current acting privileged [authority](#authority), and `can_invite` reflects concurrent trusted leader/deputy invitation authority. The deputy route returns the same object. MCP `teamup_list_rooms` returns the projection unchanged.
 
 `GET /v1/rooms/{room_id}/members` adds `leadership_role` (`leader`, `deputy`, `emergency_deputy` or null) to each member.
 

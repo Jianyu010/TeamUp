@@ -233,12 +233,227 @@ or permission. The supervisor never changes the owner's installation defaults.
   binding, a closed task, an expired grant or an unexpected native ID stops
   further handoff. The operator can inspect redacted transitions on stderr.
   Stopping the supervisor does not retire members or terminate shared hosts.
-- Each POSIX turn owns a process group. The adapter stops that group and
-  reaps its direct child on exit, cancellation, error or timeout. A child
-  that leaves the group, for example by starting a new session, can keep
-  running. It cannot keep the turn or Client shutdown waiting for stdout
+- Each POSIX turn owns a process group. A keeper process started with the
+  turn is the parent of the CLI. It stops that group and reaps the CLI on
+  exit, cancellation, error or timeout, and when the Client ends in any way.
+  A child that leaves the group, for example by starting a new session, can
+  keep running. It cannot keep the turn or Client shutdown waiting for stdout
   EOF. A successful CLI exit allows up to 500 ms to collect pending output.
   The adapter accepts only a complete, valid native result.
+
+### When the Client ends
+
+A Client that is killed must not leave a native process behind. In
+[#970](https://github.com/Jianyu010/TeamUp/issues/970) a killed Client left its
+worker CLI running with the owner's rights, and nothing could reach it.
+
+**The group ends with the Client.** When a Client process ends in any way,
+also when it is killed with `SIGKILL`, the process group of every turn it
+started ends within 2 seconds. Nothing has to be started again for that.
+
+- The keeper is the parent of the CLI and holds one end of a pipe whose other
+  end belongs to the Client. The system closes the Client's end when the Client
+  ends, whatever the reason. The keeper then stops the CLI's process group.
+- Only the Client holds its end of the pipe. No CLI, no other keeper and no
+  other child inherits it, so the pipe closes when the Client ends even while
+  several turns run. The keeper is a fresh program, not a copy of the running
+  Client.
+- The keeper runs in a session and process group of its own, outside the
+  Client's, so that a signal sent to the Client's whole group does not kill it.
+- The keeper also stops the group when the CLI itself ends, as the adapter
+  does today. It never reaps the CLI before the group has ended.
+- The keeper holds neither the CLI's stdin nor its stdout, and it ends with
+  the CLI's own status, so no turn waits for it.
+- A keeper that ends while its Client is alive ends the turn as failed. The
+  Client then stops the CLI's group itself, with the proof of the second check,
+  or finds that only the gate is running, which ends by itself (see the start
+  of a turn).
+
+**The start of a turn.** The CLI never runs before its identity is recorded, so
+there is no moment in which a CLI runs without a record, and nothing is ever
+stopped without proof.
+
+- The keeper starts a small gate program in the new process group. The gate
+  waits and has run nothing of the CLI yet.
+- The keeper reports the gate's process number, the number of its process group
+  and its start time to the Client.
+- The Client writes them to the journal with the reserved task. Only after that
+  write is complete does it say "go". The keeper only passes the Client's "go"
+  on; it never gives one itself.
+- The gate then becomes the CLI in the same process, so the number, the group
+  and the start time stay the same.
+- If "go" does not come, because the keeper or the Client ended or the journal
+  write failed, the gate ends by itself within 2 seconds and the CLI never runs.
+  It notices this by a pipe of its own, so nobody has to stop it.
+- The CLI inherits neither that pipe nor any other pipe of the keeper.
+
+**It stops only its own group.** A process number alone is not proof, because
+the system gives numbers out again.
+
+- The keeper is the parent of the CLI. While it has not reaped that child, the
+  system cannot give the child's number, and so not the number of its process
+  group, to another process. Stopping the group by that number is therefore
+  always the group of this turn.
+- A keeper that has no child of its own stops nothing.
+- On macOS a group whose only member is the ended, unreaped CLI answers "not
+  permitted" to a signal. That is not a failure: the group is already empty.
+
+**The second check, when a Client starts again.** Before it accepts a new
+launch, a Client looks for a turn that an earlier run of the same installation
+left behind and stops it. This is a second safety net; the first one is the
+keeper.
+
+- The journal records, with the reserved task, the gate's process number, the
+  number of its process group and its start time. They are the CLI's own,
+  because the gate becomes the CLI in the same process.
+- The check covers every entry of the profile's journal, also one from another
+  install, from an earlier policy and from a launch that never became active. A
+  Client starts on a profile only when no other Client of that profile is
+  running: the daemon holds an exclusive lock on the file `<socket>.lock`, taken
+  by `lock_endpoint` in `client/shared/src/teamup_client/_local.py`, for its
+  whole life, and the system releases that lock when the process ends, also
+  when it is killed. The check runs only while this Client holds that lock, so
+  a new Client never looks at a worker that another Client still supervises.
+- The Client stops such a group only if it can still prove that the group is
+  its own: the recorded process number must still lead the recorded group, and
+  its start time must equal the recorded start time. The start time is the
+  absolute time the system reports for the process, or its time since boot
+  together with the boot itself, as exact as the system gives it, so that it
+  cannot repeat after a reboot. Otherwise the Client stops nothing and leaves a
+  redacted line on stderr.
+- A turn that was interrupted is never run again, and it still counts against
+  the launch budget.
+
+**What the lead sees.** A turn that was interrupted by the end of its Client
+sends no reply. The next Client of the same installation that finds the
+interrupted turn in its journal tells the lead in the room, as the worker's
+member: `TeamUp · the worker for task #N was interrupted when its Client
+stopped. This answer will not come.` The task stays open for the lead. The
+message names the task and nothing else: no path, no process number, no error
+text.
+
+- *First turn, and the worker has its member:* the message goes out under the
+  key the result would have had, `worker-<task>`, and mentions the lead, like a
+  result.
+- *A later turn that was answering a mention:* the message goes out as the
+  answer to that mention, under `wake-<event>`. The worker can still answer
+  later mentions, so this says only that this answer will not come.
+- *No member yet,* for example during the identity probe: nobody can speak for
+  the worker. Only a redacted line on stderr shows it.
+
+**Delivery limit.** If the Client stops while sending an answer, the Server
+may already have it, or the local queue may still hold the request without
+a receipt. A `conflict` on the same key does not distinguish those cases.
+The supervisor writes `interrupted_conflict` to stderr, sends nothing else
+and settles the interruption locally. The lead may receive neither the answer
+nor the notice. An unresolved request can block later messages from that
+worker in the same room even across reconnects. A new task with a different
+worker member has its own queue.
+A running mark without a process can precede launch or follow delivery, so
+at startup the Client retires these marks one task at a time, writes one
+neutral `running_without_process` line to stderr per task and sends no notice.
+
+An unexpected error while processing a notice leaves a redacted line on
+stderr. The supervisor settles that task and continues with the others.
+If it cannot record settlement, that task stays blocked until the next
+Client start. Other tasks still proceed.
+
+If the send cannot reach the Server or its outcome
+is unknown, the Client keeps the notice pending, rechecks authority and
+retries the same message under the same key. Later answers for that task
+wait for settlement. Retrying the notice never restarts the worker.
+When the queue returns `command_blocked`, the Client cannot tell whether
+the block is temporary. The supervisor repeats the checks and retries the
+same notice under the same key. Only `command_blocked` counts toward the
+limit, and restarting the Client resets the count. On the fifth blocked
+attempt, the supervisor stops retrying and writes a redacted line to stderr.
+If the queue permanently refused the notice, later answers can go through.
+If the unsent notice is still queued, the queue refuses later answers with
+`command_pending` until the Client reconnects. On a successful reconnect
+the queue delivers the notice once, and new answers can go through.
+The Client does not replay the answers refused in the meantime.
+The message goes out only if the usual checks still allow it: the
+policy, the member and the open task. If they do not, the Client sends nothing
+and leaves a redacted line on stderr.
+
+**What isn't covered.**
+
+- A child that leaves the process group on purpose, for example by starting a
+  new session, stays outside this rule, as above.
+- A Client that is killed after the journal entry and before the CLI starts
+  leaves at most the gate program, which ends by itself within 2 seconds. The
+  next Client finds the entry and tells the lead.
+- A Client and its keeper that are killed at the same moment after "go" leave
+  the group running until a Client starts again, which then has a record to
+  check. The 2 seconds do not hold there.
+- If the CLI itself has also ended by then, its remaining children can no longer
+  be proved to belong to the turn, and they are left running. A redacted line on
+  stderr says so.
+- The lead learns nothing until a Client of the installation starts again.
+- Windows has no worker supervisor.
+
+**Older journals and Clients, and going back.**
+
+| Journal written by | Client running | What happens |
+| --- | --- | --- |
+| an older Client | an older Client | as today: no keeper and no second check |
+| an older Client | a new Client | nothing to stop, because no record exists; the keeper and the interruption message work |
+| a new Client | an older Client | the older Client ignores the new record and stops no process |
+| a new Client | a new Client | the full rule |
+
+An older Server is unaffected: the rule is local to the Client. Going back is
+a Client downgrade. Nothing is stored outside the journal, no setting switches
+the rule off, and no existing behavior changes.
+
+**Names for the code and the tests.** The journal's `launches` table gains three
+nullable columns, `pid`, `pgid` and `started`, written with the reserved task
+before "go". The keeper is a new module, `teamup_harnesses.keeper`, started by
+`teamup_harnesses.workers.run_turn` as `python -m teamup_harnesses.keeper`; the
+gate is the same module started with `--gate`. An older Client ignores the added
+columns, as the table above says.
+
+The nullable `launches.reply_event` links a mention to the recorded process
+number and start time. An interruption under an older Client may go
+unreported.
+
+| Journal on return | Recovery |
+| --- | --- |
+| Process and link match | Report the linked answer. Retire other running marks with a redacted diagnostic. A Client from before #970 can leave such marks without recording a new process. |
+| Another process replaced the linked one | Disregard the stale answer. Report the sole remaining running answer, if any. Never guess among multiple answers. |
+| Process without a link | Use a single running reply, or the initial turn of a starting worker with no running replies. Retire ambiguous marks with a redacted diagnostic. |
+| No process | Retire stale running marks per task as described under Delivery limit. |
+
+The Client skips malformed records individually and logs a redacted
+diagnostic. A failed signal is never reported as a successful stop.
+
+### Simple use cases
+
+Each line says what must be seen. The tests come from these.
+
+| Situation | What must be seen |
+| --- | --- |
+| A turn ends normally, with an error, by cancellation or by timeout | as today: the group is stopped, the CLI is reaped, and the turn does not wait for a writer that left the group |
+| The Client is killed with `SIGKILL` while a turn runs | the whole process group of the CLI ends within 2 seconds, without starting the Client again |
+| The same, and the CLI has already ended while a child stays in its group | that child ends within 2 seconds as well |
+| The Client starts again after such a kill | no process of the old turn is left; the interrupted turn is not run again; the lead finds the interruption message in the room; the launch still counts against the budget |
+| A new Client finds a journal entry whose process number now belongs to another process | nothing is stopped; a redacted line is on stderr |
+| Several turns run at once and the Client is killed | every group ends within 2 seconds; no other turn's pipe keeps a keeper waiting |
+| A signal goes to the Client's whole process group | the keeper survives; the CLI's group ends within 2 seconds |
+| The gate becomes the CLI | the process number, the process group and the start time are the same before and after; the CLI holds only its stdin, stdout and stderr |
+| The keeper is killed before the record | the gate ends by itself within 2 seconds; the CLI never runs; nothing else is stopped; the turn is not run again by itself |
+| The Client is killed before the record | the gate ends by itself within 2 seconds; the CLI never runs; nothing else is stopped; the turn is not run again by itself |
+| The journal write fails | no "go" is given; the gate ends by itself within 2 seconds; the CLI never runs; nothing else is stopped; a redacted line is on stderr |
+| The keeper is killed after the record | the turn ends as failed; the Client stops the CLI's group with the recorded proof, or the gate ends by itself if "go" had not been given |
+| A journal entry from an earlier policy, or from a launch that never became active | the same proof is required; nothing is stopped without it |
+| First turn interrupted, and the worker has its member | the lead finds a message under `worker-<task>` that mentions the lead |
+| A later turn interrupted while it answered a mention | the lead finds the answer's place taken under `wake-<event>`; later mentions can still be answered |
+| A turn interrupted before the worker has a member | nothing is sent; a redacted line is on stderr |
+| The Client was killed after the answer was sent | nothing more is sent, and that is not an error |
+| The Server cannot be reached when the message should go out | the Client tries again later |
+| A new journal read by an older Client | the older Client ignores the new record; nothing is stopped |
+| A child that left the group on purpose | it keeps running, as today |
+| An older journal | nothing is stopped; everything else works as before |
+| The same situations on Linux | the same answers and the same 2 seconds |
 
 Use a trusted, dedicated workspace and OS account. Native tools run with the
 local user's rights and their own permission settings. A separate HOME is

@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import secrets
+import signal
 import sqlite3
 import sys
 import time
@@ -12,9 +13,9 @@ from dataclasses import dataclass
 
 from ._config import owner_key
 from ._local import LocalError, private_file
-from ._protocol import is_integer, is_secret
+from ._protocol import is_integer, is_secret, is_string, is_uuid
 from ._worker_approval import Approvals, Consent
-from ._worker_policy import Policy, membership, remote_memberships
+from ._worker_policy import KINDS, Policy, membership, remote_memberships
 from ._worker_sharing import Sharing
 from .ipc import ClientError, call, require_worker_account
 
@@ -23,7 +24,7 @@ _FAILURES = (ClientError, LocalError, OSError, ValueError, KeyError, TypeError, 
 
 def _log(state, number=None, error=None):
     entry = {"worker_supervisor": state}
-    if number is not None:
+    if is_integer(number, 1):
         entry["task_number"] = number
     if error is not None:
         entry["reason"] = error.code if isinstance(error, ClientError) else type(error).__name__
@@ -75,7 +76,9 @@ class Supervisor:
         self.owned = set()
         self.tasks = set()
         self.locks = {}
+        self.recovering = {}
         self.enabled = False
+        self.revoked = False
         self.approvals = None
         self.sharing = None
 
@@ -99,21 +102,37 @@ class Supervisor:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS launches (
                     task TEXT PRIMARY KEY, grant_id TEXT NOT NULL, number INTEGER,
-                    kind TEXT, session TEXT UNIQUE, member TEXT, epoch INTEGER, state TEXT
+                    kind TEXT, session TEXT UNIQUE, member TEXT, epoch INTEGER, state TEXT,
+                    pid INTEGER, pgid INTEGER, started TEXT, reply_event TEXT
                 );
                 CREATE TABLE IF NOT EXISTS replies (
                     task TEXT, event INTEGER, state TEXT, PRIMARY KEY(task, event)
                 );
             """)
+            columns = {row[1] for row in db.execute("PRAGMA table_info(launches)")}
+            for column, kind in (
+                ("pid", "INTEGER"), ("pgid", "INTEGER"), ("started", "TEXT"), ("reply_event", "TEXT"),
+            ):
+                if column not in columns:  # a journal written by an older Client
+                    db.execute(f"ALTER TABLE launches ADD COLUMN {column} {kind}")
             self.wake_allowed = wake_allowed
             if self.policy.ask or self.policy.on_join:
                 self.approvals = Approvals(self.policy, db)
                 if self.policy.on_join:
                     self.sharing = Sharing(self.approvals, self._publish)
                 stack.enter_context(self.approvals.published(self.socket))
+            # The second check, before this Client accepts any launch. It runs only
+            # while this Client holds the lock next to its socket.
+            interrupted = self._stop_leftovers()
+            # A queued answer must not overwrite an interrupted turn while its
+            # notice is waiting for the Server. Unrelated tasks stay independent.
+            self.recovering = {row[0]: asyncio.Event() for row in interrupted}
+            self._retire_unlinked_marks()
             self.enabled = True
             self._schedule(self._monitor_policy())
             self._schedule(self._watch())
+            if interrupted:
+                self._schedule(self._tell_lead(interrupted))
             try:
                 yield
             finally:
@@ -121,6 +140,11 @@ class Supervisor:
                 for task in self.tasks:
                     task.cancel()
                 await asyncio.gather(*self.tasks, return_exceptions=True)
+                if self.revoked:
+                    self.db.execute(
+                        "UPDATE launches SET pid=NULL, pgid=NULL, started=NULL, reply_event=NULL "
+                        "WHERE grant_id=? AND pid IS NOT NULL", (self.policy.digest,)
+                    )
 
     def _reserve(self, task, kind, consent=None):
         self.policy.check()
@@ -151,13 +175,199 @@ class Supervisor:
         _log("duplicate_or_quota", worker.number)
         return False
 
+    def _clear_record(self, task):
+        self.db.execute(
+            "UPDATE launches SET pid=NULL, pgid=NULL, started=NULL, reply_event=NULL WHERE task=?", (task,)
+        )
+
+    def _stop_leftovers(self):
+        """Stop a worker left over from before, when it can still be proved its own."""
+        # The proof lives in the harness, which this package may not import; the
+        # turn function carries it (teamup_harnesses.workers.run_turn.proves).
+        proves = getattr(self.run_turn, "proves", None)
+        rows = self.db.execute("""
+            SELECT task, grant_id, number, kind, session, member, epoch, pid, pgid, started, reply_event, state
+            FROM launches WHERE pid IS NOT NULL
+        """).fetchall()
+        pending = []
+        for row in rows:
+            task, grant, number, kind, session, member, epoch, pid, pgid, started, raw, state = row
+            try:
+                _require(is_uuid(task) and is_string(grant) and is_integer(number, 1)
+                         and kind in KINDS and state in ("starting", "active", "blocked")
+                         and (session is None or is_string(session))
+                         and (member is None or (is_uuid(member) and is_integer(epoch, 1)))
+                         and is_integer(pid, 2, 2**31 - 1) and pid == pgid and type(pgid) is int
+                         and is_string(started) and started != "None")
+                link = None
+                # The first draft stored just an integer. It cannot prove
+                # process ownership, so apply the legacy uniqueness rule.
+                if raw is not None and not is_integer(raw, 1):
+                    link = json.loads(raw)
+                    _require(isinstance(link, list) and len(link) == 3 and is_integer(link[0], 1)
+                             and is_integer(link[1], 2, 2**31 - 1) and is_string(link[2]))
+                proven = proves is not None and proves(pid, pgid, started)
+            except (ValueError, TypeError, OverflowError, OSError, RecursionError):
+                _log("leftover_invalid")
+                continue
+            if proven:
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except OSError:
+                    _log("leftover_stop_failed", number)
+                else:
+                    _log("leftover_stopped", number)
+            else:
+                _log("leftover_unproven", number)
+            if grant == self.policy.digest:
+                pending.append((*row[:7], link, pid, started, state))
+        return pending
+
+    def _interrupted_event(self, task, link, pid, started, state):
+        running = [event for (event,) in self.db.execute(
+            "SELECT event FROM replies WHERE task=? AND state='running'", (task,)
+        )]
+        if link is not None:
+            event, owner_pid, owner_start = link
+            if (owner_pid, owner_start) == (pid, started):
+                _require(event in running)
+                if len(running) > 1:
+                    _log("interrupted_unlinked_reply")
+                return event
+            # A downgraded Client replaced the process fields but left the
+            # old link intact. Its previous event cannot belong to this PID.
+            running = [item for item in running if item != event]
+        if not running:
+            _require(state == "starting" and link is None)
+            return None
+        # Legacy process records are usable only with a unique match.
+        _require(len(running) == 1 and is_integer(running[0], 1))
+        return running[0]
+
+    def _retire_unlinked_marks(self):
+        # A turn can have this shape before launch or after delivery.
+        rows = self.db.execute("""
+            SELECT task, number FROM launches WHERE pid IS NULL AND task IN
+            (SELECT task FROM replies WHERE state='running')
+        """).fetchall()
+        for task, number in rows:
+            try:
+                self.db.execute("UPDATE replies SET state='blocked' WHERE task=? AND state='running'", (task,))
+            except sqlite3.Error as exc:
+                self.recovering[task] = asyncio.Event()
+                _log("interrupted_settlement_failed", number, exc)
+            else:
+                _log("running_without_process", number)
+
+    def _settle_interruption(self, task):
+        # Keep the process record for per-task recovery if either write fails.
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            self._clear_record(task)
+            self.db.execute("UPDATE replies SET state='blocked' WHERE task=? AND state='running'", (task,))
+            self.db.execute("COMMIT")
+        finally:
+            if self.db.in_transaction:
+                self.db.execute("ROLLBACK")
+        self.recovering.pop(task).set()
+
+    def _try_settle_interruption(self, task, number):
+        try:
+            self._settle_interruption(task)
+        except Exception as exc:  # noqa: BLE001 - isolate journal failures by task
+            # Leave the recovery event unset until restart. Other tasks can proceed.
+            _log("interrupted_settlement_failed", number, exc)
+
+    async def _tell_lead(self, rows):
+        """Tell the lead about each interrupted turn of this installation."""
+        blocked = {}
+        pending = rows
+        while pending and self.enabled:
+            retry = []
+            for row in pending:
+                task, _, number, kind, session, member, epoch = row[:7]
+                if session is None or member is None:
+                    _log("interrupted_without_member", number)
+                    self._try_settle_interruption(task, number)
+                    continue
+                sending = False
+                try:
+                    worker = Worker(task, number, kind, session, member, epoch)
+                    event = self._interrupted_event(task, *row[7:])
+                    key = f"wake-{event}" if event else f"worker-{task}"
+                    # Revalidate the original requester on every attempt.
+                    if self.approvals:
+                        worker.consent = self.approvals.restore(task, kind)
+                        _require(not event or worker.consent.scope != "once")
+                    self.policy.check()
+                    await self._check_worker(worker)
+                    current = await self._child(worker, "get_task", room_id=self.room, task_id=worker.task)
+                    _require(current["task_id"] == worker.task and current["room_id"] == self.room
+                             and current["title"].startswith(self._prefix(worker.kind))
+                             and current["status"] == "open"
+                             and current["creator_member_id"] == self._lead(worker)
+                             and worker.member in current["participant_member_ids"])
+                    sending = True
+                    await self._child(
+                        worker, "send_message", room_id=self.room, client_message_id=key,
+                        text=(f"TeamUp · the worker for task #{number} was interrupted "
+                              "when its Client stopped. This answer will not come."),
+                        mention_member_id=self._lead(worker),
+                        **({"wake_event_id": event} if event else {}),
+                    )
+                except ClientError as exc:
+                    if sending and exc.code == "conflict":
+                        # A local key collision cannot establish delivery.
+                        _log("interrupted_conflict", number, exc)
+                    elif sending and exc.code == "command_result_unavailable":
+                        # The queue has the receipt even though it cannot return the message.
+                        _log("interrupted_told", number, exc)
+                    elif sending and exc.code == "command_blocked":
+                        # The queue cannot distinguish a failed read from a permanent block.
+                        blocked[task] = blocked.get(task, 0) + 1
+                        if blocked[task] < 5:
+                            retry.append(row)
+                            continue
+                        _log("interrupted_not_sent", number, exc)
+                    elif exc.code == "unavailable" or (sending and exc.code in {
+                        "not_sent", "outcome_unknown",
+                        "command_not_sent", "command_outcome_unknown", "command_pending",
+                    }):
+                        # The durable room queue reports command_* errors.
+                        # Revalidate and retry only this notice with its original
+                        # key so later replies cannot overtake an unresolved send.
+                        _log("interrupted_retry", number, exc)
+                        retry.append(row)
+                        continue
+                    else:
+                        _log("interrupted_not_sent", number, exc)
+                except _FAILURES as exc:
+                    _log("interrupted_not_sent", number, exc)
+                except Exception as exc:  # noqa: BLE001 - one faulty notice must not stop the batch
+                    _log("interrupted_error", number, exc)
+                else:
+                    _log("interrupted_told", number)
+                self._try_settle_interruption(task, number)
+            pending = retry
+            if pending:
+                await asyncio.sleep(30)
+
     async def _restore(self):
         rows = self.db.execute("""
-            SELECT task, number, kind, session, member, epoch FROM launches
+            SELECT task, number, kind, session, member, epoch, pid FROM launches
             WHERE grant_id=? AND state='active'
         """, (self.policy.digest,)).fetchall()
+        # Snapshot with the rows. A notice may settle while we await a
+        # different worker's authority check below.
+        recovering = set(self.recovering)
         for row in rows:
-            worker = Worker(*row)
+            worker = Worker(*row[:6])
+            if row[6] is not None and worker.task not in recovering:
+                continue  # rejected process record
+            if not (is_integer(worker.number, 1) and is_uuid(worker.task) and is_string(worker.session)
+                    and is_uuid(worker.member) and is_integer(worker.epoch, 1) and worker.kind in self.policy.harnesses):
+                _log("restore_refused")
+                continue
             if worker.session in self.active:
                 continue
             self.owned.add(worker.session)
@@ -165,7 +375,7 @@ class Supervisor:
                 if self.approvals:
                     worker.consent = self.approvals.restore(worker.task, worker.kind)
                 await self._check_worker(worker)
-            except (ValueError, ClientError) as exc:
+            except _FAILURES as exc:
                 if isinstance(exc, ClientError) and exc.code == "unavailable":
                     raise
                 _log("restore_refused", worker.number, exc)
@@ -184,6 +394,10 @@ class Supervisor:
                 self.policy.check()
             except (OSError, ValueError, LocalError) as exc:
                 self.enabled = False
+                # The policy ended the turn, not the Client: each cancelled turn
+                # clears its record once its group is stopped, so that no
+                # interruption is reported at the next start.
+                self.revoked = True
                 for task in self.tasks - {asyncio.current_task()}:
                     task.cancel()
                 if self.sharing:
@@ -394,12 +608,21 @@ class Supervisor:
         task = await self._controller("get_task", room_id=self.room, task_id=worker.task)
         _require(task["task_id"] == worker.task and self._candidate(task, self._lead(worker)) == worker.kind)
 
-    async def _native(self, worker, prompt):
+    async def _native(self, worker, prompt, event=None):
         self.policy.check()
         adapter = self.policy.harnesses[worker.kind]
+
+        def record(pid, pgid, started):
+            link = json.dumps([event, pid, started]) if event is not None else None
+            self.db.execute(
+                "UPDATE launches SET pid=?, pgid=?, started=?, reply_event=? WHERE task=?",
+                (pid, pgid, started, link, worker.task),
+            )
+            return True
+
         turn = asyncio.create_task(self.run_turn(
             worker.kind, adapter.executable, adapter.home, self.policy.workspace,
-            prompt, worker.session,
+            prompt, worker.session, record=record,
         ))
         try:
             if self.policy.remote or worker.consent:
@@ -488,9 +711,15 @@ class Supervisor:
         except _FAILURES as exc:
             if self.active.get(worker.session) is worker:
                 self.active.pop(worker.session)
+            self._clear_record(worker.task)
             self.db.execute("UPDATE launches SET state='blocked' WHERE task=?", (worker.task,))
             _log("blocked", worker.number, exc)
             return
+        except asyncio.CancelledError:
+            # The turn task has ended by now, so its group is stopped.
+            if self.revoked:
+                self._clear_record(worker.task)
+            raise
         self.db.execute("UPDATE launches SET state='active' WHERE task=?", (worker.task,))
         _log("active", worker.number)
 
@@ -530,7 +759,10 @@ class Supervisor:
     async def _reply(self, worker, event):
         async with self.locks.setdefault(worker.task, asyncio.Lock()):
             try:
+                if recovery := self.recovering.get(worker.task):
+                    await recovery.wait()
                 _require(self.active.get(worker.session) is worker and self._permitted(worker))
+                _require(not worker.consent or worker.consent.scope != "once")
                 self.db.execute("UPDATE replies SET state='running' WHERE task=? AND event=?",
                                 (worker.task, event))
                 await self._turn(worker, event)
@@ -538,6 +770,11 @@ class Supervisor:
             except _FAILURES as exc:
                 _log("reply_blocked", worker.number, exc)
                 state = "blocked"
+                self._clear_record(worker.task)
+            except asyncio.CancelledError:
+                if self.revoked:
+                    self._clear_record(worker.task)
+                raise
             self.db.execute("UPDATE replies SET state=? WHERE task=? AND event=?",
                             (state, worker.task, event))
 
@@ -575,7 +812,7 @@ class Supervisor:
             + json.dumps({"task": task["title"], "goal": task["description"], "follow_up": request},
                          ensure_ascii=False)
         )
-        answer = await self._native(worker, prompt)
+        answer = await self._native(worker, prompt, event)
         await self._current(worker)
         key = f"wake-{event}" if event else f"worker-{worker.task}"
         receipt = await self._child(
@@ -584,3 +821,4 @@ class Supervisor:
             **({"wake_event_id": event} if event else {}),
         )
         _require(receipt["sender_member_id"] == worker.member and receipt["client_message_id"] == key)
+        self._clear_record(worker.task)

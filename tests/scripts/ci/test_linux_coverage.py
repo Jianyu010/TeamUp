@@ -15,6 +15,9 @@ from scripts.ci import gate, linux_coverage, unrun_tests
 
 ROOT = Path(__file__).resolve().parents[3]
 UNIT = ("linux-ut-server", "linux-ut-client", "linux-ut")
+# Minutes each unit job may take. The server job has more because its suite is the longest;
+# the other two keep the ordinary limit (docs/ci/README.md, "split it rather than raise the limit").
+UNIT_LIMITS = {"linux-ut-server": 20, "linux-ut-client": 15, "linux-ut": 15}
 # Where the unit tests are; the macOS and native Windows directories have their own rules.
 UNIT_TREES = ("tests/server/", "tests/client/shared/", "tests/client/windows-wsl/", "tests/scripts/")
 
@@ -65,7 +68,9 @@ def test_the_coverage_job_waits_for_every_job_that_measures_coverage():
         assert f"COVERAGE_FILE: results/{name}.coverage\n" in job
         assert f"name: coverage-{name}\n          path: results/{name}.coverage\n" in job
         assert "--cov --cov-report= --cov-fail-under=0\n" in job
-        assert "\n    timeout-minutes: 15\n" in job
+        # Each job has exactly its own limit: no job inherits the server's longer one.
+        limits = re.findall(r"\n    timeout-minutes: (\d+)\n", job)
+        assert limits == [str(UNIT_LIMITS[name])], (name, limits)
     (needs,) = re.findall(r"\n    needs: \[(.+)\]\n", jobs["linux-coverage"])
     assert set(needs.split(", ")) == measuring
 

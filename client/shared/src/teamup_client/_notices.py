@@ -132,6 +132,19 @@ class DispatchSlot(NamedTuple):
     # Confirmed manifests this batch has replaced, oldest first.
     earlier: tuple[BatchManifest, ...] = ()
 
+    def possible_mentions(self) -> tuple[int, ...]:
+        """An empty result means the interrupted input cannot be bounded."""
+        if self.kind == "mention":
+            return (self.event_id,)
+        if self.kind != "mention-batch":
+            return ()
+        manifests = [*self.earlier, self.confirmed]
+        if self.candidate_writing:
+            manifests.append(self.candidate)
+        if self.confirmed is None and not (self.candidate_writing and self.candidate):
+            return ()
+        return tuple(sorted({event for item in manifests if item for event in item[0]}))
+
     @property
     def marker(self) -> str:
         profile = hashlib.sha256(self.scope.encode()).hexdigest()[:32]
@@ -327,6 +340,19 @@ class NoticeStore:
                     address TEXT NOT NULL,
                     PRIMARY KEY (harness_instance_id, session_key)
                 ) WITHOUT ROWID
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS codex_release_settings (
+                    owner TEXT PRIMARY KEY, enabled INTEGER NOT NULL CHECK(enabled IN (0,1))
+                ) WITHOUT ROWID
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS codex_owner_releases (
+                    id INTEGER PRIMARY KEY, created REAL NOT NULL, owner TEXT NOT NULL,
+                    binding_scope TEXT NOT NULL, binding_epoch INTEGER NOT NULL,
+                    attempt INTEGER NOT NULL, revision INTEGER NOT NULL,
+                    event_ids TEXT NOT NULL, outcome TEXT NOT NULL
+                )
             """)
             db.execute("""
                 CREATE TABLE IF NOT EXISTS console_wake_settings (
@@ -1275,6 +1301,16 @@ class NoticeStore:
             for row in rows
         ]
 
+    def earlier_chat_blocked(self, scope, epoch, current_key):
+        return self._db.execute(
+            """SELECT 1 FROM codex_dispatch_slots
+               WHERE binding_scope = ? AND binding_epoch < ? AND thread_id != ?
+                 AND typeof(thread_id) = 'text' AND kind IN ('mention', 'mention-batch')
+                 AND phase NOT IN ('submitted', 'failed', 'waiting')
+                 AND unresolved_since IS NOT NULL LIMIT 1""",
+            (scope, epoch, current_key),
+        ).fetchone() is not None
+
     def dispatch_slot(self, thread_id) -> DispatchSlot | None:
         row = self._db.execute(
             """SELECT binding_scope, binding_epoch, kind, event_id, phase, submission_id,
@@ -1967,6 +2003,47 @@ class NoticeStore:
         )
         fields = ("harness_instance_id", "session_key", "member_token", "state", "harness")
         return [dict(zip(fields, row, strict=True)) for row in cursor]
+
+    def codex_owner_release(self, owner: str, enabled: bool | None = None) -> bool:
+        if enabled is not None:
+            with self._db:
+                self._db.execute(
+                    "INSERT INTO codex_release_settings VALUES (?, ?) "
+                    "ON CONFLICT(owner) DO UPDATE SET enabled = excluded.enabled",
+                    (owner, enabled),
+                )
+        row = self._db.execute(
+            "SELECT enabled FROM codex_release_settings WHERE owner = ?", (owner,)
+        ).fetchone()
+        return bool(row and row[0])
+
+    def begin_owner_release(self, owner, slot, now):
+        with self._db:
+            return self._db.execute(
+                """INSERT INTO codex_owner_releases
+                   (created, owner, binding_scope, binding_epoch, attempt, revision, event_ids, outcome)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, 'incomplete')""",
+                (now, owner, slot.scope, slot.epoch, slot.attempt, slot.batch_revision,
+                 json.dumps(slot.possible_mentions())),
+            ).lastrowid
+
+    def commit_owner_release(self, key, slot, record):
+        """Commit audit and retryable cleanup together. No Server call in this transaction."""
+        with self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            if self.dispatch_slot(key) != slot or not slot.possible_mentions() or not all(
+                self.mention_handled(slot.scope, event) for event in slot.possible_mentions()
+            ):
+                return False
+            if not self._db.execute(
+                "UPDATE codex_owner_releases SET outcome = 'released' WHERE id = ? AND outcome = 'incomplete'",
+                (record,),
+            ).rowcount:
+                return False
+            self._db.execute(
+                "UPDATE codex_dispatch_slots SET phase = 'submitted' WHERE thread_id = ?", (key,)
+            )
+            return True
 
     def console_wake_enabled(self) -> bool:
         row = self._db.execute(

@@ -1640,6 +1640,28 @@ class Handler(BaseHTTPRequestHandler):
             self._action_body(required=False)
             return self._reader.admin_session()
 
+        if path == "/api/codex-owner-release":
+            body = self._action_body(required=True)
+            if query or set(body) != {"enabled"} or type(body["enabled"]) is not bool:
+                raise ValueError
+            return self._reader.codex_owner_release(body["enabled"])
+
+        if path in {"/api/sessions/release-review", "/api/sessions/release-chat"}:
+            params = self._params(query)
+            if (set(params) != {"session", "expected_member"}
+                    or not self._hex_id(params["session"], 64) or not is_uuid(params["expected_member"])):
+                raise ValueError
+            body = self._action_body(required=True)
+            if path.endswith("/release-review"):
+                if body:
+                    raise ValueError
+                return self._reader.codex_release(params["session"], params["expected_member"])
+            if (set(body) != {"token", "no_turn_running", "responsibility"}
+                    or not self._hex_id(body["token"], 64)
+                    or body["no_turn_running"] is not True or type(body["responsibility"]) is not bool):
+                raise ValueError
+            return self._reader.codex_release(params["session"], params["expected_member"], body)
+
         if path == "/api/wake-settings":
             body = self._action_body(required=True)
             if query or set(body) != {"enabled"} or type(body["enabled"]) is not bool:
@@ -2161,6 +2183,7 @@ class Handler(BaseHTTPRequestHandler):
                     "not_found": 404,
                     "board_ack_required": 409,
                     "conflict": 409,
+                    "blocked": 409,
                     "member_retired": 409,
                     "membership_changed": 409,
                     "member_identity_changed": 409,
@@ -2189,6 +2212,8 @@ class Handler(BaseHTTPRequestHandler):
         params = self._params(query)
         if path == "/api/access" and not params:
             return self._reader.access(private=self._loopback_host is not None)
+        if path == "/api/codex-owner-release" and not params:
+            return self._reader.codex_owner_release()
         if path == "/api/wake-settings" and not params:
             return self._reader.wake_settings()
         if path == "/api/workspace" and not params:
