@@ -8,8 +8,9 @@
 //   child        start a process of its own           stubborn  ignore SIGTERM and a closed stdin
 // Everything that happens is appended to <directory>/events.jsonl.
 //
-// The arguments of a call choose its answer: `after` milliseconds, `never`, or `exit` to end the
-// process while the call is running. `tag` marks the call in events.jsonl.
+// The arguments of a call choose its answer: `after` milliseconds, `never`, `exit` to end the
+// process while the call is running, or `hangup` to close its output and live on. `tag` marks the
+// call in events.jsonl.
 
 import { spawn } from 'node:child_process';
 import { appendFileSync, closeSync, existsSync, openSync, readFileSync } from 'node:fs';
@@ -79,6 +80,7 @@ function answer({ id, method, params }) {
       tags.set(id, args.tag ?? null);
       record('call', { tool: name, tag: args.tag ?? null });
       if (args.exit) return process.exit(9);
+      if (args.hangup) return closeSync(1);
       if (args.never) return undefined;
       return setTimeout(() => {
         record('answered', { tag: args.tag ?? null });
