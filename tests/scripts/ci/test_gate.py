@@ -21,8 +21,11 @@ from scripts.ci.gate import (
     AUTO_PENDING,
     AUTO_SUCCESS,
     BASE_CHANGED,
+    BRANCH_OVERRIDE_SUCCESS,
+    BRANCH_SUCCESS,
     CALL_RETRIES,
     CHANGED,
+    FORK_SUCCESS,
     HOLD,
     LABEL,
     NO_REVIEW,
@@ -2324,3 +2327,51 @@ def test_the_right_total_over_several_green_pages_still_passes_the_gate() -> Non
     ready.review_list, ready.review_run_list = [], []
     assert guard(ready, _ready_event(), REQUIRED, "run") is False
     assert ready.posted == [(SHA, "success", OVERRIDE_SUCCESS)] and ready.removed == 0
+
+
+# --- #1019: after a base change every kind of green goes back to pending ------------------------------
+
+EVERY_GREEN = [
+    AUTO_SUCCESS,
+    FORK_SUCCESS,
+    BRANCH_SUCCESS,
+    OVERRIDE_SUCCESS,
+    BRANCH_OVERRIDE_SUCCESS,
+]
+
+
+def _green_id(description: str) -> str:
+    return description.split(" (")[0].split(";")[0][:40]
+
+
+@pytest.mark.parametrize("green", EVERY_GREEN, ids=_green_id)
+def test_a_base_change_takes_every_kind_of_green_back_to_pending(green: str) -> None:
+    """The other four kinds already go back; the maintainer's override must too, so that
+    nothing stays green that was not tested against the new base."""
+    gh = FakeGitHub()
+    gh.gates[SHA] = green
+    event = _event("edited", changes={"base": {"ref": {"from": "main"}}})
+    assert guard(gh, event, REQUIRED, "run") is False
+    assert gh.posted == [(SHA, "pending", "automatic route: " + BASE_CHANGED)]
+
+
+@pytest.mark.parametrize("labeled", [False, True], ids=["label-gone", "label-kept"])
+def test_the_sweep_judges_an_overridden_green_again_only_once_the_label_is_gone(
+    labeled: bool,
+) -> None:
+    """A green by override whose base changed behind the gate: the sweep judges it again when
+    the ready label is gone, and leaves it alone while the label is there."""
+    gh = FakeGitHub()
+    gh.gates[SHA] = OVERRIDE_SUCCESS
+    if labeled:
+        gh.pr["labels"] = [{"name": LABEL}]
+    sweep(gh, REQUIRED, "run")
+    if labeled:
+        assert gh.posted == [], (
+            "the sweep judged a pull request that still has the label"
+        )
+    else:
+        assert gh.posted, "the sweep left the overridden green alone"
+        assert gh.posted[-1][2] != OVERRIDE_SUCCESS or gh.posted[-1][1] != "success", (
+            "the override stood"
+        )

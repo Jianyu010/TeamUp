@@ -157,7 +157,10 @@ class Health:
 
         if in_flight and self._running_at is not None:
             started = self._running_at
-            if now - started >= STUCK_SECONDS and (commit_at is None or commit_at <= started):
+            # The contract: `stuck` "after 30 seconds, if no write was committed in that time
+            # either". A commit starts the 30 seconds again, it doesn't end them.
+            quiet_since = started if commit_at is None else max(started, commit_at)
+            if now - quiet_since >= STUCK_SECONDS:
                 return ("stuck", "probe without result")
             if now - started >= SLOW_SECONDS:
                 slow = slow or "probe without result"
