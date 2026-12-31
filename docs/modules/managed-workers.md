@@ -476,8 +476,10 @@ The turn itself never runs again.
 with the lead and the time, clears the process record and, for a first turn,
 marks the worker `active`. Nothing is sent before that write. From then on the
 turn is finished: no interruption notice goes out for it. If the write fails,
-nothing is sent, and this worker stays blocked until the next Client start,
-which treats the turn as interrupted. Other workers continue.
+for example because the disk is full, the Client keeps the answer in memory and
+repeats the write every 30 seconds while it runs. Later mentions for this worker
+wait. Only if the Client ends before the write succeeds does the turn count as
+interrupted.
 
 **Send.** Before every attempt the Client checks the policy and any required
 consent, the bindings, the worker's and the lead's membership and the open
@@ -540,6 +542,7 @@ Server still checks the member.
 | The Server is away, or the Board changes, just as the turn ends | The lead gets the answer once. The turn ran once. |
 | Two restarts during an outage | One answer after the Server returns. A later mention waits and is then answered. |
 | The Client is killed before the answer is saved | The interruption notice as today, and no answer. |
+| The journal cannot be written when the turn ends, and can be again later | Nothing is sent before the write succeeds. Then the lead gets the answer once and no interruption notice. A later mention waits and is then answered. |
 | Before the next attempt the permission is withdrawn, the task is closed or the lead leaves | Nothing is sent. The text is gone from both files and stderr has one line. |
 | The Server refuses for good, the queue cannot repeat the send, or seven days have passed | The lead gets the message above once, also across a restart. The text is gone from both files. The next mention is answered. |
 | The Client starts once without `--worker-policy` | Nothing is sent. A younger answer is kept and delivered once at the next start with the option. An answer older than seven days is deleted. |
