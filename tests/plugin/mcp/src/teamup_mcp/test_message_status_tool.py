@@ -1,0 +1,196 @@
+"""The ``teamup_message_status`` tool of the MCP adapter (#1001, step 2, part A).
+
+Contract: docs/modules/mcp-client-v1.md, "Local message controls", at
+c81c192801d47cb4c07e9c1c80dd30891ca34594 (pull request 1016). Part A adds the tool with the
+required parameters ``room_id`` (UUID) and ``client_message_id`` (nonblank, at most 128
+characters). The adapter probes the running Client with ``message_controls`` for the calling
+connection and never caches support across connections. A missing method, or an older Client
+refusing the probe, is ``unsupported_capability``; a lost reply is ``unavailable``. The tool
+carries the disposition as structured content and a safe text: no message text, caller key,
+receipt, credentials or private path, in content or in errors.
+"""
+
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+from teamup_client.ipc import ClientError
+
+MEMBER = "12345678-1234-4567-abcd-123456789abc"
+ROOM = "11111111-2222-4333-8444-555555555555"
+REF = "a4f0c2f1-6b7e-4d3a-9f1a-2b3c4d5e6f70"
+DISPOSITION = {
+    "state": "unknown",
+    "reason": "board_changed",
+    "holds_slot": True,
+    "can_retry": False,
+    "can_withdraw": False,
+    "can_stop_trying": False,
+    "operation_ref": REF,
+}
+SESSION = {"id": "thread", "kind": "claude-code"}
+
+
+def adapter(monkeypatch, answer):
+    """The adapter with a stand-in for the local connection; it returns the recorded calls."""
+    from teamup_mcp import main
+
+    calls = []
+
+    async def call(socket, key, method, params, session):
+        calls.append((method, params, session))
+        result = answer(method, params) if callable(answer) else answer
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    monkeypatch.setattr(main, "call", call)
+    return calls
+
+
+async def tool(name, arguments, session=SESSION):
+    from mcp.shared.memory import create_connected_server_and_client_session
+    from teamup_mcp import main
+
+    server = main.create_mcp("test.sock", "installation")
+    async with create_connected_server_and_client_session(server) as client:
+        return await client.call_tool(name, arguments, meta={"threadId": session["id"]})
+
+
+def test_the_tool_returns_the_disposition_and_a_safe_text(monkeypatch):
+    calls = adapter(
+        monkeypatch,
+        lambda method, params: (
+            {"methods": ["message_status"]}
+            if method == "message_controls"
+            else DISPOSITION
+        ),
+    )
+    result = asyncio.run(
+        tool("teamup_message_status", {"room_id": ROOM, "client_message_id": "wake-41"})
+    )
+    assert not result.isError
+    assert result.structuredContent == DISPOSITION
+    assert calls[0] == ("message_controls", {}, SESSION)
+    assert calls[1] == (
+        "message_status",
+        {"room_id": ROOM, "client_message_id": "wake-41"},
+        SESSION,
+    )
+    text = result.content[0].text
+    assert "Delivery unknown" in text and "Do not post again" in text
+    for forbidden in ("wake-41", "Private draft", REF, "text"):
+        assert forbidden not in text
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"room_id": ROOM},
+        {"client_message_id": "wake-41"},
+        {"room_id": "not-a-uuid", "client_message_id": "wake-41"},
+        {"room_id": ROOM, "client_message_id": "   "},
+        {"room_id": ROOM, "client_message_id": "x" * 129},
+        {"room_id": ROOM, "client_message_id": "wake-41", "text": "extra"},
+        {"room_id": ROOM, "client_message_id": "wake-41", "operation_ref": REF},
+    ],
+)
+def test_wrong_parameters_are_invalid_and_reach_no_client(monkeypatch, arguments):
+    calls = adapter(monkeypatch, {"methods": ["message_status"]})
+    result = asyncio.run(tool("teamup_message_status", arguments))
+    assert result.isError
+    assert "Unknown TeamUp tool" not in result.content[0].text, (
+        "the tool does not exist yet"
+    )
+    assert result.content[0].text.startswith("invalid_request"), result.content[0].text
+    assert calls == [], calls
+
+
+def test_foreign_or_missing_work_is_not_found_without_detail(monkeypatch):
+    def answer(method, params):
+        if method == "message_controls":
+            return {"methods": ["message_status"]}
+        raise ClientError("not_found", "No such operation.")
+
+    adapter(monkeypatch, answer)
+    result = asyncio.run(
+        tool("teamup_message_status", {"room_id": ROOM, "client_message_id": "wake-41"})
+    )
+    assert result.isError
+    text = result.content[0].text
+    assert text.startswith("not_found") and "wake-41" not in text and REF not in text
+
+
+def test_an_older_client_refusing_the_probe_means_not_supported(monkeypatch):
+    def answer(method, params):
+        raise ClientError("invalid_request", "Unknown method.")
+
+    calls = adapter(monkeypatch, answer)
+    result = asyncio.run(
+        tool("teamup_message_status", {"room_id": ROOM, "client_message_id": "wake-41"})
+    )
+    assert result.isError
+    assert result.content[0].text.startswith("unsupported_capability")
+    assert [c[0] for c in calls] == ["message_controls"], (
+        "the question was sent although the support was unknown"
+    )
+
+
+def test_a_lost_probe_reply_is_unavailable_and_sends_nothing(monkeypatch):
+    def answer(method, params):
+        if method == "message_controls":
+            raise ClientError("unavailable", "No reply.")
+        raise AssertionError("the question must not be sent without support")
+
+    calls = adapter(monkeypatch, answer)
+    result = asyncio.run(
+        tool("teamup_message_status", {"room_id": ROOM, "client_message_id": "wake-41"})
+    )
+    assert result.isError
+    assert result.content[0].text.startswith("unavailable")
+    assert [c[0] for c in calls] == ["message_controls"]
+
+
+def test_support_is_probed_for_each_connection_and_never_cached(monkeypatch):
+    answers = iter([{"methods": ["message_status"]}, {"methods": []}])
+    calls = adapter(
+        monkeypatch,
+        lambda method, params: (
+            next(answers) if method == "message_controls" else DISPOSITION
+        ),
+    )
+    first = asyncio.run(
+        tool("teamup_message_status", {"room_id": ROOM, "client_message_id": "wake-41"})
+    )
+    second = asyncio.run(
+        tool("teamup_message_status", {"room_id": ROOM, "client_message_id": "wake-41"})
+    )
+    assert not first.isError
+    assert second.isError and second.content[0].text.startswith(
+        "unsupported_capability"
+    )
+    assert [c[0] for c in calls] == [
+        "message_controls",
+        "message_status",
+        "message_controls",
+    ]
+
+
+def test_the_tool_is_listed_only_with_its_two_parameters():
+    from teamup_mcp import main
+
+    server = main.create_mcp("test.sock", "installation")
+
+    async def listed():
+        from mcp.shared.memory import create_connected_server_and_client_session
+
+        async with create_connected_server_and_client_session(server) as client:
+            tools, _next = await client.list_tools()
+            return tools
+
+    names = {tool_.name for tool_ in asyncio.run(listed())}
+    assert "teamup_message_status" in names
+    assert not {"teamup_withdraw_message", "teamup_stop_trying"} & names, (
+        "part A advertises no action of B or C"
+    )
