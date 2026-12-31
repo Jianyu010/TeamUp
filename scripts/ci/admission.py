@@ -15,6 +15,7 @@ from scripts.ci.fork_policy import (
     WORKFLOW,
     Pause,
     changed_files,
+    changes_target,
     grant_for,
     require,
     scope_digest,
@@ -25,7 +26,6 @@ from scripts.ci.gate import (
     native_fork_run,
     routing_problems,
 )
-from scripts.ci.target_events import changes_target
 
 
 def scope(pr, files, grant):

@@ -5,7 +5,18 @@ import json
 import re
 from datetime import UTC, datetime, timedelta
 
-from scripts.ci.target_events import changes_target
+# One definition of a changed target branch for every part of the merge gate (#1020, F10).
+# GitHub records a retarget by hand as ``base_ref_changed`` and an automatic one, for example
+# when the base branch is deleted, as ``automatic_base_ref_changed``. Either changes what a
+# ``ready`` label or a scope decision vouched for. The trusted workflow directories fetch
+# explicit file lists, so the definition lives in this module, which they already fetch.
+TARGET_CHANGE_EVENTS = frozenset({"base_ref_changed", "automatic_base_ref_changed"})
+
+
+def changes_target(event: dict) -> bool:
+    """Whether one issue event changes the pull request's target branch."""
+    return event.get("event") in TARGET_CHANGE_EVENTS
+
 
 MAINTAINER_ROLES = frozenset({"admin", "maintain"})
 HOLD_NAMES = frozenset({"pr/hold", "hold"})
