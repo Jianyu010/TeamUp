@@ -42,8 +42,8 @@ INSTALL = "claude-code@mac"  # The name InstallDeveloper gives its one installat
 PIN = "TEAMUP_DSH_SESSION"
 REFUSAL = (
     "TeamUp: this call would reach a shared TeamUp MCP entry, which cannot tell which chat "
-    "made it. Use the per-chat TeamUp entry, or remove the shared entry that sets "
-    "TEAMUP_DSH_SESSION in the profile."
+    "made it. Remove that entry from the profile's cordis.patch.yml and restart DSH Desktop; "
+    "TeamUp's DSH plugin then gives every chat its own TeamUp tools."
 )
 # teamup-mcp from this checkout, which also records when it starts and when it ends by itself.
 # Each process has a file of its own: on Windows, two processes that append to one file at the
@@ -195,14 +195,14 @@ class World:
         }
 
     def row(self, connection=None, **settings):
-        """The plugin's row with the route on.
+        """The plugin's row with how to start teamup-mcp and how to connect it.
 
         The contract names what the row carries, and DSH's own rows carry a process environment
         under ``env``, so the connection is given in both places.
         """
         connection = connection or self.connection()
         return {
-            "perChat": True, **self.launch("--identity-source", "dsh"),
+            **self.launch("--identity-source", "dsh"),
             "env": connection, **connection, **settings,
         }
 
@@ -220,7 +220,7 @@ class World:
         return [pid for kind, pid, owner in rows if kind == event and chat in (None, owner)]
 
     @asynccontextmanager
-    async def host(self, plugin=None, shared=None):
+    async def host(self, plugin=None, shared=None, path=None):
         options = {
             "sessions": str(self.directory / "sessions"),
             "patch": self.profile.patch,
@@ -232,7 +232,7 @@ class World:
             child = await asyncio.create_subprocess_exec(
                 self.profile.node, self.profile.host, "serve", json.dumps(options),
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=log,
-                env=minimal_env(), limit=2**24,
+                env=minimal_env({"PATH": str(path)} if path else None), limit=2**24,
             )
         host = DshHost(child, self)
         ready = host.waiting[0] = asyncio.get_running_loop().create_future()
@@ -521,6 +521,91 @@ def test_a_retired_pin_is_the_named_cause_and_the_route_is_the_way_out(world):
                 await assert_member(host, other, await host.register(other))
                 text = await host.call(pinned, "register", error="member_retired", **role(pinned))
                 assert "start a new chat" in text.lower() and PIN not in text
+
+    world(scenario)
+
+
+@pytest.mark.parametrize("old_setting", [{}, {"perChat": True}, {"perChat": False}], ids=["none", "on", "off"])
+@pytest.mark.parametrize("entry", ["removed", "left"])
+def test_two_chats_after_a_retired_pin_are_two_new_members(world, entry, old_setting):
+    """The reported fault: one fixed chat was retired, and every other chat was refused with it."""
+    async def scenario(here):
+        pinned, first, second = chats(3)
+        shared = here.shared_entry(pinned)
+        with here.dsh.daemon():
+            async with here.host({}, shared) as host:  # Before: only the shared entry.
+                await host.ask("chat", chat=pinned)
+                retired = (await host.shared(pinned, "register", **role(pinned)))["member_id"]
+                await host.shared(pinned, "retire_identity")
+                await host.ask("chat", chat=first)
+                await host.shared(first, "register", error="member_retired", **role(first))
+
+            row = here.row(**old_setting)
+            async with here.host(row, shared if entry == "left" else None) as host:
+                await host.open(first, op="reopen")
+                await host.open(second)
+                members = await asyncio.gather(host.register(first), host.register(second))
+                assert len({retired, *members}) == 3
+                for chat, member in zip((first, second), members, strict=True):
+                    await assert_member(host, chat, member)
+                if entry == "left":
+                    # In a chat, the entry's name belongs to the chat's own tool.
+                    for chat, member in zip((first, second), members, strict=True):
+                        assert (await host.shared(chat, "register", **role(chat)))["member_id"] == member
+                    text = await host.shared(None, "register", error=REFUSAL, **role(first))
+                    assert "member_retired" not in text
+
+                # The retired chat itself has its own process, which doesn't bring its identity back.
+                await host.open(pinned, op="reopen")
+                text = await host.call(pinned, "register", error="member_retired", **role(pinned))
+                assert "start a new chat" in text.lower() and PIN not in text
+                await host.call(pinned, "list_rooms", error="member_retired")
+                for chat, member in zip((first, second), members, strict=True):
+                    await assert_member(host, chat, member)
+
+    world(scenario)
+
+
+@pytest.mark.parametrize("pin", ["live", "retired"])
+@pytest.mark.parametrize("lacks", ["command", "TEAMUP_SOCKET", "TEAMUP_BINDING_KEY", "connection"])
+def test_a_row_that_is_not_complete_beside_a_pinned_entry(world, lacks, pin):
+    """Only a row without any connection leaves the entry alone. Every other one was meant to be set up."""
+    async def scenario(here):
+        pinned, other = chats(2)
+        shared = here.shared_entry(pinned)
+        row = here.row()
+        gone = {"command": ["command"], "connection": here.connection()}.get(lacks, [lacks])
+        row["env"] = {name: value for name, value in row["env"].items() if name not in gone}
+        row = {name: value for name, value in row.items() if name not in gone}
+        empty = here.directory / "path"  # So that the default command never finds a teamup-mcp of this computer.
+        empty.mkdir()
+        with here.dsh.daemon():
+            async with here.host({}, shared) as host:
+                await host.ask("chat", chat=pinned)
+                member = (await host.shared(pinned, "register", **role(pinned)))["member_id"]
+                if pin == "retired":
+                    await host.shared(pinned, "retire_identity")
+
+            async with here.host(row, shared, path=empty) as host:
+                started = len(here.processes())
+                await host.ask("reopen", chat=pinned)
+                await host.ask("chat", chat=other)
+                for chat in (pinned, other):
+                    if lacks != "connection":
+                        text = await host.shared(chat, "register", error=REFUSAL, **role(chat))
+                        assert "member_retired" not in text
+                    elif pin == "retired":
+                        text = await host.shared(chat, "register", error="member_retired", **role(chat))
+                        assert has_notice(text, pinned)
+                    else:
+                        answer = await host.shared(chat, "register", **role(pinned))
+                        assert answer["member_id"] == member and has_notice(answer.text, pinned)
+                    assert await host.ask("own_tools", chat=chat) == {}
+                assert len(here.processes()) == started
+                logs = [line for line in await host.ask("logs") if "teamup" in line.lower()]
+                if lacks != "command":
+                    assert any(lacks in line for line in logs), logs
+            assert set(here.dsh.sessions()) == {pinned}
 
     world(scenario)
 
