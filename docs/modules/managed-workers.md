@@ -564,10 +564,10 @@ The Client records the admitted first turn as `queued` in `launches` and
 clears the completed probe's process record in the same transaction. Only
 that explicit state permits a restart to resume this first turn. An ambiguous
 `starting` row is never enough. A worker whose first turn is `queued` is a
-worker the journal holds. Its mentions wait behind that turn, including
-after a Client restart.
+worker the journal holds. Its mentions wait behind that turn. This order
+also holds after a Client restart.
 
-At the limit the launch becomes `active` before the message is sent.
+At the limit the launch becomes `active`, before the message is sent.
 Subject to the same checks, the worker mentions the requesting lead under
 `worker-<task>` with
 `TeamUp · the worker for task #N could not start its first turn.` The task stays open.
