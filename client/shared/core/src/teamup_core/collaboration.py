@@ -6829,6 +6829,8 @@ class Collaboration:
             member = self._owned_member(connection, token, member_id)
             if member["retired"]:
                 raise CollaborationError("member_retired")
+            if _member_origin(connection, member_id) is not None:
+                raise CollaborationError("conflict")
             return _record_origin(connection, member_id, member["owner_id"], _origin_kind(fields), self._now())
 
     def record_member_origins(self, token: str, members: list) -> dict:
