@@ -181,9 +181,11 @@ def assert_the_controller_said_so(lab, dsh, task):
     return room
 
 
-def test_a_worker_that_was_never_admitted_is_over_at_the_limit(lab, relay, limits):
+@pytest.mark.parametrize("step", [JOIN_ROOM, JOIN_TASK], ids=["join the room", "join the task"])
+def test_a_worker_that_was_never_admitted_is_over_at_the_limit(lab, relay, limits, step):
+    """What the Server shows is not enough: the open call holds back the worker's own message."""
     limits(wait=4, first=1)
-    Lost(relay, JOIN_ROOM, every=True)
+    Lost(relay, step, every=True)
     with client(lab, "client", impatient=True):
         dsh, task = launch(lab)
         room = assert_the_controller_said_so(lab, dsh, task)
