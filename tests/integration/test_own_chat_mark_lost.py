@@ -42,6 +42,7 @@ from tests._old_release import client_paths
 
 EVENTS = "/v1/events"
 REFUSED = (422, "invalid_request")
+UNKNOWN = {"command_outcome_unknown", "outcome_unknown"}  # For a room and for a private message.
 QUIET = 2.0  # Long enough for one more request that nobody asked for.
 
 
@@ -218,7 +219,7 @@ def test_a_lost_answer_to_the_second_send_stays_open(desk, line, place):  # noqa
         chat = Chat(desk)
         line.strict = True
         line.lost.add(chat.route(place))
-        assert failed(chat, place, "first").code in {"command_outcome_unknown", "outcome_unknown"}
+        assert failed(chat, place, "first").code in UNKNOWN
         assert marks(desk, "first") == [True, False]
         time.sleep(QUIET)
         assert marks(desk, "first") == [True, False], "there is no third send on its own"
@@ -232,18 +233,23 @@ def test_a_lost_answer_to_the_second_send_stays_open(desk, line, place):  # noqa
 
 @PLACES
 def test_an_earlier_send_that_may_have_arrived_is_not_forgotten(desk, line, place):  # noqa: F811
-    """The first send arrived and its answer was lost. Then the repeat meets the refusal."""
+    """The first send arrived and its answer was lost. Then the repeat meets the refusal. The Client may
+    send once more or not, but it either confirms the first message or still says that it doesn't know.
+    """
     with desk.client():
         chat = Chat(desk)
         line.lost.add(chat.route(place))
         failed(chat, place, "first")
         assert marks(desk, "first") == [True]
         line.lost.clear()
+        arrived, = (row["message_id"] for row in chat.history(place) if row.get("client_message_id") == "first")
         line.strict = True
         try:
-            chat.say(place, "first", CALL)
+            confirmed = chat.say(place, "first", CALL)
         except ClientError as error:
-            assert error.code != "invalid_request", "nobody may take the message for refused"
+            assert error.code in UNKNOWN, "nobody may take the message for refused"
+        else:
+            assert confirmed["message_id"] == arrived
         assert line.refusals == [REFUSED]
         assert marks(desk, "first") in ([True, True], [True, True, False])
         sent = bodies(line, "first")
