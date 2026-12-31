@@ -29,6 +29,7 @@ that the test didn't ask for.
 import asyncio
 import json
 import tempfile
+import time
 from contextlib import asynccontextmanager, closing
 from pathlib import Path
 from sqlite3 import connect
@@ -40,11 +41,10 @@ from test_loop import (
     process,
     tcp_is_ready,
     tool,
-    wait_for,
     wait_for_start,
 )
 
-from tests._env import isolated_home
+from tests._env import allow, isolated_home
 from tests.integration._join_records import joins, memberships
 
 # Join and create_room both reach the Server as this write.
@@ -120,7 +120,16 @@ class Turns:
         return [step for name, step in self.last_steps() if name == COMMAND]
 
     async def until(self, predicate):
-        await asyncio.to_thread(wait_for, predicate)
+        """Wait for ``predicate``. Unlike a wait in a thread, it ends when a tool call fails."""
+        deadline = time.monotonic() + allow(15.0)
+        while not predicate():
+            assert time.monotonic() < deadline, f"Timed out, last steps: {self.last_steps()}"
+            await asyncio.sleep(0.05)
+
+    def release(self):
+        """Let every write go on, also after a failure, so that the Server can stop."""
+        self.keep.unlink(missing_ok=True)
+        self.hold.unlink(missing_ok=True)
 
     async def quiet(self):
         """Hold the other writes back, and wait until none is waiting or running."""
@@ -151,7 +160,10 @@ async def room_and_joiner(root):
             joined = await tool(member, "register", name="Joiner", description="Joins the room.")
             room = (await tool(creator, "create_room", name="Slow write"))["room_id"]
             assert memberships(database, room) == 1
-            yield database, turns, creator, member, joined["member_id"], room
+            try:
+                yield database, turns, creator, member, joined["member_id"], room
+            finally:
+                turns.release()
 
 
 async def retry_adds_one(database, turns, member, joiner_id, room):
