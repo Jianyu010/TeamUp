@@ -716,6 +716,7 @@ for (const [what, plan, begin] of [
     await host.chat(A);
     await host.ready(A);
     const broken = host.call(A, 'teamup_register', { hangup: true });
+    await until(() => script.events('hangup')[0], 'the stand-in to break its connection');
     await until(() => script.events('taskkill')[0], 'the cleanup after the broken connection');
     assert.equal((await broken).isError, true);
   }],
