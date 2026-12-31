@@ -1,11 +1,11 @@
 from copy import deepcopy
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from unittest.mock import Mock
 
 import pytest
 
 from scripts.ci import admission as ci
-from scripts.ci import fork_review
+from scripts.ci import fork_policy, fork_review
 
 HEAD = "a" * 40
 BASE = "b" * 40
@@ -730,3 +730,46 @@ def test_non_guide_with_clean_review_needs_final_approval(guide):
     assert not gh.status.called
     assert gate.auto_problems(gh, pr, required)
     assert gate.override(gh, pr, required, "run", sender="owner") == []
+
+
+# --- #1020 F10: an automatic retarget is a retarget for admission and fork policy too ---
+
+
+def test_an_automatic_retarget_needs_manual_workflow_approval(fork):
+    """admission.py refuses a PR whose source history was retargeted; GitHub records an
+    automatic retarget as ``automatic_base_ref_changed``, and it must count the same."""
+    gh, event, _run, _grant = fork
+    gh.history["/issues/7/events"].append({"event": "automatic_base_ref_changed", "created_at": "2024"})
+    ci.process(gh, event)
+    assert not gh.approved
+
+
+def test_an_automatic_retarget_after_the_grant_needs_a_new_scope_decision(fork):
+    """fork_policy.py asks for a new scope decision after a retarget since the grant; an
+    automatic one, after the grant, is such a retarget."""
+    gh, event, _run, grant = fork
+    gh.history["/issues/7/events"].append({"event": "automatic_base_ref_changed", "created_at": grant["created_at"]})
+    ci.process(gh, event)
+    assert not gh.approved
+
+
+@pytest.mark.parametrize("seconds", [0, 1], ids=["in the same second", "later"])
+def test_the_grant_itself_ends_with_an_automatic_retarget(fork, seconds):
+    """fork_policy.py on its own: admission.py refuses every retargeted PR anyway, so the cases
+    above also pass without this check."""
+    gh, event, _run, grant = fork
+    gh.history["/issues/7/events"].append(_automatic_retarget(grant, seconds))
+    with pytest.raises(fork_policy.Pause, match="new scope decision"):
+        fork_policy.grant_for(gh, event["pull_request"])
+
+
+def test_a_grant_after_an_automatic_retarget_counts(fork):
+    gh, event, _run, grant = fork
+    gh.history["/issues/7/events"].insert(0, _automatic_retarget(grant, -1))
+    assert fork_policy.grant_for(gh, event["pull_request"]) == grant
+
+
+def _automatic_retarget(grant, seconds):
+    """The base changed this many seconds after the grant."""
+    at = datetime.fromisoformat(grant["created_at"]) + timedelta(seconds=seconds)
+    return {"event": "automatic_base_ref_changed", "created_at": at.isoformat()}
