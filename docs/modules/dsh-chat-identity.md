@@ -48,7 +48,7 @@ The route requires a working `tools.guard`. If it is missing or throws during in
 
 Closing a chat immediately removes its tools and prevents new calls. Cleanup runs asynchronously so other chats, timers and the DSH event loop can continue. Closing during startup, a transport error and disposal all share one cleanup operation for that process. Separate chats clean up concurrently. DSH shutdown waits for every outstanding cleanup, including chats already closing. Report any cleanup failure once without exposing command arguments, tokens or paths.
 
-On Windows, while the launcher is alive, run `taskkill /T /F` against its PID asynchronously with a two-second timeout. Wait for that attempt to finish or time out before stopping the launcher alone if it is still running. If the launcher has already exited, `taskkill /T` cannot find its children through it. Cleanup cannot guarantee that those children have stopped. [Issue #1053](https://github.com/Jianyu010/TeamUp/issues/1053) tracks whether any child of the installed launcher actually survives.
+On Windows, while the launcher is alive, run `taskkill /T /F` against its PID asynchronously with a two-second timeout. Wait for that attempt to finish or time out before stopping the launcher alone if it is still running. If the launcher has already exited, `taskkill /T` cannot find its children through it. In [the Windows check for #1053](https://github.com/Jianyu010/TeamUp/issues/1053#issuecomment-8263088596), no child of the installed `teamup-mcp.exe` survived when its launcher exited first. A stand-in that ignored closed pipes did survive behind `cmd.exe`. Point `command` directly at `teamup-mcp.exe`.
 
 The limits, and what they are based on:
 
@@ -75,7 +75,7 @@ Wake does not travel through the per-chat process. The binding's `session_key` f
 - **An open chat that cannot be woken may register.** Its `teamup_binding_status` says that wake is not available and why, through the existing `wake_capable`, `wake_readiness` and driver fields: no wake state or driver on the Client, wake permission withdrawn, or a bridge that is not reachable.
 - **A chat without a live agent gets no process, no tools and no new binding.** That covers a chat that was never opened, a closed chat and a process that outlived its chat. The plugin does not start or register it, and the wake bridge refuses the ID. A binding that already exists stays, as the previous section says.
 
-An unavailable `agents` service cannot establish whether a chat is live. For a row that requires the live-agent check, the bridge refuses to prompt until it can verify the exact ID. See [DSH startup replies and retry limits](mcp-client-v1.md#dsh-startup-replies-1051). A wake-only row keeps its existing controller check.
+In [DSH 0.4.0-rc.2](https://github.com/Jianyu010/TeamUp/issues/1051#issuecomment-8263830156), the wake bridge starts only after the `agents` service is available. If that service restarts while DSH is running, a plain wake can fail during the restart. The mention stays readable in TeamUp.
 
 A missing `sessionController` means the wake bridge cannot mount yet. Allow ten seconds from plugin activation for service injection. If the controller is still absent then, log one redacted warning per activation. Cancel the warning on earlier mount or disposal. A late controller still mounts the bridge. Wake startup never delays per-chat tools or their guard.
 
@@ -124,7 +124,7 @@ There is no switch for the per-chat route. As soon as the row says how to connec
 - **A row without a `command`.** The connection alone sets the plugin up, and the process starts `teamup-mcp` from `PATH`. If that cannot start, the chat has no TeamUp tools and the log says why; the guard still refuses a shared entry.
 - **A row with `perChat`.** The setting no longer counts, whatever its value, and the plugin says so in its log at start. Every chat gets its own process because the row carries the launch and the connection; no value of the old setting brings back a shared identity. Remove the key before you install an earlier plugin version, see [Going back](#going-back).
 - **Moving off the pin.** A shared entry that pins a chat with `TEAMUP_DSH_SESSION` is refused by the guard, and the refusal says how to remove it. A pinned chat whose member is live and not displaced keeps it: its identity is the same DSH chat ID before and after, now through its own process. A retired pinned identity stays retired and is never reused. Other chats get their own members.
-- **Older Client.** The `dsh` session kind and `harness: "dsh"` already exist. Per-chat identity works with an older Client. The [startup retry](mcp-client-v1.md#dsh-startup-replies-1051) requires support at both ends.
+- **Older Client.** The `dsh` session kind and `harness: "dsh"` already exist. Per-chat identity works with an older Client.
 - **Older teamup-mcp.** A binary without `--identity-source dsh` cannot start for the current per-chat plugin. The chat gets no TeamUp tools. Upgrade the MCP binary.
 - **Older wake-only plugin.** It provides wake delivery without per-chat MCP processes or the shared-entry guard. Chats using a shared pinned MCP entry still use the same member. Upgrade and configure the plugin for separate identities.
 - **Older DSH.** Without the plugin nothing changes.
