@@ -337,12 +337,23 @@ launch budget.
 
 Before each send or retry, the installation, room and lead must all match
 the loaded policy, including the required consent for a shared worker.
-A changed policy digest alone, for example after a quota change, does
-not prevent a notice. The usual member and open-task checks still apply.
+For a direct grant, a changed policy digest alone does not prevent a notice.
+Consent under `ask` or `on_join` belongs to one grant. Even a quota change
+invalidates it for the notice. The Client settles that interruption without
+sending and writes one redacted line to stderr. The usual member and
+open-task checks still apply.
 If any ID is missing or differs, the Client sends nothing. It never infers
 the origin from a matching digest or fills in missing IDs from today’s policy.
 These checks govern only the notice. The process proof above applies to
 every entry, even when no notice is allowed.
+
+If stopping a proven group fails, keep its record for the next start.
+Otherwise, after checking the process, settle an entry missing any of the
+three IDs locally. Clear the process record and reply link and mark its
+running replies `blocked` in one transaction. Write one redacted line to
+stderr. The launch still counts and the worker can answer new mentions
+after the usual checks. Keep a complete record for a different installation,
+room or lead so that its own origin can recover it later.
 
 **What the lead sees.** A turn that was interrupted by the end of its Client
 sends no reply. When the checks above pass, the next Client that finds the
@@ -421,7 +432,7 @@ columns. Rows they insert also have nulls.
 | Journal entry | What happens on restart |
 | --- | --- |
 | Before the keeper, without a process record | There is no group to check and no interruption notice. |
-| Process recorded without the three IDs | A new Client checks the process proof and sends no notice, even under the same policy. |
+| Process recorded with any ID missing | Check the process and settle silently as above, even under the same policy. |
 | All three IDs recorded | A new Client applies the rules above. An older Client follows its existing rules for process records and notices. |
 
 An older Server is unaffected. Downgrading the Client requires no journal
@@ -620,7 +631,7 @@ contents the owner would not authorize the harness to process.
 
 ### Restart examples for an interrupted turn
 
-- Only the quota changed. The same installation, room and lead still qualify,
+- Only the quota of a direct grant changed. The same installation, room and lead still qualify,
   the worker has its member and the task is open. The lead gets one notice.
   After settlement, a further restart sends nothing.
 - The installation differs, or the same installation loads a different room
