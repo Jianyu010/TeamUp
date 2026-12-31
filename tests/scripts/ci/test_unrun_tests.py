@@ -329,7 +329,8 @@ def test_a_file_named_like_a_test_that_no_job_collects_fails(tmp_path, file, pro
 
 
 def test_the_local_full_check_runs_the_linux_job_paths():
-    """scripts/ci/check.py --full runs what the Linux unit jobs and 3 · Linux ST run."""
+    """scripts/ci/check.py --full runs what the Linux unit jobs, both 3 · Linux ST jobs and the
+    worker jobs run."""
     workflow = (ROOT / ".github/workflows/pr.yml").read_text(encoding="utf-8")
     jobs = {
         part.split(":", 1)[0].strip(): part
@@ -353,7 +354,9 @@ def test_the_local_full_check_runs_the_linux_job_paths():
         for pattern in unrun_tests.PATTERNS[unrun_tests.PYTHON]
         for path in (ROOT / "tests").rglob(pattern)
     ]
-    for local, runs in ((unit, of(*units)), (system, of("linux-st", "linux-st-workers"))):
+    workers = sorted(name for name in jobs if name.startswith("linux-st-workers"))
+    assert len(workers) >= 2, workers
+    for local, runs in ((unit, of(*units)), (system, of("linux-st", "linux-st-identity", *workers))):
         here = {file for file in files if local.covers(file)}
         assert here == {file for file in files if any(run.covers(file) for run in runs)}
         assert here
