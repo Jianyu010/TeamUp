@@ -191,36 +191,150 @@ def test_another_chat_a_replacement_chat_and_a_wrong_reference_get_not_found():
             assert wrong_ref.value.code == "not_found"
 
 
-def test_a_reconnect_and_a_restart_keep_the_right_and_a_takeover_ends_it():
-    with fixture_directory() as directory, _relay("send_message", True) as relay:
-        sender = Developer(Path(directory), "alice", relay.server_port)
-        root = Path(directory)
-        with _stack(root, 1, sender, relay) as (api, _child, _reads):
-            params = _prepare(api, sender, "send_message")
-            room = params["room_id"]
-            with pytest.raises(ClientError):
-                _call(sender, "send_message", _message(room), SESSION)
-            reference = _status(sender, room=room)["operation_ref"]
-            # The same connection after a reconnect (the relay lets the stream end).
-            assert _status(sender, room=room)["operation_ref"] == reference
-        with _stack(root, 2, sender, relay) as (
-            api,
-            _child,
-            _reads,
-        ):  # the Client restarts
-            wait_for(
-                lambda: {"/v1/members/me", "/v1/events"} <= _reads, _child, timeout=20
+class _TwoSessions:
+    """One Client with two real, approved sessions, behind the relay that drops one reply.
+
+    ``Installation`` (tests/scenarios/_binding_handoff.py) is the existing setup with real
+    sessions: both sessions reach one Client over its install key, and the second takes the
+    member over with ``connect_binding`` and ``force``. The owner is signed in with a real
+    account before the Client starts, and so before its restart: the Client reads the account
+    from its profile on every start, and a takeover needs it. The relay of test_lost_reply
+    stands in front, so the Client reaches the Server through it.
+    """
+
+    def __init__(self, relay, boot=1):
+        from uuid import uuid4
+
+        self.relay = relay
+        self.boot = boot
+        self.first_thread = str(uuid4())
+        self.second_thread = str(uuid4())
+
+    async def __aenter__(self):
+        from contextlib import AsyncExitStack
+        from types import SimpleNamespace
+
+        from tests.integration.test_loop import private_data_dir, seed_accounts
+        from tests.integration.test_lost_reply import _server
+        from tests.scenarios._binding_handoff import Installation
+        from tests.scenarios._stack import Workspace, new_secret
+        from tests.server.src.teamup_server.test_contract import confirm, enroll, join
+
+        stack = self._stack = AsyncExitStack()
+        try:
+            workspace = Workspace()
+            stack.callback(workspace.close)
+            through = SimpleNamespace(
+                url=f"http://127.0.0.1:{self.relay.server_port}",
+                tls=None,
+                bin_dir=None,
             )
-            assert _status(sender, room=room)["operation_ref"] == reference
-            # A takeover: the owner binds the session to the member again, which changes the
-            # incarnation. The predecessor's right ends; the same session id, now a replacement
-            # chat, cannot see the predecessor's message.
-            before = _epoch(sender)
-            _takeover(sender)
-            assert _epoch(sender) > before, "the incarnation did not change"
-            with pytest.raises(ClientError) as ended:
-                _status(sender, room=room)
-            assert ended.value.code in {"not_found", "unauthorized"}
+            client = self.client = Installation(
+                workspace, "alice", through, new_secret()
+            )
+            seed_accounts(private_data_dir(workspace.root) / "server.sqlite3", client)
+            api = self.api = stack.enter_context(
+                _server(workspace.root, self.boot, client)
+            )
+            self._stopping = Event()
+            self.reads = set()
+            self.relay.boot = api, self.reads, self._stopping
+            stack.callback(self._stopping.set)
+            client.start()
+            stack.callback(client.stop)
+            self.first = await stack.enter_async_context(
+                client.session(thread=self.first_thread)
+            )
+            self.second = await stack.enter_async_context(
+                client.session(thread=self.second_thread)
+            )
+            member = await self.first(
+                "register", name="Sender", description="Tests local message controls."
+            )
+            self.member = member["member_id"]
+            room = self.room = (await self.first("create_room", name="Fixture"))[
+                "room_id"
+            ]
+            board = await self.first("get_board", room_id=room)
+            await self.first("ack_board", room_id=room, version=board["version"])
+            assert enroll(api, "reader", owner="bob").status_code == 200
+            path = f"/rooms/{room}"
+            join(api, "reader", path)
+            confirm(api, "reader", path)
+            status = await self.second("binding_status")
+            assert status["bound_member"] is None, (
+                "the second session starts without a member"
+            )
+            assert self.member in {
+                row["member_id"] for row in status["account_members"]
+            }, "the second session is not an approved session of the owner's account"
+        except BaseException:
+            # A failed setup leaves no Server, Client or session behind.
+            await stack.aclose()
+            raise
+        return self
+
+    async def __aexit__(self, *exc):
+        await self._stack.aclose()
+
+    async def restart(self):
+        """The Client restarts; each call of a session opens its own connection to it."""
+        self.client.stop()
+        reads = self.reads = set()
+        self.relay.boot = self.api, reads, self._stopping
+        self.client.start()
+        await asyncio.to_thread(
+            wait_for, lambda: {"/v1/members/me", "/v1/events"} <= reads, timeout=20
+        )
+
+
+def test_a_reconnect_and_a_restart_keep_the_right_and_a_takeover_ends_it():
+    with _relay("send_message", True) as relay:
+
+        async def run():
+            async with _TwoSessions(relay) as sessions:
+                room, first, second = sessions.room, sessions.first, sessions.second
+                status = {"room_id": room, "client_message_id": KEY}
+                await first(
+                    "send_message",
+                    error="command_outcome_unknown",
+                    room_id=room,
+                    text=TEXT,
+                    client_message_id=KEY,
+                )
+                reference = (await first("message_status", **status))["operation_ref"]
+                # A reconnect: the same chat's session connects again under its session id.
+                async with sessions.client.session(
+                    thread=sessions.first_thread
+                ) as reconnected:
+                    again = await reconnected("message_status", **status)
+                assert again["operation_ref"] == reference
+                # The Client restarts.
+                await sessions.restart()
+                assert (await first("message_status", **status))["operation_ref"] == reference
+                # A takeover: the second session takes the member over, which changes the
+                # incarnation. The predecessor's right ends, and the replacement chat cannot
+                # see the predecessor's message.
+                before = (await first("binding_status"))["bound_member"]["binding_epoch"]
+                taken = await second(
+                    "connect_binding",
+                    member_id=sessions.member,
+                    force=True,
+                    connect_wake=False,
+                )
+                assert taken["binding_epoch"] > before, "the incarnation did not change"
+                await first("message_status", error="not_found", **status)
+                await second("message_status", error="not_found", **status)
+                sends = [
+                    request
+                    for request, _reply in relay.posts
+                    if request["parameters"].get("client_message_id") == KEY
+                ]
+                assert len(sends) == 1, "the takeover sent the message again"
+                visible = _visible(sessions.api, sessions.client, {"room_id": room, "text": TEXT})
+                assert len(visible) == 1, "more than one message on the Server"
+
+        asyncio.run(run())
 
 
 def test_the_owner_sees_a_departed_chat_and_old_rows_without_anything_private(tmp_path):
@@ -513,34 +627,40 @@ def test_two_refusals_an_older_writer_left_without_a_link_give_no_reference_and_
 
 def test_the_same_members_new_session_retries_the_identical_request_and_gets_only_the_original_result():
     """room-sync.md, "Chat": one chat sends with a key; a new chat of the same member takes it
-    over with the owner's right and sends the identical request with the same key. It recovers
-    the original result, the Server has one message, and it receives no reference and no action
-    flag of the earlier chat."""
-    with fixture_directory() as directory, _relay("send_message", True) as relay:
-        sender = Developer(Path(directory), "alice", relay.server_port)
-        with _leader_stack(directory, sender, relay, 1) as (api, _child, _reads):  # the owner signs in to bind the session
-            params = _prepare(api, sender, "send_message")
-            room = params["room_id"]
-            message = {"room_id": room, "text": TEXT, "client_message_id": KEY}
-            with pytest.raises(ClientError) as lost:
-                _call(sender, "send_message", message, SESSION)
-            assert lost.value.code == "command_outcome_unknown"
-            earlier = _status(sender, room=room)
-            assert earlier["operation_ref"] and earlier["state"] == "unknown"
-            # The owner gives the member to a new session: the earlier chat's incarnation ends.
-            before = _epoch(sender)
-            _takeover(sender)
-            assert _epoch(sender) > before, "the incarnation did not change before the retry"
-            recovered = _call(sender, "send_message", message, SESSION)
-            assert recovered["room_id"] == room and recovered["text"] == TEXT, "not the original result"
-            for foreign in ("operation_ref", "can_retry", "can_withdraw", "can_stop_trying", "holds_slot", "state", "reason"):
-                assert foreign not in recovered, f"the recovered result carries {foreign} of the earlier chat"
-            sends = [request for request, _reply in relay.posts if request["parameters"].get("client_message_id") == KEY]
-            assert len(sends) == 2 and sends[1]["operation_id"] == sends[0]["operation_id"], "not the same operation"
-            assert len(_visible(api, sender, {"room_id": room, "text": TEXT})) == 1, "more than one message on the Server"
-            with pytest.raises(ClientError) as foreign:
-                _status(sender, room=room)
-            assert foreign.value.code == "not_found", "the new session received a reference or flags of the earlier chat"
+    over and sends the identical request with the same key. It recovers the original result,
+    the Server has one message, and it receives no reference and no action flag of the earlier
+    chat."""
+    with _relay("send_message", True) as relay:
+
+        async def run():
+            async with _TwoSessions(relay) as sessions:
+                room, first, second = sessions.room, sessions.first, sessions.second
+                message = {"room_id": room, "text": TEXT, "client_message_id": KEY}
+                status = {"room_id": room, "client_message_id": KEY}
+                await first("send_message", error="command_outcome_unknown", **message)
+                earlier = await first("message_status", **status)
+                assert earlier["operation_ref"] and earlier["state"] == "unknown"
+                # The second session takes the member over: the earlier chat's incarnation ends.
+                before = (await first("binding_status"))["bound_member"]["binding_epoch"]
+                taken = await second(
+                    "connect_binding",
+                    member_id=sessions.member,
+                    force=True,
+                    connect_wake=False,
+                )
+                assert taken["binding_epoch"] > before, "the incarnation did not change before the retry"
+                await second("message_status", error="not_found", **status)
+                recovered = await second("send_message", **message)
+                assert recovered["room_id"] == room and recovered["text"] == TEXT, "not the original result"
+                for foreign in ("operation_ref", "can_retry", "can_withdraw", "can_stop_trying", "holds_slot", "state", "reason"):
+                    assert foreign not in recovered, f"the recovered result carries {foreign} of the earlier chat"
+                sends = [request for request, _reply in relay.posts if request["parameters"].get("client_message_id") == KEY]
+                assert len(sends) == 2 and sends[1]["operation_id"] == sends[0]["operation_id"], "not the same operation"
+                visible = _visible(sessions.api, sessions.client, {"room_id": room, "text": TEXT})
+                assert len(visible) == 1, "more than one message on the Server"
+                await second("message_status", error="not_found", **status)
+
+        asyncio.run(run())
 
 
 # --- A room whose creator has a real account: the sender is its trusted leader ---------------------------
