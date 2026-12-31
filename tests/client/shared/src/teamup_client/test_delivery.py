@@ -904,7 +904,13 @@ def test_failed_turn_with_an_earlier_revision_returns_only_open_later_events(
     asyncio.run(run())
 
 
-def test_failed_turn_from_an_earlier_binding_returns_only_the_later_event(tmp_path, wake_history):
+@pytest.mark.parametrize(
+    "marks, sent", [((True, False), [31]), ((None, None), [])], ids=["proven", "unknown"],
+)
+def test_first_lookup_after_a_move_decides_over_a_failed_turn_seen_here(
+    tmp_path, wake_history, marks, sent
+):
+    """After a move only the Server's mark counts, not what this Client saw of the turn (#1026)."""
     harness = wake_history
 
     async def run():
@@ -918,13 +924,16 @@ def test_failed_turn_from_an_earlier_binding_returns_only_the_later_event(tmp_pa
                 codex_turn("Only A", client_id=f"teamup-wake-{slot.marker}", status="failed")
             )
             rig.view.target = replace(rig.view.target, binding_epoch=2)
+            rig.server.events = [
+                {"kind": "mention", "event_id": event, "wake_taken": mark,
+                 "message": {**notice(event), "text": original(event)}}
+                for event, mark in zip((30, 31), marks, strict=True)
+            ]
+            await rig.manager.sync_notifications(rig.session)
             assert not await settle_twice(rig, now)
             assert store.dispatch_slot(harness.thread) is None
-            assert store.state("scope", 31)["harness_state"] == "waiting"
-            for row in store.undecided("scope"):
-                assert (await rig.manager._hand_off("token", rig.session, row))[0] == "in_flight"
-                await end_turn(rig, harness)
-            assert originals(harness) == [31]
+            await run_delivery(rig, harness, sent)
+            assert originals(harness) == sent
 
     asyncio.run(run())
 
