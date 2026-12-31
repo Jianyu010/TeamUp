@@ -2645,3 +2645,19 @@ def test_two_open_prs_with_one_head_are_never_green(order: tuple[int, int]) -> N
     for number in order:
         assert "head is also the head of open PR" in _reason_of(gh, number)
     assert {state for _, state, _ in gh.posted} == {"pending"}
+
+
+@pytest.mark.parametrize("runs", ["none", "running", "failed"])
+@pytest.mark.parametrize("order", [(7, 9), (9, 7)], ids=["7-first", "9-first"])
+def test_the_sweep_starts_and_repeats_nothing_for_two_open_prs_with_one_head(
+    order: tuple[int, int], runs: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    earlier = [] if runs == "none" else [_run_of(n, **FOREIGN[runs]) for n in order]
+    gh = SharedHead(*earlier, open_=order)
+    gh.gates = {SHA: f"{AUTO_PENDING}{NO_REVIEW}"}
+    slot = 0 if order == (7, 9) else 1  # The sweep starts one pull request further each slot.
+    monkeypatch.setattr(time, "time", lambda: slot * SWEEP_SLOT_S + 5.0)
+    sweep(gh, REQUIRED, "run")
+    assert gh.dispatched == [] and gh.reran == []
+    others = [f"head is also the head of open PR #{n}" for n in reversed(order)]
+    assert gh.posted == [(SHA, "pending", f"{AUTO_PENDING}{other}") for other in others]
