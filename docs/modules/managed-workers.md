@@ -534,45 +534,6 @@ whose turn was running when the Client ended stays interrupted, counts against
 the budget and is reported to the lead under `wake-<event>`. An answered
 mention is done.
 
-**When the Server is away during registration or admission ([#1062](https://github.com/Jianyu010/TeamUp/issues/1062)).**
-After session approval, journal the admission step before each attempt.
-Use one [#1057 clock](https://github.com/Jianyu010/TeamUp/issues/1057)
-from the first unanswered operation through task join. Recheck authority
-at each retry. Keep the original reservation, conversation and binding.
-Never repeat the probe or approval.
-
-- Recover enrollment only with the same Server generation, account,
-  installation, session, credential and origin. Verify the member, binding
-  and wake settings without overriding a withdrawal.
-- Follow [room command recovery](room-sync.md). Keep `join-<task>`.
-  Only a definite `forbidden` and permission to invite allow `invite-<task>`
-  followed by `join-<task>-invited`. Never restore removed membership.
-- Read and acknowledge the current Board. Once participation on the open
-  task is confirmed, atomically replace the admission record with the
-  `queued` first turn below. Its clock is independent.
-
-At the limit, on definitive failure or when recovery is unsafe, record
-the failed launch and its pending report together. **If the Client stops
-during admission, the next Client makes the same failure record and reports
-the interrupted step without retrying the launch.** Resume any pending
-report after restart. Leave the task open. The slot stays used because
-the native conversation already started and a member may exist.
-
-Give the owner the task number, step and plain reason on stderr, for example
-`Worker for task #N stopped. The Client closed during registration.`
-When connected, apply the usual notice checks and delivery limits. Save one
-authorized sender before dispatch, preferring the worker if already in the
-room, otherwise the original controller. Never switch senders. Send once
-under `worker-<task>`, mentioning the requesting lead if different from the sender:
-`TeamUp · the worker for task #N could not launch. No answer will come.`
-No first turn or separate interruption notice follows.
-
-**When the controller sends as the lead, the message is a room record only.**
-[Senders receive no event](client-server-v1.md#transactions-and-errors).
-There is no automatic wake. Tell the owner on stderr to bring the failure
-directly to the lead's session. Do the same if no sender qualifies or
-delivery cannot be confirmed.
-
 **When the Server is away as a turn begins ([#1057](https://github.com/Jianyu010/TeamUp/issues/1057)).**
 A worker can have taken a mention and still be waiting to start its turn.
 Before starting the CLI, the Client confirms the worker's permission, the
@@ -596,22 +557,40 @@ wait immediately and silently. Client shutdown stops the wait immediately
 too. A new Client may resume a still-queued turn once after fresh checks,
 with the clock starting anew.
 
-**The first task turn.** After the worker joins the task it goes through the
-same checks and wait, without a mention to read. The identity probe,
-registration and admission are separate and are never replayed by this rule.
-The Client records the admitted first turn as `queued` in `launches` and
-clears the completed probe's process record in the same transaction. Only
-that explicit state permits a restart to resume this first turn. An ambiguous
-`starting` row is never enough. A worker whose first turn is `queued` is a
-worker the journal holds. Its mentions wait behind that turn. This order
-also holds after a Client restart.
+**The first task turn ([#1062](https://github.com/Jianyu010/TeamUp/issues/1062)).**
+After session approval, the Client records the launch as `queued` and clears
+the probe's process record in one transaction. Registration, room join,
+reading and acknowledging the current Board, and task join are the first
+checks of this turn. They share its 30-minute clock. A new Client may resume
+this queued turn once under the same restart rule. An ambiguous `starting`
+row never suffices. Mentions wait behind the first turn, including after
+restart. Never repeat the probe or approval. Keep one worker, one member
+and one budget slot for the request.
 
-At the limit the launch becomes `active`, before the message is sent.
-Subject to the same checks, the worker mentions the requesting lead under
-`worker-<task>` with
-`TeamUp · the worker for task #N could not start its first turn.` The task stays open.
-The first turn stays closed, but the worker remains available for later
-mentions, each of which can start its own turn if it passes the usual checks.
+Recheck permission before each retry. Repeat the unanswered call itself
+with the same credential and keys, even when its effect is visible, to
+release its place in the [queue](room-sync.md). Never restore a removed
+member. A real refusal ends the launch immediately except for the existing
+authorized invitation path after a confirmed `forbidden` on room join.
+Silence cannot trigger an invitation.
+
+At the limit a worker is admitted only if it has a member identity, belongs
+to the room, has acknowledged the current Board and participates in the task.
+The task stays open. Record the outcome before reporting it.
+
+- **Admitted.** The launch becomes `active`. Subject to the usual checks,
+  the worker mentions the requesting lead under `worker-<task>` with
+  `TeamUp · the worker for task #N could not start its first turn.`
+  The first turn stays closed. Later mentions may start their own turns.
+- **Never admitted.** The launch ends permanently as `blocked`. Show the
+  owner the task number and a redacted reason on stderr. If authorized,
+  the original controller posts `TeamUp · the worker for task #N could not launch. No answer will come.`
+  once under `worker-<task>` and mentions the requesting lead unless it is
+  that lead. A lead's own post [wakes nobody](client-server-v1.md#transactions-and-errors).
+  In that case or if delivery cannot be confirmed, direct the owner to
+  tell the lead's session.
+
+If the Client's queue reports that an unanswered call can no longer be repeated, the launch ends at once like a worker that was never admitted.
 
 **When retries stop.** The Client commits the gate's process identity
 and the turn's start together, before it sends "go". For a mention this
@@ -732,7 +711,7 @@ contents the owner would not authorize the harness to process.
 - An hour offline uses none of the limit. Thirty connected minutes without
   confirmation end the turn. If authorized, the lead gets one notice under
   the answer's key. A later recovery cannot start that turn.
-- The Client stops after recording admission or while a mention is queued. The next
+- The Client stops after queueing the first turn or while a mention is queued. The next
   Client rechecks and starts the waiting turn once. If the process record
   already committed, it never starts the turn again.
 - A save finishes after the gate expires. The CLI never runs and the fixed
@@ -740,13 +719,10 @@ contents the owner would not authorize the harness to process.
 
 ### Registration and admission examples
 
-- Registration loses its reply during a brief outage. The Client finds the
-  same member on recovery and continues with one worker and one reservation.
-- The Server adds the worker to the task but the reply is lost. The Client
-  confirms participation and queues one first turn, even after a duplicate
-  request for the same task.
-- The limit expires before room join. The local lead's own post appears
-  in history. The owner tells the session because the post cannot wake it.
-- The Client stops while waiting for task join. On restart it reports the
-  interrupted join once through the authorized worker after reconnection.
-  The first turn never runs.
+- A public or invite-only room loses each reply in turn. Repeating the
+  original calls leaves one member, one worker and one answer.
+- A restart during registration or task join resumes the same queued turn.
+- A private room's first refusal is lost and the queue rules out retry.
+  The controller reports failure immediately. No invitation follows.
+- A removed member stays out even after an invitation. A finished task
+  ends the wait in silence.
