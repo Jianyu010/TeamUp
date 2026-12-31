@@ -10,20 +10,23 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 from contextlib import closing
+from types import SimpleNamespace
 
 import pytest
 from teamup_client import _console
 from teamup_client._console import serve_console
 from teamup_client._notices import NoticeStore
+from teamup_client.ipc import ClientError
 from test_console_owner_release_routes import (
     QUERY,
     RELEASE,
     REVIEW,
+    SESSION,
     TOKEN,
     Reader,
     connect,
 )
-from test_delivery import Rig
+from test_delivery import Rig, codex_turn
 from test_delivery import wake_history as _wake_history  # noqa: F401  (registered as a fixture below)
 from test_owner_release import (
     ReleaseServer,
@@ -34,6 +37,7 @@ from test_owner_release import (
     review,
     slot_gone,
 )
+from test_owner_release_guards import console_session, coordinator, rpc_for
 
 from tests._env import allow
 
@@ -168,3 +172,140 @@ def test_a_release_without_a_decision_is_503_although_the_account_check_succeeds
         assert reader.calls == ["account check", None, "account check", confirmation]
 
     asyncio.run(scenario())
+
+
+# --- a release that the queue blocks ---------------------------------------------------------
+
+
+class Chat(Reader):
+    """The Console's reader in front of the real Coordinator, delivery and store."""
+
+    def __init__(self, real, session):
+        super().__init__()
+        self.real, self.session = real, session
+
+    async def codex_release(self, session_id, expected_member, confirmation=None):
+        if confirmation is None:
+            return await self.real.console_release_review(self.session.id)
+        return await self.real.console_release_chat(self.session.id, **confirmation)
+
+
+def released_over_http(harness, case):
+    """Give ``case`` a blocked chat and the two session routes of a real Console over it."""
+
+    async def run():
+        now = [1000.0]
+        with closing(sqlite3.connect(":memory:")) as db:
+            rig = enabled(Rig(
+                NoticeStore(db), view=harness.view, queue=harness.driver, server=AskedServer(),
+                monotonic=lambda: now[0],
+            ))
+            await block(rig, harness)
+            session = SimpleNamespace(**{**vars(console_session(rig)), "id": SESSION})
+            real, _ = coordinator(rig, session)
+            async with serve_console(Chat(real, session), account_checked=True) as endpoint:
+                base, secret, client = connect(endpoint)
+
+                async def post(path, body):
+                    answer = await client.post(
+                        path, params=QUERY, json=body, timeout=allow(30),
+                        headers={"Authorization": "Bearer " + secret, "Origin": base},
+                    )
+                    return answer.status_code, answer.json()
+
+                async def confirm(token):
+                    return await post(RELEASE, {
+                        "token": token, "no_turn_running": True, "responsibility": True,
+                    })
+
+                try:
+                    status, listed = await post(REVIEW, {})
+                    assert (status, listed["state"]) == (200, "ready")
+                    await case(rig, listed["token"], confirm, now)
+                finally:
+                    await client.aclose()
+            assert not slot_gone(rig, harness)
+
+    asyncio.run(run())
+
+
+class Queue:
+    """The driver's queue check. ``found`` is what it finds at the named check of a release:
+    the first comes before the completions and the last after them."""
+
+    def __init__(self, monkeypatch, harness, check, found):
+        self.check, self.found, self.rig, self.jumped = check, found, None, 0.0
+        monkeypatch.setattr(harness.driver, "inspect_queue", self.inspect)
+
+    def start(self, rig):
+        """The review is over. From here on, the loop's clock can jump."""
+        self.rig, loop = rig, asyncio.get_running_loop()
+        clock = loop.time
+        loop.time = lambda: clock() + self.jumped
+
+    async def inspect(self, address):
+        if self.rig is None:
+            return "empty"
+        if self.check != ("last" if self.rig.server.handled == {30, 31} else "first"):
+            return "empty"
+        if self.found == "no answer":
+            self.jumped += 5  # the limit of one queue check, not of the whole request
+            await asyncio.Event().wait()
+        if isinstance(self.found, Exception):
+            raise self.found
+        return self.found
+
+
+@pytest.mark.parametrize("check", ["first", "last"])
+@pytest.mark.parametrize("found, named", [
+    ("pending", "pending"),
+    ("unknown", "unknown"),
+    (ConnectionError("planted by the test"), "unknown"),
+    ("no answer", "unknown"),
+], ids=["waiting work", "incomplete", "failed", "no answer in time"])
+def test_a_release_that_the_queue_blocks_names_the_queue(monkeypatch, harness, check, found, named):
+    """F8: both queue checks of a release name what they found, just as the review does. The
+    comparison is exact, so the answer holds no message text and no names either."""
+    queue = Queue(monkeypatch, harness, check, found)
+
+    async def case(rig, token, confirm, now):
+        queue.start(rig)
+        assert await confirm(token) == (409, {"state": "blocked", "released": False, "queue": named})
+        # The completions stand after the last check, and none was sent before the first.
+        assert rig.server.handled == ({30, 31} if check == "last" else set())
+
+    released_over_http(harness, case)
+
+
+@pytest.mark.parametrize("refusal", [
+    "another confirmation", "old", "used while the queue was blocked", "completion fails",
+    "completion check fails", "a turn is running", "the setting is switched off during the check",
+])
+def test_every_other_refused_release_names_no_queue(monkeypatch, harness, refusal):
+    """F8, the other side: the queue isn't the reason, so the answer doesn't mention it."""
+
+    async def case(rig, token, confirm, now):
+        def lost():
+            raise ClientError("unavailable", "planted by the test")
+
+        if refusal == "another confirmation":
+            token = TOKEN
+        elif refusal == "old":
+            now[0] += 120
+        elif refusal == "used while the queue was blocked":
+            # The Client still remembers what that check found, but this refusal has another reason.
+            harness.queued.append({"id": "item-1", "input": "later work"})
+            assert (await confirm(token))[0] == 409
+            assert reason(rig) == "queue_pending"
+        elif refusal == "completion fails":
+            rig.server.after_completion = lost
+        elif refusal == "completion check fails":
+            rig.server.before_answer = lost
+        elif refusal == "a turn is running":
+            running = codex_turn("another turn", client_id="other", status="inProgress")
+            rpc_for(monkeypatch, turns=[{**running, "itemsView": "full"}, *harness.turns])
+        else:
+            rig.server.before_answer = rig.manager.invalidate_release_reviews
+        assert await confirm(token) == (409, {"state": "blocked", "released": False})
+
+    released_over_http(harness, case)
