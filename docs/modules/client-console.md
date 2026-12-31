@@ -350,7 +350,7 @@ Never cache a review.
 On both session routes, a queue check that returns `unknown`, including
 when it reaches its own five-second limit, is a decision to block. Return
 409 `{"state":"blocked","eligible":false,"queue":"unknown"}` for review
-and 409 `{"state":"blocked","released":false}` for release. Return
+and 409 `{"state":"blocked","released":false,"queue":"unknown"}` for release. Return
 503 `{"state":"unavailable"}` only when the Console cannot obtain a decision,
 for example when the overall request times out.
 
@@ -359,6 +359,10 @@ for example when the overall request times out.
   `POST /api/codex-owner-release` accepts exactly `{"enabled":true}` or false
   and returns the saved setting in the same shape. Store it in the local
   profile's notice database per signed-in owner, off by default.
+  If the Client refuses a change, the page restores the saved value in the
+  checkbox. If the page receives no answer to the POST, it reads the setting
+  again with GET and shows the returned value. If that read also fails, the
+  page hides the checkbox until it can verify the saved value.
 - `POST /api/sessions/release-review` takes `{}`. It changes no delivery,
   receipt or queue state. Success returns
   `{"state":"ready","eligible":true,"queue":"empty","mentions":[{"event_id":"41","room_id":"UUID","message_id":"32","handled":false}],"token":"…"}`.
@@ -377,8 +381,14 @@ for example when the overall request times out.
   Apply the [owner confirmation and completion rules](harness-delivery.md#codex-submission-and-turn-correlation).
   Success returns `{"state":"ready","released":true}`. A stale or reused
   confirmation, failed completion or unsafe release returns
-  409 `{"state":"blocked","released":false}`. On any uncertain outcome,
-  refresh the review before retrying. Confirmed completions stand.
+  409 `{"state":"blocked","released":false}`. If either queue check blocks
+  release, the body also includes `"queue":"pending"` for queued work or
+  `"queue":"unknown"` for an incomplete or failed check, just as for review.
+  Other refusals omit `queue`. The refusal body contains no message text or
+  names. Older pages ignore the extra field. Older Clients omit it, so the
+  page keeps the general refusal message when the field is absent.
+  On any uncertain outcome, refresh the review before retrying. Confirmed
+  completions stand.
 
 ### Silent account renewal on macOS
 
