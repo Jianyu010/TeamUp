@@ -13,6 +13,7 @@ receipt, credentials or private path, in content or in errors.
 from __future__ import annotations
 
 import asyncio
+import json
 
 import pytest
 from teamup_client.ipc import ClientError
@@ -94,6 +95,31 @@ def test_the_tool_returns_the_disposition_and_a_safe_text(monkeypatch):
     text = result.content[0].text
     assert "Delivery unknown" in text and "Do not post again" in text
     for forbidden in ("wake-41", "Private draft", REF, "text"):
+        assert forbidden not in text
+
+
+@pytest.mark.parametrize("older", [False, True], ids=["this-client", "older-client"])
+def test_a_failed_send_shows_both_flags_and_keeps_the_reference_out_of_the_text(monkeypatch, older):
+    """The error of ``teamup_send_message`` carries the whole disposition as metadata, and in the
+    text everything but the reference. An older Client reports neither flag nor a reference;
+    each missing flag counts as false (mcp-client-v1.md, "Results")."""
+    flags = {"can_withdraw": False, "can_stop_trying": False}
+    known = {k: v for k, v in DISPOSITION.items() if k not in {*flags, "operation_ref"}}
+    reported = known if older else DISPOSITION
+    adapter(
+        monkeypatch,
+        ClientError("command_outcome_unknown", "The outcome is unknown.", disposition=reported),
+    )
+    result = asyncio.run(
+        tool("teamup_send_message", {"room_id": ROOM, "client_message_id": "wake-41", "text": "Private draft"})
+    )
+    assert result.isError
+    assert result.meta["disposition"] == reported | flags
+    text = result.content[0].text
+    assert text.startswith("command_outcome_unknown:")
+    shown, _ = json.JSONDecoder().raw_decode(text[text.index("{"):])
+    assert shown == known | flags
+    for forbidden in (REF, "operation_ref", "wake-41", "Private draft"):
         assert forbidden not in text
 
 
