@@ -183,6 +183,7 @@ The `gate/*` labels correspond to layer 2 and 3 checks. Each failure has one lab
 | `gate/linux-st-cross-failed` | `3 · Linux ST · 跨组件` |
 | `gate/windows-ut-server-members-failed` | `3 · Windows UT · Server Members` |
 | `gate/windows-ut-server-failed` | `3 · Windows UT · Server` |
+| `gate/windows-ut-server-core-failed` | `3 · Windows UT · Server Core` |
 | `gate/windows-ut-client-failed` | `3 · Windows UT · Client` |
 | `gate/windows-ut-failed` | `3 · Windows UT` |
 | `gate/windows-st-failed` | `3 · Windows ST` |
@@ -271,6 +272,7 @@ Use the label names, colors, and descriptions in this table. Run `python3 -m scr
 | gate/linux-st-cross-failed | E99695 | Cross-component system tests failed |
 | gate/windows-ut-server-members-failed | E99695 | Windows Server member unit tests failed |
 | gate/windows-ut-server-failed | E99695 | Windows Server unit tests failed |
+| gate/windows-ut-server-core-failed | E99695 | Windows Server core unit tests failed |
 | gate/windows-ut-client-failed | E99695 | Windows Client unit tests failed |
 | gate/windows-ut-failed | E99695 | Windows CI script tests failed |
 | gate/windows-st-failed | E99695 | Windows system tests failed |

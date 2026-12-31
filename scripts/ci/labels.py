@@ -61,6 +61,7 @@ GATE_LABELS = {
     "3 · Install": "gate/install-failed",
     "3 · Windows UT · Server Members": "gate/windows-ut-server-members-failed",
     "3 · Windows UT · Server": "gate/windows-ut-server-failed",
+    "3 · Windows UT · Server Core": "gate/windows-ut-server-core-failed",
     "3 · Windows UT · Client": "gate/windows-ut-client-failed",
     "3 · Windows UT": "gate/windows-ut-failed",
     "3 · Windows ST": "gate/windows-st-failed",
