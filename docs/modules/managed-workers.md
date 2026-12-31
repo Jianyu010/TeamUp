@@ -231,6 +231,8 @@ or permission. The supervisor never changes the owner's installation defaults.
   and use the standard event-specific reply key. Queue acceptance alone is
   distinct from a committed reply. A restart may resume a queued event only
   if dispatch to the model never started. A task remains open for the lead to review.
+  A mention that arrives before the worker is restored waits for it; see
+  [A mention that arrives before the worker is restored](#a-mention-that-arrives-before-the-worker-is-restored).
 - The supervisor rechecks the policy and bindings before acting. A lost
   binding, a closed task, an expired grant or an unexpected native ID stops
   further handoff. The operator can inspect redacted transitions on stderr.
@@ -427,6 +429,93 @@ unreported.
 The Client skips malformed records individually and logs a redacted
 diagnostic. A failed signal is never reported as a successful stop.
 
+### A mention that arrives before the worker is restored
+
+The Client delivers waiting mentions as soon as it connects, while the
+supervisor is still taking its workers back. In
+[#1041](https://github.com/Jianyu010/TeamUp/issues/1041) a mention that came
+first found no active worker, was refused and was recorded as `failed`. That
+state is final, so nothing tried again when the worker was back a moment later.
+Only background workers are affected; a chat a person opened keeps its existing
+states.
+
+**Not restored yet is not a refusal.** While the journal still holds the worker
+and the Client has not finished its attempt to take it back, the mention waits.
+The Client records it as `waiting`, never as `failed`, and offers it again as
+soon as the worker is restored. It is then delivered once, and the mentions for
+one worker are delivered in the order they arrived. A waiting mention keeps its
+place among that worker's mentions, holds no dispatch slot and no room-command
+slot, and never holds up a mention for another session.
+
+**A real refusal stays final.** A mention is refused as today when there is no
+permission, the follow-up limit is reached, the notice is of the wrong kind, or
+the journal records the worker as ended: the state is `failed`, nothing new goes
+to the lead, and the next mention is judged on its own. A real refusal is
+decided without waiting.
+
+**How long a mention waits.** The wait ends with the first of these.
+
+- The worker is restored: the mention starts it, once.
+- The mention is refused for a real reason: it is final.
+- The worker's task has ended: the mention gets a final state.
+- The Client has given the worker up: the mention gets a final state. It gives
+  a worker up when the record is invalid, the policy no longer allows it, or
+  the controller's or the worker's binding, membership or account proof no
+  longer matches the record.
+- The wait has lasted 30 minutes: the mention gets a final state.
+
+The 30 minutes count only while this Client runs and is connected to the
+Server. A Client start begins them anew, and at a start the attempt to restore
+the worker comes first: a mention read before the worker is back waits for that
+attempt. A mention can therefore wait through several Client runs, and each run
+gives it the full limit. A Client that is not running, or not connected, decides
+nothing and consumes none of the limit.
+
+**What the requesting lead sees.** While the mention waits, the lead sees
+nothing. When it is delivered, the lead finds the worker's answer under
+`wake-<event>` as today. When the wait ends with a final state, the Client tells
+the lead in the room, as the worker's member, under the same key and mentioning
+the lead like a result: `TeamUp · the worker for task #N will not answer this
+mention.` The message names the task and nothing else. It takes the answer's
+place, so the Server records the mention as handled and the mention can never
+start a turn later. It follows the same delivery limit as the interruption
+notice: an unresolved send is retried under the same key, later answers for that
+task wait for settlement, and retrying never restarts the worker.
+
+The message goes out only if the usual checks still allow it: the policy, the
+member and the open task. If they do not, the Client sends nothing, leaves a
+redacted line on stderr and keeps the final state locally. A task that has ended
+is such a case. A refused notice is never replaced by a message under another
+key. The final state does not depend on the notice: a mention that got it is
+never offered again, whether or not the lead was told.
+
+**A mention the worker has already taken.** The journal's record for the task
+and event is the proof that the worker took a mention, and it is written before
+the turn starts. A mention with such a record is not waiting: the Client never
+offers it again and never starts a second turn for it. After a Client crash the
+record decides. A mention whose turn never started resumes once, as today. A
+mention whose turn was running when the Client ended stays interrupted, counts
+against the budget and is reported to the lead under `wake-<event>`. An answered
+mention is done.
+
+**After a Client crash.** A mention that was waiting is still waiting: the local
+state and the Server's unprocessed mention both survive, the next Client
+attempts to restore the worker before it offers the mention, and the 30 minutes
+begin anew. A mention the journal records is taken, as above. A submission that
+was interrupted before the journal recorded the mention keeps the existing rule
+and becomes `unknown`: the Client cannot tell whether that attempt came from
+this version or an older one, and reopening it could start a mention an older
+version recorded as final, so it does not reopen it.
+
+**Mentions an older version recorded as `failed`.** They stay `failed`. The
+update migrates nothing and a final state is never offered again, so nothing old
+starts by surprise. A mention an older version left undecided was not refused
+and follows this rule like any other waiting mention.
+
+**Older Clients.** Nothing new is stored and the Server is unchanged. An older
+Client keeps its behavior and can still refuse a mention that arrives before its
+worker is restored; it treats a `waiting` mention as it did before.
+
 ### Simple use cases
 
 Each line says what must be seen. The tests come from these.
@@ -455,6 +544,23 @@ Each line says what must be seen. The tests come from these.
 | A child that left the group on purpose | it keeps running, as today |
 | An older journal | nothing is stopped; everything else works as before |
 | The same situations on Linux | the same answers and the same 2 seconds |
+| A mention arrives while the Client is taking the worker back | the mention is not refused, and the worker's answer appears in the room once |
+| Two mentions arrive before the worker is restored | the older one is answered first and the newer one after it, each exactly once |
+| A mention waits for one worker while other sessions receive mentions | the other sessions' mentions are delivered without waiting for it |
+| A mention waits while the Server is away | it keeps waiting, and none of the 30 minutes pass while the Client is not connected |
+| The Client was stopped, a mention arrived, and the Client starts again | the Client attempts to restore the worker first, the mention is delivered once, and the 30 minutes begin anew |
+| A real refusal is found: no permission, limit reached, wrong kind, worker ended | the mention is final as today, nothing new goes to the lead, and the next mention is judged on its own |
+| 30 connected minutes pass and the worker is still not restored | the lead finds one message under `wake-<event>` that names the task and says the mention will not be answered, and nothing starts later |
+| The Client has given the worker up while the policy, the member and the open task still allow a message | the same message, and the mention is never offered again |
+| The worker's task has ended while a mention waits | nothing is sent to the room, the mention is final, and a redacted line is on stderr |
+| The policy or the member no longer allows the message | nothing is sent, the mention is final, and a redacted line is on stderr |
+| The final message cannot be sent, or its outcome is unknown | nothing goes out under another key, the notice is retried under the same key, and the mention stays final |
+| The worker took a mention and the Client ends before the turn starts | the mention resumes once and is never run a second time |
+| The worker took a mention, its turn was running, and the Client ends | the mention is not run again, the turn counts against the budget, and the lead finds the interruption message under `wake-<event>` |
+| A submission was interrupted before the journal recorded the mention | it becomes `unknown` as today and is never offered again |
+| A mention an older version recorded as `failed` | it stays `failed` and nothing starts for it after the update |
+| A mention an older version left undecided | it waits like any other waiting mention and is delivered once when the worker is restored |
+| An older Client reads the state | it behaves as before and can still refuse a mention that arrives before its worker is restored |
 
 Use a trusted, dedicated workspace and OS account. Native tools run with the
 local user's rights and their own permission settings. A separate HOME is

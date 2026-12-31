@@ -401,13 +401,16 @@ Room control notices use the same permission and have no sender. When the permis
 | `harness_state` | Meaning |
 | --- | --- |
 | `not_allowed` | No wake permission matches. The notification is available through `teamup_notifications`. Not final: see [Replaying `not_allowed` mentions](#replaying-not_allowed-mentions). |
-| `waiting` | A permission matches, and delivery will resume in order when the session attaches. |
+| `waiting` | A permission matches, and delivery will resume in order when the session attaches or a managed worker is restored. |
 | `submitting` | Submission is in progress. On restart, reconcile unfinished Codex submissions and hold the slot until their outcome is known or the binding switches. |
 | `in_flight` | Codex may have queued or started this event. TeamUp holds the next wake pending event-specific evidence. |
 | `submitted` | The Client wrote to the session socket, the Codex CLI queued the message, or Kimi Daimon accepted the control RPC. The submission reached the harness boundary, but that alone does not establish that a turn started. |
 | `failed` | The eligibility recheck failed, the socket was unavailable, no Driver exists for this `kind`, a harness CLI failed, or Kimi Daimon returned a definitive RPC error. |
 | `unknown` | Submission was interrupted, the Codex CLI timed out, or the Kimi connection failed or timed out after the request was sent. The outcome is unknown. |
 | `skipped` | The notification predates the upgrade. |
+
+A mention for a managed worker is `waiting`, never `failed`, while its worker
+is not restored yet; see [A mention that arrives before the worker is restored](managed-workers.md#a-mention-that-arrives-before-the-worker-is-restored).
 
 ### Automatic room wake grants
 
