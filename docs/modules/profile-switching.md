@@ -128,8 +128,8 @@ of the shown profile and every listed Client with a [personal Server](personal-s
 ## What the person sees
 
 - Settings says **Opening “Work”… This window stays on “Home” until it is ready.** The other connections stay
-  selectable, and choosing one replaces the first choice. Closing Settings withdraws it. The warning before the
-  switch is [open: repository owner](one-client-per-device.md#open-repository-owner).
+  selectable, and choosing one replaces the first choice. Closing Settings withdraws it. The window warns before
+  every switch, names how many chats go offline, and the switch can be cancelled.
 - **Save & connect** says **Checking and opening “Work”… This window stays on “Home” until it is ready.** The form waits
   for its answer. Closing Settings, with **×** or Escape, withdraws the opening. The connection may still be saved.
 - On success the window shows the other Workspace, its sign-in form or its connection problem.

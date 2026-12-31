@@ -1,6 +1,6 @@
 # One Client on a device, one active connection (#991, part B)
 
-**Status:** contract for [#991](https://github.com/Jianyu010/TeamUp/issues/991), part B. No code exists yet, and none starts before the repository owner has answered the two open points below.
+**Status:** contract for [#991](https://github.com/Jianyu010/TeamUp/issues/991), part B. No code exists yet.
 It changes [Switching connection profiles](profile-switching.md), which is marked where the two pages disagree.
 
 ## The rule
@@ -9,14 +9,6 @@ A physical device runs one Client. Only one saved connection is active, and only
 
 **How it is kept.** One Client process for each saved connection, as today, plus a lock for the device that belongs to no profile. Switching in the window stops the Client of the connection that was shown and starts the Client of the other one. Nothing is moved or deleted, and the change can be undone by removing the lock and the stop on switch.
 
-## Open: repository owner
-
-These two points are the Lab lead's recommendation. They are not decided. The rest of this page names them where they matter.
-
-1. **What counts as one device.** Another user of the same computer has a Client of their own. WSL2 and Windows of the same person count as one device, because the rule speaks of the physical machine.
-   - **What could not be checked.** There was no Windows or WSL2 to try it on. Two ways are possible, and both need a proof on a real machine: one lock file in a Windows folder that WSL2 also mounts, if a `flock` taken through WSL2 on such a file conflicts with the byte-range lock the native Windows Client takes; or the native Windows Client answering on a loopback port of the Windows host that WSL2 can reach. If neither holds on a real machine, the rule cannot be kept across WSL2 and Windows, and this page says so instead.
-2. **The warning before a switch.** The window warns before every switch, not only the first: it names how many chats of the current connection will go offline, and it can be cancelled. Their rooms see those members as offline, exactly as when a Client is stopped today.
-
 ## The lock
 
 - **Where.** A lock file of the device, not of a profile: in the user's TeamUp configuration folder on macOS and Linux, and in `%LOCALAPPDATA%\TeamUp` on native Windows. Two profiles of one device take the same lock, and so does a profile in another folder. The folder comes from the system's user entry, the password database on macOS and Linux and the user profile folder from the system on Windows, never from `HOME` or another environment variable: a process with another `HOME` takes the same lock.
@@ -24,7 +16,8 @@ These two points are the Lab lead's recommendation. They are not decided. The re
 - **A crashed Client leaves nothing locked.** The system drops the lock when the process ends. The file may stay; a file that is not locked locks nothing.
 - **How a second Client recognizes the first.** It tries to take the lock without waiting. If it fails, it reads what the holder wrote into the lock file: the name of the connection, its profile path and the Server address.
 - **What it says.** `Another TeamUp Client is running on this device: connection “Work” (https://teamup.example.com). One Client runs on a device. To use this connection, switch to it in the TeamUp window; that stops the other Client. Nothing was lost.` The second Client then ends with a status of its own. It writes nothing and starts nothing.
-- **Who may hold it.** See [Open: repository owner](#open-repository-owner), point 1.
+- **Who may hold it.** Another user of the same computer has a Client of their own. WSL2 and Windows of the same person count as one device, because the rule speaks of the physical machine. The repository owner decided this on 2026-12-31 ([record](https://github.com/Jianyu010/TeamUp/issues/991#issuecomment-8247343598)).
+  - **What could not be checked.** There was no Windows or WSL2 to try it on. Two ways are possible, and both need a proof on a real machine: one lock file in a Windows folder that WSL2 also mounts, if a `flock` taken through WSL2 on such a file conflicts with the byte-range lock the native Windows Client takes; or the native Windows Client answering on a loopback port of the Windows host that WSL2 can reach. If neither holds on a real machine, the rule cannot be kept across WSL2 and Windows, and this page says so instead.
 - **A Client from before this change** does not hold the device lock and does not know the request to stop. A newer Client cannot see it, so the two can run side by side until the older one is stopped. The window finds it through the endpoint lock of the profiles in its catalog: if that lock is held, a Client runs there. The window tells the person which connection runs and how to stop it, and does not stop it itself.
 
 **At the update, one rule for all.** The connection selected in the window wins. The window asks every Client that holds the device lock to stop, after the same warning as for a switch, with the number of chats and running workers that will go offline; the selected connection starts when the lock is free. The window then tells the person which chats are offline and how to get them back, by switching to that connection.
@@ -34,7 +27,7 @@ These two points are the Lab lead's recommendation. They are not decided. The re
 ## Switching
 
 - **What the window does.** As in [Switching connection profiles](profile-switching.md), with one change: before the window moves, the Client of the connection that was shown is asked to stop, and the Client of the other connection is started once the device lock is free. The order is: check what can be checked without the lock (the profile, the launcher, the socket path); ask the shown Client to stop and wait for the lock; start the other Client; only then move the window. If the other Client cannot be started or reached, the shown Client is started again and the window stays where it was; the person sees the reason of the other connection and that the previous one runs again. If the previous Client cannot be started again either, the window shows a page that names both reasons and says that nothing was lost and how to start a Client by hand.
-- **The warning.** See [Open: repository owner](#open-repository-owner), point 2.
+- **The warning.** The window warns before every switch, not only the first: it names how many chats of the current connection will go offline, and it can be cancelled. Their rooms see those members as offline, exactly as when a Client is stopped today. The repository owner decided this on 2026-12-31 ([record](https://github.com/Jianyu010/TeamUp/issues/991#issuecomment-8247343598)).
 - **Nothing is cut off halfway.** The Client that is asked to stop
   1. stops accepting new requests at once;
   2. finishes what it has already accepted: a tool call from a session or a worker, a message it has passed to the Server and is waiting for, and a delivery it has started;
@@ -96,8 +89,8 @@ teamup-client serve --config <profile> --device <name>
 | `--device` with a profile outside a temporary folder, or with a Server on another computer | the Client refuses and says why |
 | The packaged app | it never passes `--device` |
 | An older Client runs, started by hand | a newer Client does not see it; the two run side by side until the older one is stopped |
-| Another user of the same computer starts a Client; WSL2 next to Windows | open: repository owner, point 1 |
-| The warning before a switch | open: repository owner, point 2 |
+| Another user of the same computer starts a Client; WSL2 next to Windows | it runs: the other user has a Client of their own; WSL2 next to Windows count as one device, which still needs a proof on a real machine |
+| The warning before a switch | the window warns every time, names how many chats go offline, and the switch can be cancelled |
 | The switch fails after 15 seconds | the request is withdrawn; the Client that was asked to stop accepts requests again; the device is as it was |
 | The other Client cannot be started after the shown one has stopped | the shown Client is started again and the window stays; the person sees the reason and that the previous connection runs again |
 | The previous Client cannot be started again either | a page names both reasons, says that nothing was lost and how to start a Client by hand |
