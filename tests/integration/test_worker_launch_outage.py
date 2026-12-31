@@ -426,6 +426,7 @@ def test_an_unanswered_call_is_repeated_as_itself(lab, relay):
         dsh, task = launch(lab)
         assert_one_worker_answered(lab, "client", dsh, task)
         assert lost.writes == [], "not every step was asked"
+        assert len(kept.unanswered) == 5, "not every step lost its answer"
         for place in kept.unanswered:
             first = kept.asked[place]
             if b'"kind"' not in first:
@@ -551,8 +552,8 @@ def test_a_check_that_cannot_be_repeated_after_admission_keeps_the_worker(lab, r
         room = lab.call("read_messages", limit=100)["messages"]
         member = launched(lab, task)["member"]
         assert [(row["sender_member_id"], row["client_message_id"], row["text"],
-                 row["mention_member_ids"]) for row in room] == [
-            (member, f"worker-{task['task_id']}", could_not_start(task), [lab.leader])]
+                 row["mention_member_id"]) for row in room] == [
+            (member, f"worker-{task['task_id']}", could_not_start(task), lab.leader)]
         assert turns(dsh) == 1, "the first turn ran"
         settled(lab, "client")
         time.sleep(2)
