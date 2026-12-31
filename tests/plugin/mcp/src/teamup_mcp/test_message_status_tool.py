@@ -100,6 +100,9 @@ def test_wrong_parameters_are_invalid_and_reach_no_client(monkeypatch, arguments
     calls = adapter(monkeypatch, {"methods": ["message_status"]})
     result = asyncio.run(tool("teamup_message_status", arguments))
     assert result.isError
+    assert result.content[0].text.startswith("invalid_request"), result.content[
+        0
+    ].text  # not "unknown tool"
     assert calls == [], calls
 
 
