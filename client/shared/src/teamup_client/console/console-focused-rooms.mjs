@@ -56,6 +56,8 @@ function invitationAnswer(result) {
   const word = invitationOutcomes.has(outcome?.state) && typeof outcome.can_retry === "boolean" ? outcome : null;
   if (word) {
     if (word.state === "refused") {
+      // The queue blocked the invitation itself before any send: nobody refused it.
+      if (result.state === "command_blocked") return {keep: false, text: invitationNotSent};
       // Never beside a text that promises a retry: this key is gone.
       const known = failures[result.state];
       const why = refusalReason(result) ?? (known === failures.unavailable ? null : known);

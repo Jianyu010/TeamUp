@@ -513,6 +513,7 @@ Each child creation and invitation keeps one `client_request_id` per acting sess
 | What the queue says | Key | What the page says |
 | --- | --- | --- |
 | `refused` | goes | "The invitation was refused." and the reason: the Server's documented reason, otherwise the known text for that code |
+| `refused` with the code `command_blocked`: the queue blocked the invitation itself | goes | "The invitation was not sent." |
 | `confirmed`, but no result to show | goes | "The invitation was sent, but its result can't be shown. Do not send it again." |
 | `never_sent` or `temporary`, `can_retry: false` | goes | "The invitation was not sent." |
 | `never_sent` or `temporary`, `can_retry: true` | stays | "The invitation was not sent. A retry repeats the same request." |
