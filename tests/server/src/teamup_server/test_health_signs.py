@@ -153,6 +153,34 @@ def test_a_fault_that_comes_while_a_commit_finishes_is_not_lost(core):
     assert not lost, f"the new fault was lost when it came at these steps after the commit: {lost}"
 
 
+def test_a_fault_that_comes_while_a_commit_finishes_has_its_own_age(core, monkeypatch):
+    """The commit ended the old fault, so a new one of the same kind counts from 0 seconds."""
+    ahead, aged, step = 0.0, {}, 0
+    monkeypatch.setattr(core_module, "monotonic", lambda: time.monotonic() + ahead)
+    while True:
+        step += 1
+        fail(core, sqlite3.SQLITE_IOERR)
+        ahead += STUCK_AFTER + 10
+        interruption = Interruption(step, lambda: fail(core, sqlite3.SQLITE_IOERR))
+
+        def count_from_the_commit(statement, interruption=interruption):
+            if statement.upper().startswith("COMMIT"):
+                interruption.counting = True
+
+        with interruption.watching(), core._transaction(write=True) as connection:
+            connection.execute("INSERT INTO health_signs VALUES (1)")
+            connection.set_trace_callback(count_from_the_commit)
+        after = core.storage_error()
+        if not interruption.fired:
+            break
+        if after is not None and after[1] >= STUCK_AFTER:  # a lost one is the case above
+            aged[step] = round(after[1])
+        write(core)
+        assert core.storage_error() is None
+    assert step > 1, "no step was interrupted"
+    assert not aged, f"a new fault got the old one's age, by step after the commit: {aged}"
+
+
 # --- the probe and the log, with a clock that only the test moves ----------------------------
 
 
@@ -342,6 +370,7 @@ def test_a_handler_that_ran_and_returned_is_progress_whatever_its_status(
     monkeypatch.setattr(main_module.Collaboration, "login", login)
     requesting = threading.Thread(target=request, daemon=True)
     requesting.start()
+    server.callers.append(requesting)
     try:
         wait_until(running.is_set, "the handler runs")
         with every_thread_taken(server):
