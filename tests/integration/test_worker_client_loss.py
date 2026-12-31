@@ -516,7 +516,14 @@ def test_restart_stops_only_proven_groups(lab, case):
         assert alive(home / "cli") and alive(home / "child")
         with journal(lab) as db:
             if case == "old_policy":
+                # An entry of unknown origin: another grant, and no installation once the
+                # journal records one. It stays silent today and with a correct fix, and
+                # its proven group is still stopped.
+                columns = {row[1] for row in db.execute("PRAGMA table_info(launches)")}
                 db.execute("UPDATE launches SET grant_id='old-policy' WHERE task=?", (task["task_id"],))
+                if {"install_id", "room_id", "lead_id"} <= columns:
+                    db.execute("UPDATE launches SET install_id=NULL, room_id=NULL, lead_id=NULL "
+                               "WHERE task=?", (task["task_id"],))
             if case == "nonleader":
                 from teamup_harnesses.keeper import start_time
 
