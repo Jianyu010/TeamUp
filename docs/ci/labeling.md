@@ -172,6 +172,8 @@ The `gate/*` labels correspond to layer 2 and 3 checks. Each failure has one lab
 | `gate/linux-coverage-failed` | `3 · Linux Coverage` |
 | `gate/linux-st-failed` | `3 · Linux ST` |
 | `gate/linux-st-workers-failed` | `3 · Linux ST · Workers` |
+| `gate/linux-st-workers-recovery-failed` | `3 · Linux ST · Workers · Recovery` |
+| `gate/linux-st-workers-lifecycle-failed` | `3 · Linux ST · Workers · Lifecycle` |
 | `gate/ai-review-failed` | `3 · AI Review` run failed for this pull request number and exact head commit |
 | `gate/type-check-failed` | `2 · Type Check` (mypy) |
 | `gate/secrets-failed` | `2 · Secrets` (gitleaks) |
@@ -183,6 +185,7 @@ The `gate/*` labels correspond to layer 2 and 3 checks. Each failure has one lab
 | `gate/linux-st-cross-failed` | `3 · Linux ST · 跨组件` |
 | `gate/windows-ut-server-members-failed` | `3 · Windows UT · Server Members` |
 | `gate/windows-ut-server-failed` | `3 · Windows UT · Server` |
+| `gate/windows-ut-server-core-failed` | `3 · Windows UT · Server Core` |
 | `gate/windows-ut-client-failed` | `3 · Windows UT · Client` |
 | `gate/windows-ut-failed` | `3 · Windows UT` |
 | `gate/windows-st-failed` | `3 · Windows ST` |
@@ -260,6 +263,8 @@ Use the label names, colors, and descriptions in this table. Run `python3 -m scr
 | gate/linux-coverage-failed | E99695 | Linux unit coverage is too low or incomplete |
 | gate/linux-st-failed | E99695 | Linux system tests failed |
 | gate/linux-st-workers-failed | E99695 | Linux worker integration tests failed |
+| gate/linux-st-workers-recovery-failed | E99695 | Linux worker recovery tests failed |
+| gate/linux-st-workers-lifecycle-failed | E99695 | Linux worker lifecycle tests failed |
 | gate/ai-review-failed | E99695 | AI review failed |
 | gate/type-check-failed | E99695 | Type check failed |
 | gate/secrets-failed | E99695 | Secret scan found a problem |
@@ -271,6 +276,7 @@ Use the label names, colors, and descriptions in this table. Run `python3 -m scr
 | gate/linux-st-cross-failed | E99695 | Cross-component system tests failed |
 | gate/windows-ut-server-members-failed | E99695 | Windows Server member unit tests failed |
 | gate/windows-ut-server-failed | E99695 | Windows Server unit tests failed |
+| gate/windows-ut-server-core-failed | E99695 | Windows Server core unit tests failed |
 | gate/windows-ut-client-failed | E99695 | Windows Client unit tests failed |
 | gate/windows-ut-failed | E99695 | Windows CI script tests failed |
 | gate/windows-st-failed | E99695 | Windows system tests failed |
