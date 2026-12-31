@@ -3608,6 +3608,9 @@ class Collaboration:
             if version < 14:
                 self._migrate_wake_batches(connection)
                 connection.execute("PRAGMA user_version = 14")
+            # Version 20 databases can predate wake proof. NULL means unknown.
+            if "wake_proof" not in {row["name"] for row in connection.execute("PRAGMA table_info(inbox_events)")}:
+                connection.execute("ALTER TABLE inbox_events ADD COLUMN wake_proof TEXT")
             self._migrate_trusted_pool(connection, version)
             if version < 15:
                 connection.execute("PRAGMA user_version = 15")
@@ -4223,10 +4226,6 @@ class Collaboration:
         inbox_columns = {
             row["name"] for row in connection.execute("PRAGMA table_info(inbox_events)")
         }
-        # Missing proof on old rows stays unknown. [] means provably untaken,
-        # and a nonempty record identifies the first turn that took the event.
-        if "wake_proof" not in inbox_columns:
-            connection.execute("ALTER TABLE inbox_events ADD COLUMN wake_proof TEXT")
         if "processed_at" not in inbox_columns:
             connection.execute("ALTER TABLE inbox_events ADD COLUMN processed_at TEXT")
         if "wake_attempt_epoch" not in inbox_columns:
