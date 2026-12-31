@@ -639,7 +639,7 @@ async def _owner(args):
             try:
                 return await call(socket_path, key, method, params)
             except ClientError as error:
-                if error.code != "confirmation_required" or not sys.stdin.isatty():
+                if error.code != "confirmation_required" or not _can_prompt():
                     raise
                 print(error.message, file=sys.stderr, flush=True)
                 print("Delete the credential? Type yes to go on: ", end="", file=sys.stderr, flush=True)
@@ -651,7 +651,7 @@ async def _owner(args):
         else:
             method = "decide_session"
             params["state"] = {"approve": "approved", "reject": "rejected"}[args.decision]
-            if args.decision == "approve" and sys.stdin.isatty():
+            if args.decision == "approve" and _can_prompt():
                 report = await call(socket_path, key, "sessions", {})
                 ordinary = report.get("worker_history_unavailable") is True
                 if ordinary:
@@ -668,7 +668,7 @@ async def _owner(args):
         if method == "decide_session" and params["state"] == "approved" and error.code == "unavailable":
             raise ClientError("unavailable", f"{error.message} Check sessions and run the command again.") from None
         raise
-    if method == "decide_session" and params["state"] == "approved" and not sys.stdin.isatty():
+    if method == "decide_session" and params["state"] == "approved" and not _can_prompt():
         print("Approved without a terminal. This records no proof of an owner decision.", file=sys.stderr)
     return result
 
@@ -691,8 +691,26 @@ def _origin_question(kind, row, requester=None):
     return f"Record {shown} as a normal session of this device?"
 
 
+def _can_prompt():
+    """Windows reports character devices such as NUL as terminals too."""
+    try:
+        if sys.stdin is None or not sys.stdin.isatty():
+            return False
+        if os.name != "nt":
+            return True
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+
+        handle = wintypes.HANDLE(msvcrt.get_osfhandle(sys.stdin.fileno()))
+        mode = wintypes.DWORD()
+        return bool(ctypes.windll.kernel32.GetConsoleMode(handle, ctypes.byref(mode)))
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
 def _asks(question):
-    print(question, flush=True)
+    print(question, file=sys.stderr, flush=True)
     try:
         answer = sys.stdin.readline()
     except (EOFError, KeyboardInterrupt, OSError):
@@ -763,7 +781,7 @@ async def _record_origin(args):
         raise ConfigError("A normal session does not name a requester")
     if kind is None and requester:
         raise ConfigError("--requester belongs to one background worker")
-    if not sys.stdin.isatty():
+    if not _can_prompt():
         print(
             "No terminal to answer the question, so nothing was recorded. Run this command "
             "at a terminal to record how a member came in.",

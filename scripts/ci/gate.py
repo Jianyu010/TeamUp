@@ -255,7 +255,7 @@ class GitHub:
             if not isinstance(batch, list) or len(batch) > 100:
                 raise urllib.error.URLError(f"invalid check-runs page {page}")
             count = data.get("total_count")
-            if count is not None and type(count) is not int:
+            if type(count) is not int:
                 raise urllib.error.URLError("invalid check-runs count")
             if page == 1:
                 total = count
@@ -466,7 +466,7 @@ class GitHub:
             (
                 str(e.get("created_at") or "")
                 for e in events
-                if e.get("event") == "base_ref_changed"
+                if fork_policy.changes_target(e)
             ),
             default="",
         )
@@ -1603,7 +1603,7 @@ def ready_is_stale(events: list[dict[str, Any]]) -> bool:
     changed = [
         str(e.get("created_at") or "")
         for e in events
-        if e.get("event") == "base_ref_changed"
+        if fork_policy.changes_target(e)
     ]
     return bool(added and changed) and str(added[-1].get("created_at") or "") <= max(changed)
 
