@@ -409,8 +409,10 @@ Room control notices use the same permission and have no sender. When the permis
 | `unknown` | Submission was interrupted, the Codex CLI timed out, or the Kimi connection failed or timed out after the request was sent. The outcome is unknown. |
 | `skipped` | The notification predates the upgrade. |
 
-A mention for a managed worker is `waiting`, never `failed`, while its worker
-is not restored yet; see [A mention that arrives before the worker is restored](managed-workers.md#a-mention-that-arrives-before-the-worker-is-restored).
+A mention for a managed worker is `waiting`, never `failed`, while the only
+obstacle is that its worker is not restored yet; a real refusal found while it
+waits is `failed` and sends no message. See [A mention that arrives before the
+worker is restored](managed-workers.md#a-mention-that-arrives-before-the-worker-is-restored).
 
 ### Automatic room wake grants
 
