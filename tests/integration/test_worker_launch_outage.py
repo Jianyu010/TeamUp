@@ -132,6 +132,31 @@ class Kept:
         return result
 
 
+class BoardChanges:
+    """The lead publishes a new Board while the worker waits for the answer to its
+    acknowledgement of the old one. The worker then reads the new Board and still has the old
+    one acknowledged."""
+
+    def __init__(self, relay):
+        self.acknowledged = threading.Event()  # the worker is about to hear of its acknowledgement
+        self.changed = threading.Event()  # the lead has published a new Board
+        self.held = False
+        self.passed_on_request, self.passed_on_answer = relay._request, relay._answer
+        relay._request, relay._answer = self.request, self.answer
+
+    def request(self, pair, state, target, data):
+        if data.startswith(b"POST") and BOARD in data:
+            state["board"] = True
+        return self.passed_on_request(pair, state, target, data)
+
+    def answer(self, pair, state, target, data):
+        if state.pop("board", False) and not self.held:
+            self.held = True
+            self.acknowledged.set()
+            self.changed.wait(30)
+        return self.passed_on_answer(pair, state, target, data)
+
+
 def the_same_call(first, again):
     """Whether ``again`` repeats ``first``: the same request line, the same credential and the
     same key, or, for a call that carries none, the same parameters."""
@@ -405,7 +430,8 @@ def test_an_unanswered_call_is_repeated_as_itself(lab, relay):
             first = kept.asked[place]
             if b'"kind"' not in first:
                 continue
-            assert any(the_same_call(first, again) for again in kept.asked[place + 1:]), \
+            assert any(the_same_call(first, again) for again in kept.asked[place + 1:]
+                       if b'"kind"' in again), \
                 f"this call was not repeated as itself: {name_of(first)}"
         assert invitations(lab) == [(lab.leader, launched(lab, task)["member"])], \
             "not exactly one invitation"
@@ -435,21 +461,38 @@ def test_a_request_that_never_reaches_the_server_is_asked_again(lab, relay, writ
         assert_one_worker_answered(lab, "client", dsh, task)
 
 
-@pytest.mark.parametrize("write", [JOIN_ROOM, INVITE], ids=["the refused join", "the invitation"])
-def test_a_request_that_never_reaches_the_server_is_asked_again_in_a_private_room(lab, relay, write):
-    """Silence is no refusal: the join is asked again, is refused, and the worker is invited."""
+def test_an_invitation_that_never_reaches_the_server_is_asked_again(lab, relay):
+    """The lead's invitation is asked again under the same key, and there is one invitation."""
     make_private(lab)
-    never = NeverArrived(relay, write)
+    never = NeverArrived(relay, INVITE)
     with client(lab, "client", impatient=True):
         dsh, task = launch(lab)
         assert never.again.wait(30), "the Client did not ask again"
         try:
-            assert_no_trace(lab, task, write, launched(lab, task)["member"], private=True)
+            assert_no_trace(lab, task, INVITE, launched(lab, task)["member"], private=True)
         finally:
             never.looked.set()
         assert_one_worker_answered(lab, "client", dsh, task)
         assert invitations(lab) == [(lab.leader, launched(lab, task)["member"])], \
             "not exactly one invitation"
+
+
+def test_a_refused_join_that_never_reached_the_server_ends_the_launch(lab, relay):
+    """The Client asks again, and the Server refuses for real. After an attempt whose outcome it
+    does not know, the queue stops the join for good, and the launch ends at once like a worker
+    that was never admitted. No invitation follows."""
+    make_private(lab)
+    never = NeverArrived(relay, JOIN_ROOM)
+    with client(lab, "client", impatient=True):
+        dsh, task = launch(lab)
+        assert never.again.wait(30), "the Client did not ask again"
+        try:
+            assert_no_trace(lab, task, JOIN_ROOM, launched(lab, task)["member"], private=True)
+        finally:
+            never.looked.set()
+        room = assert_the_controller_said_so(lab, dsh, task)
+        assert [row["text"] for row in room] == [could_not_launch(task)]
+        assert in_the_room(lab) == set() and invitations(lab) == [], "an invitation followed"
 
 
 def test_a_server_that_is_away_for_a_while_does_not_stop_the_launch(lab, relay, limits):
@@ -459,7 +502,7 @@ def test_a_server_that_is_away_for_a_while_does_not_stop_the_launch(lab, relay, 
     limits(wait=6, first=1)
     with client(lab, "client", impatient=True):
         dsh, task = launch(lab)
-        wait_until(lambda: launched(lab, task)["member"], 30)
+        wait_until(lambda: launched_state(lab, task) and launched(lab, task)["member"], 30)
         relay.down()
         time.sleep(9)
         assert launched_state(lab, task) == "queued", "the launch ended while the Server was away"
@@ -471,15 +514,28 @@ def test_a_server_that_is_away_for_a_while_does_not_stop_the_launch(lab, relay, 
 def test_a_lost_task_join_under_a_changed_board_ends_the_launch_at_once(lab, relay):
     """Nobody refused the worker, and it can't be admitted: the controller says so at once. The
     limit is the real 30 minutes here, and the launch ends within seconds."""
+    board = BoardChanges(relay)
     never = NeverArrived(relay, JOIN_TASK, every=True)
     with client(lab, "client", impatient=True):
         dsh, task = launch(lab)
-        wait_until(lambda: never.count, 30)
-        board = lab.call("get_board")
-        lab.call("publish_board", expected_version=board["version"], rules="New rules",
+        assert board.acknowledged.wait(30), "the worker never acknowledged the Board"
+        lab.call("publish_board", expected_version=lab.call("get_board")["version"], rules="New rules",
                  protocol="New protocol")
-        room = assert_the_controller_said_so(lab, dsh, task)
-        assert [row["text"] for row in room] == [could_not_launch(task)]
+        lab.call("ack_board", version=lab.call("get_board")["version"])
+        earlier = lab.call("read_messages", limit=100)["messages"]  # what the new Board wrote
+        board.changed.set()
+        wait_until(lambda: never.count, 30)
+        wait_until(lambda: launched_state(lab, task) == "blocked", 40)
+        wait_until(lambda: len(lab.call("read_messages", limit=100)["messages"]) > len(earlier), 30)
+        room = lab.call("read_messages", limit=100)["messages"]
+        assert room[:len(earlier)] == earlier
+        assert [(row["sender_member_id"], row["client_message_id"], row["text"])
+                for row in room[len(earlier):]] == [
+            (lab.leader, f"worker-{task['task_id']}", could_not_launch(task))]
+        assert any(row[1] == task["task_number"] and row[2] for row in said(lab, "client")), "no reason on stderr"
+        assert_redacted(lab, "client")
+        assert_over(lab, "client", dsh, task, room)
+        assert lab.call("get_task", task_id=task["task_id"])["status"] == "open"
 
 
 def test_a_check_that_cannot_be_repeated_after_admission_keeps_the_worker(lab, relay):
