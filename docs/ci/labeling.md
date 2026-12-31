@@ -171,6 +171,7 @@ The `gate/*` labels correspond to layer 2 and 3 checks. Each failure has one lab
 | `gate/linux-ut-failed` | `3 · Linux UT` |
 | `gate/linux-coverage-failed` | `3 · Linux Coverage` |
 | `gate/linux-st-failed` | `3 · Linux ST` |
+| `gate/linux-st-identity-failed` | `3 · Linux ST · Identity` |
 | `gate/linux-st-workers-failed` | `3 · Linux ST · Workers` |
 | `gate/linux-st-workers-recovery-failed` | `3 · Linux ST · Workers · Recovery` |
 | `gate/linux-st-workers-lifecycle-failed` | `3 · Linux ST · Workers · Lifecycle` |
@@ -262,6 +263,7 @@ Use the label names, colors, and descriptions in this table. Run `python3 -m scr
 | gate/linux-ut-failed | E99695 | Linux Server member, script, WSL and Node unit tests failed |
 | gate/linux-coverage-failed | E99695 | Linux unit coverage is too low or incomplete |
 | gate/linux-st-failed | E99695 | Linux system tests failed |
+| gate/linux-st-identity-failed | E99695 | Linux chat identity, wake and remote worker integration tests failed |
 | gate/linux-st-workers-failed | E99695 | Linux worker integration tests failed |
 | gate/linux-st-workers-recovery-failed | E99695 | Linux worker recovery tests failed |
 | gate/linux-st-workers-lifecycle-failed | E99695 | Linux worker lifecycle tests failed |
