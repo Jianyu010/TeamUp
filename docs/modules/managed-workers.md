@@ -564,6 +564,8 @@ that explicit state permits a restart to resume this first turn. An ambiguous
 `starting` row is never enough. At the limit, subject to the same checks,
 the worker mentions the requesting lead under `worker-<task>` with
 `TeamUp · the worker for task #N could not start its first turn.` The task stays open.
+The first turn stays closed, but the worker remains available for later
+mentions, each of which can start its own turn if it passes the usual checks.
 
 **When retries stop.** The Client commits the gate's process identity
 and the turn's start together, before it sends "go". For a mention this
