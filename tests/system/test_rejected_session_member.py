@@ -11,6 +11,7 @@ import io
 import json
 import select
 import socket
+import sqlite3
 import threading
 import time
 from contextlib import closing, contextmanager, suppress
@@ -712,12 +713,48 @@ def test_a_reconnect_does_not_end_a_request_from_before(stack, answered):
     asyncio.run(asyncio.wait_for(exercise(), allow(120)))
 
 
-@pytest.mark.parametrize("change", ["none", "reconnect", "rejected", "taken_over"])
+# What spoils the Client's record of the lost send while its answer is held, and what undoes it.
+SPOILED = {
+    "unreadable": (  # No valid text: SQLite itself refuses to read the row.
+        "UPDATE room_commands SET created_at = CAST(x'ff' AS TEXT) WHERE kind = 'send_message'",
+        "UPDATE room_commands SET created_at = NULL WHERE kind = 'send_message'",
+    ),
+    "no_reference": (  # Readable, but not a reference.
+        "UPDATE room_commands SET operation_ref = 'broken' WHERE kind = 'send_message'",
+        "UPDATE room_commands SET operation_ref = lower(hex(randomblob(16))) WHERE kind = 'send_message'",
+    ),
+    "ambiguous": (  # A second current message of the same chat under the same key.
+        None,
+        "DELETE FROM room_commands WHERE operation_id = 'second'",
+    ),
+}
+
+
+def spoil(client, change, *, undo=False):
+    """Change the Client's stored commands behind its back."""
+    with closing(sqlite3.connect(str(client.socket_path) + ".rooms.sqlite3", timeout=30)) as db, db:
+        if SPOILED[change][undo] is None:
+            names = [row[1] for row in db.execute("PRAGMA table_info(room_commands)")]
+            other = {"operation_id": "'second'", "retry_key": "'second'", "blocked": "1",
+                     "operation_ref": "lower(hex(randomblob(16)))"}
+            db.execute(
+                f"INSERT INTO room_commands ({', '.join(names)}) "
+                f"SELECT {', '.join(other.get(name, name) for name in names)} "
+                "FROM room_commands WHERE kind = 'send_message'"
+            )
+            return
+        assert db.execute(SPOILED[change][undo]).rowcount == 1
+
+
+@pytest.mark.parametrize(
+    "change", ["none", "reconnect", "rejected", "taken_over", "unreadable", "no_reference", "ambiguous"]
+)
 def test_a_lost_send_names_its_message_only_while_the_chat_may_control_it(stack, change):
     """The answer to a send whose outcome is unknown is what ``message_status`` says at that
     moment, also after a reconnect. A chat that was rejected or taken over between the send
-    and its answer gets no reference, and neither does its successor (docs/modules/room-sync.md,
-    "Reading failures", #1001)."""
+    and its answer gets no reference, and neither does its successor. If the Client can't read
+    its record then, or finds two, it answers as before, without a reference
+    (docs/modules/room-sync.md, "Reading failures", #1001)."""
     server, client, door = stack("reference1001")
     thread, successor, witness_thread = str(uuid4()), str(uuid4()), str(uuid4())
 
@@ -763,31 +800,38 @@ def test_a_lost_send_names_its_message_only_while_the_chat_may_control_it(stack,
                 await second(
                     "connect_binding", member_id=member_id, force=True, connect_wake=False
                 )
+            elif change in SPOILED:
+                spoil(client, change)
             assert not send.done(), "the send ended before its answer was lost"
             held.go.set()
             with pytest.raises(ClientError) as lost:
                 await send
             error = lost.value
             assert error.code == "command_outcome_unknown", f"found {error}{door.story()}"
+            assert error.message.startswith("The room command outcome is unknown"), error.message
+            unknown = {
+                "state": "unknown", "reason": "outcome_unknown", "holds_slot": True, "can_retry": True,
+                "can_withdraw": False, "can_stop_trying": False,
+            }
             if change in {"none", "reconnect"}:
                 status = await local(
                     "message_status", {"room_id": room, "client_message_id": "lost"}
                 )
                 assert status["operation_ref"]
-                assert error.disposition == status == {
-                    "state": "unknown", "reason": "outcome_unknown",
-                    "holds_slot": True, "can_retry": True,
-                    "can_withdraw": False, "can_stop_trying": False,
-                    "operation_ref": status["operation_ref"],
-                }
+                assert error.disposition == status == unknown | {"operation_ref": status["operation_ref"]}
+            elif change in SPOILED:
+                assert error.disposition == unknown
+                with pytest.raises(ClientError):  # The record really can't be used now.
+                    await local("message_status", {"room_id": room, "client_message_id": "lost"})
+                spoil(client, change, undo=True)
+                status = await local(
+                    "message_status", {"room_id": room, "client_message_id": "lost"}
+                )
+                assert status == unknown | {"operation_ref": status["operation_ref"]}
+                assert status["operation_ref"]
             else:
-                if change == "rejected":
-                    assert error.disposition is None  # It hears no state at all any more.
-                else:
-                    assert "operation_ref" not in error.disposition, error.disposition
-                    assert error.disposition["state"] == "unknown"
-                    assert error.disposition["can_withdraw"] is False
-                    assert error.disposition["can_stop_trying"] is False
+                # A rejected chat hears no state at all any more.
+                assert error.disposition == (None if change == "rejected" else unknown)
                 await no_control(thread)
                 await no_control(successor)
             messages = (await witness("read_messages", room_id=room, limit=100))["messages"]
