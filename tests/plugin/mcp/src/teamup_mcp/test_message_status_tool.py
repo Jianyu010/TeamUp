@@ -59,27 +59,43 @@ async def tool(name, arguments, session=SESSION):
 
 
 def test_the_tool_returns_the_disposition_and_a_safe_text(monkeypatch):
-    calls = adapter(monkeypatch, lambda method, params: {"methods": ["message_status"]} if method == "message_controls" else DISPOSITION)
-    result = asyncio.run(tool("teamup_message_status", {"room_id": ROOM, "client_message_id": "wake-41"}))
+    calls = adapter(
+        monkeypatch,
+        lambda method, params: (
+            {"methods": ["message_status"]}
+            if method == "message_controls"
+            else DISPOSITION
+        ),
+    )
+    result = asyncio.run(
+        tool("teamup_message_status", {"room_id": ROOM, "client_message_id": "wake-41"})
+    )
     assert not result.isError
     assert result.structuredContent == DISPOSITION
     assert calls[0] == ("message_controls", {}, SESSION)
-    assert calls[1] == ("message_status", {"room_id": ROOM, "client_message_id": "wake-41"}, SESSION)
+    assert calls[1] == (
+        "message_status",
+        {"room_id": ROOM, "client_message_id": "wake-41"},
+        SESSION,
+    )
     text = result.content[0].text
     assert "Delivery unknown" in text and "Do not post again" in text
     for forbidden in ("wake-41", "Private draft", REF, "text"):
         assert forbidden not in text
 
 
-@pytest.mark.parametrize("arguments", [
-    {"room_id": ROOM},
-    {"client_message_id": "wake-41"},
-    {"room_id": "not-a-uuid", "client_message_id": "wake-41"},
-    {"room_id": ROOM, "client_message_id": "   "},
-    {"room_id": ROOM, "client_message_id": "x" * 129},
-    {"room_id": ROOM, "client_message_id": "wake-41", "text": "extra"},
-    {"room_id": ROOM, "client_message_id": "wake-41", "operation_ref": REF},
-])
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"room_id": ROOM},
+        {"client_message_id": "wake-41"},
+        {"room_id": "not-a-uuid", "client_message_id": "wake-41"},
+        {"room_id": ROOM, "client_message_id": "   "},
+        {"room_id": ROOM, "client_message_id": "x" * 129},
+        {"room_id": ROOM, "client_message_id": "wake-41", "text": "extra"},
+        {"room_id": ROOM, "client_message_id": "wake-41", "operation_ref": REF},
+    ],
+)
 def test_wrong_parameters_are_invalid_and_reach_no_client(monkeypatch, arguments):
     calls = adapter(monkeypatch, {"methods": ["message_status"]})
     result = asyncio.run(tool("teamup_message_status", arguments))
@@ -94,7 +110,9 @@ def test_foreign_or_missing_work_is_not_found_without_detail(monkeypatch):
         raise ClientError("not_found", "No such operation.")
 
     adapter(monkeypatch, answer)
-    result = asyncio.run(tool("teamup_message_status", {"room_id": ROOM, "client_message_id": "wake-41"}))
+    result = asyncio.run(
+        tool("teamup_message_status", {"room_id": ROOM, "client_message_id": "wake-41"})
+    )
     assert result.isError
     text = result.content[0].text
     assert text.startswith("not_found") and "wake-41" not in text and REF not in text
@@ -105,10 +123,14 @@ def test_an_older_client_refusing_the_probe_means_not_supported(monkeypatch):
         raise ClientError("invalid_request", "Unknown method.")
 
     calls = adapter(monkeypatch, answer)
-    result = asyncio.run(tool("teamup_message_status", {"room_id": ROOM, "client_message_id": "wake-41"}))
+    result = asyncio.run(
+        tool("teamup_message_status", {"room_id": ROOM, "client_message_id": "wake-41"})
+    )
     assert result.isError
     assert result.content[0].text.startswith("unsupported_capability")
-    assert [c[0] for c in calls] == ["message_controls"], "the question was sent although the support was unknown"
+    assert [c[0] for c in calls] == ["message_controls"], (
+        "the question was sent although the support was unknown"
+    )
 
 
 def test_a_lost_probe_reply_is_unavailable_and_sends_nothing(monkeypatch):
@@ -118,7 +140,9 @@ def test_a_lost_probe_reply_is_unavailable_and_sends_nothing(monkeypatch):
         raise AssertionError("the question must not be sent without support")
 
     calls = adapter(monkeypatch, answer)
-    result = asyncio.run(tool("teamup_message_status", {"room_id": ROOM, "client_message_id": "wake-41"}))
+    result = asyncio.run(
+        tool("teamup_message_status", {"room_id": ROOM, "client_message_id": "wake-41"})
+    )
     assert result.isError
     assert result.content[0].text.startswith("unavailable")
     assert [c[0] for c in calls] == ["message_controls"]
@@ -126,12 +150,27 @@ def test_a_lost_probe_reply_is_unavailable_and_sends_nothing(monkeypatch):
 
 def test_support_is_probed_for_each_connection_and_never_cached(monkeypatch):
     answers = iter([{"methods": ["message_status"]}, {"methods": []}])
-    calls = adapter(monkeypatch, lambda method, params: next(answers) if method == "message_controls" else DISPOSITION)
-    first = asyncio.run(tool("teamup_message_status", {"room_id": ROOM, "client_message_id": "wake-41"}))
-    second = asyncio.run(tool("teamup_message_status", {"room_id": ROOM, "client_message_id": "wake-41"}))
+    calls = adapter(
+        monkeypatch,
+        lambda method, params: (
+            next(answers) if method == "message_controls" else DISPOSITION
+        ),
+    )
+    first = asyncio.run(
+        tool("teamup_message_status", {"room_id": ROOM, "client_message_id": "wake-41"})
+    )
+    second = asyncio.run(
+        tool("teamup_message_status", {"room_id": ROOM, "client_message_id": "wake-41"})
+    )
     assert not first.isError
-    assert second.isError and second.content[0].text.startswith("unsupported_capability")
-    assert [c[0] for c in calls] == ["message_controls", "message_status", "message_controls"]
+    assert second.isError and second.content[0].text.startswith(
+        "unsupported_capability"
+    )
+    assert [c[0] for c in calls] == [
+        "message_controls",
+        "message_status",
+        "message_controls",
+    ]
 
 
 def test_the_tool_is_listed_only_with_its_two_parameters():
@@ -148,4 +187,6 @@ def test_the_tool_is_listed_only_with_its_two_parameters():
 
     names = {tool_.name for tool_ in asyncio.run(listed())}
     assert "teamup_message_status" in names
-    assert not {"teamup_withdraw_message", "teamup_stop_trying"} & names, "part A advertises no action of B or C"
+    assert not {"teamup_withdraw_message", "teamup_stop_trying"} & names, (
+        "part A advertises no action of B or C"
+    )
