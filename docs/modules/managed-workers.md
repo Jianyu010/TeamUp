@@ -545,8 +545,10 @@ task and original mention. No earlier answer authorizes the turn. Nothing
 starts until the whole check succeeds. Later mentions for this worker wait
 in order. Other workers continue.
 
-The same 30-minute limit above applies. Only time connected to the Server
-counts. A missing answer while connected consumes that time. A disconnect
+The same 30-minute limit above applies. The clock starts with the turn's own
+first check that gets no answer. Waiting behind another turn doesn't count.
+Only time connected to the Server counts. A missing answer while connected
+consumes that time. A disconnect
 pauses the clock. A retry does not reset it. At the limit the Client makes
 the turn final before attempting the same unanswered-mention notice under
 `wake-<event>`, with the same authority checks and delivery limits. A real
@@ -561,8 +563,13 @@ registration and admission are separate and are never replayed by this rule.
 The Client records the admitted first turn as `queued` in `launches` and
 clears the completed probe's process record in the same transaction. Only
 that explicit state permits a restart to resume this first turn. An ambiguous
-`starting` row is never enough. At the limit, subject to the same checks,
-the worker mentions the requesting lead under `worker-<task>` with
+`starting` row is never enough. A worker whose first turn is `queued` is a
+worker the journal holds. Its mentions wait behind that turn, including
+after a Client restart.
+
+At the limit the launch becomes `active` before the message is sent.
+Subject to the same checks, the worker mentions the requesting lead under
+`worker-<task>` with
 `TeamUp · the worker for task #N could not start its first turn.` The task stays open.
 The first turn stays closed, but the worker remains available for later
 mentions, each of which can start its own turn if it passes the usual checks.
