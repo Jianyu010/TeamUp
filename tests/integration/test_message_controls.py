@@ -663,6 +663,61 @@ def test_the_same_members_new_session_retries_the_identical_request_and_gets_onl
         asyncio.run(run())
 
 
+def test_a_takeover_back_to_the_same_session_id_at_a_higher_epoch_keeps_the_reference_hidden():
+    """room-sync.md, "Chat": the session ID alone is not the origin. The first chat sends with a
+    key, the second takes the member over, and the first takes it back under its own session ID
+    at a higher epoch. It still gets no reference of its earlier incarnation, and neither does
+    the second chat."""
+    with _relay("send_message", True) as relay:
+
+        async def run():
+            async with _TwoSessions(relay) as sessions:
+                room, first, second = sessions.room, sessions.first, sessions.second
+                status = {"room_id": room, "client_message_id": KEY}
+                take = {
+                    "member_id": sessions.member,
+                    "force": True,
+                    "connect_wake": False,
+                }
+                await first(
+                    "send_message",
+                    error="command_outcome_unknown",
+                    room_id=room,
+                    text=TEXT,
+                    client_message_id=KEY,
+                )
+                assert (await first("message_status", **status))["operation_ref"]
+                # The second session takes the member over.
+                before = (await first("binding_status"))["bound_member"]["binding_epoch"]
+                taken = await second("connect_binding", **take)
+                assert taken["binding_epoch"] > before, "the incarnation did not change"
+                # The Server fences the member after a forced takeover, so the first session
+                # cannot take it back at once.
+                await first("connect_binding", error="binding_cooldown", **take)
+                await asyncio.sleep(taken["cooldown_remaining_seconds"] + 1)
+                # The first session takes the member back under its own session ID.
+                back = await first("connect_binding", **take)
+                assert back["binding_epoch"] > taken["binding_epoch"], "the epoch did not rise again"
+                state = await first("binding_status")
+                assert state["session"]["session_key"] == sessions.first_thread, (
+                    "not the original session ID"
+                )
+                assert state["bound_member"]["binding_epoch"] == back["binding_epoch"]
+                # The old reference stays hidden: the same session ID at a higher epoch.
+                await first("message_status", error="not_found", **status)
+                await second("message_status", error="not_found", **status)
+                sends = [
+                    request
+                    for request, _reply in relay.posts
+                    if request["parameters"].get("client_message_id") == KEY
+                ]
+                assert len(sends) == 1, "the take-back sent the message again"
+                visible = _visible(sessions.api, sessions.client, {"room_id": room, "text": TEXT})
+                assert len(visible) == 1, "more than one message on the Server"
+
+        asyncio.run(run())
+
+
 # --- A room whose creator has a real account: the sender is its trusted leader ---------------------------
 
 
