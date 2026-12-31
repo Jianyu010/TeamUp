@@ -35,6 +35,8 @@ Collaboration calls Liveness in the same transaction as every post and directed 
 
 `rooms` is null when wake is permitted in every room, or a list of up to 500 room IDs (UUIDs, each listed once, compared without regard to case) the session's wake allowlist admits. The Client recomputes the report whenever wake settings, driver attachment or wake outcomes change, and sends it with every heartbeat. It returns the same report to the bound Agent as `wake_readiness` from `teamup_binding_status` and `teamup_connect_wake`, together with a `blocker` code; see [Wake readiness](mcp-client-v1.md#wake-readiness). Setting `wake_connected` alone never makes a report `ready`. A malformed body returns 422 `invalid_request` and records no heartbeat.
 
+A Client whose Server does not advertise `reachability_held` sends `no_driver` in place of `held`, so that a blocked member does not count as reachable; `wake_readiness` for the Agent keeps `held`.
+
 ### Server use
 
 Presence keeps the latest report with the heartbeat and expires both together after 45 seconds. `GET /v1/presence` adds `reachability` to each member entry while the member is online: `{state, rooms}`, where `rooms` is null or the report's list intersected with the rooms the requester currently shares with that member, so a member never learns about rooms outside its own scope. It is null when the member is offline or its Client sent no report. Collaboration stores the same report beside the member's leadership heartbeat for availability checks.
