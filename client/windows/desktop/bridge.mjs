@@ -106,7 +106,8 @@ async function mcp(calls) {
         if (['temporary','never_sent','unknown','refused','confirmed'].includes(state)
             && typeof reason==='string' && /^[a-z_]{1,48}$/.test(reason)
             && typeof holds_slot==='boolean' && typeof can_retry==='boolean') {
-          failure.disposition={state,reason,holds_slot,can_retry};
+          failure.disposition={state,reason,holds_slot,can_retry,
+            can_withdraw:outcome.can_withdraw===true,can_stop_trying:outcome.can_stop_trying===true};
         }
       }
       throw failure;

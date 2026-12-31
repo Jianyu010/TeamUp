@@ -93,9 +93,13 @@ def command_disposition(value) -> dict | None:
         return None
     if not all(isinstance(value.get(key), bool) for key in ("holds_slot", "can_retry")):
         return None
-    result = {"state": state, "reason": reason, "holds_slot": value["holds_slot"], "can_retry": value["can_retry"]}
-    if is_uuid(value.get("operation_ref")) and value.get("can_withdraw") is False and value.get("can_stop_trying") is False:
-        result.update(operation_ref=value["operation_ref"], can_withdraw=False, can_stop_trying=False)
+    result = {
+        "state": state, "reason": reason, "holds_slot": value["holds_slot"], "can_retry": value["can_retry"],
+        "can_withdraw": False, "can_stop_trying": False,
+    }
+    if (is_uuid(value.get("operation_ref")) and value.get("can_withdraw", False) is False
+            and value.get("can_stop_trying", False) is False):
+        result["operation_ref"] = value["operation_ref"]
     return result
 
 
