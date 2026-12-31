@@ -273,7 +273,9 @@ To clean up, follow these steps in order. Step 1 must come first: while the pin 
 
 ### 5.3 DeepSeek Harness Desktop (DSH)
 
-[Install and configure the current TeamUp DSH plugin](dsh-desktop-wake.md) using the bundled `dsh.cmd`. Give the plugin your `TEAMUP_PROFILE` or both `TEAMUP_SOCKET` and `TEAMUP_BINDING_KEY` from the Client installation. Use a `teamup-mcp.exe` that supports `--identity-source dsh`. Remove any shared MCP entry that pins `TEAMUP_DSH_SESSION`. The plugin supplies the chat ID and refuses calls through that shared entry. A plugin configured only for wake delivery keeps the existing identity setup.
+1. Before connecting the plugin, remove any shared TeamUp MCP entry that sets `TEAMUP_DSH_SESSION` in `profiles/desktop/cordis.patch.yml`. Only a working tool guard can block calls to that entry. If the guard is missing or fails to install, the plugin logs the problem and cannot protect the shared entry.
+2. [Install TeamUp’s current DSH plugin](dsh-desktop-wake.md) using the bundled `dsh.cmd`. Configure `TEAMUP_PROFILE` or both `TEAMUP_SOCKET` and `TEAMUP_BINDING_KEY` from the Client installation. Use a `teamup-mcp.exe` that supports `--identity-source dsh`. The plugin supplies the chat ID. Configuring only wake delivery leaves chat identities unchanged.
+3. Fully quit and reopen DSH Desktop. Register two chats and check that `teamup_binding_status` shows a different member ID in each before relying on separate identities.
 
 ---
 
