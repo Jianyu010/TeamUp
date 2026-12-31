@@ -61,6 +61,10 @@ def _require(condition):
         raise ValueError("Worker handoff refused")
 
 
+class _AdmissionBoardChanged(Exception):
+    """A lost task join cannot proceed under a different Board."""
+
+
 def _closed_unknown(error: ClientError) -> bool:
     outcome = error.disposition
     return outcome is not None and outcome["state"] == "unknown" and not outcome["can_retry"]
@@ -823,12 +827,17 @@ class Supervisor:
                 # received it. Only retry it under a confirmed current Board.
                 rooms = await self._child(worker, "list_rooms")
                 room = next((r for r in rooms["rooms"] if r["room_id"] == self.room), None)
-                _require(room and room["acked_board_version"] == room["current_board_version"])
+                _require(room is not None)
+                if room["acked_board_version"] != room["current_board_version"]:
+                    raise _AdmissionBoardChanged from exc
             await self._new_task(worker)
         await self._check_worker(worker)
         try:
             joined = await self._child(worker, "join_task", room_id=self.room, task_id=worker.task)
         except ClientError as exc:
+            # A visible participant can still have an unanswered join in Board recovery.
+            if exc.disposition and exc.disposition["state"] == "unknown" and exc.disposition["reason"] == "board_changed":
+                raise _AdmissionBoardChanged from exc
             # The queue has a receipt but its follow-up task read failed.
             # _current still has to verify participation before the turn.
             if exc.code != "command_result_unavailable":
@@ -1190,6 +1199,9 @@ class Supervisor:
             start = time.monotonic()
             try:
                 task, request = await self._turn_checks(worker, event)
+            except _AdmissionBoardChanged as exc:
+                await self._admission_failed(worker, exc)
+                return False
             except ClientError as exc:
                 if _closed_unknown(exc) and (event is not None or worker.admitted):
                     break  # The check cannot be repeated. Its notice is a separate command.
