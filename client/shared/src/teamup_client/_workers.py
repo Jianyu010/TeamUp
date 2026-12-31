@@ -21,6 +21,11 @@ from .ipc import ClientError, call, require_worker_account
 
 _FAILURES = (ClientError, LocalError, OSError, ValueError, KeyError, TypeError, sqlite3.Error, RecursionError)
 
+# How long a mention may wait for its worker, and how long the first restore call of a start
+# is protected from that limit. Both are read when they are used.
+MENTION_WAIT_SECONDS = 1800
+FIRST_RESTORE_SECONDS = 300
+
 
 def worker_history(socket_path) -> set[tuple[str, str]] | None:
     """Read complete launch identities without opening a supervisor or creating a journal."""
@@ -96,6 +101,10 @@ class Supervisor:
         self.tasks = set()
         self.locks = {}
         self.recovering = {}
+        self.restoring = {}
+        self.restore_started = None
+        self.restore_failed = False
+        self.restored_once = False
         self.enabled = False
         self.revoked = False
         self.approvals = None
@@ -375,39 +384,52 @@ class Supervisor:
                 await asyncio.sleep(30)
 
     async def _restore(self):
-        rows = self.db.execute("""
-            SELECT task, number, kind, session, member, epoch, pid FROM launches
-            WHERE grant_id=? AND state='active'
-        """, (self.policy.digest,)).fetchall()
-        # Snapshot with the rows. A notice may settle while we await a
-        # different worker's authority check below.
-        recovering = set(self.recovering)
-        for row in rows:
-            worker = Worker(*row[:6])
-            if row[6] is not None and worker.task not in recovering:
-                continue  # rejected process record
-            if not (is_integer(worker.number, 1) and is_uuid(worker.task) and is_string(worker.session)
-                    and is_uuid(worker.member) and is_integer(worker.epoch, 1) and worker.kind in self.policy.harnesses):
-                _log("restore_refused")
-                continue
-            if worker.session in self.active:
-                continue
-            self.owned.add(worker.session)
-            try:
-                if self.approvals:
-                    worker.consent = self.approvals.restore(worker.task, worker.kind)
-                await self._check_worker(worker)
-            except _FAILURES as exc:
-                if isinstance(exc, ClientError) and exc.code == "unavailable":
-                    raise
-                _log("restore_refused", worker.number, exc)
-                continue
-            self.active[worker.session] = worker
-            for (event,) in self.db.execute(
-                "SELECT event FROM replies WHERE task=? AND state='queued' ORDER BY event",
-                (worker.task,),
-            ):
-                self._schedule(self._reply(worker, event))
+        if self.restore_started is None:
+            self.restore_started = time.monotonic()
+        try:
+            rows = self.db.execute("""
+                SELECT task, number, kind, session, member, epoch, pid FROM launches
+                WHERE grant_id=? AND state='active'
+            """, (self.policy.digest,)).fetchall()
+            # Snapshot with the rows. A notice may settle while we await a
+            # different worker's authority check below.
+            recovering = set(self.recovering)
+            for row in rows:
+                worker = Worker(*row[:6])
+                if row[6] is not None and worker.task not in recovering:
+                    continue  # rejected process record
+                if not (is_integer(worker.number, 1) and is_uuid(worker.task) and is_string(worker.session)
+                        and is_uuid(worker.member) and is_integer(worker.epoch, 1) and worker.kind in self.policy.harnesses):
+                    _log("restore_refused")
+                    continue
+                if worker.session in self.active:
+                    continue
+                self.owned.add(worker.session)
+                try:
+                    if self.approvals:
+                        worker.consent = self.approvals.restore(worker.task, worker.kind)
+                    await self._check_worker(worker)
+                except _FAILURES as exc:
+                    if isinstance(exc, ClientError) and exc.code == "unavailable":
+                        raise
+                    _log("restore_refused", worker.number, exc)
+                    continue
+                self.active[worker.session] = worker
+                if (wake := self.restoring.get(worker.session)) is not None:
+                    wake.set()
+                for (event,) in self.db.execute(
+                    "SELECT event FROM replies WHERE task=? AND state='queued' ORDER BY event",
+                    (worker.task,),
+                ):
+                    self._schedule(self._reply(worker, event))
+        except _FAILURES:
+            # A temporary error ends the protection of the first call of a start.
+            self.restore_failed = True
+            raise
+        # A pass that ends has an outcome for every worker the journal holds.
+        self.restored_once = True
+        for wake in self.restoring.values():
+            wake.set()
 
     async def _monitor_policy(self):
         """Expiry and removal must still take effect during slow Server calls."""
@@ -436,6 +458,10 @@ class Supervisor:
         while self.enabled:
             try:
                 if not ready:
+                    # The attempt to take the workers back begins here, so the first
+                    # call of a start is protected from the mention limit while it runs.
+                    if self.restore_started is None:
+                        self.restore_started = time.monotonic()
                     await self._check_authority()
                     await self._restore()
                 while True:
@@ -763,10 +789,152 @@ class Supervisor:
         # verifiable room event. It must never be a reason to run a CLI.
         return False
 
+    def _held_worker(self, session):
+        """The worker this journal still holds for a session, or None."""
+        row = self.db.execute("""
+            SELECT task, number, kind, session, member, epoch FROM launches
+            WHERE session=? AND grant_id=? AND state='active'
+        """, (session, self.policy.digest)).fetchone()
+        if row is None:
+            return None
+        worker = Worker(*row)
+        try:
+            if self.approvals:
+                worker.consent = self.approvals.restore(worker.task, worker.kind)
+        except _FAILURES:
+            return None
+        return worker
+
+    def _taken(self, session, event):
+        """What the journal recorded for this mention, when the worker took it."""
+        return self.db.execute("""
+            SELECT replies.state FROM replies JOIN launches ON launches.task = replies.task
+            WHERE replies.event=? AND launches.session=? AND launches.grant_id=?
+        """, (event, session, self.policy.digest)).fetchone()
+
+    def _refusal(self, worker):
+        """The real refusal that applies to a mention for this worker, if any."""
+        if not self._permitted(worker):
+            return "not_permitted"
+        limit = 0 if worker.consent and worker.consent.scope == "once" else self.policy.max_followups
+        if limit is not None and self.db.execute(
+            "SELECT count(*) FROM replies WHERE task=?", (worker.task,)
+        ).fetchone()[0] >= limit:
+            return "followup_quota"
+        return None
+
+    async def _reachable(self, worker):
+        """Whether the Server answers this worker's own session at this moment."""
+        try:
+            await self._child(worker, "binding_status")
+        except _FAILURES:
+            return False
+        return True
+
+    async def await_restore(self, session, event):
+        """Hold a mention until the attempt to take its worker back has an outcome.
+
+        Not restored yet is not a refusal, so the mention waits. Only its own session
+        waits with it, and a real refusal is decided without waiting.
+        """
+        wake = self.restoring.setdefault(session, asyncio.Event())
+        waited, reachable, probe = 0.0, True, 0.0
+        while self.enabled:
+            worker = self._held_worker(session)
+            if worker is None or session in self.active or self._taken(session, event) is not None:
+                return
+            if self.restored_once or self._refusal(worker) is not None:
+                return
+            now = time.monotonic()
+            protected = not self.restore_failed and (
+                self.restore_started is None or now - self.restore_started < FIRST_RESTORE_SECONDS
+            )
+            if not protected:
+                # The Client checks the limit before it starts the next retry.
+                if waited >= MENTION_WAIT_SECONDS:
+                    return
+                if now >= probe:
+                    reachable = await self._reachable(worker)
+                    probe = time.monotonic() + 2
+            try:
+                await asyncio.wait_for(wake.wait(), 0.5)
+            except TimeoutError:
+                pass
+            if not protected and reachable:
+                waited += time.monotonic() - now
+
+    async def _unanswered(self, worker, event):
+        """Tell the lead once that this mention will not be answered, under wake-<event>."""
+        recovery = self.recovering.setdefault(worker.task, asyncio.Event())
+        try:
+            while self.enabled:
+                sending = False
+                try:
+                    # Permission is checked again before every new attempt to send.
+                    if self.approvals:
+                        worker.consent = self.approvals.restore(worker.task, worker.kind)
+                    _require(self._permitted(worker))
+                    self.policy.check()
+                    await self._check_worker(worker)
+                    roster = await self._controller("list_room_members", room_id=self.room)
+                    _require(membership(roster, worker.member) and membership(roster, self._lead(worker)))
+                    current = await self._child(worker, "get_task", room_id=self.room, task_id=worker.task)
+                    _require(current["task_id"] == worker.task and current["room_id"] == self.room
+                             and current["title"].startswith(self._prefix(worker.kind))
+                             and current["status"] == "open"
+                             and current["creator_member_id"] == self._lead(worker)
+                             and worker.member in current["participant_member_ids"])
+                    sending = True
+                    await self._child(
+                        worker, "send_message", room_id=self.room, client_message_id=f"wake-{event}",
+                        text=f"TeamUp · the worker for task #{worker.number} will not answer this mention.",
+                        mention_member_id=self._lead(worker), wake_event_id=event,
+                    )
+                except ClientError as exc:
+                    if sending and exc.code == "command_result_unavailable":
+                        # The queue has the receipt even though it cannot return the message.
+                        _log("unanswered_told", worker.number, exc)
+                    elif exc.code == "unavailable" or (sending and exc.code in {
+                        "not_sent", "outcome_unknown", "command_not_sent", "command_outcome_unknown", "command_pending",
+                    }):
+                        # Revalidate and retry only this notice with its original key, so
+                        # later replies cannot overtake an unresolved send.
+                        await asyncio.sleep(30)
+                        continue
+                    else:
+                        # A final refusal ends the attempts.
+                        _log("unanswered_not_sent", worker.number, exc)
+                except _FAILURES as exc:
+                    _log("unanswered_not_sent", worker.number, exc)
+                else:
+                    _log("unanswered_told", worker.number)
+                break
+        finally:
+            # Later answers for that task waited for this notice; nothing else holds them.
+            if self.recovering.get(worker.task) is recovery:
+                del self.recovering[worker.task]
+            recovery.set()
+
     def submit_event(self, session, kind, event):
         """Called under the Client's normal dispatch lock, after its permission check."""
+        if kind != "mention":
+            return False
+        # The journal's record decides first: a mention the worker took is never started again.
+        if (taken := self._taken(session, event)) is not None:
+            return taken[0] in ("queued", "running", "sent")
         worker = self.active.get(session)
-        if kind != "mention" or not worker or not self._permitted(worker):
+        if worker is None:
+            # The attempt to take the worker back has an outcome and did not restore it.
+            # The mention is final, and the lead is told once when that is still allowed.
+            if (worker := self._held_worker(session)) is None:
+                return False  # the journal records the worker as ended
+            if (reason := self._refusal(worker)) is not None:
+                if reason == "followup_quota":
+                    _log("followup_quota", worker.number)
+                return False
+            self._schedule(self._unanswered(worker, event))
+            return False
+        if not self._permitted(worker):
             return False
         limit = 0 if worker.consent and worker.consent.scope == "once" else self.policy.max_followups
         result = self.db.execute("""
@@ -781,7 +949,7 @@ class Supervisor:
             if row is None:
                 _log("followup_quota", worker.number)
                 return False
-            return row[0] in ("queued", "sent")
+            return row[0] in ("queued", "running", "sent")
         self._schedule(self._reply(worker, event))
         return True
 

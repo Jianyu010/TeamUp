@@ -1564,10 +1564,21 @@ class DeliveryManager:
             if not can_write():
                 return "waiting"
             if getattr(driver, "delivery_mode", "steer") != "queue":
-                self._mark_attempt(target, kind, event_id)
+                if lease.kind != "managed-worker":
+                    self._mark_attempt(target, kind, event_id)
                 if kind == "control":
                     self._notices.mark_room_notice_attempted(target.scope, event_id)
                 if lease.kind == "managed-worker":
+                    # A mention read before its worker is back waits for the attempt to
+                    # take the worker back: not restored yet is not a refusal. Only this
+                    # session's dispatch lock is held while it waits, so no other session
+                    # waits for it. The journal record comes first and the delivery state
+                    # after it, so this kind of session gets no attempt mark.
+                    if kind == "mention" and (waiting := getattr(driver, "await_restore", None)) is not None:
+                        self._notices.set_harness_state(
+                            target.scope, event_id, "waiting", epoch=target.binding_epoch, kind=kind
+                        )
+                        await waiting(lease.address, event_id)
                     submit_event = getattr(driver, "submit_event", None)
                     accepted = submit_event is not None and submit_event(lease.address, kind, event_id)
                 elif dm_reference is None:
