@@ -463,19 +463,22 @@ decided without waiting.
   a worker up when the record is invalid, the policy no longer allows it, or
   the controller's or the worker's binding, membership or account proof no
   longer matches the record.
-- The wait has lasted 30 minutes, and no attempt to restore the worker is open
-  any more: the mention gets a final state.
+- The wait has lasted 30 minutes: the mention gets a final state.
 
 The 30 minutes count only while this Client runs and is connected to the
 Server. A Client start begins them anew, and at a start the attempt to restore
 the worker comes first: a mention read before the worker is back waits for that
-attempt. The deadline cannot end a mention while that first attempt is still
-open and can succeed. An attempt is open from the start until the supervisor
-has a definite outcome for that worker, restored or refused for good; an attempt
-that is running, or that the supervisor retries after a failed Server call,
-keeps the mention waiting for as long as it takes, and a worker restored after
-more than 30 connected minutes still starts it once, without a notice. A mention
-can therefore wait through several Client runs, and each run gives it the full
+attempt. Only the first restore call of a start is protected from the deadline,
+while it runs and until it has an outcome, and that call may run for at most
+five minutes. A first call that succeeds late, within those five minutes, still
+starts the mention once, without a notice. When the five minutes pass without an
+outcome, and after every temporary error, the protection ends: the connected
+time between the retries counts toward the 30 minutes, and the Client checks
+the limit before it starts the next retry. When the limit is reached, the
+mention gets its final state and one notice, if the policy, the member and the
+open task still allow it. Nothing starts for that mention later, even if the
+worker comes back, and mentions that arrive after that are judged on their own.
+A mention can wait through several Client runs, and each run gives it the full
 limit. A Client that is not running, or not connected, decides nothing and
 consumes none of the limit.
 
@@ -571,9 +574,9 @@ Each line says what must be seen. The tests come from these.
 | A mention waits for one worker while other sessions receive mentions | the other sessions' mentions are delivered without waiting for it |
 | A mention waits while the Server is away | it keeps waiting, and none of the 30 minutes pass while the Client is not connected |
 | The Client was stopped, a mention arrived, and the Client starts again | the Client attempts to restore the worker first, the mention is delivered once, and the 30 minutes begin anew |
-| The first attempt to restore the worker succeeds after more than 30 connected minutes | the mention is delivered once and the lead finds no notice |
+| The first restore call of a start succeeds late, within its own five minutes | the mention is delivered once and the lead finds no notice |
 | A real refusal is found while a mention waits: no permission, limit reached, wrong kind, worker ended | the mention is final, the lead receives no message, and the next mention is judged on its own |
-| 30 connected minutes pass, and no attempt to restore the worker is open any more | the lead finds one message under `wake-<event>` that names the task and says the mention will not be answered, and nothing starts later |
+| Temporary errors repeat while the Client is connected until the 30 minutes are reached | the lead finds one message under `wake-<event>` that names the task and says the mention will not be answered, and nothing starts for that mention later |
 | The Client has given the worker up while the policy, the member and the open task still allow a message | the same message, and the mention is never offered again |
 | The worker's task has ended while a mention waits | nothing is sent to the room, the mention is final, and a redacted line is on stderr |
 | The policy or the member no longer allows the message | nothing is sent, the mention is final, and a redacted line is on stderr |
