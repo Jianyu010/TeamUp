@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import json
 import logging
 import sqlite3
 import threading
@@ -667,3 +668,153 @@ def test_a_real_server_whose_database_another_process_locks_is_stuck_in_real_tim
         child.stop()
     finally:
         workspace.close()
+
+
+# --- #1018: the 30 seconds of a hanging probe count from the later of its start and the last commit ---
+
+
+class _ControlledClock:
+    """One clock for the health module: the test moves it, nothing waits in real time."""
+
+    def __init__(self, now: float = 1000.0):
+        self.now = now
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+class _HangingCollaboration:
+    """A collaboration whose storage probe really hangs in its thread, and whose last commit
+    the test places wherever the case needs it."""
+
+    def __init__(self, clock: _ControlledClock, *, commit_at: float | None):
+        self.clock = clock
+        self.commit_at = commit_at
+        self.hanging = threading.Event()
+        self.started = threading.Event()
+
+    def probe_storage(self) -> None:
+        self.started.set()
+        self.hanging.wait(30)  # a probe that never finishes until the test lets it
+
+    def seconds_since_commit(self) -> float | None:
+        return (
+            None if self.commit_at is None else self.clock.monotonic() - self.commit_at
+        )
+
+    def write_turn(self):  # no write turn is held in these cases
+        return None
+
+    def storage_error(self):  # no storage error in these cases
+        return None
+
+
+def _health(monkeypatch, collaboration):
+    from teamup_server import health as module
+
+    clock = collaboration.clock
+    monkeypatch.setattr(module, "monotonic", clock.monotonic)
+    return module.Health(
+        collaboration, stopping=lambda: False, last_finished=lambda: None
+    ), clock
+
+
+async def _answer(health):
+    response = await health.answer()
+    return response.status_code, json.loads(response.body)
+
+
+async def _first_probe_hangs(health):
+    """The first answer starts the probe, which hangs: the caller waits out and hears slow."""
+    assert await _answer(health) == (200, {"status": "slow"})
+    assert health._running_at is not None, "the probe never reached its thread"
+
+
+def test_a_hanging_probe_with_one_commit_after_its_start_is_slow_until_31_seconds_then_stuck(
+    monkeypatch,
+):
+    """A commit at 1 second after the probe started and then nothing: slow just before 31
+    seconds after the probe's start, which is 30 seconds after the commit, stuck from then on."""
+
+    async def scenario():
+        clock = _ControlledClock()
+        collaboration = _HangingCollaboration(clock, commit_at=None)
+        health, clock = _health(monkeypatch, collaboration)
+        await _first_probe_hangs(health)
+        started = health._running_at
+        clock.advance(1)
+        collaboration.commit_at = (
+            clock.monotonic()
+        )  # a write commits one second into the probe
+        clock.advance(29.9)
+        assert await _answer(health) == (200, {"status": "slow"}), (
+            "slow before the 31st second"
+        )
+        clock.advance(0.2)
+        assert await _answer(health) == (503, {"status": "stuck"}), (
+            "stuck from the 31st second on"
+        )
+        clock.advance(60)
+        assert await _answer(health) == (503, {"status": "stuck"})
+        assert collaboration.commit_at - started == pytest.approx(1.0)
+
+    asyncio.run(scenario())
+
+
+def test_a_hanging_probe_whose_commits_keep_coming_is_never_stuck_by_this_sign(
+    monkeypatch,
+):
+    """Commits that keep coming start the 30 seconds again each time: never stuck by this sign."""
+
+    async def scenario():
+        clock = _ControlledClock()
+        collaboration = _HangingCollaboration(clock, commit_at=None)
+        health, clock = _health(monkeypatch, collaboration)
+        await _first_probe_hangs(health)
+        for _ in range(12):
+            collaboration.commit_at = clock.monotonic()
+            clock.advance(20)
+            assert await _answer(health) == (200, {"status": "slow"}), (
+                "a fresh commit was not counted"
+            )
+
+    asyncio.run(scenario())
+
+
+def test_a_hanging_probe_with_a_commit_before_its_start_is_stuck_after_30_seconds_as_before(
+    monkeypatch,
+):
+    """A commit before the probe began does not hold the sign back: stuck after 30 seconds, as today."""
+
+    async def scenario():
+        clock = _ControlledClock()
+        collaboration = _HangingCollaboration(clock, commit_at=clock.monotonic() - 100)
+        health, clock = _health(monkeypatch, collaboration)
+        await _first_probe_hangs(health)
+        clock.advance(29.9)
+        assert await _answer(health) == (200, {"status": "slow"})
+        clock.advance(0.2)
+        assert await _answer(health) == (503, {"status": "stuck"})
+
+    asyncio.run(scenario())
+
+
+def test_a_hanging_probe_without_any_commit_is_stuck_after_30_seconds_as_before(
+    monkeypatch,
+):
+    """The other sign, unchanged: no commit at all, stuck after 30 seconds from the probe's start."""
+
+    async def scenario():
+        clock = _ControlledClock()
+        collaboration = _HangingCollaboration(clock, commit_at=None)
+        health, clock = _health(monkeypatch, collaboration)
+        await _first_probe_hangs(health)
+        clock.advance(29.9)
+        assert await _answer(health) == (200, {"status": "slow"})
+        clock.advance(0.2)
+        assert await _answer(health) == (503, {"status": "stuck"})
+
+    asyncio.run(scenario())
