@@ -412,9 +412,8 @@ class RoomCommands[ActiveBinding: Binding]:
             row for row, current in self._store.message_groups(actor=scope.actor, room_id=scope.room_id, keys=keys)
             if current and row["origin_binding"] == origin.binding and row["binding_epoch"] == origin.epoch
             and row["incarnation"] == origin.incarnation
-            and (operation_id is None or row["operation_id"] == operation_id)
         ]
-        if len(matches) != 1:
+        if len(matches) != 1 or (operation_id is not None and matches[0]["operation_id"] != operation_id):
             raise _no_message()
         return _message_status(matches[0], True)
 
@@ -499,13 +498,6 @@ class RoomCommands[ActiveBinding: Binding]:
                 error.disposition = None
             elif error.disposition is None:
                 _describe(error)
-            elif method == "send_message" and error.stored_operation and self._binding_current(binding):
-                # Only the caller's own stored operation may expose a reference.
-                with suppress(ClientError, sqlite3.Error, ValueError):
-                    error.disposition = self.message_status(
-                        binding, params["room_id"], params["client_message_id"],
-                        operation_id=error.stored_operation,
-                    )
             elif (method == "ack_board" and error.code == "command_outcome_unknown"
                   and error.disposition["state"] == "unknown" and not error.disposition["can_retry"]):
                 raise ClientError(error.code, "The acknowledgement outcome is unknown. Read the Board and acknowledge it again.",

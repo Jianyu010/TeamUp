@@ -474,6 +474,17 @@ class Coordinator:
                     session, revision, binding, method, operation, params, durable
                 )
         except ClientError as exc:
+            if (method == "send_message" and session_ref and self._room_commands is not None
+                    and exc.disposition is not None and exc.stored_operation):
+                # Recheck the chat with the same credentials as a local status
+                # read. A reconnect alone can invalidate the dispatch revision.
+                # Never restore a hidden result or replace the original error.
+                with suppress(Exception):
+                    current = self.bindings.local_message_binding(key, session_ref)
+                    exc.disposition = self._room_commands.message_status(
+                        current, params["room_id"], params["client_message_id"],
+                        operation_id=exc.stored_operation,
+                    )
             if exc.code == "not_registered":
                 if await self.lifecycle.sync_retirement(session):
                     raise self.bindings.retired_error() from None
