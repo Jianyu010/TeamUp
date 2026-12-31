@@ -530,7 +530,7 @@ A missing value is not a record. The second case is proof only for events stored
 
 #### Settlement and heartbeat fields (#1026)
 
-`GET /sync/capabilities` advertises `wake_settlement: true` and `reachability_held: true` independently. The Client reads support once per Server connection and checks again on reconnect. Missing or unconfirmed support does not enable either extension.
+`GET /sync/capabilities` advertises `wake_settlement: true` and `reachability_held: true` independently. When at least one queue driver is configured, the Client reads support once per Server connection and checks again on reconnect. Otherwise it skips the request and leaves both extensions disabled. Missing or unconfirmed support does not enable either extension.
 
 - **Heartbeat.** The Client always sends a report for a held slot, using `held` with support or `no_driver` otherwise. This holds even after a previous 422 disabled ordinary reports. A 422 on either form of the held report records no heartbeat, sends no empty retry and changes no capability or fallback state. Ordinary reports keep their existing legacy fallback. A new connection may try ordinary reports again.
 - **Inbox.** On a supporting Server the Client adds `wake_settlement=true` to `GET /inbox` only when it reserves every mention wake for this session before submission. This requires a confirmed member with handling support (a binding epoch). This applies to ordinary pages and `unprocessed=true` recovery. Without the parameter, handing out a mention changes any remaining proof of non-use to unknown, once per event. The event stream sends only an inbox-change hint. It hands out no mentions.

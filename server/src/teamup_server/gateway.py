@@ -325,9 +325,9 @@ class _OwnerReleaseBinding(_Body):
 
 
 class _WakeSettlement(_Body):
-    taken_event_ids: list[Annotated[int, Field(strict=True, gt=0, lt=2**63)]] | None = Field(
-        default=None, max_length=64,
-    )
+    taken_event_ids: Annotated[
+        list[Annotated[int, Field(strict=True, gt=0, lt=2**63)]], Field(max_length=64)
+    ] | SkipJsonSchema[None] = Field(default_factory=lambda: None)
 
     @field_validator("taken_event_ids")
     @classmethod
