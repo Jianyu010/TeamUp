@@ -1425,10 +1425,10 @@ export function focusedRoomPanel(context) {
       }
       if (scope !== current) return;
       if (result.state === "ready") {
-        settled?.();
+        settled?.(result);
         await done(result);
       } else {
-        if (result.state !== "unavailable") settled?.();
+        if (result.state !== "unavailable") settled?.(result);
         if (statusTarget === shareStatus && changed.includes(result.state)) clearOneTimeToken();
         setStatus(refusalReason(result) ?? failures[result.state] ?? failures.unavailable, statusTarget);
         if (changed.includes(result.state)) {
@@ -1520,7 +1520,13 @@ export function focusedRoomPanel(context) {
       working: "Sending invitation…",
       statusTarget: inviteStatus,
       run: () => request(invitationPath, {room: room.id, session: actor.id}, {body}),
-      settled: () => requestIds.delete(key),
+      settled: (result) => {
+        // The queue's own word decides whether this was an answer. An unknown or temporary
+        // outcome is none: the key stays, so the next press is the same request. Every
+        // other outcome, a refusal included, discards it (client-console.md).
+        const outcome = result?.disposition?.state;
+        if (outcome !== "unknown" && outcome !== "temporary") requestIds.delete(key);
+      },
       done: async () => {
         setStatus("Invitation sent to " + (name ? memberLabel(name, team) : member) + ".", inviteStatus);
         await Promise.all([loadTeam(), loadPendingInvitations()]);
