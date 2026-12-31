@@ -161,6 +161,11 @@ def instructions_for(writes, event: int) -> list[str]:
     return [text for text in texts(writes) if body(event) in text]
 
 
+def event_of(marker) -> int:
+    """The event a dispatch marker belongs to."""
+    return next(int(part) for part in str(marker).split("-") if part.isdigit())
+
+
 def only(items: list, what: str):
     assert len(items) == 1, f"expected exactly one {what}, found {len(items)}"
     return items[0]
@@ -478,11 +483,14 @@ class FakeQueue:
         self.entered: asyncio.Event | None = None
         self.hold: asyncio.Event | None = None
         self.on_write = None
+        self.before_inspect = None  # called with the dispatch marker before each observation
         self.queue = QUEUE_EMPTY
         self.turn = TURN_NONE
 
-    def _observe(self, submission_id, *, retract=False) -> WakeObservation:
+    def _observe(self, marker, submission_id, *, retract=False) -> WakeObservation:
         self.calls.append("inspect")
+        if self.before_inspect is not None:
+            self.before_inspect(marker)
         answer = self.observations[0] if len(self.observations) == 1 else self.observations.pop(0)
         if isinstance(answer, WakeObservation):
             return answer
@@ -537,10 +545,10 @@ class FakeQueue:
 
     async def inspect_in_flight(self, address, marker, submission_id, *, retract=False,
                                 control_digest=None) -> str:
-        return self._observe(submission_id, retract=retract).status
+        return self._observe(marker, submission_id, retract=retract).status
 
     async def inspect_batch(self, address, marker, submission_id, *, retract=False) -> WakeObservation:
-        return self._observe(submission_id, retract=retract)
+        return self._observe(marker, submission_id, retract=retract)
 
     async def inspect_queue(self, address) -> str:
         self.calls.append("inspect_queue")
@@ -2447,6 +2455,121 @@ async def heartbeat(built, session, server, count):
     finally:
         worker.cancel()
         await asyncio.gather(worker, return_exceptions=True)
+
+
+@pytest.mark.parametrize("interrupted, complete, expected", [
+    (False, None, "unknown"),
+    (False, True, "taken"),
+    (None, False, "original"),
+    (True, False, "original"),
+], ids=["false-then-null", "false-then-true", "null-then-false", "true-then-false"])
+def test_only_the_first_complete_lookup_after_a_move_decides(tmp_path, interrupted, complete, expected):
+    """The Lab lead's table for an interrupted recovery (issue #1026, comment 8247398427).
+
+    Page one of two is stored, page two fails, and the same store is closed and opened again.
+    Pages from a lookup that broke off are provisional, so the first complete lookup decides:
+    `false` is an ordinary mention, and `true`, `null` and a missing value are check-first with
+    exactly one marked notice. Independent of the marks, nothing from before the move goes out
+    while the lookup is incomplete, an event completed locally stays completed, and a notice
+    budget that is already spent stays spent.
+    """
+    path = tmp_path / "notices"
+    server = FakeServer()
+    # Two real pages: 30, 31, 32 and 97 filler events on page one, 130 and 131 on page two.
+    server.unprocessed = (
+        [inbox_event(30), inbox_event(31), inbox_event(32)]
+        + [inbox_event(33 + index, room=OTHER_ROOM) for index in range(97)]
+        + [inbox_event(130), inbox_event(131)]
+    )
+    server.wake_taken.update({30: interrupted, 31: False, 130: False, 131: False})
+
+    def only_this_room(rig):
+        rig.view.admitted = lambda notice: notice.get("room_id") == ROOM
+        rig.driver.observations = ["completed"]
+
+    async def run():
+        first = Rig.open(path, server=server)
+        try:
+            only_this_room(first)
+            # The first device dispatches 32 at epoch 1; its turn ends and the chat is told once.
+            await submit(first, 32)
+            assert await end_turn(first, "completed") is False
+            await first.flush()
+            only(notices_for(first.driver.writes, 32), "the notice that spends the budget of 32")
+            sent = len(first.driver.writes)
+
+            # The same Client and store move to epoch 2. The first lookup stores page one and
+            # loses page two.
+            first.move_to(epoch=2, address=OTHER_THREAD)
+            server.member_epoch = 2
+            server.break_inbox_after = 1
+            broke_off = False
+            try:
+                await first.manager.sync_notifications(first.session)
+            except ClientError as error:
+                broke_off = error.code == "unavailable"
+            assert broke_off, "the lookup did not break off after page one"
+            assert len(first.driver.writes) == sent, "something went out while the lookup was incomplete"
+            # The Agent completes 31 locally while the lookup is incomplete.
+            await first.manager.complete_mentions(first.session, [31])
+            assert first.store.mention_handled(SCOPE, 31)
+        finally:
+            first.close()
+
+        # The Server's record of the first event changes before the complete lookup. Event 32
+        # takes the same mark, so the spent budget is checked for every mark.
+        server.wake_taken[30] = complete
+        server.wake_taken[32] = complete
+        again = Rig.open(path, server=server, epoch=2, address=OTHER_THREAD)
+        try:
+            only_this_room(again)
+            # Each delivered event is answered on the Server by the time its own turn ends, so
+            # no reconciliation notice follows an ordinary delivery.
+            again.driver.before_inspect = lambda marker: server.handled.add(event_of(marker))
+            server.fail_inbox = 1
+            await again.flush(timeout=0.5)
+            assert server.fail_inbox == 0, "the loop never asked the Server"
+            assert again.driver.writes == [], "something went out while the lookup was incomplete"
+
+            server.fail_inbox = 0
+            await again.flush()
+            writes = again.driver.writes
+            if expected == "original":
+                first_for_30 = only(
+                    [text for text in texts(writes) if names(text, 30)], "wake-up for the first event",
+                )
+                assert body(30) in first_for_30, "the proven untaken event is not delivered"
+                assert len(instructions_for(writes, 30)) == 1, "the original does not go out once"
+                assert not notices_for(writes, 30), "a notice went out for a proven untaken event"
+            else:
+                text = only(notices_for(writes, 30), "check-first notice for the first event")
+                assert_check_first(text, 30)
+                assert_one_marked_notice(again, 30)
+                assert not instructions_for(writes, 30), "an original went out for a check-first event"
+                if expected == "taken":
+                    assert TAKEOVER_RULE in norm(text)
+                else:
+                    assert_unknown_taken(text)
+            # Independent of the marks.
+            assert not instructions_for(writes, 31), "a completed event was sent again"
+            assert not notices_for(writes, 31), "a completed event got a notice"
+            assert again.store.mention_handled(SCOPE, 31), "the local completion was lost"
+            assert not notices_for(writes, 32), "a spent notice budget was used again"
+            assert not instructions_for(writes, 32), "a dispatched event was sent again"
+            # The complete lookup read the second page as well.
+            assert instructions_for(writes, 130), "the second page was not recovered"
+        finally:
+            again.close()
+
+        later = Rig.open(path, server=server, epoch=2, address=OTHER_THREAD)
+        try:
+            only_this_room(later)
+            await later.flush()
+            assert later.driver.writes == [], "something was repeated after a restart"
+        finally:
+            later.close()
+
+    asyncio.run(run())
 
 
 def test_a_held_slot_reports_held_with_deliveries_held(tmp_path):
