@@ -50,12 +50,24 @@ def adapter(monkeypatch, answer):
 
 
 async def tool(name, arguments, session=SESSION):
+    """A Claude Code chat: its identity comes from CLAUDE_CODE_SESSION_ID, as in a real one.
+    (A ``threadId`` in the call's metadata would be a Codex chat.)"""
+    import os
+
     from mcp.shared.memory import create_connected_server_and_client_session
     from teamup_mcp import main
 
-    server = main.create_mcp("test.sock", "installation")
-    async with create_connected_server_and_client_session(server) as client:
-        return await client.call_tool(name, arguments, meta={"threadId": session["id"]})
+    previous = os.environ.get("CLAUDE_CODE_SESSION_ID")
+    os.environ["CLAUDE_CODE_SESSION_ID"] = session["id"]
+    try:
+        server = main.create_mcp("test.sock", "installation")
+        async with create_connected_server_and_client_session(server) as client:
+            return await client.call_tool(name, arguments)
+    finally:
+        if previous is None:
+            os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
+        else:
+            os.environ["CLAUDE_CODE_SESSION_ID"] = previous
 
 
 def test_the_tool_returns_the_disposition_and_a_safe_text(monkeypatch):

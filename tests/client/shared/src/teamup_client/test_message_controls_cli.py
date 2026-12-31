@@ -43,6 +43,8 @@ def owner_cli(monkeypatch, capsys, tmp_path, answer):
     async def call(socket, key, method, params):
         assert socket == config.socket_path and key == main.owner_key(config)
         calls.append((method, params))
+        if method == "message_controls":
+            return {"methods": ["messages", "message_status"]}  # the question about support comes first
         if isinstance(answer, Exception):
             raise answer
         return answer(method, params) if callable(answer) else answer
@@ -89,6 +91,7 @@ def test_messages_by_session_lists_unfinished_work_and_exits_zero(
     assert code == 0
     assert json.loads(shown.out) == {"messages": [entry]}
     assert calls == [
+        ("message_controls", {}),
         ("messages", {"harness_instance_id": "install", "session_key": "thread"})
     ]
 
@@ -100,8 +103,8 @@ def test_messages_by_member_covers_work_without_a_chat(monkeypatch, capsys, tmp_
         "binding_epoch": None,
         "created_at": None,
         "origin_known": False,
-        "state": "legacy_unclassified",
-        "reason": None,
+        "state": "refused",
+        "reason": "legacy_unclassified",
         "holds_slot": False,
         "can_retry": False,
         "can_withdraw": False,
@@ -116,7 +119,7 @@ def test_messages_by_member_covers_work_without_a_chat(monkeypatch, capsys, tmp_
     )
     assert code == 0
     assert json.loads(shown.out) == {"messages": [legacy]}
-    assert calls == [("messages", {"member_id": MEMBER})]
+    assert calls == [("message_controls", {}), ("messages", {"member_id": MEMBER})]
 
 
 def test_message_status_reads_the_reference_from_standard_input(
@@ -133,7 +136,7 @@ def test_message_status_reads_the_reference_from_standard_input(
     )
     assert code == 0
     assert json.loads(shown.out) == DISPOSITION
-    assert calls == [("message_status", {"operation_ref": REF})]
+    assert calls == [("message_controls", {}), ("message_status", {"operation_ref": REF})]
     assert REF not in "sessions message-status"  # the reference is not an argument
 
 
@@ -271,3 +274,30 @@ def test_without_a_terminal_only_the_option_counts(
         stdin=json.dumps({"operation_ref": REF}),
     )
     assert code == 0
+
+
+def test_a_probe_answer_without_the_method_means_not_supported_and_no_second_call(monkeypatch, capsys, tmp_path):
+    """The Client answers the probe but does not list the method: unsupported_capability, and
+    the command line does not send the question itself."""
+    config = SimpleNamespace(socket_path=tmp_path / "client.sock", account_token="login", enrollment_key=None)
+    monkeypatch.setattr(main, "read_config", lambda path: config)
+    calls = []
+
+    async def call(socket, key, method, params):
+        calls.append((method, params))
+        assert method == "message_controls", "the question was sent although the support was not announced"
+        return {"methods": []}
+
+    monkeypatch.setattr(main, "call", call)
+    import io
+    import sys
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"operation_ref": REF})))
+    try:
+        code = main.main(["sessions", "--config", str(tmp_path / "profile"), "message-status"])
+    except SystemExit as exit:
+        code = exit.code
+    shown = capsys.readouterr()
+    assert code == 1
+    assert json.loads(shown.err)["error"]["code"] == "unsupported_capability"
+    assert calls == [("message_controls", {})]

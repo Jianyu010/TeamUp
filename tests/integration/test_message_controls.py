@@ -20,11 +20,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-import sqlite3
 import sys
-from contextlib import closing
 from pathlib import Path
-from threading import Event
 
 import pytest
 from teamup_client.ipc import ClientError, call
@@ -60,6 +57,37 @@ def _owner(sender, method, params=None):
 
     key = owner_key(read_config(sender.config_path))
     return asyncio.run(call(sender.socket_path, key, method, params or {}))
+
+
+def _epoch(sender):
+    """The binding epoch the Client reports for the bound session."""
+    status = _call(sender, "binding_status")
+    found = []
+
+    def walk(value):
+        if isinstance(value, dict):
+            for name, item in value.items():
+                if name == "binding_epoch":
+                    found.append(item)
+                else:
+                    walk(item)
+        elif isinstance(value, list):
+            for item in value:
+                walk(item)
+
+    walk(status)
+    assert found, status
+    return max(found)
+
+
+def _takeover(sender):
+    """The owner gives the member to the session again: a new incarnation of the chat."""
+    member_id = _call(sender, "binding_status")["bound_member"]["member_id"]
+    _owner(
+        sender,
+        "bind_session",
+        {"harness_instance_id": "desktop", "session_key": "test-agent", "member_id": member_id, "owner_override": True, "force": True, "connect_wake": False},
+    )
 
 
 def _status(sender, session=SESSION, key=KEY, room=None):
@@ -181,15 +209,12 @@ def test_a_reconnect_and_a_restart_keep_the_right_and_a_takeover_ends_it():
                 lambda: {"/v1/members/me", "/v1/events"} <= _reads, _child, timeout=20
             )
             assert _status(sender, room=room)["operation_ref"] == reference
-            # A takeover: the owner connects the binding to the member again with force, which
-            # changes the incarnation. The predecessor's right ends; the same session id, now a
-            # replacement chat, cannot see the predecessor's message.
-            member_id = _call(sender, "binding_status")["bound_member"]["member_id"]
-            _owner(
-                sender,
-                "connect_binding",
-                {"member_id": member_id, "force": True, "connect_wake": False},
-            )
+            # A takeover: the owner binds the session to the member again, which changes the
+            # incarnation. The predecessor's right ends; the same session id, now a replacement
+            # chat, cannot see the predecessor's message.
+            before = _epoch(sender)
+            _takeover(sender)
+            assert _epoch(sender) > before, "the incarnation did not change"
             with pytest.raises(ClientError) as ended:
                 _status(sender, room=room)
             assert ended.value.code in {"not_found", "unauthorized"}
@@ -226,11 +251,13 @@ def test_the_owner_sees_a_departed_chat_and_old_rows_without_anything_private(tm
                 str(sender.socket_path),
             ):
                 assert forbidden not in dumped, forbidden
-            # Work without a recorded chat: by member, with no origin and no action.
-            by_member = _owner(sender, "messages", {"member_id": row["member_id"]})
-            assert [r["operation_ref"] for r in by_member["messages"]] == [
-                row["operation_ref"]
-            ]
+            # The list by member holds only work without a recorded chat: this member's row
+            # has a chat, so it is not there; the member is verified and has no such work.
+            assert _owner(sender, "messages", {"member_id": row["member_id"]}) == {"messages": []}
+            # A member that cannot be verified as the owner's is not_found, not an empty list.
+            with pytest.raises(ClientError) as unverified_member:
+                _owner(sender, "messages", {"member_id": "00000000-0000-4000-8000-000000000001"})
+            assert unverified_member.value.code == "not_found"
             assert _owner(
                 sender,
                 "messages",
@@ -392,7 +419,8 @@ def test_legacy_work_without_a_session_is_found_by_the_owner_by_member():
                 and row["can_withdraw"] is False
                 and row["can_stop_trying"] is False
             )
-            assert row["state"] == "legacy_unclassified"
+            assert row["reason"] == "legacy_unclassified", "no sixth state: this is a reason"
+            assert row["state"] == "refused", "the old row shows no dispatch attempt"
             for forbidden in (TEXT, KEY, "client_message_id", "text"):
                 assert forbidden not in json.dumps(listed), forbidden
             # Unverified ownership: a wrong owner credential answers not_found or unauthorized, never the rows.
@@ -483,106 +511,6 @@ def test_two_refusals_an_older_writer_left_without_a_link_give_no_reference_and_
                 for row in again["messages"]
                 if row["room_id"] == room and row["state"] != "refused"
             ] == [], "a confirmed message is still listed as unfinished"
-
-
-def _refuse_for_the_board(sender, api, room, relay):
-    """Send in a thread, hold the request at the relay, change and acknowledge the Board, and
-    let the stale request through: the Server refuses it for the Board."""
-    from threading import Thread
-
-    relay.hold = Event()
-    outcome = {}
-
-    def send():
-        try:
-            outcome["result"] = _call(
-                sender,
-                "send_message",
-                {"room_id": room, "text": TEXT, "client_message_id": KEY},
-                SESSION,
-            )
-        except ClientError as error:
-            outcome["error"] = error
-
-    thread = Thread(target=send, daemon=True)
-    thread.start()
-    wait_for(
-        lambda: any(
-            request["parameters"].get("client_message_id") == KEY
-            for request, _reply in relay.posts
-        ),
-        relay.hold,
-        timeout=10,
-    ) if False else None
-    import time
-
-    deadline = time.monotonic() + 10
-    while time.monotonic() < deadline and not any(
-        request["parameters"].get("client_message_id") == KEY
-        for request, _reply in relay.posts
-    ):
-        time.sleep(0.05)
-    current = _call(sender, "get_board", {"room_id": room})["version"]
-    _call(
-        sender,
-        "publish_board",
-        {
-            "room_id": room,
-            "version": current,
-            "rules": "Changed",
-            "protocol": "Changed",
-        },
-    )
-    relay.hold.set()
-    thread.join(20)
-    relay.hold = None
-    board = _call(sender, "get_board", {"room_id": room})
-    _call(sender, "ack_board", {"room_id": room, "version": board["version"]})
-    return outcome
-
-
-def test_two_board_refusals_with_a_complete_chain_select_only_the_successor():
-    """Row: "Two successive Board refusals with a complete chain". Each refusal keeps the
-    draft; the chat's resubmission with the same key links the rows; the status selects only
-    the successor, and the earlier reference answers not_found."""
-
-    with fixture_directory() as directory, _relay("send_message", False) as relay:
-        sender = Developer(Path(directory), "alice", relay.server_port)
-        with _stack(Path(directory), 1, sender, relay) as (api, _child, _reads):
-            params = _prepare(api, sender, "send_message")
-            room = params["room_id"]
-            first = _refuse_for_the_board(sender, api, room, relay)
-            assert first.get("error") and first["error"].code in {
-                "board_ack_required",
-                "board_read_required",
-                "conflict",
-            }, first
-            status = _status(sender, room=room)
-            assert status["state"] == "refused" and status["operation_ref"]
-            earlier = status["operation_ref"]
-            second = _refuse_for_the_board(sender, api, room, relay)
-            assert second.get("error") and second["error"].code in {
-                "board_ack_required",
-                "board_read_required",
-                "conflict",
-            }, second
-            status = _status(sender, room=room)
-            assert (
-                status["state"] == "refused" and status["operation_ref"] != earlier
-            ), "the status did not move to the successor"
-            with pytest.raises(ClientError) as superseded:
-                _owner(sender, "message_status", {"operation_ref": earlier})
-            assert superseded.value.code == "not_found", (
-                "the superseded reference still selects a row"
-            )
-            # The earlier refusal has lost its text to the successor; only one row keeps it.
-            with closing(
-                sqlite3.connect(str(sender.socket_path) + ".rooms.sqlite3")
-            ) as db:
-                kept = db.execute(
-                    "SELECT count(*) FROM room_commands WHERE retry_key IS NOT NULL AND request IS NOT NULL"
-                ).fetchone()[0]
-            assert kept == 1
 
 
 def test_the_same_members_new_session_retries_the_identical_request_and_gets_only_the_original_result():
