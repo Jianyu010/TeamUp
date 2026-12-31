@@ -76,7 +76,11 @@ REASON = "This account created the room, so it always stays on the list."
 # Dispositions the Client publishes (ipc.command_disposition).
 CONFIRMED = {"state": "confirmed", "reason": "confirmed", "holds_slot": False, "can_retry": False}
 NEVER_SENT = {"state": "never_sent", "reason": "not_sent", "holds_slot": True, "can_retry": True}
-BLOCKED = {"state": "never_sent", "reason": "not_sent", "holds_slot": False, "can_retry": False}
+# What the queue answers for an entry it blocked itself and never sent.
+BLOCKED = {
+    "state": "refused", "reason": "membership_changed", "holds_slot": False,
+    "can_retry": False,
+}
 REFUSAL = {"state": "refused", "reason": "server_conflict", "holds_slot": False, "can_retry": False}
 
 
@@ -246,13 +250,6 @@ def invites(stack, room):
     )
 
 
-def assert_neutral(status):
-    """The table's "everything else": words that claim nothing about the request."""
-    assert status, status
-    for claim in ("refused", "not sent", "was sent", "can't find out"):
-        assert claim not in status.lower(), status
-
-
 def private_room_with_a_member(stack):
     """A private room whose guest joined through an invitation made outside the page."""
     room = stack.api.create_room(stack.member, name="Release", visibility="private")
@@ -373,7 +370,7 @@ def test_an_unknown_answer_without_a_disposition_keeps_the_key(ws):
                     console, session, room, ["invite", "invite"], origin=relay.origin
                 )
             assert paused.kind == "invite"
-        assert_neutral(page["steps"][0]["inviteStatus"])
+        assert page["steps"][0]["inviteStatus"] == UNCONFIRMED
         first, second = sent(page, INVITATIONS)
         assert second["body"]["client_request_id"] == first["body"]["client_request_id"]
         commands = stack.relay.calls(COMMANDS, "POST")
@@ -399,7 +396,7 @@ def test_a_code_the_page_does_not_know_keeps_the_key(ws):
                 page = press(
                     console, session, room, ["invite", "invite"], origin=relay.origin
                 )
-        assert_neutral(page["steps"][0]["inviteStatus"])
+        assert page["steps"][0]["inviteStatus"] == UNCONFIRMED
         first, second = sent(page, INVITATIONS)
         assert second["body"]["client_request_id"] == first["body"]["client_request_id"]
         # The repeated request went through: the Server created the invitation.
@@ -510,7 +507,8 @@ def test_a_closed_request_drops_the_key_and_says_where_to_look(ws):
             if call[:2] == ["POST", INVITATIONS]
         ]
         assert any(
-            call[:2] == ["GET", INVITATIONS] for call in page["calls"][posts[1] + 1 :]
+            call[:2] == ["GET", INVITATIONS]
+            for call in page["calls"][posts[1] + 1 : posts[2]]
         )
         # The third press is a new request, and it arrives.
         assert third["body"]["client_request_id"] != first["body"]["client_request_id"]
@@ -674,14 +672,14 @@ def test_a_request_the_client_refused_to_send_says_it_was_not_sent(ws):
 
 
 def test_a_blocked_entry_that_was_never_sent_starts_a_new_request(ws):
-    """A blocked entry that was never sent: the key goes and the next press is new."""
+    """A blocked entry that was never sent: the page says so, and the next press is new."""
     with focused_stack(ws) as stack:
         room = stack.api.create_room(stack.member, name="Release")
         stack.api.read_and_ack_board(stack.member, room)
         with console_of(stack) as console:
             session = console_session_id(console, stack.member)
-            # Stand-in: the real Client answers command_blocked for an entry an earlier
-            # event blocked, which a first press cannot produce.
+            # Stand-in: the real Client answers command_blocked with a refused word for
+            # an entry an earlier event blocked, which a first press cannot produce.
             with page_relay(
                 console,
                 answer={("POST", INVITATIONS): {
@@ -692,6 +690,7 @@ def test_a_blocked_entry_that_was_never_sent_starts_a_new_request(ws):
                     console, session, room, ["invite", "invite"], origin=relay.origin
                 )
         assert page["steps"][0]["inviteStatus"] == NOT_SENT
+        assert "refused" not in page["steps"][0]["inviteStatus"].lower()
         first, second = sent(page, INVITATIONS)
         assert second["body"]["client_request_id"] != first["body"]["client_request_id"]
         # The new request went through: the Server created the invitation.
