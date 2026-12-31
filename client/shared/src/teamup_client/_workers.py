@@ -818,9 +818,14 @@ class Supervisor:
             WHERE replies.event=? AND launches.session=? AND launches.grant_id=?
         """, (event, session, self.policy.digest)).fetchone()
 
-    def _refusal(self, worker):
-        """The real refusal that applies to a mention for this worker, if any."""
-        if not self._permitted(worker):
+    def _refusal(self, worker, *, confirmed=True):
+        """The real refusal that applies to a mention for this worker, if any.
+
+        ``confirmed`` says whether this worker's own binding can be confirmed at this
+        moment. A permission check that cannot be confirmed is not a refusal: the
+        mention keeps waiting until the Server answers about that binding again.
+        """
+        if not self.enabled or (confirmed and not self._permitted(worker)):
             return "not_permitted"
         limit = 0 if worker.consent and worker.consent.scope == "once" else self.policy.max_followups
         if limit is not None and self.db.execute(
@@ -837,25 +842,57 @@ class Supervisor:
             return False
         return True
 
+    async def _confirmed(self, worker):
+        """Whether this worker's own binding can be confirmed at this moment.
+
+        Only a read that gets no answer leaves the binding unconfirmed, and a Client
+        that is not connected decides nothing. Any other outcome is an answer: the
+        permission check can be decided, and a refusal it finds is real.
+        """
+        try:
+            await self._child(worker, "binding_status")
+        except ClientError as exc:
+            return exc.code != "unavailable"
+        except _FAILURES:
+            return True
+        return True
+
     async def await_restore(self, session, event):
         """Hold a mention until the attempt to take its worker back has an outcome.
 
         Not restored yet is not a refusal, so the mention waits. Only its own session
-        waits with it, and a real refusal is decided without waiting.
+        waits with it, and a real refusal is decided without waiting. A binding that
+        cannot be confirmed for the moment is not a refusal either: the mention keeps
+        waiting, and none of its time passes, until the Server answers about that
+        binding again.
         """
         wake = self.restoring.setdefault(session, asyncio.Event())
         waited, reachable, probe = 0.0, True, 0.0
         while self.enabled:
             worker = self._held_worker(session)
-            if worker is None or session in self.active or self._taken(session, event) is not None:
+            if worker is None or self._taken(session, event) is not None:
                 return
-            if self.restored_once or self._refusal(worker) is not None:
+            # A refusal that needs no answer from the Server is decided at once.
+            if self._refusal(worker, confirmed=False) is not None:
                 return
             now = time.monotonic()
+            unconfirmed = not self._permitted(worker)
+            if unconfirmed and now >= probe:
+                # The permission check reads this worker's own binding, so it is a
+                # refusal only in the pass in which the Server has answered about it.
+                reachable = await self._confirmed(worker)
+                probe = time.monotonic() + 2
+                unconfirmed = not reachable
+                if reachable and self._refusal(worker) is not None:
+                    return
+            if unconfirmed:
+                reachable = False  # Nothing is decided, and no time passes, meanwhile.
+            elif session in self.active or self.restored_once:
+                return
             protected = not self.restore_failed and (
                 self.restore_started is None or now - self.restore_started < FIRST_RESTORE_SECONDS
             )
-            if not protected:
+            if not unconfirmed and not protected:
                 # The Client checks the limit before it starts the next retry.
                 if waited >= MENTION_WAIT_SECONDS:
                     return
