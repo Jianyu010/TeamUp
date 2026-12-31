@@ -60,7 +60,8 @@ async def tool(name, arguments, session=SESSION):
     previous = os.environ.get("CLAUDE_CODE_SESSION_ID")
     os.environ["CLAUDE_CODE_SESSION_ID"] = session["id"]
     try:
-        server = main.create_mcp("test.sock", "installation")
+        # The identity is passed explicitly: nothing in the environment may stand in for it.
+        server = main.create_mcp("test.sock", "installation", claude=session)
         async with create_connected_server_and_client_session(server) as client:
             return await client.call_tool(name, arguments)
     finally:
@@ -198,8 +199,7 @@ def test_the_tool_is_listed_only_with_its_two_parameters():
         from mcp.shared.memory import create_connected_server_and_client_session
 
         async with create_connected_server_and_client_session(server) as client:
-            tools, _next = await client.list_tools()
-            return tools
+            return (await client.list_tools()).tools
 
     names = {tool_.name for tool_ in asyncio.run(listed())}
     assert "teamup_message_status" in names
