@@ -86,6 +86,7 @@ class Worker:
     member: str | None = None
     epoch: int | None = None
     consent: Consent | None = None
+    admitted: bool = False
 
 
 class Supervisor:
@@ -417,7 +418,9 @@ class Supervisor:
         for row in rows:
             worker = Worker(*row[:6])
             if not (is_integer(worker.number, 1) and is_uuid(worker.task) and is_string(worker.session)
-                    and is_uuid(worker.member) and is_integer(worker.epoch, 1) and worker.kind in self.policy.harnesses):
+                    and worker.kind in self.policy.harnesses
+                    and ((is_uuid(worker.member) and is_integer(worker.epoch, 1))
+                         or (row[7] == "queued" and worker.member is None and worker.epoch is None))):
                 _log("restore_refused")
                 continue
             if worker.session in self.active:
@@ -434,7 +437,8 @@ class Supervisor:
             try:
                 if self.approvals:
                     worker.consent = self.approvals.restore(worker.task, worker.kind)
-                await self._check_worker(worker)
+                if worker.member is not None:
+                    await self._check_worker(worker)
             except _FAILURES as exc:
                 if isinstance(exc, ClientError) and exc.code == "unavailable":
                     # A Server that does not answer must not hold up another worker.
@@ -445,7 +449,7 @@ class Supervisor:
                 _log("restore_refused", worker.number, exc)
                 continue
             self.active[worker.session] = worker
-            # Schedule the admitted first turn ahead of every queued mention.
+            # Schedule the approved first turn ahead of every queued mention.
             if row[7] == "queued":
                 self._schedule(self._launch(worker, resume=True))
             if (wake := self.restoring.get(worker.session)) is not None:
@@ -751,7 +755,7 @@ class Supervisor:
         worker.session = identity
         return answer
 
-    async def _register(self, worker):
+    async def _approve(self, worker):
         await self._new_task(worker)
         await self._native(worker, "Reply READY without using tools. Wait for the task in the next turn.")
         self.db.execute("UPDATE launches SET session=? WHERE task=?", (worker.session, worker.task))
@@ -773,7 +777,9 @@ class Supervisor:
                  and pending[0]["state"] == "pending" and not pending[0]["static"])
         await self._new_task(worker)
         await self._owner("decide_session", **identity, state="approved")
-        await self._check_authority(worker.consent)
+
+    async def _register(self, worker):
+        await self._new_task(worker)
         self._registering[worker.session] = self._lead(worker)
         try:
             member = await self._child(
@@ -784,13 +790,49 @@ class Supervisor:
             self._registering.pop(worker.session, None)
         worker.member = member["member_id"]
         await self._check_worker(worker)
+        await self._owner("set_wake", harness_instance_id=self.install_id, session_key=worker.session,
+                          rooms=[self.room], senders=[self._lead(worker)])
         self.db.execute("UPDATE launches SET member=?, epoch=? WHERE task=?",
                         (worker.member, worker.epoch, worker.task))
-        await self._owner("set_wake", **identity, rooms=[self.room], senders=[self._lead(worker)])
 
     async def _admit(self, worker):
-        await self._new_task(worker)
+        if worker.epoch is None:
+            await self._register(worker)
         await self._check_worker(worker)
+        task = await self._controller("get_task", room_id=self.room, task_id=worker.task)
+        _require(task["task_id"] == worker.task)
+        if task["participant_member_ids"] == [worker.member]:
+            # An unanswered join owns the queue. Recover it before any other write.
+            _require(task["room_id"] == self.room and task["status"] == "open"
+                     and task["creator_member_id"] == self._lead(worker)
+                     and task["title"].startswith(self._prefix(worker.kind)))
+        else:
+            _require(self._candidate(task, self._lead(worker)) == worker.kind)
+            await self._join_room(worker)
+            try:
+                await self._ack_board(worker)
+            except ClientError as exc:
+                if exc.code != "command_pending":
+                    raise
+                # A lost task join can hold the queue even if the Server never
+                # received it. Only retry it under a confirmed current Board.
+                rooms = await self._child(worker, "list_rooms")
+                room = next((r for r in rooms["rooms"] if r["room_id"] == self.room), None)
+                _require(room and room["acked_board_version"] == room["current_board_version"])
+            await self._new_task(worker)
+        await self._check_worker(worker)
+        try:
+            joined = await self._child(worker, "join_task", room_id=self.room, task_id=worker.task)
+        except ClientError as exc:
+            # The queue has a receipt but its follow-up task read failed.
+            # _current still has to verify participation before the turn.
+            if exc.code != "command_result_unavailable":
+                raise
+        else:
+            _require(worker.member in joined["participant_member_ids"])
+        worker.admitted = True
+
+    async def _join_room(self, worker):
         join = {"room_id": self.room, "client_request_id": f"join-{worker.task}"}
         try:
             await self._child(worker, "join_room", **join)
@@ -806,11 +848,6 @@ class Supervisor:
             # new intent, with a stable key if the same step must be resumed.
             await self._child(worker, "join_room", room_id=self.room,
                               client_request_id=f"join-{worker.task}-invited")
-        await self._ack_board(worker)
-        await self._new_task(worker)
-        await self._check_worker(worker)
-        joined = await self._child(worker, "join_task", room_id=self.room, task_id=worker.task)
-        _require(worker.member in joined["participant_member_ids"])
 
     async def _ack_board(self, worker):
         board = await self._child(worker, "get_board", room_id=self.room)
@@ -820,15 +857,15 @@ class Supervisor:
     async def _launch(self, worker, *, resume=False):
         try:
             if not resume:
-                await self._register(worker)
-                await self._admit(worker)
+                await self._approve(worker)
                 self.db.execute(
                     "UPDATE launches SET state='queued', pid=NULL, pgid=NULL, started=NULL, reply_event=NULL "
                     "WHERE task=?", (worker.task,),
                 )
             async with self.locks.setdefault(worker.task, asyncio.Lock()):
                 self.active[worker.session] = worker
-                await self._turn(worker)
+                if not await self._turn(worker) and not worker.admitted:
+                    return
         except _FAILURES as exc:
             if self.active.get(worker.session) is worker:
                 self.active.pop(worker.session)
@@ -966,10 +1003,19 @@ class Supervisor:
             if not protected and reachable:
                 waited += time.monotonic() - now
 
-    async def _unanswered(self, worker, event):
+    async def _unanswered(self, worker, event, *, controller=False):
         """Report an expired turn once under its original answer key."""
         key = f"wake-{event}" if event else f"worker-{worker.task}"
         reason = "will not answer this mention" if event else "could not start its first turn"
+        if controller:
+            reason = "could not launch. No answer will come"
+        lead = self._lead(worker)
+
+        async def call_as_sender(method, **params):
+            if controller:
+                return await self._controller(method, **params)
+            return await self._child(worker, method, **params)
+
         recovery = self.recovering.setdefault(worker.task, asyncio.Event())
         try:
             while self.enabled:
@@ -978,22 +1024,29 @@ class Supervisor:
                     # Permission is checked again before every new attempt to send.
                     if self.approvals:
                         worker.consent = self.approvals.restore(worker.task, worker.kind)
-                    _require(self._permitted(worker))
+                    _require(lead == self._lead(worker))
                     self.policy.check()
-                    await self._check_worker(worker)
+                    if controller:
+                        await self._check_authority(worker.consent)
+                        sender = self.policy.controller["member_id"]
+                    else:
+                        _require(self._permitted(worker))
+                        await self._check_worker(worker)
+                        sender = worker.member
                     roster = await self._controller("list_room_members", room_id=self.room)
-                    _require(membership(roster, worker.member) and membership(roster, self._lead(worker)))
-                    current = await self._child(worker, "get_task", room_id=self.room, task_id=worker.task)
+                    _require(membership(roster, sender) and membership(roster, lead))
+                    current = await call_as_sender("get_task", room_id=self.room, task_id=worker.task)
                     _require(current["task_id"] == worker.task and current["room_id"] == self.room
                              and current["title"].startswith(self._prefix(worker.kind))
                              and current["status"] == "open"
                              and current["creator_member_id"] == self._lead(worker)
-                             and worker.member in current["participant_member_ids"])
+                             and (controller or worker.member in current["participant_member_ids"]))
                     sending = True
-                    await self._child(
-                        worker, "send_message", room_id=self.room, client_message_id=key,
+                    await call_as_sender(
+                        "send_message", room_id=self.room, client_message_id=key,
                         text=f"TeamUp · the worker for task #{worker.number} {reason}.",
-                        mention_member_id=self._lead(worker), **({"wake_event_id": event} if event else {}),
+                        **({"mention_member_id": lead} if sender != lead else {}),
+                        **({"wake_event_id": event} if event else {}),
                     )
                 except ClientError as exc:
                     if sending and exc.code == "command_result_unavailable":
@@ -1104,12 +1157,24 @@ class Supervisor:
         if self.approvals:
             worker.consent = self.approvals.restore(worker.task, worker.kind)
             _require(not event or worker.consent.scope != "once")
+        if event is None and not worker.admitted:
+            await self._admit(worker)
         await self._check_worker(worker)
         roster = await self._controller("list_room_members", room_id=self.room)
         _require(membership(roster, worker.member) and membership(roster, self._lead(worker)))
         await self._ack_board(worker)
         request = await self._mention(worker, event) if event else None
         return await self._current(worker), request
+
+    async def _admission_failed(self, worker, error):
+        self.active.pop(worker.session, None)
+        self.db.execute("UPDATE launches SET state='blocked' WHERE task=?", (worker.task,))
+        reason = ("The Server did not confirm admission in time." if isinstance(error, TimeoutError)
+                  else "The unanswered request cannot be repeated.")
+        print(json.dumps({"worker_supervisor": "launch_failed", "task_number": worker.number,
+                          "reason": reason + " Tell the lead directly if the room message cannot wake them."}),
+              file=sys.stderr, flush=True)
+        await self._unanswered(worker, None, controller=True)
 
     async def _turn(self, worker, event=None):
         # The per-worker lock is held. Time spent behind another turn is free.
@@ -1123,14 +1188,20 @@ class Supervisor:
                 if exc.code not in {"unavailable", "command_not_sent", "command_pending", "command_outcome_unknown"}:
                     raise
                 if exc.disposition and not exc.disposition["can_retry"]:
+                    if event is None and not worker.admitted:
+                        await self._admission_failed(worker, exc)
+                        return False
                     raise
             connected = await self._confirmed(worker)
-            if connected:
+            if connected and worker.epoch is not None:
                 _require(self._permitted(worker))
             await asyncio.sleep(min(2, MENTION_WAIT_SECONDS - waited))
             if connected:
                 waited += time.monotonic() - start
             if waited >= MENTION_WAIT_SECONDS:
+                if event is None and not worker.admitted:
+                    await self._admission_failed(worker, TimeoutError())
+                    return False
                 if event is None:
                     self.db.execute("UPDATE launches SET state='active' WHERE task=?", (worker.task,))
                 else:
