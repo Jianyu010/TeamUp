@@ -216,7 +216,10 @@ export function apply(ctx, config = {}) {
     if (ctx.inject) ctx.inject(['tools'], mount);
     else mount(ctx);
   } else if (connection.state === 'half') {
-    const mount = scope => installGuardOnly(scope, config, connection.missing);
+    // Said here, once, so that it does not depend on the tools scope arriving.
+    ctx.logger?.warn?.('TeamUp: no chat process starts: the plugin row has '
+      + (connection.missing === 'TEAMUP_SOCKET' ? 'TEAMUP_BINDING_KEY without TEAMUP_SOCKET' : 'TEAMUP_SOCKET without TEAMUP_BINDING_KEY') + '.');
+    const mount = scope => installGuardOnly(scope, config);
     if (ctx.inject) ctx.inject(['tools'], mount);
     else mount(ctx);
   } else {
@@ -290,7 +293,7 @@ function guardMissing(ctx) {
 }
 
 /** A half connection is a mistake, not a wake-only row: refuse a shared entry and start no chat. */
-function installGuardOnly(ctx, config, missing) {
+function installGuardOnly(ctx, config) {
   const prefix = 'mcp__' + (config.serverName ?? 'teamup') + '__';
   const guard = exec => {
     if (!exec.name.startsWith(prefix) && !/^mcp__.+__teamup_/.test(exec.name)) return;
@@ -304,8 +307,6 @@ function installGuardOnly(ctx, config, missing) {
     return;
   }
   ctx.effect(() => unguard);
-  ctx.logger?.warn?.('TeamUp: no chat process starts: the plugin row has '
-    + (missing === 'TEAMUP_SOCKET' ? 'TEAMUP_BINDING_KEY without TEAMUP_SOCKET' : 'TEAMUP_SOCKET without TEAMUP_BINDING_KEY') + '.');
 }
 
 // The SDK handles MCP framing and requests. Own the spawn so that closing a
