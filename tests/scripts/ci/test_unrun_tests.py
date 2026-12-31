@@ -353,7 +353,9 @@ def test_the_local_full_check_runs_the_linux_job_paths():
         for pattern in unrun_tests.PATTERNS[unrun_tests.PYTHON]
         for path in (ROOT / "tests").rglob(pattern)
     ]
-    for local, runs in ((unit, of(*units)), (system, of("linux-st", "linux-st-workers"))):
+    workers = sorted(name for name in jobs if name.startswith("linux-st-workers"))
+    assert len(workers) >= 2, workers
+    for local, runs in ((unit, of(*units)), (system, of("linux-st", *workers))):
         here = {file for file in files if local.covers(file)}
         assert here == {file for file in files if any(run.covers(file) for run in runs)}
         assert here
