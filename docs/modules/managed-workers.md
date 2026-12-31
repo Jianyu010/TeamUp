@@ -534,6 +534,48 @@ whose turn was running when the Client ended stays interrupted, counts against
 the budget and is reported to the lead under `wake-<event>`. An answered
 mention is done.
 
+**When the Server is away as a turn begins ([#1057](https://github.com/Jianyu010/TeamUp/issues/1057)).**
+A worker can have taken a mention and still be waiting to start its turn.
+Before starting the CLI, the Client confirms the worker's permission, the
+open task and the mention with the Server. If a check gets no answer, the
+mention keeps its place as `queued`. This includes a binding the Client cannot
+confirm during an outage. On every retry the Client starts all checks again,
+including the policy, consent where required, bindings, room, lead, Board,
+task and original mention. No earlier answer authorizes the turn. Nothing
+starts until the whole check succeeds. Later mentions for this worker wait
+in order. Other workers continue.
+
+The same 30-minute limit above applies. Only time connected to the Server
+counts. A missing answer while connected consumes that time. A disconnect
+pauses the clock. A retry does not reset it. At the limit the Client makes
+the turn final before attempting the same unanswered-mention notice under
+`wake-<event>`, with the same authority checks and delivery limits. A real
+refusal, withdrawn permission, a finished task or an ended worker stops the
+wait immediately and silently. Client shutdown stops the wait immediately
+too. A new Client may resume a still-queued turn once after fresh checks,
+with the clock starting anew.
+
+**The first task turn.** After the worker joins the task it goes through the
+same checks and wait, without a mention to read. The identity probe,
+registration and admission are separate and are never replayed by this rule.
+The Client records the admitted first turn as `queued` in `launches` and
+clears the completed probe's process record in the same transaction. Only
+that explicit state permits a restart to resume this first turn. An ambiguous
+`starting` row is never enough. At the limit, subject to the same checks,
+the worker mentions the requesting lead under `worker-<task>` with
+`TeamUp · the worker for task #N could not start its first turn.` The task stays open.
+
+**When retries stop.** The Client commits the gate's process identity
+and the turn's start together, before it sends "go". For a mention this
+transaction links the event and changes `replies` from `queued` to `running`.
+For the first task turn it changes the queued launch to the existing
+`starting` state with its process record. From that commit onward the turn
+can never start again, even if the Client stops before "go". The gate still
+waits at most two seconds. A failed or late save or a broken "go" pipe
+follows the launch failure rules above and never triggers a Server retry.
+A finished answer that cannot be sent remains outside this rule
+([#1003](https://github.com/Jianyu010/TeamUp/issues/1003)).
+
 **After a Client crash.** A mention that was waiting is still waiting: the local
 state and the Server's unprocessed mention both survive, the next Client
 attempts to restore the worker before it offers the mention, and the 30 minutes
@@ -556,7 +598,8 @@ update migrates nothing and a final state is never offered again, so nothing old
 starts by surprise. A mention an older version left undecided was not refused
 and follows this rule like any other waiting mention.
 
-**Older Clients.** Nothing new is stored and the Server is unchanged. An older
+**Older Clients.** The Server and journal schema are unchanged. Older Clients
+do not resume a first launch in the new `queued` state. An older
 Client keeps its behavior and can still refuse a mention that arrives before its
 worker is restored; it treats a `waiting` mention as it did before.
 
@@ -630,3 +673,19 @@ contents the owner would not authorize the harness to process.
   digest matches, it sends nothing. After a downgrade the older Client can
   still read the journal. A subsequent upgrade leaves any entries inserted
   during the downgrade without IDs and silent.
+
+### Examples of a turn waiting to start
+
+- The Server goes away during a single mention's checks or as the second
+  mention reaches the front. On return the worker answers each once, in order.
+  Another worker can answer throughout.
+- A retry finds a new lead, a closed task or withdrawn permission. The
+  old turn ends without a prompt or notice to either lead.
+- An hour offline uses none of the limit. Thirty connected minutes without
+  confirmation end the turn. If authorized, the lead gets one notice under
+  the answer's key. A later recovery cannot start that turn.
+- The Client stops after recording admission or while a mention is queued. The next
+  Client rechecks and starts the waiting turn once. If the process record
+  already committed, it never starts the turn again.
+- A save finishes after the gate expires. The CLI never runs and the fixed
+  diagnostic is logged. No startup retry or extra notice follows.
