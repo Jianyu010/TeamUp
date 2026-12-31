@@ -25,7 +25,7 @@ The plugin speaks MCP to the per-chat process with the official MCP client libra
 
 The plugin is set up when its row in the profile says how to start `teamup-mcp` and how to connect it; [Settings](#settings) names both. Then every chat with a live agent gets its own process and member, and the plugin installs a global DSH tool guard before starting any chat process. This guard is a second safeguard and works independently of the wake bridge.
 
-A shared entry that pins a chat with `TEAMUP_DSH_SESSION` is refused by the guard, and the refusal says how to remove it. The pinned chat keeps its member through its own process; other chats get their own members.
+A shared entry that pins a chat with `TEAMUP_DSH_SESSION` is refused by the guard, and the refusal says how to remove it. A pinned chat whose member is live and not displaced keeps it through its own process; a retired pinned identity stays retired and is never reused. Other chats get their own members.
 
 A row without both, for example a row that is set up only for waking, starts no chat process, registers no TeamUp tools and refuses nothing, so wakes keep working as before. The plugin writes one line to its log that says what is missing.
 
@@ -76,9 +76,9 @@ Wake does not travel through the per-chat process. The binding's `session_key` f
 | A chat ID in tool arguments | No effect; the call is answered for the calling chat. |
 | This chat's identity was retired | `member_retired`, then: this chat's TeamUp identity was retired; a retired identity is not reused; start a new chat. |
 | This chat's member was taken over by another session | `binding_displaced`, as for every app. The chat does not act as the member any more and does not get it back by itself. |
-| No per-chat process answers, a shared entry pins a chat with `TEAMUP_DSH_SESSION`, and that identity is retired | `member_retired`, then: the MCP entry that started this process pins DSH chat `<id>` with `TEAMUP_DSH_SESSION`, and that chat's identity is retired; the pin is the cause, because every chat that uses this entry reaches TeamUp as the pinned chat, and reloading MCP changes nothing; a retired identity cannot be reused; the supported route is one `teamup-mcp` process per chat from TeamUp's DSH plugin. It never suggests opening a new chat, because that reaches the same pin. |
-| No per-chat process answers, a shared entry has a live pin | The unchanged result, plus one text block on `teamup_register`, `teamup_binding_status` and `teamup_release_binding`: this MCP entry pins DSH chat `<id>` with `TEAMUP_DSH_SESSION`, and every chat that uses it is answered as that chat. |
-| A call that would reach a shared entry | Refused inside DSH, before the call leaves: the model sees a tool error with the message below, and TeamUp receives nothing. It carries no TeamUp error code. |
+| Without the plugin's guard, a call reaches a shared entry that pins a chat with `TEAMUP_DSH_SESSION`, and that identity is retired | `member_retired`, then: the MCP entry that started this process pins DSH chat `<id>` with `TEAMUP_DSH_SESSION`, and that chat's identity is retired; the pin is the cause, because every chat that uses this entry reaches TeamUp as the pinned chat, and reloading MCP changes nothing; a retired identity cannot be reused; the supported route is one `teamup-mcp` process per chat from TeamUp's DSH plugin. It never suggests opening a new chat, because that reaches the same pin. |
+| Without the plugin's guard, a call reaches a shared entry with a live pin | The unchanged result, plus one text block on `teamup_register`, `teamup_binding_status` and `teamup_release_binding`: this MCP entry pins DSH chat `<id>` with `TEAMUP_DSH_SESSION`, and every chat that uses it is answered as that chat. |
+| A call that would reach a shared entry, the plugin set up | Refused inside DSH, before the call leaves: the model sees a tool error with the message below, and TeamUp receives nothing. It carries no TeamUp error code. This holds in every case: while a chat's process is starting, after a failed start, and for a pin whose identity is retired. |
 | A scope without an agent | There are no TeamUp tools at all. If a call for a shared entry's tool name arrives anyway, it gets the same refusal inside DSH. |
 | The plugin's row lacks the launch or the connection | No chat process, no TeamUp tools, nothing refused; wakes keep working. One line in the plugin's log says what is missing. |
 | The plugin's row still carries `perChat` | The setting no longer counts, whatever its value, and no chat is answered as another chat because of it. One line in the plugin's log names the setting. |
@@ -87,6 +87,8 @@ Wake does not travel through the per-chat process. The binding's `session_key` f
 The refusal message inside DSH is: `TeamUp: this call would reach a shared TeamUp MCP entry, which cannot tell which chat made it. Remove that entry from the profile's cordis.patch.yml and restart DSH Desktop; TeamUp's DSH plugin then gives every chat its own TeamUp tools.`
 
 The pin diagnostics only add text; they never select another chat. Neither the binding key nor the member token appears in an answer, an error or a notice.
+
+The two shared-entry answers above need a call that reaches a shared entry: without the plugin, with a row that starts no chat process, or when the guard is missing and a separate entry stays outside the plugin's control. With a working guard and a configured launch and connection, no such call is made.
 
 ## Settings
 
@@ -106,8 +108,8 @@ There is no switch for the per-chat route. As soon as the row says how to start 
 
 - **Without TeamUp's DSH plugin.** One shared process and autodetection stay in place, and a pin keeps working with the notices above. Two things change for such a setup: the notices on the three tools, and the refusal when `TEAMUP_DSH_SESSION` and `DSH_SESSION_ID` disagree.
 - **A row set up only for waking.** It keeps working as before: wakes are delivered, no chat process starts, and nothing is refused.
-- **A row with `perChat`.** The setting no longer counts, whatever its value, and the plugin says so in its log at start. Every chat gets its own process because the row carries the launch and the connection; no value of the old setting brings back a shared identity.
-- **Moving off the pin.** A shared entry that pins a chat with `TEAMUP_DSH_SESSION` is refused by the guard, and the refusal says how to remove it. The pinned chat keeps its member: its identity is the same DSH chat ID before and after, now through its own process. Other chats get their own members.
+- **A row with `perChat`.** The setting no longer counts, whatever its value, and the plugin says so in its log at start. Every chat gets its own process because the row carries the launch and the connection; no value of the old setting brings back a shared identity. Remove the key before you install an earlier plugin version, see [Going back](#going-back).
+- **Moving off the pin.** A shared entry that pins a chat with `TEAMUP_DSH_SESSION` is refused by the guard, and the refusal says how to remove it. A pinned chat whose member is live and not displaced keeps it: its identity is the same DSH chat ID before and after, now through its own process. A retired pinned identity stays retired and is never reused. Other chats get their own members.
 - **Older Client.** The `dsh` session kind and `harness: "dsh"` already exist, so no Client change is required and an older Client works unchanged.
 - **Older plugin.** A `teamup-mcp` that does not know `--identity-source dsh` refuses to start. The per-chat process then fails to start, the chat has no TeamUp tools, and no call is ever answered as another chat.
 - **Older DSH.** Without the plugin nothing changes.
@@ -130,12 +132,18 @@ Neither the binding key nor the member token is printed in an answer, an error o
 
 ## Going back
 
-There is no switch to go back with. The way back is the earlier version of TeamUp's DSH plugin, the one in which the per-chat route was off unless `perChat` was set, as the handoff of the candidate describes. A shared entry that pins a chat with `TEAMUP_DSH_SESSION` stays out then too: with the earlier version a pin makes every chat act as that chat again, and a retired pin refuses every call.
+There is no switch to go back with. The way back is the earlier version of TeamUp's DSH plugin, the one in which the per-chat route was off unless `perChat` was set, as the handoff of the candidate describes.
+
+Two steps come before that version is installed.
+
+- **Remove `perChat` from the plugin's row, whatever its value.** The earlier version reads that key, and after this version it would decide by accident: `perChat: true` left in the row starts that version's per-chat route again, and `perChat: false` keeps it off, so that a shared entry answers as before. Neither value means anything here.
+- **Keep a shared entry that pins a chat with `TEAMUP_DSH_SESSION` out.** With the earlier version a pin makes every chat act as that chat again, and a retired pin refuses every call.
 
 The Client keeps every chat's member under its session ID.
 
 - With the earlier plugin version and a pin, only the pinned chat can act as its own member. Every other chat is answered as the pinned chat, with the notice.
-- Without a pin, calls fail with the missing-ID error from the table.
+- With the earlier plugin version, no pin and a shared entry that a chat calls, the call reaches that entry without a chat ID and fails with the missing-ID error from the table. That is an error of the call; the chat has tools.
+- With the earlier plugin version and no shared entry at all, a chat has no TeamUp tools.
 - Installing this version again brings each chat's member back through its own process.
 - The plugin writes a notice to its log at start when a shared entry that pins a chat is present. The refusal comes first; the notice is for somebody who reads the log afterwards.
 
@@ -143,7 +151,7 @@ The Client keeps every chat's member under its session ID.
 
 - That a model chooses the tool: the identity comes from DSH, so no model can change it, but both proofs issued their tool calls from a harness rather than from a model.
 - A message in a chat that has no TeamUp tools: DSH 0.3.0-rc.4 gives the plugin no surface for one, so the reason goes to the plugin's log.
-- A way back by a setting: there is none. The earlier plugin version is the way back, and the pinned entry stays out then too.
+- A way back by a setting: there is none. The earlier plugin version is the way back; the `perChat` key is removed before the downgrade, and the pinned entry stays out then too.
 - That a cancelled or cut call did nothing: the plugin passes the cancellation on and stops waiting, and what TeamUp already did stands.
 - A fixed start-up time or memory figure: in the proofs a chat's tools appeared between a quarter and half a second after the chat opened, and one `teamup-mcp` process peaked at about 56 MiB. Both are observations, not limits.
 - Wake behaviour beyond what [MCP–Client v1](mcp-client-v1.md#wake-delivery) already defines.
@@ -158,7 +166,10 @@ The Client keeps every chat's member under its session ID.
 | A limit with a value that is not a whole number above 0 | No chat process starts; the plugin writes the reason to its log; no call falls back to the shared entry. |
 | The plugin's row lacks the launch or the connection | No chat process, no TeamUp tools, nothing refused; wakes keep working; one line in the plugin's log says what is missing. |
 | The plugin's row still carries `perChat`, true or false | The setting does not count, every chat gets its own process because the row carries the launch and the connection, and one line in the plugin's log names the setting. No chat is answered as another chat. |
-| A shared entry pins a chat with `TEAMUP_DSH_SESSION` | The guard refuses the call inside DSH with the message that says how to remove the entry, and the pinned chat keeps its member through its own process. |
+| A shared entry pins a chat with `TEAMUP_DSH_SESSION` | The guard refuses the call inside DSH with the message that says how to remove the entry. A pinned chat whose member is live and not displaced keeps it through its own process; a retired pinned identity stays retired. |
+| A profile whose fixed chat was retired, the plugin set up, two chats open | Both chats get their own process and their own member, with the old shared entry removed and with it still there. The retired pinned identity stays retired and is never reused, and a call that would reach the old entry is refused by the guard. |
+| The earlier plugin version is installed with `perChat: true` still in the row | That version starts its per-chat route again, because it reads the key. The contract says to remove the key first. |
+| The earlier plugin version is installed with `perChat: false` still in the row, no pin, a shared entry present | That version starts nothing and refuses nothing; a call reaches the shared entry without a chat ID and fails with the missing-ID error, which is not the same as having no tools. |
 | Another session took this chat's member over with `force` | The reopened chat ends its calls with `binding_displaced`, does not act as the member any more and does not get it back by itself, also after a new process for the same chat ID; the next mention wakes the chat that holds the member. |
 
 ## Evidence
