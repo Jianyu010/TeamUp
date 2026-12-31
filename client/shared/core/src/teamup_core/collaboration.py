@@ -1417,6 +1417,62 @@ def _binding_row(connection: sqlite3.Connection, member_id: str) -> sqlite3.Row:
     ).fetchone()
 
 
+def _origin_kind(fields: dict) -> str:
+    if fields == {"origin": "normal"}:
+        return "normal"
+    if fields.keys() == {"origin", "requester_member_id"} and fields["origin"] == "worker":
+        # A requester is context, never a credential or a member lookup.
+        _origin_identifier(fields["requester_member_id"])
+        return "worker"
+    raise CollaborationError("invalid_request")
+
+
+def _origin_identifier(value: object) -> str:
+    if isinstance(value, str) and len(value) == 36:
+        try:
+            canonical = str(UUID(value))
+        except ValueError:
+            pass
+        else:
+            if canonical == value.lower():
+                return canonical
+    raise CollaborationError("invalid_request")
+
+
+def _member_origin(connection: sqlite3.Connection, member_id: str) -> sqlite3.Row | None:
+    return connection.execute(
+        "SELECT origin, cutoff_message_id FROM member_origins WHERE member_id = ?", (member_id,)
+    ).fetchone()
+
+
+def _record_origin(
+    connection: sqlite3.Connection, member_id: str, owner: str, kind: str, now: str
+) -> dict:
+    if _member_origin(connection, member_id) is not None:
+        raise CollaborationError("conflict")
+    if kind == "normal":
+        binding = _binding_row(connection, member_id)
+        if binding is None or binding["binding_pinned"]:
+            raise CollaborationError("binding_pinned")
+    cutoff = connection.execute(
+        "SELECT last_id FROM id_counters WHERE counter = 'message_id'"
+    ).fetchone()[0]
+    connection.execute(
+        """INSERT INTO member_origins
+           (member_id, owner_id, origin, recorded_at, cutoff_message_id) VALUES (?, ?, ?, ?, ?)""",
+        (member_id, owner, kind, now, cutoff),
+    )
+    return {"member_id": member_id, "origin": kind, "recorded_at": now, "cutoff_message_id": cutoff}
+
+
+def _enrolled_profile(connection: sqlite3.Connection, member_id: str, include_origin: bool) -> dict:
+    profile = _read_member_profile(connection, member_id)
+    if include_origin:
+        record = _member_origin(connection, member_id)
+        profile.update(dict(record) if record else {"origin": "unknown", "cutoff_message_id": None})
+    return profile
+
+
 def _binding_details(row: sqlite3.Row, now_us: int) -> dict:
     cooldown, remaining = _cooldown_projection(row["cooldown_until_us"], now_us)
     return {
@@ -1528,7 +1584,7 @@ def _room_member(
             r.revived_into_room_id, rm.read_board_version,
             CASE WHEN r.archived_at IS NULL OR {parent_visible} THEN c.parent_room_id END AS parent_room_id,
             c.created_at, c.expires_us, c.expires_us <= teamup_now_us() AS lease_expired,
-            rm.acked_board_version, rm.joined_after, rm.membership_id
+            rm.acked_board_version, rm.joined_after, rm.membership_id, rm.member_id
         FROM room_members AS rm JOIN rooms AS r ON r.room_id = rm.room_id
         LEFT JOIN child_rooms AS c ON c.room_id = r.room_id
         WHERE rm.room_id = ? AND rm.member_id = ?
@@ -2323,6 +2379,57 @@ def _retired_sender(row: sqlite3.Row) -> dict:
     if row["sender_member_id"] == TEAMUP_MEMBER_ID:
         return {}
     return {"sender_retired": True} if row["sender_retired"] else {}
+
+
+def _mark_chat_message(
+    connection: sqlite3.Connection, sender: str, message_id: int
+) -> None:
+    # Only reached on first insert. A downgrade can leave even a normal
+    # member pinned. A later release cannot change where this message came from.
+    connection.execute(
+        """INSERT INTO message_chat_marks (message_id, sender_member_id, binding_epoch)
+           SELECT ?, member_id, binding_epoch FROM member_bindings
+           WHERE member_id = ? AND bound = 1 AND binding_pinned = 0""",
+        (message_id, sender),
+    )
+
+
+def _annotate_delivery(
+    connection: sqlite3.Connection, reader: str, rows: list[dict], *, events: bool = False
+) -> list[dict]:
+    """Evaluate one authorized page in its read transaction, without changing stored messages."""
+    def candidate(row: dict) -> int | None:
+        if not events:
+            return row["message_id"]
+        if row["kind"] in ("mention", "dm"):
+            return row["message"]["message_id"]
+        return None
+
+    ids = [candidate(row) for row in rows]
+    trusted: set[int] = set()
+    if any(ids):
+        matches = connection.execute(
+            """
+            SELECT m.message_id FROM messages AS m
+            JOIN message_chat_marks AS mark ON mark.message_id = m.message_id
+                AND mark.sender_member_id = m.sender_member_id AND mark.binding_epoch > 0
+            JOIN members AS sender ON sender.member_id = m.sender_member_id
+            JOIN member_origins AS o ON o.member_id = sender.member_id AND o.owner_id = sender.owner_id
+            JOIN accounts AS a ON a.owner_id = sender.owner_id AND a.disabled = 0
+            JOIN members AS reader ON reader.owner_id = a.owner_id AND reader.member_id = ?
+            WHERE m.message_id IN (SELECT value FROM json_each(?))
+                AND sender.member_id != reader.member_id AND sender.retired = 0 AND reader.retired = 0
+                AND o.origin = 'normal' AND typeof(o.cutoff_message_id) = 'integer'
+                AND o.cutoff_message_id >= 0 AND m.message_id > o.cutoff_message_id
+                AND typeof(mark.binding_epoch) = 'integer'
+                AND NOT EXISTS (SELECT 1 FROM room_system_lines WHERE message_id = m.message_id)
+            """,
+            (reader, json.dumps(ids)),
+        )
+        trusted.update(record[0] for record in matches)
+    for row, message_id in zip(rows, ids, strict=True):
+        row["same_account"] = message_id in trusted
+    return rows
 
 
 def _history_message(row: sqlite3.Row) -> dict:
@@ -3504,6 +3611,32 @@ class Collaboration:
                 connection.execute("PRAGMA user_version = 19")
             self._migrate_access_decisions(connection)
             self._migrate_room_visibility(connection)
+            # These tables are additive. The foreign keys also handle deletes
+            # by older Servers, which enable SQLite foreign keys on every write.
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS member_origins (
+                    member_id TEXT PRIMARY KEY REFERENCES members(member_id) ON DELETE CASCADE,
+                    owner_id TEXT NOT NULL REFERENCES accounts(owner_id) ON DELETE CASCADE,
+                    origin TEXT NOT NULL CHECK (origin IN ('normal', 'worker')),
+                    recorded_at TEXT NOT NULL,
+                    cutoff_message_id INTEGER NOT NULL CHECK (cutoff_message_id >= 0)
+                )
+            """)
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS member_origins_by_owner ON member_origins(owner_id)
+            """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS message_chat_marks (
+                    message_id INTEGER PRIMARY KEY REFERENCES messages(message_id) ON DELETE CASCADE,
+                    sender_member_id TEXT NOT NULL REFERENCES member_bindings(member_id) ON DELETE CASCADE,
+                    binding_epoch INTEGER NOT NULL CHECK (binding_epoch > 0)
+                )
+            """)
+            # Revocation deletes the binding but retains historical messages.
+            # Release and takeover update the binding in place, preserving marks.
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS message_chat_marks_by_sender ON message_chat_marks(sender_member_id)
+            """)
             # Short-lived discovery only. Older binaries ignore the table.
             connection.execute("""
                 CREATE TABLE IF NOT EXISTS room_worker_offers (
@@ -6265,6 +6398,7 @@ class Collaboration:
         role_description: str | None = None,
         name: str | None = None,
         description: str | None = None,
+        account_origin: dict | None = None,
     ) -> dict:
         if name is not None or description is not None:
             if (
@@ -6277,7 +6411,11 @@ class Collaboration:
             raise CollaborationError("invalid_request")
         digest = _credential_digest(member_token)
         with self._transaction(write=True) as connection:
-            owner = self._enrollment_owner(connection, enrollment_key)
+            provisioning = account_origin is not None
+            owner = self._enrollment_owner(connection, enrollment_key, allow_legacy=not provisioning)
+            kind = _origin_kind(account_origin) if account_origin else None
+            if kind == "normal" and binding_pinned:
+                raise CollaborationError("binding_pinned")
             if (
                 digest is None
                 or self._legacy_owner(digest) is not None
@@ -6302,13 +6440,21 @@ class Collaboration:
                     raise CollaborationError("member_retired")
                 if not compare_digest(existing["token_digest"], digest):
                     raise CollaborationError("conflict")
-                if binding_pinned is not None:
+                member_id = existing["member_id"]
+                if kind or binding_pinned:
+                    record = _member_origin(connection, member_id)
+                    if kind and (not record or record["origin"] != kind):
+                        raise CollaborationError("conflict")
+                    if binding_pinned and record and record["origin"] == "normal":
+                        raise CollaborationError("normal_member_pinned" if provisioning else "conflict")
+                # Explicit re-enrollment is a read of the original decision.
+                if not kind and binding_pinned is not None:
                     connection.execute(
                         "UPDATE member_bindings SET binding_pinned = ? WHERE member_id = ? "
                         "AND (binding_pinned IS NULL OR binding_pinned = 0)",
                         (int(binding_pinned), existing["member_id"]),
                     )
-                return _read_member_profile(connection, existing["member_id"])
+                return _enrolled_profile(connection, member_id, provisioning)
             if (
                 connection.execute(
                     "SELECT 1 FROM members WHERE token_digest = ?", (digest,)
@@ -6349,14 +6495,16 @@ class Collaboration:
                 """,
                 (member_id, int(bool(binding_pinned)), now_iso),
             )
-            return _read_member_profile(connection, member_id)
+            if kind:
+                _record_origin(connection, member_id, owner, kind, now_iso)
+            return _enrolled_profile(connection, member_id, provisioning)
 
     def _owned_member(
         self, connection: sqlite3.Connection, token: str, member_id: str
     ) -> sqlite3.Row:
         owner = self._enrollment_owner(connection, token, allow_legacy=False)
         member = connection.execute(
-            "SELECT retired, role_description FROM members WHERE owner_id = ? AND member_id = ?",
+            "SELECT owner_id, retired, role_description FROM members WHERE owner_id = ? AND member_id = ?",
             (owner, member_id),
         ).fetchone()
         if member is None:
@@ -6676,14 +6824,57 @@ class Collaboration:
                 )
         return frozenset(accepted)
 
-    def list_account_members(self, token: str) -> dict:
+    def record_member_origin(self, token: str, member_id: str, fields: dict) -> dict:
+        with self._transaction(write=True) as connection:
+            member = self._owned_member(connection, token, member_id)
+            if member["retired"]:
+                raise CollaborationError("member_retired")
+            return _record_origin(connection, member_id, member["owner_id"], _origin_kind(fields), self._now())
+
+    def record_member_origins(self, token: str, members: list) -> dict:
+        with self._transaction() as connection:
+            self._enrollment_owner(connection, token, allow_legacy=False)
+        if not 1 <= len(members) <= 100:
+            raise CollaborationError("invalid_request")
+        # Validate the whole frame before committing any individual decision.
+        seen: set[str] = set()
+        entries = []
+        for entry in members:
+            fields = dict(entry) if isinstance(entry, dict) else {}
+            raw = fields.pop("member_id", None)
+            try:
+                member_id = _origin_identifier(raw)
+            except CollaborationError:
+                member_id = None
+            if member_id is not None:
+                if member_id in seen:
+                    raise CollaborationError("invalid_request")
+                seen.add(member_id)
+            entries.append((member_id, fields))
+
+        results = []
+        for member_id, fields in entries:
+            try:
+                if member_id is None:
+                    raise CollaborationError("invalid_request")
+                self.record_member_origin(token, member_id, fields)
+            except CollaborationError as exc:
+                if exc.code not in {"conflict", "member_retired", "binding_pinned", "not_found", "invalid_request"}:
+                    raise
+                results.append({"member_id": member_id, "status": "refused", "code": exc.code})
+            else:
+                results.append({"member_id": member_id, "status": "recorded"})
+        return {"results": results}
+
+    def list_account_members(self, token: str, *, include_origin: bool = False) -> dict:
         with self._transaction() as connection:
             owner = self._enrollment_owner(connection, token, allow_legacy=False)
             now_us = _utc_micros(self._now_datetime())
             rows = connection.execute(
                 f"""
-                SELECT {_MEMBER_PROFILE}, m.harness_instance_id, m.session_key, b.*
+                SELECT {_MEMBER_PROFILE}, m.harness_instance_id, m.session_key, b.*, o.origin
                 FROM {_PROFILE_TABLES} JOIN member_bindings AS b ON b.member_id = m.member_id
+                LEFT JOIN member_origins AS o ON o.member_id = m.member_id
                 WHERE m.owner_id = ? AND m.retired = 0 AND m.member_id != ?
                 ORDER BY m.member_id
                 """,
@@ -6691,7 +6882,8 @@ class Collaboration:
             )
             return {"members": [
                 {**_member_profile(row), "name": row["role_description"], "description": row["description"],
-                 **_binding_details(row, now_us)}
+                 **_binding_details(row, now_us),
+                 **({"origin": row["origin"] or "unknown"} if include_origin else {})}
                 for row in rows
             ]}
 
@@ -6856,7 +7048,12 @@ class Collaboration:
                 target["harness_instance_id"],
                 target["session_key"],
             ) == (harness_instance_id, session_key)
-            if same_session and compare_digest(target["token_digest"], digest):
+            same_binding = same_session and compare_digest(target["token_digest"], digest)
+            if pin and not (same_binding and binding["binding_pinned"]):
+                record = _member_origin(connection, member_id)
+                if record and record["origin"] == "normal":
+                    raise CollaborationError("normal_member_pinned")
+            if same_binding:
                 change_wake = bool(binding["wake_connected"]) != connect_wake
                 change_pin = binding["binding_pinned"] != pin
                 if force and (change_wake or change_pin):
@@ -7847,6 +8044,9 @@ class Collaboration:
     def _normalized_command_fields(kind: str, parameters: dict) -> dict:
         fields = dict(parameters)
         if kind == "send_message":
+            # The first message owns the mark. Keep old command receipts valid.
+            if type(fields.pop("from_own_chat", False)) is not bool:
+                raise CollaborationError("invalid_request")
             primary = fields.pop("mention_member_id", None)
             targets = fields.get("mention_member_ids")
             if primary is not None and targets is not None:
@@ -11753,6 +11953,7 @@ class Collaboration:
         with self._transaction() as connection:
             _member(connection, token)
             return {
+                "message_chat_marks": True,
                 "version": 1,
                 "server_generation": _server_generation(connection),
                 "commands": list(ROOM_COMMAND_KINDS),
@@ -14899,7 +15100,11 @@ class Collaboration:
         mention_member_id: str | None = None,
         mention_member_ids: list[str] | None = None,
         wake_event_id: int | None = None,
+        *,
+        from_own_chat: bool = False,
     ) -> dict:
+        if type(from_own_chat) is not bool:
+            raise CollaborationError("invalid_request")
         with self._transaction(write=True) as connection:
             sender = _member(connection, token)["member_id"]
             room = _room_member(connection, room_id, sender, active=True)
@@ -14947,6 +15152,8 @@ class Collaboration:
             message, visible_recipients = self._write_room_message(
                 connection, room_id, room, sender, client_message_id, text, targets, now,
             )
+            if from_own_chat:
+                _mark_chat_message(connection, sender, message["message_id"])
             if wake_event is not None and wake_event["processed_at"] is None:
                 _mark_mention_processed(connection, wake_event, sender, _rfc3339(now))
         self._notify(visible_recipients)
@@ -15088,8 +15295,11 @@ class Collaboration:
             return {"dm_id": dm_id, "peer_member_id": peer_member_id}
 
     def send_dm(
-        self, token: str, dm_id: str, client_message_id: str, text: str
+        self, token: str, dm_id: str, client_message_id: str, text: str,
+        *, from_own_chat: bool = False,
     ) -> dict:
+        if type(from_own_chat) is not bool:
+            raise CollaborationError("invalid_request")
         with self._transaction(write=True) as connection:
             sender = _member(connection, token)["member_id"]
             dm = _dm_participant(connection, dm_id, sender)
@@ -15110,6 +15320,8 @@ class Collaboration:
             message = self._write_dm(
                 connection, dm_id, sender, peer, client_message_id, text
             )
+            if from_own_chat:
+                _mark_chat_message(connection, sender, message["message_id"])
             self._liveness.activity(connection, sender, _utc_micros(self._now_datetime()))
         self._notify((peer,))
         return message
@@ -15394,7 +15606,9 @@ class Collaboration:
                 """,
                 (dm_id, cursor, limit),
             )
-            history = {"messages": [dict(record) for record in rows]}
+            history: dict = {
+                "messages": _annotate_delivery(connection, member_id, [dict(record) for record in rows])
+            }
             if watermark is not None:
                 history["expired_through_message_id"] = watermark
                 history["history_truncated"] = cursor < watermark
@@ -15561,7 +15775,9 @@ class Collaboration:
                 newest_first=before is not None,
             )
             result = {
-                "messages": [_history_message(record) for record in rows],
+                "messages": _annotate_delivery(
+                    connection, membership["member_id"], [_history_message(record) for record in rows]
+                ),
                 **_expiry_metadata(
                     membership["expired_through_message_id"], cursor, upper
                 ),
@@ -16398,7 +16614,7 @@ class Collaboration:
                     """,
                     (member_id, min(after, _SQLITE_MAX_ID), limit),
                 )
-                return [
+                pending = [
                     {
                         "event_id": record["event_id"],
                         "kind": record["kind"],
@@ -16407,6 +16623,7 @@ class Collaboration:
                     }
                     for record in rows
                 ]
+                return _annotate_delivery(connection, member_id, pending, events=True)
             rows = connection.execute(
                 f"""
                 SELECT e.event_id, e.kind, m.message_id, m.room_id, m.dm_id,
@@ -16470,7 +16687,7 @@ class Collaboration:
                 )
                 events.extend({"kind": "member_joined", **dict(row)} for row in arrivals)
             events.sort(key=lambda event: event["event_id"])
-            return events[:limit]
+            return _annotate_delivery(connection, member_id, events[:limit], events=True)
 
     def acknowledge_event(self, token: str, event_id: int) -> None:
         with self._transaction(write=True) as connection:

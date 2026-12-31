@@ -67,6 +67,7 @@ _ERRORS = {
     "membership_changed": (409, "The current room membership has changed."),
     "member_identity_changed": (409, "The authenticated member has changed."),
     "binding_changed": (409, "The member binding has changed."),
+    "normal_member_pinned": (409, "Use a separate member for this binding or a session of its own."),
     "binding_pinned": (409, "The owner must release or transfer this static binding."),
     "wake_in_flight": (409, "Another wake is outstanding for this binding."),
     "binding_in_use": (
@@ -278,6 +279,16 @@ class _Enrollment(_Body):
         if value is None:
             raise ValueError("Profile fields must be strings when supplied")
         return value
+
+
+class _ProvisionMember(_Enrollment):
+    origin: Literal["normal", "worker"] | SkipJsonSchema[None] = None
+    requester_member_id: _Identifier | SkipJsonSchema[None] = None
+
+
+class _MemberOrigins(_Body):
+    # Invalid entries get individual refusals after the frame check.
+    members: list[object]
 
 
 class _RoomResponsibility(_Body):
@@ -494,6 +505,7 @@ class _PublishBoard(_ConfirmBoard):
 
 
 class _Message(_Body):
+    from_own_chat: Annotated[bool, Field(strict=True)] = False
     wake_event_id: Annotated[int, Field(strict=True, gt=0, lt=2**63)] | SkipJsonSchema[None] = Field(default_factory=lambda: None)
     client_message_id: _ShortText
     text: _LongText
@@ -768,6 +780,7 @@ class _OpenDM(_Body):
 
 
 class _DMMessage(_Body):
+    from_own_chat: Annotated[bool, Field(strict=True)] = False
     client_message_id: _ShortText
     text: _LongText
 
@@ -1244,9 +1257,34 @@ class Gateway:
             return _console_asset("maintenance.js", "text/javascript; charset=utf-8")
 
         @app.get("/v1/account/members", dependencies=[Depends(_reject_body)])
-        def list_account_members(token: _Bearer, response: Response) -> dict:
+        def list_account_members(token: _Bearer, response: Response, include_origin: bool = False) -> dict:
             _no_store(response)
-            return collaboration.list_account_members(token)
+            return collaboration.list_account_members(token, include_origin=include_origin)
+
+        def require_enrollment(token: _Bearer) -> None:
+            # Authenticate before body validation. The writer rechecks inside each transaction.
+            collaboration.account_capabilities(token)
+
+        origin_dependencies = [Depends(require_enrollment), Depends(_require_utf8)]
+
+        @app.post("/v1/account/members", dependencies=origin_dependencies)
+        def provision_member(token: _Bearer, body: _ProvisionMember, response: Response) -> dict:
+            _no_store(response)
+            fields = {"origin", "requester_member_id"}
+            return collaboration.enroll(
+                token, account_origin=body.model_dump(include=fields, exclude_unset=True),
+                **body.model_dump(exclude=fields, exclude_unset=True),
+            )
+
+        @app.post("/v1/account/members/{member_id}/origin", dependencies=origin_dependencies)
+        def record_origin(token: _Bearer, member_id: _Identifier, body: dict, response: Response) -> dict:
+            _no_store(response)
+            return collaboration.record_member_origin(token, member_id, body)
+
+        @app.post("/v1/account/members/origin", dependencies=origin_dependencies)
+        def record_origins(token: _Bearer, body: _MemberOrigins, response: Response) -> dict:
+            _no_store(response)
+            return collaboration.record_member_origins(token, body.members)
 
         @app.post("/v1/members", dependencies=[Depends(_require_utf8)])
         def enroll(token: _Bearer, body: _Enrollment) -> dict:
@@ -2131,7 +2169,7 @@ class Gateway:
         @app.post("/v1/dms/{dm_id}/messages", dependencies=[Depends(_require_utf8)])
         def send_dm(token: _Bearer, dm_id: _Identifier, body: _DMMessage) -> dict:
             return collaboration.send_dm(
-                token, dm_id, body.client_message_id, body.text
+                token, dm_id, body.client_message_id, body.text, from_own_chat=body.from_own_chat
             )
 
         @app.get("/v1/dms/{dm_id}/messages")
