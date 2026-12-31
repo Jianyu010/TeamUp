@@ -1973,13 +1973,17 @@ def test_a_stale_settlement_in_the_same_store_after_a_move_cannot_override_recov
             assert server.wake_taken == {30: marks["30"], 31: marks["31"]}, \
                 "a stale settlement rewrote the marks"
 
-            # The first lookup fails: nothing from before the move goes out.
+            # The first lookup fails: nothing from before the move goes out. The failed reads
+            # are counted, so a loop that never asked the Server cannot pass as a failed lookup.
             server.fail_inbox = 3
             await rig.flush(timeout=0.5)
+            assert server.fail_inbox < 3, "the loop never asked the Server for the first lookup"
             assert len(rig.driver.writes) == sent, "an original went out before recovery decided"
 
             server.fail_inbox = 0
+            reads = server.inbox_reads
             await rig.flush()
+            assert server.inbox_reads > reads, "the recovery read did not happen"
             after = rig.driver.writes[sent:]
             if marks["31"] is False:
                 assert instructions_for(after, 31), "the proven untaken event is not delivered"
