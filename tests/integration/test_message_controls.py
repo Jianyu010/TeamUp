@@ -583,3 +583,33 @@ def test_two_board_refusals_with_a_complete_chain_select_only_the_successor():
                     "SELECT count(*) FROM room_commands WHERE retry_key IS NOT NULL AND request IS NOT NULL"
                 ).fetchone()[0]
             assert kept == 1
+
+
+def test_the_same_members_new_session_retries_the_identical_request_and_gets_only_the_original_result():
+    """room-sync.md, "Chat": one chat sends with a key; a new chat of the same member takes it
+    over with the owner's right and sends the identical request with the same key. It recovers
+    the original result, the Server has one message, and it receives no reference and no action
+    flag of the earlier chat."""
+    with fixture_directory() as directory, _relay("send_message", True) as relay:
+        sender = Developer(Path(directory), "alice", relay.server_port)
+        root = Path(directory)
+        with _stack(root, 1, sender, relay) as (api, child, reads):
+            params = _prepare(api, sender, "send_message")
+            room = params["room_id"]
+            message = {"room_id": room, "text": TEXT, "client_message_id": KEY}
+            with pytest.raises(ClientError) as lost:
+                _call(sender, "send_message", message, SESSION)
+            assert lost.value.code == "command_outcome_unknown"
+            earlier = _status(sender, room=room)
+            assert earlier["operation_ref"] and earlier["state"] == "unknown"
+            # The owner gives the member to a new session: the earlier chat's incarnation ends.
+            member_id = _call(sender, "binding_status")["bound_member"]["member_id"]
+            _owner(sender, "connect_binding", {"member_id": member_id, "force": True, "connect_wake": False})
+            recovered = _call(sender, "send_message", message, SESSION)
+            assert recovered["room_id"] == room and recovered["text"] == TEXT, "not the original result"
+            sends = [request for request, _reply in relay.posts if request["parameters"].get("client_message_id") == KEY]
+            assert len(sends) == 2 and sends[1]["operation_id"] == sends[0]["operation_id"], "not the same operation"
+            assert len(_visible(api, sender, {"room_id": room, "text": TEXT})) == 1, "more than one message on the Server"
+            with pytest.raises(ClientError) as foreign:
+                _status(sender, room=room)
+            assert foreign.value.code == "not_found", "the new session received a reference or flags of the earlier chat"
