@@ -8,10 +8,11 @@ room-command queue recovers an invitation's exact original request. A key is dro
 a success, so a later press is a new request.
 
 The same page has to tell what an answer settled. While the key is kept it says that a
-retry repeats the same request; after a final answer it says what happened and offers no
-retry: the request was refused, or it was sent but its result cannot be shown, or it was
-never sent. A confirmed receipt wins over an older error code, and a request the Client
-stopped locally was not sent rather than refused.
+retry repeats the same request; after a final answer it says what happened: the request
+was refused, or it was sent but its result cannot be shown, or it was never sent. A
+confirmed receipt wins over an older error code, and a request the Client stopped locally
+was not sent rather than refused. A final answer sends nothing by itself; a person who
+presses again sends a new request with a new key, and the Server and the queue decide.
 
 The page is the console's own console-focused-rooms.mjs, driven by
 _focused_room_page.mjs against the real Console listener of a real Client, which talks
@@ -77,6 +78,7 @@ def focused_stack(ws, server_args=()):
         guest = api.enroll(key, "Guest", harness="guest-harness", session="guest-session")
         yield SimpleNamespace(
             api=api,
+            login_key=key,
             relay=relay,
             developer=developer,
             member=member,
@@ -95,16 +97,20 @@ def console_of(stack):
 
 
 @contextmanager
-def page_relay(console, *, answer=None, edit=None):
+def page_relay(console, *, answer=None, edit=None, after=None):
     """A relay in front of the Console listener that can replace one answer.
 
     ``answer`` maps a request to a body answered without reaching the Console;
-    ``edit`` maps a request to a change made to the Console's own answer. Each
-    applies to the first matching request only; everything else is forwarded.
+    ``edit`` maps a request to a change made to the Console's own answer; ``after``
+    maps a request to a step taken once the Console answered it, before the page
+    sees the answer. Each applies to the first matching request only; everything
+    else is forwarded.
     """
     host = str(console.base_url).split("://", 1)[1]
     upstream = httpx.Client(base_url=str(console.base_url), timeout=60, trust_env=False)
-    state = SimpleNamespace(answer=dict(answer or {}), edit=dict(edit or {}))
+    state = SimpleNamespace(
+        answer=dict(answer or {}), edit=dict(edit or {}), after=dict(after or {})
+    )
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -136,6 +142,8 @@ def page_relay(console, *, answer=None, edit=None):
             payload = response.content
             if request in state.edit:
                 payload = json.dumps(state.edit.pop(request)(response.json())).encode()
+            if request in state.after:
+                state.after.pop(request)()
             self._send(response.status_code, payload)
 
         def _send(self, status, payload):
@@ -204,7 +212,8 @@ def says_result_unavailable(status):
     return (
         "result" in status.lower()
         and re.search(r"unavailable|can(?:no|')?t be shown", status, re.IGNORECASE) is not None
-        and re.search(r"do not resend", status, re.IGNORECASE) is not None
+        and re.search(r"do not (?:resend|send it again)", status, re.IGNORECASE)
+        is not None
     )
 
 
@@ -355,8 +364,8 @@ def test_an_unsent_request_that_keeps_its_place_keeps_the_key(ws):
         assert page["steps"][1]["inviteStatus"].startswith("Invitation sent to Guest")
 
 
-def test_a_refusal_drops_the_key_and_says_so(ws):
-    """The Server refused: the page says so, keeps no key and sends nothing on a new press."""
+def test_a_refusal_drops_the_key_and_a_later_press_works(ws):
+    """The Server refused, the cause is fixed, and the second press is a new request."""
     with focused_stack(ws, server_args=("--allow-private-rooms",)) as stack:
         room = stack.api.create_room(stack.member, name="Release", visibility="private")
         stack.api.read_and_ack_board(stack.member, room)
@@ -369,22 +378,35 @@ def test_a_refusal_drops_the_key_and_says_so(ws):
         stack.api.join(stack.guest, room)
         with console_of(stack) as console:
             session = console_session_id(console, stack.member)
-            page = press(console, session, room, ["invite", "invite"])
+            # When the refusal has reached the page, the invitee leaves the room: the
+            # cause of the refusal is fixed before the person presses again.
+            with page_relay(
+                console,
+                after={("POST", INVITATIONS): lambda: stack.api.call(
+                    "POST", f"/v1/rooms/{room}/leave", stack.guest.token
+                )},
+            ) as relay:
+                page = press(
+                    console, session, room, ["invite", "invite"], origin=relay.origin
+                )
         status = page["steps"][0]["inviteStatus"]
         assert says_refused(status), status
         assert RETRY not in status, status
-        assert len(sent(page, INVITATIONS)) == 1
-        assert [
-            (row["invitee_member_id"], row["status"])
-            for row in invitations_of(stack, room)
-        ] == [(stack.guest.member_id, "accepted")]
+        first, second = sent(page, INVITATIONS)
+        assert second["body"]["client_request_id"] != first["body"]["client_request_id"]
+        # The new request works: the Server created the invitation.
+        assert sorted(row["status"] for row in invitations_of(stack, room)) == [
+            "accepted",
+            "pending",
+        ]
+        assert page["steps"][1]["inviteStatus"].startswith("Invitation sent to Guest")
 
 
 @pytest.mark.parametrize(
     "disposition", [None, CONFIRMED], ids=["without-disposition", "confirmed"]
 )
 def test_a_confirmed_result_that_is_not_available_drops_the_key(ws, disposition):
-    """The request was sent and its result cannot be shown: no key, no retry, no resend."""
+    """The request was sent and its result cannot be shown: no key, and advice not to resend."""
     with focused_stack(ws) as stack:
         room = stack.api.create_room(stack.member, name="Release")
         stack.api.read_and_ack_board(stack.member, room)
@@ -402,7 +424,13 @@ def test_a_confirmed_result_that_is_not_available_drops_the_key(ws, disposition)
         status = page["steps"][0]["inviteStatus"]
         assert says_result_unavailable(status), status
         assert RETRY not in status, status
-        assert len(sent(page, INVITATIONS)) == 1
+        # A final answer locks nothing: the second press is a new request.
+        first, second = sent(page, INVITATIONS)
+        assert second["body"]["client_request_id"] != first["body"]["client_request_id"]
+        assert [
+            (row["invitee_member_id"], row["status"])
+            for row in invitations_of(stack, room)
+        ] == [(stack.guest.member_id, "pending")]
 
 
 @pytest.mark.parametrize("state", ["command_outcome_unknown", "unavailable"])
@@ -427,7 +455,13 @@ def test_a_confirmed_disposition_ends_the_request(ws, state):
         status = page["steps"][0]["inviteStatus"]
         assert says_result_unavailable(status), status
         assert RETRY not in status, status
-        assert len(sent(page, INVITATIONS)) == 1
+        # A final answer locks nothing: the second press is a new request.
+        first, second = sent(page, INVITATIONS)
+        assert second["body"]["client_request_id"] != first["body"]["client_request_id"]
+        assert [
+            (row["invitee_member_id"], row["status"])
+            for row in invitations_of(stack, room)
+        ] == [(stack.guest.member_id, "pending")]
 
 
 @pytest.mark.parametrize(
@@ -456,5 +490,42 @@ def test_a_request_that_was_not_sent_says_so(ws, answer):
         assert says_not_sent(status), status
         assert not says_refused(status), status
         assert RETRY not in status, status
-        assert len(sent(page, INVITATIONS)) == 1
-        assert invitations_of(stack, room) == []
+        # A final answer locks nothing: the second press is a new request.
+        first, second = sent(page, INVITATIONS)
+        assert second["body"]["client_request_id"] != first["body"]["client_request_id"]
+        assert [
+            (row["invitee_member_id"], row["status"])
+            for row in invitations_of(stack, room)
+        ] == [(stack.guest.member_id, "pending")]
+
+
+def test_an_earlier_request_that_is_not_settled_keeps_the_key(ws):
+    """The queue holds an unconfirmed invitation: a press for another member keeps its key."""
+    with focused_stack(ws) as stack:
+        other = stack.api.enroll(
+            stack.login_key, "Other", harness="other-harness", session="other-session"
+        )
+        room = stack.api.create_room(stack.member, name="Release")
+        stack.api.read_and_ack_board(stack.member, room)
+        with console_of(stack) as console:
+            session = console_session_id(console, stack.member)
+            with stack.relay.pause_exchange(COMMANDS, "POST", drop=True) as paused:
+                page = press(
+                    console,
+                    session,
+                    room,
+                    [
+                        f"invite:{stack.guest.member_id}",
+                        f"invite:{other.member_id}",
+                        f"invite:{other.member_id}",
+                    ],
+                )
+            assert paused.kind == "invite"
+        first, second, third = sent(page, INVITATIONS)
+        # The second press is another request, and the queue has not settled the first.
+        assert second["body"]["member_id"] == other.member_id
+        assert second["body"]["client_request_id"] != first["body"]["client_request_id"]
+        assert [INVITATIONS, 503, "command_pending"] in page["calls"]
+        assert RETRY in page["steps"][1]["inviteStatus"]
+        # The key of the request that was not queued stays: pressing again repeats it.
+        assert third["body"]["client_request_id"] == second["body"]["client_request_id"]
