@@ -3,6 +3,7 @@
 import asyncio
 import os
 from contextlib import asynccontextmanager, suppress
+from datetime import datetime
 from os import PathLike
 from os.path import expanduser
 from pathlib import Path
@@ -183,19 +184,31 @@ async def call(
 
 async def message_control(invoke, socket_path, key, method, params, session=None):
     """Negotiate on every invocation. Never retry a call or fall back to a send."""
-    try:
+    async def request(operation, fields):
         extra = {} if session is None else {"session": session}
-        probe = await invoke(socket_path, key, "message_controls", {}, **extra)
-    except ClientError as error:
-        if error.code != "invalid_request":
-            raise
-        probe = {"methods": []}
+        try:
+            return await invoke(socket_path, key, operation, fields, **extra)
+        except ClientError as error:
+            if operation == "message_controls" and error.code == "invalid_request":
+                return {"methods": []}
+            # Never echo an upstream message, request key or reference.
+            messages = {
+                "invalid_request": "Invalid message status request.",
+                "not_found": "No matching local message.",
+                "unauthorized": "This caller cannot read local messages.",
+                "unsupported_capability": "Update the Client to check local messages.",
+            }
+            if error.code in messages:
+                raise ClientError(error.code, messages[error.code]) from None
+            raise ClientError("unavailable", "Local status unavailable. Check message status again.") from None
+
+    probe = await request("message_controls", {})
     methods = probe.get("methods") if isinstance(probe, dict) else None
     if not isinstance(methods, list) or not all(isinstance(name, str) for name in methods):
         raise ClientError("unavailable", "Incomplete local reply. Check message status again.")
     if method not in methods:
         raise ClientError("unsupported_capability", "Update the Client to check local messages.")
-    result = await invoke(socket_path, key, method, params, **extra)
+    result = await request(method, params)
     if method == "message_status":
         status = command_disposition(result)
         if status and "operation_ref" in status:
@@ -205,13 +218,23 @@ async def message_control(invoke, socket_path, key, method, params, session=None
     raise ClientError("unavailable", "Incomplete local reply. Check message status again.")
 
 
+def _utc_timestamp(value):
+    if not isinstance(value, str) or not value.endswith("Z") or value[10:11] != "T":
+        return False
+    try:
+        datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
+
+
 def _owner_message(row):
     status = command_disposition(row)
-    if (not status or not is_uuid(row.get("room_id")) or not is_uuid(row.get("member_id"))
+    if (not status or not {"binding_epoch", "created_at"} <= row.keys() or not is_uuid(row.get("room_id")) or not is_uuid(row.get("member_id"))
             or type(row.get("origin_known")) is not bool or row.get("can_withdraw") is not False
             or row.get("can_stop_trying") is not False
             or (row.get("binding_epoch") is not None and type(row["binding_epoch"]) is not int)
-            or (row.get("created_at") is not None and not isinstance(row["created_at"], str))
+            or (row.get("created_at") is not None and not _utc_timestamp(row["created_at"]))
             or (row.get("operation_ref") is not None and "operation_ref" not in status)):
         raise ClientError("unavailable", "Incomplete local message list.")
     return {

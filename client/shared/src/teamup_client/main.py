@@ -13,6 +13,7 @@ import stat
 import sys
 import time
 import traceback
+import warnings
 from contextlib import (
     AsyncExitStack,
     ExitStack,
@@ -71,7 +72,7 @@ from ._login import login, sign_in_profile
 from ._notice_output import NoticeOutput
 from ._notices import open_store
 from ._personal import EXIT_STATUS, UNAVAILABLE, PersonalServer
-from ._protocol import is_string, is_uuid
+from ._protocol import decode_json, is_string, is_uuid
 from ._room_commands import RoomCommands
 from ._room_store import open_room_store
 from ._room_sync import RoomSync
@@ -545,11 +546,14 @@ async def _console_endpoint(path):
 def _status_reference():
     try:
         if sys.stdin.isatty():
-            ref = getpass.getpass("Operation reference: ")
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", getpass.GetPassWarning)
+                ref = getpass.getpass("Operation reference: ")
         else:
-            value = json.loads(sys.stdin.read(512))
+            raw = sys.stdin.read(513)
+            value = decode_json(raw.encode("utf-8")) if len(raw) <= 512 else None
             ref = value["operation_ref"] if isinstance(value, dict) and set(value) == {"operation_ref"} else None
-    except (EOFError, ValueError):
+    except (EOFError, ValueError, OSError, getpass.GetPassWarning):
         ref = None
     if not is_uuid(ref):
         raise ClientError("invalid_request", "Provide one operation reference")
@@ -566,9 +570,11 @@ async def _owner(args):
     if args.command == "sessions" and args.decision == "message-status":
         return await message_control(call, socket_path, key, "message_status", _status_reference())
     if args.command == "sessions" and args.decision == "messages":
-        if args.member and not args.harness_instance_id and not args.session_key:
+        if is_uuid(args.member) and args.harness_instance_id is None and args.session_key is None:
             selector = {"member_id": args.member}
-        elif not args.member and args.harness_instance_id and args.session_key:
+        elif args.member is None and all(is_string(part, limit=128) for part in (
+            args.harness_instance_id, args.session_key
+        )):
             selector = {"harness_instance_id": args.harness_instance_id, "session_key": args.session_key}
         else:
             raise ClientError("invalid_request", "Select one binding or one member")
