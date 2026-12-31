@@ -1,7 +1,8 @@
 // Drive the real focused-room page code against a real Console listener.
 //
 // usage: node _focused_room_page.mjs <page module> <origin> <plan>
-// plan: {"session": id, "room": id, "name": text, "steps": ["create" | "invite" | "revoke" | "reopen"]}
+// plan: {"session": id, "room": id, "name": text,
+//        "steps": ["create" | "invite" | "invite:<member id>" | "revoke" | "reopen"]}
 // The Console's own authorization header arrives in TEAMUP_CONSOLE_AUTHORIZATION, so
 // that it stays out of the command line a failing run prints.
 //
@@ -124,7 +125,10 @@ for (const step of plan.steps) {
   if (step === "create") {
     get("focus-create-name").value = plan.name;
     await get("focus-create-form").submit();
-  } else if (step === "invite") {
+  } else if (step === "invite" || step.startsWith("invite:")) {
+    if (step.startsWith("invite:")) {
+      get("focus-invite-member").value = step.slice("invite:".length);
+    }
     await get("focus-invite-form").submit();
   } else if (step === "revoke") {
     await get("focus-invite-pending-list").children[0]?.children[1]?.click();
