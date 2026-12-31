@@ -342,12 +342,61 @@ jobs:
         run: >-
           uv run --no-sync python -m pytest -q tests/integration tests/plugin/mcp
           --ignore-glob='tests/integration/test_worker_*'
+          --ignore-glob='tests/integration/test_dsh_chat_identity.py'
+          --ignore-glob='tests/integration/test_remote_workers.py'
+          --ignore-glob='tests/integration/test_antigravity_wake.py'
+          --ignore-glob='tests/integration/test_adapter_source.py'
+          --ignore-glob='tests/integration/test_dsh_identity_source.py'
+          --ignore-glob='tests/integration/test_wake_readiness.py'
+          --ignore-glob='tests/integration/test_wake.py'
+          --ignore-glob='tests/integration/test_codex_wake.py'
           -p scripts.ci.pytest_outcomes --outcomes-file=results/linux-st.jsonl
+          --durations=0
       - name: Keep outcomes
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
           name: outcomes-linux-st
+          path: results/*.jsonl
+          overwrite: true
+          retention-days: 30
+          if-no-files-found: error
+
+  linux-st-identity:
+    name: 3 · Linux ST · Identity
+    needs: [lint, architecture]
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install uv
+        run: python -m pip install uv==0.11.14
+      - name: Sync the locked workspace
+        run: uv sync --frozen --all-packages
+      - name: Cross-process tests (chat identity, wake and remote workers)
+        run: >-
+          uv run --no-sync python -m pytest -q
+          tests/integration/test_dsh_chat_identity.py
+          tests/integration/test_remote_workers.py
+          tests/integration/test_antigravity_wake.py
+          tests/integration/test_adapter_source.py
+          tests/integration/test_dsh_identity_source.py
+          tests/integration/test_wake_readiness.py
+          tests/integration/test_wake.py
+          tests/integration/test_codex_wake.py
+          -p scripts.ci.pytest_outcomes --outcomes-file=results/linux-st-identity.jsonl
+          --durations=0
+      - name: Keep outcomes
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: outcomes-linux-st-identity
           path: results/*.jsonl
           overwrite: true
           retention-days: 30
@@ -1425,7 +1474,7 @@ jobs:
 
   windows-coverage:
     name: 3 · Windows Coverage
-    needs: [linux-ut-server, linux-ut-client, linux-ut, linux-st, linux-st-workers, linux-st-workers-lifecycle, linux-st-workers-recovery, linux-st-console, linux-st-cross, linux-st-cross-move, linux-st-cross-personal, contract, install, windows-server-members, windows-server, windows-server-core, windows-client, windows-unit, windows-st, windows-st-identity, windows-st-console, windows-st-cross, windows-contract, windows-install]
+    needs: [linux-ut-server, linux-ut-client, linux-ut, linux-st, linux-st-identity, linux-st-workers, linux-st-workers-lifecycle, linux-st-workers-recovery, linux-st-console, linux-st-cross, linux-st-cross-move, linux-st-cross-personal, contract, install, windows-server-members, windows-server, windows-server-core, windows-client, windows-unit, windows-st, windows-st-identity, windows-st-console, windows-st-cross, windows-contract, windows-install]
     # Runs only when every upstream job finished; otherwise ends skipped, which the gate
     # treats as no verdict (docs/ci/contract.md, "Pull request Windows coverage").
     if: ${{ always() && !contains(needs.*.result, 'cancelled') && !contains(needs.*.result, 'skipped') }}
@@ -1462,7 +1511,7 @@ jobs:
         run: |
           python3 -m scripts.ci.windows_pytest coverage \
             --linux outcomes/outcomes-linux-ut-server/linux-ut-server.jsonl outcomes/outcomes-linux-ut-client/linux-ut-client.jsonl outcomes/outcomes-linux-ut/linux-ut.jsonl \
-            outcomes/outcomes-linux-st/linux-st.jsonl outcomes/outcomes-linux-st-workers/linux-st-workers.jsonl outcomes/outcomes-linux-st-workers-lifecycle/linux-st-workers-lifecycle.jsonl \
+            outcomes/outcomes-linux-st/linux-st.jsonl outcomes/outcomes-linux-st-identity/linux-st-identity.jsonl outcomes/outcomes-linux-st-workers/linux-st-workers.jsonl outcomes/outcomes-linux-st-workers-lifecycle/linux-st-workers-lifecycle.jsonl \
             outcomes/outcomes-linux-st-workers-recovery/linux-st-workers-recovery.jsonl \
             outcomes/outcomes-linux-st-console/linux-st-console.jsonl outcomes/outcomes-linux-st-cross/linux-st-cross.jsonl \
             outcomes/outcomes-linux-st-cross-move/linux-st-cross-move.jsonl \

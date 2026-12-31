@@ -12,6 +12,7 @@ self-hosted-runner:
     - install
     - linux-ut
     - linux-st
+    - linux-st-identity
     - linux-st-cross
     - ai-review
     - e2e
