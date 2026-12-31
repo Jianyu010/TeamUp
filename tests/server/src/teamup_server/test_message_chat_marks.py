@@ -27,6 +27,7 @@ import sys
 import tarfile
 from base64 import urlsafe_b64encode
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
@@ -486,21 +487,25 @@ def test_the_stored_result_is_the_same_in_events_history_and_direct_messages(wor
 # --- 4. Marks go with their messages -----------------------------------------------------------
 
 
-def copy_database(source, target):
-    """Copy a live SQLite database with its write-ahead log and shared-memory file; a
-    restore that replaces only the main file would leave the old log in charge."""
-    for suffix in ("", "-wal", "-shm"):
-        if (source.parent / (source.name + suffix)).exists():
-            shutil.copy(
-                source.parent / (source.name + suffix),
-                target.parent / (target.name + suffix),
-            )
-        elif (target.parent / (target.name + suffix)).exists():
-            (target.parent / (target.name + suffix)).unlink()
+def back_up(source, target):
+    """A backup of a database that a Server has open."""
+    with (
+        closing(sqlite3.connect(source)) as live,
+        closing(sqlite3.connect(target)) as copy,
+    ):
+        live.backup(copy)
+
+
+def restore(backup, target):
+    """Put a backup in place. The Server is stopped: Windows doesn't replace a file in use,
+    and elsewhere an open Server would go on with the old data. An old log must not stay."""
+    for suffix in ("-wal", "-shm"):
+        target.with_name(target.name + suffix).unlink(missing_ok=True)
+    shutil.copy(backup, target)
 
 
 def marks_in(db):
-    with sqlite3.connect(db) as connection:
+    with closing(sqlite3.connect(db)) as connection:
         return connection.execute("SELECT COUNT(*) FROM message_chat_marks").fetchone()[
             0
         ]
@@ -540,11 +545,12 @@ def test_marks_go_with_a_purged_room_and_come_back_with_a_restore(world):
         },
     )
     assert joined.status_code in (200, 201, 409), joined.text
+    world.ack(reader_token, private_id)
     world.ack(sender_token, private_id)
     world.send(sender_token, private_id, "purged", "purged", mark=True, mention=reader)
     assert marks_in(world.db) == 1
     backup = world.db.with_suffix(".backup")
-    copy_database(world.db, backup)
+    back_up(world.db, backup)
     archived = world.client.post(
         f"/v1/rooms/{private_id}/archive", headers=bearer(reader_token)
     )
@@ -552,8 +558,21 @@ def test_marks_go_with_a_purged_room_and_come_back_with_a_restore(world):
     world.now[0] += timedelta(days=2)  # past the private room's grace
     world.store.sweep_private_rooms()
     assert marks_in(world.db) == 0, "a mark outlived its room"
-    copy_database(backup, world.db)  # the restore
+    assert world.store.close(), "something still holds the database"
+    restore(backup, world.db)
     assert marks_in(world.db) == 1
+    store = Collaboration(
+        world.db, {"static-owner": secret("static")}, clock=lambda: world.now[0]
+    )
+    try:
+        with TestClient(Gateway(store, Presence(store)).app) as client:
+            rows = World(world.db, client, store, world.now).history(
+                reader_token, private_id
+            )
+            assert rows["purged"]["text"] == "purged"
+            assert rows["purged"]["same_account"] is True
+    finally:
+        store.close()
 
 
 # --- 5. Nobody sees the mark -------------------------------------------------------------------
