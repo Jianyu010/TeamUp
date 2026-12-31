@@ -403,15 +403,17 @@ def test_a_first_call_that_succeeds_late_still_starts_the_mention(lab, reads, li
 
 
 def test_a_first_call_past_its_own_limit_ends_the_mention(lab, reads, limits):
-    """The same short waiting time: it's over once the call's own limit has passed, not before."""
+    """It's over once the call's own limit has passed, not before. The waiting time is as short as
+    it is so that it can't hide a protection that ends too early."""
     dsh, task, message = waiting_mention(lab, reads)
-    limits(wait=2, first=6)
+    limits(wait=1, first=5)
     before = turns(dsh)
     with first_call(lab, reads, task) as (running, go_on):
-        wait_until(lambda: running() > 4.5)
-        assert stored(lab)[message] == "waiting", "the first call was not protected"
-        wait_until(lambda: stored(lab)[message] not in OPEN, 4.5)  # While that call has no answer.
+        # While that call has no answer. A slow machine sees the end later, never sooner.
+        wait_until(lambda: stored(lab)[message] not in OPEN, 8)
+        over = running()
         go_on.set()
+        assert over > 4.5, "the first call was not protected up to its own limit"
         restore(lab, reads, "after")
         assert_over_for_good(lab, reads, task, message, before)
         everything = from_workers(lab)
