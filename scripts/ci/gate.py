@@ -80,6 +80,7 @@ from pathlib import Path
 from typing import Any
 
 from scripts.ci import fork_policy
+from scripts.ci.target_events import changes_target
 
 POLICY_PATH = Path(
     os.environ.get("CI_POLICY")
@@ -466,7 +467,7 @@ class GitHub:
             (
                 str(e.get("created_at") or "")
                 for e in events
-                if e.get("event") == "base_ref_changed"
+                if changes_target(e)
             ),
             default="",
         )
@@ -1603,7 +1604,7 @@ def ready_is_stale(events: list[dict[str, Any]]) -> bool:
     changed = [
         str(e.get("created_at") or "")
         for e in events
-        if e.get("event") == "base_ref_changed"
+        if changes_target(e)
     ]
     return bool(added and changed) and str(added[-1].get("created_at") or "") <= max(changed)
 

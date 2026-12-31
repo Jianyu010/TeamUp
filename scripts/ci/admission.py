@@ -25,6 +25,7 @@ from scripts.ci.gate import (
     native_fork_run,
     routing_problems,
 )
+from scripts.ci.target_events import changes_target
 
 
 def scope(pr, files, grant):
@@ -114,7 +115,7 @@ def approve(gh, pr, grant):
         len(pulls) == 1
         and pulls[0]["number"] == number
         and run["created_at"] >= pr["created_at"]
-        and not any(e["event"] == "base_ref_changed" for e in events),
+        and not any(changes_target(e) for e in events),
         "Ambiguous source history. Please request manual workflow approval.",
     )
     merge = gh.call("GET", f"/git/commits/{pr['merge_commit_sha']}")

@@ -5,6 +5,8 @@ import json
 import re
 from datetime import UTC, datetime, timedelta
 
+from scripts.ci.target_events import changes_target
+
 MAINTAINER_ROLES = frozenset({"admin", "maintain"})
 HOLD_NAMES = frozenset({"pr/hold", "hold"})
 LABEL = "ci/accepted"
@@ -66,7 +68,7 @@ def grant_for(gh, pr):
     )
     require(
         not any(
-            e["event"] in ("base_ref_changed", "closed", "reopened")
+            (changes_target(e) or e["event"] in ("closed", "reopened"))
             and e["created_at"] >= grant["created_at"]
             for e in events
         ),
