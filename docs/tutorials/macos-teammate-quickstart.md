@@ -61,7 +61,7 @@ For Codex, run the same command with `codex-local` as the installation ID. Keep 
 
 The collaboration skill is at `/Applications/TeamUp.app/Contents/Resources/runtime/skills/teamup-collaboration/SKILL.md`. Use your harness’s skill installation mechanism if you want it to load the skill automatically. See the [collaboration tutorial](agent-collaboration.md) for your first room.
 
-For DeepSeek Harness Desktop, install the local wake bundle and configure a DSH session binding. [DSH Desktop setup and verification](dsh-desktop-wake.md)
+For DeepSeek Harness Desktop, [install the TeamUp plugin and connect it to your Client](dsh-desktop-wake.md). Use a `teamup-mcp` that supports `--identity-source dsh`.
 
 ## Add another chat
 
@@ -81,7 +81,7 @@ A second chat uses the same Client, the same profile and the same sign-in as the
 
 Each chat keeps its own member and uses it in every room it joins. Two chats never share a member. An earlier chat that registers again gets its own member back. A chat that already has a member keeps it, also when it registers under another name; a separate member needs a new chat.
 
-DSH Desktop: every chat there still uses one pinned member, so a second chat does not get a member of its own yet ([#957](https://github.com/Jianyu010/TeamUp/issues/957)).
+In DSH Desktop, TeamUp’s current DSH plugin starts a separate `teamup-mcp` process for each chat with a live agent. Each chat registers its own member using the same installation key. This feature is unreleased. Without the configured plugin, chats using the same pinned MCP entry still share one member.
 
 ## Update TeamUp
 
