@@ -243,6 +243,9 @@ class FakeServer:
     * a repeated ``finish`` or ``settle`` after a lost answer succeeds and changes nothing, a
       batch that was never reserved is closed as today and marks nothing, and after
       ``binding_changed`` nothing is marked;
+    * a settlement answers only for its own reservation under the current binding: one that
+      arrives after a move, or for an earlier epoch than the reservation's, is
+      ``binding_changed`` and rewrites no mark;
     * taken stays taken, and an event that was unknown before stays unknown when a later
       settlement leaves it in the untaken rest or retracts its reservation;
     * a Server that does not advertise ``wake_settlement`` marks nothing and shows no mark.
@@ -263,6 +266,7 @@ class FakeServer:
         self.inbox_queries: list[dict] = []
         self.inbox_reads = 0
         self.break_inbox_after = 0
+        self.fail_inbox = 0
         self.unprocessed: list[dict] = []
         self.rooms = {ROOM: "Release room", OTHER_ROOM: "Other room"}
         self.member_epoch = 1
@@ -270,9 +274,9 @@ class FakeServer:
         self.wake_taken: dict[int, bool | None] = {}
         self.omit_mark: set[int] = set()
         self.handed_out: set[int] = set()
-        self.attempts: set[int] = set()
-        self.batches: dict[int, list[int]] = {}
-        self.closed: dict[tuple, tuple[list[int], object]] = {}
+        self.attempts: dict[int, int] = {}  # event -> the epoch of its reservation
+        self.batches: dict[int, tuple[int, list[int]]] = {}  # number -> (epoch, manifest)
+        self.closed: dict[tuple, tuple[int, list[int], object]] = {}
         self.settlements: list[tuple[str, object]] = []
         self.refusals: list[tuple[str, object]] = []
         self.lose_answers = 0
@@ -286,7 +290,7 @@ class FakeServer:
             return self.wake_taken[event]
         if event in self.legacy or event in self.attempts:
             return None
-        if any(event in manifest for manifest in self.batches.values()):
+        if any(event in manifest for _, manifest in self.batches.values()):
             return None
         return False
 
@@ -313,8 +317,12 @@ class FakeServer:
 
     # -- reservations and settlements ---------------------------------------------------------------
 
-    def _settle(self, action, body, key, manifest, receipt, taken):
-        if self.refuse_binding or body.get("binding_epoch") != self.member_epoch:
+    def _settle(self, action, body, key, epoch, manifest, receipt, taken):
+        if (
+            self.refuse_binding
+            or body.get("binding_epoch") != self.member_epoch
+            or body.get("binding_epoch") != epoch
+        ):
             raise ClientError("binding_changed", "The binding changed")  # nothing is marked
         tracking = self.capabilities["wake_settlement"]
         if tracking and taken is not self._MISSING and (
@@ -322,7 +330,7 @@ class FakeServer:
         ):
             self.refusals.append((action, taken))
             raise ClientError("invalid_request", "taken_event_ids is not a prefix of the reservation")
-        self._close(key, manifest, taken)
+        self._close(key, epoch, manifest, taken)
         if tracking:  # a Server that does not advertise wake_settlement marks nothing
             if taken is self._MISSING:
                 for event in manifest:
@@ -339,27 +347,36 @@ class FakeServer:
             raise ClientError("unavailable", "Connection lost")
         return receipt
 
-    def _close(self, key, manifest, taken):
+    def _close(self, key, epoch, manifest, taken):
         if key[0] == "attempt":
-            self.attempts.discard(key[1])
+            self.attempts.pop(key[1], None)
         else:
             self.batches.pop(key[1], None)
-        self.closed[key] = (manifest, taken)
+        self.closed[key] = (epoch, manifest, taken)
+
+    def _again(self, action, body, key, receipt):
+        """A repeated finish, settle or retract after a lost answer: the same result and no
+        change. After a move it is stale as well, and still marks nothing."""
+        epoch, _, taken = self.closed[key]
+        if body.get("binding_epoch") != self.member_epoch or body.get("binding_epoch") != epoch:
+            raise ClientError("binding_changed", "The binding changed")
+        self.settlements.append((action, self._shown(taken)))
+        return receipt
 
     def _batch(self, body):
         number, revision, action = body["batch_number"], body["revision"], body["action"]
         key = ("batch", number)
         if action == "reserve":
-            self.batches[number] = list(body["event_ids"])
+            self.batches[number] = (body["binding_epoch"], list(body["event_ids"]))
             return {"batch_number": number, "revision": revision}
         assert action == "finish", action
         receipt = {"batch_number": number, "revision": revision}
         if number in self.batches:
-            return self._settle("finish", body, key, self.batches[number], receipt,
+            epoch, manifest = self.batches[number]
+            return self._settle("finish", body, key, epoch, manifest, receipt,
                                 body.get(TAKEN_EVENT_IDS, self._MISSING))
         if key in self.closed:  # a repeated finish after a lost answer: the same result
-            self.settlements.append(("finish", self._shown(self.closed[key][1])))
-            return receipt
+            return self._again("finish", body, key, receipt)
         self.settlements.append(("finish", None))  # never reserved: closed as today
         raise ClientError("not_found", "No such reservation")
 
@@ -367,15 +384,15 @@ class FakeServer:
         action = body["action"]
         key = ("attempt", event)
         if action == "reserve":
-            self.attempts.add(event)
+            self.attempts[event] = body["binding_epoch"]
             return {"event_id": event}
         assert action in ("settle", "retract"), action
         taken = [] if action == "retract" else body.get(TAKEN_EVENT_IDS, self._MISSING)
         if event in self.attempts:
-            return self._settle(action, body, key, [event], {"event_id": event}, taken)
+            return self._settle(action, body, key, self.attempts[event], [event],
+                                {"event_id": event}, taken)
         if key in self.closed:  # a repeated settle or retract after a lost answer
-            self.settlements.append((action, self._shown(self.closed[key][1])))
-            return {"event_id": event}
+            return self._again(action, body, key, {"event_id": event})
         self.settlements.append((action, None))
         raise ClientError("not_found", "No such reservation")
 
@@ -395,6 +412,9 @@ class FakeServer:
             assert query["unprocessed"] == "true"
             self.inbox_queries.append(dict(query))
             self.inbox_reads += 1
+            if self.fail_inbox:
+                self.fail_inbox -= 1
+                raise ClientError("unavailable", "Connection lost")
             if self.break_inbox_after and self.inbox_reads > self.break_inbox_after:
                 self.break_inbox_after = 0
                 raise ClientError("unavailable", "Connection lost")
@@ -871,6 +891,9 @@ def test_a_mention_the_server_records_as_handled_gets_no_notice(tmp_path, ending
             await submit(rig, 30)
             rig.record(31)
             assert await end_turn(rig, ending) is False, "the slot stays although the mention is handled"
+            # The second mention's own turn is still running: its delivery is the second write
+            # and nothing follows it.
+            rig.driver.observations = ["in_progress"]
             await rig.flush()
             assert len(rig.driver.writes) == 2, "the two mentions and nothing else"
             assert instructions_for(rig.driver.writes, 31)
@@ -911,6 +934,9 @@ def test_an_earlier_manifest_ends_and_the_later_events_are_delivered_normally(tm
         rig = Rig.open(tmp_path / "notices")
         try:
             rig.record(30, 31, 32)
+            # The later events are already answered on the Server, so the end of their own
+            # turns needs no notice; only the mention the first turn took is open.
+            rig.server.handled = {31, 32}
             slot = grown_batch(rig.store, rig.key, "Only A", "A and B")
             candidate = rig.store.stage_batch(rig.key, slot, (30, 31, 32), digest("A, B and C"))
             rig.store.mark_batch_writing(rig.key, candidate)
@@ -952,19 +978,26 @@ def test_a_failed_turn_of_an_earlier_manifest_needs_its_second_observation(tmp_p
             assert await rig.settle() is True
             rig.now += 5.1
             if pause == "other-result":
+                # The intervening result starts the wait again: the next match, more than five
+                # seconds after the first one, is only the first of a new pair.
                 rig.driver.observations = [
                     ("in_progress", digest("Only A")), ("failed_turn", digest("Only A")),
                 ]
+                assert await rig.settle() is True, "the intervening result must not release the slot"
+                rig.now += 5.1
+                assert await rig.settle() is True, "the wait did not start again"
+                rig.now += 5.1
             elif pause == "gap-over-30s":
                 rig.now += 31
+                assert await rig.settle() is True, "the wait did not start again"
+                rig.now += 5.1
             else:
                 now = rig.now
                 rig.close()
                 rig = Rig.open(path, server=server, now=now)
                 rig.driver.observations = [("failed_turn", digest("Only A"))]
-            assert await rig.settle() is True, "the wait did not start again"
-
-            rig.now += 5.1
+                assert await rig.settle() is True, "the wait did not start again"
+                rig.now += 5.1
             assert await rig.settle() is False, "two matching observations did not release the slot"
             assert rig.slot is None
             await rig.flush()
@@ -1487,6 +1520,9 @@ def test_a_new_hold_is_never_hidden_behind_an_old_notice(tmp_path):
             rig.record(31)
             rig.driver.observations = ["unknown"]
             await submit(rig, 31)
+            # Reconcile once, so that the slot is really held with an unknown end and the status
+            # has that evidence; a read-only status never inspects the driver itself.
+            assert await rig.settle() is True
             delivery = rig.delivery()
             assert delivery["state"] == "ambiguous", delivery
             assert delivery.get("reason") in (
@@ -1618,13 +1654,13 @@ def assert_unknown_taken(text):
     assert not ENDED_CLAIM.search(text), f"the text claims that a turn ended: {text!r}"
 
 
-def assert_one_marked_notice(rig, event):
+def assert_one_marked_notice(rig, event, writes=None):
     """The check-first event really got its one marked notice.
 
     Without this an event could be lost silently: a text that is not sent at all passes every
     check on what a text says.
     """
-    notices = notices_for(rig.driver.writes, event)
+    notices = notices_for(rig.driver.writes if writes is None else writes, event)
     assert len(notices) == 1, f"expected one marked notice for {event}, found {len(notices)}"
     assert body(event) not in notices[0], "the marked notice repeats the original message"
 
@@ -1816,9 +1852,11 @@ def test_the_first_lookup_after_a_move_follows_the_server_mark_when_the_old_slot
 
     The batch is reserved with 30, then updated in place to (30, 31); the turn takes the first
     input, so the Client finishes with the prefix [30]. Within the same binding epoch the
-    Client's own proof decides: 31 is an ordinary mention. After the move only the Server's
-    `wake_taken` decides: `false` is ordinary, and `true`, `null` and a missing value are
-    check-first.
+    Client's own proof decides and returns 31 to pending; that delivery is covered by
+    ``test_an_earlier_manifest_ends_and_the_later_events_are_delivered_normally``. Here 31 is
+    not dispatched again before the move, so its reservation is settled and, after the move,
+    only the Server's `wake_taken` decides: `false` is ordinary, and `true`, `null` and a
+    missing value are check-first.
     """
     server = FakeServer()
     if mark == "unknown":
@@ -1844,9 +1882,9 @@ def test_the_first_lookup_after_a_move_follows_the_server_mark_when_the_old_slot
             rig.driver.observations = [("completed", digest(texts(rig.driver.writes)[0]))]
             assert await settle_twice(rig) is False
             assert_settled(server, "finish", [30])
-            await rig.flush()
-            # The same binding epoch: the Client's own proof of what the turn took decides.
-            assert instructions_for(rig.driver.writes, 31), "the untaken rest is not delivered normally"
+            # The same binding epoch: the Client's own proof of what the turn took returns the
+            # rest to pending.
+            assert [row["event_id"] for row in rig.store.undecided(SCOPE, epoch=1)] == [31]
         finally:
             rig.close()
 
@@ -1872,6 +1910,94 @@ def test_the_first_lookup_after_a_move_follows_the_server_mark_when_the_old_slot
                     assert_unknown_taken(rest)
         finally:
             holder.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("marks", [{"30": True, "31": False}, {"30": None, "31": None}],
+                         ids=["taken-and-untaken", "both-unknown"])
+def test_a_stale_settlement_in_the_same_store_after_a_move_cannot_override_recovery(tmp_path, marks):
+    """The reverse of the separate-device case, in one store: the same Client and the same store
+    move to epoch 2, and the slot of epoch 1 is settled before the first lookup of the new epoch.
+
+    This store holds the Client's own proof of what the turn took (30 alone), but after a move
+    only the Server's `wake_taken` decides, and no event from before the move goes out until the
+    first lookup has decided about it. A settlement that arrives after the move, or for an
+    earlier epoch, rewrites no mark.
+    """
+    path = tmp_path / "notices"
+    server = FakeServer()
+    server.wake_taken.update({int(event): mark for event, mark in marks.items()})
+    server.unprocessed = [inbox_event(30), inbox_event(31)]
+
+    async def run():
+        rig = batch_rig(path, server=server)
+        try:
+            rig.record(30)
+            state, _ = await rig.hand_off(30, following=[])  # the batch path, with 30 alone
+            assert state == "in_flight", state
+            rig.driver.observations = ["queued"]
+            rig.driver.taken = -1
+            assert await rig.settle() is True
+            rig.record(31)
+            await rig.manager._grow_queued_batch(rig.session, rig.view.target, [mention(31)])
+            slot = rig.slot
+            assert slot.confirmed[0] == (30, 31) and slot.earlier[0][0] == (30,)
+            number, revision = slot.attempt, slot.batch_revision
+            sent = len(rig.driver.writes)
+
+            # The same Client and the same store move to epoch 2; the slot of epoch 1 stays.
+            rig.move_to(epoch=2, address=THREAD)
+            server.member_epoch = 2
+            # The turn that took the first input ends: the slot of epoch 1 is settled before
+            # the first lookup of the new epoch.
+            rig.driver.observations = [("completed", digest(texts(rig.driver.writes)[0]))]
+            try:
+                held = await settle_twice(rig)
+            except ClientError as error:
+                assert error.code == "binding_changed", error.code
+                held = False
+            assert held is False, "the ended turn still holds the slot"
+            assert rig.slot is None, "the ended turn still blocks the thread"
+            assert len(rig.driver.writes) == sent, "a pre-move original went out before recovery"
+
+            # A settlement that arrives after the move, or for an earlier epoch than the
+            # reservation's, marks nothing.
+            for epoch in (1, 2):
+                with pytest.raises(ClientError) as refusal:
+                    await server.request("POST", "/inbox/wake-batch", "token", body={
+                        "binding_epoch": epoch, "batch_number": number, "revision": revision,
+                        "action": "finish", TAKEN_EVENT_IDS: [30],
+                    })
+                assert refusal.value.code == "binding_changed", epoch
+            assert server.wake_taken == {30: marks["30"], 31: marks["31"]}, \
+                "a stale settlement rewrote the marks"
+
+            # The first lookup fails: nothing from before the move goes out.
+            server.fail_inbox = 3
+            await rig.flush(timeout=0.5)
+            assert len(rig.driver.writes) == sent, "an original went out before recovery decided"
+
+            server.fail_inbox = 0
+            await rig.flush()
+            after = rig.driver.writes[sent:]
+            if marks["31"] is False:
+                assert instructions_for(after, 31), "the proven untaken event is not delivered"
+                assert not instructions_for(after, 30), "a taken event's original went out"
+                taken = only([text for text in texts(after) if names(text, 30)], "wake-up for the taken event")
+                assert_check_first(taken, 30)
+                assert_one_marked_notice(rig, 30, writes=after)
+                assert TAKEOVER_RULE in norm(taken)
+            else:
+                assert not instructions_for(after, 30), "an original went out after the move"
+                assert not instructions_for(after, 31), "an original went out after the move"
+                for event in (30, 31):
+                    text = only([text for text in texts(after) if names(text, event)], f"wake-up for {event}")
+                    assert_check_first(text, event)
+                    assert_unknown_taken(text)
+                    assert_one_marked_notice(rig, event, writes=after)
+        finally:
+            rig.close()
 
     asyncio.run(run())
 
