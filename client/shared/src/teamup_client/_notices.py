@@ -40,12 +40,11 @@ def _credential_id(member_token):
 def binding_scope(server_profile, binding):
     # The stable binding survives rotation of its local handle, but a new member
     # token or server does not inherit an earlier member's notifications.
-    identity = [
-        server_profile,
-        binding.harness_instance_id,
-        binding.session_key,
-        binding.member_token,
-    ]
+    return _credential_scope(server_profile, binding.harness_instance_id, binding.session_key, binding.member_token)
+
+
+def _credential_scope(server_profile, install, session, token):
+    identity = [server_profile, install, session, token]
     return hashlib.sha256(frame(identity)).hexdigest()
 
 
@@ -308,6 +307,34 @@ class NoticeStore:
                     harness TEXT,
                     server_release TEXT,
                     PRIMARY KEY (harness_instance_id, session_key)
+                ) WITHOUT ROWID
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS session_proofs (
+                    harness_instance_id TEXT NOT NULL,
+                    session_key TEXT NOT NULL,
+                    PRIMARY KEY (harness_instance_id, session_key)
+                ) WITHOUT ROWID
+            """)
+            db.execute("""
+                CREATE TRIGGER IF NOT EXISTS session_proofs_state AFTER UPDATE OF state ON sessions
+                BEGIN
+                    DELETE FROM session_proofs
+                    WHERE harness_instance_id = OLD.harness_instance_id
+                      AND session_key = OLD.session_key;
+                END
+            """)
+            db.execute("""
+                CREATE TRIGGER IF NOT EXISTS session_proofs_gone AFTER DELETE ON sessions
+                BEGIN
+                    DELETE FROM session_proofs
+                    WHERE harness_instance_id = OLD.harness_instance_id
+                      AND session_key = OLD.session_key;
+                END
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS worker_installations (
+                    harness_instance_id TEXT PRIMARY KEY
                 ) WITHOUT ROWID
             """)
             columns = {row[1] for row in db.execute("PRAGMA table_info(sessions)")}
@@ -1898,7 +1925,63 @@ class NoticeStore:
                 (harness, harness_instance_id, session_key),
             )
 
-    def decide_session(self, harness_instance_id, session_key, state, *, server_url=None):
+    def remember_worker_history(self, pairs: set[tuple[str, str]]) -> None:
+        """Only a unique installation for an exact launch pair establishes worker use."""
+        if not pairs:
+            return
+        matches: dict[tuple[str, str], set[str]] = {pair: set() for pair in pairs}
+        with self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            for install, session, member in self._db.execute("""
+                SELECT harness_instance_id, session_key, member_id FROM session_member_bindings
+                UNION ALL
+                SELECT harness_instance_id, session_key, member_id FROM retired_sessions
+            """):
+                if (session, member) in matches:
+                    matches[session, member].add(install)
+
+            # v0.5.3 can leave only the original credential and its confirmed
+            # member. Resolve those locally, including on earlier Server profiles.
+            launched = {session for session, _ in pairs}
+            for install, session, token in self._db.execute(
+                "SELECT harness_instance_id, session_key, member_token FROM sessions"
+            ):
+                if session not in launched:
+                    continue
+                addresses = self._db.execute(
+                    "SELECT server_url FROM credential_servers WHERE credential = ? AND server_url != ?",
+                    (_credential_id(token), UNKNOWN_SERVER),
+                )
+                for (address,) in addresses:
+                    if not address:
+                        continue
+                    member_row = self.binding_member(_credential_scope(address, install, session, token))
+                    if member_row and (session, member_row[0]) in matches:
+                        matches[session, member_row[0]].add(install)
+            self._db.executemany(
+                "INSERT OR IGNORE INTO worker_installations VALUES (?)",
+                [tuple(found) for found in matches.values() if len(found) == 1],
+            )
+
+    def check_worker_history(self) -> None:
+        self._db.execute("SELECT harness_instance_id FROM worker_installations LIMIT 1").fetchone()
+
+    def reserve_worker_installation(self, install: str) -> None:
+        with self._db:
+            self._db.execute("INSERT OR IGNORE INTO worker_installations VALUES (?)", (install,))
+
+    def worker_installation(self, install: str) -> bool:
+        return self._db.execute(
+            "SELECT 1 FROM worker_installations WHERE harness_instance_id = ?", (install,)
+        ).fetchone() is not None
+
+    def session_proof(self, install: str, session: str) -> bool:
+        return self._db.execute(
+            "SELECT 1 FROM session_proofs WHERE harness_instance_id = ? AND session_key = ?",
+            (install, session),
+        ).fetchone() is not None
+
+    def decide_session(self, harness_instance_id, session_key, state, *, server_url=None, owner_decision=False):
         with self._db:
             pending = self._db.execute(
                 "SELECT member_token FROM sessions WHERE harness_instance_id = ? "
@@ -1924,6 +2007,12 @@ class NoticeStore:
                 "WHERE harness_instance_id = ?2 AND session_key = ?3",
                 (state, harness_instance_id, session_key),
             )
+            if result.rowcount and owner_decision and state == "approved":
+                if self.worker_installation(harness_instance_id):
+                    raise sqlite3.IntegrityError("Installation reserved for workers")
+                self._db.execute(
+                    "INSERT INTO session_proofs VALUES (?, ?)", (harness_instance_id, session_key)
+                )
         return result.rowcount == 1
 
     def sessions_owing_release(self):

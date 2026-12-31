@@ -1,8 +1,10 @@
 """The Server's record and its new field with Clients that know neither (#983, step 1).
 
 Contracts: docs/modules/member-origin.md and docs/modules/same-account-orders.md. The Server and the
-Client are real. Each case runs with the Client of this checkout and with the real v0.5.3. What such
-a Client never does, giving a member a kind or marking a message, is done here over HTTP.
+Client are real. A case about what an older Client can't do runs with the real v0.5.3 only, and every
+other case with the Client of this checkout too. Giving a member a kind and marking a message, which
+v0.5.3 never does, is done here over HTTP. What the Client of this checkout does itself is in
+test_member_origin_approval.py and test_member_origin_rows_and_owner.py.
 
 The Server's own rules are in tests/server/src/teamup_server/test_member_origin.py and
 tests/server/src/teamup_server/test_message_chat_marks.py.
@@ -159,6 +161,7 @@ def install(name, **fields):
     return {"harness_instance_id": name, "binding_key": secrets.token_urlsafe(32), **fields}
 
 
+@pytest.mark.parametrize("sources", ["v0.5.3"], indirect=True)
 @pytest.mark.parametrize("way", ["static", "approved", "auto approved"])
 def test_a_member_of_such_a_client_is_unknown(device, way):
     device.configure(installs=[install("ordinary", auto_approve=way == "auto approved")])
@@ -262,7 +265,7 @@ def test_messages_with_the_new_field_arrive_as_today(device):
                             if row["message_id"] == sent[place]["message_id"])
         # Both Clients hand a private message on as it is, so the answer that the Server gave shows here.
         assert read["dm"] == sent["dm"] | {"same_account": True}
-        assert read["room"] in (sent["room"], sent["room"] | {"same_account": True})
+        assert read["room"] == sent["room"] | {"same_account": True}
 
         event = notices["room"]["event_id"]
         device.ask(reader, "send_message", room_id=room, client_message_id=f"wake-{event}", wake_event_id=event,

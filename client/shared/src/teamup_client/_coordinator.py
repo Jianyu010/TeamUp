@@ -313,6 +313,12 @@ class Coordinator:
         is_owner = self.bindings.owner_key is not None and secrets.compare_digest(
             key.encode(), self.bindings.owner_key.encode()
         )
+        if method == "adapter_features":
+            # Answered by the Client alone: no Server, no approved session and nothing
+            # about the session in it (member-origin.md#the-value-between-adapter-and-client).
+            if not self.bindings.knows_key(key):
+                raise ClientError("unauthorized", "Unknown local binding")
+            return {"id_source": True}
         if method == "console_open":
             if not is_owner:
                 raise ClientError("unauthorized", "Console attachment requires the Client owner")
@@ -497,6 +503,10 @@ class Coordinator:
             self.delivery.remember_members(session.scope, result["members"])
         self._remember_rooms(session, method, result)
         self.delivery.note_session_activity(session, method, params, result)
+        if method in ("send_message", "send_dm") and isinstance(result, dict):
+            # The answer to sending has no reader, so it says nothing about one
+            # (same-account-orders.md#the-servers-statement).
+            result = {name: value for name, value in result.items() if name != "same_account"}
         return result
 
     async def _dispatch_operation(self, session, revision, binding, method, operation, params, durable):
@@ -746,11 +756,15 @@ class Coordinator:
             raise ClientError("invalid_request", "Invalid owner method or parameters")
         if method == "sessions":
             report = {"sessions": self.lifecycle.session_report()}
+            if not self.bindings.worker_history_available(recheck=True):
+                report["worker_history_unavailable"] = True
             if warning := self.bindings.launcher_warning():
                 report["launcher_warning"] = warning
             return report
         if method == "server_address":
             return {"server": self.bindings.server_label}
+        if method == "session_origins":
+            return await self.bindings.session_origins()
         identity = (params["harness_instance_id"], params["session_key"])
         if retired := self.bindings.retired.get(identity):
             if method == "retire_session" and self.lifecycle.visible_retired(retired):
@@ -771,7 +785,19 @@ class Coordinator:
                 session, "create_room" if method == "create_hidden_room" else "room_visible_to", request
             )
         if method == "decide_session":
-            return self.bindings.decide_session(identity, params["state"])
+            return self.bindings.decide_session(
+                identity, params["state"], owner_decision=params.get("owner_decision", False)
+            )
+        if method == "record_session_origin":
+            try:
+                return await self.bindings.record_session_origin(
+                    identity,
+                    params["origin"],
+                    params["expected_member_id"],
+                    requester_member_id=params.get("requester_member_id"),
+                )
+            except ClientError as exc:
+                raise ClientError(exc.code, f"Session {identity[0]} {identity[1]}: {exc.message}") from None
         if session is None:
             raise ClientError("not_found", "Unknown or unapproved session")
         if method == "release_session":

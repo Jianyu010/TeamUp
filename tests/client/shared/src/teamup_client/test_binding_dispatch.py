@@ -66,6 +66,8 @@ def test_a_release_that_loses_a_credential_is_confirmed(
     stdin = io.StringIO(typed)
     stdin.isatty = lambda: terminal
     monkeypatch.setattr(main.sys, "stdin", stdin)
+    # This input has no console behind it, which the check on Windows asks for.
+    monkeypatch.setattr(main, "_can_prompt", lambda *_: terminal, raising=False)
     seen = []
 
     async def call(socket, key, operation, params):
