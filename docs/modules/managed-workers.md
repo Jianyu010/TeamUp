@@ -572,6 +572,7 @@ with the same credential and keys, even when its effect is visible, to
 release its place in the [queue](room-sync.md). Never restore a removed
 member. A real refusal ends the launch immediately except for the existing
 authorized invitation path after a confirmed `forbidden` on room join.
+Its reason goes only to stderr.
 Silence cannot trigger an invitation.
 
 At the limit a worker is admitted only if every one of these calls has been
