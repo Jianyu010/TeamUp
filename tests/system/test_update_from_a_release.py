@@ -4,8 +4,7 @@ A new database runs every migration step, so a test that starts with one can't s
 existing database misses. Here the release's own code makes the database, over HTTP: nothing is
 imitated by hand, and nothing is stored in the repository.
 
-After a release, add its commit to ``RELEASES``. It stays there for as long as people may update
-from it directly.
+The releases are in ``RELEASES`` of ``tests/_old_release.py``.
 """
 
 import re
@@ -19,13 +18,12 @@ import pytest
 from _stack import Server, clean_env, command
 
 from tests._env import PROCESS_START_TIMEOUT
-from tests._old_release import V0_5_3, server_paths, unpack
+from tests._old_release import RELEASES, server_paths, unpack
 
-RELEASES = {"v0.5.3": V0_5_3}
-
-# What may stay different between an updated database and a new one: the line that the failing test
-# prints, and the reason. The order of the columns is no difference, because an added one comes last.
-INTENDED = {"v0.5.3": {}}
+# What may stay different between an updated database and a new one, for each release: the line that
+# the failing test prints, and the reason. The order of the columns is no difference, because an
+# added one comes last.
+INTENDED = {}
 
 
 @pytest.fixture(scope="module", params=RELEASES)
@@ -146,6 +144,7 @@ def parts(body):
 
 def test_an_updated_database_has_the_schema_of_a_new_one(ws, release, released):
     name, _ = release
+    intended = set(INTENDED.get(name, {}))
     updated, new = Server(ws, {}, db=ws.path("updated.db")), Server(ws, {}, db=ws.path("new.db"))
     with released():
         updated.start().stop()
@@ -155,9 +154,9 @@ def test_an_updated_database_has_the_schema_of_a_new_one(ws, release, released):
     assert any(line.startswith("table messages: ") for line in new), "the schema was not read"
     differences = {f"missing after the update: {line}" for line in new - updated}
     differences |= {f"only after the update: {line}" for line in updated - new}
-    assert not differences - set(INTENDED[name]), (
+    assert not differences - intended, (
         f"A database of {name} differs from a new one after the update. Does a migration step skip "
         "existing databases? If a difference is meant to stay, name it in INTENDED with the reason.\n"
-        + "\n".join(sorted(differences - set(INTENDED[name])))
+        + "\n".join(sorted(differences - intended))
     )
-    assert not set(INTENDED[name]) - differences, "INTENDED names a difference that is gone"
+    assert not intended - differences, "INTENDED names a difference that is gone"
