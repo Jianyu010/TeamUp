@@ -9,6 +9,7 @@ from typing import Any
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import CallToolResult, TextContent, Tool
+from teamup_client import ipc as _client_ipc
 from teamup_client.ipc import (
     ClientError,
     argument_digest,
@@ -735,6 +736,22 @@ def _check_per_call_environment():
         raise SystemExit("Remove conversation pins before starting Antigravity per-call mode.")
 
 
+async def _asks_for_features(socket_path, binding_key):
+    """Whether this Client knows where a session ID came from.
+
+    A small request of its own, so it is bound to the Client's entry point directly rather
+    than to the tool-call path. An older Client refuses the unknown request, and that counts
+    as no. Anything but a clear yes is no
+    (member-origin.md#the-value-between-adapter-and-client).
+    """
+    try:
+        answer = await _client_ipc.call(socket_path, binding_key, "adapter_features", {})
+    except (ClientError, OSError, ValueError):
+        # No answer at all: the Client is away, older, or this is a stand-in.
+        return False
+    return isinstance(answer, dict) and answer.get("id_source") is True
+
+
 async def _redeem(socket_path, binding_key, tool, arguments):
     ticket = arguments.pop("teamup_authorization", None)
     if not isinstance(ticket, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", ticket):
@@ -1057,6 +1074,8 @@ def create_mcp(
         ),
     )
     methods = {entry.name: entry.name.removeprefix("teamup_") for entry in TOOLS}
+    # What this Client answered about the source of a session ID. None: not asked yet.
+    features = {"id_source": None}
 
     @server.list_tools()
     async def list_tools() -> list[Tool]:
@@ -1070,6 +1089,9 @@ def create_mcp(
         session = None
         shared_dsh = False
         pin = None  # Diagnostic text only. It never selects a conversation.
+        # Where this call's session ID came from, from the code path taken and never from a
+        # tool argument or a setting. Claude Code and automatic detection send no value.
+        source = None
         try:
             if name not in methods:
                 raise ClientError("invalid_request", "Unknown TeamUp tool")
@@ -1089,8 +1111,10 @@ def create_mcp(
                 session = None
             elif identity_source == "antigravity":
                 session = antigravity_session(explicit=True)
+                source = "launch"
             elif identity_source == "dsh":
                 session = dsh_session(explicit=True)
+                source = "launch"
             elif identity_source == "codex":
                 session = codex_session(server.request_context.meta)
                 if session is None:
@@ -1100,8 +1124,10 @@ def create_mcp(
                         "Launch teamup-mcp with --identity-source codex only from a "
                         "Codex session.",
                     )
+                source = "call"
             elif zcode:
                 session = zcode_session(server.request_context.meta)
+                source = "call"
             else:
                 session = claude or kimi or antigravity
                 if not session and not identity_source and (session := antigravity_session()):
@@ -1110,6 +1136,13 @@ def create_mcp(
                     session = dsh or dsh_session()
                     shared_dsh = bool(session and os.getenv("TEAMUP_DSH_SESSION") == session["id"])
                 session = session or codex_session(server.request_context.meta)
+            call_session = session
+            if session is not None and source is not None:
+                if features["id_source"] is None:
+                    # Asked once before the first call that would carry the value.
+                    features["id_source"] = await _asks_for_features(socket_path, binding_key)
+                if features["id_source"]:
+                    call_session = {**session, "id_source": source}
             if name == "teamup_create_room" and arguments.get("visible_to", ()) is None:
                 # Null is the same as leaving it out. Dropped here, after the ticket's digest
                 # was checked, so a local Client from before hidden rooms accepts it too.
@@ -1130,7 +1163,7 @@ def create_mcp(
                 )
             else:
                 result = await call(
-                    socket_path, binding_key, methods[name], arguments, session=session
+                    socket_path, binding_key, methods[name], arguments, session=call_session
                 )
             content = [TextContent(type="text", text=json.dumps(result, indent=2))]
             if name == "teamup_ack_board" and session:
@@ -1163,6 +1196,10 @@ def create_mcp(
                 content.append(TextContent(type="text", text=hint))
             return content, result
         except ClientError as error:
+            if error.code in ("invalid_request", "unavailable"):
+                # The answer may be stale: an older Client, or one that was away. Ask again
+                # before the next call. This call is never repeated.
+                features["id_source"] = None
             detail = error.message
             reason = refusal_reason(error.reason)
             if reason is not None:
