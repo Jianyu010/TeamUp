@@ -17,13 +17,13 @@ from uuid import uuid4
 
 import pytest
 from teamup_client.ipc import ClientError
+from test_adapter_source import release  # noqa: F401 - a fixture
 from test_loop import client_is_ready, process, wait_for_start
 from test_member_origin_approval import (
     PROVISION,
     desk,  # noqa: F401 - a fixture
     worker_desk,  # noqa: F401 - a fixture
 )
-from test_own_chat_mark import release  # noqa: F401 - a fixture
 from test_worker_client_loss import client, held, lab, wait_until  # noqa: F401 - lab is a fixture
 
 from tests._env import minimal_env
