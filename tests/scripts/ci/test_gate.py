@@ -184,7 +184,7 @@ class FakeGitHub(GitHub):
     def reviews(self, number: int) -> list[dict[str, Any]]:
         return self.review_list
 
-    def review_runs(self, sha: str) -> list[dict[str, Any]]:
+    def review_runs(self, *_wanted: Any) -> list[dict[str, Any]]:
         return self.review_run_list
 
     def review_jobs(self, run_id: int) -> list[dict[str, Any]]:
@@ -2478,3 +2478,186 @@ def test_complete_results_with_a_correct_total_count_are_accepted(pages, totals)
     gh = PagedGitHub(pages, totals=totals)
     runs = gh.check_runs(SHA)
     assert sorted(r["name"] for r in runs if not r["name"].startswith("filler-")) == sorted(REQUIRED)
+
+
+# --- two pull requests with the same head (#1027) ------------------------------------------------
+
+EARLIER, LATER = "2026-10-20T03:00:00Z", "2026-10-20T04:10:00Z"
+
+
+def _run_of(number: int, sha: str = SHA, **changes: Any) -> dict[str, Any]:
+    """A finished review run of one pull request that left no review."""
+    title = f"OpenCode review of #{number} at {sha}"
+    return {**REVIEW_RUN, "id": number * 10, "display_title": title, **changes}
+
+
+class SharedHead(FakeGitHub):
+    """Pull requests #7, #9 and #97 with one head. Reviews and runs are read as from GitHub."""
+
+    review_runs = GitHub.review_runs
+
+    def __init__(self, *runs: dict[str, Any], open_: tuple[int, ...] = (9,)) -> None:
+        super().__init__()
+        self.pulls = {
+            n: {**self.pr, "number": n, "state": "open" if n in open_ else "closed"}
+            for n in (7, 9, 97)
+        }
+        self.review_run_list = list(runs)
+        self.reviews_of: dict[int, list[dict[str, Any]]] = {}
+
+    def call(self, method: str, path: str, body: Any = None) -> Any:
+        if method == "GET" and f"/actions/workflows/{REVIEW_WORKFLOW}/runs?" in path:
+            return {"workflow_runs": self.review_run_list}
+        return super().call(method, path, body)
+
+    def pull(self, number: int, wait: bool = True) -> dict[str, Any]:
+        return self.pulls[number]
+
+    def open_pulls(self) -> list[dict[str, Any]]:
+        return [pull for pull in self.pulls.values() if pull["state"] == "open"]
+
+    def open_pulls_with_head(self, sha: str) -> list[int]:
+        return [pull["number"] for pull in self.open_pulls() if pull["head"]["sha"] == sha]
+
+    def reviews(self, number: int) -> list[dict[str, Any]]:
+        return self.reviews_of.get(number, [])
+
+    def dispatch_review(self, number: int, sha: str, force: bool = False) -> None:
+        super().dispatch_review(number, sha, force)
+        self.review_run_list.insert(0, _run_of(number, sha, status="in_progress", conclusion=None))
+
+
+def _reason_of(gh: SharedHead, number: int) -> str:
+    auto(gh, number, REQUIRED, "run")
+    return gh.posted[-1][2]
+
+
+# What the run of the other pull request can look like.
+FOREIGN = {
+    "finished": {},
+    "running": {"status": "in_progress", "conclusion": None},
+    "failed": {"conclusion": "failure"},
+    "cancelled": {"conclusion": "cancelled"},
+    "repeats-used-up": {"run_attempt": ci_gate.REVIEW_RERUNS},
+}
+
+
+@pytest.mark.parametrize("order", [(7, 9), (9, 7)], ids=["7-first", "9-first"])
+def test_two_prs_with_one_head_each_get_their_own_review(order: tuple[int, int]) -> None:
+    """Asked directly: while both are open, the gate stops at the shared head before it asks."""
+    gh = SharedHead(open_=order)
+    for number in order:
+        assert request_review(gh, gh.pulls[number], sweeping=True) == "review requested"
+    assert gh.dispatched == [(number, SHA) for number in order]
+    for number in order:  # Each one has its own now.
+        assert request_review(gh, gh.pulls[number], sweeping=True) == "review running"
+    assert len(gh.dispatched) == 2 and gh.reran == []
+
+
+@pytest.mark.parametrize("wait", [True, False], ids=["event", "sweep"])
+@pytest.mark.parametrize("other", [7, 97])
+@pytest.mark.parametrize("foreign", FOREIGN)
+def test_the_review_run_of_another_pr_with_this_head_does_not_count(
+    foreign: str, other: int, wait: bool
+) -> None:
+    gh = SharedHead(_run_of(other, **FOREIGN[foreign]))
+    auto(gh, 9, REQUIRED, "run", wait=wait)
+    assert gh.dispatched == [(9, SHA)] and gh.forced == [False]
+    assert gh.posted[-1][1:] == ("pending", f"{AUTO_PENDING}{NO_REVIEW}; review requested")
+    assert gh.layer1[LIMITS][0] == "success"
+    assert gh.reran == []
+
+
+@pytest.mark.parametrize("newest", [7, 9])
+def test_only_the_run_of_the_same_pr_is_repeated(newest: int) -> None:
+    runs = [_run_of(n, run_started_at=LATER if n == newest else EARLIER) for n in (7, 9)]
+    for number in (7, 9):
+        gh = SharedHead(*runs, open_=(number,))
+        auto(gh, number, REQUIRED, "run", wait=False)
+        assert gh.reran == [f"/actions/runs/{number * 10}/rerun"]
+        assert gh.dispatched == []
+
+
+def test_the_repeats_of_two_prs_with_one_head_are_counted_apart() -> None:
+    used_up = _run_of(9, run_attempt=ci_gate.REVIEW_RERUNS, run_started_at=EARLIER)
+    runs = [_run_of(7, run_started_at=LATER), used_up]
+    gh = SharedHead(*runs)
+    auto(gh, 9, REQUIRED, "run", wait=False)
+    assert gh.reran == [] and gh.dispatched == []
+    assert gh.layer1[LIMITS][0] == "failure"
+    gh = SharedHead(*runs, open_=(7,))
+    auto(gh, 7, REQUIRED, "run", wait=False)
+    assert gh.reran == ["/actions/runs/70/rerun"]
+    assert gh.layer1[LIMITS][0] == "success"
+
+
+def test_a_clean_review_counts_only_for_the_pr_that_its_run_names() -> None:
+    """The run of #7 was going when the review of #9 was posted, but it cannot have posted it."""
+    gh = SharedHead(_run_of(7))
+    gh.review_job_of = {70: [dict(REVIEW_JOB)]}
+    gh.reviews_of = {7: [dict(REVIEW)], 9: [dict(REVIEW)]}
+    assert _reason_of(gh, 9) == f"{AUTO_PENDING}{UNATTRIBUTED}; review requested"
+    assert gh.dispatched == [(9, SHA)] and gh.forced == [True]
+    gh = SharedHead(_run_of(7), open_=(7,))
+    gh.review_job_of = {70: [dict(REVIEW_JOB)]}
+    gh.reviews_of = {7: [dict(REVIEW)], 9: [dict(REVIEW)]}
+    assert _reason_of(gh, 7) == AUTO_SUCCESS
+    assert gh.dispatched == []
+
+
+@pytest.mark.parametrize("order", [(7, 9), (9, 7)], ids=["7-first", "9-first"])
+def test_answers_remembered_in_one_pass_are_kept_apart_for_each_pr(order: tuple[int, int]) -> None:
+    gh = SharedHead(_run_of(7, run_attempt=ci_gate.REVIEW_RERUNS), _run_of(9), open_=order)
+    with ci_gate.judging(gh):
+        limits = {n: ci_gate.layer1_verdicts(gh, gh.pulls[n], False)[LIMITS][0] for n in order}
+    assert limits == {7: "failure", 9: "success"}
+
+
+@pytest.mark.parametrize("wait", [True, False], ids=["event", "sweep"])
+def test_a_pr_with_a_review_of_its_own_gets_no_second_run(wait: bool) -> None:
+    gh = SharedHead()
+    for _ in range(3):
+        auto(gh, 9, REQUIRED, "run", wait=wait)
+    assert gh.dispatched == [(9, SHA)] and gh.reran == []
+    assert gh.posted[-1][2] == f"{AUTO_PENDING}{NO_REVIEW}; review running"
+    gh = SharedHead(_run_of(9))
+    gh.review_job_of = {90: [dict(REVIEW_JOB)]}
+    gh.reviews_of = {9: [dict(REVIEW)]}
+    auto(gh, 9, REQUIRED, "run", wait=wait)
+    assert gh.posted[-1][2] == AUTO_SUCCESS
+    assert gh.dispatched == [] and gh.reran == []
+
+
+@pytest.mark.parametrize("foreign", FOREIGN)
+def test_a_review_of_an_older_commit_of_the_same_pr_does_not_count(foreign: str) -> None:
+    gh = SharedHead(_run_of(9, OLD, **FOREIGN[foreign]))
+    gh.reviews_of = {9: [{**REVIEW, "body": CLEAN.replace(SHA, OLD)}]}
+    assert _reason_of(gh, 9) == f"{AUTO_PENDING}{NO_REVIEW}; review requested"
+    assert gh.dispatched == [(9, SHA)] and gh.reran == []
+
+
+@pytest.mark.parametrize("order", [(7, 9), (9, 7)], ids=["7-first", "9-first"])
+def test_two_open_prs_with_one_head_are_never_green(order: tuple[int, int]) -> None:
+    """The gate is a status of the commit, so the green of one would be the green of both."""
+    gh = SharedHead(_run_of(7), _run_of(9), open_=order)
+    gh.review_job_of = {70: [dict(REVIEW_JOB)], 90: [dict(REVIEW_JOB)]}
+    gh.reviews_of = {7: [dict(REVIEW)], 9: [dict(REVIEW)]}
+    for number in order:
+        assert "head is also the head of open PR" in _reason_of(gh, number)
+    assert {state for _, state, _ in gh.posted} == {"pending"}
+
+
+@pytest.mark.parametrize("runs", ["none", "running", "failed"])
+@pytest.mark.parametrize("order", [(7, 9), (9, 7)], ids=["7-first", "9-first"])
+def test_the_sweep_starts_and_repeats_nothing_for_two_open_prs_with_one_head(
+    order: tuple[int, int], runs: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    earlier = [] if runs == "none" else [_run_of(n, **FOREIGN[runs]) for n in order]
+    gh = SharedHead(*earlier, open_=order)
+    gh.gates = {SHA: f"{AUTO_PENDING}{NO_REVIEW}"}
+    slot = 0 if order == (7, 9) else 1  # The sweep starts one pull request further each slot.
+    monkeypatch.setattr(time, "time", lambda: slot * SWEEP_SLOT_S + 5.0)
+    sweep(gh, REQUIRED, "run")
+    assert gh.dispatched == [] and gh.reran == []
+    others = [f"head is also the head of open PR #{n}" for n in reversed(order)]
+    assert gh.posted == [(SHA, "pending", f"{AUTO_PENDING}{other}") for other in others]
