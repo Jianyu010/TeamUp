@@ -6,6 +6,7 @@ import secrets
 import sqlite3
 from collections.abc import Callable
 from contextlib import asynccontextmanager, suppress
+from dataclasses import replace
 from functools import partial
 from random import uniform
 
@@ -288,8 +289,10 @@ class Coordinator:
                 membership_id=membership_id,
             )
 
-    async def _dispatch_room_command(self, session, method, params):
+    async def _dispatch_room_command(self, session, method, params, *, chat_kind=None):
         binding = self._binding(session)
+        if chat_kind is not None:
+            binding = replace(binding, chat_kind=chat_kind)
         commands = self._room_commands
         assert commands is not None
         try:
@@ -321,6 +324,11 @@ class Coordinator:
             if not self.bindings.knows_key(key):
                 raise ClientError("unauthorized", "Unknown local binding")
             return {"id_source": True}
+        if method in {"message_controls", "messages", "message_status"}:
+            try:
+                return self._local_messages(key, method, params, session_ref, is_owner)
+            except (sqlite3.Error, ValueError, TypeError, OSError):
+                raise ClientError("unavailable", "Local status unavailable. Check message status again.") from None
         if method == "console_open":
             if not is_owner:
                 raise ClientError("unauthorized", "Console attachment requires the Client owner")
@@ -447,7 +455,10 @@ class Coordinator:
             return {"accepted": True}
         try:
             if method == "send_message":
-                submit = partial(self._dispatch_room_command, session, method) if durable else None
+                chat_kind = None
+                if session_ref and not self.bindings.managed_session(session.identity):
+                    chat_kind = session_ref["kind"]
+                submit = partial(self._dispatch_room_command, session, method, chat_kind=chat_kind) if durable else None
                 sender: MessageSender[dict] = self._sender(
                     partial(self._bound_request, session, revision), binding.member_token,
                     submit, params.get("wake_event_id"),
@@ -751,6 +762,40 @@ class Coordinator:
                 raise self.bindings.retired_error()
             if self.bindings.suspended(session):
                 raise self.bindings.retirement_pending_error()
+
+    def _local_messages(self, key, method, params, session_ref, is_owner):
+        commands = self._room_commands
+        if is_owner and session_ref is not None:
+            raise ClientError("invalid_request", "Owner requests cannot select a chat session")
+        if not is_owner and session_ref is None:
+            if not self.bindings.knows_key(key):
+                raise ClientError("unauthorized", "Unknown local binding")
+            if method == "message_controls" and not params:
+                return {"methods": []}
+            raise ClientError("not_found", "No matching local message.")
+        binding = None if is_owner else self.bindings.local_message_binding(key, session_ref)
+        methods = ["message_status", "messages"] if is_owner else ["message_status"]
+        if method == "message_controls" and not params:
+            return {"methods": methods if commands is not None else []}
+        if method not in methods:
+            raise ClientError("invalid_request", "Invalid local message method")
+        operation = (OWNER_OPERATIONS if is_owner else OPERATIONS)[method]
+        if not valid_params(operation, params):
+            raise ClientError("invalid_request", "Invalid local message parameters")
+        if commands is None:
+            raise ClientError("unsupported_capability", "Local message status is unavailable")
+        if not is_owner:
+            return commands.message_status(binding, **params)
+        scopes = self.bindings.message_owner_scopes()
+        profile = self.bindings.server_profile
+        if method == "message_status":
+            return commands.owner_messages(profile, scopes, operation_ref=params["operation_ref"])
+        if params.keys() == IDENTITY.keys():
+            identity = (params["harness_instance_id"], params["session_key"])
+            return commands.owner_messages(profile, scopes, binding=self.bindings.console_id(identity))
+        if params.keys() == {"member_id"}:
+            return commands.owner_messages(profile, scopes, member_id=params["member_id"].lower())
+        raise ClientError("invalid_request", "Select one binding or one member")
 
     async def _owner(self, method, params):
         operation = OWNER_OPERATIONS.get(method)

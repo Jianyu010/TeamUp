@@ -182,8 +182,9 @@ def _message_origin(binding: Binding) -> MessageOrigin | None:
     identity = getattr(binding, "session_id", None)
     epoch = getattr(binding, "binding_epoch", None)
     incarnation = getattr(binding, "incarnation", None)
-    if identity and incarnation and type(epoch) is int and epoch > 0:
-        return MessageOrigin(identity, epoch, incarnation)
+    kind = getattr(binding, "chat_kind", None)
+    if identity and incarnation and kind and type(epoch) is int and epoch > 0:
+        return MessageOrigin(identity, epoch, _fingerprint([incarnation, kind]))
     return None
 
 
@@ -262,6 +263,7 @@ def _describe(error: ClientError, command: StoredCommand | None = None) -> Clien
             state, reason = "confirmed", "confirmed"
         elif code == "command_outcome_unknown":
             state, reason = "unknown", "outcome_unknown"
+    error.stored_operation = command.operation_id if command else None
     error.disposition = command_disposition({
         "state": state, "reason": reason or "legacy_unclassified", "holds_slot": held, "can_retry": retry,
     })
@@ -497,6 +499,13 @@ class RoomCommands[ActiveBinding: Binding]:
                 error.disposition = None
             elif error.disposition is None:
                 _describe(error)
+            elif method == "send_message" and error.stored_operation and self._binding_current(binding):
+                # Only the caller's own stored operation may expose a reference.
+                with suppress(ClientError, sqlite3.Error, ValueError):
+                    error.disposition = self.message_status(
+                        binding, params["room_id"], params["client_message_id"],
+                        operation_id=error.stored_operation,
+                    )
             elif (method == "ack_board" and error.code == "command_outcome_unknown"
                   and error.disposition["state"] == "unknown" and not error.disposition["can_retry"]):
                 raise ClientError(error.code, "The acknowledgement outcome is unknown. Read the Board and acknowledge it again.",

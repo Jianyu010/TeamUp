@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import getpass
 import json
 import os
 import re
@@ -79,7 +80,7 @@ from ._session_lifecycle import SessionLifecycle
 from ._upstream import WorkspaceRenewal, connect, console_account_owner
 from ._worker_policy import KINDS, RECEIVER, authorize_workers, receive
 from ._workers import Supervisor, worker_history
-from .ipc import ClientError, call
+from .ipc import ClientError, call, message_control
 from .providers.native import NativeInbox, NativeSender, NativeWatcher
 
 
@@ -541,6 +542,20 @@ async def _console_endpoint(path):
     return 0
 
 
+def _status_reference():
+    try:
+        if sys.stdin.isatty():
+            ref = getpass.getpass("Operation reference: ")
+        else:
+            value = json.loads(sys.stdin.read(512))
+            ref = value["operation_ref"] if isinstance(value, dict) and set(value) == {"operation_ref"} else None
+    except (EOFError, ValueError):
+        ref = None
+    if not is_uuid(ref):
+        raise ClientError("invalid_request", "Provide one operation reference")
+    return {"operation_ref": ref}
+
+
 async def _owner(args):
     if args.config.is_dir():
         raise ConfigError("--config must name a Client profile file, not a directory")
@@ -548,6 +563,16 @@ async def _owner(args):
     socket_path, key = config.socket_path, owner_key(config)
     if key is None:
         raise ConfigError("Owner commands need account_token or enrollment_key")
+    if args.command == "sessions" and args.decision == "message-status":
+        return await message_control(call, socket_path, key, "message_status", _status_reference())
+    if args.command == "sessions" and args.decision == "messages":
+        if args.member and not args.harness_instance_id and not args.session_key:
+            selector = {"member_id": args.member}
+        elif not args.member and args.harness_instance_id and args.session_key:
+            selector = {"harness_instance_id": args.harness_instance_id, "session_key": args.session_key}
+        else:
+            raise ClientError("invalid_request", "Select one binding or one member")
+        return await message_control(call, socket_path, key, "messages", selector)
     if args.command == "wake":
         method, params = (
             "set_wake",
@@ -1062,6 +1087,11 @@ def main(argv=None):
         "sessions", parents=[session_options], help="List and manage agent sessions",
     )
     decisions = sessions.add_subparsers(dest="decision")
+    messages = decisions.add_parser("messages", parents=[session_options], help="List unfinished local room messages")
+    messages.add_argument("harness_instance_id", nargs="?")
+    messages.add_argument("session_key", nargs="?")
+    messages.add_argument("--member", help="Member ID for older work without chat origin")
+    decisions.add_parser("message-status", parents=[session_options], help="Read one local status by reference")
     for decision in ("approve", "reject", "leave", "retire", "release", "bind"):
         action = decisions.add_parser(decision, parents=[session_options])
         action.add_argument("harness_instance_id")
@@ -1116,7 +1146,13 @@ def main(argv=None):
     notifications = commands.add_parser("notifications")
     notifications.add_argument("--after", type=int)
     notifications.add_argument("--limit", type=int)
-    args = parser.parse_args(argv)
+    args, extra = parser.parse_known_args(argv)
+    if extra:
+        if args.command == "sessions" and getattr(args, "decision", None) in ("message-status", "messages"):
+            print(json.dumps({"error": {"code": "invalid_request", "message": "Unexpected argument"}}),
+                  file=sys.stderr)
+            return 1
+        parser.error("unrecognized arguments: " + " ".join(extra))
     if args.command == "sessions" and not hasattr(args, "config"):
         sessions.error("the following arguments are required: --config")
 

@@ -3,6 +3,7 @@ import asyncio
 import json
 import os
 import re
+import uuid
 from contextlib import suppress
 from typing import Any
 
@@ -16,6 +17,7 @@ from teamup_client.ipc import (
     attach,
     call,
     invalid_authorization,
+    message_control,
     profile_binding,
     refusal_reason,
 )
@@ -466,6 +468,12 @@ TOOLS = [
             },
         },
     ),
+    tool(
+        "message_status",
+        "Check this chat's stored room message without sending or retrying it. "
+        "A missing result does not prove non-delivery.",
+        ROOM | {"client_message_id": MESSAGE_KEY},
+    ),
     tool("read_messages", "Read room messages after a message ID.", ROOM, HISTORY),
     tool(
         "search_room",
@@ -734,6 +742,23 @@ def pin_notice(pin: str) -> str:
 def _check_per_call_environment():
     if "ANTIGRAVITY_CONVERSATION_ID" in os.environ or "TEAMUP_ANTIGRAVITY_CONVERSATION" in os.environ:
         raise SystemExit("Remove conversation pins before starting Antigravity per-call mode.")
+
+
+def _room_uuid(value: str) -> bool:
+    try:
+        return str(uuid.UUID(value)) == value.lower()
+    except ValueError:
+        return False
+
+
+def _status_text(result):
+    if result["reason"] == "legacy_unclassified" or result["state"] == "unknown":
+        return "Delivery unknown. Do not post again."
+    if result["state"] == "confirmed":
+        return "Committed. Do not resend."
+    if result["state"] == "refused":
+        return "Refused. Review the draft before retrying." if result["can_retry"] else "Refused. Do not retry."
+    return "Not sent yet. Check status before retrying."
 
 
 async def _asks_for_features(socket_path, binding_key):
@@ -1175,6 +1200,15 @@ def create_mcp(
                     session = dsh or dsh_session()
                     shared_dsh = bool(session and os.getenv("TEAMUP_DSH_SESSION") == session["id"])
                 session = session or codex_session(server.request_context.meta)
+            if name == "teamup_message_status":
+                room, key = arguments.get("room_id"), arguments.get("client_message_id")
+                if (arguments.keys() != {"room_id", "client_message_id"}
+                        or not isinstance(room, str) or not _room_uuid(room)
+                        or not isinstance(key, str) or not key.strip() or len(key) > 128):
+                    raise ClientError("invalid_request", "Provide a room and the original message key.")
+                # This read must stay local, including when the Client is offline.
+                result = await message_control(call, socket_path, binding_key, "message_status", arguments, session)
+                return [TextContent(type="text", text=_status_text(result))], result
             call_session = session
             if session is not None and source is not None:
                 async with feature_lock:

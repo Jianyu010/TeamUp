@@ -77,7 +77,7 @@ _COMMAND_REASONS = frozenset({
     "legacy_unclassified", "server_conflict", "invalid_mention", "invalid_request",
     "invitation_token_retired", "sync_reset_required", "binding_cooldown", "wake_in_flight",
     "rate_limited", "unsupported_capability", "confirmed", "forbidden", "not_registered",
-    "not_found", "unauthorized",
+    "not_found", "unauthorized", "withdrawn", "recovery_stopped",
 })
 
 
@@ -92,7 +92,10 @@ def command_disposition(value) -> dict | None:
         return None
     if not all(isinstance(value.get(key), bool) for key in ("holds_slot", "can_retry")):
         return None
-    return {"state": state, "reason": reason, "holds_slot": value["holds_slot"], "can_retry": value["can_retry"]}
+    result = {"state": state, "reason": reason, "holds_slot": value["holds_slot"], "can_retry": value["can_retry"]}
+    if is_uuid(value.get("operation_ref")) and value.get("can_withdraw") is False and value.get("can_stop_trying") is False:
+        result.update(operation_ref=value["operation_ref"], can_withdraw=False, can_stop_trying=False)
+    return result
 
 
 class ClientError(Exception):
@@ -104,6 +107,7 @@ class ClientError(Exception):
         self.message = message
         self.reason = reason
         self.disposition = command_disposition(disposition)
+        self.stored_operation: str | None = None  # Internal only. Never put this ID on the wire.
         # Whether the Client sent a disposition at all. One this version does not understand
         # stays None above, so a caller can still tell it from an older Client that sent none.
         self.disposition_reported = disposition is not None
@@ -175,6 +179,47 @@ async def call(
         raise ClientError("unavailable", TIMED_OUT) from None
     except (OSError, LocalError, ValueError, RecursionError):
         raise ClientError("unavailable", "TeamUp Client is unavailable") from None
+
+
+async def message_control(invoke, socket_path, key, method, params, session=None):
+    """Negotiate on every invocation. Never retry a call or fall back to a send."""
+    try:
+        extra = {} if session is None else {"session": session}
+        probe = await invoke(socket_path, key, "message_controls", {}, **extra)
+    except ClientError as error:
+        if error.code != "invalid_request":
+            raise
+        probe = {"methods": []}
+    methods = probe.get("methods") if isinstance(probe, dict) else None
+    if not isinstance(methods, list) or not all(isinstance(name, str) for name in methods):
+        raise ClientError("unavailable", "Incomplete local reply. Check message status again.")
+    if method not in methods:
+        raise ClientError("unsupported_capability", "Update the Client to check local messages.")
+    result = await invoke(socket_path, key, method, params, **extra)
+    if method == "message_status":
+        status = command_disposition(result)
+        if status and "operation_ref" in status:
+            return status
+    elif method == "messages" and isinstance(result, dict) and isinstance(result.get("messages"), list):
+        return {"messages": [_owner_message(row) for row in result["messages"]]}
+    raise ClientError("unavailable", "Incomplete local reply. Check message status again.")
+
+
+def _owner_message(row):
+    status = command_disposition(row)
+    if (not status or not is_uuid(row.get("room_id")) or not is_uuid(row.get("member_id"))
+            or type(row.get("origin_known")) is not bool or row.get("can_withdraw") is not False
+            or row.get("can_stop_trying") is not False
+            or (row.get("binding_epoch") is not None and type(row["binding_epoch"]) is not int)
+            or (row.get("created_at") is not None and not isinstance(row["created_at"], str))
+            or (row.get("operation_ref") is not None and "operation_ref" not in status)):
+        raise ClientError("unavailable", "Incomplete local message list.")
+    return {
+        **status, "operation_ref": status.get("operation_ref"), "can_withdraw": False, "can_stop_trying": False,
+        "room_id": row["room_id"], "member_id": row["member_id"],
+        "binding_epoch": row.get("binding_epoch"), "created_at": row.get("created_at"),
+        "origin_known": row["origin_known"],
+    }
 
 
 def require_worker_account(status, *peers):

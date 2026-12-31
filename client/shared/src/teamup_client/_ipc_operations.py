@@ -266,6 +266,7 @@ OPERATIONS = {
         "",
         {**ROOM, "rules": BOARD_TEXT, "protocol": BOARD_TEXT, "expected_version": POSITIVE},
     ),
+    "message_status": Operation(required={**ROOM, "client_message_id": MESSAGE_KEY}),
     "send_message": Operation(
         required={**ROOM, "client_message_id": MESSAGE_KEY, "text": BOARD_TEXT},
         optional={
@@ -370,6 +371,8 @@ MINT_TICKET = Operation(
     optional={"tool_call_id": partial(is_string, limit=256)},
 )
 OWNER_OPERATIONS = {
+    "message_status": Operation(required={"operation_ref": is_uuid}),
+    "messages": Operation(optional={**IDENTITY, "member_id": is_uuid}),
     "sessions": Operation(),
     "server_address": Operation(),
     "decide_session": Operation(
