@@ -20,7 +20,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 import sys
+import time
+from contextlib import closing
 from pathlib import Path
 from threading import Event
 
@@ -259,11 +262,6 @@ def test_the_owner_sees_a_departed_chat_and_old_rows_without_anything_private(tm
             with pytest.raises(ClientError) as unverified_member:
                 _owner(sender, "messages", {"member_id": "00000000-0000-4000-8000-000000000001"})
             assert unverified_member.value.code == "not_found"
-            assert _owner(
-                sender,
-                "messages",
-                {"member_id": "00000000-0000-4000-8000-000000000001"},
-            ) == {"messages": []}
             with pytest.raises(ClientError) as unverified:
                 asyncio.run(
                     call(
@@ -424,7 +422,7 @@ def test_legacy_work_without_a_session_is_found_by_the_owner_by_member():
             assert row["state"] == "refused", "the old row shows no dispatch attempt"
             for forbidden in (TEXT, KEY, "client_message_id", "text"):
                 assert forbidden not in json.dumps(listed), forbidden
-            # Unverified ownership: a wrong owner credential answers not_found or unauthorized, never the rows.
+            # A wrong owner credential is unauthorized, exactly; it never sees the rows.
             with pytest.raises(ClientError) as unverified:
                 asyncio.run(
                     call(
@@ -434,7 +432,7 @@ def test_legacy_work_without_a_session_is_found_by_the_owner_by_member():
                         {"member_id": actor[2]},
                     )
                 )
-            assert unverified.value.code in {"not_found", "unauthorized"}
+            assert unverified.value.code == "unauthorized"
             assert TEXT not in unverified.value.message
 
 
@@ -522,7 +520,7 @@ def test_the_same_members_new_session_retries_the_identical_request_and_gets_onl
     with fixture_directory() as directory, _relay("send_message", True) as relay:
         sender = Developer(Path(directory), "alice", relay.server_port)
         root = Path(directory)
-        with _stack(root, 1, sender, relay) as (api, _child, _reads):
+        with _leader_stack(directory, sender, relay, 1) as (api, _child, _reads):  # the owner signs in to bind the session
             params = _prepare(api, sender, "send_message")
             room = params["room_id"]
             message = {"room_id": room, "text": TEXT, "client_message_id": KEY}
@@ -532,10 +530,13 @@ def test_the_same_members_new_session_retries_the_identical_request_and_gets_onl
             earlier = _status(sender, room=room)
             assert earlier["operation_ref"] and earlier["state"] == "unknown"
             # The owner gives the member to a new session: the earlier chat's incarnation ends.
-            member_id = _call(sender, "binding_status")["bound_member"]["member_id"]
-            _owner(sender, "connect_binding", {"member_id": member_id, "force": True, "connect_wake": False})
+            before = _epoch(sender)
+            _takeover(sender)
+            assert _epoch(sender) > before, "the incarnation did not change before the retry"
             recovered = _call(sender, "send_message", message, SESSION)
             assert recovered["room_id"] == room and recovered["text"] == TEXT, "not the original result"
+            for foreign in ("operation_ref", "can_retry", "can_withdraw", "can_stop_trying", "holds_slot", "state", "reason"):
+                assert foreign not in recovered, f"the recovered result carries {foreign} of the earlier chat"
             sends = [request for request, _reply in relay.posts if request["parameters"].get("client_message_id") == KEY]
             assert len(sends) == 2 and sends[1]["operation_id"] == sends[0]["operation_id"], "not the same operation"
             assert len(_visible(api, sender, {"room_id": room, "text": TEXT})) == 1, "more than one message on the Server"
@@ -637,10 +638,13 @@ def test_two_board_refusals_with_a_complete_chain_select_only_the_successor():
             second = _refuse_for_the_board(sender, api, room, relay)
             assert isinstance(second, ClientError) and second.code in {"board_ack_required", "board_read_required", "conflict"}, second
             status = _status(sender, room=room)
-            assert status["state"] == "refused" and status["operation_ref"] != earlier, "the status did not move to the successor"
+            successor = status["operation_ref"]
+            assert status["state"] == "refused" and successor and successor != earlier, "the status did not move to the successor"
             with pytest.raises(ClientError) as superseded:
                 _owner(sender, "message_status", {"operation_ref": earlier})
             assert superseded.value.code == "not_found", "the superseded reference still selects a row"
+            selected = _owner(sender, "message_status", {"operation_ref": successor})
+            assert selected["operation_ref"] == successor and selected["state"] == "refused", "the owner's status does not select the successor"
             # The earlier refusal has lost its text to the successor; only one row keeps it.
             with closing(sqlite3.connect(str(sender.socket_path) + ".rooms.sqlite3")) as db:
                 kept = db.execute("SELECT count(*) FROM room_commands WHERE retry_key IS NOT NULL AND request IS NOT NULL").fetchone()[0]
